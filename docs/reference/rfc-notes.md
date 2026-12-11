@@ -2014,8 +2014,12 @@ or finite.
 - IPv6 prefix components carry `length - offset` pattern bits, including
   non-byte-aligned offsets. Only `length = offset = 0` or
   `offset < length <= 128` is valid; padding bits are ignored on decode and
-  zeroed on encode. IPv6 fragment operands occupy one octet; reserved bits
-  are ignored on receive and omitted from originated keys and encoding.
+  zeroed on encode. DSCP (type 11) and fragment (type 12, IPv4 and IPv6)
+  operands occupy one octet; multi-octet operands are malformed and reset the
+  session per RFC 7606 §7.11. Unused DSCP top bits (above 63) and reserved
+  fragment bits (upper four bits on IPv4 per RFC 8955 §4.2.2.12; bit 0 and
+  upper four bits on IPv6 per RFC 8956 §3.6) are masked to zero on receive and
+  encode, while API injection refuses them with `INVALID_ARGUMENT`.
   Flow Label uses the existing minimal numeric width to preserve the ability
   to re-encode a legal 4095-octet received rule; RFC 8956 recommends four
   octets but does not require them.

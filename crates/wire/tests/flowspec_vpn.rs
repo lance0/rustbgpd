@@ -449,13 +449,22 @@ fn arb_bitmask() -> impl Strategy<Value = Vec<BitmaskMatch>> {
     })
 }
 
+fn arb_dscp() -> impl Strategy<Value = Vec<NumericMatch>> {
+    arb_numeric().prop_map(|mut terms| {
+        for term in &mut terms {
+            term.value &= 0x3f;
+        }
+        terms
+    })
+}
+
 fn arb_rule() -> impl Strategy<Value = FlowSpecRule> {
     (
         prop::option::of((any::<u32>(), 0..=32_u8)),
         prop::option::of(arb_numeric()),
         prop::option::of(arb_numeric()),
         prop::option::of(arb_bitmask()),
-        prop::option::of(arb_numeric()),
+        prop::option::of(arb_dscp()),
     )
         .prop_filter_map(
             "a rule needs a component",

@@ -846,49 +846,56 @@ fn decode_component(buf: &[u8], afi: Afi) -> Result<(FlowSpecComponent, usize), 
             Ok((component, 1 + consumed))
         }
         3 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::IpProtocol(ops), 1 + consumed))
         }
         4 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::Port(ops), 1 + consumed))
         }
         5 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::DestinationPort(ops), 1 + consumed))
         }
         6 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::SourcePort(ops), 1 + consumed))
         }
         7 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::IcmpType(ops), 1 + consumed))
         }
         8 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::IcmpCode(ops), 1 + consumed))
         }
         9 => {
-            let (ops, consumed) = decode_bitmask_ops(rest, false)?;
+            let (ops, consumed) = decode_bitmask_ops(rest, false, u16::MAX)?;
             Ok((FlowSpecComponent::TcpFlags(ops), 1 + consumed))
         }
         10 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::PacketLength(ops), 1 + consumed))
         }
         11 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            // RFC 8955 §4.2.2.11: DSCP values MUST be encoded as a single
+            // octet; the six least significant bits carry the DSCP value and
+            // the two upper bits are treated as zero.
+            let (ops, consumed) = decode_numeric_ops(rest, true, 0x3f)?;
             Ok((FlowSpecComponent::Dscp(ops), 1 + consumed))
         }
         12 => {
-            let (ops, consumed) = decode_bitmask_ops(rest, afi == Afi::Ipv6)?;
+            // RFC 8955 §4.2.2.12 (IPv4, 0x0f) / RFC 8956 §3.6 (IPv6, 0x0e):
+            // fragment bitmasks MUST be encoded as a single octet and
+            // reserved bits MUST be ignored during decoding.
+            let mask = if afi == Afi::Ipv6 { 0x0e } else { 0x0f };
+            let (ops, consumed) = decode_bitmask_ops(rest, true, mask)?;
             Ok((FlowSpecComponent::Fragment(ops), 1 + consumed))
         }
         // RFC 8956 §3.7 defines the Flow Label only for IPv6. RFC 8955 §4.2
         // defines no type 13 for IPv4, so there it is an unknown type.
         13 if afi == Afi::Ipv6 => {
-            let (ops, consumed) = decode_numeric_ops(rest)?;
+            let (ops, consumed) = decode_numeric_ops(rest, false, u64::MAX)?;
             Ok((FlowSpecComponent::FlowLabel(ops), 1 + consumed))
         }
         // RFC 8955 §4.2: an NLRI containing an unknown component type is
@@ -989,7 +996,11 @@ fn decode_prefix_component(buf: &[u8], afi: Afi) -> Result<(FlowSpecPrefix, usiz
 }
 
 /// Decode numeric operator+value pairs until end-of-list.
-fn decode_numeric_ops(mut buf: &[u8]) -> Result<(Vec<NumericMatch>, usize), DecodeError> {
+fn decode_numeric_ops(
+    mut buf: &[u8],
+    single_octet: bool,
+    mask: u64,
+) -> Result<(Vec<NumericMatch>, usize), DecodeError> {
     let mut ops = Vec::new();
     let start_len = buf.len();
     loop {
@@ -1006,6 +1017,14 @@ fn decode_numeric_ops(mut buf: &[u8]) -> Result<(Vec<NumericMatch>, usize), Deco
         let and_bit = op_byte & 0x40 != 0;
         let value_len_code = (op_byte >> 4) & 0x03;
         let value_len = 1usize << value_len_code; // 1, 2, 4, or 8
+        if single_octet && value_len != 1 {
+            return Err(DecodeError::MalformedField {
+                message_type: "UPDATE",
+                detail: format!(
+                    "FlowSpec DSCP numeric operand must use one octet, got {value_len}"
+                ),
+            });
+        }
         let lt = op_byte & 0x04 != 0;
         let gt = op_byte & 0x02 != 0;
         let eq = op_byte & 0x01 != 0;
@@ -1037,7 +1056,7 @@ fn decode_numeric_ops(mut buf: &[u8]) -> Result<(Vec<NumericMatch>, usize), Deco
             lt,
             gt,
             eq,
-            value,
+            value: value & mask,
         });
 
         if end_of_list {
@@ -1050,7 +1069,8 @@ fn decode_numeric_ops(mut buf: &[u8]) -> Result<(Vec<NumericMatch>, usize), Deco
 /// Decode bitmask operator+value pairs until end-of-list.
 fn decode_bitmask_ops(
     mut buf: &[u8],
-    ipv6_fragment: bool,
+    single_octet: bool,
+    mask: u16,
 ) -> Result<(Vec<BitmaskMatch>, usize), DecodeError> {
     let mut ops = Vec::new();
     let start_len = buf.len();
@@ -1068,10 +1088,10 @@ fn decode_bitmask_ops(
         let and_bit = op_byte & 0x40 != 0;
         let value_len_code = (op_byte >> 4) & 0x03;
         let value_len = 1usize << value_len_code; // 1 or 2 for bitmask
-        if ipv6_fragment && value_len != 1 {
+        if single_octet && value_len != 1 {
             return Err(DecodeError::MalformedField {
                 message_type: "UPDATE",
-                detail: "FlowSpec IPv6 fragment bitmask must use one octet".to_string(),
+                detail: format!("FlowSpec fragment bitmask must use one octet, got {value_len}"),
             });
         }
         let not_bit = op_byte & 0x02 != 0;
@@ -1104,7 +1124,7 @@ fn decode_bitmask_ops(
             and_bit,
             not_bit,
             match_bit,
-            value: if ipv6_fragment { value & 0x0e } else { value },
+            value: value & mask,
         });
 
         if end_of_list {
@@ -1133,18 +1153,22 @@ fn encode_flowspec_rule(rule: &FlowSpecRule, buf: &mut Vec<u8>, afi: Afi) {
             | FlowSpecComponent::IcmpType(ops)
             | FlowSpecComponent::IcmpCode(ops)
             | FlowSpecComponent::PacketLength(ops)
-            | FlowSpecComponent::Dscp(ops)
             | FlowSpecComponent::FlowLabel(ops) => {
                 // Minimal widths keep large received Flow Label rules re-encodable.
-                encode_numeric_ops(ops, buf);
+                encode_numeric_ops(ops, buf, u64::MAX);
             }
-            FlowSpecComponent::TcpFlags(ops) | FlowSpecComponent::Fragment(ops) => {
-                let mask =
-                    if afi == Afi::Ipv6 && matches!(component, FlowSpecComponent::Fragment(_)) {
-                        0x0e // RFC 8956 §3.6 reserves every bit except LF, FF and IsF.
-                    } else {
-                        u16::MAX
-                    };
+            FlowSpecComponent::Dscp(ops) => {
+                // RFC 8955 §4.2.2.11: always a single octet with the top two
+                // bits cleared (value & 0x3f <= 63).
+                encode_numeric_ops(ops, buf, 0x3f);
+            }
+            FlowSpecComponent::TcpFlags(ops) => {
+                encode_bitmask_ops(ops, buf, u16::MAX);
+            }
+            FlowSpecComponent::Fragment(ops) => {
+                // Always a single octet with reserved bits cleared:
+                // RFC 8956 §3.6 (IPv6: LF, FF, IsF) or RFC 8955 §4.2.2.12 (IPv4: LF, FF, IsF, DF).
+                let mask = if afi == Afi::Ipv6 { 0x0e } else { 0x0f };
                 encode_bitmask_ops(ops, buf, mask);
             }
         }
@@ -1186,10 +1210,11 @@ fn numeric_value_len_code(value: u64) -> u8 {
 }
 
 /// Encode numeric operator+value pairs.
-fn encode_numeric_ops(ops: &[NumericMatch], buf: &mut Vec<u8>) {
+fn encode_numeric_ops(ops: &[NumericMatch], buf: &mut Vec<u8>, mask: u64) {
     for (i, op) in ops.iter().enumerate() {
         let is_last = i == ops.len() - 1;
-        let len_code = numeric_value_len_code(op.value);
+        let value = op.value & mask;
+        let len_code = numeric_value_len_code(value);
         let mut op_byte: u8 = 0;
         if is_last {
             op_byte |= 0x80; // end-of-list
@@ -1215,23 +1240,23 @@ fn encode_numeric_ops(ops: &[NumericMatch], buf: &mut Vec<u8>) {
                     clippy::cast_possible_truncation,
                     reason = "codec bounds or masks the value before narrowing to the protocol field width"
                 )]
-                buf.push(op.value as u8);
+                buf.push(value as u8);
             }
             2 => {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "codec bounds or masks the value before narrowing to the protocol field width"
                 )]
-                buf.extend_from_slice(&(op.value as u16).to_be_bytes());
+                buf.extend_from_slice(&(value as u16).to_be_bytes());
             }
             4 => {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "codec bounds or masks the value before narrowing to the protocol field width"
                 )]
-                buf.extend_from_slice(&(op.value as u32).to_be_bytes());
+                buf.extend_from_slice(&(value as u32).to_be_bytes());
             }
-            8 => buf.extend_from_slice(&op.value.to_be_bytes()),
+            8 => buf.extend_from_slice(&value.to_be_bytes()),
             _ => unreachable!(),
         }
     }
@@ -1404,8 +1429,8 @@ mod tests {
             },
         ];
         let mut buf = Vec::new();
-        encode_numeric_ops(&ops, &mut buf);
-        let (decoded, consumed) = decode_numeric_ops(&buf).unwrap();
+        encode_numeric_ops(&ops, &mut buf, u64::MAX);
+        let (decoded, consumed) = decode_numeric_ops(&buf, false, u64::MAX).unwrap();
         assert_eq!(consumed, buf.len());
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].value, 6);
@@ -1425,7 +1450,7 @@ mod tests {
         }];
         let mut buf = Vec::new();
         encode_bitmask_ops(&ops, &mut buf, u16::MAX);
-        let (decoded, consumed) = decode_bitmask_ops(&buf, false).unwrap();
+        let (decoded, consumed) = decode_bitmask_ops(&buf, false, u16::MAX).unwrap();
         assert_eq!(consumed, buf.len());
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].value, 0x02);
@@ -1562,7 +1587,7 @@ mod tests {
     fn unknown_component_value_length_is_ambiguous() {
         let value: &[u8] = &[0x10, 0xC0, 0xA8, 0x81, 0x06];
         let (_, as_prefix) = decode_prefix_component(value, Afi::Ipv4).unwrap();
-        let (_, as_ops) = decode_numeric_ops(value).unwrap();
+        let (_, as_ops) = decode_numeric_ops(value, false, u64::MAX).unwrap();
         assert_eq!(as_prefix, 3);
         assert_eq!(as_ops, 5);
     }
@@ -1738,8 +1763,8 @@ mod tests {
             value: 8080,
         }];
         let mut buf = Vec::new();
-        encode_numeric_ops(&ops, &mut buf);
-        let (decoded, _) = decode_numeric_ops(&buf).unwrap();
+        encode_numeric_ops(&ops, &mut buf, u64::MAX);
+        let (decoded, _) = decode_numeric_ops(&buf, false, u64::MAX).unwrap();
         assert_eq!(decoded[0].value, 8080);
     }
 
@@ -1754,8 +1779,8 @@ mod tests {
             value: 100_000,
         }];
         let mut buf = Vec::new();
-        encode_numeric_ops(&ops, &mut buf);
-        let (decoded, _) = decode_numeric_ops(&buf).unwrap();
+        encode_numeric_ops(&ops, &mut buf, u64::MAX);
+        let (decoded, _) = decode_numeric_ops(&buf, false, u64::MAX).unwrap();
         assert_eq!(decoded[0].value, 100_000);
     }
 
@@ -1770,7 +1795,7 @@ mod tests {
         }];
         let mut buf = Vec::new();
         encode_bitmask_ops(&ops, &mut buf, u16::MAX);
-        let (decoded, _) = decode_bitmask_ops(&buf, false).unwrap();
+        let (decoded, _) = decode_bitmask_ops(&buf, false, u16::MAX).unwrap();
         assert_eq!(decoded[0].value, 0x0FFF);
     }
 
@@ -2232,8 +2257,8 @@ mod tests {
             },
         ];
         let mut buf = Vec::new();
-        encode_numeric_ops(&ops, &mut buf);
-        let (decoded, _) = decode_numeric_ops(&buf).unwrap();
+        encode_numeric_ops(&ops, &mut buf, u64::MAX);
+        let (decoded, _) = decode_numeric_ops(&buf, false, u64::MAX).unwrap();
         assert_eq!(decoded.len(), 2);
         assert!(!decoded[0].and_bit);
         assert!(decoded[0].gt);
@@ -2241,5 +2266,111 @@ mod tests {
         assert!(decoded[1].and_bit);
         assert!(decoded[1].lt);
         assert!(decoded[1].eq);
+    }
+
+    #[test]
+    fn dscp_rejects_multi_octet_and_masks_top_bits() {
+        // RFC 8955 §4.2.2.11: DSCP MUST be encoded as a single octet.
+        // 09 (len) 01 18 0a 00 00 (10.0.0.0/24) 0b (type 11) 91 (EOL|len=2|eq) 00 2e
+        let two_octet_v4 = [0x09, 0x01, 0x18, 0x0a, 0x00, 0x00, 0x0b, 0x91, 0x00, 0x2e];
+        let err = decode_flowspec_nlri(&two_octet_v4, Afi::Ipv4).unwrap_err();
+        assert!(
+            matches!(err, DecodeError::MalformedField { .. }),
+            "expected MalformedField for 2-octet DSCP, got {err:?}"
+        );
+
+        // Multi-octet DSCP on IPv6 (2-, 4-, 8-octet operands) also fails.
+        for bad in [
+            vec![0x04, 0x0b, 0x91, 0x00, 0x2e],
+            vec![0x06, 0x0b, 0xa1, 0x00, 0x00, 0x00, 0x2e],
+            vec![0x0a, 0x0b, 0xb1, 0, 0, 0, 0, 0, 0, 0, 0x2e],
+        ] {
+            let err = decode_flowspec_nlri(&bad, Afi::Ipv6).unwrap_err();
+            assert!(
+                matches!(err, DecodeError::MalformedField { .. }),
+                "expected MalformedField for multi-octet IPv6 DSCP {bad:02x?}, got {err:?}"
+            );
+        }
+
+        // Single-octet DSCP with top two bits set masks to & 0x3f on decode.
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            let wire_high = [0x03, 0x0b, 0x81, 0xee]; // 0xee & 0x3f == 0x2e (46)
+            let wire_clean = [0x03, 0x0b, 0x81, 0x2e];
+            let dec_high = decode_flowspec_nlri(&wire_high, afi).unwrap();
+            let dec_clean = decode_flowspec_nlri(&wire_clean, afi).unwrap();
+            assert_eq!(dec_high, dec_clean, "afi={afi:?}: top DSCP bits must mask");
+            assert_eq!(
+                dec_high[0].components[0],
+                FlowSpecComponent::Dscp(vec![NumericMatch {
+                    end_of_list: true,
+                    and_bit: false,
+                    lt: false,
+                    gt: false,
+                    eq: true,
+                    value: 46,
+                }])
+            );
+
+            // Encode always emits one octet with top bits cleared, even from out-of-range struct values.
+            let oversized = FlowSpecRule {
+                components: vec![FlowSpecComponent::Dscp(vec![NumericMatch {
+                    end_of_list: true,
+                    and_bit: false,
+                    lt: false,
+                    gt: false,
+                    eq: true,
+                    value: 300, // 0x012c -> 0x2c (44)
+                }])],
+            };
+            let mut buf = Vec::new();
+            try_encode_flowspec_nlri(std::slice::from_ref(&oversized), &mut buf, afi).unwrap();
+            assert_eq!(buf, [0x03, 0x0b, 0x81, 0x2c], "afi={afi:?}");
+            assert_eq!(oversized.encoded_len(afi), 3, "afi={afi:?}");
+        }
+    }
+
+    #[test]
+    fn ipv4_fragment_rejects_multi_octet_and_masks_reserved_bits() {
+        // RFC 8955 §4.2.2.12: IPv4 fragment bitmask MUST be a single octet.
+        let two_octet = [0x04, 0x0c, 0x91, 0x01, 0x02];
+        let err = decode_flowspec_nlri(&two_octet, Afi::Ipv4).unwrap_err();
+        assert!(
+            matches!(err, DecodeError::MalformedField { .. }),
+            "expected MalformedField for 2-octet IPv4 fragment, got {err:?}"
+        );
+
+        // Reserved upper four bits (0xf0) are ignored on decode so 0xf1 and 0x01 share one key.
+        let wire_reserved = [0x03, 0x0c, 0x81, 0xf1];
+        let wire_clean = [0x03, 0x0c, 0x81, 0x01];
+        let dec_reserved = decode_flowspec_nlri(&wire_reserved, Afi::Ipv4).unwrap();
+        let dec_clean = decode_flowspec_nlri(&wire_clean, Afi::Ipv4).unwrap();
+        assert_eq!(dec_reserved, dec_clean);
+        assert_eq!(
+            dec_reserved[0].components[0],
+            FlowSpecComponent::Fragment(vec![BitmaskMatch {
+                end_of_list: true,
+                and_bit: false,
+                not_bit: false,
+                match_bit: true,
+                value: 0x01,
+            }])
+        );
+
+        // Encode always emits one octet with reserved bits cleared.
+        for (raw, expected) in [(0x0102_u16, 0x02_u8), (0x00f1, 0x01), (u16::MAX, 0x0f)] {
+            let rule = FlowSpecRule {
+                components: vec![FlowSpecComponent::Fragment(vec![BitmaskMatch {
+                    end_of_list: true,
+                    and_bit: false,
+                    not_bit: false,
+                    match_bit: true,
+                    value: raw,
+                }])],
+            };
+            let mut buf = Vec::new();
+            try_encode_flowspec_nlri(std::slice::from_ref(&rule), &mut buf, Afi::Ipv4).unwrap();
+            assert_eq!(buf, [0x03, 0x0c, 0x81, expected], "raw={raw:#06x}");
+            assert_eq!(rule.encoded_len(Afi::Ipv4), 3, "raw={raw:#06x}");
+        }
     }
 }
