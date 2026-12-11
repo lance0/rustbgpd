@@ -18,7 +18,10 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use rustbgpd_evpn::ip_vrf::{IpVrfId, IpVrfStatus, IpVrfTable};
+use rustbgpd_evpn::ip_vrf::{
+    IpVrf, IpVrfId, IpVrfKernelSnapshot, IpVrfStatus, IpVrfTable, L3VxlanObservation,
+    VrfObservation,
+};
 use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
     parse_ownership_stamp,
@@ -1282,7 +1285,12 @@ impl InMemoryDataplane {
     /// startup are reflected, which the ADR-0079 reap re-check
     /// depends on). Mirrors the real impl's scoping: routes match by
     /// configured `table_id`; neighbor / FDB rows match by managed
-    /// L3VXLAN ifindex (staged via `set_l3vxlan_ifindex`).
+    /// L3VXLAN ifindex (staged via `set_l3vxlan_ifindex`); verified
+    /// cleanup scopes come from the staged link inventory through the
+    /// same [`crate::l3_adoption::cleanup_scope`] predicate the kernel
+    /// census uses. Only a pair whose device names the inventory does
+    /// not know at all falls back to a `Ready` verdict; a partial or
+    /// wrong-kind staging is never completed from the verdict.
     fn dump_l3_adoption_candidates_inner(
         &self,
         ip_vrfs: &IpVrfTable,
@@ -1297,27 +1305,17 @@ impl InMemoryDataplane {
             state.l3_adoption_dump_failures -= 1;
             return None;
         }
-        let managed: BTreeMap<u32, IpVrfId> = state
-            .l3vxlan_ifindexes
-            .iter()
-            .filter(|(vrf_id, _)| ip_vrfs.get_by_id(**vrf_id).is_some())
-            .map(|(vrf_id, ifindex)| (*ifindex, *vrf_id))
-            .collect();
+        let managed = census_device_owners(&state, ip_vrfs);
 
         let mut out = L3AdoptionDump::default();
         for vrf in ip_vrfs.iter() {
-            if let Some(IpVrfStatus::Ready {
-                table_id,
-                l3vxlan_ifindex,
-                ..
-            }) = state.ip_vrf_statuses.get(&vrf.id)
-                && *table_id == vrf.table_id
-                && managed.get(l3vxlan_ifindex) == Some(&vrf.id)
+            if let Some(identity) = census_ip_vrf_snapshot(&state, vrf, &managed)
+                .and_then(|snapshot| crate::l3_adoption::cleanup_scope(vrf, &snapshot))
             {
-                out.verified_scopes
-                    .insert(vrf.id, (*table_id, *l3vxlan_ifindex));
+                out.verified_scopes.insert(vrf.id, identity);
             }
         }
+        // An observed VRF binding wins over a status-only fixture's verdict.
         out.admit_prior_tables(
             prior_tables,
             |table| ip_vrfs.get_by_table_id(table).is_some(),
@@ -1325,12 +1323,24 @@ impl InMemoryDataplane {
                 crate::l3_adoption::prior_table_bound(
                     table,
                     state
-                        .ip_vrf_statuses
+                        .kernel
+                        .vrfs
                         .values()
-                        .filter_map(|status| match status {
-                            IpVrfStatus::Ready { table_id, .. } => Some(*table_id),
-                            IpVrfStatus::NotReady { .. } => None,
-                        }),
+                        .filter_map(|link| link.table_id)
+                        .chain(
+                            state
+                                .ip_vrf_statuses
+                                .iter()
+                                .filter(|(id, _)| {
+                                    !ip_vrfs
+                                        .get_by_id(**id)
+                                        .is_some_and(|vrf| ip_vrf_pair_observed(&state.kernel, vrf))
+                                })
+                                .filter_map(|(_, status)| match status {
+                                    IpVrfStatus::Ready { table_id, .. } => Some(*table_id),
+                                    IpVrfStatus::NotReady { .. } => None,
+                                }),
+                        ),
                 )
             },
         );
@@ -1381,6 +1391,107 @@ impl InMemoryDataplane {
                 .insert((ifindex, router_mac), AdoptedL3VxlanFdb { vrf_id, target });
         }
         Some(out)
+    }
+}
+
+/// Resolve observed VXLANs by name. A staged ifindex stands in only when the
+/// fixture supplies neither device; an observed device wins on collision.
+fn census_device_owners(state: &State, vrfs: &IpVrfTable) -> BTreeMap<u32, IpVrfId> {
+    let staged = state
+        .l3vxlan_ifindexes
+        .iter()
+        .filter_map(|(&id, &ifindex)| {
+            let vrf = vrfs.get_by_id(id)?;
+            (!ip_vrf_pair_observed(&state.kernel, vrf)).then_some((ifindex, id))
+        });
+    let observed = vrfs.iter().filter_map(|vrf| {
+        let link = state.kernel.vxlans.get(&vrf.l3vxlan_device)?;
+        Some((link.ifindex, vrf.id))
+    });
+    let mut owners = BTreeMap::new();
+    owners.extend(staged);
+    owners.extend(observed);
+    owners
+}
+
+/// True when the fake's link inventory knows either configured device
+/// name, as any link kind. Such a pair is observed or mis-staged, so a
+/// `Ready` verdict must never stand in for a missing side.
+fn ip_vrf_pair_observed(kernel: &KernelSnapshot, vrf: &IpVrf) -> bool {
+    kernel.link_name_exists(&vrf.vrf_device) || kernel.link_name_exists(&vrf.l3vxlan_device)
+}
+
+/// Once the inventory knows either name, never fill a missing side from a
+/// synthetic verdict. Status-only fixtures stage their device binding separately.
+fn census_ip_vrf_snapshot(
+    state: &State,
+    vrf: &IpVrf,
+    managed: &BTreeMap<u32, IpVrfId>,
+) -> Option<IpVrfKernelSnapshot> {
+    if ip_vrf_pair_observed(&state.kernel, vrf) {
+        return Some(observed_ip_vrf_snapshot(state, vrf));
+    }
+    let IpVrfStatus::Ready {
+        vrf_ifindex,
+        l3vxlan_ifindex,
+        table_id,
+        local_vtep_ip,
+        router_mac,
+    } = *state.ip_vrf_statuses.get(&vrf.id)?
+    else {
+        return None;
+    };
+    (managed.get(&l3vxlan_ifindex) == Some(&vrf.id)).then_some(IpVrfKernelSnapshot {
+        vrf: Some(VrfObservation {
+            ifindex: vrf_ifindex,
+            up: true,
+            table_id,
+        }),
+        l3vxlan: Some(L3VxlanObservation {
+            ifindex: l3vxlan_ifindex,
+            up: true,
+            vni: vrf.id.as_u32(),
+            local_vtep_ip: Some(local_vtep_ip),
+            master_ifindex: Some(vrf_ifindex),
+            mac: Some(router_mac),
+        }),
+    })
+}
+
+/// Kernel observation for one configured IP-VRF, composed from the
+/// fake's staged link inventory the way the Linux census composes
+/// [`IpVrfKernelSnapshot`] from its link dump.
+///
+/// A missing device or non-VRF master cannot prove the VRF binding.
+fn observed_ip_vrf_snapshot(state: &State, vrf: &IpVrf) -> IpVrfKernelSnapshot {
+    let vrf_obs = state
+        .kernel
+        .vrfs
+        .get(&vrf.vrf_device)
+        .map(|link| VrfObservation {
+            ifindex: link.ifindex,
+            up: link.up,
+            table_id: link.table_id.unwrap_or(0),
+        });
+    let l3vxlan = state
+        .kernel
+        .vxlans
+        .get(&vrf.l3vxlan_device)
+        .map(|link| L3VxlanObservation {
+            ifindex: link.ifindex,
+            up: link.up,
+            vni: link.vni.unwrap_or(0),
+            local_vtep_ip: link.local_ip,
+            master_ifindex: link
+                .master
+                .as_deref()
+                .and_then(|name| state.kernel.vrfs.get(name))
+                .map(|master| master.ifindex),
+            mac: link.mac,
+        });
+    IpVrfKernelSnapshot {
+        vrf: vrf_obs,
+        l3vxlan,
     }
 }
 
@@ -2935,5 +3046,237 @@ mod tests {
             })
             .expect_err("buffer should be full");
         assert!(matches!(err, mpsc::error::TrySendError::Full(_)));
+    }
+
+    // ------------------------------------------------------------------
+    // L3 cleanup-scope parity: the fake must apply the same physical
+    // rule as the Linux census (`l3_adoption::cleanup_scope`).
+    // ------------------------------------------------------------------
+
+    const PARITY_TABLE: u32 = 5000;
+    const PARITY_ROUTER_MAC: MacAddress = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+    const PARITY_EDITED_MAC: MacAddress = MacAddress::new([0x02, 0, 0, 0, 0, 0x99]);
+
+    fn parity_ip_vrf() -> (IpVrfTable, IpVrf) {
+        let vrf = IpVrf::new(
+            "tenant-blue".to_string(),
+            IpVrfId::new(PARITY_TABLE).unwrap(),
+            "65000:5000".parse().unwrap(),
+            vec!["65000:5000".parse().unwrap()],
+            ip("10.0.0.1"),
+            PARITY_ROUTER_MAC,
+            "vrf-blue".to_string(),
+            "vni5000".to_string(),
+            PARITY_TABLE,
+        )
+        .unwrap();
+        let mut table = IpVrfTable::new();
+        table.insert(vrf.clone()).unwrap();
+        (table, vrf)
+    }
+
+    fn ready_verdict(table_id: u32) -> IpVrfStatus {
+        IpVrfStatus::Ready {
+            vrf_ifindex: 11,
+            l3vxlan_ifindex: 12,
+            table_id,
+            local_vtep_ip: ip("10.0.0.1"),
+            router_mac: PARITY_ROUTER_MAC,
+        }
+    }
+
+    fn vrf_link(name: &str, ifindex: u32, table_id: u32) -> KernelVrfLinkInfo {
+        KernelVrfLinkInfo {
+            ifindex,
+            name: name.to_string(),
+            altnames: Vec::new(),
+            up: true,
+            table_id: Some(table_id),
+        }
+    }
+
+    /// Observed L3VXLAN with *edited* forwarding values (MAC, local
+    /// VTEP) — the shape an operator edit leaves behind.
+    fn l3vxlan_link(ifindex: u32, master: &str) -> KernelVxlanLinkInfo {
+        KernelVxlanLinkInfo {
+            ifindex,
+            name: "vni5000".to_string(),
+            altnames: Vec::new(),
+            up: true,
+            vni: Some(PARITY_TABLE),
+            local_ip: Some(ip("10.0.0.99")),
+            dstport: Some(4789),
+            learning_disabled: Some(true),
+            collect_metadata: false,
+            vnifilter: false,
+            bridge: None,
+            master: Some(master.to_string()),
+            mac: Some(PARITY_EDITED_MAC),
+        }
+    }
+
+    fn stage_links(
+        h: &InMemoryHandle,
+        vrf: Option<KernelVrfLinkInfo>,
+        l3vxlan: Option<KernelVxlanLinkInfo>,
+    ) {
+        let mut state = h.state.lock().expect("poisoned");
+        if let Some(vrf) = vrf {
+            state.kernel.insert_vrf(vrf);
+        }
+        if let Some(l3vxlan) = l3vxlan {
+            state.kernel.insert_vxlan(l3vxlan);
+        }
+    }
+
+    async fn census(dp: &mut InMemoryDataplane, vrfs: &IpVrfTable) -> L3AdoptionDump {
+        dp.dump_l3_adoption_candidates(vrfs, &BTreeMap::new())
+            .await
+            .expect("census")
+    }
+
+    /// Observed devices alone drive scope and row visibility, and the
+    /// status-only staging keeps its old meaning.
+    #[tokio::test]
+    async fn l3_census_scope_uses_observed_devices_then_status_only_staging() {
+        let (table, vrf) = parity_ip_vrf();
+
+        // Full observed pair, no `set_l3vxlan_ifindex`, no Ready
+        // verdict. The forwarding edit makes the verdict `NotReady`;
+        // cleanup ignores forwarding values.
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        stage_links(
+            &h,
+            Some(vrf_link("vrf-blue", 11, PARITY_TABLE)),
+            Some(l3vxlan_link(12, "vrf-blue")),
+        );
+        h.set_ip_vrf_status(
+            vrf.id,
+            IpVrfStatus::NotReady {
+                reasons: vec![rustbgpd_evpn::ip_vrf::IpVrfNotReady::RouterMacMismatch {
+                    observed: Some(PARITY_EDITED_MAC),
+                    configured: PARITY_ROUTER_MAC,
+                }],
+            },
+        );
+        h.pre_load_l3_neighbor(12, ip("10.0.0.2"), PARITY_ROUTER_MAC, true);
+        h.pre_load_l3_neighbor(12, ip("10.0.0.3"), PARITY_EDITED_MAC, false);
+        h.pre_load_l3_vxlan_fdb(12, PARITY_ROUTER_MAC, ip("10.0.0.2"), true);
+        h.pre_load_l3_vxlan_fdb(12, mac(2), ip("10.0.0.2"), false);
+        let dump = census(&mut dp, &table).await;
+        assert_eq!(
+            dump.verified_scopes.get(&vrf.id),
+            Some(&(PARITY_TABLE, 12)),
+            "a forwarding-value edit with a NotReady verdict still proves scope"
+        );
+        assert!(
+            dump.neighbors.contains_key(&(12, ip("10.0.0.2")))
+                && dump.l3vxlan_fdb.contains_key(&(12, PARITY_ROUTER_MAC)),
+            "the observed device name must make its marked rows visible"
+        );
+        assert_eq!(
+            dump.foreign_neighbors,
+            BTreeSet::from([(12, ip("10.0.0.3"))])
+        );
+        assert_eq!(dump.foreign_fdb, BTreeSet::from([(12, mac(2))]));
+
+        // Status-only fixtures stage the resolution and verdict alone.
+        let not_ready = IpVrfStatus::NotReady {
+            reasons: vec![rustbgpd_evpn::ip_vrf::IpVrfNotReady::VrfDeviceDown],
+        };
+        for (verdict, expected) in [
+            (ready_verdict(PARITY_TABLE), Some((PARITY_TABLE, 12))),
+            (not_ready, None),
+        ] {
+            let mut dp = InMemoryDataplane::new();
+            let h = dp.handle();
+            h.set_ip_vrf_status(vrf.id, verdict);
+            h.set_l3vxlan_ifindex(vrf.id, 12);
+            assert_eq!(
+                census(&mut dp, &table)
+                    .await
+                    .verified_scopes
+                    .get(&vrf.id)
+                    .copied(),
+                expected
+            );
+        }
+    }
+
+    /// A partial pair, a foreign master or a wrong-kind link must not
+    /// be completed from a staged `Ready` verdict to authorize deletes.
+    #[tokio::test]
+    async fn l3_census_never_mixes_observed_and_synthetic_evidence() {
+        let (table, vrf) = parity_ip_vrf();
+
+        // Half pair, then the missing name staged as the wrong kind.
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        stage_links(&h, Some(vrf_link("vrf-blue", 11, PARITY_TABLE)), None);
+        h.set_ip_vrf_status(vrf.id, ready_verdict(PARITY_TABLE));
+        for wrong_kind in [false, true] {
+            if wrong_kind {
+                let bridge = KernelLinkInfo {
+                    ifindex: 12,
+                    bridge_name: "vni5000".to_string(),
+                    ..Default::default()
+                };
+                h.state.lock().expect("poisoned").kernel.insert_link(bridge);
+            }
+            assert!(
+                census(&mut dp, &table).await.verified_scopes.is_empty(),
+                "partial or wrong-kind pair (wrong_kind={wrong_kind})"
+            );
+        }
+
+        // Full pair, but the L3VXLAN is enslaved to another device.
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        stage_links(
+            &h,
+            Some(vrf_link("vrf-blue", 11, PARITY_TABLE)),
+            Some(l3vxlan_link(12, "vrf-red")),
+        );
+        h.state
+            .lock()
+            .expect("poisoned")
+            .kernel
+            .insert_vrf(vrf_link("vrf-red", 13, 7000));
+        h.set_ip_vrf_status(vrf.id, ready_verdict(PARITY_TABLE));
+        assert!(census(&mut dp, &table).await.verified_scopes.is_empty());
+    }
+
+    /// Prior tables stay blocked by an observed foreign VRF device's
+    /// table and by a status-only other VRF, even when an unrelated VRF
+    /// is staged in the inventory.
+    #[tokio::test]
+    async fn l3_census_prior_tables_respect_unverified_foreign_bindings() {
+        let (table, vrf) = parity_ip_vrf();
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        stage_links(
+            &h,
+            Some(vrf_link("vrf-blue", 11, PARITY_TABLE)),
+            Some(l3vxlan_link(12, "vrf-blue")),
+        );
+        h.state
+            .lock()
+            .expect("poisoned")
+            .kernel
+            .insert_vrf(vrf_link("vrf-x", 21, 7000));
+        h.set_ip_vrf_status(vrf.id, ready_verdict(201)); // superseded by the observed pair
+        h.set_ip_vrf_status(IpVrfId::new(101).unwrap(), ready_verdict(6000));
+
+        let prior = BTreeMap::from([(201, vrf.id), (6000, vrf.id), (7000, vrf.id)]);
+        let dump = dp
+            .dump_l3_adoption_candidates(&table, &prior)
+            .await
+            .expect("census");
+        assert_eq!(
+            dump.verified_prior_tables,
+            BTreeMap::from([(201, vrf.id)]),
+            "observed foreign bindings and status-only verdicts both block admission"
+        );
     }
 }
