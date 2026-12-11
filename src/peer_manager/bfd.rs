@@ -11,8 +11,9 @@
 //! with no previous state). A withhold is released only when BFD is confirmed
 //! to permit BGP (Up, or a remote `AdminDown` per RFC 5882 §4.1) — via either a
 //! real transition or an ack. So `PeerManager` never trusts a cached BFD state:
-//! a strict re-enable can neither leak BGP across a coalesced disable→enable nor
-//! deadlock waiting for an edge that won't come. The active-open lifecycle gates
+//! a strict re-enable advances the revision (restarting BFD so strict waits for
+//! a fresh handshake) and an unchanged re-enable, startup registration, or
+//! crash replacement never deadlocks waiting for an edge that won't come. The active-open lifecycle gates
 //! on `bfd_should_withhold`; the passive/inbound path gates on the *current*
 //! held state (`bfd_withholding`) so an established strict peer still accepts
 //! inbound.
@@ -126,10 +127,15 @@ impl PeerManager {
         opened
             .sessions
             .dedup_by_key(|params| (params.peer.is_ipv6(), params.multihop));
+        let next_revision = configured
+            .values()
+            .map(|params| params.revision)
+            .max()
+            .map_or(1, |rev| rev.saturating_add(1));
         self.bfd_coupling = Some(BfdCoupling {
             reload_tx: None,
             opened,
-            next_revision: 1,
+            next_revision,
             reloading: false,
             registering: false,
             #[cfg(test)]
@@ -841,10 +847,24 @@ impl PeerManager {
             coupling.initially_withheld.extend(relaxed.iter().copied());
             // A peer latched disabled while the generation suspended
             // publication (a max-prefix breach or a session-crash latch
-            // served during its policy walk) has no entry yet.
+            // served during its policy walk) has no entry yet. If an
+            // incomplete rollback left a previously disabled peer enabled,
+            // advance its revision too so its pre-generation drain cannot
+            // hold it.
             let previously_disabled = std::mem::take(&mut coupling.disabled);
-            coupling.disabled =
-                disabled_from_peers(&self.peers, &coupling.configured, previously_disabled);
+            coupling.disabled = disabled_from_peers(
+                &self.peers,
+                &coupling.configured,
+                previously_disabled.clone(),
+            );
+            for peer in &previously_disabled {
+                if !coupling.disabled.contains(peer)
+                    && let Some(params) = coupling.configured.get_mut(peer)
+                {
+                    params.revision = coupling.next_revision;
+                    coupling.next_revision = coupling.next_revision.saturating_add(1);
+                }
+            }
         }
         self.republish_bfd_desired();
         // A session the rollback already started ignores a second `Start`
@@ -919,10 +939,27 @@ impl PeerManager {
         let Some(coupling) = self.bfd_coupling.as_mut() else {
             return Ok(());
         };
-        let configured = coupling
+        let mut configured = coupling
             .pending
             .take()
             .ok_or("missing staged BFD membership")?;
+        let previously_disabled = std::mem::take(&mut coupling.disabled);
+        let disabled = disabled_from_peers(&self.peers, &configured, previously_disabled.clone());
+        // A peer returning from disabled across a reload needs a fresh
+        // revision just as an ordinary enable does, so a prior disable's
+        // AdminDown cannot be preserved by the actor or hold the new session.
+        for peer in &previously_disabled {
+            if !disabled.contains(peer)
+                && let Some(params) = configured.get_mut(peer)
+                && coupling
+                    .configured
+                    .get(peer)
+                    .is_some_and(|old| old.revision == params.revision)
+            {
+                params.revision = coupling.next_revision;
+                coupling.next_revision = coupling.next_revision.saturating_add(1);
+            }
+        }
         let changed = coupling.configured != configured;
         let newly_strict: HashSet<_> = configured
             .values()
@@ -949,9 +986,7 @@ impl PeerManager {
         if let Some(bound) = coupling.pending_bound.take() {
             coupling.bound = bound;
         }
-        let previously_disabled = std::mem::take(&mut coupling.disabled);
-        coupling.disabled =
-            disabled_from_peers(&self.peers, &coupling.configured, previously_disabled);
+        coupling.disabled = disabled;
         coupling.reloading = false;
         coupling.rollback_lookup = false;
         let desired = BfdRuntimeConfig {
@@ -1116,6 +1151,17 @@ impl PeerManager {
             } else {
                 c.disabled.remove(&peer)
             };
+            // Re-enabling starts a fresh session identity so a prior disable's
+            // AdminDown (or stale Up) is filtered out and superseded by the new
+            // reconcile ack instead of holding or releasing the re-enabled peer.
+            if !disabled && changed {
+                let params = c
+                    .configured
+                    .get_mut(&peer)
+                    .expect("configured membership checked above");
+                params.revision = c.next_revision;
+                c.next_revision = c.next_revision.saturating_add(1);
+            }
             // Actual admin transitions must reach the actor immediately, even
             // during registration. Outside that operation an unchanged enable
             // still needs a fresh reconcile ack to release a new strict hold.
@@ -1146,9 +1192,11 @@ impl PeerManager {
     /// enabled: true for any strict BFD peer. A strict peer is always added
     /// pre-held; the actor's reconcile **ack** (or a fresh transition) releases
     /// it once BFD permits BGP (Up, or remote `AdminDown` per RFC 5882 §4.1).
-    /// `PeerManager` never trusts a cached BFD state for this decision, which is
-    /// what keeps a strict re-enable from leaking BGP across a coalesced
-    /// disable→enable (and never deadlocks: the ack always re-confirms).
+    /// `PeerManager` never trusts a cached BFD state for this decision: a real
+    /// disable→enable bumps the revision so BFD restarts for a fresh handshake,
+    /// while an unchanged enable, startup registration, or crash replacement
+    /// never deadlocks because the reconcile ack re-confirms an already-Up
+    /// session.
     pub(super) fn bfd_should_withhold(&self, peer: &IpAddr) -> bool {
         self.is_strict_bfd_peer(peer)
     }
@@ -1408,20 +1456,26 @@ impl PeerManager {
     }
 
     /// Whether a queued change is one a generation's policy walk serves: a
-    /// genuine Down of an accepted member whose enabled peer is not held
-    /// yet, is held with a `Start` still to deliver, or holds only an
-    /// initial hold, which the generation's abort could release. The full
-    /// handler would stop BGP for exactly these.
+    /// genuine Down of an accepted, pre-generation-enabled member whose enabled
+    /// peer is not held yet, is held with a `Start` still to deliver, or holds
+    /// only an initial hold, which the generation's abort could release. A peer
+    /// in `coupling.disabled` (frozen across the generation) had its BFD
+    /// session drained before the generation started, so any queued change at
+    /// the pre-generation revision belongs to that drain rather than a peer
+    /// re-enabled inside the generation. The full handler would stop BGP for
+    /// exactly these.
     fn bfd_down_served_in_generation(&self, change: &BfdStateChange) -> bool {
         self.bfd_coupling.as_ref().is_some_and(|coupling| {
-            coupling.configured.get(&change.peer).is_some_and(|params| {
-                params.revision == change.revision && change.is_genuine_down(params.strict)
-            }) && (!coupling.held_down.contains(&change.peer)
-                || coupling.initially_withheld.contains(&change.peer)
-                || coupling
-                    .retries
-                    .get(&change.peer)
-                    .is_some_and(|retry| retry.start))
+            !coupling.disabled.contains(&change.peer)
+                && coupling.configured.get(&change.peer).is_some_and(|params| {
+                    params.revision == change.revision && change.is_genuine_down(params.strict)
+                })
+                && (!coupling.held_down.contains(&change.peer)
+                    || coupling.initially_withheld.contains(&change.peer)
+                    || coupling
+                        .retries
+                        .get(&change.peer)
+                        .is_some_and(|retry| retry.start))
         }) && self
             .unique_peer_key_for_address(change.peer)
             .and_then(|key| self.peers.get(&key))
@@ -1600,8 +1654,10 @@ impl PeerManager {
         // AdminDown. Release any withhold/hold and (re)start the session; leave
         // an already-established (unheld) one alone. This applies equally to a
         // real transition and to a reconcile ack — an ack that finds BFD
-        // permitting BGP is exactly how a coalesced disable→re-enable releases a
-        // strict withhold.
+        // permitting BGP releases a strict withhold when the BFD session stayed
+        // Up with no new edge (startup registration, repeated enable, or
+        // session-task crash replacement); a real disable→re-enable advances
+        // the revision and restarts BFD for a fresh handshake.
         if change.permits_bgp() {
             if let Err(error) = self.release_bgp_bfd_hold(peer) {
                 warn!(%peer, %error, "BFD permits BGP: failed to (re)start session");
