@@ -80,7 +80,7 @@ How to read the rows:
 
   Slow-peer isolation is decided at run time, not by the classifier: with
   `slow_peer_isolation` set, a group member flagged slow is taken out of
-  its group and kept private until the flag clears (`no_policy_group_key`
+  its group and kept private until the flag clears (`group_key_without_chain_id`
   in [`membership.rs`](../../crates/rib/src/manager/update_groups/membership.rs)).
   All of these read the kept-private row.
 - **Group member holding a private family** is a different case: a session
@@ -309,7 +309,7 @@ flowchart TD
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
     F --> N["Eligible single-best unicast: paced turns. Other shapes: in the replay turn"]
-    N --> T["Replay group table, one turn"]
+    N --> T["Replay group table: paged at 10,000+ routes for single-best or policy-free per-client-best members, otherwise one turn"]
     T --> X["End-of-RIB per family"]
     V --> X
 ```
@@ -456,11 +456,13 @@ holds under [Restart](#restart)).
   group replay, held the actor for 231–246 ms (fix arm; base 211–227 ms)
   at 700 route-server peers and 400,400 IPv4 prefixes
   ([receipt](../perf/route-refresh-readiness-2026-10.md)).
-- Measured for the plain shape: after a paced build, the initial table
-  of one IPv4 session with no policy was one turn of 1.33–1.38 s at one
-  million routes and 410–432 ms at 400,000
+- Measured for the plain shape: at the receipt's commit, before the paged
+  replay, the initial table of one IPv4 session with no policy was one
+  poll of 1.33–1.38 s at 1,000,000 routes (candidate; ABBA means
+  1,356.233 ms candidate, 1,418.116 ms parent) and ABBA means of
+  420.284 ms (candidate) and 449.802 ms (parent) at 400,000 routes
   ([receipt](../perf/first-group-build-registration-2026-11.md),
-  in-process harness).
+  in-process harness). The paged replay for this shape is not timed.
 - Paged replay: a member of a single-best group, or of a per-client-best
   group with no export policy, joining a table of at least 10,000 routes
   receives it in pages of about 1,024 keys, with other peers' updates

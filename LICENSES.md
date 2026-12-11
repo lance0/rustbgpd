@@ -16,8 +16,8 @@ integration source.
 
 ## CDLA-Permissive-2.0 root certificate data
 
-The `webpki-roots` and `webpki-root-certs` dependencies provide Mozilla root
-certificate data under the following agreement.
+The `webpki-root-certs` dependency (pulled in transitively) provides Mozilla
+root certificate data under the following agreement.
 
 # Community Data License Agreement - Permissive - Version 2.0
 

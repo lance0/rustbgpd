@@ -35,7 +35,7 @@ configuration that passes `rustbgpd --check --strict` (the
 
 | Action 1 element | rustbgpd implementation | Verify with |
 |------------------|-------------------------|-------------|
-| RPKI-based filtering (validated cache) | [`[rpki]`](../reference/configuration.md#rpki) RTR client + a one-statement deny policy; `maxLength` is enforced in the Invalid determination (RFC 6811) | `rbgp policy explain`, looking-glass filtered view |
+| RPKI-based filtering (validated cache) | [`[rpki]`](../reference/configuration.md#rpki) RTR client + a one-statement deny policy; `maxLength` is enforced in the Invalid determination (RFC 6811) | `rbgp policy explain` (requires `[policy.explain] enabled = true`), looking-glass filtered view |
 | IRR-based filtering (AS-SET resolution) | Per-member prefix/origin sets rendered from arouteserver's resolved IRR data ([IXP filter pipeline](ixp-filter-pipeline.md)) | render receipt + looking-glass filtered view |
 | Bogon / martian hygiene | Shared hygiene chain: special-purpose prefix rejection, ASPA-invalid reject (AS_SET announcements are treated as withdrawn at decode, RFC 9774) ([`examples/route-server/hygiene.rpol`](../../examples/route-server/hygiene.rpol)); the rendered `rs-hygiene.rpol` adds transit-free and path-length caps | `rbgp rib received <member> --rejected` |
 | Filtering per published policy, fail-closed | RFC 8212 posture (`ebgp_requires_policy`), fail-stale rendering, parse-then-swap reload | `rustbgpd --check --strict`, `rbgp policy` surfaces |
@@ -174,7 +174,12 @@ Action 1 filtering is only credible if members can see it working:
   known in advance.
 - **`rbgp policy explain`**: replays a specific prefix through the
   import ladder and names the statement that rejected it — the
-  support-ticket workflow is in [explain.md](../how-to/explain.md).
+  support-ticket workflow is in [explain.md](../how-to/explain.md). The
+  import direction needs `[policy.explain] enabled = true` on the daemon
+  (opt-in; the MANRS example leaves it off, and without it the query
+  answers `cache_disabled`). Enable it, reload, and let the member
+  session re-establish. `rbgp rib received <member> --rejected` needs no
+  switch.
 
 ## Copyable example
 

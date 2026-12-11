@@ -239,7 +239,7 @@ workspace (`[package] rustbgpd` alongside `[workspace]`) with no
 `[[bench]]` target, `fib_projection`, is `bench-internals`-gated, which
 leaves the auto-discovered `src/lib.rs` libtest harness as the one thing that
 runs — and it declares no benchmarks. `cargo bench` at the root therefore
-measures nothing. `cargo bench --workspace` is not a substitute either: eight
+measures nothing. `cargo bench --workspace` is not a substitute either: seven
 targets are standalone CLIs rather than criterion harnesses and reject
 criterion's flags.
 

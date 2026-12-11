@@ -417,7 +417,11 @@ static link-local address of the new configuration until the reload has
 applied. A config transaction
 checks them when it plans and again when it stages the snapshot.
 `AddNeighbor` checks them before it changes the running configuration and
-returns `FAILED_PRECONDITION`.
+returns `FAILED_PRECONDITION`. `AddNeighbor` also returns `FAILED_PRECONDITION`
+naming the covering range when the address falls in a `[[dynamic_neighbors]]`
+range whose peer group applies `md5_password` or `ttl_security` on the
+startup-pinned BGP listener; add such neighbors through the config file and
+SIGHUP instead.
 
 `[global.unnumbered]` stays restart-required (see `[global]`).
 
@@ -861,6 +865,9 @@ load) or rejects the reload and keeps running on the previous config
 | `link_local_next_hop` requires an interface-bound link-local neighbor | Effective `link_local_next_hop = true` on a numbered neighbor, or on a peer group used by `[[dynamic_neighbors]]` | Capability 77 needs the interface scope that only an interface-bound IPv6 link-local session has. |
 | `role` requires eBGP | `[[neighbors]] role = "..."` on an iBGP session (`remote_asn == global.asn`) | RFC 9234 §4 scopes Roles to eBGP. |
 | `tcp_ao` mandatory fields | Missing `key`, `send_id`, `recv_id`, or `algorithm` | TCP-AO MKT is incomplete. |
+| IPv4-mapped IPv6 neighbor or dynamic prefix | `[[neighbors]] address` is IPv4-mapped IPv6, or `[[dynamic_neighbors]] prefix` effective network is IPv4-mapped IPv6 (length >= 96) | The IPv6 listener is `V6ONLY` and range matching is family-exact; write the IPv4 form instead. |
+| Host-length dynamic range equal to a static neighbor | `/32` or `/128` `[[dynamic_neighbors]] prefix` equals a static `[[neighbors]] address` | The range can never accept that address, and with MD5 its kernel key would shadow the neighbor's; remove the range or widen its prefix. |
+| Authenticated dynamic range intersecting `fe80::/10` with interface-only neighbors | `[[dynamic_neighbors]]` with `tcp_ao` or peer-group `md5_password` intersects `fe80::/10` while any interface-only neighbor is configured | Interface-only sessions arrive unsigned on `fe80::/10`, so their inbound SYNs would be dropped without a log; move the range off link-local. |
 | `bfd.profile` references unknown profile | The `[[bfd_profiles]]` entry referenced by `[[neighbors]] bfd.profile` doesn't exist | |
 | iBGP-only fields on eBGP (or vice versa) | `route_reflector_client = true` on eBGP, etc. | |
 | Cross-section reference integrity | `peer_group` references a missing `[peer_groups.<name>]` entry, `import_policy_chain` names a policy that no `[policy.definitions.<name>]` or loaded `.rpol` file defines, etc. | |

@@ -93,6 +93,7 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 - M53d: two interface-only neighbors that learn one EUI-64 link-local
   address on parallel links to the same FRR router.
 - M51: ADR-0067 single-hop BFD + RFC 5882 coupling against FRR `bfdd`.
+- M51b: single-hop BFD for dynamic-range sessions against FRR `bfdd`.
 - M108: RFC 5883 multihop BFD + RFC 5882 coupling against FRR `bfdd` over
   routed /32 loopbacks.
 - M43: TCP-AO dynamic `/24` queued-child reconciliation plus full live

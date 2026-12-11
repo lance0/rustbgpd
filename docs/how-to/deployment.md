@@ -350,7 +350,7 @@ that program the kernel (see below). `/etc/rustbgpd` is packaged as
 other write) because the commit-confirmed v3 journal requires a private
 daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
 it also lets config-mutating RPCs (`rbgp neighbor add`, `rbgp config
-apply --confirm`, gNMI `Set`) stage and atomically rename `config.toml`
+apply --confirm-id <ID>`, gNMI `Set`) stage and atomically rename `config.toml`
 out of the box without manual `chown`. The packaged skeleton
 `/etc/rustbgpd/config.toml` starts as `0640 root:rustbgpd`
 (`config|noreplace`); once the daemon persists a mutation, the atomic
