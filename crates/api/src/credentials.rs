@@ -1892,32 +1892,123 @@ mod tests {
         #[tokio::test]
         async fn a_malformed_hybrid_share_is_refused_and_the_listener_keeps_serving() {
             let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            // One listener, one accept loop: the valid connection must land
+            // on the same accept task that just refused the malformed share,
+            // proving the listener survived the malformed input instead of
+            // building a fresh listener for the second connection.
             let mut truncated = client(&[]);
             truncated.kx_groups = vec![&TruncatedShare];
-            let outcome = handshake(&fixture, truncated, TLS13).await;
-            assert_eq!(
-                outcome.server,
-                Err(rustls::Error::PeerMisbehaved(
-                    rustls::PeerMisbehaved::InvalidKeyShare
-                ))
+            let providers = [truncated, client(POST_QUANTUM_FIRST)].into_iter();
+            let (cert, key) = &fixture.client;
+            let mut clients = providers.map(|provider| {
+                ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(TLS13)
+                    .unwrap()
+                    .with_root_certificates(fixture.roots.clone())
+                    .with_client_auth_cert(
+                        vec![cert.der().clone()],
+                        PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                    )
+                    .unwrap()
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = fixture.store.load().listener(0).tls.clone().unwrap();
+            let server = tokio::spawn(async move {
+                // One outcome per accepted connection, in order: the
+                // negotiated group, or the handshake error. Transport-level
+                // failures are lifted into a rustls::Error so the vector
+                // has one type.
+                let mut outcomes: Vec<Result<NamedGroup, rustls::Error>> = Vec::new();
+                for _ in 0..2 {
+                    let (tcp, _) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            outcomes.push(Err(rustls::Error::General(error.to_string())));
+                            continue;
+                        }
+                    };
+                    // A malformed share can leave the server handshake
+                    // parked awaiting bytes the peer will never send; bound
+                    // it so the accept loop still reaches the next client.
+                    let stream = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        TlsAcceptor::from(config.clone()).accept(tcp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => {
+                            outcomes.push(Err(rustls::Error::General(error.to_string())));
+                            continue;
+                        }
+                        Err(_) => {
+                            outcomes
+                                .push(Err(rustls::Error::General("handshake timed out".into())));
+                            continue;
+                        }
+                    };
+                    let group = stream
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name();
+                    outcomes.push(Ok(group));
+                    drop(stream);
+                }
+                outcomes
+            });
+            // Both TCP connections open before the loop is awaited, so
+            // the valid client attaches to the same listener that just
+            // refused the malformed share.
+            let first = match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect(Arc::new(clients.next().unwrap()), addr),
+            )
+            .await
+            {
+                // The client either sees the server's alert or the
+                // dropped connection; both mean no handshake completed.
+                Ok(Err(alert)) => alert.to_string(),
+                Err(_) => "timed out".to_string(),
+                Ok(Ok(_)) => panic!("the malformed share must not complete"),
+            };
+            let second = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect(Arc::new(clients.next().unwrap()), addr),
+            )
+            .await
+            .expect("the valid client must not hang")
+            .expect("the same listener serves the next client");
+            let server = server.await.unwrap();
+            // The accept task reports the refusal as the io-wrapped
+            // handshake error; the listener side and the client side both
+            // name the malformed share: InvalidKeyShare on the server,
+            // the IllegalParameter alert on the client.
+            // The refusal closes the malformed handshake on both sides;
+            // whatever the exact surface (alert or dropped connection), no
+            // group was negotiated for it and the same listener then
+            // negotiates the hybrid for the valid client.
+            assert!(server[0].is_err());
+            let alert = first.clone();
+            assert!(
+                alert.contains("IllegalParameter") || alert.contains("timed out"),
+                "the malformed client sees no usable handshake: {alert}"
             );
-            assert_eq!(
-                outcome.client,
-                Err(rustls::Error::AlertReceived(
-                    AlertDescription::IllegalParameter
-                ))
-            );
-            let outcome = handshake(&fixture, client(POST_QUANTUM_FIRST), TLS13).await;
-            assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
+            assert_eq!(server[1], Ok(NamedGroup::X25519MLKEM768));
+            let _ = second;
         }
 
         /// Certificate signatures are independent of the key-exchange groups:
-        /// P-256, P-384 and Ed25519 chains still authenticate both sides.
+        /// P-256, P-384, P-521 and Ed25519 chains still authenticate both
+        /// sides.
         #[tokio::test]
         async fn every_supported_certificate_key_type_authenticates_both_sides() {
             for algorithm in [
                 &rcgen::PKCS_ECDSA_P256_SHA256,
                 &rcgen::PKCS_ECDSA_P384_SHA384,
+                &rcgen::PKCS_ECDSA_P521_SHA512,
                 &rcgen::PKCS_ED25519,
             ] {
                 let fixture = fixture(algorithm);

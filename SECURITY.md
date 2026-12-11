@@ -235,7 +235,7 @@ Integrators documenting rustbgpd's upstream open-source handling can point at:
 - **gRPC:** Unix domain socket by default (local-only). TCP listeners
   are opt-in via config. Per-listener bearer-token authentication is
   available via `token_file`. Native mTLS terminates in-process on TCP
-  listeners via tonic + rustls/ring, TLS 1.3 only with the X25519MLKEM768
+  listeners via tonic + rustls with the aws-lc-rs provider, TLS 1.3 only with the X25519MLKEM768
   hybrid key exchange preferred — configure `tls_cert_file`,
   `tls_key_file`, and `tls_client_ca_file` together on
   `[global.telemetry.grpc_tcp]` (partial config is rejected at config

@@ -118,9 +118,9 @@ Preferred posture:
     `key_exchange_group` of each accepted connection, so a log search shows
     which clients still use P-384.
 - The key-exchange groups do not restrict certificate key types. Server and
-  client certificates may use ECDSA P-256, ECDSA P-384, Ed25519, or RSA from
-  2048 to 8192 bits. For new certificates use ECDSA P-384 or RSA with at
-  least 3072 bits. P-521 certificates are not supported.
+  client certificates may use ECDSA P-256, ECDSA P-384, ECDSA P-521,
+  Ed25519, or RSA from 2048 to 8192 bits. For new certificates use ECDSA
+  P-384 or RSA with at least 3072 bits.
 - Signatures, certificate verification, both key-exchange groups and the
   cipher suites come from rustls with its aws-lc-rs provider, the default
   rustls crypto stack: one BoringSSL-derived C and assembly codebase for the

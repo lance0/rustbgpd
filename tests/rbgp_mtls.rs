@@ -144,53 +144,29 @@ remote_asn = 65002
     // rbgp and the listener prefer the same post-quantum hybrid group:
     // every certificate event this test's connections produced carries the
     // hybrid group, and none carries the classical fallback. The daemon
-    // logs JSON in this test, but the event filter and the field check
-    // accept the logfmt spelling too, so the assertion does not depend on
-    // the configured log format.
+    // runs log_format = "json" here, so the events are the JSON spelling;
+    // the text format quotes both fields differently and is out of scope
+    // for this assertion.
     let logs = fs::read_to_string(&log).unwrap();
-    let certificate_events: Vec<&str> = logs
+    let groups: Vec<Option<String>> = logs
         .lines()
-        .filter(|line| {
-            line.contains(r#""event":"grpc_tls_client_certificate""#)
-                || line.contains("event=grpc_tls_client_certificate")
+        .filter(|line| line.contains(r#""event":"grpc_tls_client_certificate""#))
+        .map(|line| {
+            line.split(r#""key_exchange_group":""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .map(str::to_string)
         })
         .collect();
     assert!(
-        !certificate_events.is_empty(),
+        !groups.is_empty(),
         "no grpc_tls_client_certificate events: {logs}"
     );
-    let group_of = |line: &str| {
-        if let Some(value) = line
-            .split(r#""key_exchange_group":""#)
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-        {
-            return Some(value.to_string());
-        }
-        if let Some(value) = line
-            .split("key_exchange_group=")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
-        {
-            return Some(value.trim().to_string());
-        }
-        None
-    };
-    let groups: Vec<Option<String>> = certificate_events
-        .iter()
-        .map(|line| group_of(line))
-        .collect();
     assert!(
         groups
             .iter()
-            .any(|group| group.as_deref() == Some("X25519MLKEM768")),
-        "{certificate_events:?}"
-    );
-    assert!(
-        groups
-            .iter()
-            .all(|group| group.as_deref() != Some("secp384r1")),
-        "{certificate_events:?}"
+            .all(|group| group.as_deref() == Some("X25519MLKEM768")),
+        "{groups:?}"
     );
     let token = dir.join("bearer.token");
     fs::write(&token, "private-fixture-token\n").unwrap();
