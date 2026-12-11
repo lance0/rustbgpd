@@ -533,6 +533,9 @@ struct SighupMutationProgress<'a> {
     completion: SighupCompletion,
     deletions: Vec<policy_admin::CatalogDeletion>,
     trace: Option<SighupReloadTraceHandle>,
+    /// Prior listener inbound inventory once this reload replaced it on the
+    /// live listener; a later failing step restores it before settling.
+    listener_prior: Option<(TcpAoListenerHandle, config::ListenerInboundInventory)>,
 }
 
 impl<'a> SighupMutationProgress<'a> {
@@ -543,6 +546,7 @@ impl<'a> SighupMutationProgress<'a> {
             completion: SighupCompletion::Complete,
             deletions: Vec::new(),
             trace: None,
+            listener_prior: None,
         };
         if accepted_effect && let Some(operation) = operation {
             operation.mark_sighup_accepted_effect();
@@ -781,7 +785,7 @@ fn preflight_dispatch_failure(bucket: &'static str, error: ReloadStepError) -> S
     SighupReloadOutcome::CleanNoEffect(sighup_error(bucket, String::new(), error))
 }
 
-fn tcp_ao_awaiting_peer_outcome(
+async fn tcp_ao_awaiting_peer_outcome(
     progress: &SighupMutationProgress<'_>,
     mut runtime: Config,
     desired: &Arc<AcceptedConfigSnapshot>,
@@ -805,6 +809,7 @@ fn tcp_ao_awaiting_peer_outcome(
                     error: awaiting_error,
                 },
             )
+            .await
         }
         ReloadDispatch::AcknowledgementLost => fenced_reload_failure(
             progress,
@@ -1401,6 +1406,26 @@ async fn catalog_step(
     catalog_outcome(progress, dispatch, |outcome| (outcome, ()))
 }
 
+/// Apply one group definition on the sequential route. The reload has
+/// already converged the listener inventory, so the peer manager must not
+/// apply the RPC restart-required guard for `md5_password` / `ttl_security`.
+async fn sequential_group_step(
+    peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
+    progress: &mut SighupMutationProgress<'_>,
+    name: &str,
+    definition: rustbgpd_api::peer_types::PeerGroupDefinition,
+) -> Result<(), OwnedStepFailure> {
+    let dispatch = dispatch_actor_mutation_step(peer_mgr_tx, progress, |reply| {
+        PeerManagerCommand::SequentialSetPeerGroup {
+            name: name.to_string(),
+            definition: Box::new(definition),
+            reply,
+        }
+    })
+    .await;
+    catalog_outcome(progress, dispatch, |outcome| (outcome, ()))
+}
+
 async fn sequential_delete_step(
     tx: Option<&mpsc::Sender<InternalCommand>>,
     progress: &mut SighupMutationProgress<'_>,
@@ -1479,7 +1504,7 @@ fn catalog_outcome<T, V>(
     }
 }
 
-fn owned_step_failure(
+async fn owned_step_failure(
     progress: &SighupMutationProgress<'_>,
     working_config: Config,
     desired: &Arc<AcceptedConfigSnapshot>,
@@ -1488,16 +1513,19 @@ fn owned_step_failure(
     failure: OwnedStepFailure,
 ) -> SighupReloadOutcome {
     match failure {
-        OwnedStepFailure::Partial(error) => acknowledge_partial(
-            progress,
-            working_config,
-            desired,
-            ReloadStepFailure {
-                bucket,
-                target,
-                error,
-            },
-        ),
+        OwnedStepFailure::Partial(error) => {
+            acknowledge_partial(
+                progress,
+                working_config,
+                desired,
+                ReloadStepFailure {
+                    bucket,
+                    target,
+                    error,
+                },
+            )
+            .await
+        }
         OwnedStepFailure::Fenced { error, reason } => {
             fenced_reload_failure(progress, bucket, error, reason)
         }
@@ -2343,10 +2371,45 @@ pub(crate) async fn reload_config_with_tcp_ao(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "the recorded reload threads the caller's live handles without a new context struct"
+)]
+pub(crate) async fn reload_config_with_tcp_ao_recorded(
+    plan: SighupReloadPlan,
+    live_grpc_tcp: Option<&config::GrpcTcpListenerConfig>,
+    live_grpc_uds: Option<&config::GrpcUdsListenerConfig>,
+    peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
+    peer_mgr_internal_tx: Option<&mpsc::Sender<InternalCommand>>,
+    rib_tx: Option<&mpsc::Sender<rustbgpd_rib::RibUpdate>>,
+    fib_cmd_tx: Option<&mpsc::Sender<FibRuntimeCommand>>,
+    evpn_runtime_apply: Option<&EvpnRuntimeReloadApply>,
+    tcp_ao_listener: Option<&TcpAoListenerHandle>,
+    operation: Option<&OwnedRuntimeConfigOperation>,
+    trace: Option<SighupReloadTraceHandle>,
+) -> SighupReloadOutcome {
+    // The settle path awaits a listener restore, which makes the whole reload
+    // future large; keep it boxed so every caller's stack frame stays small.
+    Box::pin(reload_config_with_tcp_ao_recorded_inner(
+        plan,
+        live_grpc_tcp,
+        live_grpc_uds,
+        peer_mgr_tx,
+        peer_mgr_internal_tx,
+        rib_tx,
+        fib_cmd_tx,
+        evpn_runtime_apply,
+        tcp_ao_listener,
+        operation,
+        trace,
+    ))
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "the recorded reload keeps the existing ordered executor and its optional receipt together"
 )]
-pub(crate) async fn reload_config_with_tcp_ao_recorded(
+async fn reload_config_with_tcp_ao_recorded_inner(
     plan: SighupReloadPlan,
     live_grpc_tcp: Option<&config::GrpcTcpListenerConfig>,
     live_grpc_uds: Option<&config::GrpcUdsListenerConfig>,
@@ -3218,7 +3281,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     desired_config.file_path.as_ref(),
                     error,
                     marker,
-                );
+                )
+                .await;
             }
             if let Err(marker_error) = listener_step(
                 listener
@@ -3296,7 +3360,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
     // multi-generation rotation to preserve. The listener is updated before
     // sessions reconcile so a bounced peer's inbound reconnect already meets
     // the new inventory.
-    if let (Some(listener), Some((desired_inventory, _))) = (tcp_ao_listener, listener_replacement)
+    if let (Some(listener), Some((desired_inventory, prior_inventory))) =
+        (tcp_ao_listener, listener_replacement)
     {
         {
             let (md5_keys, ttl_security) = desired_inventory;
@@ -3319,6 +3384,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                 return fenced_reload_failure(&progress, "listener_auth.apply", error, reason);
             }
             progress.record_applied("listener_auth.apply", "[neighbors]");
+            progress.listener_prior = Some((listener.clone(), prior_inventory.clone()));
             info!("listener inbound MD5/GTSM inventory replaced");
         }
     }
@@ -3525,7 +3591,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     target: String::new(),
                     error,
                 },
-            );
+            )
+            .await;
         }
 
         let activation = dispatch_rib_mutation_step(rib_tx, &progress, |reply| {
@@ -3555,7 +3622,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     target: String::new(),
                     error,
                 },
-            );
+            )
+            .await;
         }
         copy_outbound_prefix_limit_fields(&mut working_config, &new_config);
     }
@@ -3650,7 +3718,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         target: "[policy.explain]".to_string(),
                         error: ReloadStepError::NotAccepted(error),
                     },
-                );
+                )
+                .await;
             }
             ReloadDispatch::AcknowledgementLost => {
                 return acknowledge_partial(
@@ -3662,7 +3731,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         target: "[policy.explain]".to_string(),
                         error: ReloadStepError::AcknowledgementLost,
                     },
-                );
+                )
+                .await;
             }
         }
     }
@@ -3727,7 +3797,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     "policy.rpol.sync",
                     "[policy] rpol_files".to_string(),
                     failure,
-                );
+                )
+                .await;
             }
         }
     }
@@ -3774,7 +3845,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         target: "[policy.datasets]".to_string(),
                         error: ReloadStepError::NotAccepted(error),
                     },
-                );
+                )
+                .await;
             }
             ReloadDispatch::Replied(Err(error)) => {
                 return acknowledge_partial(
@@ -3786,7 +3858,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         target: "[policy.datasets]".to_string(),
                         error: ReloadStepError::Rejected(error),
                     },
-                );
+                )
+                .await;
             }
             ReloadDispatch::AcknowledgementLost => {
                 progress.mark_accepted_effect();
@@ -3799,7 +3872,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         target: "[policy.datasets]".to_string(),
                         error: ReloadStepError::AcknowledgementLost,
                     },
-                );
+                )
+                .await;
             }
         }
     }
@@ -3831,7 +3905,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         "internal: neighbor_set {name:?} present in diff but not resolvable from new config"
                     ).into(),
                 },
-            );
+            ).await;
         };
         let event = ConfigEvent::SetNeighborSet {
             name: name.clone(),
@@ -3862,7 +3936,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 "applied at peer manager but local snapshot rejected the event: {error}"
                             ).into(),
                         },
-                    );
+                    ).await;
                 }
                 info!(name = %name, %bucket, "reload: neighbor_set applied");
             }
@@ -3874,7 +3948,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     bucket,
                     name.clone(),
                     failure,
-                );
+                )
+                .await;
             }
         }
     }
@@ -3902,7 +3977,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         "internal: policy {name:?} present in diff but not resolvable from new config"
                     ).into(),
                 },
-            );
+            ).await;
         };
         let event = ConfigEvent::SetPolicy {
             name: name.clone(),
@@ -3933,7 +4008,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 "applied at peer manager but local snapshot rejected the event: {error}"
                             ).into(),
                         },
-                    );
+                    ).await;
                 }
                 info!(name = %name, %bucket, "reload: policy applied");
             }
@@ -3945,7 +4020,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     bucket,
                     name.clone(),
                     failure,
-                );
+                )
+                .await;
             }
         }
     }
@@ -3973,23 +4049,14 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                         "internal: peer_group {name:?} present in diff but not resolvable from new config"
                     ).into(),
                 },
-            );
+            ).await;
         };
         let event = ConfigEvent::SetPeerGroup {
             name: name.clone(),
             definition: definition.clone(),
             ack: None,
         };
-        match catalog_step(
-            peer_mgr_tx,
-            &mut progress,
-            OwnedCatalogMutation::SetPeerGroup {
-                name: name.clone(),
-                definition: Box::new(definition),
-            },
-        )
-        .await
-        {
+        match sequential_group_step(peer_mgr_tx, &mut progress, name, definition).await {
             Ok(()) => {
                 progress.record_applied(bucket, name.clone());
                 if let Err(error) = apply_config_event(&mut working_config, &event) {
@@ -4004,7 +4071,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 "applied at peer manager but local snapshot rejected the event: {error}"
                             ).into(),
                         },
-                    );
+                    ).await;
                 }
                 info!(name = %name, %bucket, "reload: peer_group applied");
             }
@@ -4016,7 +4083,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     bucket,
                     name.clone(),
                     failure,
-                );
+                )
+                .await;
             }
         }
     }
@@ -4065,7 +4133,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 "applied at peer manager but local snapshot rejected the event: {error}"
                             ).into(),
                         },
-                    );
+                    ).await;
                 }
                 info!("reload: global import_chain applied");
             }
@@ -4077,7 +4145,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     "global_chain.import",
                     String::new(),
                     failure,
-                );
+                )
+                .await;
             }
         }
     }
@@ -4123,7 +4192,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 "applied at peer manager but local snapshot rejected the event: {error}"
                             ).into(),
                         },
-                    );
+                    ).await;
                 }
                 info!("reload: global export_chain applied");
             }
@@ -4135,7 +4204,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     "global_chain.export",
                     String::new(),
                     failure,
-                );
+                )
+                .await;
             }
         }
     }
@@ -4208,7 +4278,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                             target: "changed neighbor resolution".to_string(),
                             error: ReloadStepError::Rejected(e.to_string()),
                         },
-                    );
+                    )
+                    .await;
                 }
             };
         let peer_map: std::collections::HashMap<(String, Option<String>), _> = peer_configs
@@ -4250,7 +4321,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     "neighbors.hot_update",
                     neighbor_trace_target(n),
                     failure,
-                );
+                )
+                .await;
             }
             progress.record_applied("neighbors.hot_update", neighbor_trace_target(n));
             if let Some(entry) = working_config
@@ -4279,7 +4351,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                             target: String::new(),
                             error: ReloadStepError::NotAccepted(error.to_string()),
                         },
-                    );
+                    )
+                    .await;
                 }
             };
             progress.begin_mutation();
@@ -4370,7 +4443,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 target: failure.peer.to_string(),
                                 error: ReloadStepError::Rejected(failure.error.clone()),
                             },
-                        );
+                        )
+                        .await;
                     }
                 }
                 Err(_) => {
@@ -4405,7 +4479,9 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
             &desired_snapshot,
             HONOR_GRACEFUL_SHUTDOWN_BUCKET,
             dispatch,
-        ) {
+        )
+        .await
+        {
             Ok(config) => config,
             Err(outcome) => return *outcome,
         };
@@ -4435,7 +4511,9 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
             &desired_snapshot,
             HONOR_BLACKHOLE_BUCKET,
             dispatch,
-        ) {
+        )
+        .await
+        {
             Ok(config) => config,
             Err(outcome) => return *outcome,
         };
@@ -4466,7 +4544,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 target: "[[fib_tables]]".to_string(),
                                 error: ReloadStepError::NotAccepted(error.to_string()),
                             },
-                        );
+                        )
+                        .await;
                     }
                 };
                 progress.begin_mutation();
@@ -4497,7 +4576,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                         target: "[[fib_tables]]".to_string(),
                                         error: ReloadStepError::NotAccepted(error),
                                     },
-                                );
+                                )
+                                .await;
                             }
                             ReloadDispatch::AcknowledgementLost => {
                                 return acknowledge_partial(
@@ -4509,7 +4589,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                         target: "[[fib_tables]]".to_string(),
                                         error: ReloadStepError::AcknowledgementLost,
                                     },
-                                );
+                                )
+                                .await;
                             }
                         }
                     }
@@ -4523,7 +4604,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                                 target: "[[fib_tables]]".to_string(),
                                 error: ReloadStepError::Rejected(error),
                             },
-                        );
+                        )
+                        .await;
                     }
                     Ok(OwnedFibReplaceOutcome::CompensationAmbiguous(error)) => {
                         return fenced_reload_failure(
@@ -4591,7 +4673,8 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
                     bucket,
                     name.clone(),
                     failure,
-                );
+                )
+                .await;
             }
             progress.record_applied(bucket, name.clone());
             info!(name = %name, bucket, "reload: catalog item removed");
@@ -4974,7 +5057,8 @@ async fn reload_generation_route(
                         target: String::new(),
                         error,
                     },
-                );
+                )
+                .await;
             }
             if listener_trim_needed {
                 progress.record_applied("listener_auth.withdraw", "[neighbors]");
@@ -5026,7 +5110,7 @@ async fn reload_generation_route(
 /// partial reply still advances the runtime view (the caller does that on
 /// `Ok`) and names each such peer in the known-partial receipt. The reload
 /// continues: the fan-out is best-effort by contract.
-fn settle_honor_step(
+async fn settle_honor_step(
     progress: &mut SighupMutationProgress<'_>,
     working_config: Config,
     desired_snapshot: &Arc<AcceptedConfigSnapshot>,
@@ -5068,16 +5152,19 @@ fn settle_honor_step(
             ReloadStepError::AcknowledgementLost,
             RuntimeConfigFenceReason::AcknowledgementLost,
         ))),
-        ReloadDispatch::NotAccepted(error) => Err(Box::new(acknowledge_partial(
-            progress,
-            working_config,
-            desired_snapshot,
-            ReloadStepFailure {
-                bucket,
-                target: "[global]".to_string(),
-                error: ReloadStepError::NotAccepted(error),
-            },
-        ))),
+        ReloadDispatch::NotAccepted(error) => Err(Box::new(
+            acknowledge_partial(
+                progress,
+                working_config,
+                desired_snapshot,
+                ReloadStepFailure {
+                    bucket,
+                    target: "[global]".to_string(),
+                    error: ReloadStepError::NotAccepted(error),
+                },
+            )
+            .await,
+        )),
     }
 }
 
@@ -5086,12 +5173,52 @@ fn settle_honor_step(
 /// peer-manager snapshot, bridge/persister snapshot, tracing projection, and
 /// dial-out targets before the owner can settle.
 ///
-fn acknowledge_partial(
+async fn acknowledge_partial(
     progress: &SighupMutationProgress<'_>,
     working_config: Config,
     desired_config: &Arc<AcceptedConfigSnapshot>,
     failure: ReloadStepFailure,
 ) -> SighupReloadOutcome {
+    // A step after `listener_auth.apply` failed: the live listener already
+    // carries the candidate inventory while the durable config stays the
+    // prior one. Restore the prior inventory through the same owned
+    // settlement executor as every other step before reporting partial
+    // authority. The commit point of the listener effect is this apply's
+    // acknowledgement; the durable commit point is config publication.
+    if let Some((listener, (md5_keys, ttl_security))) = progress.listener_prior.clone() {
+        match listener_step(
+            listener
+                .replace_inbound_auth(md5_keys, ttl_security, || {})
+                .await,
+        ) {
+            Ok(()) => {
+                if let Some(trace) = &progress.trace {
+                    trace
+                        .lock()
+                        .expect("SIGHUP trace poisoned")
+                        .unapply("listener_auth.apply", "[neighbors]");
+                }
+            }
+            Err(error) => {
+                // A lost reply is an unknown outcome, not a proven failure:
+                // the listener may hold either inventory while the durable
+                // config is still the prior one. Fence rather than claim a
+                // clean rejection.
+                error!(
+                    error = %error,
+                    "listener inbound inventory restore did not settle; fencing"
+                );
+                return fenced_reload_failure(
+                    progress,
+                    "listener_auth.restore",
+                    ReloadStepError::Rejected(format!(
+                        "listener inbound inventory restore: {error}"
+                    )),
+                    RuntimeConfigFenceReason::KnownDivergence,
+                );
+            }
+        }
+    }
     error!(
         bucket = failure.bucket,
         target = %failure.target,
@@ -5125,7 +5252,6 @@ fn acknowledge_partial(
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::large_futures, reason = "T288 keeps authority unboxed")]
 
     use std::fmt::Write as _;
     use std::path::PathBuf;
@@ -8521,6 +8647,9 @@ hold_time = 90
             PeerManagerCommand::SetFibTablesSnapshot { tables, .. } => {
                 format!("SetFibTablesSnapshot({})", tables.len())
             }
+            PeerManagerCommand::SequentialSetPeerGroup { name, .. } => {
+                format!("SequentialSetPeerGroup({name})")
+            }
             PeerManagerCommand::SequentialHonor {
                 setting: SequentialHonor::GracefulShutdown(enabled),
                 ..
@@ -8905,7 +9034,8 @@ hold_time = 90
                 // The sequential route's steps are acknowledged so a
                 // candidate that keeps that route completes.
                 match cmd {
-                    PeerManagerCommand::OwnedCatalogMutation { reply, .. } => {
+                    PeerManagerCommand::OwnedCatalogMutation { reply, .. }
+                    | PeerManagerCommand::SequentialSetPeerGroup { reply, .. } => {
                         let _ = reply.send(OwnedCatalogMutationOutcome::Success);
                     }
                     PeerManagerCommand::ReconcilePeers {
@@ -10168,7 +10298,10 @@ import_policy_chain = ["origin-guard"]
             drive_generation(&initial, &desired, GenerationReply::Applied).await;
         let accepted = outcome.expect("sequential reload succeeds");
         assert!(calls.is_empty(), "auth compound remains sequential");
-        assert!(tags.contains(&"SetPeerGroup(edge)".to_string()), "{tags:?}");
+        assert!(
+            tags.contains(&"SequentialSetPeerGroup(edge)".to_string()),
+            "{tags:?}"
+        );
         let group = &accepted.peer_groups["edge"];
         assert_eq!(group.hold_time, Some(45));
         assert_eq!(group.role, Some(config::BgpRoleConfig::Provider));
@@ -11655,8 +11788,8 @@ tcp_ao = [
         assert_eq!(retry.static_keyrings, plan.static_keyrings);
     }
 
-    #[test]
-    fn tcp_ao_awaiting_peer_acknowledges_baseline_authority_for_identical_retry() {
+    #[tokio::test]
+    async fn tcp_ao_awaiting_peer_acknowledges_baseline_authority_for_identical_retry() {
         let current_toml = baseline_toml().replace(
             "hold_time = 90",
             r#"hold_time = 90
@@ -11692,7 +11825,8 @@ tcp_ao = [
             desired.file_path.as_ref(),
             ReloadStepError::Rejected(detail.clone()),
             ReloadDispatch::Replied(Ok(())),
-        );
+        )
+        .await;
         let SighupReloadOutcome::Acknowledged(authority) = outcome else {
             panic!("acknowledged awaiting-peer marker must not recovery-fence");
         };
@@ -11759,8 +11893,8 @@ tcp_ao = [
         assert_eq!(retry.generation, awaiting.desired);
     }
 
-    #[test]
-    fn tcp_ao_awaiting_peer_marker_uncertainty_still_recovery_fences() {
+    #[tokio::test]
+    async fn tcp_ao_awaiting_peer_marker_uncertainty_still_recovery_fences() {
         let current = Config::load_toml_with_diagnostics(baseline_toml(), "current").unwrap();
         let desired = AcceptedConfigSnapshot::from_config_for_test(current.clone());
         let mut progress = SighupMutationProgress::new(None, false);
@@ -11779,7 +11913,8 @@ tcp_ao = [
             current.file_path.as_ref(),
             awaiting(),
             ReloadDispatch::AcknowledgementLost,
-        );
+        )
+        .await;
         assert!(matches!(
             lost,
             SighupReloadOutcome::RecoveryFenced {
@@ -11799,7 +11934,8 @@ tcp_ao = [
                     current.file_path.as_ref(),
                     awaiting(),
                     marker,
-                ),
+                )
+                .await,
                 SighupReloadOutcome::RecoveryFenced {
                     reason: RuntimeConfigFenceReason::KnownDivergence,
                     ..
@@ -12137,6 +12273,253 @@ tcp_ao = [
             assert!(!trace.applied.contains(&effect));
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The sequential route owns the listener replacement, so its group step
+    /// must not reach the RPC guard that refuses `md5_password` changes.
+    #[tokio::test]
+    async fn reload_sequential_group_md5_change_is_applied() {
+        let initial = baseline_toml()
+            .replace("hold_time = 90", "peer_group = \"edge\"\nhold_time = 90")
+            .replace(
+                "[[neighbors]]",
+                "[peer_groups.edge]\nmd5_password = \"old-secret\"\n\n[[neighbors]]",
+            );
+        let desired = initial.replace(
+            "md5_password = \"old-secret\"",
+            "md5_password = \"new-secret\"",
+        );
+        let current = load_config_from_toml("group-md5-prior", &initial);
+        let candidate = load_config_from_toml("group-md5-desired", &desired);
+        let (peer_tx, mut peer_rx) = mpsc::channel(8);
+        let peer_task = tokio::spawn(async move {
+            let mut tags = Vec::new();
+            while let Some(command) = peer_rx.recv().await {
+                tags.push(cmd_tag(&command));
+                match command {
+                    PeerManagerCommand::SequentialSetPeerGroup { reply, .. } => {
+                        let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                    }
+                    // The RPC guard: a sequential group step must not use it.
+                    PeerManagerCommand::OwnedCatalogMutation { reply, .. } => {
+                        let _ = reply.send(OwnedCatalogMutationOutcome::RejectedNoEffect(
+                            CatalogMutationError::RestartRequired(
+                                "peer group changes md5_password or ttl_security".to_string(),
+                            ),
+                        ));
+                    }
+                    PeerManagerCommand::ReconcilePeers { changed, reply, .. } => {
+                        let effects = changed
+                            .into_iter()
+                            .map(|config| {
+                                PeerReconcileEffect::Replaced(
+                                    rustbgpd_api::peer_types::PeerKey::new(
+                                        config.address,
+                                        config.interface,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        let _ = reply.send(rustbgpd_api::peer_types::PeerReconcileOutcome {
+                            effects,
+                            ..Default::default()
+                        });
+                    }
+                    other => panic!("unexpected sequential command: {}", cmd_tag(&other)),
+                }
+            }
+            tags
+        });
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let outcome = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                baseline_runtime: current,
+                desired: AcceptedConfigSnapshot::from_config_for_test(candidate),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &peer_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&handle),
+            None,
+            Some(Arc::clone(&trace)),
+        )
+        .await;
+        listener_task.abort();
+        drop(peer_tx);
+        let tags = peer_task.await.unwrap();
+        outcome.expect("the group md5 change must settle with the listener converged");
+        assert!(
+            tags.contains(&"SequentialSetPeerGroup(edge)".to_string()),
+            "{tags:?}"
+        );
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.route, Some("sequential"));
+        assert!(
+            trace
+                .applied
+                .iter()
+                .any(|e| e.bucket == "peer_group.change"),
+            "the group step must be applied"
+        );
+        assert!(
+            trace
+                .applied
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "the listener replacement must be applied"
+        );
+    }
+
+    /// A failure after `listener_auth.apply` on the sequential route restores
+    /// the prior inventory before settling known-partial.
+    #[tokio::test]
+    async fn reload_sequential_failure_after_listener_auth_restores_inventory() {
+        let initial = baseline_toml().replace(
+            "hold_time = 90",
+            "hold_time = 90\nmd5_password = \"old-secret\"\nmax_prefixes_out_ipv4_unicast = 1000",
+        );
+        let desired = initial
+            .replace(
+                "md5_password = \"old-secret\"",
+                "md5_password = \"new-secret\"",
+            )
+            .replace(
+                "max_prefixes_out_ipv4_unicast = 1000",
+                "max_prefixes_out_ipv4_unicast = 10",
+            );
+        let current = load_config_from_toml("restore-prior", &initial);
+        let candidate = load_config_from_toml("restore-desired", &desired);
+        let (peer_tx, mut peer_rx) = mpsc::channel(8);
+        let peer_task = tokio::spawn(async move {
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::SequentialSetPeerGroup { reply, .. } => {
+                        let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                    }
+                    other => panic!("unexpected sequential command: {}", cmd_tag(&other)),
+                }
+            }
+        });
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let rib_task = tokio::spawn(async move {
+            let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
+                rib_rx.recv().await
+            else {
+                panic!("expected prefix-limit preparation");
+            };
+            let _ = reply.send(Err(Vec::new()));
+        });
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let outcome = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                baseline_runtime: current,
+                desired: AcceptedConfigSnapshot::from_config_for_test(candidate),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &peer_tx,
+            None,
+            Some(&rib_tx),
+            None,
+            None,
+            Some(&handle),
+            None,
+            Some(Arc::clone(&trace)),
+        )
+        .await;
+        listener_task.abort();
+        drop(peer_tx);
+        peer_task.await.unwrap();
+        rib_task.await.unwrap();
+        let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+            panic!("the failed sequential step must settle known-partial");
+        };
+        let SighupCompletion::KnownPartial { failures } = &authority.completion else {
+            panic!("expected known-partial authority");
+        };
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.bucket == "prefix_limit.prepare"),
+            "{failures:?}"
+        );
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.route, Some("sequential"));
+        assert!(
+            trace
+                .planned
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "the listener step was planned"
+        );
+        assert!(
+            !trace
+                .applied
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "the restore must unapply the listener step"
+        );
+    }
+
+    /// A restore whose reply is lost is an unknown outcome, not a proven
+    /// failure: the reload fences known-divergence instead of claiming a
+    /// clean rejection.
+    #[tokio::test]
+    async fn listener_restore_that_cannot_settle_fences_known_divergence() {
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        listener_task.abort();
+        let _ = listener_task.await;
+        let current = load_config_from_toml("restore-fence", baseline_toml());
+        let desired = AcceptedConfigSnapshot::from_config_for_test(current.clone());
+        let mut progress = SighupMutationProgress::new(None, true);
+        progress.listener_prior = Some((handle, (Vec::new(), Vec::new())));
+        let outcome = acknowledge_partial(
+            &progress,
+            current,
+            &desired,
+            ReloadStepFailure {
+                bucket: "prefix_limit.prepare",
+                target: String::new(),
+                error: ReloadStepError::Rejected("injected".to_string()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                SighupReloadOutcome::RecoveryFenced {
+                    reason: RuntimeConfigFenceReason::KnownDivergence,
+                    ..
+                }
+            ),
+            "a restore that cannot settle must fence"
+        );
     }
 
     #[tokio::test]

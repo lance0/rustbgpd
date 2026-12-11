@@ -711,7 +711,8 @@ async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack(
         "neighbor_set.delete",
         "S".into(),
         failure,
-    );
+    )
+    .await;
     assert_partial_catalog_retirement(outcome);
     actor.await.unwrap();
 }
@@ -789,7 +790,8 @@ async fn lost_sequential_catalog_receipt_never_returns_a_snapshot_to_publish() {
         "neighbor_set.delete",
         "retiring".into(),
         failure,
-    );
+    )
+    .await;
     assert!(matches!(
         outcome,
         SighupReloadOutcome::RecoveryFenced {
