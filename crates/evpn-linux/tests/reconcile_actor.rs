@@ -3633,6 +3633,48 @@ async fn l3_all_active_writer_installs_ecmp_route_and_l3_nhg() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn l3_rekey_retires_displaced_group_after_replacing_the_fdb_row() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let hops = vec![ipa("10.0.0.2"), ipa("10.0.0.3")];
+    let mut previous = None;
+    for (generation, vni) in [(1, 101), (2, 202)] {
+        let id = IpVrfId::new(vni).unwrap();
+        let mut vrf = l3_ip_vrfs().get_by_id(l3_vrf_id()).unwrap().clone();
+        vrf.id = id;
+        let mut vrfs = IpVrfTable::new();
+        vrfs.insert(vrf).unwrap();
+        h.handle.set_ip_vrf_status(id, l3_ready_status());
+        h.handle.set_l3vxlan_ifindex(id, L3_IFINDEX);
+        let mut prefixes = RemoteIpPrefixTable::new();
+        prefixes.insert_resolved(
+            id,
+            RemoteIpPrefixEntry::all_active(l3_prefix(), hops.clone(), vni, l3_router_mac())
+                .unwrap(),
+        );
+        h.intent_tx
+            .send(l3_intent(generation, vrfs, prefixes))
+            .unwrap();
+        let report = wait_for_generation(&mut h, generation).await;
+        assert_eq!(report.ip_vrf_installed_routes.get(&id), Some(&1));
+        let group = h
+            .handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .unwrap();
+        if let Some(old) = previous {
+            assert_ne!(group, old);
+            let objects = h.handle.nexthop_ops();
+            assert!(objects.contains_key(&group));
+            assert!(
+                !objects.contains_key(&old),
+                "the old group no longer has a route or an FDB reference"
+            );
+        }
+        previous = Some(group);
+    }
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn l3_all_active_restart_reclaims_existing_l3_nhg_without_new_ids() {
     // Lifetime 1: install the all-active writer state, then crash
