@@ -449,6 +449,9 @@ pub enum DataplaneOp {
     InstallL3FdbNhg {
         /// IP-VRF the group serves.
         vrf_id: IpVrfId,
+        /// Kernel VRF table of the physical route receipt that
+        /// references this group.
+        table_id: u32,
         /// Route whose all-active target set references this group.
         prefix: rustbgpd_evpn::EvpnIpPrefixValue,
         /// Dataplane-owned group identity.
@@ -466,6 +469,9 @@ pub enum DataplaneOp {
     RemoveL3FdbNhg {
         /// IP-VRF the group served.
         vrf_id: IpVrfId,
+        /// Kernel VRF table of the physical route receipt whose
+        /// reference is being released.
+        table_id: u32,
         /// Route whose all-active target set referenced this group.
         prefix: rustbgpd_evpn::EvpnIpPrefixValue,
         /// Dataplane-owned group identity.
@@ -753,6 +759,15 @@ pub trait Dataplane: Send {
     /// partial view could mis-classify a still-marked row as vanished
     /// and silently drop it from the reap set).
     ///
+    /// `prior_tables` maps a same-VRF prior route `table_id` (one the
+    /// VRF's definition has since migrated away from) to that VRF.
+    /// Rows found there are recorded separately from `routes` so a
+    /// prefix present on both the old and current table cannot
+    /// collide; the census admits a table only when no current config
+    /// or kernel VRF device claims it and the VRF's current definition
+    /// is ready. An empty map means today's behavior with no extra
+    /// scan.
+    ///
     /// Default returns `Some(L3AdoptionDump::default())` —
     /// implementations without Gate 9 L3 support observe zero marker
     /// rows, so the sweep adopts nothing and the trait extension stays
@@ -760,6 +775,7 @@ pub trait Dataplane: Send {
     fn dump_l3_adoption_candidates(
         &mut self,
         _ip_vrfs: &IpVrfTable,
+        _prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> impl Future<Output = Option<crate::l3_adoption::L3AdoptionDump>> + Send {
         async { Some(crate::l3_adoption::L3AdoptionDump::default()) }
     }

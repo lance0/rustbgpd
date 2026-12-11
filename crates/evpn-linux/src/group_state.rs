@@ -450,8 +450,12 @@ impl L3NhgKey {
     }
 }
 
-/// Route identity that references one L3 FDB-NHG group.
-pub type L3RouteKey = (IpVrfId, EvpnIpPrefixValue);
+/// Physical route receipt that references one L3 FDB-NHG group:
+/// `(table_id, prefix)`. A table migration can leave two physical
+/// receipts for the same `(vrf, prefix)` while the old one is still
+/// being withdrawn, so the group reference must name the kernel row it
+/// belongs to, not the logical route.
+pub type L3RouteKey = (u32, EvpnIpPrefixValue);
 
 /// One L3VXLAN FDB nexthop group installed in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1232,8 +1236,8 @@ mod tests {
         L3NhgKey::new(l3_vrf(vrf), ifindex, mac(router_mac))
     }
 
-    fn l3_route(vrf: u32, octets: [u8; 4], len: u8) -> L3RouteKey {
-        (l3_vrf(vrf), l3_prefix(octets, len))
+    fn l3_route(table_id: u32, octets: [u8; 4], len: u8) -> L3RouteKey {
+        (table_id, l3_prefix(octets, len))
     }
 
     fn install_l3_one_route_two_members(map: &mut L3FdbNhgOwnedMap) -> L3NhgKey {

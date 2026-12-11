@@ -36,7 +36,7 @@
 //! - `probe()` never fails; a kernel that can't be queried surfaces
 //!   as `NotReady` with a "kernel inventory dump failed" reason.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -658,12 +658,13 @@ impl Dataplane for LinuxDataplane {
     async fn dump_l3_adoption_candidates(
         &mut self,
         ip_vrfs: &IpVrfTable,
+        prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> Option<crate::l3_adoption::L3AdoptionDump> {
         // Delegates wholesale — the empty-table short-circuit, the
         // marker classifiers, and the all-or-nothing failure handling
         // (any sub-dump error → `None`, with the failing surface
         // logged) live in `linux::l3_adoption`.
-        l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs).await
+        l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs, prior_tables).await
     }
 
     async fn probe_ip_vrfs(

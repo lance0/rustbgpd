@@ -4850,8 +4850,8 @@ async fn l3_dump_failure_leaves_latch_unset_then_later_pass_adopts() {
 
 // (i) A failed link inventory is not an authoritative missing
 //     device: owned L3 rows survive, no withdrawal is planned, and
-//     the report keeps the last observed verdict. A genuine
-//     missing-device verdict on the next readable pass still drains.
+//     the report keeps the last observed verdict. A readable inventory
+//     can report a missing device without authorizing a stale-index delete.
 #[tokio::test]
 async fn l3_failed_link_inventory_preserves_owned_rows() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
@@ -4906,29 +4906,32 @@ async fn l3_failed_link_inventory_preserves_owned_rows() {
         "recovery with unchanged intent must not re-plan L3 ops"
     );
 
-    // A genuine missing-device verdict on a readable pass still
-    // drains every owned row.
-    h.handle.set_ip_vrf_probe_unknown(false);
+    // Missing is an authoritative readiness verdict, not proof that
+    // the old table and ifindex still identify our rows.
     h.handle.set_ip_vrf_status(
         l3_vrf_id(),
         IpVrfStatus::NotReady {
             reasons: vec![IpVrfNotReady::VrfDeviceMissing],
         },
     );
-    h.handle.push_event(KernelEvent::KernelStateChanged).await;
-    for _ in 0..10 {
-        if l3_kernel_rows(&h.handle) == (false, false, false) {
-            break;
-        }
-        tokio::task::yield_now().await;
-        let _ = h.try_drain_reports().await;
-        h.handle.push_event(KernelEvent::KernelStateChanged).await;
-    }
-    assert_eq!(
-        l3_kernel_rows(&h.handle),
-        (false, false, false),
-        "a genuine missing-device verdict must still drain owned rows"
-    );
+    h.intent_tx
+        .send(l3_intent(2, ip_vrfs.clone(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert!(report.ip_vrf_status.iter().any(|row| {
+        row.vrf_id == l3_vrf_id() && matches!(row.status, IpVrfStatus::NotReady { .. })
+    }));
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    assert_eq!(h.handle.l3_op_log().len(), settled_ops);
+
+    // Once the original scope is verified again, the pending withdrawal
+    // must complete: retaining the rows was not a successful delete.
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.intent_tx
+        .send(l3_intent(3, ip_vrfs, RemoteIpPrefixTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
 
     h.shutdown().await;
 }
@@ -8665,3 +8668,287 @@ mod fdb_request_recovery {
         );
     }
 }
+
+mod l3_removed_vrf_cleanup {
+    use super::*;
+
+    fn hop() -> IpAddr {
+        ipa("10.0.0.2")
+    }
+
+    fn remove_neighbor(vrf_id: IpVrfId) -> DataplaneOp {
+        DataplaneOp::RemoveL3Neighbor {
+            vrf_id,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: hop(),
+        }
+    }
+
+    fn remove_route(vrf_id: IpVrfId) -> DataplaneOp {
+        DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id,
+            prefix: l3_prefix(),
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: hop(),
+        }
+    }
+
+    /// Install the tracked rows, then remove the VRF with `op` refused
+    /// and `dumps` census failures queued. Ownership survives.
+    async fn refused(op: DataplaneOp, dumps: u32) -> Harness {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+        h.intent_tx
+            .send(l3_intent(
+                1,
+                l3_ip_vrfs(),
+                l3_desired_prefixes(&l3_ip_vrfs()),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert_eq!(
+            l3_kernel_rows(&h.handle),
+            (true, true, true),
+            "the tracked rows must be installed by the actor, not adopted"
+        );
+        h.handle.inject_failure_io(Some(op));
+        for _ in 0..dumps {
+            h.handle.inject_l3_adoption_dump_failure();
+        }
+        h.intent_tx
+            .send(l3_intent(2, IpVrfTable::new(), RemoteIpPrefixTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        h
+    }
+
+    fn mac_of(h: &InMemoryHandle) -> Option<MacAddress> {
+        h.l3_neighbors()
+            .get(&(L3_IFINDEX, hop()))
+            .map(|row| row.router_mac)
+    }
+
+    fn route_next_hop(h: &InMemoryHandle) -> Option<IpAddr> {
+        h.l3_routes()
+            .get(&(L3_TABLE_ID, l3_prefix()))
+            .map(|row| row.next_hop)
+    }
+
+    fn neighbor_deletes(h: &InMemoryHandle) -> Vec<IpVrfId> {
+        h.l3_op_log()
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::RemoveL3Neighbor {
+                    vrf_id,
+                    l3vxlan_ifindex,
+                    next_hop,
+                } if *l3vxlan_ifindex == L3_IFINDEX && *next_hop == hop() => Some(*vrf_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn route_deletes(h: &InMemoryHandle) -> Vec<IpVrfId> {
+        h.l3_op_log()
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::RemoveRemoteIpRoute {
+                    vrf_id,
+                    prefix,
+                    table_id,
+                    ..
+                } if *prefix == l3_prefix() && *table_id == L3_TABLE_ID => Some(*vrf_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_neighbor_retained(h: &InMemoryHandle, expected: MacAddress, what: &str) {
+        assert_eq!(mac_of(h), Some(expected), "{what}");
+        assert!(neighbor_deletes(h).is_empty(), "{what}: unverified delete");
+    }
+
+    fn assert_route_retained(h: &InMemoryHandle, expected: IpAddr, what: &str) {
+        assert_eq!(route_next_hop(h), Some(expected), "{what}");
+        assert!(route_deletes(h).is_empty(), "{what}: unverified delete");
+    }
+
+    async fn tick(h: &mut Harness, step: Duration) {
+        tokio::time::advance(step).await;
+        h.handle.push_event(KernelEvent::KernelStateChanged).await;
+        tokio::task::yield_now().await;
+        let _ = h.try_drain_reports().await;
+    }
+
+    async fn retries(h: &mut Harness, passes: usize) {
+        for _ in 0..passes {
+            tick(h, Duration::from_millis(500)).await;
+        }
+    }
+
+    /// A second definition reuses the old ifindex only after the old
+    /// VRF's device binding is gone.
+    fn vrf_102() -> (IpVrfTable, IpVrfStatus) {
+        let mut table = IpVrfTable::new();
+        table
+            .insert(
+                IpVrf::new(
+                    "vrf102".to_string(),
+                    IpVrfId::new(102).unwrap(),
+                    "65000:102".parse().unwrap(),
+                    vec!["65000:102".parse().unwrap()],
+                    ipa("10.0.0.1"),
+                    l3_local_mac(),
+                    "vrf102".to_string(),
+                    "l3vxlan102".to_string(),
+                    202,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        (
+            table,
+            IpVrfStatus::Ready {
+                vrf_ifindex: 43,
+                l3vxlan_ifindex: L3_IFINDEX,
+                table_id: 202,
+                router_mac: l3_local_mac(),
+            },
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_vrf_neighbor_cleanup_retries_with_the_original_vrf_id() {
+        let mut h = refused(remove_neighbor(l3_vrf_id()), 0).await;
+        assert_eq!(
+            route_deletes(&h.handle),
+            vec![l3_vrf_id()],
+            "the settle pass must lose the route before the neighbor retry"
+        );
+        assert_neighbor_retained(&h.handle, l3_router_mac(), "refused delete");
+
+        retries(&mut h, 8).await;
+        assert!(
+            !h.handle.kernel_has_l3_neighbor(L3_IFINDEX, hop()),
+            "the deferred neighbor delete never ran"
+        );
+        assert_eq!(
+            neighbor_deletes(&h.handle),
+            vec![l3_vrf_id()],
+            "later cleanup must delete under the retained VRF, not a synthesized fallback"
+        );
+
+        h.shutdown().await;
+    }
+
+    /// Shutdown itself must revalidate a changed same-key MAC before
+    /// any ordinary retry gets to relinquish the key.
+    #[tokio::test(start_paused = true)]
+    async fn removed_vrf_shutdown_spares_a_changed_mac_before_any_retry() {
+        let replacement = MacAddress::new([0xde, 0xad, 0xbe, 0xef, 0x00, 0x03]);
+        let h = refused(remove_neighbor(l3_vrf_id()), 0).await;
+        h.handle
+            .pre_load_l3_neighbor(L3_IFINDEX, hop(), replacement, true);
+
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert_neighbor_retained(&handle, replacement, "shutdown");
+    }
+
+    /// After ordinary retry passes, a changed MAC, a missing original
+    /// device, and a different VRF reusing the old ifindex all keep the
+    /// row through retry and shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn removed_vrf_retries_spare_replaced_or_unprovable_neighbors() {
+        let replacement = MacAddress::new([0xde, 0xad, 0xbe, 0xef, 0x00, 0x03]);
+        for mode in ["changed_mac", "missing_device", "reused_ifindex"] {
+            let mut h = refused(remove_neighbor(l3_vrf_id()), 0).await;
+            let expected = match mode {
+                "changed_mac" => {
+                    h.handle
+                        .pre_load_l3_neighbor(L3_IFINDEX, hop(), replacement, true);
+                    replacement
+                }
+                "missing_device" => {
+                    h.handle.clear_l3vxlan_ifindex(l3_vrf_id());
+                    l3_router_mac()
+                }
+                "reused_ifindex" => {
+                    let (table, status) = vrf_102();
+                    h.handle.clear_l3vxlan_ifindex(l3_vrf_id());
+                    h.handle
+                        .set_ip_vrf_status(IpVrfId::new(102).unwrap(), status);
+                    h.handle
+                        .set_l3vxlan_ifindex(IpVrfId::new(102).unwrap(), L3_IFINDEX);
+                    h.intent_tx
+                        .send(l3_intent(3, table, RemoteIpPrefixTable::new()))
+                        .unwrap();
+                    wait_for_generation(&mut h, 3).await;
+                    l3_router_mac()
+                }
+                _ => unreachable!(),
+            };
+
+            retries(&mut h, 8).await;
+            assert_neighbor_retained(&h.handle, expected, "{mode}: retry");
+            let handle = h.handle.clone();
+            h.shutdown().await;
+            assert_neighbor_retained(&handle, expected, "{mode}: shutdown");
+        }
+    }
+
+    /// A same-key route whose next-hop changed is another writer's row,
+    /// through the retry and at shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn removed_vrf_route_cleanup_spares_a_changed_next_hop() {
+        let mut h = refused(remove_route(l3_vrf_id()), 0).await;
+        assert!(
+            h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()),
+            "a transient refusal must preserve the route for a later pass"
+        );
+        assert_route_retained(&h.handle, hop(), "refused delete");
+
+        let other_next_hop = ipa("10.9.9.9");
+        h.handle
+            .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, other_next_hop, true);
+        retries(&mut h, 8).await;
+        assert_route_retained(&h.handle, other_next_hop, "retry");
+
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert_route_retained(&handle, other_next_hop, "shutdown");
+    }
+
+    /// A failed census is not evidence of absence: retries and
+    /// shutdown preserve the tracked neighbor while no complete
+    /// census can prove its exact row and device.
+    #[tokio::test(start_paused = true)]
+    async fn removed_vrf_cleanup_never_deletes_from_a_failed_census() {
+        let mut h = refused(remove_neighbor(l3_vrf_id()), 3).await;
+        assert_neighbor_retained(&h.handle, l3_router_mac(), "settle pass");
+
+        for pass in 0..6 {
+            // More than one failed census per pass so a retry window
+            // cannot slip past the fail-closed gate.
+            for _ in 0..3 {
+                h.handle.inject_l3_adoption_dump_failure();
+            }
+            tick(&mut h, Duration::from_millis(500)).await;
+            assert_neighbor_retained(&h.handle, l3_router_mac(), &format!("pass {pass}"));
+        }
+
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert_neighbor_retained(&handle, l3_router_mac(), "shutdown");
+    }
+}
+
+#[path = "reconcile_actor/edited_vrf.rs"]
+mod edited_vrf;
+#[path = "reconcile_actor/rekey_vrf.rs"]
+mod rekey_vrf;
+
+#[path = "reconcile_actor/l3_nhg_withdrawal.rs"]
+mod l3_nhg_withdrawal;

@@ -49,6 +49,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::sync::Arc;
@@ -194,6 +195,13 @@ fn v4_prefix(octets: [u8; 4], len: u8) -> rustbgpd_evpn::EvpnIpPrefixValue {
 }
 
 fn actor_ip_vrfs(local_router_mac: MacAddress) -> IpVrfTable {
+    actor_ip_vrfs_with(LOCAL_VTEP.parse().unwrap(), local_router_mac)
+}
+
+/// The shared VRF fixture with a chosen local VTEP / router MAC, so
+/// same-ID forwarding edits can be staged against the unchanged
+/// kernel devices.
+fn actor_ip_vrfs_with(local_vtep: IpAddr, local_router_mac: MacAddress) -> IpVrfTable {
     let mut table = IpVrfTable::new();
     table
         .insert(
@@ -202,7 +210,7 @@ fn actor_ip_vrfs(local_router_mac: MacAddress) -> IpVrfTable {
                 IpVrfId::new(L3VNI).unwrap(),
                 RouteDistinguisher::new([0, 0, 0xfd, 0xe8, 0, 0, 0, 100]),
                 vec!["65000:100".parse::<RouteTarget>().unwrap()],
-                LOCAL_VTEP.parse().unwrap(),
+                local_vtep,
                 local_router_mac,
                 "vrf-test".to_string(),
                 "l3vxlan-test".to_string(),
@@ -211,6 +219,17 @@ fn actor_ip_vrfs(local_router_mac: MacAddress) -> IpVrfTable {
             .unwrap(),
         )
         .unwrap();
+    table
+}
+
+fn edited_actor_vrfs(edit: impl FnOnce(&mut IpVrf)) -> IpVrfTable {
+    let mut vrf = actor_ip_vrfs(MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]))
+        .get("vrf-test")
+        .unwrap()
+        .clone();
+    edit(&mut vrf);
+    let mut table = IpVrfTable::new();
+    table.insert(vrf).unwrap();
     table
 }
 
@@ -425,18 +444,25 @@ async fn linux_dataplane_installs_and_withdraws_l3_triple() {
 async fn check_empty_scope(dp: &mut LinuxDataplane, router_mac: MacAddress, ifindex: u32) {
     let vrfs = actor_ip_vrfs(router_mac);
     let id = IpVrfId::new(L3VNI).unwrap();
-    let empty = dp.dump_l3_adoption_candidates(&vrfs).await.unwrap();
+    let empty = dp
+        .dump_l3_adoption_candidates(&vrfs, &BTreeMap::new())
+        .await
+        .unwrap();
     assert!(empty.is_empty());
     assert_eq!(
         empty.verified_scopes.get(&id),
         Some(&(TABLE_ID, ifindex)),
         "an empty, fully observed VRF must still have a verified scope"
     );
+    check_forwarding_edits(dp, router_mac, ifindex).await;
 
     // The device name, VXLAN ID and ifindex still match, but the device
     // no longer belongs to this VRF. An empty result cannot prove absence.
     run("ip", &["link", "set", "l3vxlan-test", "nomaster"]);
-    let detached = dp.dump_l3_adoption_candidates(&vrfs).await.unwrap();
+    let detached = dp
+        .dump_l3_adoption_candidates(&vrfs, &BTreeMap::new())
+        .await
+        .unwrap();
     assert!(detached.is_empty());
     assert!(!detached.verified_scopes.contains_key(&id));
 }
@@ -1452,4 +1478,242 @@ fn assert_nexthop_absent(dump: &str, ids: &[u32]) {
             "nexthop id `{id}` should have been removed:\n{dump}",
         );
     }
+}
+
+async fn probe_one(
+    dp: &mut LinuxDataplane,
+    vrfs: &IpVrfTable,
+    id: IpVrfId,
+) -> rustbgpd_evpn::ip_vrf::IpVrfStatus {
+    let mut statuses = dp
+        .probe_ip_vrfs(vrfs)
+        .await
+        .expect("complete link inventory");
+    statuses.remove(&id).expect("configured VRF has a verdict")
+}
+
+async fn census_scope(
+    dp: &mut LinuxDataplane,
+    vrfs: &IpVrfTable,
+    id: IpVrfId,
+) -> Option<(u32, u32)> {
+    dp.dump_l3_adoption_candidates(vrfs, &BTreeMap::new())
+        .await
+        .expect("complete census")
+        .verified_scopes
+        .get(&id)
+        .copied()
+}
+
+// Forwarding edits can change readiness without changing the device
+// identity used to verify a withdrawal.
+async fn check_forwarding_edits(dp: &mut LinuxDataplane, old_mac: MacAddress, ifindex: u32) {
+    use rustbgpd_evpn::ip_vrf::IpVrfNotReady;
+
+    let id = IpVrfId::new(L3VNI).unwrap();
+    let new_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xab]);
+    let old_vtep: IpAddr = LOCAL_VTEP.parse().unwrap();
+    let new_vtep: IpAddr = "10.0.0.201".parse().unwrap();
+    for (mac, vtep) in [
+        (new_mac, old_vtep),
+        (old_mac, new_vtep),
+        (new_mac, new_vtep),
+    ] {
+        let edited = actor_ip_vrfs_with(vtep, mac);
+        let status = probe_one(dp, &edited, id).await;
+        assert!(!status.is_ready());
+        assert_eq!(
+            status
+                .reasons()
+                .iter()
+                .any(|r| matches!(r, IpVrfNotReady::RouterMacMismatch { .. })),
+            mac != old_mac
+        );
+        assert_eq!(
+            status
+                .reasons()
+                .iter()
+                .any(|r| matches!(r, IpVrfNotReady::L3VxlanLocalMismatch { .. })),
+            vtep != old_vtep
+        );
+        assert_eq!(
+            census_scope(dp, &edited, id).await,
+            Some((TABLE_ID, ifindex))
+        );
+    }
+    let table_edit = edited_actor_vrfs(|vrf| vrf.table_id = TABLE_ID + 1);
+    assert_eq!(census_scope(dp, &table_edit, id).await, None);
+    let other_id = IpVrfId::new(L3VNI + 50).unwrap();
+    let vni_edit = edited_actor_vrfs(|vrf| vrf.id = other_id);
+    assert_eq!(census_scope(dp, &vni_edit, other_id).await, None);
+}
+
+/// A same-ID `router_mac` + `local_vtep_ip` edit then withdraw must
+/// still remove the route, neighbor and FDB rows the daemon installed.
+/// The kernel devices keep the old forwarding values, so the cleanup
+/// census has to authorize the exact rows by their physical identity
+/// and value rather than by the edited definition's readiness.
+#[tokio::test]
+async fn linux_reconcile_actor_same_id_forwarding_edit_withdraws_original_rows() {
+    if !netns_gate() {
+        eprintln!(
+            "skipping: set EVPN_LINUX_NETNS=1 to run privileged same-ID edit withdrawal test"
+        );
+        return;
+    }
+    let old_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xaa]);
+    let new_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xab]);
+    let remote_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xee]);
+    let new_vtep: IpAddr = "10.0.0.201".parse().unwrap();
+    let prefix = "203.0.113.0/24";
+    let next_hop: IpAddr = "10.0.0.2".parse().unwrap();
+
+    if !is_inner() {
+        let ns = NetnsFixture::create("same-id-withdraw");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, old_mac);
+        run_inner(
+            &ns,
+            "linux_reconcile_actor_same_id_forwarding_edit_withdraws_original_rows",
+        );
+        return;
+    }
+
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let old_vrfs = actor_ip_vrfs(old_mac);
+    let (intent_tx, mut reports, shutdown, actor_join) =
+        spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+
+    let mut routes = RemoteIpPrefixTable::new();
+    routes.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::single(v4_prefix([203, 0, 113, 0], 24), next_hop, L3VNI, remote_mac),
+    );
+    intent_tx
+        .send(actor_intent(1, old_vrfs, routes))
+        .expect("send install intent");
+    let installed = wait_for_report_generation(&mut reports, 1).await;
+    assert!(
+        installed.failed.is_empty(),
+        "install: {:?}",
+        installed.failed
+    );
+    let route_dump = shell_capture("ip", &["route", "show", "table", &TABLE_ID.to_string()]);
+    assert_owned_route_present(&route_dump, prefix, &next_hop.to_string(), "l3vxlan-test");
+    let neigh_dump = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_present(&neigh_dump, &next_hop.to_string(), &format_mac(remote_mac));
+    let fdb_dump = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_present(&fdb_dump, &format_mac(remote_mac), &next_hop.to_string());
+
+    // Same VRF id, devices, table and VNI; only forwarding values move.
+    // Withdraw the prefix before any operator reprograms the kernel.
+    let edited_vrfs = actor_ip_vrfs_with(new_vtep, new_mac);
+    intent_tx
+        .send(actor_intent(2, edited_vrfs, RemoteIpPrefixTable::new()))
+        .expect("send withdraw intent");
+    let withdrawn = wait_for_report_generation(&mut reports, 2).await;
+    assert!(
+        withdrawn.failed.is_empty(),
+        "withdraw: {:?}",
+        withdrawn.failed
+    );
+    let route_after = shell_capture("ip", &["route", "show", "table", &TABLE_ID.to_string()]);
+    assert_route_absent(&route_after, prefix);
+    let neigh_after = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_absent(&neigh_after, &next_hop.to_string());
+    let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&fdb_after, &format_mac(remote_mac));
+
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), actor_join)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor join");
+}
+
+/// A same-ID `router_mac` + `local_vtep_ip` edit published immediately
+/// before cancellation must still drain the rows installed under the
+/// old values. The edited definition is the only one available to the
+/// shutdown census, whose cleanup identity is independent of those
+/// forwarding values.
+#[tokio::test]
+async fn linux_reconcile_actor_same_id_forwarding_edit_shutdown_drains_original_rows() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged same-ID shutdown test");
+        return;
+    }
+    let old_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xaa]);
+    let new_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xab]);
+    let remote_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xee]);
+    let new_vtep: IpAddr = "10.0.0.201".parse().unwrap();
+    let prefix = "203.0.113.0/24";
+    let next_hop: IpAddr = "10.0.0.2".parse().unwrap();
+
+    if !is_inner() {
+        let ns = NetnsFixture::create("same-id-shutdown");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, old_mac);
+        run_inner(
+            &ns,
+            "linux_reconcile_actor_same_id_forwarding_edit_shutdown_drains_original_rows",
+        );
+        return;
+    }
+
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let old_vrfs = actor_ip_vrfs(old_mac);
+    let (intent_tx, mut reports, shutdown, actor_join) =
+        spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+
+    let mut routes = RemoteIpPrefixTable::new();
+    routes.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::single(v4_prefix([203, 0, 113, 0], 24), next_hop, L3VNI, remote_mac),
+    );
+    intent_tx
+        .send(actor_intent(1, old_vrfs, routes))
+        .expect("send install intent");
+    let installed = wait_for_report_generation(&mut reports, 1).await;
+    assert!(
+        installed.failed.is_empty(),
+        "install: {:?}",
+        installed.failed
+    );
+    assert_eq!(
+        installed.ip_vrf_installed_routes.get(&vrf_id),
+        Some(&1),
+        "the install must own the prefix before shutdown"
+    );
+    let route_before = shell_capture("ip", &["route", "show", "table", &TABLE_ID.to_string()]);
+    assert_owned_route_present(&route_before, prefix, &next_hop.to_string(), "l3vxlan-test");
+    let neigh_before = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_present(
+        &neigh_before,
+        &next_hop.to_string(),
+        &format_mac(remote_mac),
+    );
+    let fdb_before = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_present(&fdb_before, &format_mac(remote_mac), &next_hop.to_string());
+
+    // Publish the edited definition with the same desired prefix and
+    // cancel before the actor can process it: a reconcile pass under
+    // the edited definition would withdraw the route anyway, and this
+    // test is about the shutdown drain of the still-owned rows.
+    intent_tx
+        .send(actor_intent(
+            2,
+            actor_ip_vrfs_with(new_vtep, new_mac),
+            RemoteIpPrefixTable::new(),
+        ))
+        .expect("send edited intent");
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), actor_join)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor join");
+
+    let route_after = shell_capture("ip", &["route", "show", "table", &TABLE_ID.to_string()]);
+    assert_route_absent(&route_after, prefix);
+    let neigh_after = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_absent(&neigh_after, &next_hop.to_string());
+    let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&fdb_after, &format_mac(remote_mac));
 }
