@@ -1925,7 +1925,7 @@ impl RibManager {
                 match &vrp {
                     Revalidation::Keep => {}
                     Revalidation::With(Some(table)) => {
-                        route.validation_state = validate_route_rpki(&route, table);
+                        route.validation_state = validate_route_rpki(&route, table, self.local_as);
                     }
                     Revalidation::With(None) => {
                         route.validation_state = rustbgpd_wire::RpkiValidation::NotFound;
@@ -2043,7 +2043,7 @@ impl RibManager {
         // Adj-RIB-In; otherwise a replacement would reset the origin state to
         // NotFound until the next covering VRP change.
         if let Some(table) = self.vrp_table.as_deref() {
-            route.validation_state = validate_route_rpki(&route, table);
+            route.validation_state = validate_route_rpki(&route, table, self.local_as);
         }
         let key = InjectedKey::Unicast(prefix, route.path_id);
         let present = self

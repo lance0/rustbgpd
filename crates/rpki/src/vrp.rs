@@ -300,6 +300,17 @@ impl VrpTable {
     /// match).
     #[must_use]
     pub fn validate(&self, prefix: &Prefix, origin_asn: u32) -> RpkiValidation {
+        self.validate_origin(prefix, Some(origin_asn))
+    }
+
+    /// Validate a route prefix with an optional RFC 6811 §2 origin ASN.
+    ///
+    /// When `origin_asn` is `None` (RFC 6811 §2 origin `NONE`, e.g., a path
+    /// whose final segment is an `AS_SET`), no VRP can authorize the route:
+    /// any covering VRP yields `Invalid`, and the absence of any covering VRP
+    /// yields `NotFound`.
+    #[must_use]
+    pub fn validate_origin(&self, prefix: &Prefix, origin_asn: Option<u32>) -> RpkiValidation {
         let mut has_covering = false;
         match prefix {
             Prefix::V4(v4) => {
@@ -310,7 +321,10 @@ impl VrpTable {
                     let bucket = &self.v4[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        if group_authorizes(&bucket[idx], origin_asn, v4.len) {
+                        let Some(asn) = origin_asn else {
+                            return RpkiValidation::Invalid;
+                        };
+                        if group_authorizes(&bucket[idx], asn, v4.len) {
                             return RpkiValidation::Valid;
                         }
                     }
@@ -324,7 +338,10 @@ impl VrpTable {
                     let bucket = &self.v6[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        if group_authorizes(&bucket[idx], origin_asn, v6.len) {
+                        let Some(asn) = origin_asn else {
+                            return RpkiValidation::Invalid;
+                        };
+                        if group_authorizes(&bucket[idx], asn, v6.len) {
                             return RpkiValidation::Valid;
                         }
                     }

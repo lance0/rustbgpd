@@ -435,18 +435,23 @@ pub(super) fn vrp_covering_prefix(entry: &rustbgpd_rpki::VrpEntry) -> Option<Pre
     }
 }
 
-/// Validate a route's origin against the VRP table (RFC 6811).
+/// Validate a route's origin against the VRP table (RFC 6811 §2).
 ///
-/// Extracts the origin ASN from the received `AS_PATH` (last AS in rightmost
-/// `AS_SEQUENCE`). Returns `NotFound` if no `AS_PATH` is present.
-pub(super) fn validate_route_rpki(route: &crate::route::Route, table: &VrpTable) -> RpkiValidation {
-    let origin = route
-        .validation_as_path()
-        .and_then(rustbgpd_wire::AsPath::origin_asn);
-    match origin {
-        Some(asn) => table.validate(&route.prefix, asn),
-        None => RpkiValidation::NotFound,
-    }
+/// Uses [`rustbgpd_rpki::rpki_origin`] on the received `AS_PATH`: an absent or
+/// empty path validates against `local_as` for iBGP and locally originated
+/// routes only; eBGP empty paths and `AS_SET`-final paths use origin `NONE`
+/// (`Invalid` if any covering VRP exists, else `NotFound`).
+pub(super) fn validate_route_rpki(
+    route: &crate::route::Route,
+    table: &VrpTable,
+    local_as: Option<u32>,
+) -> RpkiValidation {
+    let own_as = match route.origin_type {
+        crate::route::RouteOrigin::Ebgp => None,
+        crate::route::RouteOrigin::Ibgp | crate::route::RouteOrigin::Local => local_as,
+    };
+    let origin = rustbgpd_rpki::rpki_origin(route.validation_as_path(), own_as);
+    table.validate_origin(&route.prefix, origin)
 }
 
 /// Validate a route's `AS_PATH` against the ASPA table.

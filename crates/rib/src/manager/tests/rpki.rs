@@ -495,7 +495,7 @@ fn validate_route_rpki_valid() {
         vec![65001],
     );
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
+        super::validate_route_rpki(&route, &table, Some(65000)),
         RpkiValidation::Valid,
     );
 }
@@ -516,7 +516,7 @@ fn validate_route_rpki_invalid() {
         vec![65002],
     );
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
+        super::validate_route_rpki(&route, &table, Some(65000)),
         RpkiValidation::Invalid,
     );
 }
@@ -537,7 +537,7 @@ fn validate_route_rpki_not_found() {
         vec![65001],
     );
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
+        super::validate_route_rpki(&route, &table, Some(65000)),
         RpkiValidation::NotFound,
     );
 }
@@ -551,14 +551,25 @@ fn validate_route_rpki_no_as_path() {
         max_len: 24,
         origin_asn: 65001,
     }]);
-    // Route with no AS_PATH
-    let route = make_route(
+    // iBGP / local route with no AS_PATH validates against local AS (RFC 6811 §2).
+    let mut route = make_route(
         Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24),
         Ipv4Addr::new(1, 0, 0, 1),
     );
+    route.origin_type = crate::route::RouteOrigin::Ibgp;
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
-        RpkiValidation::NotFound,
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Valid,
+    );
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65002)),
+        RpkiValidation::Invalid,
+    );
+    // eBGP route with no AS_PATH never maps to local AS (origin NONE -> Invalid when covered).
+    route.origin_type = crate::route::RouteOrigin::Ebgp;
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Invalid,
     );
 }
 
@@ -571,8 +582,8 @@ fn validate_route_rpki_empty_as_path() {
         max_len: 24,
         origin_asn: 65001,
     }]);
-    // Route with empty AS_PATH (no segments)
-    let route = Route {
+    // iBGP route with empty AS_PATH (no segments) validates against local AS (RFC 6811 §2).
+    let mut route = Route {
         prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
         next_hop: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
         link_local_next_hop: None,
@@ -581,6 +592,61 @@ fn validate_route_rpki_empty_as_path() {
         attributes: AttrSet::new(vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+        ]),
+        received_at: crate::route::ReceivedAt::now(),
+        origin_type: crate::route::RouteOrigin::Ibgp,
+        peer_router_id: Ipv4Addr::new(1, 0, 0, 1),
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+        validation_state: RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        received_as_path: None,
+        aspa_context: crate::route::AspaContextId::DEFAULT,
+    };
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Valid,
+    );
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65002)),
+        RpkiValidation::Invalid,
+    );
+    // eBGP route with empty AS_PATH must use origin NONE (Invalid when covered, NotFound when uncovered).
+    route.origin_type = crate::route::RouteOrigin::Ebgp;
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Invalid,
+    );
+    route.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 168, 1, 0), 24));
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::NotFound,
+    );
+}
+
+/// RFC 6811 §2: a path whose final segment is an `AS_SET` has origin `NONE`
+/// (not the local AS and not an earlier `AS_SEQUENCE` ASN) — `Invalid` when
+/// covered by any VRP and `NotFound` when uncovered.
+#[test]
+fn validate_route_rpki_as_set_final_uses_origin_none() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let table = VrpTable::new(vec![VrpEntry {
+        prefix: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    }]);
+    let make_set_route = |prefix: Ipv4Prefix, segments: Vec<AsPathSegment>| Route {
+        prefix: Prefix::V4(prefix),
+        next_hop: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: peer_v4(Ipv4Addr::new(1, 0, 0, 1)),
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments }),
             PathAttribute::LocalPref(100),
         ]),
         received_at: crate::route::ReceivedAt::now(),
@@ -594,10 +660,124 @@ fn validate_route_rpki_empty_as_path() {
         received_as_path: None,
         aspa_context: crate::route::AspaContextId::DEFAULT,
     };
+
+    let covered = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24);
+    let uncovered = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 1, 0), 24);
+    let seq_then_set = vec![
+        AsPathSegment::AsSequence(vec![65001]),
+        AsPathSegment::AsSet(vec![65002, 65003]),
+    ];
+    let set_only = vec![AsPathSegment::AsSet(vec![65001, 65002])];
+
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
+        super::validate_route_rpki(
+            &make_set_route(covered, seq_then_set.clone()),
+            &table,
+            Some(65001)
+        ),
+        RpkiValidation::Invalid,
+    );
+    assert_eq!(
+        super::validate_route_rpki(
+            &make_set_route(covered, set_only.clone()),
+            &table,
+            Some(65001)
+        ),
+        RpkiValidation::Invalid,
+    );
+    assert_eq!(
+        super::validate_route_rpki(
+            &make_set_route(uncovered, seq_then_set),
+            &table,
+            Some(65001)
+        ),
         RpkiValidation::NotFound,
     );
+    assert_eq!(
+        super::validate_route_rpki(&make_set_route(uncovered, set_only), &table, Some(65001)),
+        RpkiValidation::NotFound,
+    );
+}
+
+#[tokio::test]
+async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let (tx, rx) = mpsc::channel(64);
+    let manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_local_as(65001);
+    let handle = tokio::spawn(manager.run());
+
+    let own_vrp = VrpEntry {
+        prefix: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    };
+    let foreign_vrp = VrpEntry {
+        origin_asn: 65009,
+        ..own_vrp.clone()
+    };
+
+    tx.send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(VrpTable::new(vec![own_vrp.clone()])),
+        delta: None,
+        admission: None,
+    })
+    .await
+    .unwrap();
+
+    let mut route = make_route(
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+        Ipv4Addr::new(192, 0, 2, 1),
+    );
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.peer = crate::manager::helpers::LOCAL_PEER;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(RibUpdate::InjectRoute {
+        route,
+        reply: reply_tx,
+    })
+    .await
+    .unwrap();
+    reply_rx.await.unwrap().unwrap();
+
+    let best = query_best_routes(&tx).await;
+    assert_eq!(best.len(), 1);
+    assert_eq!(
+        best[0].validation_state,
+        RpkiValidation::Valid,
+        "injected empty-AS_PATH route with covering VRP for local_as must be Valid"
+    );
+
+    // Delta VRP update replacing own_vrp with foreign_vrp must flip to Invalid.
+    tx.send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(VrpTable::new(vec![foreign_vrp.clone()])),
+        delta: Some(vec![own_vrp.clone(), foreign_vrp]),
+        admission: None,
+    })
+    .await
+    .unwrap();
+    let best = query_best_routes(&tx).await;
+    assert_eq!(
+        best[0].validation_state,
+        RpkiValidation::Invalid,
+        "delta VRP update naming another AS must flip injected empty-AS_PATH route to Invalid"
+    );
+
+    // Full VRP update restoring own_vrp must flip back to Valid.
+    tx.send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(VrpTable::new(vec![own_vrp])),
+        delta: None,
+        admission: None,
+    })
+    .await
+    .unwrap();
+    let best = query_best_routes(&tx).await;
+    assert_eq!(best[0].validation_state, RpkiValidation::Valid);
+
+    drop(tx);
+    handle.await.unwrap();
 }
 
 #[tokio::test]
@@ -1797,6 +1977,7 @@ fn received_validation_path_preserves_absent_and_empty_origins() {
         Ipv4Addr::new(10, 0, 0, 2),
         vec![65001],
     );
+    route.origin_type = crate::route::RouteOrigin::Ibgp;
     let table = VrpTable::new(vec![VrpEntry {
         prefix: "192.0.2.0".parse().unwrap(),
         prefix_len: 24,
@@ -1804,20 +1985,28 @@ fn received_validation_path_preserves_absent_and_empty_origins() {
         origin_asn: 65001,
     }]);
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
+        super::validate_route_rpki(&route, &table, Some(65002)),
         RpkiValidation::Valid
     );
     route.received_as_path = Some(Arc::new(None));
     assert!(route.validation_as_path().is_none());
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
-        RpkiValidation::NotFound
+        super::validate_route_rpki(&route, &table, Some(65002)),
+        RpkiValidation::Invalid
+    );
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Valid
     );
     route.received_as_path = Some(Arc::new(Some(AsPath { segments: vec![] })));
     assert_eq!(route.validation_as_path().unwrap().segments.len(), 0);
     assert_eq!(
-        super::validate_route_rpki(&route, &table),
-        RpkiValidation::NotFound
+        super::validate_route_rpki(&route, &table, Some(65002)),
+        RpkiValidation::Invalid
+    );
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Valid
     );
 }
 

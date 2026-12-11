@@ -753,7 +753,8 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
 
     let (tx, rx) = mpsc::channel(16);
     let (_, query_rx) = mpsc::channel(1);
-    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+        .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::AspaTableUpdate {
         table: Arc::clone(&valid_table),
@@ -830,7 +831,7 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
 }
 
 #[tokio::test]
-async fn received_empty_path_keeps_rpki_not_found_after_import_and_cache_updates() {
+async fn received_empty_path_validates_against_local_as_after_import_and_cache_updates() {
     use rustbgpd_rpki::{ValidationSnapshot, VrpEntry, VrpTable};
     use rustbgpd_wire::RpkiValidation;
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
@@ -849,7 +850,7 @@ async fn received_empty_path_keeps_rpki_not_found_after_import_and_cache_updates
     });
     session.validation_rx = Some(snapshot_rx);
     let mut statement = retention_statement(None, PolicyAction::Permit);
-    statement.match_rpki_validation = Some(RpkiValidation::NotFound);
+    statement.match_rpki_validation = Some(RpkiValidation::Invalid);
     statement.modifications.as_path_prepend = vec![rustbgpd_policy::AsPathPrepend::asn(65003, 1)];
     session.import_policy = Some(PolicyChain::new(vec![Policy {
         entries: vec![statement],
@@ -874,12 +875,13 @@ async fn received_empty_path_keeps_rpki_not_found_after_import_and_cache_updates
         panic!("route update")
     };
     assert_eq!(announced.len(), 1);
-    assert_eq!(announced[0].validation_state, RpkiValidation::NotFound);
+    assert_eq!(announced[0].validation_state, RpkiValidation::Invalid);
     assert_eq!(announced[0].as_path().unwrap().origin_asn(), Some(65003));
     assert_eq!(announced[0].validation_as_path().unwrap().segments.len(), 0);
     let (tx, rx) = mpsc::channel(16);
     let (_, query_rx) = mpsc::channel(1);
-    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+        .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::RpkiCacheUpdate {
         table: Arc::clone(&table),
@@ -892,7 +894,7 @@ async fn received_empty_path_keeps_rpki_not_found_after_import_and_cache_updates
     tx.send(update).await.unwrap();
     assert_eq!(
         received_validation_routes(&tx, session.peer_ip).await[0].validation_state,
-        RpkiValidation::NotFound
+        RpkiValidation::Invalid
     );
     for delta in [None, Some(vec![vrp])] {
         tx.send(RibUpdate::RpkiCacheUpdate {
@@ -904,7 +906,7 @@ async fn received_empty_path_keeps_rpki_not_found_after_import_and_cache_updates
         .unwrap();
         assert_eq!(
             received_validation_routes(&tx, session.peer_ip).await[0].validation_state,
-            RpkiValidation::NotFound
+            RpkiValidation::Invalid
         );
     }
     drop(tx);
@@ -925,7 +927,8 @@ async fn rib_stored_verdicts(
 )> {
     let (tx, rx) = mpsc::channel(16);
     let (_, query_rx) = mpsc::channel(1);
-    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+        .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::RpkiCacheUpdate {
         table: Arc::clone(vrps),
@@ -1118,4 +1121,231 @@ async fn session_verdicts_equal_rib_validation_for_the_same_tables() {
             "remote AS {remote_asn}"
         );
     }
+}
+
+/// RFC 6811 §2: an empty `AS_PATH` validates against the speaker's own AS
+/// (Valid when covered by a VRP for own AS, Invalid when covered by a VRP for
+/// another AS), while policy `origin-as` (`RouteContext.origin_asn`) remains
+/// `None`.
+#[tokio::test]
+async fn empty_as_path_rpki_validates_against_local_as_without_altering_policy_origin_as() {
+    use rustbgpd_rpki::{ValidationSnapshot, VrpEntry, VrpTable};
+    use rustbgpd_wire::RpkiValidation;
+
+    let own_prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let foreign_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let table = Arc::new(VrpTable::new(vec![
+        VrpEntry {
+            prefix: IpAddr::V4(own_prefix.addr),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65001,
+        },
+        VrpEntry {
+            prefix: IpAddr::V4(foreign_prefix.addr),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65009,
+        },
+    ]));
+
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65001);
+    session.negotiated = Some(Arc::new(negotiated_session(65001, false)));
+    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
+        vrp_table: Some(Arc::clone(&table)),
+        aspa_table: None,
+    });
+    session.validation_rx = Some(snapshot_rx);
+    // Deny if policy `route.origin-as` ever matched `65001`: proves RFC 6811
+    // own-AS substitution is strictly RPKI validation input and does not leak
+    // into `RouteContext.origin_asn` or policy `route.origin-as`.
+    let file = rustbgpd_policy::rpol::RpolFile::parse(
+        "policy ingress { term deny_origin { if route.origin-as == 65001 { reject } } term allow { accept } }",
+    )
+    .unwrap();
+    let mut compiled = file
+        .compile_policy("ingress", &[], &mut rustbgpd_policy::sets::SetStore::new())
+        .unwrap();
+    compiled.local_asn = Some(65001);
+    session.import_policy = Some(PolicyChain::from_named(vec![
+        rustbgpd_policy::NamedPolicy::from_rpol("ingress".into(), Arc::new(compiled)),
+    ]));
+
+    session
+        .process_update(UpdateMessage::build(
+            &[
+                Ipv4NlriEntry {
+                    path_id: 0,
+                    prefix: own_prefix,
+                },
+                Ipv4NlriEntry {
+                    path_id: 0,
+                    prefix: foreign_prefix,
+                },
+            ],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+                PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().expect("route update")
+    else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(
+        announced.len(),
+        2,
+        "policy match_origin_asn = 65001 must not match an empty AS_PATH"
+    );
+    let by_prefix: std::collections::HashMap<Prefix, RpkiValidation> = announced
+        .into_iter()
+        .map(|route| (route.prefix, route.validation_state))
+        .collect();
+    assert_eq!(
+        by_prefix[&Prefix::V4(own_prefix)],
+        RpkiValidation::Valid,
+        "empty AS_PATH with VRP for own AS must be Valid"
+    );
+    assert_eq!(
+        by_prefix[&Prefix::V4(foreign_prefix)],
+        RpkiValidation::Invalid,
+        "empty AS_PATH with VRP for another AS must be Invalid"
+    );
+}
+
+fn assert_ebgp_empty_path_verdicts(
+    routes: &[rustbgpd_rib::Route],
+    own_prefix: Ipv4Prefix,
+    uncovered_prefix: Ipv4Prefix,
+    stage: &str,
+) {
+    use rustbgpd_wire::RpkiValidation;
+    let by_prefix: std::collections::HashMap<Prefix, RpkiValidation> = routes
+        .iter()
+        .map(|r| (r.prefix, r.validation_state))
+        .collect();
+    assert_eq!(
+        by_prefix[&Prefix::V4(own_prefix)],
+        RpkiValidation::Invalid,
+        "{stage}: eBGP empty AS_PATH must stay Invalid for our own prefix"
+    );
+    assert_eq!(
+        by_prefix[&Prefix::V4(uncovered_prefix)],
+        RpkiValidation::NotFound,
+        "{stage}: eBGP empty AS_PATH with no covering VRP must stay NotFound"
+    );
+}
+
+/// RFC 6811 §2 + eBGP boundary: an empty `AS_PATH` from an eBGP peer must
+/// never map to our own local AS (even when a VRP authorizes our own AS for
+/// the prefix). It validates with origin `NONE` (`Invalid` when covered,
+/// `NotFound` when uncovered) at receive time, on RIB admission revalidation,
+/// and across both delta and full VRP cache updates.
+#[tokio::test]
+async fn ebgp_empty_as_path_is_invalid_for_own_prefix_on_receive_and_revalidation() {
+    use rustbgpd_rpki::{ValidationSnapshot, VrpEntry, VrpTable};
+
+    let own_prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let uncovered_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let own_vrp = VrpEntry {
+        prefix: IpAddr::V4(own_prefix.addr),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    };
+    let table = Arc::new(VrpTable::new(vec![own_vrp.clone()]));
+
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    // Transparent route-server eBGP sessions exempt the first-AS check
+    // (`first_as_check_exempt`), so an empty AS_PATH reaches RPKI validation.
+    session.config.peer.local_role = Some(rustbgpd_wire::BgpRole::RouteServerClient);
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
+        vrp_table: Some(Arc::clone(&table)),
+        aspa_table: None,
+    });
+    session.validation_rx = Some(snapshot_rx);
+
+    let nlri = [own_prefix, uncovered_prefix].map(|prefix| Ipv4NlriEntry { path_id: 0, prefix });
+    let attrs = [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ];
+    session
+        .process_update(UpdateMessage::build(
+            &nlri,
+            &[],
+            &attrs,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+
+    let mut update = rib_rx.try_recv().expect("route update");
+    let (peer, session_id) = match &mut update {
+        RibUpdate::RoutesReceived {
+            peer,
+            session_id,
+            announced,
+            validated_with,
+            ..
+        } => {
+            assert_ebgp_empty_path_verdicts(announced, own_prefix, uncovered_prefix, "receive");
+            // Strip validated_with so the RIB admission backstop revalidates.
+            *validated_with = None;
+            (*peer, *session_id)
+        }
+        _ => panic!("expected RoutesReceived"),
+    };
+
+    let (tx, rx) = mpsc::channel(16);
+    let (_, query_rx) = mpsc::channel(1);
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+        .with_local_as(65001);
+    let actor = tokio::spawn(manager.run());
+    tx.send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::clone(&table),
+        delta: None,
+        admission: None,
+    })
+    .await
+    .unwrap();
+    register_test_source(&tx, peer, session_id).await;
+    tx.send(update).await.unwrap();
+    assert_ebgp_empty_path_verdicts(
+        &received_validation_routes(&tx, session.peer_ip).await,
+        own_prefix,
+        uncovered_prefix,
+        "RIB admission backstop",
+    );
+
+    for (label, delta) in [
+        ("VRP delta update", Some(vec![own_vrp])),
+        ("VRP full reset", None),
+    ] {
+        tx.send(RibUpdate::RpkiCacheUpdate {
+            table: Arc::clone(&table),
+            delta,
+            admission: None,
+        })
+        .await
+        .unwrap();
+        assert_ebgp_empty_path_verdicts(
+            &received_validation_routes(&tx, session.peer_ip).await,
+            own_prefix,
+            uncovered_prefix,
+            label,
+        );
+    }
+    drop(tx);
+    actor.await.unwrap();
 }
