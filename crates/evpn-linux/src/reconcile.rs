@@ -51,7 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustbgpd_evpn::ip_vrf::IpVrfStatus;
+use rustbgpd_evpn::ip_vrf::{IpVrfStatus, IpVrfTable};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnIpPrefixValue, IpVrfId, MacAddress};
 
 use crate::backoff::RetrySchedule;
@@ -834,6 +834,8 @@ struct ActorState {
     /// of the intent (operator removed the `[[evpn_ip_vrfs]]` entry)
     /// is removed from this map on the next pass.
     last_ip_vrf_status: BTreeMap<IpVrfId, IpVrfStatus>,
+    /// Last intent table against which cached probe verdicts were validated.
+    last_ip_vrf_definitions: Option<Arc<IpVrfTable>>,
     /// L3 owned set: installed routes, refcounted neighbor entries,
     /// refcounted L3VXLAN FDB entries (Gate 9 slice 6c). Updated
     /// only on successful kernel apply; a failed op leaves the
@@ -1031,6 +1033,7 @@ impl ActorState {
             last_bum_plan: BTreeMap::new(),
             last_bum_port_names: BTreeMap::new(),
             last_ip_vrf_status: BTreeMap::new(),
+            last_ip_vrf_definitions: None,
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
@@ -1267,6 +1270,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // not that every configured device disappeared. Keep the two
         // apart: only a complete inventory may drive L3 planning or
         // withdrawal, and only it advances `last_ip_vrf_status`.
+        // A cached verdict is only valid for the definition that
+        // produced it. Drop same-ID edits and removals before the
+        // probe: a failed inventory must never republish the previous
+        // definition's Ready under the new one. Unchanged definitions
+        // (the common case) take the Arc fast path and keep their row.
+        self.invalidate_changed_ip_vrf_status(&intent.ip_vrfs);
         let ip_vrf_status_map = self.dataplane.probe_ip_vrfs(&intent.ip_vrfs).await;
         self.state.progress.checkpoint();
         if let Some(statuses) = &ip_vrf_status_map {
@@ -2077,6 +2086,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 "IP-VRF link inventory unavailable; preserving owned L3 state and \
                  skipping L3 planning, reaping and programming this pass"
             );
+            // The skipped apply never spends a due retry, so defer it
+            // to its next backoff window: leaving the past-due deadline
+            // in place would make the actor's retry timer resolve
+            // immediately and busy-loop passes that cannot program L3.
+            // Future deadlines and ownership are untouched; a readable
+            // inventory resumes the retry on its timer.
+            self.state.l3_retry.defer_due(self.state.now_ms());
         } else if let Some(statuses) = &ip_vrf_status_map
             && (!intent.ip_vrfs.is_empty() || !self.state.l3_owned.is_empty())
         {
@@ -2283,8 +2299,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let l3_ops_to_apply: &[crate::dataplane::DataplaneOp] = if l3_guard_failed {
                 // Fail closed: an unknown ownership view must not be
                 // mutated. Marking the pass failed also blocks the
-                // ADR-0079 reap below.
+                // ADR-0079 reap below. The skipped apply cannot spend a
+                // due retry, so defer it to its next backoff window
+                // rather than leaving the retry timer past due.
                 l3_pass_had_failures = true;
+                self.state.l3_retry.defer_due(l3_now_ms);
                 &[]
             } else {
                 &l3_plan.ops
@@ -5442,6 +5461,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 "pruned stale L3 permanent-failure suppressions for withdrawn desired rows"
             );
         }
+    }
+
+    /// A failed probe may reuse a verdict only for the same VRF definition.
+    fn invalidate_changed_ip_vrf_status(&mut self, current: &Arc<IpVrfTable>) {
+        if let Some(previous) = &self.state.last_ip_vrf_definitions {
+            if Arc::ptr_eq(previous, current) {
+                return;
+            }
+            for old in previous.iter() {
+                if current.get(&old.name) != Some(old) {
+                    self.state.last_ip_vrf_status.remove(&old.id);
+                }
+            }
+        }
+        self.state.last_ip_vrf_definitions = Some(Arc::clone(current));
     }
 
     /// Diff `current` IP-VRF readiness against `last` and emit one

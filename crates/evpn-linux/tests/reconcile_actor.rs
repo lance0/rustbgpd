@@ -3451,6 +3451,10 @@ fn l3_local_mac() -> MacAddress {
 }
 
 fn l3_ip_vrfs() -> IpVrfTable {
+    l3_ip_vrfs_with(l3_local_mac(), ipa("10.0.0.1"))
+}
+
+fn l3_ip_vrfs_with(router_mac: MacAddress, local_vtep_ip: IpAddr) -> IpVrfTable {
     let mut t = IpVrfTable::new();
     t.insert(
         IpVrf::new(
@@ -3458,8 +3462,8 @@ fn l3_ip_vrfs() -> IpVrfTable {
             l3_vrf_id(),
             "65000:101".parse().unwrap(),
             vec!["65000:101".parse().unwrap()],
-            ipa("10.0.0.1"),
-            l3_local_mac(),
+            local_vtep_ip,
+            router_mac,
             "vrf101".to_string(),
             "l3vxlan101".to_string(),
             L3_TABLE_ID,
@@ -4008,6 +4012,129 @@ async fn failed_l3_apply_backs_off_and_retries_on_timer() {
         h.handle.apply_count()
     );
     assert!(h.handle.apply_count() > after_failure);
+
+    h.shutdown().await;
+}
+
+// A retry that came due while the L3 readiness probe is failing must
+// not stay immediately eligible: the retry timer would keep resolving
+// in the past and re-run passes that cannot program L3. Defer the due
+// key to its next backoff window, then resume it once a readable
+// inventory returns.
+#[tokio::test(start_paused = true)]
+async fn failed_l3_probe_defers_due_retry_and_recovers_on_readable_inventory() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let target = DataplaneOp::AddRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix: l3_prefix(),
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.2"),
+        router_mac: l3_router_mac(),
+    };
+    h.handle.inject_failure_io(Some(target));
+
+    let ip_vrfs = l3_ip_vrfs();
+    let prefixes = l3_desired_prefixes(&ip_vrfs);
+    h.intent_tx.send(l3_intent(1, ip_vrfs, prefixes)).unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let after_failure = h.handle.apply_count();
+    assert!(
+        !h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()),
+        "transient route failure must leave the route uninstalled"
+    );
+
+    // The retry comes due, but the pass that would spend it cannot
+    // read the link inventory.
+    h.handle.set_ip_vrf_probe_unknown(true);
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let report = h.next_report().await;
+    assert_eq!(report.intent_generation, 1);
+
+    // No time has passed: the actor must park on the deferred retry
+    // deadline instead of re-running unprogrammable passes.
+    let mut extra_reports = 0;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+        extra_reports += h.try_drain_reports().await.len();
+    }
+    assert_eq!(
+        extra_reports, 0,
+        "failed L3 probe left a past-due retry that re-ran the pass without time passing"
+    );
+    assert!(
+        !h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()),
+        "a failed inventory must not program L3 rows"
+    );
+
+    // A readable inventory lets the deferred retry fire on its timer
+    // and install the route.
+    h.handle.set_ip_vrf_probe_unknown(false);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let _ = h.try_drain_reports().await;
+    assert!(
+        h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()),
+        "readable inventory did not resume the deferred L3 retry; apply_count={}",
+        h.handle.apply_count()
+    );
+    assert!(h.handle.apply_count() > after_failure);
+
+    h.shutdown().await;
+}
+
+// Sibling of the failed readiness probe: a failed L3 ownership-guard
+// dump also skips the apply phase while leaving retry state intact. A
+// due retry must be deferred to the timer so the fail-closed guard does
+// not busy-loop passes.
+#[tokio::test(start_paused = true)]
+async fn failed_l3_guard_dump_defers_due_retry_without_busy_loop() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let target = DataplaneOp::AddRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix: l3_prefix(),
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.2"),
+        router_mac: l3_router_mac(),
+    };
+    h.handle.inject_failure_io(Some(target));
+
+    let ip_vrfs = l3_ip_vrfs();
+    let prefixes = l3_desired_prefixes(&ip_vrfs);
+    h.intent_tx.send(l3_intent(1, ip_vrfs, prefixes)).unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(
+        !h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()),
+        "transient route failure must leave the route uninstalled"
+    );
+
+    // Keep the ownership dump failing so every pass the actor runs
+    // without time passing hits the fail-closed gate.
+    for _ in 0..64 {
+        h.handle.inject_l3_adoption_dump_failure();
+    }
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let report = h.next_report().await;
+    assert_eq!(report.intent_generation, 1);
+
+    let mut extra_reports = 0;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+        extra_reports += h.try_drain_reports().await.len();
+    }
+    assert_eq!(
+        extra_reports, 0,
+        "failed L3 ownership guard left a past-due retry that re-ran the pass without time passing"
+    );
 
     h.shutdown().await;
 }
@@ -4822,6 +4949,121 @@ async fn l3_unobserved_vrf_is_not_reported_as_missing_device() {
         "never-probed VRF must not invent VrfDeviceMissing: {:?}",
         report.ip_vrf_status
     );
+    h.shutdown().await;
+}
+
+// A failed inventory cannot authorize Type 5 origination for a new definition.
+#[tokio::test]
+async fn l3_changed_vrf_definition_does_not_reuse_stale_ready_on_failed_inventory() {
+    let changed_router_mac = MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]);
+    let changed_vtep_ip = ipa("10.0.0.99");
+    let cases = [
+        (
+            "router_mac",
+            l3_ip_vrfs_with(changed_router_mac, ipa("10.0.0.1")),
+        ),
+        (
+            "local_vtep_ip",
+            l3_ip_vrfs_with(l3_local_mac(), changed_vtep_ip),
+        ),
+    ];
+    for (what, changed) in cases {
+        let mut expected = l3_ready_status();
+        if let IpVrfStatus::Ready { router_mac, .. } = &mut expected {
+            *router_mac = changed.get("vrf101").unwrap().router_mac;
+        }
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+        h.intent_tx
+            .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, 1).await;
+        assert_eq!(report.ip_vrf_status[0].status, l3_ready_status());
+
+        // The definition changes while the link inventory is
+        // unreadable: the old Ready was never observed for this row.
+        h.handle.set_ip_vrf_probe_unknown(true);
+        h.intent_tx
+            .send(l3_intent(2, changed, RemoteIpPrefixTable::new()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, 2).await;
+        assert!(
+            report
+                .ip_vrf_status
+                .iter()
+                .all(|row| row.vrf_id != l3_vrf_id()),
+            "{what}: a failed inventory must not republish the old definition's Ready: {:?}",
+            report.ip_vrf_status
+        );
+
+        h.handle.set_ip_vrf_status(l3_vrf_id(), expected.clone());
+        h.handle.set_ip_vrf_probe_unknown(false);
+        h.handle.push_event(KernelEvent::KernelStateChanged).await;
+        let report = wait_for_generation(&mut h, 2).await;
+        assert_eq!(report.ip_vrf_status[0].status, expected, "{what}");
+
+        h.shutdown().await;
+    }
+}
+
+// (l) A same-ID remove/re-add cannot resurrect the pre-removal Ready
+//     across failed probes: the verdict belongs to a definition that
+//     left the intent, so reintroducing it starts readiness-unknown.
+#[tokio::test]
+async fn l3_removed_vrf_does_not_resurrect_stale_ready_across_failed_probes() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(
+        report
+            .ip_vrf_status
+            .iter()
+            .any(|row| row.vrf_id == l3_vrf_id() && row.status == l3_ready_status()),
+        "baseline VRF must be reported Ready"
+    );
+
+    // Removal observed only through an unreadable inventory.
+    h.handle.set_ip_vrf_probe_unknown(true);
+    h.intent_tx
+        .send(l3_intent(2, IpVrfTable::new(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert!(
+        report.ip_vrf_status.is_empty(),
+        "removed VRF must not be reported while the inventory is unreadable: {:?}",
+        report.ip_vrf_status
+    );
+
+    // Same table reappears while the inventory is still unreadable.
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert!(
+        report
+            .ip_vrf_status
+            .iter()
+            .all(|row| row.vrf_id != l3_vrf_id()),
+        "a re-added VRF must not resurrect the pre-removal Ready: {:?}",
+        report.ip_vrf_status
+    );
+
+    // A complete inventory restores readiness.
+    h.handle.set_ip_vrf_probe_unknown(false);
+    h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    let report = wait_for_generation(&mut h, 3).await;
+    assert!(
+        report
+            .ip_vrf_status
+            .iter()
+            .any(|row| row.vrf_id == l3_vrf_id() && row.status == l3_ready_status()),
+        "next complete probe restores readiness: {:?}",
+        report.ip_vrf_status
+    );
+
     h.shutdown().await;
 }
 
