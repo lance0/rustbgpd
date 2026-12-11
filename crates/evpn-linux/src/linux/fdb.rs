@@ -12,6 +12,18 @@
 //! entries (which lack `NTF_EXT_LEARNED`) remain visible to the diff
 //! loop as foreign and never deleted by mistake.
 //!
+//! ## Self-only repair
+//!
+//! [`apply_op`] writes both legs from one `NTF_SELF | NTF_MASTER`
+//! message. When only the VXLAN encap leg is missing while the
+//! bridge-master row remains — a row whose ownership this daemon
+//! cannot prove — [`apply_remote_self`] writes or withdraws `NTF_SELF`
+//! alone, leaving the master row untouched, and marks the leg
+//! `NUD_NOARP` without `NUD_PERMANENT`. That shape dumps as
+//! `self extern_learn static` instead of `permanent`, which lets the
+//! snapshot veto combined ownership of the pair across fresh dumps and
+//! restarts.
+//!
 //! ## VNI resolution on dump
 //!
 //! Bridge FDB messages identify their holding port in `header.ifindex`.
@@ -42,9 +54,9 @@ use netlink_packet_route::route::{RouteProtocol, RouteType};
 use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 
-use crate::dataplane::DataplaneOp;
+use crate::dataplane::{DataplaneOp, SelfLegAction, plan_self_leg};
 use crate::error::DataplaneError;
-use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags};
+use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
 
 use super::links::{LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni};
 
@@ -104,10 +116,11 @@ pub(crate) async fn dump_fdb(
     handle: &Handle,
     cache: &LinkCache,
 ) -> Result<FdbDump, DataplaneError> {
-    let mut out: HashMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry> =
-        HashMap::new();
+    let mut out = UnicastRows::new();
     let mut flood = Vec::new();
     let mut local = BTreeMap::new();
+    let mut legacy = LegacyMasterCopies::new(cache);
+    let fixed_self_vlans = fixed_self_vlans(cache);
     let mut req = handle.neighbours().get();
     req.message_mut().header.family = AddressFamily::Bridge;
     let mut stream = req.execute();
@@ -116,7 +129,7 @@ pub(crate) async fn dump_fdb(
         .await
         .map_err(|e| DataplaneError::Other(format!("fdb dump: {e}")))?
     {
-        let Some((key, entry)) = parse_fdb_entry(&msg, cache) else {
+        let Some((mut key, mut entry)) = parse_fdb_entry(&msg, cache) else {
             continue;
         };
         if !cache.vxlan_ifindex_to_vni.contains_key(&msg.header.ifindex)
@@ -135,13 +148,24 @@ pub(crate) async fn dump_fdb(
             }
             continue;
         }
-        match out.get_mut(&key) {
-            None => {
-                out.insert(key, entry);
-            }
-            Some(existing) => merge_fdb_rows(existing, &entry),
+        // Fixed-VNI VXLAN dumps the self leg without NDA_VLAN even when the
+        // write was VLAN-scoped. Join it to the explicitly bound bridge VLAN
+        // on this port, never to a VLAN selected from another MAC or port.
+        if entry.vlan.is_none()
+            && entry.flags.self_flag
+            && (entry.dst.is_some() || entry.nh_id.is_some())
+            && let Some(&Some(vlan)) = fixed_self_vlans.get(&msg.header.ifindex)
+        {
+            key.1 = Some(vlan);
+            entry.vlan = Some(vlan);
+        }
+        if legacy.is_candidate(msg.header.ifindex, &entry) {
+            legacy.copies.push((msg.header.ifindex, (key, entry)));
+        } else {
+            insert_fdb_row(&mut out, (key, entry));
         }
     }
+    legacy.finish(&mut out);
     Ok(FdbDump {
         unicast: out,
         local,
@@ -185,24 +209,21 @@ pub(crate) async fn guard_foreign_fdb(
 
 /// Fold `incoming` into `existing` for the same `(VNI, MAC)` key.
 ///
-/// `dst` is preserved if either row has one (the VXLAN-self row
-/// carries it, the bridge-master row doesn't); flag bools OR
-/// together so an entry that has both `extern_learn` (set by
-/// rustbgpd) and `master` (set by the bridge-FDB plumbing) reads
-/// owned normally. An unmarked static master or unmarked self+dst row
-/// overrides it to foreign.
+/// `dst`, `nh_id`, `protocol`, and the shape flags are unioned across
+/// the rows: the VXLAN-self row carries `dst`, the bridge-master row
+/// doesn't, and either may carry a stamp. Ownership evidence is not
+/// unioned but intersected per physical leg, because the kernel keeps
+/// the marker on the row, not the MAC: one unmarked leg (dynamic
+/// learn, operator static, or a marker cleared by
+/// `bridge fdb replace ... self dst R`) or one foreign
+/// `NDA_PROTOCOL` stamp keeps the combined row foreign. A
+/// repair-only SELF leg unions [`KernelFdbFlags::self_repair`], which
+/// vetoes combined ownership in [`KernelFdbEntry::is_owned_remote`].
 fn merge_fdb_rows(existing: &mut KernelFdbEntry, incoming: &KernelFdbEntry) {
-    // Either leg written without the marker is foreign. The kernel keeps
-    // the marker per row: `bridge fdb replace MAC dev vxlanX self dst R`
-    // clears it on the VXLAN self row while our bridge master row keeps
-    // it, so OR-ing the flags alone would hand the operator's row back
-    // to the repair path.
-    let foreign_leg = |row: &KernelFdbEntry| {
-        !row.flags.extern_learn
-            && ((row.flags.master && (row.flags.permanent || row.flags.noarp))
-                || (row.flags.self_flag && row.dst.is_some()))
-    };
-    let has_foreign_leg = foreign_leg(existing) || foreign_leg(incoming);
+    // Read both legs' evidence before merging either one's fields, then
+    // intersect it. Conjoining `existing` also means a leg that already
+    // lost the marker cannot regain it from a later row.
+    existing.flags.extern_learn = existing.is_extern_learned() && incoming.is_extern_learned();
     if existing.dst.is_none() && incoming.dst.is_some() {
         existing.dst = incoming.dst;
     }
@@ -219,17 +240,115 @@ fn merge_fdb_rows(existing: &mut KernelFdbEntry, incoming: &KernelFdbEntry) {
     if existing.protocol.is_none() && incoming.protocol.is_some() {
         existing.protocol = incoming.protocol;
     }
-    existing.flags.extern_learn |= incoming.flags.extern_learn;
     existing.flags.permanent |= incoming.flags.permanent;
     existing.flags.noarp |= incoming.flags.noarp;
     existing.flags.master |= incoming.flags.master;
     existing.flags.self_flag |= incoming.flags.self_flag;
-    if has_foreign_leg {
-        existing.flags.extern_learn = false;
-    }
+    existing.flags.self_repair |= incoming.flags.self_repair;
 }
 
 type FdbSnapshotRow = ((EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry);
+
+type UnicastRows = HashMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry>;
+
+fn insert_fdb_row(rows: &mut UnicastRows, (key, entry): FdbSnapshotRow) {
+    match rows.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(entry);
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            merge_fdb_rows(slot.get_mut(), &entry);
+        }
+    }
+}
+
+fn fixed_self_vlans(cache: &LinkCache) -> HashMap<u32, Option<u16>> {
+    let mut vlans = HashMap::new();
+    for (&(port, vlan), vni) in &cache.vxlan_port_vlan_to_vni {
+        if cache.vxlan_ifindex_to_vni.get(&port) == Some(vni) {
+            // Each (port, VLAN) is unique. A second match means the self leg
+            // cannot distinguish the two bindings; leave it unscoped.
+            vlans
+                .entry(port)
+                .and_modify(|binding| *binding = None)
+                .or_insert(Some(vlan));
+        }
+    }
+    vlans
+}
+
+/// An unscoped MASTER write also installs a master row for each bridge-port
+/// VLAN membership. On a VLAN-unaware fixed-VNI bridge these are copies of
+/// the native master, not independent remote MACs. Identify them only after
+/// observing the complete native pair; the dump has no guaranteed leg order.
+#[derive(Default)]
+struct LegacyMasterCopies<'a> {
+    port_vlans: HashMap<u32, &'a [crate::snapshot::KernelBridgeVlanInfo]>,
+    native: HashMap<(u32, MacAddress), NativeLegs>,
+    copies: Vec<(u32, FdbSnapshotRow)>,
+}
+
+#[derive(Default)]
+struct NativeLegs {
+    master: bool,
+    encap: bool,
+}
+
+impl<'a> LegacyMasterCopies<'a> {
+    fn new(cache: &'a LinkCache) -> Self {
+        let port_vlans = cache
+            .bridges
+            .values()
+            .filter(|bridge| !bridge.vlan_filtering)
+            .filter_map(|bridge| {
+                let ifindex = bridge.vxlan.as_ref()?.ifindex;
+                let port = bridge
+                    .port_vlan_inventory
+                    .iter()
+                    .find(|port| port.ifindex == ifindex)?;
+                Some((ifindex, port.vlans.as_slice()))
+            })
+            .collect();
+        Self {
+            port_vlans,
+            ..Self::default()
+        }
+    }
+
+    fn is_candidate(&mut self, ifindex: u32, row: &KernelFdbEntry) -> bool {
+        let Some(vlans) = self.port_vlans.get(&ifindex) else {
+            return false;
+        };
+        if !row.is_extern_learned() {
+            return false;
+        }
+        let master =
+            row.flags.master && !row.flags.self_flag && row.dst.is_none() && row.nh_id.is_none();
+        if let Some(vlan) = row.vlan {
+            return master && crate::snapshot::vlan_rows_contain(vlans, vlan);
+        }
+        let legs = self.native.entry((ifindex, row.mac)).or_default();
+        legs.master |= master;
+        legs.encap |= row.flags.self_flag && (row.dst.is_some() || row.nh_id.is_some());
+        false
+    }
+
+    fn finish(self, rows: &mut UnicastRows) {
+        for (ifindex, (key, row)) in self.copies {
+            if self
+                .native
+                .get(&(ifindex, row.mac))
+                .is_some_and(|legs| legs.master && legs.encap)
+                && rows
+                    .get(&(key.0, None, row.mac))
+                    .is_some_and(KernelFdbEntry::is_owned_remote)
+            {
+                continue;
+            }
+            insert_fdb_row(rows, (key, row));
+        }
+    }
+}
 
 fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnapshotRow> {
     if msg.header.family != AddressFamily::Bridge {
@@ -297,6 +416,16 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
     // Controller is the netlink-packet-route spelling for NTF_MASTER.
     flags.master = master || hf.contains(NeighbourFlags::Controller);
     decode_state(msg.header.state, &mut flags);
+    // The repair-only SELF shape: `extern_learn` with `NUD_NOARP` and no
+    // `NUD_PERMANENT`, which Linux stores for a `self`-only write and
+    // dumps as `static`. The full-pair write's self leg carries
+    // `NUD_NOARP | NUD_PERMANENT`, so the two stay apart. A foreign
+    // `NDA_PROTOCOL` stamp keeps the row out of the repair path too.
+    flags.self_repair = flags.self_flag
+        && flags.extern_learn
+        && flags.noarp
+        && !flags.permanent
+        && protocol.is_none_or(|stamp| stamp == RTPROT_BGP);
 
     let from_svd;
     let vni_raw = if let Some(vni) = cache.vxlan_ifindex_to_vni.get(&port_ifindex) {
@@ -309,7 +438,19 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
         *vni
     } else if cache.svd_vxlan_ifindexes.contains(&port_ifindex) {
         from_svd = true;
-        explicit_vni?
+        match explicit_vni {
+            Some(vni) => vni,
+            // Linux dumps the bridge-master leg of an SVD remote entry
+            // without `NDA_SRC_VNI`: the shared ifindex names no VNI, and
+            // only the bridge port's VLAN binding does. A VXLAN-self row
+            // still requires the explicit attribute. The link and FDB
+            // dumps are separate snapshots, so a binding remap in between
+            // can label this leg with the old VNI; apply rechecks the live
+            // binding and rejects a remap it observes, and one after that
+            // check can still race the write.
+            None if flags.master && !flags.self_flag => svd_master_vni(cache, port_ifindex, vlan?)?,
+            None => return None,
+        }
     } else if flags.master {
         // A local interface MAC or operator static row is foreign to
         // our programmer even when a remote Type 2 names the same MAC.
@@ -365,6 +506,39 @@ pub(super) fn neighbour_address_ip(addr: &NeighbourAddress) -> Option<IpAddr> {
         },
         _ => None,
     }
+}
+
+/// VNI of an SVD bridge-master row that the kernel dumps without
+/// `NDA_SRC_VNI`. The row names the VXLAN port and its bridge VLAN, so a
+/// configured `(bridge, VLAN) -> VNI` binding attributes it only when its
+/// VLAN tunnel inventory places this exact port in that VLAN. A missing
+/// VLAN, an unbound VLAN, or competing bindings fail closed: a foreign or
+/// ambiguous master row must never reach the repair path.
+fn svd_master_vni(cache: &LinkCache, port_ifindex: u32, vlan: u16) -> Option<u32> {
+    let mut found = None;
+    for ((bridge_name, bridge_vlan), bound_vni) in &cache.local_mac_vlan_bindings {
+        if *bridge_vlan != vlan {
+            continue;
+        }
+        let Some(vni) = *bound_vni else {
+            continue;
+        };
+        let Some(bridge) = cache.bridges.get(bridge_name) else {
+            continue;
+        };
+        if !matching_svd_vxlan_ports(bridge, *bridge_vlan, vni)
+            .iter()
+            .any(|svd| svd.ifindex == port_ifindex)
+        {
+            continue;
+        }
+        match found {
+            None => found = Some(vni),
+            Some(existing) if existing == vni => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 fn infer_svd_bridge_vlan(cache: &LinkCache, ifindex: u32, vni: u32) -> Option<u16> {
@@ -718,6 +892,106 @@ pub(crate) async fn apply_op(
     }
 }
 
+/// Repair, retarget, or withdraw the VXLAN `NTF_SELF` leg of one
+/// remote-MAC pair, leaving the bridge-master leg untouched.
+///
+/// [`apply_op`] programs both legs from one message; this path only ever
+/// writes or removes the encap leg, for a pair whose bridge-master row
+/// survives with unproven ownership. Every mode starts from a fresh
+/// [`dump_fdb`] and the exact `(VNI, VLAN, MAC)` row; [`plan_self_leg`]
+/// holds the guard.
+pub(crate) async fn apply_remote_self(
+    handle: &Handle,
+    cache: &LinkCache,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+    expected: Option<IpAddr>,
+    desired: Option<IpAddr>,
+) -> Result<(), DataplaneError> {
+    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
+    // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
+    let current = dump_fdb(handle, cache).await?;
+    let observed = current.unicast.get(&(vni, vlan, mac));
+    match plan_self_leg(vni, mac, observed, expected, desired)? {
+        SelfLegAction::Done => {
+            // A VLAN re-attribution can re-key our leg; never report a
+            // withdrawal while it still forwards.
+            let moved = desired.is_none()
+                && current.unicast.iter().any(|(&(row_vni, _, row_mac), row)| {
+                    row_vni == vni
+                        && row_mac == mac
+                        && row.dst == expected
+                        && row.is_repaired_self()
+                });
+            if moved {
+                return Err(DataplaneError::LocalMacConflict { vni, mac });
+            }
+            Ok(())
+        }
+        SelfLegAction::Create(dst) => {
+            let mut msg =
+                build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
+            scoped_self_message(&mut msg);
+            let mut req = handle
+                .neighbours()
+                .add_bridge(target.ifindex, &mac.octets());
+            *req.message_mut() = msg;
+            match req.execute().await {
+                Ok(()) => Ok(()),
+                Err(rtnetlink::Error::NetlinkError(e)) if e.raw_code() == -libc::EEXIST => {
+                    Err(DataplaneError::Other(format!(
+                        "VXLAN self leg for {mac} in VNI {vni}: a self leg appeared \
+                         during the repair; retrying after the next dump"
+                    )))
+                }
+                Err(e) => Err(classify_apply_error(&e)),
+            }
+        }
+        SelfLegAction::Replace(dst) => {
+            let mut msg =
+                build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
+            scoped_self_message(&mut msg);
+            let mut req = handle
+                .neighbours()
+                .add_bridge(target.ifindex, &mac.octets())
+                .replace();
+            *req.message_mut() = msg;
+            req.execute().await.map_err(|e| classify_apply_error(&e))
+        }
+        SelfLegAction::Delete(dst) => {
+            let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
+            msg.header.flags = NeighbourFlags::Own;
+            msg.attributes
+                .push(NeighbourAttribute::Destination(match dst {
+                    IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+                    IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+                }));
+            match handle.neighbours().del(msg).execute().await {
+                Ok(()) => Ok(()),
+                Err(e) => classify_remove_apply_error(&e),
+            }
+        }
+    }
+}
+
+/// Turn a full-pair message into the SELF-only repair shape.
+///
+/// Drops `NTF_MASTER` so the bridge-master row is untouched and drops
+/// the ownership stamp so this leg is never read as proof that the pair
+/// is ours. `NUD_NOARP` without `NUD_PERMANENT` dumps as
+/// `self extern_learn static`, which the snapshot turns into
+/// [`KernelFdbFlags::self_repair`] and vetoes from combined ownership.
+fn scoped_self_message(msg: &mut NeighbourMessage) {
+    msg.header.flags = NeighbourFlags::Own | NeighbourFlags::ExtLearned;
+    // `bridge fdb add ... self extern_learn static`: the VXLAN driver
+    // requires REACHABLE or PERMANENT; NOARP alone is rejected with EINVAL.
+    msg.header.state = NeighbourState::Other(NUD_NOARP | u16::from(NeighbourState::Reachable));
+    msg.attributes
+        .retain(|attr| !matches!(attr, NeighbourAttribute::Protocol(_)));
+}
+
 /// Build the `RTM_DELNEIGH` message for the row [`build_remote_fdb_message`]
 /// programs: a single `NTF_SELF | NTF_MASTER` message on the VXLAN port,
 /// from which the kernel removes both the bridge-FDB row and the
@@ -988,6 +1262,10 @@ mod tests {
         master: bool,
         self_flag: bool,
         permanent: bool,
+        /// Repair-only SELF leg: `extern_learn` with `NUD_NOARP` and
+        /// without `NUD_PERMANENT` (see
+        /// [`KernelFdbFlags::self_repair`]).
+        self_repair: bool,
     }
 
     fn flags(set: FlagSet) -> KernelFdbFlags {
@@ -996,7 +1274,11 @@ mod tests {
             master: set.master,
             self_flag: set.self_flag,
             permanent: set.permanent,
-            noarp: set.permanent, // shared NUD_NOARP|NUD_PERMANENT case
+            // NOARP is shared by the permanent shape and the
+            // repair-only self shape; PERMANENT is what tells them
+            // apart.
+            noarp: set.permanent || set.self_repair,
+            self_repair: set.self_repair,
         }
     }
 
@@ -1127,6 +1409,102 @@ mod tests {
     }
 
     #[test]
+    fn merge_intersects_per_leg_ownership_evidence() {
+        // Each physical leg carries only part of the entry: the self
+        // leg has dst, the master leg none; either may carry the
+        // NDA_PROTOCOL stamp. Shape is unioned, ownership evidence is
+        // intersected, so both arrival orders must agree.
+        fn row(dst: Option<&str>, marked: bool, protocol: Option<u8>) -> KernelFdbEntry {
+            let mut row = fdb_row(
+                dst,
+                flags(FlagSet {
+                    extern_learn: marked,
+                    master: dst.is_none(),
+                    self_flag: dst.is_some(),
+                    permanent: marked,
+                    ..FlagSet::default()
+                }),
+            );
+            row.protocol = protocol;
+            row
+        }
+
+        let marked_self = row(Some("10.0.0.2"), true, None);
+        let marked_master = row(None, true, None);
+        let bgp_self = row(Some("10.0.0.2"), true, Some(186));
+        let bgp_master = row(None, true, Some(186));
+        let foreign_self = row(Some("10.0.0.2"), true, Some(11));
+        let foreign_master = row(None, true, Some(11));
+        let dynamic_self = row(Some("10.0.0.2"), false, None);
+        let dynamic_master = row(None, false, None);
+
+        let cases = [
+            ("both unstamped", &marked_self, &marked_master, true),
+            ("BGP self", &bgp_self, &marked_master, true),
+            ("BGP master", &marked_self, &bgp_master, true),
+            ("dynamic self", &dynamic_self, &marked_master, false),
+            ("dynamic master", &marked_self, &dynamic_master, false),
+            ("foreign self", &foreign_self, &marked_master, false),
+            ("foreign master", &marked_self, &foreign_master, false),
+            ("BGP then foreign", &bgp_self, &foreign_master, false),
+            ("foreign then BGP", &foreign_self, &bgp_master, false),
+        ];
+        for (name, a, b, expected) in cases {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut acc = first.clone();
+                merge_fdb_rows(&mut acc, second);
+                assert_eq!(acc.is_extern_learned(), expected, "{name}");
+                assert_eq!(acc.dst, Some(ipa("10.0.0.2")), "{name}");
+                // A later marked row cannot restore evidence an
+                // unmarked or foreign leg already cleared.
+                merge_fdb_rows(&mut acc, &marked_self);
+                assert_eq!(
+                    acc.is_extern_learned(),
+                    expected,
+                    "{name} after a later marked row"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_vetoes_combined_ownership_for_a_repair_self_in_both_orders() {
+        // A repair-only SELF leg (`NUD_NOARP` without `NUD_PERMANENT`)
+        // over a marked master must never read as one owned entry, in
+        // either dump order: adoption and reaping key off
+        // `is_owned_remote`.
+        let master = fdb_row(
+            None,
+            flags(FlagSet {
+                extern_learn: true,
+                master: true,
+                permanent: true,
+                ..FlagSet::default()
+            }),
+        );
+        let repaired = fdb_row(
+            Some("10.0.0.2"),
+            flags(FlagSet {
+                extern_learn: true,
+                self_flag: true,
+                self_repair: true,
+                ..FlagSet::default()
+            }),
+        );
+        for (name, mut acc, second) in [
+            ("master then self", master.clone(), &repaired),
+            ("self then master", repaired.clone(), &master),
+        ] {
+            merge_fdb_rows(&mut acc, second);
+            assert!(acc.flags.self_repair, "{name}");
+            assert!(acc.flags.master, "{name}");
+            assert_eq!(acc.dst, Some(ipa("10.0.0.2")), "{name}");
+            assert!(acc.is_repaired_self(), "{name}");
+            assert!(!acc.is_owned_remote(), "{name}: repair pair was owned");
+        }
+    }
+
+    #[test]
     fn merge_preserves_nh_id_across_self_master_split() {
         // Kernel emits the FDB-NHG row only on the self leg with
         // NDA_NH_ID; the master leg has neither dst nor nh_id. The
@@ -1137,7 +1515,10 @@ mod tests {
             permanent: true,
             ..FlagSet::default()
         };
+        // Both physical legs of an owned entry carry the marker; only
+        // the self leg additionally carries NDA_NH_ID.
         let two = FlagSet {
+            extern_learn: true,
             master: true,
             ..FlagSet::default()
         };
@@ -1677,6 +2058,46 @@ mod tests {
         assert!(
             parse_fdb_entry(&msg, &cache).is_none(),
             "SVD ifindexes must not be attributed without explicit VNI metadata"
+        );
+    }
+
+    /// The bridge-master leg Linux dumps for an SVD remote entry: same
+    /// VXLAN ifindex, VLAN, no `NDA_SRC_VNI`, no `NDA_DST`.
+    fn svd_master_message(vlan: u16) -> NeighbourMessage {
+        let mut msg = NeighbourMessage::default();
+        msg.header.family = AddressFamily::Bridge;
+        msg.header.ifindex = 11;
+        msg.header.state = NeighbourState::Other(NUD_NOARP_PERMANENT);
+        msg.header.flags = NeighbourFlags::Controller | NeighbourFlags::ExtLearned;
+        msg.header.kind = RouteType::Unspec;
+        msg.attributes
+            .push(NeighbourAttribute::LinkLayerAddress(vec![1, 2, 3, 4, 5, 6]));
+        msg.attributes.push(NeighbourAttribute::Vlan(vlan));
+        msg
+    }
+
+    #[test]
+    fn parse_fdb_entry_attributes_svd_master_row_and_fails_closed_on_ambiguity() {
+        let cache = svd_cache_with_binding(200, 10);
+        let (key, entry) = parse_fdb_entry(&svd_master_message(10), &cache)
+            .expect("bridge-master leg must be attributed");
+        assert_eq!(key.0, EvpnInstanceId::new(200).unwrap());
+        assert_eq!(key.1, Some(10));
+        assert_eq!(entry.dst, None);
+        assert!(entry.flags.master && !entry.flags.self_flag && entry.is_extern_learned());
+
+        let mut cache = svd_cache_with_binding(200, 10);
+        let mut other = cache.bridges["br100"].clone();
+        other.ifindex = 12;
+        other.port_vlan_inventory[0].vlan_tunnels[0].tunnel_id = Some(100);
+        cache.bridges.insert("br200".to_string(), other);
+        cache
+            .local_mac_vlan_bindings
+            .insert(("br200".to_string(), 10), Some(100));
+
+        assert!(
+            parse_fdb_entry(&svd_master_message(10), &cache).is_none(),
+            "two bindings naming different VNIs for one port/VLAN must fail closed"
         );
     }
 

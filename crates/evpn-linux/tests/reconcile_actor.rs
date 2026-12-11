@@ -2893,6 +2893,40 @@ fn extern_learn_row(m: MacAddress, dst: &str) -> KernelFdbEntry {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn master_only_remote_reap_requires_our_stamp_at_adoption_and_delete() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let row = |id, stamp| KernelFdbEntry {
+        dst: None,
+        protocol: stamp,
+        ..extern_learn_row(mac(id), "10.0.0.2")
+    };
+    for (id, stamp) in [(1, None), (2, Some(11)), (3, Some(186)), (4, Some(186))] {
+        h.handle.pre_load_fdb(vni(100), row(id, stamp));
+    }
+    h.intent_tx
+        .send(intent(1, instances.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let adopted = wait_for_generation(&mut h, 1).await;
+    assert_eq!(adopted.fdb_nhg_drift_counters.single_dst_adopted, 2);
+    // The row under the fourth claim changed before the deferral expired.
+    h.handle.pre_load_fdb(vni(100), row(4, None));
+    tokio::time::advance(Duration::from_secs(501)).await;
+    h.intent_tx
+        .send(intent(2, instances, RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    for id in [1, 2, 3, 4] {
+        assert_eq!(
+            h.handle.kernel_has_fdb(vni(100), mac(id)),
+            id != 3,
+            "master-only row {id}"
+        );
+    }
+    h.shutdown().await;
+}
+
 // 1. A crash leftover whose MAC is still desired is re-claimed: the
 //    diff emits the claim REPLACE (even though the kernel dst already
 //    matches) and the row lands in the applied report + OwnedSet —
@@ -4103,9 +4137,8 @@ async fn l3_nhg_failed_member_delete_retries_on_next_pass() {
     send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    // Fail the apply-time delete, the same-pass retry, and the first
-    // retry on the next pass.
-    for _ in 0..3 {
+    // Fail the post-apply collection and the first retry on the next pass.
+    for _ in 0..2 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     let report = send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
@@ -4150,9 +4183,9 @@ async fn l3_nhg_drift_cleaned_pending_delete_spares_reused_id() {
     send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    // Fail both deletes in the withdraw pass and the first drain of
+    // Fail collection in the withdrawal pass and the first drain of
     // the drift pass; the drift sweep's own delete then succeeds.
-    for _ in 0..3 {
+    for _ in 0..2 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
@@ -4189,9 +4222,9 @@ async fn l3_nhg_drained_pending_delete_clears_drift_adoption() {
     send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    // Fail both deletes in the withdraw pass, then the first drain and
+    // Fail collection in the withdrawal pass, then the first drain and
     // the sweep in the drift pass; that pass's second drain succeeds.
-    for _ in 0..4 {
+    for _ in 0..3 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
@@ -4230,7 +4263,7 @@ async fn fdb_nhg_drift_cleaned_pending_delete_spares_reused_id() {
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    for _ in 0..3 {
+    for _ in 0..2 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     h.intent_tx.send(l2_intent(2, &["10.0.0.3"])).unwrap();
