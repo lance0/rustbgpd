@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 #[cfg(debug_assertions)]
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use netlink_packet_core::{
     NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
@@ -51,23 +51,23 @@ pub struct FdbRequestCounts {
 #[cfg(debug_assertions)]
 #[derive(Debug, Default)]
 struct RequestCounters {
-    host_dumps: Cell<u64>,
-    lookups: Cell<u64>,
-    vlan_scans: Cell<u64>,
+    host_dumps: AtomicU64,
+    lookups: AtomicU64,
+    vlan_scans: AtomicU64,
 }
 
 #[cfg(debug_assertions)]
 impl RequestCounters {
     fn view(&self) -> FdbRequestCounts {
         FdbRequestCounts {
-            host_dumps: self.host_dumps.get(),
-            lookups: self.lookups.get(),
-            vlan_scans: self.vlan_scans.get(),
+            host_dumps: self.host_dumps.load(Ordering::Relaxed),
+            lookups: self.lookups.load(Ordering::Relaxed),
+            vlan_scans: self.vlan_scans.load(Ordering::Relaxed),
         }
     }
 
-    fn bump(counter: &Cell<u64>) {
-        counter.set(counter.get() + 1);
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 
