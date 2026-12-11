@@ -2964,6 +2964,453 @@ async fn mp_eor_ipv4_with_extended_next_hop_is_ignored() {
     assert_eq!(session.fsm.state(), SessionState::Established);
 }
 
+fn ipv4_body_announce_update(prefixes: &[(Ipv4Addr, u8)]) -> UpdateMessage {
+    let announced: Vec<Ipv4NlriEntry> = prefixes
+        .iter()
+        .map(|&(addr, len)| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(addr, len),
+        })
+        .collect();
+    let attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+    ];
+    UpdateMessage::build(&announced, &[], &attrs, true, false, Ipv4UnicastMode::Body)
+}
+
+async fn establish_session_with_open_caps(
+    session: &mut PeerSession,
+    remote_asn: u32,
+    capabilities: Vec<Capability>,
+) {
+    session.drive_fsm(Event::ManualStart).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: u16::try_from(remote_asn).unwrap_or(23_456),
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities,
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+async fn make_ipv6_only_session(
+    local_asn: u32,
+    remote_asn: u32,
+) -> (PeerSession, mpsc::Receiver<RibUpdate>) {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(local_asn, remote_asn);
+    session.config.peer.families = vec![(Afi::Ipv6, Safi::Unicast)];
+    session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_session_with_open_caps(
+        &mut session,
+        remote_asn,
+        vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: remote_asn },
+        ],
+    )
+    .await;
+    assert_eq!(session.negotiated_families(), &[(Afi::Ipv6, Safi::Unicast)]);
+    rfc7606_drain(&mut rib_rx);
+    (session, rib_rx)
+}
+
+/// RFC 4760 §8: classic IPv4 body NLRI on a session that did not negotiate
+/// `(Ipv4, Unicast)` must be ignored with a bounded warning, never reach the
+/// RIB or max-prefix accounting, and never reset the session.
+#[test]
+fn ipv4_body_nlri_on_ipv6_only_session_is_ignored_with_bounded_warning() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut session, mut rib_rx) = runtime.block_on(make_ipv6_only_session(65001, 65002));
+    // Cap max_prefixes at 1 and send 2 IPv4 body prefixes: ignored body NLRI
+    // must not enter known_prefixes or trigger max-prefix teardown.
+    session.config.max_prefixes = Some(1);
+    let update = ipv4_body_announce_update(&[
+        (Ipv4Addr::new(203, 0, 113, 0), 24),
+        (Ipv4Addr::new(198, 51, 100, 0), 24),
+    ]);
+
+    let first_logs = super::notification::capture_session_logs(|| {
+        runtime.block_on(session.process_update(update.clone()));
+    });
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "unnegotiated IPv4 body NLRI must not emit RoutesReceived"
+    );
+    assert!(
+        session.known_paths.is_empty(),
+        "unnegotiated IPv4 body NLRI must not be counted in max-prefix state"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    assert!(
+        first_logs.iter().any(|fields| {
+            fields
+                .get("message")
+                .is_some_and(|m| m.contains("Ignoring IPv4 body NLRI for non-negotiated"))
+        }),
+        "first unnegotiated IPv4 body UPDATE must log a warning: {first_logs:?}"
+    );
+
+    // 2nd UPDATE logs (power of two), 3rd UPDATE is suppressed by power-of-two bounding.
+    let second_logs = super::notification::capture_session_logs(|| {
+        runtime.block_on(session.process_update(update.clone()));
+    });
+    let third_logs = super::notification::capture_session_logs(|| {
+        runtime.block_on(session.process_update(update));
+    });
+    assert!(
+        second_logs.iter().any(|fields| {
+            fields
+                .get("message")
+                .is_some_and(|m| m.contains("Ignoring IPv4 body NLRI for non-negotiated"))
+        }),
+        "2nd warning (power of two) must log: {second_logs:?}"
+    );
+    assert!(
+        !third_logs.iter().any(|fields| {
+            fields
+                .get("message")
+                .is_some_and(|m| m.contains("Ignoring IPv4 body NLRI for non-negotiated"))
+        }),
+        "3rd warning must be suppressed by bounded schedule: {third_logs:?}"
+    );
+    assert!(rib_rx.try_recv().is_err());
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+/// RFC 4760 §8: classic IPv4 body withdrawals (both ordinary and via
+/// treat-as-withdraw) on a session without `(Ipv4, Unicast)` negotiated must
+/// be ignored and emit no `RoutesReceived`.
+#[tokio::test]
+async fn ipv4_body_withdrawal_on_ipv6_only_session_is_ignored() {
+    let (mut session, mut rib_rx) = make_ipv6_only_session(65001, 65002).await;
+
+    let withdraw = UpdateMessage::build(
+        &[],
+        &[Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        }],
+        &[],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    session.process_update(withdraw).await;
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "unnegotiated IPv4 body withdrawal must not emit RoutesReceived"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
+
+    // Malformed attribute triggering treat-as-withdraw with body announce + withdraw
+    // must also emit nothing for unnegotiated IPv4.
+    let malformed_update = UpdateMessage {
+        withdrawn_routes: Bytes::from_static(&[24, 203, 0, 113]),
+        path_attributes: Bytes::from_static(&[
+            0x40, 0x01, 0x02, 0x00, 0x00, // malformed ORIGIN (treat-as-withdraw)
+            0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xFD, 0xEA, // AS_PATH [65002]
+            0x40, 0x03, 0x04, 192, 0, 2, 1, // NEXT_HOP
+        ]),
+        nlri: Bytes::from_static(&[24, 198, 51, 100]),
+    };
+    session.process_update(malformed_update).await;
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "treat-as-withdraw for unnegotiated IPv4 body must not emit RoutesReceived"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+/// RFC 4724 §2 + RFC 4760 §8: an empty UPDATE is IPv4 unicast End-of-RIB only
+/// when `(Ipv4, Unicast)` was negotiated; otherwise it is ignored while still
+/// resetting the hold timer.
+#[tokio::test(start_paused = true)]
+async fn classic_empty_update_eor_on_ipv6_only_session_is_ignored_and_resets_hold_timer() {
+    let (mut session, mut rib_rx) = make_ipv6_only_session(65001, 65002).await;
+    let initial_hold_deadline = session.timers.hold.as_ref().unwrap().deadline();
+    tokio::time::advance(Duration::from_secs(10)).await;
+
+    session
+        .process_update(UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::new(),
+            nlri: Bytes::new(),
+        })
+        .await;
+
+    assert!(
+        !session
+            .received_eor_families
+            .contains(&(Afi::Ipv4, Safi::Unicast)),
+        "empty UPDATE on IPv6-only session must not record IPv4 unicast EoR"
+    );
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "empty UPDATE on IPv6-only session must not emit EndOfRib(1,1)"
+    );
+    assert!(
+        session.timers.hold.as_ref().unwrap().deadline() > initial_hold_deadline,
+        "ignored empty UPDATE must still reset the hold timer"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+/// Control: when `(Ipv4, Unicast)` is negotiated, classic IPv4 body NLRI and
+/// empty-UPDATE End-of-RIB continue to install normally.
+#[tokio::test]
+async fn ipv4_body_nlri_and_eor_install_when_ipv4_unicast_negotiated() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    rfc7606_drain(&mut rib_rx);
+
+    session
+        .process_update(ipv4_body_announce_update(&[(
+            Ipv4Addr::new(203, 0, 113, 0),
+            24,
+        )]))
+        .await;
+    match rib_rx.try_recv().expect("expected RoutesReceived") {
+        RibUpdate::RoutesReceived { announced, .. } => {
+            assert_eq!(announced.len(), 1);
+            assert_eq!(
+                announced[0].prefix,
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24))
+            );
+        }
+        _ => panic!("expected RoutesReceived"),
+    }
+
+    session
+        .process_update(UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::new(),
+            nlri: Bytes::new(),
+        })
+        .await;
+    assert!(
+        session
+            .received_eor_families
+            .contains(&(Afi::Ipv4, Safi::Unicast))
+    );
+    match rib_rx.try_recv().expect("expected EndOfRib") {
+        RibUpdate::EndOfRib { afi, safi, .. } => {
+            assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
+        }
+        _ => panic!("expected EndOfRib"),
+    }
+}
+
+/// Control: a capability-less legacy peer gets implicit `(Ipv4, Unicast)` from
+/// `intersect_families` and still installs classic IPv4 body NLRI.
+#[tokio::test]
+async fn ipv4_body_nlri_installs_for_capabilityless_legacy_peer() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_session_with_open_caps(&mut session, 65002, Vec::new()).await;
+    assert_eq!(session.negotiated_families(), &[(Afi::Ipv4, Safi::Unicast)]);
+    rfc7606_drain(&mut rib_rx);
+
+    let legacy_update = UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+        ],
+        false,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    session.process_update(legacy_update).await;
+    match rib_rx.try_recv().expect("expected RoutesReceived") {
+        RibUpdate::RoutesReceived { announced, .. } => {
+            assert_eq!(announced.len(), 1);
+            assert_eq!(
+                announced[0].prefix,
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24))
+            );
+        }
+        _ => panic!("expected RoutesReceived"),
+    }
+}
+
+/// Control: a scoped link-local RFC 8950 session with `(Ipv4, Unicast)`
+/// negotiated still accepts the classic empty-UPDATE End-of-RIB marker even
+/// though classic IPv4 body NLRI is disallowed on scoped link-local peers.
+#[tokio::test]
+async fn scoped_link_local_rfc8950_session_still_accepts_classic_ipv4_eor() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    configure_scoped_link_local_peer(&mut session);
+    session.config.remote_addr = std::net::SocketAddr::new(session.peer_ip, 179);
+    session.config.peer.families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    assert!(
+        session.is_scoped_link_local_peer(),
+        "test fixture must exercise the scoped link-local path"
+    );
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_session_with_open_caps(
+        &mut session,
+        65002,
+        vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::MultiProtocol {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            },
+            Capability::ExtendedNextHop(vec![rustbgpd_wire::ExtendedNextHopFamily {
+                nlri_afi: Afi::Ipv4,
+                nlri_safi: Safi::Unicast,
+                next_hop_afi: Afi::Ipv6,
+            }]),
+            Capability::FourOctetAs { asn: 65002 },
+        ],
+    )
+    .await;
+    rfc7606_drain(&mut rib_rx);
+
+    session
+        .process_update(UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::new(),
+            nlri: Bytes::new(),
+        })
+        .await;
+    assert!(
+        session
+            .received_eor_families
+            .contains(&(Afi::Ipv4, Safi::Unicast)),
+        "RFC 8950 scoped link-local session must accept classic IPv4 End-of-RIB"
+    );
+    match rib_rx.try_recv().expect("expected EndOfRib") {
+        RibUpdate::EndOfRib { afi, safi, .. } => {
+            assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
+        }
+        _ => panic!("expected EndOfRib"),
+    }
+}
+
+/// Regression: on an IPv6-only session under strict next-hop ownership, a
+/// mixed UPDATE carrying negotiated `MP_REACH_NLRI` IPv6 (with the peer's own
+/// IPv6 next hop) plus unnegotiated classic IPv4 body NLRI (with a foreign
+/// `NEXT_HOP`) must still install the IPv6 route and ignore the IPv4 body.
+#[tokio::test]
+async fn ipv6_only_mixed_update_with_foreign_body_next_hop_installs_ipv6_route() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let peer_v6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    session.peer_ip = IpAddr::V6(peer_v6);
+    session.config.remote_addr = std::net::SocketAddr::new(session.peer_ip, 179);
+    session.config.next_hop_ownership_strict_peer = true;
+    session.config.peer.families = vec![(Afi::Ipv6, Safi::Unicast)];
+    session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_session_with_open_caps(
+        &mut session,
+        65002,
+        vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 65002 },
+        ],
+    )
+    .await;
+    rfc7606_drain(&mut rib_rx);
+
+    let v6_prefix = rustbgpd_wire::Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 64);
+    let v4_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let mixed = UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            path_id: 0,
+            prefix: v4_prefix,
+        }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            // Foreign IPv4 NEXT_HOP (not peer_v6): must be ignored because
+            // classic IPv4 body NLRI is unnegotiated on this IPv6-only session.
+            PathAttribute::NextHop(Ipv4Addr::new(198, 51, 100, 99)),
+            PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+                next_hop: IpAddr::V6(peer_v6),
+                link_local_next_hop: None,
+                announced: vec![rustbgpd_wire::NlriEntry {
+                    path_id: 0,
+                    prefix: Prefix::V6(v6_prefix),
+                }],
+                flowspec_announced: Vec::new(),
+                evpn_announced: Vec::new(),
+                bgpls_announced: Vec::new(),
+                vpn_announced: Vec::new(),
+                labeled_announced: Vec::new(),
+                rtc_announced: Vec::new(),
+                vpn_flowspec_announced: Vec::new(),
+            })),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+
+    session.process_update(mixed).await;
+
+    match rib_rx
+        .try_recv()
+        .expect("expected RoutesReceived for IPv6 route")
+    {
+        RibUpdate::RoutesReceived { announced, .. } => {
+            assert_eq!(
+                announced.len(),
+                1,
+                "only the negotiated IPv6 route must install"
+            );
+            assert_eq!(announced[0].prefix, Prefix::V6(v6_prefix));
+        }
+        _ => panic!("expected RoutesReceived"),
+    }
+    assert_eq!(
+        session.known_prefix_count(),
+        1,
+        "only the negotiated IPv6 prefix must be tracked (IPv4 body ignored)"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
 /// RFC 7606 §6: the malformed-UPDATE debug dump must capture the ENTIRE
 /// UPDATE message (no truncation — the message is protocol-bounded) and
 /// list the NLRI involved explicitly, with Add-Path path IDs and per
