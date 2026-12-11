@@ -5943,6 +5943,11 @@ pub fn diff_config_with(
     }
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
+    let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
+    if !managed_svd_binding_changes.is_empty() {
+        copy_evpn_runtime_fields(&mut reload_new, old);
+    }
+    pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
     // `--diff` refuses exactly what the reload refuses.
     let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
@@ -6011,7 +6016,6 @@ pub fn diff_config_with(
         || old.global.blackhole_discard_install_burst != new.global.blackhole_discard_install_burst
         || ((old.global.install_blackhole_discard || new.global.install_blackhole_discard)
             && old.global.honor_blackhole != new.global.honor_blackhole);
-    let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
     let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
         classify_evpn_runtime_change(old, new)
     } else {
@@ -6102,6 +6106,29 @@ pub fn diff_config_with(
         ),
     };
     diff
+}
+
+/// ADR-0140 core isolation is part of the EVPN runtime commit.
+pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
+    target.evpn_instances.clone_from(&source.evpn_instances);
+    target.evpn_ip_vrfs.clone_from(&source.evpn_ip_vrfs);
+    target
+        .ethernet_segments
+        .clone_from(&source.ethernet_segments);
+    target
+        .evpn_core_isolation
+        .clone_from(&source.evpn_core_isolation);
+}
+
+/// Managed devices remain owned by the startup inventory across reloads.
+pub(crate) fn pin_managed_netdevs(candidate: &mut Config, running: &Config) -> bool {
+    if candidate.managed_netdevs == running.managed_netdevs {
+        return false;
+    }
+    candidate
+        .managed_netdevs
+        .clone_from(&running.managed_netdevs);
+    true
 }
 
 /// Compare both projections on the *running* SVDs. The candidate may rename

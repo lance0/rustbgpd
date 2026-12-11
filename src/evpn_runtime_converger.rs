@@ -25,7 +25,7 @@ use rustbgpd_evpn::runtime_plan_shape::{
 use rustbgpd_rib::RibUpdate;
 use rustbgpd_telemetry::BgpMetrics;
 
-use crate::config::{AutoLacpEsis, Config};
+use crate::config::{AutoLacpEsis, Config, copy_evpn_runtime_fields};
 use crate::{
     evpn_dataplane, evpn_imet, evpn_l3_originator, evpn_originator, evpn_segment, evpn_svi,
 };
@@ -281,19 +281,6 @@ pub(crate) struct AutoLacpRoundOutcome {
     pub(crate) collided: BTreeSet<String>,
     /// The re-converge: `Ok(None)` when nothing needed re-converging.
     pub(crate) result: Result<Option<proto::ApplyEvpnRuntimeResponse>, GrpcEvpnRuntimeApplyError>,
-}
-
-/// ADR-0140 `[evpn_core_isolation]` rides the EVPN runtime commit: the
-/// committed config republishes it to the core-isolation controller.
-pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
-    target.evpn_instances.clone_from(&source.evpn_instances);
-    target.evpn_ip_vrfs.clone_from(&source.evpn_ip_vrfs);
-    target
-        .ethernet_segments
-        .clone_from(&source.ethernet_segments);
-    target
-        .evpn_core_isolation
-        .clone_from(&source.evpn_core_isolation);
 }
 
 #[derive(Clone)]

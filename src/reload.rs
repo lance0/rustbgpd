@@ -37,11 +37,12 @@ use rustbgpd_transport::{
     TcpAoRotationStatus,
 };
 
-use crate::config::{self, AcceptedConfigSnapshot, Config, pin_unreconciled_daemon_runtime_fields};
-use crate::config_persister::ConfigMutation;
-use crate::evpn_runtime_converger::{
-    EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal, copy_evpn_runtime_fields,
+use crate::config::{
+    self, AcceptedConfigSnapshot, Config, copy_evpn_runtime_fields,
+    pin_unreconciled_daemon_runtime_fields,
 };
+use crate::config_persister::ConfigMutation;
+use crate::evpn_runtime_converger::{EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
 use crate::policy_admin::{self, CatalogKind, apply_config_event, catalog_config_error};
@@ -2663,14 +2664,13 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
         progress.pending_evpn_restart(&new_config, &desired_config);
     }
-    if new_config.managed_netdevs != current.managed_netdevs {
+    if config::pin_managed_netdevs(&mut new_config, current) {
         progress.pending_restart("[managed_netdevs]");
         error!(
             "[managed_netdevs] changed — the ADR-0091 managed-netdev lifecycle \
              reads this table once at startup. Restart rustbgpd to apply; the \
              dataplane keeps reconciling the startup netdev set until then."
         );
-        new_config.managed_netdevs = current.managed_netdevs.clone();
     }
     if let Err(error) = new_config.validate() {
         let message = match binding_changes.first() {
@@ -5708,6 +5708,7 @@ bridge = "br100"
                 .all(|effect| effect.bucket != "evpn_runtime.apply")
         );
         let diff = config::diff_config(&initial, &candidate);
+        assert_eq!(diff.reload_validation_error, None);
         let text = config::format_config_diff(&diff);
         assert!(text.contains("vx-svd") && text.contains(expected), "{text}");
         let json = config::config_diff_json_value(&diff);
@@ -5743,14 +5744,57 @@ l3vxlan_device = "vni5000"
 table_id = 5000
 "#;
 
+    const MANAGED_BLUE_VRF: &str =
+        "\n[[managed_netdevs.vrfs]]\nname = \"vrf-blue\"\ntable_id = 5000\n";
+
+    fn conflicting_svd_remap() -> String {
+        managed_svd_source(Some(300))
+            + "\n[[fib_tables]]\nname = \"edge\"\ntable_id = 5000\nmetric = 200\n"
+    }
+
     #[tokio::test]
     async fn managed_svd_pin_rejects_fib_collision_before_dispatch() {
         check_pinned_table(BLUE_IP_VRF, "[[evpn_ip_vrfs]]").await;
-        check_pinned_table(
-            "\n[[managed_netdevs.vrfs]]\nname = \"vrf-blue\"\ntable_id = 5000\n",
-            "[managed_netdevs]",
-        )
-        .await;
+        check_pinned_table(MANAGED_BLUE_VRF, "[managed_netdevs]").await;
+    }
+
+    #[test]
+    fn managed_svd_diff_refuses_held_ip_vrf_table() {
+        check_pinned_table_diff(BLUE_IP_VRF, "evpn_ip_vrfs_changed");
+    }
+
+    #[test]
+    fn managed_svd_diff_refuses_held_managed_vrf_table() {
+        check_pinned_table_diff(MANAGED_BLUE_VRF, "managed_netdevs_changed");
+    }
+
+    fn check_pinned_table_diff(owner: &str, restart_field: &str) {
+        let initial = load_config_from_toml("svd-start", &(managed_svd_source(Some(200)) + owner));
+        let desired = conflicting_svd_remap();
+        let candidate = load_config_from_toml("svd-target", &desired);
+        let diff = config::diff_config(&initial, &candidate);
+        assert!(
+            diff.reload_validation_error
+                .as_deref()
+                .is_some_and(|error| error.contains("5000"))
+        );
+        assert!(matches!(
+            diff.sighup_route,
+            config::SighupReloadRoute::Rejected { .. }
+        ));
+        let text = config::format_config_diff(&diff);
+        assert!(
+            text.contains("reload.validate") && !text.contains("Reload-applied changes:"),
+            "{text}"
+        );
+        let json = config::config_diff_json_value(&diff);
+        assert_eq!(json["reload_applied"], serde_json::json!({}));
+        assert_eq!(json["restart_required"][restart_field], true, "{json}");
+        assert!(
+            json["restart_required"]["managed_svd_binding_changes"]
+                .to_string()
+                .contains("vx-svd")
+        );
     }
 
     async fn check_pinned_table(owner: &str, field: &str) {
@@ -5758,8 +5802,7 @@ table_id = 5000
         let initial = load_config_from_toml("svd-start", &(source + owner));
         let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
         let generation = coordinator.lock().unwrap().model().generation();
-        let desired = managed_svd_source(Some(300))
-            + "\n[[fib_tables]]\nname = \"edge\"\ntable_id = 5000\nmetric = 200\n";
+        let desired = conflicting_svd_remap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, desired).unwrap();
