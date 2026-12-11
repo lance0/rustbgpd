@@ -49,6 +49,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::sync::Arc;
@@ -425,7 +426,10 @@ async fn linux_dataplane_installs_and_withdraws_l3_triple() {
 async fn check_empty_scope(dp: &mut LinuxDataplane, router_mac: MacAddress, ifindex: u32) {
     let vrfs = actor_ip_vrfs(router_mac);
     let id = IpVrfId::new(L3VNI).unwrap();
-    let empty = dp.dump_l3_adoption_candidates(&vrfs).await.unwrap();
+    let empty = dp
+        .dump_l3_adoption_candidates(&vrfs, &BTreeMap::new())
+        .await
+        .unwrap();
     assert!(empty.is_empty());
     assert_eq!(
         empty.verified_scopes.get(&id),
@@ -436,7 +440,10 @@ async fn check_empty_scope(dp: &mut LinuxDataplane, router_mac: MacAddress, ifin
     // The device name, VXLAN ID and ifindex still match, but the device
     // no longer belongs to this VRF. An empty result cannot prove absence.
     run("ip", &["link", "set", "l3vxlan-test", "nomaster"]);
-    let detached = dp.dump_l3_adoption_candidates(&vrfs).await.unwrap();
+    let detached = dp
+        .dump_l3_adoption_candidates(&vrfs, &BTreeMap::new())
+        .await
+        .unwrap();
     assert!(detached.is_empty());
     assert!(!detached.verified_scopes.contains_key(&id));
 }

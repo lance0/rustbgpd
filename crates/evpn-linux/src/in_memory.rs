@@ -32,6 +32,7 @@ use crate::dataplane::{
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
+    PriorTableRoute,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -411,8 +412,9 @@ impl Dataplane for InMemoryDataplane {
     fn dump_l3_adoption_candidates(
         &mut self,
         ip_vrfs: &IpVrfTable,
+        prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> impl Future<Output = Option<L3AdoptionDump>> + Send {
-        let result = self.dump_l3_adoption_candidates_inner(ip_vrfs);
+        let result = self.dump_l3_adoption_candidates_inner(ip_vrfs, prior_tables);
         async move { result }
     }
 
@@ -1265,8 +1267,12 @@ impl InMemoryDataplane {
     /// depends on). Mirrors the real impl's scoping: routes match by
     /// configured `table_id`; neighbor / FDB rows match by managed
     /// L3VXLAN ifindex (staged via `set_l3vxlan_ifindex`).
-    fn dump_l3_adoption_candidates_inner(&self, ip_vrfs: &IpVrfTable) -> Option<L3AdoptionDump> {
-        if ip_vrfs.is_empty() {
+    fn dump_l3_adoption_candidates_inner(
+        &self,
+        ip_vrfs: &IpVrfTable,
+        prior_tables: &BTreeMap<u32, IpVrfId>,
+    ) -> Option<L3AdoptionDump> {
+        if ip_vrfs.is_empty() && prior_tables.is_empty() {
             return Some(L3AdoptionDump::default());
         }
         let mut state = self.state.lock().expect("poisoned");
@@ -1274,14 +1280,10 @@ impl InMemoryDataplane {
             state.l3_adoption_dump_failures -= 1;
             return None;
         }
-        let tables: BTreeMap<u32, IpVrfId> =
-            ip_vrfs.iter().map(|vrf| (vrf.table_id, vrf.id)).collect();
-        let configured: std::collections::BTreeSet<IpVrfId> =
-            ip_vrfs.iter().map(|vrf| vrf.id).collect();
         let managed: BTreeMap<u32, IpVrfId> = state
             .l3vxlan_ifindexes
             .iter()
-            .filter(|(vrf_id, _)| configured.contains(vrf_id))
+            .filter(|(vrf_id, _)| ip_vrfs.get_by_id(**vrf_id).is_some())
             .map(|(vrf_id, ifindex)| (*ifindex, *vrf_id))
             .collect();
 
@@ -1299,29 +1301,20 @@ impl InMemoryDataplane {
                     .insert(vrf.id, (*table_id, *l3vxlan_ifindex));
             }
         }
-        for (&(table_id, prefix), row) in &state.l3_routes {
-            let Some(vrf_id) = tables.get(&table_id).copied() else {
-                continue;
-            };
-            if !row.marked {
-                // LAN-283: unmarked row in a configured table —
-                // foreign state the actor must fail closed on.
-                out.foreign_routes.insert((vrf_id, prefix));
-                continue;
-            }
-            out.routes.insert(
-                (vrf_id, prefix),
-                AdoptedL3Route {
-                    table_id,
-                    l3vxlan_ifindex: row.l3vxlan_ifindex,
-                    next_hop: row.next_hop,
-                    next_hops: match &row.targets {
-                        InMemoryL3RouteTargets::Single { next_hop } => vec![*next_hop],
-                        InMemoryL3RouteTargets::Ecmp { next_hops } => next_hops.clone(),
-                    },
-                },
-            );
-        }
+        out.admit_prior_tables(
+            prior_tables,
+            |table| ip_vrfs.get_by_table_id(table).is_some(),
+            |table| {
+                table != 0
+                    && state.ip_vrf_statuses.values().any(|status| {
+                        matches!(
+                            status,
+                            IpVrfStatus::Ready { table_id, .. } if *table_id == table
+                        )
+                    })
+            },
+        );
+        collect_l3_routes(&state, ip_vrfs, &mut out);
         for (&(ifindex, next_hop), row) in &state.l3_neighbors {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
                 continue;
@@ -1360,6 +1353,34 @@ impl InMemoryDataplane {
                 .insert((ifindex, router_mac), AdoptedL3VxlanFdb { vrf_id, target });
         }
         Some(out)
+    }
+}
+
+fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDump) {
+    for (&(table_id, prefix), row) in &state.l3_routes {
+        let observed = || AdoptedL3Route {
+            table_id,
+            l3vxlan_ifindex: row.l3vxlan_ifindex,
+            next_hop: row.next_hop,
+            next_hops: match &row.targets {
+                InMemoryL3RouteTargets::Single { next_hop } => vec![*next_hop],
+                InMemoryL3RouteTargets::Ecmp { next_hops } => next_hops.clone(),
+            },
+        };
+        if let Some(vrf) = ip_vrfs.get_by_table_id(table_id) {
+            if row.marked {
+                out.routes.insert((vrf.id, prefix), observed());
+            } else {
+                out.foreign_routes.insert((vrf.id, prefix));
+            }
+        } else if out.verified_prior_tables.contains_key(&table_id) {
+            let prior = if row.marked {
+                PriorTableRoute::Exact(observed())
+            } else {
+                PriorTableRoute::Foreign
+            };
+            out.prior_table_routes.insert((table_id, prefix), prior);
+        }
     }
 }
 

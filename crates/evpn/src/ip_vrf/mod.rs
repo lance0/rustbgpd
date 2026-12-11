@@ -352,6 +352,20 @@ impl IpVrfTable {
         self.by_name.get(name)
     }
 
+    /// Look up the configured owner of a kernel route table.
+    #[must_use]
+    pub fn get_by_table_id(&self, table_id: u32) -> Option<&IpVrf> {
+        self.by_table_id
+            .get(&table_id)
+            .and_then(|name| self.get(name))
+    }
+
+    /// Look up a VRF by its L3VNI.
+    #[must_use]
+    pub fn get_by_id(&self, id: IpVrfId) -> Option<&IpVrf> {
+        self.by_id.get(&id).and_then(|name| self.get(name))
+    }
+
     /// Whether any L2VNI has referenced this IP-VRF via
     /// `[[evpn_instances]].ip_vrf`. Surfaced by the config layer for
     /// emitting "declared but unused" warnings.

@@ -82,6 +82,21 @@ pub enum AdoptedL3VxlanFdbTarget {
     },
 }
 
+/// One route key observed in an admitted same-VRF prior table — a
+/// `table_id` the VRF's definition has since migrated away from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PriorTableRoute {
+    /// Full marker row: every identity a symmetric remove needs.
+    Exact(AdoptedL3Route),
+    /// Marker matched but the row lacks a gateway, output device or
+    /// destination, or more than one row shares the key. Not proof of
+    /// absence.
+    Unusable,
+    /// Another writer's row at this key. Positive evidence the old row
+    /// is gone; never deleted.
+    Foreign,
+}
+
 /// Marker-matching kernel L3 state surfaced by one
 /// [`crate::Dataplane::dump_l3_adoption_candidates`] call.
 ///
@@ -100,6 +115,17 @@ pub struct L3AdoptionDump {
     /// Marked routes whose forwarding value is missing or ambiguous.
     /// Their absence from `routes` is not proof of withdrawal.
     pub unusable_routes: BTreeSet<(IpVrfId, EvpnIpPrefixValue)>,
+    /// Same-VRF prior tables this census actually covered, keyed by the
+    /// prior `table_id`. A table is admitted only when no current
+    /// config or kernel VRF device claims it and the VRF's current
+    /// definition has a verified scope. A key absent from
+    /// `prior_table_routes` proves absence only for a table listed
+    /// here.
+    pub verified_prior_tables: BTreeMap<u32, IpVrfId>,
+    /// `(prior table_id, prefix)` → observation. Keyed by table so the
+    /// same prefix on the old and current tables cannot collide with
+    /// `routes`.
+    pub prior_table_routes: BTreeMap<(u32, EvpnIpPrefixValue), PriorTableRoute>,
     /// `(l3vxlan_ifindex, next_hop)` → observed neighbor.
     pub neighbors: BTreeMap<(u32, IpAddr), AdoptedL3Neighbor>,
     /// `(l3vxlan_ifindex, router_mac)` → adopted FDB row identity.
@@ -130,5 +156,95 @@ impl L3AdoptionDump {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty() && self.neighbors.is_empty() && self.l3vxlan_fdb.is_empty()
+    }
+
+    /// Admit same-VRF prior route tables for this census.
+    ///
+    /// A table is admitted only when no current IP-VRF definition and
+    /// no observed kernel VRF device claims it, and the VRF's current
+    /// definition already has a verified scope in this dump. The
+    /// predicate closures keep the callers from cloning a table set.
+    /// Call this after building `verified_scopes`; matching rows are
+    /// then routed into `prior_table_routes`.
+    pub(crate) fn admit_prior_tables(
+        &mut self,
+        prior_tables: &BTreeMap<u32, IpVrfId>,
+        scope_claims_table: impl Fn(u32) -> bool,
+        kernel_binds_table: impl Fn(u32) -> bool,
+    ) {
+        if prior_tables.is_empty() {
+            return;
+        }
+        for (&table_id, &vrf_id) in prior_tables {
+            if scope_claims_table(table_id)
+                || kernel_binds_table(table_id)
+                || !self.verified_scopes.contains_key(&vrf_id)
+            {
+                continue;
+            }
+            self.verified_prior_tables.insert(table_id, vrf_id);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "the test helper constructs a fixed valid VNI"
+)]
+mod tests {
+    use super::*;
+
+    fn vrf(id: u32) -> IpVrfId {
+        IpVrfId::new(id).unwrap()
+    }
+
+    fn ready_dump(id: IpVrfId) -> L3AdoptionDump {
+        let mut dump = L3AdoptionDump::default();
+        dump.verified_scopes.insert(id, (301, 42));
+        dump
+    }
+
+    #[test]
+    fn unclaimed_prior_table_with_ready_vrf_is_admitted() {
+        let id = vrf(101);
+        let prior = BTreeMap::from([(201, id)]);
+        let mut dump = ready_dump(id);
+        dump.admit_prior_tables(&prior, |_| false, |_| false);
+        assert_eq!(dump.verified_prior_tables, prior);
+    }
+
+    #[test]
+    fn prior_table_claimed_by_current_config_is_not_admitted() {
+        let id = vrf(101);
+        let mut dump = ready_dump(id);
+        dump.admit_prior_tables(&BTreeMap::from([(201, id)]), |t| t == 201, |_| false);
+        assert!(dump.verified_prior_tables.is_empty());
+    }
+
+    #[test]
+    fn prior_table_bound_by_a_kernel_vrf_device_is_not_admitted() {
+        let id = vrf(101);
+        let mut dump = ready_dump(id);
+        dump.admit_prior_tables(&BTreeMap::from([(201, id)]), |_| false, |t| t == 201);
+        assert!(dump.verified_prior_tables.is_empty());
+    }
+
+    #[test]
+    fn prior_table_without_a_ready_current_vrf_is_not_admitted() {
+        let mut dump = L3AdoptionDump::default();
+        dump.admit_prior_tables(&BTreeMap::from([(201, vrf(101))]), |_| false, |_| false);
+        assert!(dump.verified_prior_tables.is_empty());
+    }
+
+    #[test]
+    fn empty_prior_tables_scan_nothing() {
+        let mut dump = L3AdoptionDump::default();
+        dump.admit_prior_tables(
+            &BTreeMap::new(),
+            |_| panic!("empty prior set must not scan current config"),
+            |_| panic!("empty prior set must not scan kernel VRFs"),
+        );
+        assert!(dump.verified_prior_tables.is_empty());
     }
 }

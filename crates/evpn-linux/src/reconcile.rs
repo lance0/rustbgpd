@@ -659,17 +659,6 @@ enum SelfReceiptAction {
     Drop,
 }
 
-/// An IP-VRF definition kept after it left current intent while owned
-/// L3 rows still reference its table/device identity. Later cleanup
-/// revalidates against this original identity; current config never
-/// supplies a substitute.
-#[derive(Debug, Clone)]
-struct RetainedL3Vrf {
-    definition: IpVrf,
-    /// Last verified L3VXLAN ifindex, if the VRF was ever Ready.
-    l3vxlan_ifindex: Option<u32>,
-}
-
 /// Outcome of revalidating one owned L3 withdrawal against a complete
 /// census.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,7 +688,9 @@ struct ActorState {
     pending_fdb_attempt: Option<PendingFdbAttempt>,
     /// Original IP-VRF definitions retained for cleanup after their
     /// config leaves current intent.
-    l3_retained_vrfs: BTreeMap<IpVrfId, RetainedL3Vrf>,
+    l3_retained_vrfs: BTreeMap<IpVrfId, IpVrf>,
+    /// Tables that still contain an owned install after a VRF's table changed.
+    l3_prior_tables: BTreeMap<u32, IpVrfId>,
     /// Retry schedule for FDB ops, keyed by `(VNI, MAC)`.
     retry: RetrySchedule<(EvpnInstanceId, MacAddress)>,
     /// Flood-row ops keyed by `(VNI, dst)`: one VNI's zero-MAC entry
@@ -1030,6 +1021,7 @@ impl ActorState {
             owned: OwnedSet::new(),
             pending_fdb_attempt: None,
             l3_retained_vrfs: BTreeMap::new(),
+            l3_prior_tables: BTreeMap::new(),
             retry: RetrySchedule::new(),
             flood_retry: RetrySchedule::new(),
             flood_permanent_failures: BTreeMap::new(),
@@ -2183,7 +2175,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if !l3_work_requires_census || l3_scope.is_empty() {
                     None
                 } else {
-                    self.dataplane.dump_l3_adoption_candidates(l3_scope).await
+                    self.dataplane
+                        .dump_l3_adoption_candidates(l3_scope, &self.state.l3_prior_tables)
+                        .await
                 };
             let l3_guard_failed = l3_work_requires_census && l3_live.is_none();
             if l3_guard_failed {
@@ -2193,7 +2187,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 );
             }
             if let Some(live) = &l3_live {
-                self.relinquish_foreign_l3(live, intent.ip_vrfs.as_ref());
+                self.relinquish_foreign_l3(live);
             }
 
             if self.state.l3_adoption_reap_after.is_none() && !intent.ip_vrfs.is_empty() {
@@ -2205,8 +2199,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         // VRFs. Adoption stays scoped to current config:
                         // a retained definition is cleanup evidence,
                         // never a reason to adopt a new row.
-                        let current_has_vrf =
-                            |id: IpVrfId| intent.ip_vrfs.iter().any(|vrf| vrf.id == id);
+                        let current_has_vrf = |id| intent.ip_vrfs.get_by_id(id).is_some();
                         for (&(vrf_id, prefix), route) in &dump.routes {
                             if !current_has_vrf(vrf_id) {
                                 continue;
@@ -2419,6 +2412,30 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             continue;
                         }
                     }
+                }
+                // Phase A must settle the old table before Phase C can
+                // reuse its (VRF, prefix) receipt for a different kernel row.
+                if let DataplaneOp::AddRemoteIpRoute {
+                    vrf_id,
+                    prefix,
+                    table_id,
+                    ..
+                }
+                | DataplaneOp::AddRemoteIpRouteEcmp {
+                    vrf_id,
+                    prefix,
+                    table_id,
+                    ..
+                } = op
+                    && self
+                        .state
+                        .l3_owned
+                        .installs
+                        .get(&(*vrf_id, *prefix))
+                        .is_some_and(|install| install.table_id != *table_id)
+                {
+                    l3_pass_had_failures = true;
+                    continue;
                 }
                 // LAN-283 foreign-state guard against the live
                 // ownership dump fetched above.
@@ -2727,10 +2744,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.l3_retry.retain(|_| false);
         }
 
-        // Retire a retained definition only once no owned or adopted row
-        // still needs its original identity. A definition whose VRF id is
-        // current again stays as conflict evidence; it never authorizes a
-        // delete against the current definition.
         self.prune_l3_retained_vrfs();
 
         let status = build_instance_status(&intent.instances, &probes);
@@ -4155,25 +4168,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// belongs to our original VRF/device identity. Relinquish only
     /// when the census also proves that identity, so unverified
     /// evidence never discards the wrong owner.
-    fn relinquish_foreign_l3(
-        &mut self,
-        live: &crate::l3_adoption::L3AdoptionDump,
-        current: &IpVrfTable,
-    ) {
+    fn relinquish_foreign_l3(&mut self, live: &crate::l3_adoption::L3AdoptionDump) {
         let mut taken_routes: Vec<(IpVrfId, EvpnIpPrefixValue)> = Vec::new();
         for (key, install) in &self.state.l3_owned.installs {
             if !live.foreign_routes.contains(key) || live.routes.contains_key(key) {
                 continue;
             }
-            if l3_verified_identity(
-                key.0,
-                Some(install.table_id),
-                install.l3vxlan_ifindex,
-                live,
-                &self.state.l3_retained_vrfs,
-                current,
-            )
-            .is_some()
+            // These foreign keys came from the VRF's current table.
+            // A receipt for its former table needs table-qualified evidence.
+            if live.verified_scopes.get(&key.0)
+                == Some(&(install.table_id, install.l3vxlan_ifindex))
             {
                 taken_routes.push(*key);
             }
@@ -4194,16 +4198,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 continue;
             }
             // The receipt's original owner, not today's ifindex map.
-            if l3_verified_identity(
-                receipt.vrf_id,
-                None,
-                key.0,
-                live,
-                &self.state.l3_retained_vrfs,
-                current,
-            )
-            .is_some()
-            {
+            if l3_verified_identity(receipt.vrf_id, None, key.0, live).is_some() {
                 taken_neighbors.push(key);
             }
         }
@@ -4222,16 +4217,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if !live.foreign_fdb.contains(&key) || live.l3vxlan_fdb.contains_key(&key) {
                 continue;
             }
-            if l3_verified_identity(
-                receipt.vrf_id,
-                None,
-                key.0,
-                live,
-                &self.state.l3_retained_vrfs,
-                current,
-            )
-            .is_some()
-            {
+            if l3_verified_identity(receipt.vrf_id, None, key.0, live).is_some() {
                 taken_fdb.push(key);
             }
         }
@@ -4835,7 +4821,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // replacement row (same rationale as the slice-2 snapshot
         // re-check). On dump failure, keep everything and retry next
         // pass — never reap off a stale view.
-        let Some(fresh) = self.dataplane.dump_l3_adoption_candidates(ip_vrfs).await else {
+        let Some(fresh) = self
+            .dataplane
+            .dump_l3_adoption_candidates(ip_vrfs, &BTreeMap::new())
+            .await
+        else {
             return;
         };
         self.state
@@ -5632,23 +5622,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if current.get(&old.name) == Some(old) {
                     continue;
                 }
-                let retained_ifindex = match self.state.last_ip_vrf_status.get(&old.id) {
-                    Some(IpVrfStatus::Ready {
-                        l3vxlan_ifindex, ..
-                    }) => Some(*l3vxlan_ifindex),
-                    _ => None,
-                };
-                // Retain every changed or removed definition, including
-                // a direct same-id redefine; the prune below drops it
-                // again when no receipt still needs it.
-                self.state
-                    .l3_retained_vrfs
-                    .entry(old.id)
-                    .or_insert_with(|| RetainedL3Vrf {
-                        definition: old.clone(),
-                        l3vxlan_ifindex: retained_ifindex,
-                    });
+                if current.get_by_id(old.id).is_none() {
+                    self.state.l3_retained_vrfs.insert(old.id, old.clone());
+                }
                 self.state.last_ip_vrf_status.remove(&old.id);
+            }
+        }
+        self.state
+            .l3_retained_vrfs
+            .retain(|id, _| current.get_by_id(*id).is_none());
+        // Only rebuild this small census supplement on config publication.
+        // Derive it from actual receipts, not from the first definition of
+        // the VRF: a second migration may arrive before cleanup finishes.
+        self.state.l3_prior_tables.clear();
+        for ((id, _), install) in &self.state.l3_owned.installs {
+            let definition = current
+                .get_by_id(*id)
+                .or_else(|| self.state.l3_retained_vrfs.get(id));
+            if definition.is_some_and(|vrf| vrf.table_id != install.table_id) {
+                self.state.l3_prior_tables.insert(install.table_id, *id);
             }
         }
         self.state.last_ip_vrf_definitions = Some(Arc::clone(current));
@@ -5664,16 +5656,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         let mut scope = current.clone();
         for retained in self.state.l3_retained_vrfs.values() {
-            insert_l3_scope(&mut scope, &retained.definition);
+            insert_l3_scope(&mut scope, retained);
         }
         Some(scope)
     }
 
-    /// Retire retained definitions once no owned or adopted row needs
-    /// their original identity. An entry whose id is current again stays
-    /// while rows need cleanup: it is conflict evidence, never a source
-    /// of the current definition's identity.
+    /// Drop scopes as soon as their last receipt retires.
     fn prune_l3_retained_vrfs(&mut self) {
+        if !self.state.l3_prior_tables.is_empty() {
+            let mut needed = BTreeMap::new();
+            for ((id, _), install) in &self.state.l3_owned.installs {
+                if self.state.l3_prior_tables.get(&install.table_id) == Some(id) {
+                    needed.insert(install.table_id, *id);
+                }
+            }
+            self.state.l3_prior_tables = needed;
+        }
         if self.state.l3_retained_vrfs.is_empty() {
             return;
         }
@@ -6337,7 +6335,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     None
                 } else {
                     self.dataplane
-                        .dump_l3_adoption_candidates(l3_drain_scope)
+                        .dump_l3_adoption_candidates(l3_drain_scope, &self.state.l3_prior_tables)
                         .await
                 };
             let mut l3_drain_withheld = !l3_drain_plan.ops.is_empty() && l3_drain_live.is_none();
@@ -9407,8 +9405,22 @@ fn l3_foreign_disposition(
             .foreign_fdb
             .contains(&(*l3vxlan_ifindex, *router_mac))
             .then_some(L3ForeignDisposition::BlockReplace),
-        DataplaneOp::RemoveRemoteIpRoute { vrf_id, prefix, .. }
-        | DataplaneOp::RemoveRemoteIpRouteEcmp { vrf_id, prefix, .. } => {
+        DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id,
+            prefix,
+            table_id,
+            ..
+        }
+        | DataplaneOp::RemoveRemoteIpRouteEcmp {
+            vrf_id,
+            prefix,
+            table_id,
+            ..
+        } => {
+            if live.verified_prior_tables.get(table_id) == Some(vrf_id) {
+                // Already compared against the separate prior-table census.
+                return None;
+            }
             let key = (*vrf_id, *prefix);
             (live.foreign_routes.contains(&key) && !live.routes.contains_key(&key))
                 .then_some(L3ForeignDisposition::SkipDelete)
@@ -9521,91 +9533,52 @@ fn insert_l3_scope(scope: &mut IpVrfTable, vrf: &IpVrf) {
     }
 }
 
-/// Probe-relevant topology of one IP-VRF for cleanup identity. RD, RT,
-/// overlay mode and the operator handle are not part of what programmed
-/// a kernel row, so changing only those must not block a delete forever.
-fn l3_same_topology(a: &IpVrf, b: &IpVrf) -> bool {
-    a.id == b.id
-        && a.table_id == b.table_id
-        && a.vrf_device == b.vrf_device
-        && a.l3vxlan_device == b.l3vxlan_device
-        && a.local_vtep_ip == b.local_vtep_ip
-        && a.router_mac == b.router_mac
-}
-
-/// Current definition for a retained id, if one exists. The name fast
-/// path keeps the common direct-redefine lookup off the table scan.
-fn l3_current_definition<'a>(
-    current: &'a IpVrfTable,
-    retained: &RetainedL3Vrf,
-) -> Option<&'a IpVrf> {
-    current
-        .get(&retained.definition.name)
-        .filter(|definition| definition.id == retained.definition.id)
-        .or_else(|| {
-            current
-                .iter()
-                .find(|definition| definition.id == retained.definition.id)
-        })
-}
-
-/// Verified original `(table_id, L3VXLAN ifindex)` for one IP-VRF under
-/// the target row's identity.
+/// Verified `(table_id, L3VXLAN ifindex)` for one IP-VRF under the
+/// target row's identity.
 ///
-/// A retained definition supplies a departed VRF's identity. When the
-/// same id is current again, only a topology-identical definition or a
-/// target that cannot be the retained original may authorize the
-/// delete; a coincidental `(table, ifindex)` collision with a changed
-/// definition does not.
+/// The receipt's device must match the census scope verified for the
+/// original VRF id. A route receipt may name a same-VRF prior table
+/// that this census admitted; neighbor/FDB receipts carry no table and
+/// resolve only through the current verified scope.
 fn l3_verified_identity(
     vrf_id: IpVrfId,
     target_table: Option<u32>,
     target_ifindex: u32,
     live: &crate::l3_adoption::L3AdoptionDump,
-    retained: &BTreeMap<IpVrfId, RetainedL3Vrf>,
-    current: &IpVrfTable,
 ) -> Option<(u32, u32)> {
     let &(verified_table, verified_ifindex) = live.verified_scopes.get(&vrf_id)?;
-    if verified_ifindex != target_ifindex
-        || target_table.is_some_and(|table| table != verified_table)
-    {
+    if verified_ifindex != target_ifindex {
         return None;
     }
-    let Some(retained) = retained.get(&vrf_id) else {
-        // The census scope only contains current config for this id.
+    let Some(target_table) = target_table else {
         return Some((verified_table, verified_ifindex));
     };
-    let current_definition = l3_current_definition(current, retained);
-    let same_topology = current_definition
-        .is_some_and(|definition| l3_same_topology(definition, &retained.definition));
-    if current_definition.is_none() || same_topology {
-        // Departed, or still the same programmed topology: the
-        // retained identity is the original.
-        if verified_table != retained.definition.table_id
-            || retained
-                .l3vxlan_ifindex
-                .is_some_and(|retained_ifindex| retained_ifindex != verified_ifindex)
-        {
-            return None;
-        }
+    if target_table == verified_table {
         return Some((verified_table, verified_ifindex));
     }
-    // A conflicting current definition exists. The target may only be a
-    // later new-identity receipt: it must match the current verified
-    // identity and be distinguishable from the retained original.
-    let target_is_original = retained.l3vxlan_ifindex == Some(target_ifindex)
-        && target_table.is_none_or(|table| table == retained.definition.table_id);
-    if target_is_original || retained.l3vxlan_ifindex.is_none() {
-        return None;
-    }
-    let current_definition = current_definition?;
-    (current_definition.table_id == verified_table && verified_ifindex == target_ifindex)
-        .then_some((verified_table, verified_ifindex))
+    // A same-VRF table the definition migrated away from is verified
+    // only when this census actually admitted that table.
+    (live.verified_prior_tables.get(&target_table) == Some(&vrf_id))
+        .then_some((target_table, verified_ifindex))
 }
 
-/// Compare one owned route withdrawal with the census. Both the planned
-/// target set and the observed set are already canonical, so the check
-/// borrows them without cloning or sorting.
+/// Full-shape match for one observed route row against the owned
+/// receipt. Table, output device and every canonical gateway must
+/// agree; the key alone never proves the row is ours.
+fn l3_route_shape_matches(
+    row: &crate::l3_adoption::AdoptedL3Route,
+    table_id: u32,
+    l3vxlan_ifindex: u32,
+    expected: &[IpAddr],
+) -> bool {
+    row.table_id == table_id
+        && row.l3vxlan_ifindex == l3vxlan_ifindex
+        && row.next_hops.as_slice() == expected
+}
+
+/// Compare one owned route withdrawal with the current-table census.
+/// Both the planned target set and the observed set are already
+/// canonical, so the check borrows them without cloning or sorting.
 fn l3_route_withdrawal(
     key: (IpVrfId, EvpnIpPrefixValue),
     table_id: u32,
@@ -9620,10 +9593,7 @@ fn l3_route_withdrawal(
     match live.routes.get(&key) {
         Some(_) if foreign => L3Withdrawal::Inconclusive,
         Some(row) => {
-            let exact = row.table_id == table_id
-                && row.l3vxlan_ifindex == l3vxlan_ifindex
-                && row.next_hops.as_slice() == expected;
-            if exact {
+            if l3_route_shape_matches(row, table_id, l3vxlan_ifindex, expected) {
                 L3Withdrawal::Exact
             } else {
                 L3Withdrawal::Foreign
@@ -9631,6 +9601,115 @@ fn l3_route_withdrawal(
         }
         None if foreign => L3Withdrawal::Foreign,
         None => L3Withdrawal::Absent,
+    }
+}
+
+/// Compare one owned route withdrawal with an admitted same-VRF prior
+/// table. A missing observation proves absence only for a table this
+/// census admitted; callers reach here through
+/// [`l3_verified_identity`], which enforces that admission.
+fn l3_prior_route_withdrawal(
+    vrf_id: IpVrfId,
+    table_id: u32,
+    prefix: EvpnIpPrefixValue,
+    l3vxlan_ifindex: u32,
+    expected: &[IpAddr],
+    live: &crate::l3_adoption::L3AdoptionDump,
+) -> L3Withdrawal {
+    if live.verified_prior_tables.get(&table_id) != Some(&vrf_id) {
+        return L3Withdrawal::Inconclusive;
+    }
+    match live.prior_table_routes.get(&(table_id, prefix)) {
+        Some(crate::l3_adoption::PriorTableRoute::Exact(row)) => {
+            if l3_route_shape_matches(row, table_id, l3vxlan_ifindex, expected) {
+                L3Withdrawal::Exact
+            } else {
+                L3Withdrawal::Foreign
+            }
+        }
+        Some(crate::l3_adoption::PriorTableRoute::Unusable) => L3Withdrawal::Inconclusive,
+        Some(crate::l3_adoption::PriorTableRoute::Foreign) => L3Withdrawal::Foreign,
+        None => L3Withdrawal::Absent,
+    }
+}
+
+/// Revalidate one owned route withdrawal against the census.
+///
+/// A receipt whose original VRF/device identity is not verified may
+/// still be relinquished when its table now belongs to a *different*
+/// configured VRF whose own scope this census verified. Every other
+/// mismatch — including a same-VRF same-table stale ifindex — stays
+/// inconclusive; no delete is authorized from an unverified identity.
+fn l3_route_withdrawal_for(
+    vrf_id: IpVrfId,
+    prefix: EvpnIpPrefixValue,
+    table_id: u32,
+    l3vxlan_ifindex: u32,
+    expected: &[IpAddr],
+    live: &crate::l3_adoption::L3AdoptionDump,
+    current: &IpVrfTable,
+) -> L3Withdrawal {
+    let Some((verified_table, verified_ifindex)) =
+        l3_verified_identity(vrf_id, Some(table_id), l3vxlan_ifindex, live)
+    else {
+        let rekeyed = current.get_by_table_id(table_id).is_some_and(|owner| {
+            owner.id != vrf_id
+                && live
+                    .verified_scopes
+                    .get(&owner.id)
+                    .is_some_and(|(table, _)| *table == table_id)
+        });
+        return if rekeyed {
+            L3Withdrawal::Foreign
+        } else {
+            L3Withdrawal::Inconclusive
+        };
+    };
+    if live.verified_scopes.get(&vrf_id).map(|(table, _)| *table) == Some(verified_table) {
+        l3_route_withdrawal(
+            (vrf_id, prefix),
+            verified_table,
+            verified_ifindex,
+            expected,
+            live,
+        )
+    } else {
+        l3_prior_route_withdrawal(
+            vrf_id,
+            verified_table,
+            prefix,
+            verified_ifindex,
+            expected,
+            live,
+        )
+    }
+}
+
+/// Relinquish obsolete resolution bookkeeping after a rekey that left
+/// no verified scope for the original id.
+///
+/// The replacement is proven only by the departed definition's own
+/// table *and* the exact receipt device this census verified for the
+/// replacement owner. The device alone never establishes an owner.
+fn l3_rekeyed_resolution(
+    vrf_id: IpVrfId,
+    target_ifindex: u32,
+    live: &crate::l3_adoption::L3AdoptionDump,
+    departed: &BTreeMap<IpVrfId, IpVrf>,
+    current: &IpVrfTable,
+) -> L3Withdrawal {
+    let Some(old) = departed.get(&vrf_id) else {
+        return L3Withdrawal::Inconclusive;
+    };
+    let Some(owner) = current.get_by_table_id(old.table_id) else {
+        return L3Withdrawal::Inconclusive;
+    };
+    if owner.id != vrf_id
+        && live.verified_scopes.get(&owner.id) == Some(&(old.table_id, target_ifindex))
+    {
+        L3Withdrawal::Foreign
+    } else {
+        L3Withdrawal::Inconclusive
     }
 }
 
@@ -9649,50 +9728,9 @@ fn l3_withdrawal_revalidation(
     op: &DataplaneOp,
     live: &crate::l3_adoption::L3AdoptionDump,
     owned: &crate::l3_diff::L3OwnedState,
-    retained: &BTreeMap<IpVrfId, RetainedL3Vrf>,
+    departed: &BTreeMap<IpVrfId, IpVrf>,
     current: &IpVrfTable,
 ) -> Option<L3Withdrawal> {
-    let verified = match op {
-        DataplaneOp::RemoveRemoteIpRoute {
-            vrf_id,
-            table_id,
-            l3vxlan_ifindex,
-            ..
-        }
-        | DataplaneOp::RemoveRemoteIpRouteEcmp {
-            vrf_id,
-            table_id,
-            l3vxlan_ifindex,
-            ..
-        } => l3_verified_identity(
-            *vrf_id,
-            Some(*table_id),
-            *l3vxlan_ifindex,
-            live,
-            retained,
-            current,
-        )
-        .is_some(),
-        DataplaneOp::RemoveL3Neighbor {
-            vrf_id,
-            l3vxlan_ifindex,
-            ..
-        }
-        | DataplaneOp::RemoveL3VxlanFdb {
-            vrf_id,
-            l3vxlan_ifindex,
-            ..
-        } => {
-            // The plan carries the receipt's original owner. Never
-            // resolve the device to whichever VRF owns that ifindex in
-            // the current config.
-            l3_verified_identity(*vrf_id, None, *l3vxlan_ifindex, live, retained, current).is_some()
-        }
-        _ => return None,
-    };
-    if !verified {
-        return Some(L3Withdrawal::Inconclusive);
-    }
     match op {
         DataplaneOp::RemoveRemoteIpRoute {
             vrf_id,
@@ -9700,12 +9738,14 @@ fn l3_withdrawal_revalidation(
             table_id,
             l3vxlan_ifindex,
             next_hop,
-        } => Some(l3_route_withdrawal(
-            (*vrf_id, *prefix),
+        } => Some(l3_route_withdrawal_for(
+            *vrf_id,
+            *prefix,
             *table_id,
             *l3vxlan_ifindex,
             std::slice::from_ref(next_hop),
             live,
+            current,
         )),
         DataplaneOp::RemoveRemoteIpRouteEcmp {
             vrf_id,
@@ -9713,12 +9753,14 @@ fn l3_withdrawal_revalidation(
             table_id,
             l3vxlan_ifindex,
             next_hops,
-        } => Some(l3_route_withdrawal(
-            (*vrf_id, *prefix),
+        } => Some(l3_route_withdrawal_for(
+            *vrf_id,
+            *prefix,
             *table_id,
             *l3vxlan_ifindex,
             next_hops,
             live,
+            current,
         )),
         DataplaneOp::RemoveL3Neighbor {
             vrf_id,
@@ -9726,6 +9768,18 @@ fn l3_withdrawal_revalidation(
             next_hop,
             ..
         } => {
+            // The plan carries the receipt's original owner. Never
+            // resolve the device to whichever VRF owns that ifindex in
+            // the current config.
+            if l3_verified_identity(*vrf_id, None, *l3vxlan_ifindex, live).is_none() {
+                return Some(l3_rekeyed_resolution(
+                    *vrf_id,
+                    *l3vxlan_ifindex,
+                    live,
+                    departed,
+                    current,
+                ));
+            }
             let key = (*l3vxlan_ifindex, *next_hop);
             let foreign = live.foreign_neighbors.contains(&key);
             match live.neighbors.get(&key) {
@@ -9756,6 +9810,19 @@ fn l3_withdrawal_revalidation(
             router_mac,
             ..
         } => {
+            // Same original-owner rule as neighbors: an unverified
+            // receipt device never authorizes a delete, and a row owned
+            // by another VRF is never relinquished from the device
+            // alone.
+            if l3_verified_identity(*vrf_id, None, *l3vxlan_ifindex, live).is_none() {
+                return Some(l3_rekeyed_resolution(
+                    *vrf_id,
+                    *l3vxlan_ifindex,
+                    live,
+                    departed,
+                    current,
+                ));
+            }
             let key = (*l3vxlan_ifindex, *router_mac);
             let foreign = live.foreign_fdb.contains(&key);
             match live.l3vxlan_fdb.get(&key) {
@@ -12039,5 +12106,376 @@ mod l3_delete_bookkeeping_tests {
             "confirmed delete must leave the adoption set"
         );
         assert_reused_id_survives(&mut f, id).await;
+    }
+}
+
+#[cfg(test)]
+mod l3_identity_guard_tests {
+    //! #4233 reused-ifindex test gap: a census row whose owning VRF is
+    //! not the receipt's original VRF sits under a *verified* original
+    //! scope. No delete may be authorized for it.
+
+    use super::*;
+    use crate::l3_adoption::{
+        AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget,
+        L3AdoptionDump, PriorTableRoute,
+    };
+    use crate::l3_diff::{L3OwnedState, L3ResolutionReceipt};
+    use rustbgpd_evpn::Ipv4Prefix;
+
+    const TABLE_ID: u32 = 201;
+    const IFINDEX: u32 = 42;
+
+    fn vrf(n: u32) -> IpVrfId {
+        IpVrfId::new(n).unwrap()
+    }
+
+    fn hop() -> IpAddr {
+        "10.0.0.2".parse().unwrap()
+    }
+
+    fn router_mac() -> MacAddress {
+        MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])
+    }
+
+    fn vrf_def(vni: u32, table_id: u32) -> IpVrf {
+        IpVrf::new(
+            format!("vrf{vni}"),
+            vrf(vni),
+            format!("65000:{vni}").parse().unwrap(),
+            vec![format!("65000:{vni}").parse().unwrap()],
+            "10.0.0.1".parse().unwrap(),
+            MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]),
+            format!("vrf{vni}"),
+            format!("l3vxlan{vni}"),
+            table_id,
+        )
+        .unwrap()
+    }
+
+    fn table_with(vni: u32, table_id: u32) -> IpVrfTable {
+        let mut table = IpVrfTable::new();
+        table.insert(vrf_def(vni, table_id)).unwrap();
+        table
+    }
+
+    fn current() -> IpVrfTable {
+        table_with(101, TABLE_ID)
+    }
+
+    fn prefix() -> EvpnIpPrefixValue {
+        EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ))
+    }
+
+    fn route_op(vrf_id: IpVrfId, table_id: u32, ifindex: u32) -> DataplaneOp {
+        DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id,
+            prefix: prefix(),
+            table_id,
+            l3vxlan_ifindex: ifindex,
+            next_hop: hop(),
+        }
+    }
+
+    fn prior_row() -> AdoptedL3Route {
+        AdoptedL3Route {
+            table_id: TABLE_ID,
+            l3vxlan_ifindex: IFINDEX,
+            next_hop: hop(),
+            next_hops: vec![hop()],
+        }
+    }
+
+    #[test]
+    fn foreign_row_owner_under_a_verified_scope_is_never_deleted() {
+        let current = current();
+        let departed = BTreeMap::new();
+
+        let mut live = L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(101), (TABLE_ID, IFINDEX));
+        live.neighbors.insert(
+            (IFINDEX, hop()),
+            AdoptedL3Neighbor {
+                vrf_id: vrf(202),
+                router_mac: Some(router_mac()),
+            },
+        );
+        live.l3vxlan_fdb.insert(
+            (IFINDEX, router_mac()),
+            AdoptedL3VxlanFdb {
+                vrf_id: vrf(202),
+                target: AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(hop()) },
+            },
+        );
+
+        let mut owned = L3OwnedState::default();
+        owned.kernel_neighbors.insert(
+            (IFINDEX, hop()),
+            L3ResolutionReceipt {
+                vrf_id: vrf(101),
+                value: router_mac(),
+            },
+        );
+        owned.kernel_fdb.insert(
+            (IFINDEX, router_mac()),
+            L3ResolutionReceipt {
+                vrf_id: vrf(101),
+                value: hop(),
+            },
+        );
+
+        let neighbor = DataplaneOp::RemoveL3Neighbor {
+            vrf_id: vrf(101),
+            l3vxlan_ifindex: IFINDEX,
+            next_hop: hop(),
+        };
+        let fdb = DataplaneOp::RemoveL3VxlanFdb {
+            vrf_id: vrf(101),
+            l3vxlan_ifindex: IFINDEX,
+            router_mac: router_mac(),
+        };
+
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive),
+            "a neighbor owned by another VRF must not be deleted under the original scope"
+        );
+        assert_eq!(
+            l3_withdrawal_revalidation(&fdb, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive),
+            "a scalar FDB row owned by another VRF must not be deleted under the original scope"
+        );
+
+        // Controls: the same rows under the original owner are Exact,
+        // so the assertions above fail only because of the owner
+        // mismatch (guards at the `row.vrf_id != *vrf_id` arms).
+        live.neighbors.get_mut(&(IFINDEX, hop())).unwrap().vrf_id = vrf(101);
+        live.l3vxlan_fdb
+            .get_mut(&(IFINDEX, router_mac()))
+            .unwrap()
+            .vrf_id = vrf(101);
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Exact)
+        );
+        assert_eq!(
+            l3_withdrawal_revalidation(&fdb, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Exact)
+        );
+    }
+
+    /// A same-VRF prior table is compared only against the admitted
+    /// prior observation and by full shape, never by key alone.
+    #[test]
+    fn prior_table_route_requires_admission_and_full_shape() {
+        let current = table_with(101, 301);
+        let owned = L3OwnedState::default();
+        let departed = BTreeMap::new();
+        let op = route_op(vrf(101), TABLE_ID, IFINDEX);
+
+        let mut live = L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(101), (301, IFINDEX));
+        live.verified_prior_tables.insert(TABLE_ID, vrf(101));
+
+        // Missing observation in an admitted table proves absence.
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Absent)
+        );
+
+        // The exact full shape authorizes the delete.
+        live.prior_table_routes
+            .insert((TABLE_ID, prefix()), PriorTableRoute::Exact(prior_row()));
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Exact)
+        );
+
+        // Any shape drift is foreign, never Exact.
+        let mut drifted = prior_row();
+        drifted.next_hops = vec![hop(), hop()];
+        live.prior_table_routes
+            .insert((TABLE_ID, prefix()), PriorTableRoute::Exact(drifted));
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Foreign)
+        );
+
+        live.prior_table_routes
+            .insert((TABLE_ID, prefix()), PriorTableRoute::Unusable);
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        live.prior_table_routes
+            .insert((TABLE_ID, prefix()), PriorTableRoute::Foreign);
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Foreign)
+        );
+
+        // Without admission the same receipt/device is unproven, and
+        // no current config claims the old table.
+        live.verified_prior_tables.clear();
+        live.prior_table_routes.clear();
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        // Same-VRF same-table stale ifindex stays inconclusive.
+        live.verified_scopes.insert(vrf(101), (301, IFINDEX + 1));
+        assert_eq!(
+            l3_withdrawal_revalidation(
+                &route_op(vrf(101), 301, IFINDEX),
+                &live,
+                &owned,
+                &departed,
+                &current,
+            ),
+            Some(L3Withdrawal::Inconclusive)
+        );
+    }
+
+    /// A table now owned by a different configured VRF is relinquished
+    /// as foreign only when that owner's own scope confirms the table;
+    /// every unproven case stays inconclusive.
+    #[test]
+    fn rekeyed_table_owner_is_relinquished_only_when_verified() {
+        let owned = L3OwnedState::default();
+        let departed = BTreeMap::new();
+        let op = route_op(vrf(101), TABLE_ID, IFINDEX);
+        let rekeyed = table_with(202, TABLE_ID);
+
+        let mut live = L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(202), (TABLE_ID, IFINDEX));
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &rekeyed),
+            Some(L3Withdrawal::Foreign)
+        );
+
+        // Owner present but its verified scope names a different table:
+        // unverified for this receipt, so keep ownership.
+        live.verified_scopes.insert(vrf(202), (999, IFINDEX));
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &rekeyed),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        live.verified_scopes.clear();
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &rekeyed),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        // Same VRF owns the table: a stale receipt ifindex is never
+        // relinquished from the device mismatch alone.
+        let same = table_with(101, TABLE_ID);
+        live.verified_scopes
+            .insert(vrf(101), (TABLE_ID, IFINDEX + 1));
+        assert_eq!(
+            l3_withdrawal_revalidation(&op, &live, &owned, &departed, &same),
+            Some(L3Withdrawal::Inconclusive)
+        );
+    }
+
+    /// A rekey whose resolution targets changed leaves old neighbor/FDB
+    /// receipts with no replacement Add. They are relinquished without
+    /// a delete only when the replacement owns the departed definition's
+    /// old table *and* this exact device.
+    #[test]
+    fn rekeyed_resolution_requires_the_departed_table_and_this_device() {
+        let current = table_with(202, TABLE_ID);
+        let mut departed = BTreeMap::new();
+        departed.insert(vrf(101), vrf_def(101, TABLE_ID));
+
+        let mut owned = L3OwnedState::default();
+        owned.kernel_neighbors.insert(
+            (IFINDEX, hop()),
+            L3ResolutionReceipt {
+                vrf_id: vrf(101),
+                value: router_mac(),
+            },
+        );
+        owned.kernel_fdb.insert(
+            (IFINDEX, router_mac()),
+            L3ResolutionReceipt {
+                vrf_id: vrf(101),
+                value: hop(),
+            },
+        );
+        let neighbor = DataplaneOp::RemoveL3Neighbor {
+            vrf_id: vrf(101),
+            l3vxlan_ifindex: IFINDEX,
+            next_hop: hop(),
+        };
+        let fdb = DataplaneOp::RemoveL3VxlanFdb {
+            vrf_id: vrf(101),
+            l3vxlan_ifindex: IFINDEX,
+            router_mac: router_mac(),
+        };
+
+        // No live rows at all: the changed targets were never installed
+        // under the replacement, but its verified scope still proves it
+        // owns the old table at this device.
+        let mut live = L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(202), (TABLE_ID, IFINDEX));
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Foreign),
+            "neighbor bookkeeping must be relinquished without a delete"
+        );
+        assert_eq!(
+            l3_withdrawal_revalidation(&fdb, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Foreign),
+            "FDB bookkeeping must be relinquished without a delete"
+        );
+
+        // A different verified device is not proof for this receipt.
+        live.verified_scopes
+            .insert(vrf(202), (TABLE_ID, IFINDEX + 1));
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
+        assert_eq!(
+            l3_withdrawal_revalidation(&fdb, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        // A different verified table is not proof either.
+        live.verified_scopes.insert(vrf(202), (999, IFINDEX));
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        // Without the departed definition the old table is unknown, so
+        // the device alone never authorizes relinquishing.
+        live.verified_scopes.insert(vrf(202), (TABLE_ID, IFINDEX));
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &BTreeMap::new(), &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
+
+        // Under a verified original scope, a row owned by another VRF
+        // stays Inconclusive and is never relinquished by the rekey
+        // proof (the pure mismatch guard still wins).
+        live.verified_scopes.insert(vrf(101), (TABLE_ID, IFINDEX));
+        live.neighbors.insert(
+            (IFINDEX, hop()),
+            AdoptedL3Neighbor {
+                vrf_id: vrf(202),
+                router_mac: Some(router_mac()),
+            },
+        );
+        assert_eq!(
+            l3_withdrawal_revalidation(&neighbor, &live, &owned, &departed, &current),
+            Some(L3Withdrawal::Inconclusive)
+        );
     }
 }

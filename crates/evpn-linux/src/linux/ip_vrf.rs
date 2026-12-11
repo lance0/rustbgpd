@@ -91,6 +91,15 @@ impl IpVrfObservations {
             .map(|(name, obs)| (name.clone(), obs.ifindex))
             .collect()
     }
+
+    /// Whether any observed VRF master device is bound to `table_id`.
+    ///
+    /// A prior-table census must not read rows in a table another
+    /// kernel VRF device still owns; an unset (`0`) attribute is not a
+    /// binding.
+    pub(crate) fn binds_table(&self, table_id: u32) -> bool {
+        table_id != 0 && self.vrfs.values().any(|vrf| vrf.table_id == table_id)
+    }
 }
 
 /// Walk every netlink-reported link and pick out VRF + VXLAN devices.
@@ -375,6 +384,16 @@ mod tests {
         );
         let obs = out.vrfs.get("vrf-blue").copied().expect("observation");
         assert_eq!(obs.table_id, 0);
+    }
+
+    #[test]
+    fn binds_table_matches_observed_vrf_master_only() {
+        let mut out = IpVrfObservations::default();
+        ingest_link_message(&vrf_msg(11, "vrf-blue", true, Some(5000), None), &mut out);
+        assert!(out.binds_table(5000));
+        assert!(!out.binds_table(5001));
+        // An unset IFLA_VRF_TABLE is not a binding.
+        assert!(!out.binds_table(0));
     }
 
     #[test]

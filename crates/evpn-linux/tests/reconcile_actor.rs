@@ -8935,3 +8935,8 @@ mod l3_removed_vrf_cleanup {
         assert_neighbor_retained(&handle, l3_router_mac(), "shutdown");
     }
 }
+
+#[path = "reconcile_actor/edited_vrf.rs"]
+mod edited_vrf;
+#[path = "reconcile_actor/rekey_vrf.rs"]
+mod rekey_vrf;

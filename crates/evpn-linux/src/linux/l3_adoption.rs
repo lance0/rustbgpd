@@ -36,7 +36,7 @@
 //! partial kernel view (a missing sub-dump would silently shrink the
 //! adopted set and strand the unseen rows forever).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
 use netlink_packet_core::Nla;
@@ -57,6 +57,7 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
+    PriorTableRoute,
 };
 
 use super::ip_vrf;
@@ -110,9 +111,7 @@ pub(crate) fn classify_adoption_route(
     let Some(vrf_id) = tables.get(&table_id).copied() else {
         return RouteAdoptionVerdict::NotOurs; // not a configured IP-VRF table
     };
-    if msg.header.protocol != netlink_packet_route::route::RouteProtocol::Bgp
-        || !msg.header.flags.contains(RouteFlags::Onlink)
-    {
+    if !has_route_marker(msg) {
         // The marker is the *pair*: proto bgp alone could be a
         // co-resident daemon's route (an unsupported deployment, but
         // fail safe); onlink alone is any operator onlink route.
@@ -135,6 +134,11 @@ pub(crate) fn classify_adoption_route(
             next_hops,
         },
     }
+}
+
+/// ADR-0079 route marker: `RTPROT_BGP` and `RTNH_F_ONLINK` together.
+fn has_route_marker(msg: &RouteMessage) -> bool {
+    msg.header.protocol == RouteProtocol::Bgp && msg.header.flags.contains(RouteFlags::Onlink)
 }
 
 fn extract_route_targets(msg: &RouteMessage) -> Option<(Vec<IpAddr>, u32)> {
@@ -190,9 +194,7 @@ pub(crate) fn classify_foreign_route(
 ) -> Option<(IpVrfId, EvpnIpPrefixValue)> {
     let table_id = extract_table_id(msg);
     let vrf_id = tables.get(&table_id).copied()?;
-    if msg.header.protocol == netlink_packet_route::route::RouteProtocol::Bgp
-        && msg.header.flags.contains(RouteFlags::Onlink)
-    {
+    if has_route_marker(msg) {
         return None; // marker pair — ours (or marked-but-unusable)
     }
     let prefix = extract_prefix(msg)?;
@@ -402,11 +404,11 @@ fn state_has_noarp(state: NeighbourState) -> bool {
 
 /// Walk all three kernel surfaces and collect marker-matching rows.
 ///
-/// Returns `Some(empty)` immediately when no IP-VRFs are configured
-/// (the zero-cost RR-only / L2-only path — same short-circuit as
-/// `dump_ip_vrf_routes`). Returns `None` when *any* sub-dump fails so
-/// the caller never acts on a partial kernel view; failures are
-/// logged here with the failing surface named.
+/// Returns `Some(empty)` immediately when neither IP-VRFs nor prior
+/// tables are supplied (the zero-cost RR-only / L2-only path — same
+/// short-circuit as `dump_ip_vrf_routes`). Returns `None` when *any*
+/// sub-dump fails so the caller never acts on a partial kernel view;
+/// failures are logged here with the failing surface named.
 ///
 /// The link inventory, both route families and the neighbor / FDB
 /// dumps share one deadline and the replaceable request socket, so a
@@ -415,8 +417,9 @@ fn state_has_noarp(state: NeighbourState) -> bool {
 pub(crate) async fn dump_l3_adoption_candidates(
     request: &mut FdbRequest,
     ip_vrfs: &IpVrfTable,
+    prior_tables: &BTreeMap<u32, IpVrfId>,
 ) -> Option<L3AdoptionDump> {
-    if ip_vrfs.is_empty() {
+    if ip_vrfs.is_empty() && prior_tables.is_empty() {
         return Some(L3AdoptionDump::default());
     }
     // One read budget for the whole census. A dump that outlives it
@@ -461,6 +464,15 @@ pub(crate) async fn dump_l3_adoption_candidates(
                 .insert(vrf.id, (table_id, l3vxlan_ifindex));
         }
     }
+    // Same-VRF table migration: a prior table is read only when no
+    // current definition or observed kernel VRF device claims it and
+    // the VRF's current definition is Ready in this dump. No extra
+    // netlink read — these rows ride the same route-family dumps.
+    out.admit_prior_tables(
+        prior_tables,
+        |table| ip_vrfs.get_by_table_id(table).is_some(),
+        |table| observations.binds_table(table),
+    );
     for version in [IpVersion::V4, IpVersion::V6] {
         if let Err(e) =
             super::routes::dump_route_family(request, version, deadline, &mut out, |row, out| {
@@ -510,6 +522,13 @@ fn ingest_route(
     tables: &HashMap<u32, IpVrfId>,
     out: &mut L3AdoptionDump,
 ) {
+    if !out.verified_prior_tables.is_empty() {
+        let table_id = extract_table_id(route_msg);
+        if let Some(&vrf_id) = out.verified_prior_tables.get(&table_id) {
+            ingest_prior_route(route_msg, table_id, vrf_id, out);
+            return;
+        }
+    }
     match classify_adoption_route(route_msg, tables) {
         RouteAdoptionVerdict::Candidate {
             vrf_id,
@@ -544,6 +563,51 @@ fn ingest_route(
             }
         }
     }
+}
+
+/// Collect one row that lives in an admitted same-VRF prior table.
+///
+/// Stored table-qualified, so a prefix present on both the old and
+/// current tables cannot collide with `routes`. A marker row without
+/// a parseable prefix removes the table's absence proof.
+fn ingest_prior_route(
+    route_msg: &RouteMessage,
+    table_id: u32,
+    vrf_id: IpVrfId,
+    out: &mut L3AdoptionDump,
+) {
+    let marked = has_route_marker(route_msg);
+    let Some(prefix) = extract_prefix(route_msg) else {
+        if marked {
+            out.verified_prior_tables.remove(&table_id);
+        }
+        return;
+    };
+    let observation = if !marked {
+        PriorTableRoute::Foreign
+    } else if let Some((next_hops, l3vxlan_ifindex)) = extract_route_targets(route_msg) {
+        PriorTableRoute::Exact(AdoptedL3Route {
+            table_id,
+            l3vxlan_ifindex,
+            next_hop: next_hops[0],
+            next_hops,
+        })
+    } else {
+        PriorTableRoute::Unusable
+    };
+    let key = (table_id, prefix);
+    // Multiple priorities can share the prefix; one value cannot
+    // identify which row a withdrawal would remove.
+    if out.prior_table_routes.insert(key, observation).is_some() {
+        out.prior_table_routes
+            .insert(key, PriorTableRoute::Unusable);
+    }
+    tracing::debug!(
+        table_id,
+        vrf_id = vrf_id.as_u32(),
+        %prefix,
+        "L3 adoption: prior-table route recorded"
+    );
 }
 
 async fn dump_neighbor_family(
@@ -1434,5 +1498,99 @@ mod tests {
                 adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
+    }
+
+    // ── same-VRF prior-table routes ──
+
+    fn v4_prefix() -> EvpnIpPrefixValue {
+        EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24))
+    }
+
+    fn prior_dump(table: u32) -> L3AdoptionDump {
+        let mut out = L3AdoptionDump::default();
+        out.verified_prior_tables.insert(table, vrf_id(101));
+        out
+    }
+
+    fn marker_prior_msg(table: u32) -> RouteMessage {
+        route_msg(
+            table,
+            RouteProtocol::Bgp,
+            true,
+            Some(Ipv4Addr::new(198, 51, 100, 0)),
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            Some(42),
+        )
+    }
+
+    #[test]
+    fn prior_marker_route_records_exact_table_qualified_row() {
+        let mut out = prior_dump(201);
+        ingest_route(&marker_prior_msg(201), &tables(&[(301, 101)]), &mut out);
+        assert!(out.routes.is_empty(), "prior rows never enter routes");
+        assert_eq!(
+            out.prior_table_routes.get(&(201, v4_prefix())),
+            Some(&PriorTableRoute::Exact(AdoptedL3Route {
+                table_id: 201,
+                l3vxlan_ifindex: 42,
+                next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                next_hops: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            })),
+        );
+    }
+
+    #[test]
+    fn same_prefix_on_prior_and_current_tables_stays_distinct() {
+        let mut out = prior_dump(201);
+        ingest_route(&marker_prior_msg(201), &tables(&[(301, 101)]), &mut out);
+        ingest_route(&marker_prior_msg(301), &tables(&[(301, 101)]), &mut out);
+
+        assert_eq!(out.routes[&(vrf_id(101), v4_prefix())].table_id, 301);
+        assert!(matches!(
+            out.prior_table_routes.get(&(201, v4_prefix())),
+            Some(PriorTableRoute::Exact(row)) if row.table_id == 201
+        ));
+    }
+
+    #[test]
+    fn prior_non_marker_row_is_foreign_evidence() {
+        let mut out = prior_dump(201);
+        let msg = route_msg(
+            201,
+            RouteProtocol::Static,
+            false,
+            Some(Ipv4Addr::new(198, 51, 100, 0)),
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            Some(42),
+        );
+        ingest_route(&msg, &tables(&[(301, 101)]), &mut out);
+        assert_eq!(
+            out.prior_table_routes.get(&(201, v4_prefix())),
+            Some(&PriorTableRoute::Foreign),
+        );
+    }
+
+    #[test]
+    fn prior_duplicate_key_is_unusable() {
+        let mut out = prior_dump(201);
+        let msg = marker_prior_msg(201);
+        ingest_route(&msg, &tables(&[(301, 101)]), &mut out);
+        ingest_route(&msg, &tables(&[(301, 101)]), &mut out);
+        assert_eq!(
+            out.prior_table_routes.get(&(201, v4_prefix())),
+            Some(&PriorTableRoute::Unusable),
+        );
+    }
+
+    #[test]
+    fn prior_marker_row_without_prefix_revokes_absence_proof() {
+        let mut out = prior_dump(201);
+        let mut msg = marker_prior_msg(201);
+        // An unrepresentable prefix length: the row exists but cannot
+        // be keyed, so this table can no longer prove any prefix absent.
+        msg.header.destination_prefix_length = 33;
+        ingest_route(&msg, &tables(&[(301, 101)]), &mut out);
+        assert!(out.verified_prior_tables.is_empty());
+        assert!(out.prior_table_routes.is_empty());
     }
 }
