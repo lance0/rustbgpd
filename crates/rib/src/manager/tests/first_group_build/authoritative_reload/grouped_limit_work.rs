@@ -403,6 +403,78 @@ async fn route_work(
     work
 }
 
+// One (rows, stayer, restore, width) cell of the route-work matrix: the
+// authoritative handback and the ordinary path must do the same work for
+// eight and then thirty-two movers, and the mover count must not raise the
+// per-poll peak. Cells share no state (the tallies are thread-local), so the
+// tests below run one cell each and the job spreads them across threads.
+async fn route_work_cell(rows: u16, stayer: bool, restore: bool, width: usize) {
+    let mut prior: Option<Work> = None;
+    for movers in [8, 32] {
+        let actual = Box::pin(route_work(
+            rows,
+            movers,
+            stayer,
+            restore,
+            Entry::Authoritative,
+            width,
+        ))
+        .await;
+        let matched = Box::pin(route_work(
+            rows,
+            movers,
+            stayer,
+            restore,
+            Entry::Ordinary,
+            width,
+        ))
+        .await;
+        eprintln!(
+            "D={rows} K={movers} stayer={stayer} restore={restore} max_offer={width} applied=1 actual={actual:?} ordinary={matched:?}"
+        );
+        assert_eq!(actual.peak, matched.peak);
+        assert_eq!(actual.total, matched.total);
+        assert_eq!(actual.limited_payload_rows, matched.limited_payload_rows);
+        if let Some(previous) = prior {
+            assert_eq!(actual.peak, previous.peak);
+        }
+        prior = Some(actual);
+    }
+}
+
+macro_rules! route_work_cells {
+    ($($name:ident: ($rows:literal, $stayer:literal, $restore:literal, $width:literal),)*) => {
+        $(
+            #[tokio::test]
+            #[ignore = "one route-work matrix cell; the scale / receipt checks run all cells"]
+            async fn $name() {
+                route_work_cell($rows, $stayer, $restore, $width).await;
+            }
+        )*
+    };
+}
+
+// Name fields: rows, whether the moving members keep a stayer, whether the
+// policy moves by restore or by apply, and the maximum offer width.
+route_work_cells! {
+    limited_route_work_cell_d12288_stayer_apply_w1: (12_288, true, false, 1),
+    limited_route_work_cell_d12288_stayer_apply_w2: (12_288, true, false, 2),
+    limited_route_work_cell_d12288_stayer_restore_w1: (12_288, true, true, 1),
+    limited_route_work_cell_d12288_stayer_restore_w2: (12_288, true, true, 2),
+    limited_route_work_cell_d12288_moving_apply_w1: (12_288, false, false, 1),
+    limited_route_work_cell_d12288_moving_apply_w2: (12_288, false, false, 2),
+    limited_route_work_cell_d12288_moving_restore_w1: (12_288, false, true, 1),
+    limited_route_work_cell_d12288_moving_restore_w2: (12_288, false, true, 2),
+    limited_route_work_cell_d24576_stayer_apply_w1: (24_576, true, false, 1),
+    limited_route_work_cell_d24576_stayer_apply_w2: (24_576, true, false, 2),
+    limited_route_work_cell_d24576_stayer_restore_w1: (24_576, true, true, 1),
+    limited_route_work_cell_d24576_stayer_restore_w2: (24_576, true, true, 2),
+    limited_route_work_cell_d24576_moving_apply_w1: (24_576, false, false, 1),
+    limited_route_work_cell_d24576_moving_apply_w2: (24_576, false, false, 2),
+    limited_route_work_cell_d24576_moving_restore_w1: (24_576, false, true, 1),
+    limited_route_work_cell_d24576_moving_restore_w2: (24_576, false, true, 2),
+}
+
 #[tokio::test]
 #[ignore = "full route-work matrix runs in the required scale / receipt checks"]
 async fn limited_moves_match_ordinary_one_client_work_in_both_directions() {
@@ -410,37 +482,7 @@ async fn limited_moves_match_ordinary_one_client_work_in_both_directions() {
         for stayer in [false, true] {
             for restore in [false, true] {
                 for width in [1, 2] {
-                    let mut prior: Option<Work> = None;
-                    for movers in [8, 32] {
-                        let actual = Box::pin(route_work(
-                            rows,
-                            movers,
-                            stayer,
-                            restore,
-                            Entry::Authoritative,
-                            width,
-                        ))
-                        .await;
-                        let matched = Box::pin(route_work(
-                            rows,
-                            movers,
-                            stayer,
-                            restore,
-                            Entry::Ordinary,
-                            width,
-                        ))
-                        .await;
-                        eprintln!(
-                            "D={rows} K={movers} stayer={stayer} restore={restore} max_offer={width} applied=1 actual={actual:?} ordinary={matched:?}"
-                        );
-                        assert_eq!(actual.peak, matched.peak);
-                        assert_eq!(actual.total, matched.total);
-                        assert_eq!(actual.limited_payload_rows, matched.limited_payload_rows);
-                        if let Some(previous) = prior {
-                            assert_eq!(actual.peak, previous.peak);
-                        }
-                        prior = Some(actual);
-                    }
+                    route_work_cell(rows, stayer, restore, width).await;
                 }
             }
         }
