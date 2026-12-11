@@ -974,3 +974,160 @@ fn diff_reports_a_range_bfd_edit() {
     );
     assert_eq!(json["reload_applied"]["dynamic_neighbors_changed"], false);
 }
+
+#[test]
+fn md5_range_rejects_ipv4_mapped_prefix() {
+    // A mapped range can never match: the IPv6 listener is V6ONLY, IPv4 SYNs
+    // arrive as V4, and `DynamicRange::covers` is family-exact. Reject it with
+    // and without MD5, naming the IPv4 form to write instead.
+    for group in ["ix-members", "md5-members"] {
+        let extra = if group == "md5-members" {
+            "[peer_groups.md5-members]\nmd5_password = \"range-secret\"\n\n"
+        } else {
+            ""
+        };
+        let err = parse(&dynamic_tcp_ao_toml(&format!(
+            r#"
+{extra}[[dynamic_neighbors]]
+prefix = "::ffff:192.0.2.0/120"
+peer_group = "{group}"
+"#
+        )))
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("IPv4-mapped IPv6"), "{text}");
+        assert!(text.contains("192.0.2.0/24"), "{text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ipv4_mapped_looking_short_prefix_is_accepted() {
+    // Only the effective network matters: `::ffff:192.0.2.0/0` masks to
+    // `::/0`, an ordinary IPv6 default range, and `/64` masks inside `::/64`.
+    for prefix in ["::ffff:192.0.2.0/0", "::ffff:192.0.2.0/64"] {
+        parse(&dynamic_tcp_ao_toml(&format!(
+            r#"
+[[dynamic_neighbors]]
+prefix = "{prefix}"
+peer_group = "ix-members"
+"#
+        )))
+        .unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn md5_range_over_link_local_rejects_interface_only_neighbor() {
+    let err = parse(&dynamic_tcp_ao_toml(
+        r#"
+[peer_groups.md5-members]
+md5_password = "range-secret"
+
+[[dynamic_neighbors]]
+prefix = "fe80::/10"
+peer_group = "md5-members"
+
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+"#,
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("fe80::/10"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_ao_range_over_link_local_rejects_interface_only_neighbor() {
+    let err = parse(&dynamic_tcp_ao_toml(
+        r#"
+[[dynamic_neighbors]]
+prefix = "fe80::/10"
+peer_group = "ix-members"
+tcp_ao = { key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+"#,
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("fe80::/10"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn host_length_md5_range_rejects_static_neighbor_address() {
+    let err = parse(&dynamic_tcp_ao_toml(
+        r#"
+[peer_groups.md5-members]
+md5_password = "range-secret"
+
+[[dynamic_neighbors]]
+prefix = "192.0.2.1/32"
+peer_group = "md5-members"
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+md5_password = "host-secret"
+"#,
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("already owned by static neighbor"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn md5_range_covering_static_neighbor_is_accepted_when_not_host_length() {
+    // Only the equal host-length range shadows the neighbor's key; a broader
+    // range keeps longest-prefix-match ownership.
+    parse(&dynamic_tcp_ao_toml(
+        r#"
+[peer_groups.md5-members]
+md5_password = "range-secret"
+
+[[dynamic_neighbors]]
+prefix = "192.0.2.0/24"
+peer_group = "md5-members"
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+md5_password = "host-secret"
+"#,
+    ))
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn md5_range_outside_link_local_is_accepted_with_interface_only_neighbor() {
+    parse(&dynamic_tcp_ao_toml(
+        r#"
+[peer_groups.md5-members]
+md5_password = "range-secret"
+
+[[dynamic_neighbors]]
+prefix = "2001:db8::/64"
+peer_group = "md5-members"
+
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+"#,
+    ))
+    .unwrap();
+}
