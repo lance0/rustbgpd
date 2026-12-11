@@ -178,6 +178,78 @@ async fn process_update_rejects_ipv4_mp_link_local_without_extended_nexthop() {
     );
 }
 
+/// RFC 4659 §3.2.1 requires a 24- or 48-octet VPN-IPv6 next hop; a 12-octet
+/// RD + IPv4 next hop under AFI 2 / SAFI 128 is malformed at decode and resets
+/// the session with NOTIFICATION 3/9 without installing any `VPNv6` route.
+#[tokio::test]
+async fn process_update_rejects_vpnv6_12_byte_next_hop_without_installing_route() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::MplsVpn)];
+    install_test_negotiated_session(&mut session, negotiated);
+    rfc7606_drain(&mut rib_rx);
+
+    let mut path_attrs = Vec::new();
+    rustbgpd_wire::attribute::encode_path_attributes(
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+        ],
+        &mut path_attrs,
+        true,
+        false,
+    )
+    .unwrap();
+    let nlri_route = rustbgpd_wire::VpnNlri {
+        labels: vec![rustbgpd_wire::MplsLabelEntry::try_new(16_000, 0, true).unwrap()],
+        route_distinguisher: rustbgpd_wire::RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]),
+        prefix: rustbgpd_wire::VpnPrefix::v6("2001:db8:1::".parse().unwrap(), 48).unwrap(),
+    };
+    let mut nlri = Vec::new();
+    rustbgpd_wire::vpn::encode_vpnv6_nlri(&[nlri_route], &mut nlri).unwrap();
+    let mut mp_value = Vec::new();
+    mp_value.extend_from_slice(&(Afi::Ipv6 as u16).to_be_bytes());
+    mp_value.push(Safi::MplsVpn as u8);
+    mp_value.push(12); // invalid 12-octet RD + IPv4 next hop for VPNv6
+    mp_value.extend_from_slice(&[0; 8]);
+    mp_value.extend_from_slice(&[192, 0, 2, 1]);
+    mp_value.push(0); // Reserved
+    mp_value.extend_from_slice(&nlri);
+    path_attrs.push(0x80); // Optional
+    path_attrs.push(14); // MP_REACH_NLRI
+    path_attrs.push(u8::try_from(mp_value.len()).unwrap());
+    path_attrs.extend_from_slice(&mp_value);
+
+    let update = UpdateMessage {
+        withdrawn_routes: bytes::Bytes::new(),
+        path_attributes: bytes::Bytes::from(path_attrs),
+        nlri: bytes::Bytes::new(),
+    };
+    session.process_update(update).await;
+
+    while let Ok(message) = rib_rx.try_recv() {
+        assert!(
+            !matches!(message, RibUpdate::VpnRoutesReceived { .. }),
+            "12-octet VPNv6 next hop must not install any route in the RIB"
+        );
+    }
+    assert_ne!(session.fsm.state(), SessionState::Established);
+    let notification = read_until_notification(&mut server).await;
+    assert_eq!(
+        notification.code,
+        rustbgpd_wire::notification::NotificationCode::UpdateMessage
+    );
+    assert_eq!(
+        notification.subcode,
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
+    );
+}
+
 /// ADR-0107 strict-peer ownership covers IPv4 `MP_REACH` with a 4-octet
 /// next hop on a session without Extended Next Hop, now that the form is
 /// imported: a foreign next hop must be rejected, not slip past the gate.
@@ -3502,8 +3574,9 @@ const MPLS_FAMILIES: [(Afi, Safi); 4] = [
 /// on every MPLS family. Through the real RIB staging, exact-export preflight
 /// and transport encoder, every labeled-unicast and VPN route keeps its
 /// received next hop, where its labels are bound (RFC 8277 §3.2.2): 4, 16,
-/// 12 and 24 octets. A `VPNv6` route stored with an IPv4 next hop (the
-/// 12-octet form the decoder accepts) is withheld rather than encoded.
+/// 12 and 24 octets. A `VPNv6` route stored with an IPv4 next hop (defensive
+/// guard for synthetic or non-wire routes; wire decode rejects 12-octet `VPNv6`
+/// next hops) is withheld rather than encoded.
 /// Explain reports the next hop that reaches the wire and no next-hop
 /// modification.
 #[tokio::test]
