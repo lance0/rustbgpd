@@ -142,7 +142,7 @@ pub(crate) struct LinkCache {
     /// of link kind. Managed-netdev status and lifecycle code use this
     /// to distinguish "bridge is absent" from "the desired bridge name
     /// is already occupied by a non-bridge link."
-    pub all_link_names: HashSet<String>,
+    pub all_link_names: crate::snapshot::LinkInventory,
     /// Bridges by name. Empty if no bridges exist on the host.
     pub bridges: HashMap<String, BridgeLink>,
     /// VXLAN links by name, including unattached links. Managed-netdev
@@ -216,7 +216,7 @@ pub(crate) struct LinkCache {
     /// dump. Managed VRF lifecycle uses this as a deletion guard: a
     /// rustbgpd-stamped VRF is not safe to delete while any slave
     /// remains attached.
-    pub master_slaves_by_name: HashMap<String, Vec<String>>,
+    pub master_slaves_by_name: std::sync::Arc<HashMap<String, Vec<String>>>,
     /// `None` when the optional `AF_BRIDGE` VLAN/tunnel extension dump
     /// completed; `Some(error)` when it failed. Legacy topology checks
     /// never read VLAN rows, so a kernel that refuses the extension
@@ -678,7 +678,7 @@ type BridgeVlanInventory =
 #[derive(Default)]
 struct LinkDumpState {
     bridges: HashMap<String, BridgeLink>,
-    all_link_names: HashSet<String>,
+    all_link_names: HashMap<String, crate::snapshot::LinkIdentity>,
     link_ifindex_to_name: HashMap<u32, String>,
     bridge_ifindex_to_name: HashMap<u32, String>,
     vrfs: HashMap<String, KernelVrfLinkInfo>,
@@ -734,6 +734,38 @@ pub(crate) async fn dump_links(handle: &Handle) -> Result<LinkCache, DataplaneEr
         record_link_message(&msg, &vlan_inventory, &mut state);
     }
 
+    Ok(finish_link_dump(state, vlan_inventory_error))
+}
+
+/// A missed port in a truncated dump could let DELLINK detach operator
+/// interfaces. Require a clean DONE before authorizing a bridge removal.
+/// The ordinary link dump includes both `IFLA_MASTER` and VLAN `IFLA_LINK`;
+/// no `AF_BRIDGE` extension dump is needed.
+pub(super) async fn bridge_reap_inventory(
+    request: &mut super::request::FdbRequest,
+) -> Result<LinkCache, DataplaneError> {
+    use netlink_packet_route::RouteNetlinkMessage;
+    let mut state = LinkDumpState::default();
+    let vlans = BridgeVlanInventory::default();
+    request
+        .dump(
+            "bridge reap links",
+            RouteNetlinkMessage::GetLink(LinkMessage::default()).into(),
+            |row| matches!(row, RouteNetlinkMessage::NewLink(_)),
+            tokio::time::Instant::now() + super::request::DUMP_TIMEOUT,
+            &mut state,
+            |row, state| {
+                if let RouteNetlinkMessage::NewLink(msg) = row {
+                    record_link_message(msg, &vlans, state);
+                }
+            },
+        )
+        .await
+        .map_err(|err| DataplaneError::Other(err.to_string()))?;
+    Ok(finish_link_dump(state, None))
+}
+
+fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) -> LinkCache {
     let LinkDumpState {
         mut bridges,
         all_link_names,
@@ -758,8 +790,8 @@ pub(crate) async fn dump_links(handle: &Handle) -> Result<LinkCache, DataplaneEr
     let (bridge_port_to_vni, bridge_ports_by_name) =
         index_bridge_ports(&all_enslaved, &bridge_ifindex_to_name, &mut bridges);
 
-    Ok(LinkCache {
-        all_link_names,
+    LinkCache {
+        all_link_names: all_link_names.into(),
         bridges,
         vxlan_links,
         vrfs,
@@ -775,9 +807,9 @@ pub(crate) async fn dump_links(handle: &Handle) -> Result<LinkCache, DataplaneEr
         vxlan_port_vlan_to_vni: HashMap::new(),
         vxlan_ports_requiring_vlan_attribution: HashSet::new(),
         bridge_ports_by_name,
-        master_slaves_by_name,
+        master_slaves_by_name: master_slaves_by_name.into(),
         vlan_inventory_error,
-    })
+    }
 }
 
 fn record_link_message(
@@ -786,8 +818,11 @@ fn record_link_message(
     state: &mut LinkDumpState,
 ) {
     let (kind, name) = link_kind_and_name(msg);
-    state.all_link_names.extend(name.iter().cloned());
     if let Some(name) = &name {
+        state.all_link_names.insert(
+            name.clone(),
+            crate::snapshot::LinkIdentity::Kernel(msg.header.index, kind.clone()),
+        );
         state
             .link_ifindex_to_name
             .insert(msg.header.index, name.clone());

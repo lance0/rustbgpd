@@ -767,6 +767,30 @@ impl InMemoryDataplane {
             } => match state.kernel.links.get(name) {
                 Some(link) if managed_bridge_has_exact_stamp(link, name, ownership_stamp) => {
                     let ifindex = link.ifindex;
+                    if let Some(child) = state
+                        .kernel
+                        .vxlans
+                        .values()
+                        .find(|v| {
+                            v.master.as_ref() == Some(name) || v.bridge.as_ref() == Some(name)
+                        })
+                        .map(|v| &v.name)
+                        .or_else(|| {
+                            state
+                                .kernel
+                                .vlan_uppers
+                                .values()
+                                .find(|v| {
+                                    v.lower_ifindex == Some(ifindex)
+                                        || v.bridge.as_ref() == Some(name)
+                                })
+                                .map(|v| &v.name)
+                        })
+                    {
+                        return Err(crate::error::DataplaneError::Other(format!(
+                            "managed bridge {name} still in use by {child}"
+                        )));
+                    }
                     state.kernel.remove_link(name);
                     destroy_netdev(state, ifindex);
                 }

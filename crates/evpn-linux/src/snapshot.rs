@@ -18,8 +18,9 @@
 //! Attributable local static master rows are included for that protection;
 //! dynamic local learns remain outside the remote-programming snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress, ManagedSvdVxlanBinding};
 
@@ -888,6 +889,22 @@ pub enum InstanceProbe {
     Unbound,
 }
 
+/// An occupied name is not a stable identity across link replacement.
+/// Linux retains even unmodelled kinds (dummy, veth, …) from GETLINK.
+/// Typed fixtures supply the equivalent identity without netlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkIdentity {
+    Unspecified,
+    Bridge(u32),
+    Vxlan(u32),
+    Vrf(u32),
+    Vlan(u32),
+    #[cfg(target_os = "linux")]
+    Kernel(u32, Option<netlink_packet_route::link::InfoKind>),
+}
+
+pub(crate) type LinkInventory = Arc<HashMap<String, LinkIdentity>>;
+
 /// Snapshot of every kernel FDB entry the dataplane is interested in,
 /// keyed by `(VNI, VLAN, MAC)`. The Linux netlink dump attributes VXLAN
 /// rows through the port's VNI or explicit VNI metadata for SVD ports.
@@ -908,7 +925,9 @@ pub struct KernelSnapshot {
     /// Every kernel link name observed in the dump, independent of
     /// link kind. This lets managed-netdev status report a same-name
     /// non-bridge collision separately from a genuinely absent bridge.
-    link_names: BTreeSet<String>,
+    pub(crate) link_names: LinkInventory,
+    /// All master relationships, not just ports usable for MAC attribution.
+    pub(crate) master_slaves: Arc<HashMap<String, Vec<String>>>,
     /// Per-bridge link info, indexed by bridge name. Used by the probe
     /// pass; the diff function itself does not read this.
     pub links: BTreeMap<String, KernelLinkInfo>,
@@ -1030,15 +1049,20 @@ impl KernelSnapshot {
     /// [`Self::set_link_names`].
     pub fn set_links(&mut self, links: BTreeMap<String, KernelLinkInfo>) {
         for name in self.links.keys() {
-            self.link_names.remove(name);
+            Arc::make_mut(&mut self.link_names).remove(name);
         }
-        self.link_names.extend(links.keys().cloned());
+        Arc::make_mut(&mut self.link_names).extend(
+            links
+                .iter()
+                .map(|(n, l)| (n.clone(), LinkIdentity::Bridge(l.ifindex))),
+        );
         self.links = links;
     }
 
     /// Add a single bridge to the link inventory (test convenience).
     pub fn insert_link(&mut self, info: KernelLinkInfo) {
-        self.link_names.insert(info.bridge_name.clone());
+        Arc::make_mut(&mut self.link_names)
+            .insert(info.bridge_name.clone(), LinkIdentity::Bridge(info.ifindex));
         self.links.insert(info.bridge_name.clone(), info);
     }
 
@@ -1047,15 +1071,20 @@ impl KernelSnapshot {
     /// [`Self::set_link_names`].
     pub fn set_vxlans(&mut self, vxlans: BTreeMap<String, KernelVxlanLinkInfo>) {
         for name in self.vxlans.keys() {
-            self.link_names.remove(name);
+            Arc::make_mut(&mut self.link_names).remove(name);
         }
-        self.link_names.extend(vxlans.keys().cloned());
+        Arc::make_mut(&mut self.link_names).extend(
+            vxlans
+                .iter()
+                .map(|(n, l)| (n.clone(), LinkIdentity::Vxlan(l.ifindex))),
+        );
         self.vxlans = vxlans;
     }
 
     /// Add a single VXLAN link to the inventory.
     pub fn insert_vxlan(&mut self, info: KernelVxlanLinkInfo) {
-        self.link_names.insert(info.name.clone());
+        Arc::make_mut(&mut self.link_names)
+            .insert(info.name.clone(), LinkIdentity::Vxlan(info.ifindex));
         self.vxlans.insert(info.name.clone(), info);
     }
 
@@ -1063,15 +1092,19 @@ impl KernelSnapshot {
     /// already recorded via [`Self::set_link_names`].
     pub fn set_vrfs(&mut self, vrfs: BTreeMap<String, KernelVrfLinkInfo>) {
         for name in self.vrfs.keys() {
-            self.link_names.remove(name);
+            Arc::make_mut(&mut self.link_names).remove(name);
         }
-        self.link_names.extend(vrfs.keys().cloned());
+        Arc::make_mut(&mut self.link_names).extend(
+            vrfs.iter()
+                .map(|(n, l)| (n.clone(), LinkIdentity::Vrf(l.ifindex))),
+        );
         self.vrfs = vrfs;
     }
 
     /// Add a single VRF link to the inventory.
     pub fn insert_vrf(&mut self, info: KernelVrfLinkInfo) {
-        self.link_names.insert(info.name.clone());
+        Arc::make_mut(&mut self.link_names)
+            .insert(info.name.clone(), LinkIdentity::Vrf(info.ifindex));
         self.vrfs.insert(info.name.clone(), info);
     }
 
@@ -1079,61 +1112,71 @@ impl KernelSnapshot {
     /// non-VLAN-upper links already recorded via [`Self::set_link_names`].
     pub fn set_vlan_uppers(&mut self, vlan_uppers: BTreeMap<String, KernelVlanUpperLinkInfo>) {
         for name in self.vlan_uppers.keys() {
-            self.link_names.remove(name);
+            Arc::make_mut(&mut self.link_names).remove(name);
         }
-        self.link_names.extend(vlan_uppers.keys().cloned());
+        Arc::make_mut(&mut self.link_names).extend(
+            vlan_uppers
+                .iter()
+                .map(|(n, l)| (n.clone(), LinkIdentity::Vlan(l.ifindex))),
+        );
         self.vlan_uppers = vlan_uppers;
     }
 
     /// Add a single VLAN upper link to the inventory.
     pub fn insert_vlan_upper(&mut self, info: KernelVlanUpperLinkInfo) {
-        self.link_names.insert(info.name.clone());
+        Arc::make_mut(&mut self.link_names)
+            .insert(info.name.clone(), LinkIdentity::Vlan(info.ifindex));
         self.vlan_uppers.insert(info.name.clone(), info);
     }
 
     /// Remove a bridge from the link inventory, returning the previous
     /// value if any.
     pub fn remove_link(&mut self, name: &str) -> Option<KernelLinkInfo> {
-        self.link_names.remove(name);
+        Arc::make_mut(&mut self.link_names).remove(name);
         self.links.remove(name)
     }
 
     /// Remove a VXLAN from the link inventory, returning the previous
     /// value if any.
     pub fn remove_vxlan(&mut self, name: &str) -> Option<KernelVxlanLinkInfo> {
-        self.link_names.remove(name);
+        Arc::make_mut(&mut self.link_names).remove(name);
         self.vxlans.remove(name)
     }
 
     /// Remove a VRF from the link inventory, returning the previous
     /// value if any.
     pub fn remove_vrf(&mut self, name: &str) -> Option<KernelVrfLinkInfo> {
-        self.link_names.remove(name);
+        Arc::make_mut(&mut self.link_names).remove(name);
         self.vrfs.remove(name)
     }
 
     /// Remove a VLAN upper from the link inventory, returning the previous
     /// value if any.
     pub fn remove_vlan_upper(&mut self, name: &str) -> Option<KernelVlanUpperLinkInfo> {
-        self.link_names.remove(name);
+        Arc::make_mut(&mut self.link_names).remove(name);
         self.vlan_uppers.remove(name)
     }
 
     /// Replace the all-link-name inventory wholesale.
     pub fn set_link_names(&mut self, link_names: BTreeSet<String>) {
-        self.link_names = link_names;
+        self.link_names = Arc::new(
+            link_names
+                .into_iter()
+                .map(|n| (n, LinkIdentity::Unspecified))
+                .collect(),
+        );
     }
 
     /// Add a single non-bridge link name to the inventory.
     pub fn insert_link_name(&mut self, name: impl Into<String>) {
-        self.link_names.insert(name.into());
+        Arc::make_mut(&mut self.link_names).insert(name.into(), LinkIdentity::Unspecified);
     }
 
     /// `true` if the kernel reported a link with this name, regardless
     /// of link kind.
     #[must_use]
     pub fn link_name_exists(&self, name: &str) -> bool {
-        self.link_names.contains(name)
+        self.link_names.contains_key(name)
     }
 
     /// Add (or overwrite) one named bridge port. Used by the Linux

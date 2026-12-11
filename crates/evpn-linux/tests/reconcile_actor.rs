@@ -386,6 +386,160 @@ async fn managed_bridge_lifecycle_reaps_only_safe_owner_orphans() {
 }
 
 #[tokio::test]
+async fn managed_parent_blocker_rearms_only_when_identity_changes() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let intent = |generation| {
+        intent_with_managed_netdevs(
+            generation,
+            ManagedNetdevTable::from_maps(
+                "leaf-1".into(),
+                BTreeMap::new(),
+                BTreeMap::from([(
+                    "vxlan100".into(),
+                    rustbgpd_evpn::ManagedVxlanNetdevSpec {
+                        vni: 100,
+                        local_ip: ipa("10.0.0.1"),
+                        dstport: 4789,
+                        bridge: "br100".into(),
+                    },
+                )]),
+            ),
+        )
+    };
+    h.handle.set_link_names(["br100".to_string()].into());
+    h.intent_tx.send(intent(1)).unwrap();
+    let blocked = wait_for_generation(&mut h, 1).await;
+    assert!(
+        matches!(blocked.failed.as_slice(), [e] if e.error.contains("non-bridge") && e.retry_in_ms == 0),
+        "{blocked:?}"
+    );
+    h.intent_tx.send(intent(2)).unwrap();
+    let same = wait_for_generation(&mut h, 2).await;
+    assert!(same.failed.is_empty());
+    assert_eq!(same.unscoped_apply_failures.count, 1);
+
+    // No managed intent withdrawal. Different wrong-kind devices each get
+    // one attempt, even if the name never appeared vacant in a snapshot.
+    for (generation, ifindex) in [(3, 21), (5, 22)] {
+        let mut blocker = managed_vxlan_link("br100", ifindex, vec![], 200);
+        blocker.bridge = None;
+        blocker.master = None;
+        h.handle
+            .set_vxlans(BTreeMap::from([("br100".into(), blocker)]));
+        h.intent_tx.send(intent(generation)).unwrap();
+        let replaced = wait_for_generation(&mut h, generation).await;
+        assert!(
+            matches!(replaced.failed.as_slice(), [e] if e.error.contains("non-bridge")),
+            "{replaced:?}"
+        );
+        h.intent_tx.send(intent(generation + 1)).unwrap();
+        assert!(
+            wait_for_generation(&mut h, generation + 1)
+                .await
+                .failed
+                .is_empty()
+        );
+    }
+
+    h.handle.set_vxlans(BTreeMap::new());
+    h.handle.set_links(BTreeMap::from([(
+        "br100".into(),
+        managed_link("br100", 23, true, vec![]),
+    )]));
+    h.intent_tx.send(intent(7)).unwrap();
+    let repaired = wait_for_generation(&mut h, 7).await;
+    assert!(repaired.current_apply_failures.is_empty());
+    assert_eq!(
+        h.handle.kernel_snapshot().vxlans["vxlan100"]
+            .bridge
+            .as_deref(),
+        Some("br100")
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_parent_blocker_removal_allows_same_pass_create() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let intent = |generation| {
+        intent_with_managed_netdevs(
+            generation,
+            ManagedNetdevTable::from_all_maps_with_svd(
+                "leaf-1".into(),
+                BTreeMap::from([("br100".into(), true)]),
+                BTreeMap::from([(
+                    "vxlan100".into(),
+                    rustbgpd_evpn::ManagedVxlanNetdevSpec {
+                        vni: 100,
+                        local_ip: ipa("10.0.0.1"),
+                        dstport: 4789,
+                        bridge: "br100".into(),
+                    },
+                )]),
+                BTreeMap::from([(
+                    "svd".into(),
+                    rustbgpd_evpn::ManagedSvdVxlanNetdevSpec {
+                        local_ip: Some(ipa("10.0.0.1")),
+                        dstport: 4789,
+                        bridge: "br100".into(),
+                        bindings: vec![rustbgpd_evpn::ManagedSvdVxlanBinding {
+                            bridge_vlan: 20,
+                            vni: 200,
+                        }],
+                    },
+                )]),
+                BTreeMap::from([(
+                    "blue".into(),
+                    rustbgpd_evpn::ManagedVrfNetdevSpec { table_id: 5000 },
+                )]),
+                BTreeMap::from([(
+                    "l3vx".into(),
+                    rustbgpd_evpn::ManagedL3VxlanNetdevSpec {
+                        vni: 5000,
+                        local_ip: ipa("10.0.0.1"),
+                        dstport: 4789,
+                        vrf: "blue".into(),
+                        router_mac: MacAddress::new([2, 0, 0, 0, 0, 1]),
+                    },
+                )]),
+                BTreeMap::from([(
+                    "svi20".into(),
+                    rustbgpd_evpn::ManagedVlanUpperNetdevSpec {
+                        bridge: "br100".into(),
+                        vlan: 20,
+                    },
+                )]),
+            ),
+        )
+    };
+    h.handle
+        .set_link_names(["br100".to_string(), "blue".to_string()].into());
+    h.intent_tx.send(intent(1)).unwrap();
+    let first = wait_for_generation(&mut h, 1).await;
+    assert_eq!(first.failed.len(), 4);
+    assert!(
+        first.failed.iter().all(|e| e.retry_in_ms == 0
+            && (e.error.contains("non-bridge") || e.error.contains("non-VRF")))
+    );
+    h.handle.set_link_names(std::collections::BTreeSet::new());
+    h.intent_tx.send(intent(2)).unwrap();
+    let recovered = wait_for_generation(&mut h, 2).await;
+    assert!(
+        recovered.applied.iter().any(|a| matches!(
+            a.kind,
+            rustbgpd_evpn::DataplaneOpKind::CreateManagedVxlan { .. }
+        )),
+        "{recovered:?}"
+    );
+    assert!(recovered.current_apply_failures.is_empty());
+    let kernel = h.handle.kernel_snapshot();
+    assert_eq!(kernel.vxlans["l3vx"].master.as_deref(), Some("blue"));
+    assert_eq!(kernel.vxlans["svd"].bridge.as_deref(), Some("br100"));
+    assert_eq!(kernel.vlan_uppers["svi20"].bridge.as_deref(), Some("br100"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn managed_vxlan_lifecycle_creates_and_reports_owned_safe() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     h.handle.set_links(BTreeMap::from([(
