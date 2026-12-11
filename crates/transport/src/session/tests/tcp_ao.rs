@@ -724,6 +724,107 @@ fn assert_mutation_failed(result: &Result<(), PeerCommandError>) {
     ));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_ao_reconnect_counts_successor_failures_before_the_retry() {
+    use crate::socket_opts::{
+        TcpAoRnextApplied, TcpAoSuccessorBaseline, check_successor_observation,
+    };
+    for (bad, accepted) in [(1, false), (0, false), (1, true), (0, true)] {
+        let (mut session, _, _rib, _peer) = connected_tcp_ao_session().await;
+        let mut desired = selection_of(&session);
+        let ring = session.config.tcp_ao.as_mut().unwrap();
+        ring.0[0].preferred = true;
+        ring.0[0].deprecated = false;
+        ring.0[1].preferred = false;
+        session.tcp_ao_key_metadata = super::tcp_ao_key_metadata(&session.config, None, None);
+        let selected = |good, bad| {
+            let mut snapshot = tcp_ao_snapshot(good, bad);
+            snapshot.current_key = 2;
+            snapshot.rnext_key = 12;
+            snapshot.keys[0].send_id = 2;
+            snapshot.keys[0].recv_id = 12;
+            TcpAoRnextApplied {
+                snapshot,
+                successor_baseline: TcpAoSuccessorBaseline {
+                    pkt_good: good,
+                    pkt_bad: bad,
+                },
+            }
+        };
+        if accepted {
+            let peer = session.config.remote_addr.ip();
+            desired.accepted_selected_owner = Some(crate::listener::TcpAoSelectedOwner {
+                owner: crate::TcpAoListenerOwnerKind::Static,
+                peer,
+                prefix_len: 32,
+            });
+            desired.accepted_owners = vec![crate::TcpAoRotationOwner {
+                owner: crate::TcpAoListenerOwnerKind::Static,
+                peer,
+                prefix_len: 32,
+                keyring: desired.active_keyring.clone().unwrap(),
+            }]
+            .into();
+            session.tcp_ao_generation = desired.generation;
+            session.tcp_ao_stream_was_accepted = true;
+            session.tcp_ao_accept_only_session = true;
+            session.tcp_ao_selected_owner = desired.accepted_selected_owner;
+        } else {
+            session
+                .apply_tcp_ao_selection_with(desired.clone(), |_, _, _, _| Ok(selected(19, 3)))
+                .await
+                .unwrap();
+            session.handle_tcp_disconnect();
+            session.join_closed_writer().await;
+            let staged = session.config.tcp_ao.as_ref().unwrap();
+            assert_eq!(staged.selected().unwrap().send_id, 2);
+            install_test_tcp_stream(&mut session).await;
+        }
+        let initial_generation = session.tcp_ao_generation;
+        // The replacement already used the successor before this retry.
+        session
+            .apply_tcp_ao_selection_with(desired.clone(), |_, _, _, _| Ok(selected(1, bad)))
+            .await
+            .unwrap();
+        let observation =
+            session.observe_tcp_ao_selection_with(&desired, |_, owners, _, _, baseline| {
+                let info = selected(2, bad).snapshot;
+                check_successor_observation(
+                    &info,
+                    &info.keys[0],
+                    owners[0].keyring.selected().unwrap(),
+                    baseline,
+                )?;
+                Ok(info)
+            });
+        let (reply, result) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::CommitTcpAoSelection {
+                desired: Box::new(desired.clone()),
+                reply,
+            })
+            .await;
+        let committed = result.await.unwrap();
+        if bad == 1 {
+            assert!(
+                committed.is_err(),
+                "fresh good traffic masked a failure before the retry"
+            );
+            assert!(matches!(
+                observation,
+                Err(PeerCommandError::CommandFailed(_))
+            ));
+            assert_eq!(session.tcp_ao_generation, initial_generation);
+            assert!(!session.config.tcp_ao.as_ref().unwrap().0[0].deprecated);
+        } else {
+            observation.unwrap();
+            committed.unwrap();
+            assert_eq!(session.tcp_ao_generation, desired.generation);
+        }
+    }
+}
+
 #[tokio::test]
 async fn failed_tcp_ao_selection_fails_the_established_session() {
     let (mut session, _deletion, mut rib_rx, _peer) = established_tcp_ao_session().await;

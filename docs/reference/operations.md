@@ -4326,7 +4326,9 @@ desired config and retries that same N. Selection never sets Linux Current,
 or commits predecessor deprecation before every affected session shows a
 generation-relative increase in the successor's verified-packet counter.
 A change in that key's failed-verification count since selection began fails
-the attempt. A session can finish rotation and still report `degraded`:
+the attempt. On a replacement socket opened with the pending selection,
+the check includes the handshake and traffic before the next SIGHUP.
+A session can finish rotation and still report `degraded`:
 socket-wide counters include earlier failures and packets with missing or
 unknown key IDs, which do not identify a failure of the successor.
 Deletion removes only deprecated MKTs that are neither Current nor RNext and

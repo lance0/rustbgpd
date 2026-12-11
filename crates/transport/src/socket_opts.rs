@@ -480,10 +480,9 @@ pub(crate) struct TcpAoDeletePreflight;
 #[cfg(not(target_os = "linux"))]
 pub(crate) struct TcpAoRnextPreflight;
 
-/// Counters on the exact successor MKT before setting `RNext`. Linux counts
-/// unsigned and unknown-ID traffic only on the socket, not against this key.
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Default))]
+/// Counters on the exact successor MKT when selection starts. A socket
+/// created for a pending selection starts at zero, before its first packet.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct TcpAoSuccessorBaseline {
     #[cfg(target_os = "linux")]
     pub(crate) pkt_good: u64,
@@ -1931,11 +1930,10 @@ where
     K: FnMut() -> io::Result<Vec<TcpAoGetSockOpt>>,
 {
     for _ in 0..TCP_AO_KEY_QUERY_ATTEMPTS {
-        // Read the secret-bearing inventory first, then use and
-        // consistency-check only a trailing INFO value. In particular,
-        // authentication errors that arrive during GET_KEYS must not be hidden
-        // by an earlier clean snapshot. A leading INFO read cannot rule out an
-        // ABA transition and would only add a syscall.
+        // Trailing INFO checks selection and supplies newer socket totals.
+        // Rotation uses per-key counters as of GET_KEYS; INFO cannot reveal
+        // a later failure on a particular key. A leading INFO read would
+        // not rule out an ABA transition.
         let keys = key_query()?;
         let info = info_query()?;
         if tcp_ao_inventory_consistent(&info, &keys) {
@@ -2501,7 +2499,7 @@ fn current_key_is_installed(info: &TcpAoInfoSnapshot) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn check_successor_observation(
+pub(crate) fn check_successor_observation(
     info: &TcpAoInfoSnapshot,
     target_state: &TcpAoKeyState,
     target: &TcpAoConfig,

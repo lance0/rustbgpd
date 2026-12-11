@@ -1427,7 +1427,9 @@ local RNext and mark its predecessor deprecated in one immutable generation.
 The reload must keep the exact owner union, MKT order, keys, IDs, and
 algorithms; adding and selecting in the same generation is rejected. Selection
 never sets Linux Current. The daemon captures the successor's per-key
-`pkt_good` and `pkt_bad` immediately before setting RNext. It observes each
+`pkt_good` and `pkt_bad` immediately before setting RNext on an existing
+connection. A replacement connection opened with the pending selection
+counts from zero, including packets before the next SIGHUP. It observes each
 affected session once and commits deprecation only when all report the
 successor as both Current and RNext, with `pkt_good` higher and `pkt_bad`
 unchanged. Earlier failures and socket-wide counts of unsigned or unknown-key
