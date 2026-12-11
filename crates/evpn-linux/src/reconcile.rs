@@ -1302,17 +1302,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         };
         self.state.progress.checkpoint();
 
-        if self.state.pending_fdb_attempt.is_some()
-            && self.intent_rx.borrow().generation != intent.generation
-        {
-            // Leave the attempt held. The unread watch update starts a new
-            // pass with probes and a snapshot for the replacement intent.
-            return;
+        if self.state.pending_fdb_attempt.is_some() {
+            // This complete dump settles the previous write even if intent
+            // keeps changing. Only planning new writes needs fresh probes.
+            self.settle_pending_fdb_attempt(&snapshot, intent.remote_macs.as_ref());
+            if self.intent_rx.borrow().generation != intent.generation {
+                return;
+            }
         }
-
-        // First complete observation since an FDB write's outcome went
-        // unknown: settle before the diff or a reap can act on it.
-        self.settle_pending_fdb_attempt(&snapshot, intent.remote_macs.as_ref());
 
         // ADR-0079 slice 2: one-shot adoption sweep over the first
         // kernel FDB snapshot. `extern_learn` is OUR ownership marker

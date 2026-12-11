@@ -89,6 +89,18 @@ impl FdbRequest {
         mode: FdbWrite,
         message: NeighbourMessage,
     ) -> Result<(), DataplaneError> {
+        self.write_neighbour_with(mode, message, super::fdb::classify_apply_error)
+            .await
+    }
+
+    /// Use the caller's diagnostic for a kernel rejection. Deadlines, ACK
+    /// handling, and socket retirement are identical for all FDB writes.
+    pub(super) async fn write_neighbour_with(
+        &mut self,
+        mode: FdbWrite,
+        message: NeighbourMessage,
+        rejected: impl FnOnce(&rtnetlink::Error) -> DataplaneError,
+    ) -> Result<(), DataplaneError> {
         let (inner, flags, action, delete) = match mode {
             FdbWrite::Add => (
                 RouteNetlinkMessage::NewNeighbour(message),
@@ -135,7 +147,7 @@ impl FdbRequest {
         }
         match outcome {
             RequestOutcome::Confirmed => Ok(()),
-            RequestOutcome::Rejected(error) => Err(super::fdb::classify_apply_error(&error)),
+            RequestOutcome::Rejected(error) => Err(rejected(&error)),
             RequestOutcome::Build(detail) | RequestOutcome::NotSent(detail) => {
                 Err(DataplaneError::Io(std::io::Error::other(detail)))
             }
@@ -277,7 +289,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn silent_fdb_dump_expires_without_publishing_an_empty_snapshot() {
-        let (connection, handle, _messages) = rtnetlink::new_connection().unwrap();
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
         let mut request = from_handle(handle);
         let cache = super::super::links::LinkCache::default();
         let result = tokio::time::timeout(

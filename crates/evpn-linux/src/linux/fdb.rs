@@ -1006,7 +1006,9 @@ pub(crate) async fn apply_remote_self(
             let mut msg =
                 build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
             scoped_self_message(&mut msg);
-            fdb_request.write_neighbour(FdbWrite::Add, msg).await
+            fdb_request
+                .write_neighbour_with(FdbWrite::Add, msg, |err| self_create_error(vni, mac, err))
+                .await
         }
         SelfLegAction::Replace(dst) => {
             let mut msg =
@@ -1025,6 +1027,20 @@ pub(crate) async fn apply_remote_self(
             fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
     }
+}
+
+fn self_create_error(
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    err: &rtnetlink::Error,
+) -> DataplaneError {
+    if matches!(err, rtnetlink::Error::NetlinkError(e) if e.raw_code() == -libc::EEXIST) {
+        return DataplaneError::Other(format!(
+            "VXLAN self leg for {mac} in VNI {vni}: a self leg appeared \
+             during the repair; retrying after the next dump"
+        ));
+    }
+    classify_apply_error(err)
 }
 
 /// Turn a full-pair message into the SELF-only repair shape.
@@ -1291,6 +1307,25 @@ mod tests {
 
     fn ipa(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn self_create_reports_a_racing_leg_without_hiding_other_rejections() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let nack = |errno: i32| {
+            let mut msg = netlink_packet_core::ErrorMessage::default();
+            msg.code = std::num::NonZeroI32::new(-errno);
+            rtnetlink::Error::NetlinkError(msg)
+        };
+        let err = self_create_error(vni, mac, &nack(libc::EEXIST));
+        assert!(
+            matches!(err, DataplaneError::Other(s) if s.contains(&format!("{mac} in VNI {vni}")) && s.contains("a self leg appeared during the repair"))
+        );
+        assert!(matches!(
+            self_create_error(vni, mac, &nack(libc::EPERM)),
+            DataplaneError::PermissionDenied(_)
+        ));
     }
 
     fn vlan_row(vid: u16) -> KernelBridgeVlanInfo {

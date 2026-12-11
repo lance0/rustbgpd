@@ -7643,6 +7643,40 @@ mod fdb_request_recovery {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn generation_churn_during_dump_cannot_starve_settlement() {
+        let (h, instances) = lost_add(false).await;
+        let publish = |generation| {
+            intent(
+                generation,
+                instances.clone(),
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            )
+        };
+        let (entered, mut release) = h.handle.gate_next_snapshot();
+        h.intent_tx.send(publish(2)).unwrap();
+        entered.await.unwrap();
+        // Publish during every dump. Observe progress while the next dump
+        // is still blocked: no quiet generation can rescue the assertion.
+        for generation in 3..=7 {
+            h.intent_tx.send(publish(generation)).unwrap();
+            let (entered, next_release) = h.handle.gate_next_snapshot();
+            release.send(()).unwrap();
+            release = next_release;
+            entered.await.unwrap();
+        }
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "unconfirmed add starved across five complete dumps"
+        );
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(2)),
+            "later write stayed blocked"
+        );
+        release.send(()).unwrap();
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn withdrawn_generation_cannot_write_after_settle_dump() {
         let (mut h, instances) = lost_add(false).await;
         let before = h.handle.apply_count();
@@ -8122,5 +8156,156 @@ mod fdb_request_recovery {
                 );
             }
         }
+    }
+
+    // The three outcomes the settlement of an unconfirmed repaired-SELF
+    // write must tell apart: the ACK was lost after the leg changed, the
+    // leg did not change, or another writer holds the slot.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SelfSettle {
+        Landed,
+        Unapplied,
+        Replaced,
+    }
+
+    /// Establish a tracked repaired-SELF receipt for `mac(1)` at `dst`:
+    /// a full pair, then a master-only leftover the scoped pass repairs.
+    async fn tracked_self(dst: &str) -> (Harness, EvpnInstanceTable) {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.intent_tx
+            .send(intent(1, instances.clone(), desired(&[(1, dst)])))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        let mut master = extern_learn_row(mac(1), dst);
+        master.dst = None;
+        h.handle.pre_load_fdb(vni(100), master);
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[(1, dst)])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let row = adopted_row(&h.handle).unwrap();
+        assert!(
+            row.is_repaired_self(),
+            "setup must leave the SELF leg tracked, got {row:?}"
+        );
+        (h, instances)
+    }
+
+    fn adopted_row(handle: &InMemoryHandle) -> Option<KernelFdbEntry> {
+        handle.kernel_snapshot().find_fdb(vni(100), mac(1)).cloned()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracked_self_replace_and_delete_settle_from_the_observed_leg() {
+        const R: &str = "10.0.0.2";
+        const T: &str = "10.0.0.9";
+        for target in [Some(T), None] {
+            for outcome in [
+                SelfSettle::Landed,
+                SelfSettle::Unapplied,
+                SelfSettle::Replaced,
+            ] {
+                let (mut h, instances) = tracked_self(R).await;
+                let publish = |generation, target: Option<&str>| {
+                    let rows = target.map(|dst| [(1, dst)]);
+                    intent(
+                        generation,
+                        instances.clone(),
+                        desired(rows.as_ref().map_or(&[], |r| r.as_slice())),
+                    )
+                };
+                let retry = outcome == SelfSettle::Unapplied;
+                let replaced = outcome == SelfSettle::Replaced;
+                h.handle.inject_self_lost_reply(!retry);
+                h.intent_tx.send(publish(3, target)).unwrap();
+                wait_for_generation(&mut h, 3).await;
+                let after_attempt = if retry { Some(R) } else { target };
+                assert_eq!(
+                    adopted_row_dst(&h.handle),
+                    after_attempt.map(ipa),
+                    "{target:?} {outcome:?}"
+                );
+                let other = foreign_fdb_entry(mac(1), target.unwrap_or(R));
+                if replaced {
+                    h.handle.pre_load_fdb(vni(100), other.clone());
+                }
+
+                let before = h.handle.apply_count();
+                h.intent_tx.send(publish(4, target)).unwrap();
+                let settled = wait_for_generation(&mut h, 4).await;
+                assert_eq!(
+                    h.handle.apply_count() - before,
+                    usize::from(retry),
+                    "{target:?} {outcome:?}: retry only the write that did not land"
+                );
+                assert_eq!(
+                    settled.foreign_state_counters.owned_relinquished,
+                    u64::from(replaced),
+                    "{target:?} {outcome:?}"
+                );
+                if replaced {
+                    assert_eq!(adopted_row(&h.handle), Some(other.clone()));
+                } else {
+                    let row = adopted_row(&h.handle).unwrap();
+                    assert_eq!(row.dst, target.map(ipa));
+                    assert_eq!(row.is_repaired_self(), target.is_some());
+                }
+
+                // Withdraw only a retained retarget receipt. An already
+                // deleted leg or a replacement must cost no further write.
+                let before = h.handle.apply_count();
+                h.intent_tx.send(publish(5, None)).unwrap();
+                wait_for_generation(&mut h, 5).await;
+                assert_eq!(
+                    h.handle.apply_count() - before,
+                    usize::from(target.is_some() && !replaced),
+                    "{target:?} {outcome:?}"
+                );
+                if replaced {
+                    assert_eq!(adopted_row(&h.handle), Some(other));
+                } else {
+                    let mut master = extern_learn_row(mac(1), R);
+                    master.dst = None;
+                    assert_eq!(adopted_row(&h.handle), Some(master));
+                }
+                h.shutdown().await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_repaired_self_lost_ack_stops_remaining_fdb_drain() {
+        let (mut h, instances) = tracked_self("10.0.0.2").await;
+        h.intent_tx
+            .send(intent(
+                3,
+                instances,
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+
+        let handle = h.handle.clone();
+        let before = handle.apply_count();
+        h.handle.inject_self_lost_reply(true);
+        h.shutdown().await;
+        assert_eq!(
+            handle.apply_count() - before,
+            1,
+            "a lost repaired-SELF ACK must stop the drain before later rows"
+        );
+        let snap = handle.kernel_snapshot();
+        assert_eq!(
+            snap.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            None,
+            "the repaired SELF delete landed before its ACK was lost"
+        );
+        assert!(
+            snap.find_fdb(vni(100), mac(2)).is_some(),
+            "the drain continued past the lost repaired-SELF ACK; kernel={snap:?}"
+        );
     }
 }
