@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 use tracing::{debug, error, info, warn};
 
@@ -287,7 +286,8 @@ enum SessionEndDisposition {
     FlushAndDrop,
 }
 
-/// Update messages sent from an RTR client to the VRP manager.
+/// One cache's change to the merged tables, as the VRP manager applies it:
+/// a full table, a serial delta, or the removal of the cache's data.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VrpUpdate {
     /// Full table replacement from a Reset Query response.
@@ -357,13 +357,13 @@ pub struct RtrClientConfig {
 /// Per-cache-server RTR client.
 ///
 /// Runs as a single tokio task: connects, exchanges RTR PDUs, sends VRP
-/// updates to the manager, and reconnects on failure.
+/// updates to the manager through its [`CacheUpdateHandle`], and reconnects
+/// on failure.
 pub struct RtrClient {
     config: RtrClientConfig,
     /// The cache epoch backing the currently held data, if any.
     epoch: Option<CacheEpoch>,
-    vrp_tx: mpsc::Sender<VrpUpdate>,
-    enhanced_tx: Option<CacheUpdateHandle>,
+    enhanced_tx: CacheUpdateHandle,
     refresh_interval: Duration,
     retry_interval: Duration,
     expire_interval: Duration,
@@ -396,10 +396,6 @@ pub struct RtrClient {
     /// subtracting withdrawals, so withdrawing records never held cannot
     /// lower it.
     held_records: usize,
-    /// The held data's charge on `record_budget`, kept here only without
-    /// the cache inventory. With it, the charge travels with each update
-    /// and the manager holds it beside the data.
-    held_charge: Option<Reservation>,
     /// Told the effective expire interval (seconds) at start and after
     /// every End of Data; see [`Self::with_expire_observer`].
     expire_observer: Option<Box<dyn Fn(u64) + Send + Sync>>,
@@ -435,9 +431,6 @@ pub(crate) async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
         //   cache's own advertised timers, each already bounded, and the
         //   retry sleep is capped at the expiry instant whatever their
         //   relation.
-        // - `held_charge` (legacy channel only) can then hold the
-        //   undelivered transaction's charge: a miscount that the full
-        //   table answering the Reset Query replaces.
         // - `negotiated_version`, `negotiation_complete`, `v2_reprobe_at`:
         //   connection state that every new connection attempt re-derives.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx)))
@@ -499,9 +492,11 @@ type RtrDialer = Box<
 >;
 
 impl RtrClient {
-    /// Create a new RTR client.
+    /// Create a new RTR client that reports to the [`VrpManager`](crate::VrpManager)
+    /// owning `updates`: pass the update handle from
+    /// [`CacheInventoryAttachment::new`](crate::CacheInventoryAttachment::new).
     #[must_use]
-    pub fn new(mut config: RtrClientConfig, vrp_tx: mpsc::Sender<VrpUpdate>) -> Self {
+    pub fn new(mut config: RtrClientConfig, updates: CacheUpdateHandle) -> Self {
         let server = config.server_addr;
         config.max_expire_interval = config
             .max_expire_interval
@@ -529,8 +524,7 @@ impl RtrClient {
             ),
             last_end_of_data_at: None,
             data_expires_at: None,
-            vrp_tx,
-            enhanced_tx: None,
+            enhanced_tx: updates,
             config,
             epoch: None,
             negotiated_version: crate::rtr_codec::RTR_VERSION_2,
@@ -542,7 +536,6 @@ impl RtrClient {
             max_records: DEFAULT_MAX_CACHE_RECORDS,
             record_budget: RecordBudget::new(DEFAULT_MAX_TOTAL_RECORDS),
             held_records: 0,
-            held_charge: None,
             expire_observer: None,
             restart_observer: None,
             resync_seen: 0,
@@ -555,13 +548,10 @@ impl RtrClient {
     /// Records are VRPs plus ASPA provider ASNs.
     ///
     /// A transaction that would exceed either cap is refused while it is
-    /// decoded, before its records are published or applied. With
-    /// [`Self::with_cache_inventory`], each accepted update carries its
-    /// charge to the [`VrpManager`](crate::VrpManager), which releases it
-    /// when that data is replaced or removed, so updates still queued for
-    /// the manager stay charged. Without it, the client keeps the charge
-    /// for its last accepted data and releases it on the next full table,
-    /// on flush or expiry, or when the client is dropped. The session
+    /// decoded, before its records are published or applied. Each accepted
+    /// update carries its charge to the [`VrpManager`](crate::VrpManager),
+    /// which releases it when that data is replaced or removed, so updates
+    /// still queued for the manager stay charged. The session
     /// ends with [`RtrError::RecordLimit`], the cache's previously accepted
     /// data is kept, and the next connection asks for a full table with a
     /// Reset Query. If no full table fits, the kept data is dropped when it
@@ -627,26 +617,14 @@ impl RtrClient {
         Ok(())
     }
 
-    /// Forget the held data's count when the data is flushed. With the
-    /// cache inventory, the manager releases the charge when it removes
-    /// the data.
+    /// Forget the held data's count when the data is flushed. The manager
+    /// releases the charge when it removes the data.
     fn release_held_records(&mut self) {
         self.held_records = 0;
-        self.held_charge = None;
-    }
-
-    /// Route validated cache epochs and connection lifecycle through the
-    /// manager's atomic cache-inventory attachment.
-    #[must_use]
-    pub fn with_cache_inventory(mut self, handle: CacheUpdateHandle) -> Self {
-        self.enhanced_tx = Some(handle);
-        self
     }
 
     async fn send_enhanced(&self, update: EnhancedVrpUpdate) {
-        if let Some(handle) = &self.enhanced_tx {
-            let _ = handle.0.send(update).await;
-        }
+        let _ = self.enhanced_tx.0.send(update).await;
     }
 
     /// Report the effective expire interval (seconds) to `observer` at
@@ -771,10 +749,8 @@ impl RtrClient {
     /// the next query is a Reset Query. The data's expiry instant is kept;
     /// the manager enforces the earlier one of the data it still holds.
     fn take_resync_request(&mut self) -> bool {
-        let Some(handle) = &self.enhanced_tx else {
-            return false;
-        };
-        let requested = handle
+        let requested = self
+            .enhanced_tx
             .1
             .borrow()
             .get(&self.config.server_addr)
@@ -996,8 +972,9 @@ impl RtrClient {
 
     /// Handle a lost or failed session.
     ///
-    /// Validated data is RETAINED through reconnect: `ServerDown` (which
-    /// drops the cache's entries from the merged tables) is only sent once
+    /// Validated data is RETAINED through reconnect: an expiry or flush
+    /// message (which drops the cache's entries from the merged tables) is
+    /// only sent once
     /// the expire interval passes without a fresh End of Data — detected
     /// here while retrying — or when the session ended with a
     /// [`SessionEndDisposition::FlushAndDrop`] event (`flush_now`): data
@@ -1005,34 +982,24 @@ impl RtrClient {
     /// disconnect must not flap route validation, and neither must a
     /// cache rotating its session ID.
     ///
-    /// The eager flush is this same expiry path invoked immediately:
-    /// `ServerDown` makes the VRP manager remove exactly this cache's
+    /// The eager flush is this same expiry path invoked immediately: the
+    /// flush makes the VRP manager remove exactly this cache's
     /// VRPs and ASPAs from the merged tables and redistribute, so route
     /// validation re-runs just as it does at expiry.
     async fn handle_disconnected_session(&mut self, flush_now: bool) {
         let now = TokioInstant::now();
         let expired = flush_now || self.data_expires_at.is_some_and(|at| now >= at);
         if expired {
-            if let Some(handle) = &self.enhanced_tx {
-                let update = if flush_now {
-                    EnhancedVrpUpdate::Disconnected {
-                        server: self.config.server_addr,
-                        flush: true,
-                    }
-                } else {
-                    EnhancedVrpUpdate::Expired {
-                        server: self.config.server_addr,
-                    }
-                };
-                let _ = handle.0.send(update).await;
+            let server = self.config.server_addr;
+            self.send_enhanced(if flush_now {
+                EnhancedVrpUpdate::Disconnected {
+                    server,
+                    flush: true,
+                }
             } else {
-                let _ = self
-                    .vrp_tx
-                    .send(VrpUpdate::ServerDown {
-                        server: self.config.server_addr,
-                    })
-                    .await;
-            }
+                EnhancedVrpUpdate::Expired { server }
+            })
+            .await;
             self.epoch = None;
             self.last_end_of_data_at = None;
             self.data_expires_at = None;
@@ -1421,7 +1388,7 @@ impl RtrClient {
         let mut expire_sleep = Box::pin(tokio::time::sleep_until(
             self.data_expires_at.unwrap_or(fallback_expiry),
         ));
-        let mut resync_requests = self.enhanced_tx.as_ref().map(|handle| handle.1.clone());
+        let mut resync_requests = Some(self.enhanced_tx.1.clone());
 
         loop {
             if self.take_resync_request() {
@@ -1797,7 +1764,9 @@ impl RtrClient {
                                 charge.release_withdrawn();
                             }
                             let aspa_count = aspa_announced.len() + aspa_withdrawn.len();
-                            let update = if is_reset {
+                            let accepted_at = Instant::now();
+                            let version = self.negotiated_version;
+                            let mut update = if is_reset {
                                 info!(
                                     server = %self.config.server_addr,
                                     serial,
@@ -1805,10 +1774,18 @@ impl RtrClient {
                                     aspa_records = aspa_announced.len(),
                                     "RTR full table received"
                                 );
-                                VrpUpdate::FullTable {
+                                EnhancedVrpUpdate::Full {
                                     server: self.config.server_addr,
                                     entries: std::mem::take(&mut announced),
                                     aspa_records: std::mem::take(&mut aspa_announced),
+                                    charge,
+                                    version,
+                                    session_id,
+                                    serial,
+                                    accepted_at,
+                                    // Set once the End of Data is
+                                    // committed, below.
+                                    expires_at: TokioInstant::now(),
                                 }
                             } else {
                                 info!(
@@ -1820,12 +1797,20 @@ impl RtrClient {
                                     aspa_withdrawn = aspa_withdrawn.len(),
                                     "RTR incremental update received"
                                 );
-                                VrpUpdate::IncrementalUpdate {
+                                EnhancedVrpUpdate::Incremental {
                                     server: self.config.server_addr,
                                     announced: std::mem::take(&mut announced),
                                     withdrawn: std::mem::take(&mut withdrawn),
                                     aspa_announced: std::mem::take(&mut aspa_announced),
                                     aspa_withdrawn: std::mem::take(&mut aspa_withdrawn),
+                                    charge,
+                                    version,
+                                    session_id,
+                                    serial,
+                                    accepted_at,
+                                    // Set once the End of Data is
+                                    // committed, below.
+                                    expires_at: TokioInstant::now(),
                                 }
                             };
                             if aspa_count > 0 {
@@ -1835,75 +1820,14 @@ impl RtrClient {
                                 );
                             }
 
-                            if self.enhanced_tx.is_some() {
-                                let mut update = match update {
-                                    VrpUpdate::FullTable {
-                                        server,
-                                        entries,
-                                        aspa_records,
-                                    } => EnhancedVrpUpdate::Full {
-                                        server,
-                                        entries,
-                                        aspa_records,
-                                        charge,
-                                        version: self.negotiated_version,
-                                        session_id,
-                                        serial,
-                                        accepted_at: Instant::now(),
-                                        // Set once the End of Data is
-                                        // committed, below.
-                                        expires_at: TokioInstant::now(),
-                                    },
-                                    VrpUpdate::IncrementalUpdate {
-                                        server,
-                                        announced,
-                                        withdrawn,
-                                        aspa_announced,
-                                        aspa_withdrawn,
-                                    } => EnhancedVrpUpdate::Incremental {
-                                        server,
-                                        announced,
-                                        withdrawn,
-                                        aspa_announced,
-                                        aspa_withdrawn,
-                                        charge,
-                                        version: self.negotiated_version,
-                                        session_id,
-                                        serial,
-                                        accepted_at: Instant::now(),
-                                        // Set once the End of Data is
-                                        // committed, below.
-                                        expires_at: TokioInstant::now(),
-                                    },
-                                    VrpUpdate::ServerDown { .. } => {
-                                        unreachable!("End of Data never emits ServerDown")
-                                    }
-                                };
-                                let expires_at = self.commit_end_of_data(
-                                    (refresh, retry, expire),
-                                    held_records,
-                                    session_id,
-                                    serial,
-                                );
-                                update.set_expires_at(expires_at);
-                                self.send_enhanced(update).await;
-                            } else {
-                                // The legacy channel cannot carry the
-                                // charge, so the client keeps it, and its
-                                // withdrawals are released here.
-                                charge.release_withdrawn();
-                                match &mut self.held_charge {
-                                    Some(held) if !is_reset => held.absorb(charge),
-                                    held => *held = Some(charge),
-                                }
-                                self.commit_end_of_data(
-                                    (refresh, retry, expire),
-                                    held_records,
-                                    session_id,
-                                    serial,
-                                );
-                                let _ = self.vrp_tx.send(update).await;
-                            }
+                            let expires_at = self.commit_end_of_data(
+                                (refresh, retry, expire),
+                                held_records,
+                                session_id,
+                                serial,
+                            );
+                            update.set_expires_at(expires_at);
+                            self.send_enhanced(update).await;
                             return Ok(());
                         }
                         RtrPdu::CacheReset => {
@@ -2249,6 +2173,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
     use tokio::time::{advance, timeout};
 
     use super::*;
@@ -2272,10 +2197,103 @@ mod tests {
     /// A client that reconnects with no delay, for tests that drive
     /// reconnects in real time. `RtrClient::new` raises a configured zero
     /// retry to the §6 minimum, so this sets the private field directly.
-    fn zero_retry_client(addr: SocketAddr, vrp_tx: mpsc::Sender<VrpUpdate>) -> RtrClient {
+    fn zero_retry_client(addr: SocketAddr, vrp_tx: CacheUpdateHandle) -> RtrClient {
         let mut client = RtrClient::new(test_config(addr, 60, 1, 3600), vrp_tx);
         client.retry_interval = Duration::ZERO;
         client
+    }
+
+    /// The manager's end of a client's [`CacheUpdateHandle`], reduced to the
+    /// data updates and removals the tests assert on. Connectivity messages
+    /// are skipped. It keeps each update's record charge the way the
+    /// manager does: a full table replaces the held charge, a delta adds its
+    /// announcements, and a removal releases it.
+    struct Updates {
+        rx: mpsc::Receiver<EnhancedVrpUpdate>,
+        _resync: tokio::sync::watch::Sender<crate::vrp_manager::ResyncRequests>,
+        held: Option<Reservation>,
+    }
+
+    fn updates(capacity: usize) -> (CacheUpdateHandle, Updates) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let (resync, resync_rx) =
+            tokio::sync::watch::channel(crate::vrp_manager::ResyncRequests::new());
+        (
+            CacheUpdateHandle(tx, resync_rx),
+            Updates {
+                rx,
+                _resync: resync,
+                held: None,
+            },
+        )
+    }
+
+    impl Updates {
+        async fn recv(&mut self) -> Option<VrpUpdate> {
+            loop {
+                let update = self.rx.recv().await?;
+                if let Some(update) = self.keep(update) {
+                    return Some(update);
+                }
+            }
+        }
+
+        fn try_recv(&mut self) -> Result<VrpUpdate, mpsc::error::TryRecvError> {
+            loop {
+                let update = self.rx.try_recv()?;
+                if let Some(update) = self.keep(update) {
+                    return Ok(update);
+                }
+            }
+        }
+
+        fn keep(&mut self, update: EnhancedVrpUpdate) -> Option<VrpUpdate> {
+            match update {
+                EnhancedVrpUpdate::Connected { .. }
+                | EnhancedVrpUpdate::Disconnected { flush: false, .. } => None,
+                EnhancedVrpUpdate::Disconnected { server, .. }
+                | EnhancedVrpUpdate::Expired { server } => {
+                    self.held = None;
+                    Some(VrpUpdate::ServerDown { server })
+                }
+                EnhancedVrpUpdate::Full {
+                    server,
+                    entries,
+                    aspa_records,
+                    charge,
+                    ..
+                } => {
+                    self.held = Some(charge);
+                    Some(VrpUpdate::FullTable {
+                        server,
+                        entries,
+                        aspa_records,
+                    })
+                }
+                EnhancedVrpUpdate::Incremental {
+                    server,
+                    announced,
+                    withdrawn,
+                    aspa_announced,
+                    aspa_withdrawn,
+                    mut charge,
+                    ..
+                } => {
+                    charge.release_withdrawn();
+                    match &mut self.held {
+                        Some(held) => held.absorb(charge),
+                        held => *held = Some(charge),
+                    }
+                    Some(VrpUpdate::IncrementalUpdate {
+                        server,
+                        announced,
+                        withdrawn,
+                        aspa_announced,
+                        aspa_withdrawn,
+                    })
+                }
+            }
+        }
     }
 
     fn entry(addr: Ipv4Addr, prefix_len: u8, max_len: u8, asn: u32) -> VrpEntry {
@@ -2347,7 +2365,7 @@ mod tests {
         let configured: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let dials = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&dials);
-        let (vrp_tx, _vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, _vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(configured, 60, 5, 120), vrp_tx).with_dialer(
             move |requested| {
                 assert_eq!(requested, configured);
@@ -2370,7 +2388,7 @@ mod tests {
     async fn serial_notify_triggers_incremental_refresh_without_reconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2477,7 +2495,7 @@ mod tests {
     async fn periodic_refresh_uses_serial_query_on_existing_session() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 10, 5, 30), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2554,7 +2572,7 @@ mod tests {
     async fn expire_interval_clears_server_entries_and_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 2, 10), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2612,7 +2630,7 @@ mod tests {
     async fn repeated_code_0_rejection_still_flushes_at_the_expire_interval() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         // Expiry sits far past the rejection loop below, so the two
         // phases cannot overlap: paused-clock auto-advance pads the gaps
         // between explicit advances, and a short expire interval would
@@ -2687,7 +2705,7 @@ mod tests {
     async fn cache_reset_retains_entries_until_replacement_full_table() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2772,7 +2790,7 @@ mod tests {
     async fn unsupported_v2_falls_back_to_v1_immediately() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2849,7 +2867,7 @@ mod tests {
     async fn unexpected_serial_notify_during_fetch_is_ignored() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2912,7 +2930,7 @@ mod tests {
     async fn wrong_version_serial_notify_during_negotiation_is_ignored() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -2990,7 +3008,7 @@ mod tests {
     async fn correct_version_serial_notify_during_negotiation_is_not_acted_on() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3042,7 +3060,7 @@ mod tests {
 
     /// Establish an epoch (session 7, serial 100) on `stream` with one
     /// IPv4 prefix and consume the resulting `FullTable` update.
-    async fn establish_epoch(stream: &mut TcpStream, vrp_rx: &mut mpsc::Receiver<VrpUpdate>) {
+    async fn establish_epoch(stream: &mut TcpStream, vrp_rx: &mut Updates) {
         establish_epoch_with_timers(stream, vrp_rx, 5, 120).await;
     }
 
@@ -3052,7 +3070,7 @@ mod tests {
     /// (zero means "not provided" and leaves the configured value alone).
     async fn establish_epoch_with_timers(
         stream: &mut TcpStream,
-        vrp_rx: &mut mpsc::Receiver<VrpUpdate>,
+        vrp_rx: &mut Updates,
         retry: u32,
         expire: u32,
     ) {
@@ -3089,7 +3107,7 @@ mod tests {
     async fn v2_noncanonical_prefix_sends_error_report_flushes_and_is_not_published() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3175,7 +3193,7 @@ mod tests {
     async fn cache_response_session_mismatch_sends_error_report_0_then_drops_then_retains() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         // Long expire interval: the flush below must be eager, not the
         // expiry path. Zero retry: reconnect immediately.
         let client = zero_retry_client(addr, vrp_tx);
@@ -3291,7 +3309,7 @@ mod tests {
     async fn end_of_data_session_mismatch_reports_corrupt_data_and_resyncs() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3391,7 +3409,7 @@ mod tests {
     async fn serial_regression_triggers_full_requery() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3439,7 +3457,7 @@ mod tests {
     async fn reconnect_retains_data_and_resumes_with_serial_query() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3468,7 +3486,7 @@ mod tests {
     async fn version_mismatch_mid_session_reconnects_and_retains_data() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3510,7 +3528,7 @@ mod tests {
     /// `FullTable` update and returns the live v1 stream.
     async fn establish_v1_epoch(
         listener: &TcpListener,
-        vrp_rx: &mut mpsc::Receiver<VrpUpdate>,
+        vrp_rx: &mut Updates,
         expire: u32,
     ) -> TcpStream {
         let (mut stream_v2, _) = listener.accept().await.unwrap();
@@ -3574,7 +3592,7 @@ mod tests {
     async fn v1_cache_restart_relands_v1_within_one_retry_with_retention() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         // Large expire interval: the paused clock auto-advances past idle
         // timers, and expiry must stay out of reach so the only way this
         // test passes is an immediate v1 re-land — never the
@@ -3722,7 +3740,7 @@ mod tests {
     async fn v1_pinned_reconnect_ignores_v2_serial_notify_during_negotiation() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 3600), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3796,7 +3814,7 @@ mod tests {
     async fn data_expiry_reprobes_v2_for_upgrade() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3857,7 +3875,7 @@ mod tests {
     async fn router_key_pdus_are_ignored_and_the_session_stays_up() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -3956,7 +3974,7 @@ mod tests {
     async fn v1_fallback_reprobes_v2_after_the_interval_and_regains_aspa() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -4058,7 +4076,7 @@ mod tests {
     async fn refused_v2_reprobe_resumes_v1_with_the_held_epoch() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -4153,7 +4171,7 @@ mod tests {
     async fn corrupt_prefix_during_v2_reprobe_flushes_held_data(cache_response_first: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -4250,10 +4268,14 @@ mod tests {
         let (connected, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
         let mut stream = connected.unwrap();
         let (mut cache, _) = accepted.unwrap();
-        let (vrp_tx, vrp_rx) = mpsc::channel(8);
+        let (attachment, vrp_tx, _queries) = CacheInventoryAttachment::new([addr]);
         let (rib_tx, mut rib_rx) = mpsc::channel(8);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(8);
-        let manager = tokio::spawn(VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx).run());
+        let manager = tokio::spawn(
+            VrpManager::new(attachment, rib_tx)
+                .with_aspa_tx(aspa_tx)
+                .run(),
+        );
         let mut client = zero_retry_client(addr, vrp_tx);
         let mut read_buf = [0u8; 8192];
         let mut parse_buf = Vec::new();
@@ -4374,7 +4396,7 @@ mod tests {
     async fn held_data_expires_during_a_stalled_query() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -4413,7 +4435,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let dials = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&dials);
         // The first connection is ordinary. Every later one arrives with its
@@ -4464,7 +4486,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let dials = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&dials);
         // The first connection succeeds; every later one never completes.
@@ -4504,7 +4526,7 @@ mod tests {
     async fn downgrade_reply_during_negotiation_falls_back_without_error_report() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, _vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, _vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -4547,7 +4569,7 @@ mod tests {
     async fn record_budget_exceeded_drops_connection_without_publishing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let mut client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         client.max_transaction_records = 2;
         let client_handle = tokio::spawn(client.run());
@@ -4635,14 +4657,14 @@ mod tests {
     #[test]
     fn a_configured_record_cap_above_default_raises_the_transaction_cap() {
         let budget = std::sync::Arc::new(RecordBudget::new(10_000_000));
-        let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), mpsc::channel(1).0);
+        let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0);
         assert_eq!(client.max_transaction_records, 4_000_000);
 
-        let raised = zero_retry_client("127.0.0.1:1".parse().unwrap(), mpsc::channel(1).0)
+        let raised = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0)
             .with_record_limits(5_000_000, std::sync::Arc::clone(&budget));
         assert_eq!(raised.max_transaction_records, 5_000_000);
 
-        let lowered = zero_retry_client("127.0.0.1:1".parse().unwrap(), mpsc::channel(1).0)
+        let lowered = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0)
             .with_record_limits(1_000, std::sync::Arc::clone(&budget));
         assert_eq!(
             lowered.max_transaction_records, 4_000_000,
@@ -4659,7 +4681,7 @@ mod tests {
     async fn serial_update_over_the_cache_record_cap_is_refused_while_decoding() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let budget = RecordBudget::new(100);
         let client = zero_retry_client(addr, vrp_tx).with_record_limits(3, Arc::clone(&budget));
         let client_handle = tokio::spawn(client.run());
@@ -4751,7 +4773,17 @@ mod tests {
 
         client_handle.abort();
         let _ = client_handle.await;
-        assert_eq!(budget.used(), 0, "a stopped client releases its charge");
+        assert_eq!(
+            budget.used(),
+            3,
+            "the receiver holds the accepted data's charge"
+        );
+        drop(vrp_rx);
+        assert_eq!(
+            budget.used(),
+            0,
+            "dropping the accepted data releases its charge"
+        );
     }
 
     /// The total budget is shared: once one cache holds most of it, another
@@ -4764,7 +4796,7 @@ mod tests {
         let mut listeners = Vec::new();
         for _ in 0..2 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let (vrp_tx, vrp_rx) = mpsc::channel(8);
+            let (vrp_tx, vrp_rx) = updates(8);
             let client = zero_retry_client(listener.local_addr().unwrap(), vrp_tx)
                 .with_record_limits(10, Arc::clone(&budget));
             clients.push(Some(client));
@@ -4821,10 +4853,11 @@ mod tests {
             handle.abort();
             let _ = handle.await;
         }
+        drop(receivers);
         assert_eq!(budget.used(), 0);
     }
 
-    /// With the cache inventory attached, a record charge travels with the
+    /// A record charge travels with the
     /// update into the manager's queue and is released only when that data
     /// is dropped. Full tables queued behind a blocked manager stay
     /// charged, so repeated resets cannot pile up uncharged snapshots.
@@ -4834,11 +4867,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         // The manager never runs: its update queue only fills.
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
-        let (vrp_tx, _vrp_rx) = mpsc::channel(8);
         let budget = RecordBudget::new(2);
-        let client = zero_retry_client(addr, vrp_tx)
-            .with_record_limits(10, Arc::clone(&budget))
-            .with_cache_inventory(handle);
+        let client = zero_retry_client(addr, handle).with_record_limits(10, Arc::clone(&budget));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -4895,7 +4925,7 @@ mod tests {
     async fn duplicate_cache_response_ends_the_transaction() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -4938,11 +4968,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
-        let (vrp_tx, _vrp_rx) = mpsc::channel(8);
         let budget = RecordBudget::new(3);
-        let client = zero_retry_client(addr, vrp_tx)
-            .with_record_limits(10, Arc::clone(&budget))
-            .with_cache_inventory(handle);
+        let client = zero_retry_client(addr, handle).with_record_limits(10, Arc::clone(&budget));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -5001,11 +5028,100 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    /// Every update queued for the manager carries the charge for its own
+    /// records: a full table its VRPs and ASPA providers, a serial delta its
+    /// announcements and withdrawals. The budget counts all of them while
+    /// they wait, and dropping the queue releases them.
+    #[tokio::test]
+    async fn every_queued_update_carries_its_record_charge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Nothing reads the queue until every update is in it.
+        let (handle, mut queue) = updates(8);
+        let budget = RecordBudget::new(100);
+        let client = zero_retry_client(addr, handle).with_record_limits(10, Arc::clone(&budget));
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        let end = |serial| RtrPdu::EndOfData {
+            session_id: 7,
+            serial,
+            refresh: 60,
+            retry: 0,
+            expire: 3600,
+        };
+        let aspa = |flags, provider_asns| RtrPdu::Aspa {
+            flags,
+            customer_asn: 64_500,
+            provider_asns,
+        };
+        // Full table: two VRPs and one ASPA with two providers.
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(1, 1),
+                host_prefix(1, 2),
+                aspa(1, vec![64_501, 64_502]),
+                end(1),
+            ],
+        )
+        .await;
+        notify_and_expect_serial_query(&mut stream, 2, 1).await;
+        // Delta: one announcement, one VRP and one ASPA withdrawal.
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(1, 3),
+                host_prefix(0, 1),
+                aspa(0, vec![]),
+                end(2),
+            ],
+        )
+        .await;
+        notify_and_expect_serial_query(&mut stream, 3, 2).await;
+        // Delta: one withdrawal only.
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(0, 2),
+                end(3),
+            ],
+        )
+        .await;
+        notify_and_expect_serial_query(&mut stream, 4, 3).await;
+        assert_eq!(budget.used(), 4 + 3 + 1, "queued updates are not charged");
+
+        client_handle.abort();
+        let _ = client_handle.await;
+        let mut charges = Vec::new();
+        while let Ok(update) = queue.rx.try_recv() {
+            match update {
+                EnhancedVrpUpdate::Full { charge, .. }
+                | EnhancedVrpUpdate::Incremental { charge, .. } => {
+                    charges.push((charge.records, charge.withdrawn));
+                }
+                EnhancedVrpUpdate::Connected { .. }
+                | EnhancedVrpUpdate::Disconnected { .. }
+                | EnhancedVrpUpdate::Expired { .. } => {}
+            }
+        }
+        assert_eq!(
+            charges,
+            [(4, 0), (3, 2), (1, 1)],
+            "each queued update carries its own records and withdrawals"
+        );
+        assert_eq!(budget.used(), 0, "dropping the queue releases every charge");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn byte_budget_exceeded_drops_connection_without_publishing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let mut client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         client.max_transaction_bytes = 4;
         let client_handle = tokio::spawn(client.run());
@@ -5026,7 +5142,7 @@ mod tests {
     async fn transaction_deadline_drops_stalled_transfer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let mut client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         client.transaction_deadline = Duration::from_secs(30);
         let client_handle = tokio::spawn(client.run());
@@ -5054,7 +5170,7 @@ mod tests {
     async fn assert_aspa_pdu_rejected(aspa: RtrPdu) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -5127,7 +5243,7 @@ mod tests {
     async fn aspa_as0_only_announcement_is_accepted() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -5213,7 +5329,7 @@ mod tests {
     async fn aspa_sorted_announcement_accepted() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -5267,7 +5383,7 @@ mod tests {
     async fn pdu_length_over_65535_is_corrupt_framing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -5313,7 +5429,7 @@ mod tests {
     async fn pdu_length_exactly_65535_is_accepted() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -5357,7 +5473,7 @@ mod tests {
     async fn eod_expire_above_two_day_maximum_expires_at_the_maximum() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -5403,7 +5519,7 @@ mod tests {
     async fn operator_max_expire_interval_expires_before_the_cache_advertised_expire() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let mut config = test_config(addr, 60, 5, 120);
         config.max_expire_interval = Some(1_800);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5490,7 +5606,7 @@ mod tests {
         let with_max = |max| {
             let mut config = test_config(addr, 3600, 600, 7200);
             config.max_expire_interval = max;
-            RtrClient::new(config, mpsc::channel(1).0)
+            RtrClient::new(config, updates(1).0)
         };
         let secs = |client: &RtrClient| {
             (
@@ -5526,8 +5642,7 @@ mod tests {
     fn configured_zero_refresh_and_retry_raise_to_the_section_6_minimum() {
         let addr: SocketAddr = "127.0.0.1:323".parse().unwrap();
         let intervals = |refresh, retry| {
-            let client =
-                RtrClient::new(test_config(addr, refresh, retry, 3600), mpsc::channel(1).0);
+            let client = RtrClient::new(test_config(addr, refresh, retry, 3600), updates(1).0);
             (client.refresh_interval, client.retry_interval)
         };
         let one = Duration::from_secs(1);
@@ -5578,9 +5693,8 @@ mod tests {
         }
 
         let addr: SocketAddr = "127.0.0.1:323".parse().unwrap();
-        let retry = |secs| {
-            RtrClient::new(test_config(addr, 60, secs, 3600), mpsc::channel(1).0).retry_interval
-        };
+        let retry =
+            |secs| RtrClient::new(test_config(addr, 60, secs, 3600), updates(1).0).retry_interval;
         let captured = Arc::new(Mutex::new(Vec::new()));
         let capped = tracing::subscriber::with_default(Capture(Arc::clone(&captured)), || {
             // Sibling tests reach the same warn! callsite on threads with no
@@ -5614,7 +5728,7 @@ mod tests {
     #[test]
     fn unbounded_refresh_is_lowered_below_expire_at_end_of_data() {
         let addr: SocketAddr = "127.0.0.1:323".parse().unwrap();
-        let mut client = RtrClient::new(test_config(addr, u64::MAX, 600, 3600), mpsc::channel(1).0);
+        let mut client = RtrClient::new(test_config(addr, u64::MAX, 600, 3600), updates(1).0);
         client.refresh_interval = Duration::from_secs(u64::MAX);
         client.apply_eod_timers(0, 0, 0);
         assert!(client.refresh_interval < client.expire_interval);
@@ -5634,7 +5748,7 @@ mod tests {
     fn configured_expire_is_bounded_to_the_section_6_range() {
         let addr: SocketAddr = "127.0.0.1:323".parse().unwrap();
         let expire = |secs| {
-            RtrClient::new(test_config(addr, 60, 5, secs), mpsc::channel(1).0)
+            RtrClient::new(test_config(addr, 60, 5, secs), updates(1).0)
                 .expire_interval
                 .as_secs()
         };
@@ -5657,7 +5771,7 @@ mod tests {
         let with_max = |max| {
             let mut config = test_config(addr, 60, 5, 7_200);
             config.max_expire_interval = Some(max);
-            RtrClient::new(config, mpsc::channel(1).0)
+            RtrClient::new(config, updates(1).0)
         };
 
         let mut client = with_max(0);
@@ -5693,7 +5807,7 @@ mod tests {
             )
         };
 
-        let mut client = RtrClient::new(test_config(addr, 3_600, 600, 60), mpsc::channel(1).0);
+        let mut client = RtrClient::new(test_config(addr, 3_600, 600, 60), updates(1).0);
         assert_eq!(secs(&client), (3_600, 600, 60));
         assert!(client.data_expires_at.is_none());
         client.apply_eod_timers(0, 0, 0);
@@ -5701,7 +5815,7 @@ mod tests {
 
         let mut config = test_config(addr, 3_600, 600, 7_200);
         config.max_expire_interval = Some(120);
-        let mut client = RtrClient::new(config, mpsc::channel(1).0);
+        let mut client = RtrClient::new(config, updates(1).0);
         assert_eq!(secs(&client), (3_600, 600, 120));
         assert!(client.data_expires_at.is_none());
         client.apply_eod_timers(0, 0, 0);
@@ -5717,7 +5831,7 @@ mod tests {
     #[test]
     fn eod_timer_bounds_and_relationships() {
         let addr: SocketAddr = "127.0.0.1:323".parse().unwrap();
-        let new_client = || RtrClient::new(test_config(addr, 3600, 600, 7200), mpsc::channel(1).0);
+        let new_client = || RtrClient::new(test_config(addr, 3600, 600, 7200), updates(1).0);
         let secs = |client: &RtrClient| {
             (
                 client.refresh_interval.as_secs(),
@@ -5845,7 +5959,7 @@ mod tests {
         let flush = !matches!(code, 0 | 2 | 4 | 12);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         // Long expire interval: any flush observed is eager, never the
         // expiry path. Zero retry: reconnect immediately.
         let client = zero_retry_client(addr, vrp_tx);
@@ -5966,11 +6080,14 @@ mod tests {
         let addr_a = listener_a.local_addr().unwrap();
         let addr_b = listener_b.local_addr().unwrap();
 
-        let (vrp_tx, vrp_rx) = mpsc::channel(16);
+        let (attachment, vrp_tx, _queries) = CacheInventoryAttachment::new([addr_a, addr_b]);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let manager_handle =
-            tokio::spawn(VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx).run());
+        let manager_handle = tokio::spawn(
+            VrpManager::new(attachment, rib_tx)
+                .with_aspa_tx(aspa_tx)
+                .run(),
+        );
 
         // expire 3600: the flush below must be eager, not expiry.
         let client_a = zero_retry_client(addr_a, vrp_tx.clone());
@@ -6101,7 +6218,7 @@ mod tests {
     async fn unexpected_version_pdu_triggers_error_report_8() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -6159,7 +6276,7 @@ mod tests {
     async fn unsupported_pdu_type_triggers_error_report_5() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -6204,7 +6321,7 @@ mod tests {
     async fn version_mismatched_error_report_gets_no_reply() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -6260,7 +6377,7 @@ mod tests {
     async fn error_report_emission_is_best_effort_when_server_stops_reading() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let client = zero_retry_client(addr, vrp_tx);
         let client_handle = tokio::spawn(client.run());
 
@@ -6348,13 +6465,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
-        let (vrp_tx, vrp_rx) = mpsc::channel(8);
         let (table_tx, mut table_rx) = mpsc::channel(8);
         let transitions = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&transitions);
         let manager = tokio::spawn(
-            crate::VrpManager::new(vrp_rx, table_tx)
-                .with_cache_inventory(attachment)
+            crate::VrpManager::new(attachment, table_tx)
                 .with_connectivity_observer(move |_, connected| {
                     seen.lock().unwrap().push(connected);
                 })
@@ -6367,8 +6482,7 @@ mod tests {
         let expire_calls = AtomicUsize::new(0);
         let restarts = Arc::new(AtomicUsize::new(0));
         let restart_counter = Arc::clone(&restarts);
-        let client = zero_retry_client(addr, vrp_tx)
-            .with_cache_inventory(handle)
+        let client = zero_retry_client(addr, handle)
             .with_expire_observer(move |_| {
                 assert!(
                     expire_calls.fetch_add(1, Ordering::SeqCst) != 2,
@@ -6428,7 +6542,7 @@ mod tests {
     async fn data_held_across_a_panic_is_flushed_at_its_original_expiry() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = mpsc::channel(8);
+        let (vrp_tx, mut vrp_rx) = updates(8);
         let dials = AtomicUsize::new(0);
         let restarts = Arc::new(AtomicUsize::new(0));
         let restart_counter = Arc::clone(&restarts);
@@ -6495,17 +6609,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
-        let (vrp_tx, vrp_rx) = mpsc::channel(8);
         let (table_tx, mut table_rx) = mpsc::channel(8);
         let resyncs = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&resyncs);
-        let manager = crate::VrpManager::new(vrp_rx, table_tx)
-            .with_cache_inventory(attachment)
+        let manager = crate::VrpManager::new(attachment, table_tx)
             .with_resync_observer(move |_, pending| seen.lock().unwrap().push(pending));
         let faults = Arc::clone(&manager.injected_faults);
         let manager = tokio::spawn(manager.run());
-        let client =
-            RtrClient::new(test_config(addr, 3600, 600, 7200), vrp_tx).with_cache_inventory(handle);
+        let client = RtrClient::new(test_config(addr, 3600, 600, 7200), handle);
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -6557,13 +6668,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
-        let (vrp_tx, vrp_rx) = mpsc::channel(8);
         let (table_tx, mut table_rx) = mpsc::channel(8);
-        let manager = crate::VrpManager::new(vrp_rx, table_tx).with_cache_inventory(attachment);
+        let manager = crate::VrpManager::new(attachment, table_tx);
         let faults = Arc::clone(&manager.injected_faults);
         let manager = tokio::spawn(manager.run());
-        let client =
-            RtrClient::new(test_config(addr, 3600, 600, 7200), vrp_tx).with_cache_inventory(handle);
+        let client = RtrClient::new(test_config(addr, 3600, 600, 7200), handle);
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();

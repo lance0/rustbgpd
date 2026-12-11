@@ -5753,7 +5753,6 @@ async fn run<T>(
     if let Some(ref rpki_config) = config.rpki
         && !rpki_config.cache_servers.is_empty()
     {
-        let (vrp_update_tx, vrp_update_rx) = mpsc::channel(256);
         // One slot each: the forwarders coalesce while the RIB is busy, so a
         // deeper queue would only hold more uncharged whole-table snapshots.
         // A forwarder that cannot take an update blocks the manager, and so
@@ -5774,8 +5773,7 @@ async fn run<T>(
 
         // Spawn VRP + ASPA manager
         let vrp_mgr = observe_rpki_cache_metrics(
-            rustbgpd_rpki::VrpManager::new(vrp_update_rx, rpki_table_tx)
-                .with_cache_inventory(cache_inventory)
+            rustbgpd_rpki::VrpManager::new(cache_inventory, rpki_table_tx)
                 .with_aspa_tx(aspa_table_tx),
             &metrics,
             &configured_cache_addrs,
@@ -5933,9 +5931,8 @@ async fn run<T>(
             let restart_metrics = metrics.clone();
             let cache_label = addr.to_string();
             let restart_label = cache_label.clone();
-            let client = rustbgpd_rpki::RtrClient::new(client_config, vrp_update_tx.clone())
+            let client = rustbgpd_rpki::RtrClient::new(client_config, cache_update_handle.clone())
                 .with_record_limits(max_cache_records, Arc::clone(&record_budget))
-                .with_cache_inventory(cache_update_handle.clone())
                 .with_expire_observer(move |secs| {
                     expire_metrics.set_rpki_cache_effective_expire_seconds(&cache_label, secs);
                 })
@@ -10253,11 +10250,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let cache = addr.to_string();
         let metrics = BgpMetrics::new();
-        let (update_tx, update_rx) = mpsc::channel(16);
         let (table_tx, _table_rx) = mpsc::channel(16);
         let (inventory, updates, _queries) = rustbgpd_rpki::CacheInventoryAttachment::new([addr]);
         let manager = observe_rpki_cache_metrics(
-            rustbgpd_rpki::VrpManager::new(update_rx, table_tx).with_cache_inventory(inventory),
+            rustbgpd_rpki::VrpManager::new(inventory, table_tx),
             &metrics,
             &[addr],
             false,
@@ -10275,9 +10271,8 @@ mod tests {
                 expire_interval: 7200,
                 max_expire_interval: None,
             },
-            update_tx,
-        )
-        .with_cache_inventory(updates);
+            updates,
+        );
         let client = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
