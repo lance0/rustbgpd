@@ -13301,3 +13301,99 @@ fn live_policy_targets_include_an_interface_only_neighbor() {
     assert_eq!(targets[0].interface.as_deref(), Some("swp1"));
     assert_eq!(import_default_action(&targets[0]), PolicyAction::Deny);
 }
+
+/// End-to-end transaction control refuses BFD edits (remove, add, profile
+/// edit) on an interface-only neighbor before any runtime or persistence
+/// effect, instead of committing through `CatalogSnapshot` without updating
+/// the bound BFD session.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn apply_config_transaction_refuses_interface_only_bfd_edit() {
+    let make_toml = |bfd_line: &str| {
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [[bfd_profiles]]\nname = \"fast\"\n\
+             [[bfd_profiles]]\nname = \"slow\"\nmultiplier = 5\n\
+             [[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n{bfd_line}"
+        )
+    };
+    let fast = make_toml("bfd = { profile = \"fast\" }\n");
+    let slow = make_toml("bfd = { profile = \"slow\" }\n");
+    let none = make_toml("");
+
+    for (label, current_toml, candidate_toml) in [
+        ("remove", &fast, &none),
+        ("add", &none, &fast),
+        ("edit", &fast, &slow),
+    ] {
+        let current = Config::load_toml_with_diagnostics(current_toml, "current").unwrap();
+        let (rib_tx, rib_rx) = mpsc::channel(16);
+        let (_query_tx, query_rx) = mpsc::channel(1);
+        let rib_task = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+        );
+        let (peer_tx, peer_rx) = mpsc::channel(16);
+        let (_internal_tx, internal_rx) = mpsc::channel(1);
+        let peer_manager = crate::peer_manager::PeerManager::new_with_config(
+            peer_rx,
+            internal_rx,
+            current.global.asn,
+            current.global.router_id.parse().unwrap(),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx.clone(),
+            None,
+            None,
+            current,
+        );
+        let peer_task = tokio::spawn(peer_manager.run());
+
+        let planned = plan_candidate(&peer_tx, candidate_toml.clone(), String::new(), true)
+            .await
+            .expect("planner must return a plan");
+        assert_eq!(
+            planned.status,
+            RuntimeConfigTransactionStatus::Rejected,
+            "{label}"
+        );
+        assert!(
+            planned
+                .unsupported_sections
+                .iter()
+                .any(|s| s.contains("BFD")),
+            "{label}: {:?}",
+            planned.unsupported_sections
+        );
+
+        let (config_tx, mut config_rx) = mpsc::channel(4);
+        let controller = ConfigTransactionController::new(
+            deps_value(None, peer_tx.clone(), Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+        );
+        let response = controller
+            .apply(proto::ApplyConfigTransactionRequest {
+                candidate_toml: candidate_toml.clone(),
+                expected_runtime_snapshot_token: planned.runtime_snapshot_token,
+                comment: String::new(),
+                confirm_timeout_seconds: 0,
+                confirm_id: String::new(),
+                client_request_id: format!("if-only-bfd-{label}"),
+            })
+            .await
+            .expect("rejected plan returns an explicit Rejected apply response");
+        assert_eq!(
+            response.status,
+            proto::ConfigTransactionPlanStatus::Rejected as i32,
+            "{label}: {response:?}"
+        );
+        assert_eq!(response.committed_sections.len(), 0, "{label}");
+        assert!(config_rx.try_recv().is_err(), "{label}: must not persist");
+
+        peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+        peer_task.await.unwrap();
+        drop(rib_tx);
+        rib_task.await.unwrap();
+    }
+}

@@ -47,6 +47,7 @@ fn snapshot(valid: bool, links: &[(&str, u32, bool)]) -> Arc<LinkSnapshot> {
 
 struct Harness {
     mgr: PeerManager,
+    tx: mpsc::Sender<PeerManagerCommand>,
     commands: mpsc::UnboundedReceiver<Command>,
     links: watch::Sender<Arc<LinkSnapshot>>,
     rib_rx: mpsc::Receiver<RibUpdate>,
@@ -106,7 +107,7 @@ fn harness_at(
          [global.telemetry]\nlog_format = \"json\"\n{neighbors}{extra}"
     ))
     .unwrap();
-    let (_tx, rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let router_id = Ipv4Addr::new(10, 0, 0, 1);
     let mgr = if let Some(restart_until) = restart_until {
@@ -152,6 +153,7 @@ fn harness_at(
         .with_unnumbered(Unnumbered::new(discovery, events_rx));
     Harness {
         mgr,
+        tx,
         commands,
         links: links_tx,
         rib_rx,
@@ -3736,6 +3738,7 @@ fn session_params(peer: IpAddr, scope: Option<u32>) -> crate::bfd_runtime::BfdSe
 fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
     let Harness {
         mgr,
+        tx,
         commands,
         links,
         rib_rx,
@@ -3806,6 +3809,7 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
     (
         Harness {
             mgr,
+            tx,
             commands,
             links,
             rib_rx,
@@ -6489,6 +6493,120 @@ async fn sighup_bfd_edits_on_a_bound_interface_only_neighbor_keep_its_session() 
     assert_eq!(BfdSide::sessions(&bfd.next_applied()), [], "removed");
     assert!(!h.mgr.bfd_coupling.as_ref().unwrap().bound.contains(&peer));
     assert_eq!(h.session(&key), session, "kept on disable");
+}
+
+/// Full SIGHUP (`reload::reload_config_with_tcp_ao`) on a bound
+/// interface-only neighbor routes through `classify_sighup_reload`
+/// (`bfd_members = true`) into the live `PeerManager` generation path,
+/// starting the bound BFD session on add and stopping it on remove.
+#[tokio::test]
+async fn sighup_reload_config_starts_and_stops_bound_interface_only_bfd_end_to_end() {
+    let profiles = "[[bfd_profiles]]\nname = \"fast\"\n";
+    let (mut h, mut bfd) = attach_bfd(
+        harness_with(&["swp1"], &[("swp1", 7, true)], "", profiles, None),
+        &[],
+    );
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert!(bfd.applied.try_recv().is_err(), "no BFD configured yet");
+
+    let peer = IpAddr::V6(ll(2));
+    let baseline = h.mgr.current_config.clone();
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    h.mgr.internal_rx = Some(internal_rx);
+    let Harness {
+        mgr,
+        tx,
+        commands: _commands,
+        links: _links,
+        rib_rx: _rib_rx,
+        retention_queries: _retention_queries,
+    } = h;
+    let actor = tokio::spawn(mgr.run());
+
+    let candidate_with = |base: &crate::config::Config,
+                          bfd_cfg: Option<crate::config::BfdConfig>| {
+        let mut next = base.clone();
+        let mut swp1 = next.neighbors.interface_only_on("swp1").unwrap().clone();
+        swp1.bfd = bfd_cfg;
+        next.neighbors.set_interface_only("swp1", Some(swp1));
+        next
+    };
+
+    // Add BFD through the real SIGHUP entrypoint: BFD session starts.
+    let desired_add = candidate_with(
+        &baseline,
+        Some(crate::config::BfdConfig {
+            profile: "fast".to_string(),
+            enabled: true,
+            strict: false,
+            multihop: false,
+        }),
+    );
+    let after_add = match crate::reload::reload_config_with_tcp_ao(
+        crate::reload::SighupReloadPlan {
+            baseline_runtime: baseline.clone(),
+            desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(desired_add),
+            honor_redrive: crate::reload::HonorRedrive::default(),
+        },
+        None,
+        None,
+        &tx,
+        Some(&internal_tx),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    {
+        crate::reload::SighupReloadOutcome::Acknowledged(authority) => authority,
+        crate::reload::SighupReloadOutcome::CleanNoEffect(error) => {
+            panic!("SIGHUP adding interface-only BFD returned CleanNoEffect: {error}");
+        }
+        crate::reload::SighupReloadOutcome::RecoveryFenced { error, reason } => {
+            panic!("SIGHUP adding interface-only BFD fenced ({reason:?}): {error}");
+        }
+    };
+    assert_eq!(
+        BfdSide::sessions(&bfd.next_applied()),
+        [(peer, Some(7))],
+        "SIGHUP generation must start the bound BFD session"
+    );
+
+    // Remove BFD through the real SIGHUP entrypoint: BFD session stops.
+    let desired_remove = candidate_with(&after_add.runtime, None);
+    let crate::reload::SighupReloadOutcome::Acknowledged(_) =
+        crate::reload::reload_config_with_tcp_ao(
+            crate::reload::SighupReloadPlan {
+                baseline_runtime: after_add.runtime,
+                desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(
+                    desired_remove,
+                ),
+                honor_redrive: crate::reload::HonorRedrive::default(),
+            },
+            None,
+            None,
+            &tx,
+            Some(&internal_tx),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    else {
+        panic!("SIGHUP removing interface-only BFD must succeed");
+    };
+    assert_eq!(
+        BfdSide::sessions(&bfd.next_applied()),
+        [],
+        "SIGHUP generation must stop the bound BFD session"
+    );
+
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap();
 }
 
 /// Every exported series whose `peer` label is `label`, by family.

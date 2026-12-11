@@ -13596,6 +13596,66 @@ hold_time = 90
         }
     }
 
+    /// SIGHUP still applies BFD add, edit, and remove on an interface-only
+    /// neighbor through `ApplyReloadGeneration`, and now also rejects a
+    /// compound interface-only BFD + listener-auth reload before any effect.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reload_applies_interface_only_bfd_edits_through_generation() {
+        let base = format!(
+            "{}\n[[bfd_profiles]]\nname = \"fast\"\n\
+             [[bfd_profiles]]\nname = \"slow\"\nmultiplier = 5\n",
+            baseline_toml()
+        );
+        let with_swp1 = |bfd: &str| {
+            format!("{base}\n[[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n{bfd}")
+        };
+        let none = with_swp1("");
+        let fast = with_swp1("bfd = { profile = \"fast\" }\n");
+        let slow = with_swp1("bfd = { profile = \"slow\" }\n");
+        for (label, initial, desired, expected_profile) in [
+            ("add", &none, &fast, Some("fast")),
+            ("edit", &fast, &slow, Some("slow")),
+            ("remove", &slow, &none, None),
+        ] {
+            let (returned, tags) = drive_reload(initial, desired).await;
+            let returned = returned.expect("interface-only BFD edit must reload");
+            let actual = returned
+                .neighbors
+                .interface_only_on("swp1")
+                .and_then(|n| n.bfd.as_ref())
+                .map(|b| b.profile.as_str());
+            assert_eq!(actual, expected_profile, "{label}");
+            assert_eq!(
+                tags,
+                vec!["ApplyReloadGeneration(hot=0,replace=0,add=0,remove=0)"],
+                "{label}"
+            );
+        }
+
+        // Compound with an existing-neighbor listener auth edit is rejected
+        // cleanly before any actor mutation, matching addressed neighbors.
+        for auth in ["md5_password = \"secret\"", "ttl_security = true"] {
+            let auth_and_bfd = fast.replace("hold_time = 90", &format!("hold_time = 90\n{auth}"));
+            let (outcome, tags, calls) =
+                drive_generation(&none, &auth_and_bfd, GenerationReply::Applied).await;
+            let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = outcome
+            else {
+                panic!("interface-only BFD + {auth} must be rejected");
+            };
+            assert!(
+                failure
+                    .error
+                    .to_string()
+                    .contains("BFD member changes with listener MD5/GTSM changes"),
+                "{auth}: {}",
+                failure.error
+            );
+            assert!(tags.is_empty(), "{auth}: no sequential mutation: {tags:?}");
+            assert!(calls.is_empty(), "{auth}: no generation mutation");
+        }
+    }
+
     /// ADR-0142: interface-only neighbors are reloaded, not pinned. Adding,
     /// editing and deleting one each reach the peer manager as one owned
     /// generation carrying the candidate set, and a refusal there is a

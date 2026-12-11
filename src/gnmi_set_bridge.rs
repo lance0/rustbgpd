@@ -1953,4 +1953,44 @@ description = "old"
         assert!(matches!(error, GnmiSetError::Unimplemented(_)));
         assert!(error.to_string().contains("state"));
     }
+
+    #[test]
+    fn set_peer_group_delete_with_bfd_is_refused_by_transaction_classifier() {
+        let mut config = base_config();
+        config.bfd_profiles.push(crate::config::BfdProfileConfig {
+            name: "fast".to_string(),
+            min_tx_interval: 300,
+            min_rx_interval: 300,
+            multiplier: 3,
+        });
+        let mut group = empty_peer_group();
+        group.bfd = Some(crate::config::BfdConfig {
+            profile: "fast".to_string(),
+            enabled: true,
+            strict: false,
+            multihop: false,
+        });
+        config.peer_groups.insert("bfd-group".to_string(), group);
+
+        let candidate = apply_transaction_to_config(
+            config.clone(),
+            &transaction(vec![GnmiSetOperation::Delete(peer_group_path(
+                "bfd-group",
+                &[],
+            ))]),
+        )
+        .unwrap();
+        let diff = crate::config::diff_config(&config, &candidate);
+        assert!(diff.bfd_members_changed);
+        let class = crate::config::classify_config_transaction_v1(&diff);
+        assert!(!class.is_committable());
+        assert!(
+            class
+                .unsupported_sections
+                .iter()
+                .any(|section| section.contains("BFD")),
+            "{:?}",
+            class.unsupported_sections
+        );
+    }
 }
