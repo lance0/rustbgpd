@@ -2403,7 +2403,7 @@ fn decode_mp_reach_nlri(
             nh
         }
         MpNlriFamily::Vpn => {
-            let (nh, ll) = decode_vpn_mp_next_hop(nh_bytes, nh_len)?;
+            let (nh, ll) = decode_vpn_mp_next_hop(afi, nh_bytes, nh_len)?;
             link_local_next_hop = ll;
             nh
         }
@@ -3190,20 +3190,29 @@ fn encode_bgpls_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
     buf.push(nh_len);
     buf.extend_from_slice(&next_hop);
 }
-/// Decode an RFC 4364 §4.3.2 / RFC 4659 §3.2.1.1 VPN next-hop.
+/// Decode an RFC 4364 §4.3.2 / RFC 4659 §3.2.1.1 / RFC 8950 VPN next-hop.
 ///
 /// Every form is prefixed with an 8-octet zero Route Distinguisher:
-/// 12 = RD + IPv4, 24 = RD + IPv6 global, 48 = RD + IPv6 global followed by a
-/// second RD + IPv6 link-local (RFC 4659 encodes the link-local with its own
-/// zero RD, unlike BGP-LS VPN's bare 40-byte form).
+/// - `VPNv4` (`Afi::Ipv4`): 12 = RD + IPv4, 24 = RD + IPv6 global (RFC 8950),
+///   48 = RD + IPv6 global followed by a second RD + IPv6 link-local.
+/// - `VPNv6` (`Afi::Ipv6`): 24 = RD + IPv6 global, 48 = RD + IPv6 global
+///   followed by a second RD + IPv6 link-local (RFC 4659 §3.2.1; an IPv4 core
+///   uses the 24-octet IPv4-mapped IPv6 form, never 12 octets).
 fn decode_vpn_mp_next_hop(
+    afi: Afi,
     nh_bytes: &[u8],
     nh_len: usize,
 ) -> Result<(IpAddr, Option<Ipv6Addr>), DecodeError> {
     const RD_LEN: usize = crate::vpn::ROUTE_DISTINGUISHER_LEN;
-    let rd_offsets: &[usize] = match nh_len {
-        12 | 24 => &[0],
-        48 => &[0, 24],
+    let rd_offsets: &[usize] = match (afi, nh_len) {
+        (Afi::Ipv4, 12 | 24) | (Afi::Ipv6, 24) => &[0],
+        (Afi::Ipv4 | Afi::Ipv6, 48) => &[0, 24],
+        (Afi::Ipv6, _) => {
+            return Err(DecodeError::MalformedField {
+                message_type: "UPDATE",
+                detail: format!("MP_REACH_NLRI VPNv6 next-hop length {nh_len} (expected 24 or 48)"),
+            });
+        }
         _ => {
             return Err(DecodeError::MalformedField {
                 message_type: "UPDATE",
@@ -4596,6 +4605,78 @@ mod tests {
         let err = decode_path_attributes(&attr, true, &[])
             .expect_err("VPN next-hop must be 12, 24, or 48 bytes");
         assert_mp_optional_attribute_error(err, &attr, "VPN next-hop length 16");
+    }
+    #[test]
+    fn mp_reach_vpnv6_rejects_12_byte_next_hop() {
+        let mut nlri = Vec::new();
+        crate::vpn::encode_vpnv6_nlri(&[vpnv6_nlri(16_000)], &mut nlri).expect("encode VPNv6 NLRI");
+        for (nh_len, nh_bytes) in [
+            (
+                12_u8,
+                vec![0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1], // zero RD + IPv4
+            ),
+            (
+                16_u8,
+                vec![0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2],
+            ),
+        ] {
+            let mut value = Vec::new();
+            value.extend_from_slice(&(Afi::Ipv6 as u16).to_be_bytes());
+            value.push(Safi::MplsVpn as u8);
+            value.push(nh_len);
+            value.extend_from_slice(&nh_bytes);
+            value.push(0); // Reserved
+            value.extend_from_slice(&nlri);
+            let value_len = u8::try_from(value.len()).unwrap();
+            let mut attr = vec![attr_flags::OPTIONAL, 14, value_len];
+            attr.extend_from_slice(&value);
+            let expected = format!("VPNv6 next-hop length {nh_len} (expected 24 or 48)");
+            let err = decode_path_attributes(&attr, true, &[])
+                .expect_err("VPNv6 next-hop must be 24 or 48 bytes");
+            assert_mp_optional_attribute_error(err, &attr, &expected);
+            let revised_err = decode_path_attributes_revised(&attr, true, false, &[])
+                .expect_err("revised decoder must also reject bad VPNv6 next-hop length");
+            assert_mp_optional_attribute_error(revised_err, &attr, &expected);
+        }
+    }
+    #[test]
+    fn mp_reach_vpn_next_hop_lengths_for_both_afis() {
+        let v4_entry = vpn_entry(0, vpnv4_nlri(100));
+        let v6_entry = vpn_entry(0, vpnv6_nlri(16_000));
+        let v4_nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let v6_nh = IpAddr::V6("2001:db8::1".parse().unwrap());
+        let ll_nh: Ipv6Addr = "fe80::1".parse().unwrap();
+
+        let cases = [
+            (Afi::Ipv4, v4_nh, None, 12_u8, v4_entry.clone()),
+            (Afi::Ipv4, v6_nh, None, 24_u8, v4_entry.clone()),
+            (Afi::Ipv4, v6_nh, Some(ll_nh), 48_u8, v4_entry),
+            (Afi::Ipv6, v6_nh, None, 24_u8, v6_entry.clone()),
+            (Afi::Ipv6, v6_nh, Some(ll_nh), 48_u8, v6_entry),
+        ];
+        for (afi, next_hop, link_local_next_hop, expected_nh_len, entry) in cases {
+            let mp = MpReachNlri {
+                afi,
+                safi: Safi::MplsVpn,
+                next_hop,
+                link_local_next_hop,
+                announced: vec![],
+                flowspec_announced: vec![],
+                evpn_announced: vec![],
+                bgpls_announced: vec![],
+                labeled_announced: vec![],
+                vpn_announced: vec![entry],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            };
+            let attr = PathAttribute::MpReachNlri(Box::new(mp.clone()));
+            let mut buf = Vec::new();
+            encode_path_attributes(std::slice::from_ref(&attr), &mut buf, true, false).unwrap();
+            assert_eq!(buf[6], expected_nh_len, "afi={afi:?} nh={next_hop}");
+            let decoded = decode_path_attributes(&buf, true, &[])
+                .unwrap_or_else(|e| panic!("afi={afi:?} nh_len={expected_nh_len}: {e}"));
+            assert_eq!(decoded, vec![PathAttribute::MpReachNlri(Box::new(mp))]);
+        }
     }
     #[test]
     fn mp_reach_vpnv6_48_byte_next_hop_roundtrip() {
