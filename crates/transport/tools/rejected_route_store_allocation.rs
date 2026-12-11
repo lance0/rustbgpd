@@ -125,7 +125,8 @@ fn insert_both(
 
 fn candidate_snapshot(store: &RejectedRouteStore) -> Vec<(ImportDecisionKey, ImportRejectReason)> {
     store
-        .snapshot()
+        .snapshot_page(None, None)
+        .0
         .into_iter()
         .map(|(key, entry)| (key, entry.reason))
         .collect()
@@ -178,7 +179,8 @@ fn lazy_store_matches_bounded_lru_semantics() {
     );
     assert_parity(&candidate, &oracle);
     let keys: Vec<_> = candidate
-        .snapshot()
+        .snapshot_page(None, None)
+        .0
         .into_iter()
         .map(|(key, _)| key.path_id)
         .collect();

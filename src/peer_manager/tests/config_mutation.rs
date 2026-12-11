@@ -2372,6 +2372,8 @@ async fn neighbor_policy_reads_with_a_stale_scope_are_not_found() {
         let _ = Box::pin(
             mgr.dispatch_command(PeerManagerCommand::ListRejectedRoutes {
                 peer: key.clone(),
+                after: None,
+                page_size: None,
                 reply,
             }),
         )

@@ -469,7 +469,11 @@ async fn reject_retention_disabled_records_nothing_and_reports_disabled() {
 
     let (reply_tx, reply_rx) = oneshot::channel();
     let flow = session
-        .handle_command(PeerCommand::ListRejectedRoutes { reply: reply_tx })
+        .handle_command(PeerCommand::ListRejectedRoutes {
+            after: None,
+            page_size: None,
+            reply: reply_tx,
+        })
         .await;
     assert_eq!(flow, ControlFlow::Continue(()));
     let reply = reply_rx.await.expect("session replied");
@@ -707,7 +711,11 @@ async fn list_rejected_routes_command_returns_sorted_snapshot() {
 
     let (reply_tx, reply_rx) = oneshot::channel();
     let flow = session
-        .handle_command(PeerCommand::ListRejectedRoutes { reply: reply_tx })
+        .handle_command(PeerCommand::ListRejectedRoutes {
+            after: None,
+            page_size: None,
+            reply: reply_tx,
+        })
         .await;
     assert_eq!(flow, ControlFlow::Continue(()));
     let super::rejected_routes::RejectedRoutesReply {
@@ -715,6 +723,7 @@ async fn list_rejected_routes_command_returns_sorted_snapshot() {
         capacity,
         evictions_since_reset,
         entries,
+        ..
     } = reply_rx.await.expect("session replied");
     assert!(enabled);
     assert_eq!(

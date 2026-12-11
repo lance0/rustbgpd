@@ -138,25 +138,36 @@ fn json_peer_group_summary(pg: &crate::proto::NamedPeerGroup) -> JsonPeerGroupSu
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
     let mut client =
         PeerGroupServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let resp = read_rpc(
-        "ListPeerGroups",
-        client.list_peer_groups(ListPeerGroupsRequest {}),
-    )
-    .await?
-    .into_inner();
+    let mut peer_groups = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = read_rpc(
+            "ListPeerGroups",
+            client.list_peer_groups(ListPeerGroupsRequest {
+                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                page_token,
+            }),
+        )
+        .await?
+        .into_inner();
+        crate::commands::rib::check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        peer_groups.extend(page.peer_groups);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
 
     if json {
-        let out: Vec<JsonPeerGroupSummary> = resp
-            .peer_groups
-            .iter()
-            .map(json_peer_group_summary)
-            .collect();
+        let out: Vec<JsonPeerGroupSummary> =
+            peer_groups.iter().map(json_peer_group_summary).collect();
         output::print_json_pretty(&out)?;
-    } else if resp.peer_groups.is_empty() {
+    } else if peer_groups.is_empty() {
         outln!("No peer groups configured")?;
     } else {
         outln!("{:<32} {:<24} IMPORT EXPORT", "NAME", "FAMILIES")?;
-        for pg in &resp.peer_groups {
+        for pg in &peer_groups {
             let def = pg.definition.as_ref();
             let families = def.map(|d| d.families.join(",")).unwrap_or_default();
             let import_len = def.map(|d| d.import_policy_chain.len()).unwrap_or(0);
@@ -464,6 +475,7 @@ mod tests {
                 name: "customers".to_string(),
                 definition: Some(definition),
             }],
+            ..Default::default()
         };
         let group = response.peer_groups.into_iter().next().unwrap();
         assert_eq!(

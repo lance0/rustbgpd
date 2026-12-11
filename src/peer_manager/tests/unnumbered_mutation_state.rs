@@ -576,6 +576,8 @@ async fn a_scoped_chain_edit_resolves_an_unbound_stanza_and_its_current_binding(
         h.mgr
             .dispatch_command(PeerManagerCommand::ListRejectedRoutes {
                 peer: selector.clone(),
+                after: None,
+                page_size: None,
                 reply,
             }),
     )

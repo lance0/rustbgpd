@@ -841,8 +841,12 @@ impl PeerSession {
                 self.answer_explain_import_policy(afi, safi, prefix, path_id, reply);
                 None
             }
-            crate::PeerCommand::ListRejectedRoutes { reply } => {
-                self.answer_list_rejected_routes(reply);
+            crate::PeerCommand::ListRejectedRoutes {
+                after,
+                page_size,
+                reply,
+            } => {
+                self.answer_list_rejected_routes(after.as_ref(), page_size, reply);
                 None
             }
             command => Some(command),

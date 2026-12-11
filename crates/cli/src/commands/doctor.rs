@@ -4674,26 +4674,78 @@ async fn run_with_deadlines(
             // remains harmless; if the snapshot already shows the resulting
             // non-Established state, the later history query includes the
             // disable evidence.
-            let neighbor_snapshot = rpc_with_timeout(
-                "ListNeighbors",
-                read_budget,
-                neighbor.list_neighbors(ListNeighborsRequest {}),
-            )
+            let neighbor_snapshot: Result<
+                tonic::Response<crate::proto::ListNeighborsResponse>,
+                tonic::Status,
+            > = async {
+                let mut neighbors = Vec::new();
+                let mut seen_tokens = std::collections::HashSet::new();
+                let mut page_token = String::new();
+                loop {
+                    let page = rpc_with_timeout(
+                        "ListNeighbors",
+                        read_budget,
+                        neighbor.list_neighbors(ListNeighborsRequest {
+                            page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                            page_token,
+                        }),
+                    )
+                    .await?
+                    .into_inner();
+                    if !page.next_page_token.is_empty()
+                        && !seen_tokens.insert(page.next_page_token.clone())
+                    {
+                        return Err(tonic::Status::internal(
+                            "daemon repeated a ListNeighbors page token",
+                        ));
+                    }
+                    neighbors.extend(page.neighbors);
+                    if page.next_page_token.is_empty() {
+                        break;
+                    }
+                    page_token = page.next_page_token;
+                }
+                Ok(tonic::Response::new(crate::proto::ListNeighborsResponse {
+                    neighbors,
+                    ..Default::default()
+                }))
+            }
             .await;
-            let dynamic_neighbor_snapshot = match rpc_with_timeout(
-                "ListDynamicNeighbors",
-                read_budget,
-                neighbor.list_dynamic_neighbors(ListDynamicNeighborsRequest {}),
-            )
+            let dynamic_neighbor_snapshot = match async {
+                let mut ranges = Vec::new();
+                let mut seen_tokens = std::collections::HashSet::new();
+                let mut page_token = String::new();
+                loop {
+                    let page = rpc_with_timeout(
+                        "ListDynamicNeighbors",
+                        read_budget,
+                        neighbor.list_dynamic_neighbors(ListDynamicNeighborsRequest {
+                            page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                            page_token,
+                        }),
+                    )
+                    .await?
+                    .into_inner();
+                    if !page.next_page_token.is_empty()
+                        && !seen_tokens.insert(page.next_page_token.clone())
+                    {
+                        return Err(tonic::Status::internal(
+                            "daemon repeated a ListDynamicNeighbors page token",
+                        ));
+                    }
+                    ranges.extend(page.ranges);
+                    if page.next_page_token.is_empty() {
+                        break;
+                    }
+                    page_token = page.next_page_token;
+                }
+                Ok::<_, tonic::Status>(ranges)
+            }
             .await
             {
-                Ok(resp) => {
-                    let snapshots: Vec<DynamicNeighborSnapshot> = resp
-                        .into_inner()
-                        .ranges
-                        .iter()
-                        .map(DynamicNeighborSnapshot::from)
-                        .collect();
+                Ok(ranges) => {
+                    let snapshots: Vec<DynamicNeighborSnapshot> =
+                        ranges.iter().map(DynamicNeighborSnapshot::from).collect();
                     bundle.add_json("peers/dynamic-neighbors.json", &snapshots)?;
                     sections.insert("dynamic_neighbors", "collected".to_string());
                     Some(snapshots)

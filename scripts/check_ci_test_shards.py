@@ -125,6 +125,7 @@ SHARDS = {
                 "netns_svd",
                 "notification_registry",
                 "orf_index_memory",
+                "paged_lists",
                 "path_attribute_layout",
                 "path_attribute_registry",
                 "policy_check_gate",
