@@ -747,6 +747,9 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("        if: matrix.shard == 2\n        run: cargo test --locked -p rustbgpd-rib", "        run: cargo test --locked -p rustbgpd-rib"),
             ("        if: matrix.shard == 2\n        run: |\n          cargo test --locked -p rustbgpd-mrt", "        run: |\n          cargo test --locked -p rustbgpd-mrt"),
             ("        if: matrix.shard == 2\n        run: |\n          cargo test --locked -p rustbgpd-mrt", "        if: matrix.shard == 1 || matrix.shard == 2\n        run: |\n          cargo test --locked -p rustbgpd-mrt"),
+            ("        if: matrix.shard == 2\n        run: cargo test --locked -p rustbgpd-wire", "        run: cargo test --locked -p rustbgpd-wire"),
+            # The codec allocation diagnostics must keep their feature.
+            ("--features codec-allocation-diagnostics --bench codec", "--bench codec"),
             # The partition proof must stay.
             (contract.BENCH_SMOKE_PARTITION, "true"),
         )
