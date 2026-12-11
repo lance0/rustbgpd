@@ -6862,12 +6862,9 @@ async fn a_static_gtsm_neighbor_still_refuses_a_shared_learned_address() {
     assert_eq!(h.peers_at(ll(2)), [], "the learned address is refused");
 }
 
-/// Two interface-only neighbors share a learned address. Moving one into a
-/// group with BFD, keyed by the bare address, would make the port
-/// reconcile refuse the pair, dropping its working session. Both
-/// membership paths refuse the move before any effect instead.
-/// Load-bearing proof: without the shared-address check the move succeeds
-/// and the reconcile retires the moved neighbor.
+/// Moving a bound interface-only neighbor into a BFD peer group is refused
+/// before any effect by the BFD-membership gate (`RestartRequired`, matching
+/// addressed neighbors) on both membership RPC paths.
 #[tokio::test]
 async fn a_membership_rpc_that_would_split_a_shared_address_is_refused() {
     use rustbgpd_api::peer_types::{
@@ -6889,22 +6886,24 @@ async fn a_membership_rpc_that_would_split_a_shared_address_is_refused() {
     let before = h.mgr.current_config.clone();
 
     let (reply, outcome) = oneshot::channel();
-    let mutation = OwnedCatalogMutation::SetNeighborPeerGroup {
-        address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        interface: Some("swp2".into()),
-        peer_group: "bfd".into(),
-    };
     let _ = Box::pin(
         h.mgr
-            .dispatch_command(PeerManagerCommand::OwnedCatalogMutation { mutation, reply }),
+            .dispatch_command(PeerManagerCommand::OwnedCatalogMutation {
+                mutation: OwnedCatalogMutation::SetNeighborPeerGroup {
+                    address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    interface: Some("swp2".into()),
+                    peer_group: "bfd".into(),
+                },
+                reply,
+            }),
     )
     .await;
     let outcome = outcome.await.unwrap();
-    let OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::FailedPrecondition(
+    let OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::RestartRequired(
         message,
     )) = &outcome
     else {
-        panic!("{outcome:?}");
+        panic!("expected RestartRequired, got {outcome:?}");
     };
     assert!(message.contains("BFD"), "{message}");
     assert_eq!(h.mgr.current_config, before, "nothing changed");
@@ -6922,7 +6921,7 @@ async fn a_membership_rpc_that_would_split_a_shared_address_is_refused() {
     .await
     .unwrap_err();
     assert!(
-        matches!(error, CatalogMutationError::FailedPrecondition(_)),
+        matches!(&error, CatalogMutationError::RestartRequired(msg) if msg.contains("BFD")),
         "{error:?}"
     );
     assert_eq!(h.mgr.current_config, before);
@@ -6934,6 +6933,75 @@ async fn a_membership_rpc_that_would_split_a_shared_address_is_refused() {
         sessions,
         "neither session was replaced"
     );
+}
+
+/// Load-bearing proof for `validate_live_shared_addresses` on membership RPCs:
+/// a static neighbor and a bound interface-only neighbor share `fe80::2`, and
+/// moving `swp1` into a `ttl_security` group bypasses both `Config::validate`
+/// and the BFD-membership gate, hitting `FailedPrecondition` before any effect
+/// on both membership RPC paths.
+#[tokio::test]
+async fn a_non_bfd_membership_rpc_that_would_split_a_shared_address_is_refused() {
+    use rustbgpd_api::peer_types::{
+        CatalogMutationError, OwnedCatalogMutation, OwnedCatalogMutationOutcome,
+    };
+    let mut mixed = harness_with(
+        &["swp1"],
+        &[("swp1", 7, true)],
+        "",
+        &format!("[peer_groups.gtsm]\nttl_security = true\n{STATIC_PLAIN_NEIGHBOR}"),
+        None,
+    );
+    let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
+    static_peer.interface = Some("eth9".into());
+    static_peer.scope_id = Some(9);
+    mixed.mgr.add_peer(static_peer, false).await.unwrap();
+    mixed.bind("swp1", Some(endpoint(2, 7))).await;
+    let mixed_before = mixed.mgr.current_config.clone();
+    let swp1_session = mixed.session(&swp1_key(2));
+
+    let (reply, outcome) = oneshot::channel();
+    let _ = Box::pin(
+        mixed
+            .mgr
+            .dispatch_command(PeerManagerCommand::OwnedCatalogMutation {
+                mutation: OwnedCatalogMutation::SetNeighborPeerGroup {
+                    address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    interface: Some("swp1".into()),
+                    peer_group: "gtsm".into(),
+                },
+                reply,
+            }),
+    )
+    .await;
+    let outcome = outcome.await.unwrap();
+    let OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::FailedPrecondition(
+        message,
+    )) = &outcome
+    else {
+        panic!("expected FailedPrecondition, got {outcome:?}");
+    };
+    assert!(message.contains("ttl_security"), "{message}");
+    assert_eq!(mixed.mgr.current_config, mixed_before, "nothing changed");
+
+    let error = Box::pin(mixed.mgr.apply_peer_group_change(
+        rustbgpd_api::peer_types::ConfigEvent::SetNeighborPeerGroup {
+            address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            interface: Some("swp1".into()),
+            peer_group: "gtsm".into(),
+            ack: None,
+        },
+        vec![swp1_key(2)],
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, CatalogMutationError::FailedPrecondition(msg) if msg.contains("ttl_security")),
+        "{error:?}"
+    );
+    assert_eq!(mixed.mgr.current_config, mixed_before);
+    mixed.reconcile().await;
+    assert_eq!(mixed.session(&swp1_key(2)), swp1_session, "session kept");
 }
 
 /// A group edit that changes a session knob and the export chain: a member
