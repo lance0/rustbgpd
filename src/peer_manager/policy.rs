@@ -7994,7 +7994,7 @@ impl PeerManager {
             Err(failure) => return failure.into_owned_outcome(),
         };
         let reshaped = match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None)
+            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, listener_converged)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),

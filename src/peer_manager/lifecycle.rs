@@ -2251,7 +2251,7 @@ impl PeerManager {
         targets: Vec<PeerManagerNeighborConfig>,
     ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
         match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None)
+            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
@@ -2274,12 +2274,14 @@ impl PeerManager {
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
         dataset_prior: &mut Option<crate::config::DatasetRollback>,
+        listener_converged: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let batch = self.peers.begin_batch();
         let result = Box::pin(self.apply_peer_reshape_snapshot_unbatched(
             targets,
             rollback_config,
             dataset_prior,
+            listener_converged,
         ))
         .await;
         self.peers.end_batch(batch);
@@ -2291,6 +2293,7 @@ impl PeerManager {
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
         dataset_prior: &mut Option<crate::config::DatasetRollback>,
+        listener_converged: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let mut seen = BTreeSet::new();
         for target in &targets {
@@ -2317,8 +2320,13 @@ impl PeerManager {
             // that changed them would leave the
             // listener enforcing the old inventory (stale password accepted
             // inbound, new password rejected).
-            if managed.transport_config.md5_password != target.md5_password
-                || managed.transport_config.ttl_security_hops != target.ttl_security_hops
+            // A SIGHUP owns the listener replacement that precedes a group
+            // key edit, so the inherited MD5/GTSM delta is already enforced
+            // when `listener_converged` is set; TCP MSS stays restart-only.
+            let listener_auth_changed = managed.transport_config.md5_password
+                != target.md5_password
+                || managed.transport_config.ttl_security_hops != target.ttl_security_hops;
+            if (!listener_converged && listener_auth_changed)
                 || managed.transport_config.tcp_mss != target.tcp_mss
             {
                 return PeerReshapeSnapshotOutcome::RejectedNoEffect(

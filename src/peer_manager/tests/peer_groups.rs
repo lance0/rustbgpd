@@ -1860,3 +1860,62 @@ async fn peer_group_hot_compensation_restores_a_member_that_lost_route_refresh()
     assert_eq!(logs[1].0.lock().unwrap().len(), 0);
     assert!(logs[1].1.lock().unwrap().is_empty(), "{error}");
 }
+
+/// A SIGHUP owns the listener replacement that precedes a group key edit, so
+/// the sequential arm must reshape a live static member whose inherited MD5 or
+/// GTSM changed instead of stopping at the reshape preflight.
+#[tokio::test]
+async fn sequential_group_md5_change_reshapes_live_static_members() {
+    use rustbgpd_api::peer_types::{ConfigEvent, OwnedCatalogMutationOutcome};
+    let prior = load_test_config(EDGE_GROUP_TOML);
+    let mut mgr = peer_group_reshape_manager(prior.clone());
+    let address: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_managed_peer(
+        &mut mgr,
+        address,
+        fake_peer_handle(address, SessionState::Established, None, counters.clone()),
+        false,
+    );
+    let mut definition = edge_group_definition(Some(90));
+    definition.md5_password = Some("new-secret".into());
+    let outcome = mgr
+        .apply_peer_group_change_owned_with(
+            ConfigEvent::SetPeerGroup {
+                name: "edge".to_string(),
+                definition,
+                ack: None,
+            },
+            keys([address]),
+            true,
+        )
+        .await;
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "the sequential arm must reshape live members after the listener converged: {outcome:?}"
+    );
+    assert_eq!(
+        mgr.current_config.peer_groups["edge"]
+            .md5_password
+            .as_deref(),
+        Some("new-secret")
+    );
+
+    // The RPC path keeps refusing the same edit before any effect.
+    let mut definition = edge_group_definition(Some(90));
+    definition.md5_password = Some("other-secret".into());
+    let outcome = mgr
+        .apply_peer_group_change_owned(
+            ConfigEvent::SetPeerGroup {
+                name: "edge".to_string(),
+                definition,
+                ack: None,
+            },
+            keys([address]),
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        OwnedCatalogMutationOutcome::RejectedNoEffect(_)
+    ));
+}

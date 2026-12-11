@@ -533,10 +533,14 @@ struct SighupMutationProgress<'a> {
     completion: SighupCompletion,
     deletions: Vec<policy_admin::CatalogDeletion>,
     trace: Option<SighupReloadTraceHandle>,
-    /// The inbound inventory this reload applied to the live listener; a
-    /// later failing step reconciles the listener with the partial authority
-    /// before settling.
-    listener_applied: Option<(TcpAoListenerHandle, config::ListenerInboundInventory)>,
+    /// The inbound inventory this reload applied to the live listener and the
+    /// pre-reload inventory; a later failing step reconciles the listener
+    /// with the partial authority before settling.
+    listener_applied: Option<(
+        TcpAoListenerHandle,
+        config::ListenerInboundInventory,
+        config::ListenerInboundInventory,
+    )>,
 }
 
 impl<'a> SighupMutationProgress<'a> {
@@ -3361,7 +3365,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // multi-generation rotation to preserve. The listener is updated before
     // sessions reconcile so a bounced peer's inbound reconnect already meets
     // the new inventory.
-    if let (Some(listener), Some((desired_inventory, _prior_inventory))) =
+    if let (Some(listener), Some((desired_inventory, prior_inventory))) =
         (tcp_ao_listener, listener_replacement)
     {
         {
@@ -3386,7 +3390,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 return fenced_reload_failure(&progress, "listener_auth.apply", error, reason);
             }
             progress.record_applied("listener_auth.apply", "[neighbors]");
-            progress.listener_applied = Some((listener.clone(), applied_inventory));
+            progress.listener_applied =
+                Some((listener.clone(), applied_inventory, prior_inventory.clone()));
             info!("listener inbound MD5/GTSM inventory replaced");
         }
     }
@@ -5175,6 +5180,30 @@ async fn settle_honor_step(
 /// peer-manager snapshot, bridge/persister snapshot, tracing projection, and
 /// dial-out targets before the owner can settle.
 ///
+/// Compare listener inbound inventories without regard to order. Order
+/// follows config neighbor order, and a reconcile re-pushes a replaced member
+/// at the end, so an equal key set can arrive in a different order; the
+/// kernel's selector set is unordered.
+fn listener_inventory_matches(
+    left: &config::ListenerInboundInventory,
+    right: &config::ListenerInboundInventory,
+) -> bool {
+    let normalize = |inventory: &config::ListenerInboundInventory| {
+        let mut md5 = inventory.0.clone();
+        md5.sort_by_key(|key| (key.peer, key.prefix_len));
+        let mut ttl = inventory.1.clone();
+        ttl.sort_by_key(|policy| {
+            (
+                policy.peer,
+                policy.prefix_len,
+                policy.hops.map(std::num::NonZeroU8::get),
+            )
+        });
+        (md5, ttl)
+    };
+    normalize(left) == normalize(right)
+}
+
 async fn acknowledge_partial(
     progress: &SighupMutationProgress<'_>,
     working_config: Config,
@@ -5196,7 +5225,7 @@ async fn acknowledge_partial(
     // failing before that reconciles the listener back instead. The commit
     // point of the listener effect is this apply's acknowledgement; the
     // durable commit point is config publication.
-    if let Some((listener, applied)) = progress.listener_applied.clone() {
+    if let Some((listener, applied, prior)) = progress.listener_applied.clone() {
         let target = match config::listener_inbound_auth_inventory(&working_config) {
             Ok(inventory) => inventory,
             Err(error) => {
@@ -5216,14 +5245,19 @@ async fn acknowledge_partial(
                 );
             }
         };
-        if target != applied {
+        if !listener_inventory_matches(&target, &applied) {
             match listener_step(
                 listener
-                    .replace_inbound_auth(target.0, target.1, || {})
+                    .replace_inbound_auth(target.0.clone(), target.1.clone(), || {})
                     .await,
             ) {
                 Ok(()) => {
-                    if let Some(trace) = &progress.trace {
+                    // The record follows the listener: a reconciled set equal
+                    // to the pre-reload inventory means the reload's listener
+                    // effect was undone; any other set still carries it.
+                    if listener_inventory_matches(&target, &prior)
+                        && let Some(trace) = &progress.trace
+                    {
                         trace
                             .lock()
                             .expect("SIGHUP trace poisoned")
@@ -12600,7 +12634,8 @@ tcp_ao = [
         let current = load_config_from_toml("restore-fence", baseline_toml());
         let desired = AcceptedConfigSnapshot::from_config_for_test(current.clone());
         let mut progress = SighupMutationProgress::new(None, true);
-        progress.listener_applied = Some((handle, (Vec::new(), Vec::new())));
+        progress.listener_applied =
+            Some((handle, (Vec::new(), Vec::new()), (Vec::new(), Vec::new())));
         let outcome = acknowledge_partial(
             &progress,
             current,
@@ -12744,6 +12779,17 @@ tcp_ao = [
             Some(partial_inventory),
             "the listener is reconciled to the partial authority, not the pre-reload set"
         );
+        // The reconciled set differs from the pre-reload one, so the new key
+        // is still live and the record must keep the effect applied.
+        assert!(
+            trace
+                .lock()
+                .unwrap()
+                .applied
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "a live group key keeps listener_auth.apply applied in the record"
+        );
 
         // The documented recovery: fix the failing neighbor, keep the key.
         let retry_trace: SighupReloadTraceHandle =
@@ -12832,7 +12878,8 @@ tcp_ao = [
         let current = load_config_from_toml("restore-timeout", baseline_toml());
         let desired = AcceptedConfigSnapshot::from_config_for_test(current.clone());
         let mut progress = SighupMutationProgress::new(None, true);
-        progress.listener_applied = Some((handle, (Vec::new(), Vec::new())));
+        progress.listener_applied =
+            Some((handle, (Vec::new(), Vec::new()), (Vec::new(), Vec::new())));
         let outcome = acknowledge_partial(
             &progress,
             current,
@@ -12854,6 +12901,86 @@ tcp_ao = [
                 }
             ),
             "a timed-out restore must fence"
+        );
+    }
+
+    /// The inventory comparison ignores order: a reconciled set equal to the
+    /// applied set in a different order must not trigger a listener call, and
+    /// the record keeps the effect because it is still on the listener.
+    #[tokio::test]
+    async fn reordered_listener_inventory_does_not_restore() {
+        let toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+md5_password = "k2"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+md5_password = "k3"
+"#;
+        let config = load_config_from_toml("inventory-order", toml);
+        let inventory = config::listener_inbound_auth_inventory(&config).unwrap();
+        let mut applied = inventory.clone();
+        applied.0.reverse();
+        applied.1.reverse();
+        assert_ne!(applied, inventory, "raw vectors differ by order");
+        assert!(listener_inventory_matches(&applied, &inventory));
+        // A different key set is not equal.
+        let mut changed = inventory.clone();
+        changed.0[0].prefix_len = 31;
+        assert!(!listener_inventory_matches(&changed, &inventory));
+
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let mut progress = SighupMutationProgress::new(None, true);
+        progress.trace = Some(Arc::clone(&trace));
+        progress.record_applied("listener_auth.apply", "[neighbors]");
+        progress.listener_applied = Some((handle.clone(), applied, inventory.clone()));
+        let desired = AcceptedConfigSnapshot::from_config_for_test(config.clone());
+        let outcome = acknowledge_partial(
+            &progress,
+            config,
+            &desired,
+            ReloadStepFailure {
+                bucket: "policy.rpol.sync",
+                target: String::new(),
+                error: ReloadStepError::Rejected("injected".to_string()),
+            },
+        )
+        .await;
+        drop(listener);
+        assert!(
+            matches!(outcome, SighupReloadOutcome::Acknowledged(_)),
+            "the step failure still settles as known-partial"
+        );
+        assert_eq!(
+            handle.last_inbound_auth_request(),
+            None,
+            "an equal set in a different order must not replace the listener"
+        );
+        assert!(
+            trace
+                .lock()
+                .unwrap()
+                .applied
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "the reload's listener effect is still live and must stay applied"
         );
     }
 
