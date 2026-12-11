@@ -5234,7 +5234,9 @@ log_format = "json"
             // +4: the two honor partial fan-out tests write their prior and
             // candidate.
             // +2: the static TCP-AO pin test writes its prior and candidate.
-            (concat!("write_tier", "_test_config("), 51),
+            // +1: the EVPN/RTC export set_next_hop reload test writes its
+            // candidate.
+            (concat!("write_tier", "_test_config("), 52),
             // +2: the two honor partial fan-out tests load their prior.
             // +1: the static TCP-AO pin test loads its prior.
             (concat!("load_tier", "_test_config("), 40),
