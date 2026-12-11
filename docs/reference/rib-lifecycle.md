@@ -945,9 +945,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons, checked by a comparison of at most 64 table entries
-  (`stable_denials`). So the path covers changes that alter attributes
-  only; a change in what is filtered, or a longer list of filtered routes,
+  for the same reasons (`stable_denials`). The check scans the smaller of
+  the two filtered-route tables, and only if it has at most 64 slots. In a
+  hashed table a slot is an allocated bucket, not a route: 64 buckets hold
+  up to 56 routes, and two tables that keep large allocations can be refused
+  with very few routes in them. So the path covers changes that alter attributes
+  only; a change in what is filtered, or a check refused by that bound,
   takes one of the paths below. A poll works in strides of
   1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
