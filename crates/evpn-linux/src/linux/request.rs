@@ -12,8 +12,12 @@
 
 use std::time::Duration;
 
+#[cfg(debug_assertions)]
+use std::cell::Cell;
+
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
+    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    NetlinkMessage, NetlinkPayload,
 };
 use netlink_packet_route::neighbour::NeighbourMessage;
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
@@ -27,6 +31,45 @@ use crate::error::DataplaneError;
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Deadline for one multipart dump or preflight read.
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Deadline for one exact `RTM_GETNEIGH` key lookup.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Debug-build instrumentation: what one FDB request socket asked the
+/// kernel, counted at the netlink request boundary.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FdbRequestCounts {
+    /// `AF_BRIDGE` `GetNeighbour` dumps sent through this socket.
+    pub host_dumps: u64,
+    /// Exact `RTM_GETNEIGH` key lookups sent through this socket.
+    pub lookups: u64,
+    /// Port-scoped bridge VLAN database reads taken by the guard.
+    pub vlan_scans: u64,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug, Default)]
+struct RequestCounters {
+    host_dumps: Cell<u64>,
+    lookups: Cell<u64>,
+    vlan_scans: Cell<u64>,
+}
+
+#[cfg(debug_assertions)]
+impl RequestCounters {
+    fn view(&self) -> FdbRequestCounts {
+        FdbRequestCounts {
+            host_dumps: self.host_dumps.get(),
+            lookups: self.lookups.get(),
+            vlan_scans: self.vlan_scans.get(),
+        }
+    }
+
+    fn bump(counter: &Cell<u64>) {
+        counter.set(counter.get() + 1);
+    }
+}
 
 /// Bridge-FDB mutation shape; the adapter owns the flags and deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +83,8 @@ pub(super) enum FdbWrite {
 /// One dedicated `NETLINK_ROUTE` connection for FDB writes and dumps.
 pub(crate) struct FdbRequest {
     socket: Option<RequestSocket>,
+    #[cfg(debug_assertions)]
+    counters: RequestCounters,
 }
 
 impl FdbRequest {
@@ -50,6 +95,8 @@ impl FdbRequest {
             .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
         Ok(Self {
             socket: Some(socket),
+            #[cfg(debug_assertions)]
+            counters: RequestCounters::default(),
         })
     }
 
@@ -65,6 +112,18 @@ impl FdbRequest {
         Ok(handle)
     }
 
+    /// Debug-build instrumentation: request counts at the netlink boundary.
+    #[cfg(debug_assertions)]
+    pub(crate) fn counts(&self) -> FdbRequestCounts {
+        self.counters.view()
+    }
+
+    /// Debug-build instrumentation: one port-scoped bridge VLAN read.
+    #[cfg(debug_assertions)]
+    pub(crate) fn note_vlan_scan(&self) {
+        RequestCounters::bump(&self.counters.vlan_scans);
+    }
+
     /// Test-only: wrap an externally driven handle. The placeholder driver
     /// never polls the connection the test owns.
     #[cfg(test)]
@@ -72,6 +131,8 @@ impl FdbRequest {
         let driver = tokio::spawn(std::future::pending::<()>());
         Self {
             socket: Some(RequestSocket::from_parts(handle, driver)),
+            #[cfg(debug_assertions)]
+            counters: RequestCounters::default(),
         }
     }
 
@@ -163,6 +224,89 @@ impl FdbRequest {
         }
     }
 
+    /// One exact `RTM_GETNEIGH` key lookup (`bridge fdb get`).
+    ///
+    /// `Ok(None)` is the kernel's `ENOENT`: the key is provably absent.
+    /// Every other failure leaves the kernel view unknown and is returned
+    /// as an error — a caller guarding a write must never read an
+    /// unreadable key as absent.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Io`] on submission failure or a kernel errno, or
+    /// [`DataplaneError::Other`] (transient) when the reply was missing,
+    /// late, or unexpected. No mutation is ever outstanding, so this never
+    /// returns [`DataplaneError::Unconfirmed`]; the socket is retired when
+    /// its reply stream can no longer be trusted.
+    pub(super) async fn lookup_neighbour(
+        &mut self,
+        label: &str,
+        message: NeighbourMessage,
+    ) -> Result<Option<NeighbourMessage>, DataplaneError> {
+        let mut handle = self.current()?;
+        #[cfg(debug_assertions)]
+        RequestCounters::bump(&self.counters.lookups);
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetNeighbour(message));
+        message.header.flags = NLM_F_REQUEST;
+        let mut responses = handle.request(message).map_err(|error| {
+            DataplaneError::Io(std::io::Error::other(format!(
+                "kernel {label} lookup request could not be sent: {error}"
+            )))
+        })?;
+        let answer = timeout_at(Instant::now() + LOOKUP_TIMEOUT, async {
+            use futures::StreamExt;
+
+            while let Some(response) = responses.next().await {
+                match response.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(row)) => {
+                        return Ok(Some(row));
+                    }
+                    NetlinkPayload::Error(error) => {
+                        return match error.code {
+                            None => Err(DataplaneError::Other(format!(
+                                "kernel {label} lookup was acknowledged without a row"
+                            ))),
+                            Some(code) if code.get() == -libc::ENOENT => Ok(None),
+                            Some(code) => Err(std::io::Error::from_raw_os_error(
+                                code.get().saturating_neg(),
+                            )
+                            .into()),
+                        };
+                    }
+                    NetlinkPayload::Done(_) => {
+                        return Err(DataplaneError::Other(format!(
+                            "kernel {label} lookup ended without a row or an error"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Err(DataplaneError::Unconfirmed(format!(
+                "kernel {label} lookup reply ended without an answer"
+            )))
+        })
+        .await;
+        // A read never leaves a mutation outstanding. An unanswered or
+        // ended reply still leaves the *socket* misaligned, so retire it —
+        // but report a transient read failure, not `Unconfirmed`: callers
+        // record an attempted write on `Unconfirmed`, and none was sent.
+        if let Ok(result) = answer {
+            match result {
+                Err(DataplaneError::Unconfirmed(detail)) => {
+                    self.retire().await;
+                    Err(DataplaneError::Other(format!(
+                        "kernel {label} lookup {detail}; no mutation was sent"
+                    )))
+                }
+                other => other,
+            }
+        } else {
+            self.retire().await;
+            Err(DataplaneError::Other(format!(
+                "kernel {label} lookup exceeded {LOOKUP_TIMEOUT:?}; no mutation was sent"
+            )))
+        }
+    }
+
     /// Run one bounded multipart dump, staging the rows `is_row` accepts
     /// into `out` through `ingest`. `Ok(())` means `NLMSG_DONE` with code 0.
     /// On `Err`, `out` holds rows from an incomplete dump and must not be
@@ -183,6 +327,14 @@ impl FdbRequest {
         out: &mut T,
         ingest: impl FnMut(&RouteNetlinkMessage, &mut T),
     ) -> Result<(), DataplaneError> {
+        #[cfg(debug_assertions)]
+        if matches!(
+            &message.payload,
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetNeighbour(row))
+                if row.header.family == AddressFamily::Bridge
+        ) {
+            RequestCounters::bump(&self.counters.host_dumps);
+        }
         let handle = self.current()?;
         let Ok(result) = timeout_at(
             deadline,
@@ -257,14 +409,6 @@ mod tests {
     use std::pin::Pin;
     use std::task::Poll;
 
-    fn from_handle(handle: Handle) -> FdbRequest {
-        // A placeholder driver never polls the connection the test owns.
-        let driver = tokio::spawn(std::future::pending::<()>());
-        FdbRequest {
-            socket: Some(RequestSocket::from_parts(handle, driver)),
-        }
-    }
-
     /// Poll `future` once so its request is queued, then leave it pending.
     async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) {
         std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
@@ -279,7 +423,7 @@ mod tests {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let result = tokio::time::timeout(
             WRITE_TIMEOUT * 2,
             request.write_neighbour(FdbWrite::Delete, NeighbourMessage::default()),
@@ -295,11 +439,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unanswered_lookup_is_transient_and_never_an_unknown_write() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let result = tokio::time::timeout(
+            LOOKUP_TIMEOUT * 2,
+            request.lookup_neighbour("test", NeighbourMessage::default()),
+        )
+        .await
+        .expect("lookup exceeded its deadline");
+        let error = result.expect_err("unanswered lookup reported success");
+        assert!(
+            matches!(error, DataplaneError::Other(_)),
+            "a read must not report an unknown mutation: {error:?}"
+        );
+        assert_eq!(error.class(), crate::FailureClass::Transient);
+        assert!(
+            request.socket.is_none(),
+            "misaligned socket was not retired"
+        );
+        drop(connection);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silent_fdb_dump_expires_without_publishing_an_empty_snapshot() {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let cache = super::super::links::LinkCache::default();
         let result = tokio::time::timeout(
             DUMP_TIMEOUT * 2,
@@ -317,7 +486,7 @@ mod tests {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let mut write =
             Box::pin(request.write_neighbour(FdbWrite::Delete, NeighbourMessage::default()));
         poll_once(write.as_mut()).await;

@@ -79,6 +79,9 @@ mod request;
 mod routes;
 mod vlan_tunnel;
 
+#[cfg(debug_assertions)]
+pub use request::FdbRequestCounts;
+
 type ObservationDropHook = Arc<dyn Fn(&'static str) + Send + Sync + 'static>;
 const IP_NEIGHBOUR_MAC_CACHE_LIMIT: usize = 16_384;
 
@@ -142,6 +145,15 @@ pub struct LinuxDataplane {
 }
 
 impl LinuxDataplane {
+    /// Debug-build instrumentation: FDB request counts at the netlink
+    /// boundary (host dumps, exact key lookups, port VLAN scans).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fdb_request_counts(&self) -> request::FdbRequestCounts {
+        self.fdb_request.counts()
+    }
+
     /// Open a netlink socket and spawn the rtnetlink connection task.
     /// Returns `Err` if the kernel rejects the socket (no
     /// `CAP_NET_ADMIN`, `AF_NETLINK` unavailable, etc.). The daemon's
@@ -974,7 +986,16 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         nh_id: u32,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb_nhg::apply_install_fdb_nhg_row(&self.handle, &cache, vni, mac, vlan, nh_id).await
+        fdb_nhg::apply_install_fdb_nhg_row(
+            &self.handle,
+            &mut self.fdb_request,
+            &cache,
+            vni,
+            mac,
+            vlan,
+            nh_id,
+        )
+        .await
     }
 
     async fn remove_fdb_nhg_row(
@@ -984,7 +1005,15 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         vlan: Option<u16>,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb_nhg::apply_remove_fdb_nhg_row(&self.handle, &cache, vni, mac, vlan).await
+        fdb_nhg::apply_remove_fdb_nhg_row(
+            &self.handle,
+            &mut self.fdb_request,
+            &cache,
+            vni,
+            mac,
+            vlan,
+        )
+        .await
     }
 
     async fn install_l3_fdb_nhg_row(

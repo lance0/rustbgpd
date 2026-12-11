@@ -509,6 +509,33 @@ pub(crate) fn svd_inventory_matches(
 }
 
 impl LinkCache {
+    /// Bridge ifindex that holds `port` in this inventory.
+    ///
+    /// Used by the unscoped FDB guard to enumerate the live VLAN
+    /// membership of every port on the bridge whose rows can be
+    /// attributed to the programmed VNI.
+    pub(crate) fn bridge_for_port(&self, port: u32) -> Option<u32> {
+        self.bridges
+            .values()
+            .find(|bridge| {
+                bridge.ce_port_ifindexes.contains(&port)
+                    || bridge
+                        .port_vlan_inventory
+                        .iter()
+                        .any(|row| row.ifindex == port)
+                    || bridge.vxlan_ports.iter().any(|vxlan| vxlan.ifindex == port)
+                    || bridge
+                        .svd_vxlan_ports
+                        .iter()
+                        .any(|vxlan| vxlan.ifindex == port)
+                    || bridge
+                        .vxlan
+                        .as_ref()
+                        .is_some_and(|vxlan| vxlan.ifindex == port)
+            })
+            .map(|bridge| bridge.ifindex)
+    }
+
     /// Rebuild VLAN-aware local-MAC attribution from the configured EVPN
     /// instances. The raw link inventory is intentionally not enough:
     /// a Linux port may carry default or extra VLANs that rustbgpd did
