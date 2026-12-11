@@ -483,6 +483,12 @@ jobs:
         run: |
           cargo test --locked -p rustbgpd-mrt --bench snapshot_allocation -- timing --candidate --smoke
           cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke
+      # The codec benchmark's allocation-counting build replaces Criterion with
+      # a counting allocator and asserts its fixtures and allocation rows; the
+      # sharded smoke above runs only the ordinary Criterion build.
+      - name: Smoke wire codec allocation diagnostics
+        if: matrix.shard == 2
+        run: cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec
 
   # Both runners build the same workspace. Run binaries sequentially: CLI
   # doctor tests discover live daemons and some tests own process-global signals.

@@ -5,16 +5,79 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rustbgpd_evpn::ip_vrf::{IpVrf, IpVrfTable};
-use rustbgpd_evpn::{IpVrfId, MacAddress};
+use rustbgpd_evpn::{EvpnIpPrefixValue, IpVrfId, MacAddress};
 
-use super::{ActorState, insert_l3_scope};
-use crate::group_state::L3RouteKey;
-use crate::l3_diff::L3ResolutionReceipt;
+use super::{ActorState, L3OpKey, insert_l3_scope};
+use crate::group_state::{L3NhgKey, L3RouteKey};
+use crate::l3_diff::{L3OwnedState, L3ResolutionReceipt};
 
 #[derive(Clone, Copy)]
 pub(super) enum ReceiptSource {
     Written,
     Adopted,
+}
+
+/// The dependency that must disappear before a permanent failure goes
+/// stale. A group reference is shared across tables for the same prefix;
+/// a route itself is not.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ReceiptKey {
+    Route(L3RouteKey),
+    Neighbor((u32, IpAddr)),
+    Fdb((u32, MacAddress)),
+    Group(L3NhgKey, EvpnIpPrefixValue),
+}
+
+impl From<L3OpKey> for ReceiptKey {
+    fn from(key: L3OpKey) -> Self {
+        match key {
+            L3OpKey::Route { table_id, prefix } => Self::Route((table_id, prefix)),
+            L3OpKey::Neighbor {
+                l3vxlan_ifindex,
+                next_hop,
+            } => Self::Neighbor((l3vxlan_ifindex, next_hop)),
+            L3OpKey::Fdb {
+                l3vxlan_ifindex,
+                router_mac,
+            } => Self::Fdb((l3vxlan_ifindex, router_mac)),
+            L3OpKey::Group {
+                group_key, prefix, ..
+            } => Self::Group(group_key, prefix),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReceiptScope {
+    pub(super) owner: IpVrfId,
+    pub(super) ifindex: u32,
+    pub(super) key: ReceiptKey,
+}
+
+impl ReceiptScope {
+    pub(super) fn replaced_by_foreign(self, live: &crate::l3_adoption::L3AdoptionDump) -> bool {
+        let Some(&(table, ifindex)) = live.verified_scopes.get(&self.owner) else {
+            return false;
+        };
+        if ifindex != self.ifindex {
+            return false;
+        }
+        match self.key {
+            // Foreign route evidence only covers the current physical table.
+            ReceiptKey::Route((id, prefix)) => {
+                id == table
+                    && live.foreign_routes.contains(&(self.owner, prefix))
+                    && !live.routes.contains_key(&(self.owner, prefix))
+            }
+            ReceiptKey::Neighbor(slot) => {
+                live.foreign_neighbors.contains(&slot) && !live.neighbors.contains_key(&slot)
+            }
+            ReceiptKey::Fdb(slot) => {
+                live.foreign_fdb.contains(&slot) && !live.l3vxlan_fdb.contains_key(&slot)
+            }
+            ReceiptKey::Group(..) => false,
+        }
+    }
 }
 
 /// A route needs observations in its physical table. Resolution rows only
@@ -23,13 +86,28 @@ fn row_scopes<'a, R: 'a, N: 'a, F: 'a>(
     routes: &'a BTreeMap<L3RouteKey, R>,
     neighbors: &'a BTreeMap<(u32, IpAddr), L3ResolutionReceipt<N>>,
     fdb: &'a BTreeMap<(u32, MacAddress), L3ResolutionReceipt<F>>,
-    owner: impl Fn(&R) -> IpVrfId + 'a,
-) -> impl Iterator<Item = (IpVrfId, Option<u32>)> + 'a {
+    identity: impl Fn(&R) -> (IpVrfId, u32) + 'a,
+) -> impl Iterator<Item = ReceiptScope> + 'a {
     routes
         .iter()
-        .map(move |(&(table, _), row)| (owner(row), Some(table)))
-        .chain(neighbors.values().map(|row| (row.vrf_id, None)))
-        .chain(fdb.values().map(|row| (row.vrf_id, None)))
+        .map(move |(&slot, row)| {
+            let (owner, ifindex) = identity(row);
+            ReceiptScope {
+                owner,
+                ifindex,
+                key: ReceiptKey::Route(slot),
+            }
+        })
+        .chain(neighbors.iter().map(|(&slot, row)| ReceiptScope {
+            owner: row.vrf_id,
+            ifindex: slot.0,
+            key: ReceiptKey::Neighbor(slot),
+        }))
+        .chain(fdb.iter().map(|(&slot, row)| ReceiptScope {
+            owner: row.vrf_id,
+            ifindex: slot.0,
+            key: ReceiptKey::Fdb(slot),
+        }))
 }
 
 /// A projection of outstanding receipts beyond the current definitions, not a
@@ -75,34 +153,49 @@ impl L3CensusIndex {
     }
 }
 
-impl ActorState {
-    fn l3_receipt_scopes(
-        &self,
-    ) -> impl Iterator<Item = (ReceiptSource, IpVrfId, Option<u32>)> + '_ {
-        let owned = &self.l3_owned;
+impl L3OwnedState {
+    pub(super) fn l3_receipt_scopes(&self) -> impl Iterator<Item = ReceiptScope> + '_ {
         row_scopes(
-            &owned.installs,
-            &owned.kernel_neighbors,
-            &owned.kernel_fdb,
-            |r| r.vrf_id,
+            &self.installs,
+            &self.kernel_neighbors,
+            &self.kernel_fdb,
+            |r| (r.vrf_id, r.l3vxlan_ifindex),
         )
-        .map(|(id, table)| (ReceiptSource::Written, id, table))
-        .chain(
-            row_scopes(
-                &self.adopted_l3_routes,
-                &self.adopted_l3_neighbors,
-                &self.adopted_l3_fdb,
-                |r| r.vrf_id,
+    }
+}
+
+impl ActorState {
+    pub(super) fn l3_receipt_scopes(
+        &self,
+    ) -> impl Iterator<Item = (ReceiptSource, ReceiptScope)> + '_ {
+        self.l3_owned
+            .l3_receipt_scopes()
+            .map(|scope| (ReceiptSource::Written, scope))
+            .chain(
+                row_scopes(
+                    &self.adopted_l3_routes,
+                    &self.adopted_l3_neighbors,
+                    &self.adopted_l3_fdb,
+                    |r| (r.vrf_id, r.l3vxlan_ifindex),
+                )
+                .map(|scope| (ReceiptSource::Adopted, scope)),
             )
-            .map(|(id, table)| (ReceiptSource::Adopted, id, table)),
-        )
-        // A group is an FDB row, not a route. Include displaced rows as well
-        // as live references even when there is no remaining route install.
-        .chain(
-            self.l3_groups
-                .iter_cleanup_refs()
-                .map(|(_, key)| (ReceiptSource::Written, key.vrf_id, None)),
-        )
+            // A group is an FDB row, not a route. Include displaced rows as well
+            // as live references even when there is no remaining route install.
+            .chain(
+                self.l3_groups
+                    .iter_cleanup_refs()
+                    .map(|(&(_, prefix), &key)| {
+                        (
+                            ReceiptSource::Written,
+                            ReceiptScope {
+                                owner: key.vrf_id,
+                                ifindex: key.l3vxlan_ifindex,
+                                key: ReceiptKey::Group(key, prefix),
+                            },
+                        )
+                    }),
+            )
     }
 
     pub(super) fn needs_l3_census(&self, intent: &rustbgpd_evpn::DataplaneIntent) -> bool {
@@ -119,7 +212,7 @@ impl ActorState {
         let previous = self.last_ip_vrf_definitions.as_deref();
         let mut departed = std::mem::take(&mut self.l3_census.departed);
         let mut next = L3CensusIndex::default();
-        for (source, owner, table) in self.l3_receipt_scopes() {
+        for (source, ReceiptScope { owner, key, .. }) in self.l3_receipt_scopes() {
             let definition = if let Some(vrf) = current.get_by_id(owner) {
                 vrf
             } else {
@@ -136,7 +229,7 @@ impl ActorState {
                     }
                 }
             };
-            if let Some(table) = table
+            if let ReceiptKey::Route((table, _)) = key
                 && table != definition.table_id
             {
                 let prior = match source {

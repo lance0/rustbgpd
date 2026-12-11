@@ -462,7 +462,7 @@ async fn l2_foreign_pvid_stale_operations_are_rechecked_before_apply() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let vni = EvpnInstanceId::new(L2_VNI).unwrap();
     let mac = mac_str(l2_mac());
     let add = compute_diff(
@@ -598,7 +598,7 @@ async fn l2_foreign_vxlan_on_a_recycled_ifindex_is_not_programmed() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let add = compute_diff(
         &l2_macs(true),
         &dp.dump_snapshot().await.unwrap(),
@@ -757,7 +757,7 @@ async fn l2_foreign_metadata_vxlan_on_a_recycled_ifindex_gets_no_svd_rows() {
         )
         .expect("insert");
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     assert_eq!(
         probes.get(EvpnInstanceId::new(L2_VNI).unwrap()),
         Some(&rustbgpd_evpn_linux::InstanceProbe::Ready)
@@ -830,7 +830,7 @@ async fn l2_foreign_learning_vxlan_on_a_recycled_ifindex_is_not_programmed() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let add = compute_diff(
         &l2_macs(true),
         &dp.dump_snapshot().await.unwrap(),
@@ -910,7 +910,7 @@ async fn l2_foreign_vxlan_moved_to_another_bridge_is_not_programmed() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let add = compute_diff(
         &l2_macs(true),
         &dp.dump_snapshot().await.unwrap(),
@@ -1066,7 +1066,7 @@ async fn l2_foreign_svd_vlan_tunnel_removed_after_the_dump_is_not_programmed() {
         )
         .expect("insert");
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
-    let _ = dp.probe(&instances).await;
+    let _ = dp.probe(&instances).await.expect("probe");
     let flood = DataplaneOp::AddFloodFdb {
         vni: EvpnInstanceId::new(L2_VNI).unwrap(),
         dst: "10.0.0.2".parse().unwrap(),
@@ -1354,7 +1354,7 @@ async fn l2_foreign_masters_survive_tracked_self_repair_and_withdrawal() {
     // marked master may become claimable just because SELF was repaired.
     let mut fresh = LinuxDataplane::connect().await.unwrap();
     let instances = l2_instances();
-    let probes = fresh.probe(&instances).await;
+    let probes = fresh.probe(&instances).await.expect("probe");
     let snapshot = fresh.dump_snapshot().await.unwrap();
     let plan = compute_diff(
         &l2_macs(true),
@@ -1881,4 +1881,728 @@ async fn l3_connected_prefix_survives_remote_import_withdraw_restore_and_shutdow
         !routes.contains("203.0.113.0/24"),
         "shutdown retained owned prefix: {routes}"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// LAN-3831 item 2: exact-key FDB guard
+//
+// The guard used to dump the whole host bridge FDB for every Add,
+// Update, Remove, NHG install/remove, peer-sync op and adopted reap.
+// It now reads exactly the bridge keys the mutation can touch, at
+// request time: one exact `RTM_GETNEIGH` per key, plus the target
+// port's live bridge VLAN database when the write is unscoped. These
+// tests pin, against a real kernel, that the narrow query still sees
+// every foreign shape the old host dump refused to overwrite, that it
+// never falls back to a host-wide dump or the pass's cached link view,
+// and that the per-op work stays flat.
+// ─────────────────────────────────────────────────────────────────
+
+use rustbgpd_evpn::BridgeVlan;
+
+const GUARD_VNI: u32 = 100;
+const GUARD_LOCAL_IP: &str = "10.0.0.1";
+
+fn guard_mac(b: u8) -> MacAddress {
+    MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x40, b])
+}
+
+fn guard_mac_str(mac: MacAddress) -> String {
+    mac_str(mac)
+}
+
+fn guard_add(vni: EvpnInstanceId, mac: MacAddress, vlan: Option<u16>) -> DataplaneOp {
+    DataplaneOp::AddRemoteFdb {
+        vni,
+        mac,
+        vlan,
+        dst: "10.0.0.2".parse().expect("vtep"),
+    }
+}
+
+fn guard_update(vni: EvpnInstanceId, mac: MacAddress, vlan: Option<u16>) -> DataplaneOp {
+    DataplaneOp::UpdateRemoteFdb {
+        vni,
+        mac,
+        vlan,
+        dst: "10.0.0.2".parse().expect("vtep"),
+    }
+}
+
+/// Debug-build request counters, captured before one guarded write.
+#[cfg(debug_assertions)]
+fn guard_mark(dp: &LinuxDataplane) -> (u64, u64, u64) {
+    let counts = dp.fdb_request_counts();
+    (counts.host_dumps, counts.vlan_scans, counts.lookups)
+}
+
+#[cfg(not(debug_assertions))]
+fn guard_mark(_: &LinuxDataplane) -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
+/// Assert the write added no host-wide FDB dump, read the live VLAN
+/// scope exactly `vlan_scans` times, and rechecked keys in the kernel.
+#[cfg(debug_assertions)]
+fn assert_guard_scope(dp: &LinuxDataplane, mark: (u64, u64, u64), vlan_scans: u64) {
+    let counts = dp.fdb_request_counts();
+    assert_eq!(
+        counts.host_dumps, mark.0,
+        "guard reverted to a host-wide FDB dump: {counts:?}"
+    );
+    assert_eq!(
+        counts.vlan_scans - mark.1,
+        vlan_scans,
+        "unexpected live VLAN reads: {counts:?}"
+    );
+    assert!(
+        counts.lookups > mark.2,
+        "guard did not recheck affected keys in the kernel: {counts:?}"
+    );
+}
+
+#[cfg(not(debug_assertions))]
+fn assert_guard_scope(_: &LinuxDataplane, _: (u64, u64, u64), _: u64) {}
+
+fn rows_for_bridge(bridge: &str, mac: &str) -> Vec<String> {
+    let mut rows: Vec<_> = shell("bridge", &["fdb", "show", "br", bridge])
+        .lines()
+        .filter(|row| row.starts_with(mac))
+        .map(str::to_owned)
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn guard_vlan_instance() -> EvpnInstanceTable {
+    let vni = EvpnInstanceId::new(GUARD_VNI).unwrap();
+    let mut table = EvpnInstanceTable::new();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni,
+                l2_rd(),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: GUARD_VNI,
+                }],
+                GUARD_LOCAL_IP.parse::<IpAddr>().unwrap(),
+                Some("brvlan".to_string()),
+                false,
+            )
+            .expect("EvpnInstance")
+            .with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())),
+        )
+        .expect("insert");
+    table
+}
+
+fn setup_guard_vlan_topology(ns: &NetnsFixture) {
+    ns.exec(
+        "ip",
+        &["addr", "add", &format!("{GUARD_LOCAL_IP}/32"), "dev", "lo"],
+    );
+    ns.exec(
+        "ip",
+        &[
+            "link",
+            "add",
+            "name",
+            "brvlan",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "1",
+            "vlan_default_pvid",
+            "0",
+        ],
+    );
+    ns.exec("ip", &["link", "set", "brvlan", "up"]);
+    ns.exec(
+        "ip",
+        &[
+            "link",
+            "add",
+            "name",
+            "vxlan100",
+            "type",
+            "vxlan",
+            "id",
+            "100",
+            "local",
+            GUARD_LOCAL_IP,
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    );
+    ns.exec("ip", &["link", "set", "vxlan100", "master", "brvlan"]);
+    ns.exec("ip", &["link", "set", "vxlan100", "up"]);
+    ns.exec(
+        "bridge",
+        &["vlan", "add", "vid", "10", "dev", "brvlan", "self"],
+    );
+    ns.exec("bridge", &["vlan", "add", "vid", "10", "dev", "vxlan100"]);
+    ns.exec("ip", &["link", "add", "ce0", "type", "dummy"]);
+    ns.exec("ip", &["link", "set", "ce0", "master", "brvlan"]);
+    ns.exec("ip", &["link", "set", "ce0", "up"]);
+    ns.exec("bridge", &["vlan", "add", "vid", "10", "dev", "ce0"]);
+}
+
+fn setup_guard_svd_topology(ns: &NetnsFixture) {
+    ns.exec(
+        "ip",
+        &["addr", "add", &format!("{GUARD_LOCAL_IP}/32"), "dev", "lo"],
+    );
+    ns.exec(
+        "ip",
+        &[
+            "link",
+            "add",
+            "name",
+            "brvlan",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "1",
+            "vlan_default_pvid",
+            "0",
+        ],
+    );
+    ns.exec("ip", &["link", "set", "brvlan", "up"]);
+    ns.exec(
+        "ip",
+        &[
+            "link",
+            "add",
+            "name",
+            "vxlan0",
+            "type",
+            "vxlan",
+            "external",
+            "vnifilter",
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    );
+    ns.exec("ip", &["link", "set", "vxlan0", "master", "brvlan"]);
+    ns.exec("ip", &["link", "set", "vxlan0", "up"]);
+    ns.exec(
+        "bridge",
+        &["link", "set", "dev", "vxlan0", "vlan_tunnel", "on"],
+    );
+    for (vlan, vni) in [("10", "100"), ("20", "200")] {
+        ns.exec(
+            "bridge",
+            &["vlan", "add", "vid", vlan, "dev", "brvlan", "self"],
+        );
+        ns.exec("bridge", &["vlan", "add", "vid", vlan, "dev", "vxlan0"]);
+        ns.exec(
+            "bridge",
+            &[
+                "vlan",
+                "add",
+                "vid",
+                vlan,
+                "dev",
+                "vxlan0",
+                "tunnel_info",
+                "id",
+                vni,
+            ],
+        );
+    }
+}
+
+fn guard_svd_instances() -> EvpnInstanceTable {
+    let mut table = EvpnInstanceTable::new();
+    for (raw_vni, vlan) in [(100u32, 10u16), (200, 20)] {
+        let vni = EvpnInstanceId::new(raw_vni).unwrap();
+        let mut bytes = [0u8; 8];
+        bytes[2..4].copy_from_slice(&65001u16.to_be_bytes());
+        bytes[4..8].copy_from_slice(&raw_vni.to_be_bytes());
+        table
+            .insert(
+                EvpnInstance::new(
+                    vni,
+                    RouteDistinguisher::new(bytes),
+                    vec![RouteTarget::TwoOctetAs {
+                        asn: 65001,
+                        value: raw_vni,
+                    }],
+                    GUARD_LOCAL_IP.parse::<IpAddr>().unwrap(),
+                    Some("brvlan".to_string()),
+                    false,
+                )
+                .expect("EvpnInstance")
+                .with_bridge_vlan(Some(BridgeVlan::new(u32::from(vlan)).unwrap())),
+            )
+            .expect("insert");
+    }
+    table
+}
+
+#[tokio::test]
+async fn l2_foreign_guard_reads_live_vlans_and_cross_port_rows() {
+    const TEST: &str = "l2_foreign_guard_reads_live_vlans_and_cross_port_rows";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-legacy");
+        setup_l2_topology(&ns);
+        ns.exec("ip", &["link", "add", "ce0", "type", "dummy"]);
+        ns.exec("ip", &["link", "set", "ce0", "master", "br100"]);
+        ns.exec("ip", &["link", "set", "ce0", "up"]);
+        run_inner(&ns, TEST);
+        return;
+    }
+
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let instances = l2_instances();
+    let vni = EvpnInstanceId::new(L2_VNI).unwrap();
+    dp.probe(&instances).await.expect("probe");
+    let _ = dp.dump_snapshot().await.expect("pass snapshot");
+    let mark = guard_mark(&dp);
+
+    // A VLAN and a foreign same-key row both appear after the pass's
+    // link dump. The old host dump saw them; the narrow guard must
+    // read the port's live VLAN set instead of trusting the cache.
+    let m1 = guard_mac(0x41);
+    let m1s = guard_mac_str(m1);
+    run("bridge", &["vlan", "add", "vid", "5", "dev", "vxlan100"]);
+    run("bridge", &["vlan", "add", "vid", "5", "dev", "ce0"]);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m1s, "dev", "ce0", "master", "static", "vlan", "5",
+        ],
+    );
+    let before = rows_for_bridge("br100", &m1s);
+    let error = dp
+        .apply(&guard_add(vni, m1, None))
+        .await
+        .expect_err("a foreign row on another port must block the unscoped write");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+    assert_eq!(
+        rows_for_bridge("br100", &m1s),
+        before,
+        "conflicting row was rewritten"
+    );
+    assert_guard_scope(&dp, mark, 2);
+
+    // The historical veto also covered a VID only a *different* port
+    // carries for this VNI, even though an unscoped write on the target
+    // port never visits it. The live bridge-wide membership read keeps
+    // that veto.
+    let m5 = guard_mac(0x45);
+    let m5s = guard_mac_str(m5);
+    run("bridge", &["vlan", "add", "vid", "7", "dev", "ce0"]);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m5s, "dev", "ce0", "master", "static", "vlan", "7",
+        ],
+    );
+    let error = dp
+        .apply(&guard_add(vni, m5, None))
+        .await
+        .expect_err("a foreign row at another port's VID must keep its veto");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+    run(
+        "bridge",
+        &["fdb", "del", &m5s, "dev", "ce0", "master", "vlan", "7"],
+    );
+    dp.apply(&guard_add(vni, m5, None))
+        .await
+        .expect("unoccupied foreign VID clears the veto");
+
+    // Clearing the foreign row lets the same write through, and the
+    // live VLAN 5 copy must not be misread as foreign on the next op.
+    run(
+        "bridge",
+        &["fdb", "del", &m1s, "dev", "ce0", "master", "vlan", "5"],
+    );
+    dp.apply(&guard_add(vni, m1, None))
+        .await
+        .expect("unoccupied key is programmable");
+    dp.apply(&guard_update(vni, m1, None))
+        .await
+        .expect("our own VLAN 5 copy must not look foreign");
+
+    // A dynamic local learn is mobility; a static sibling is not.
+    let m2 = guard_mac(0x42);
+    let m2s = guard_mac_str(m2);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m2s, "dev", "ce0", "master", "dynamic", "vlan", "1",
+        ],
+    );
+    dp.apply(&guard_add(vni, m2, None))
+        .await
+        .expect("dynamic local mobility stays permitted");
+
+    let m3 = guard_mac(0x43);
+    let m3s = guard_mac_str(m3);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m3s, "dev", "ce0", "master", "static", "vlan", "1",
+        ],
+    );
+    let error = dp
+        .apply(&guard_add(vni, m3, None))
+        .await
+        .expect_err("a static sibling must block");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+
+    // Current / prior target leg: an owned destination is replaceable,
+    // an unmarked rewrite of that leg is foreign.
+    let m4 = guard_mac(0x44);
+    let m4s = guard_mac_str(m4);
+    dp.apply(&guard_add(vni, m4, None))
+        .await
+        .expect("install m4");
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            &m4s,
+            "dev",
+            "vxlan100",
+            "self",
+            "dst",
+            "10.0.0.9",
+            "extern_learn",
+        ],
+    );
+    dp.apply(&guard_update(vni, m4, None))
+        .await
+        .expect("an owned prior destination is replaceable");
+    run(
+        "bridge",
+        &[
+            "fdb", "replace", &m4s, "dev", "vxlan100", "self", "dst", "10.0.0.9",
+        ],
+    );
+    let foreign_leg = rows_for_bridge("br100", &m4s);
+    let error = dp
+        .apply(&guard_update(vni, m4, None))
+        .await
+        .expect_err("an unmarked target leg must block");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+    assert_eq!(rows_for_bridge("br100", &m4s), foreign_leg);
+}
+
+#[tokio::test]
+async fn l2_foreign_self_only_row_vetoes_peer_sync_add() {
+    const TEST: &str = "l2_foreign_self_only_row_vetoes_peer_sync_add";
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-peer-sync");
+        setup_l2_topology(&ns);
+        ns.exec("ip", &["link", "add", "ce0", "type", "dummy"]);
+        ns.exec("ip", &["link", "set", "ce0", "master", "br100"]);
+        ns.exec("ip", &["link", "set", "ce0", "up"]);
+        run_inner(&ns, TEST);
+        return;
+    }
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    dp.probe(&l2_instances()).await.expect("probe");
+    let snapshot = dp.dump_snapshot().await.expect("pass snapshot");
+    let mac = guard_mac(0x47);
+    let addr = mac_str(mac);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &addr, "dev", "vxlan100", "self", "dst", "10.0.0.9",
+        ],
+    );
+    let before = rows_for_bridge("br100", &addr);
+    assert!(before.iter().any(|row| row.contains("10.0.0.9")));
+    let error = dp
+        .apply(&DataplaneOp::AddPeerSyncFdb {
+            vni: EvpnInstanceId::new(L2_VNI).unwrap(),
+            ifindex: snapshot.bridge_ports["ce0"].ifindex,
+            mac,
+            vlan: None,
+        })
+        .await
+        .expect_err("a remote self-only row must block a competing local add");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+    assert_eq!(before, rows_for_bridge("br100", &addr));
+}
+
+#[tokio::test]
+async fn l2_foreign_guard_scoped_vlan_reads_the_exact_bridge_key() {
+    const TEST: &str = "l2_foreign_guard_scoped_vlan_reads_the_exact_bridge_key";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-vlan");
+        setup_guard_vlan_topology(&ns);
+        run_inner(&ns, TEST);
+        return;
+    }
+
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let instances = guard_vlan_instance();
+    let vni = EvpnInstanceId::new(GUARD_VNI).unwrap();
+    let probes = dp.probe(&instances).await.expect("probe");
+    assert_eq!(
+        probes.get(vni),
+        Some(&rustbgpd_evpn_linux::InstanceProbe::Ready),
+        "{probes:?}"
+    );
+    let _ = dp.dump_snapshot().await.expect("pass snapshot");
+    let mark = guard_mark(&dp);
+
+    // The bridge key is shared across ports: a static row on ce0 at the
+    // instance VLAN must be visible to the target port's key lookup.
+    let m1 = guard_mac(0x51);
+    let m1s = guard_mac_str(m1);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m1s, "dev", "ce0", "master", "static", "vlan", "10",
+        ],
+    );
+    let error = dp
+        .apply(&guard_add(vni, m1, Some(10)))
+        .await
+        .expect_err("a foreign row on another port must block the VLAN-scoped write");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+    assert_guard_scope(&dp, mark, 0);
+
+    // Dynamic mobility remains permitted.
+    let m2 = guard_mac(0x52);
+    let m2s = guard_mac_str(m2);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m2s, "dev", "ce0", "master", "dynamic", "vlan", "10",
+        ],
+    );
+    dp.apply(&guard_add(vni, m2, Some(10)))
+        .await
+        .expect("dynamic local mobility stays permitted");
+
+    // An unmarked VXLAN self leg at this VNI is a foreign encap leg.
+    let m3 = guard_mac(0x53);
+    let m3s = guard_mac_str(m3);
+    run(
+        "bridge",
+        &[
+            "fdb", "replace", &m3s, "dev", "vxlan100", "self", "dst", "10.0.0.9",
+        ],
+    );
+    let error = dp
+        .apply(&guard_add(vni, m3, Some(10)))
+        .await
+        .expect_err("an unmarked self leg must block");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+
+    // A foreign row in a different VLAN is outside this write's key.
+    let m4 = guard_mac(0x54);
+    let m4s = guard_mac_str(m4);
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "20", "dev", "brvlan", "self"],
+    );
+    run("bridge", &["vlan", "add", "vid", "20", "dev", "ce0"]);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m4s, "dev", "ce0", "master", "static", "vlan", "20",
+        ],
+    );
+    dp.apply(&guard_add(vni, m4, Some(10)))
+        .await
+        .expect("an unrelated VLAN key must not block");
+    assert!(
+        rows_for_bridge("brvlan", &m4s)
+            .iter()
+            .any(|row| row.contains("vlan 20") && row.contains("static")),
+        "unrelated foreign row was disturbed"
+    );
+}
+
+#[tokio::test]
+async fn l2_foreign_guard_scopes_svd_self_leg_by_vni() {
+    const TEST: &str = "l2_foreign_guard_scopes_svd_self_leg_by_vni";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-svd");
+        setup_guard_svd_topology(&ns);
+        run_inner(&ns, TEST);
+        return;
+    }
+
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let instances = guard_svd_instances();
+    let vni100 = EvpnInstanceId::new(100).unwrap();
+    let probes = dp.probe(&instances).await.expect("probe");
+    assert_eq!(
+        probes.get(vni100),
+        Some(&rustbgpd_evpn_linux::InstanceProbe::Ready),
+        "{probes:?}"
+    );
+    let _ = dp.dump_snapshot().await.expect("pass snapshot");
+    let mark = guard_mark(&dp);
+
+    // An unmarked encap leg for VNI 200 must not block VNI 100, and must
+    // survive the VNI-100 write.
+    let m1 = guard_mac(0x61);
+    let m1s = guard_mac_str(m1);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m1s, "dev", "vxlan0", "self", "dst", "10.0.0.9", "src_vni", "200",
+        ],
+    );
+    dp.apply(&guard_add(vni100, m1, Some(10)))
+        .await
+        .expect("another VNI's self leg is outside this scope");
+    assert!(
+        shell("bridge", &["fdb", "show", "dev", "vxlan0"])
+            .lines()
+            .any(|row| row.starts_with(&m1s)
+                && row.contains("src_vni 200")
+                && row.contains("10.0.0.9")),
+        "VNI-200 self leg was clobbered"
+    );
+
+    // The same unmarked leg inside VNI 100 is foreign.
+    let m2 = guard_mac(0x62);
+    let m2s = guard_mac_str(m2);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m2s, "dev", "vxlan0", "self", "dst", "10.0.0.9", "src_vni", "100",
+        ],
+    );
+    let error = dp
+        .apply(&guard_add(vni100, m2, Some(10)))
+        .await
+        .expect_err("a foreign self leg at this VNI must block");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+
+    // A foreign bridge-master row at the instance VLAN is attributed to
+    // the VNI through the SVD port's VLAN tunnel mapping.
+    let m3 = guard_mac(0x63);
+    let m3s = guard_mac_str(m3);
+    run(
+        "bridge",
+        &[
+            "fdb", "add", &m3s, "dev", "vxlan0", "master", "static", "vlan", "10",
+        ],
+    );
+    let error = dp
+        .apply(&guard_add(vni100, m3, Some(10)))
+        .await
+        .expect_err("a foreign SVD master row must block");
+    assert_eq!(error.class(), FailureClass::Conflict, "{error}");
+    assert_guard_scope(&dp, mark, 0);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn l2_foreign_guard_request_count_stays_flat_for_8_vs_32_ops() {
+    const TEST: &str = "l2_foreign_guard_request_count_stays_flat_for_8_vs_32_ops";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-count");
+        setup_l2_topology(&ns);
+        ns.exec("ip", &["link", "add", "ce0", "type", "dummy"]);
+        ns.exec("ip", &["link", "set", "ce0", "master", "br100"]);
+        ns.exec("ip", &["link", "set", "ce0", "up"]);
+        run_inner(&ns, TEST);
+        return;
+    }
+
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let instances = l2_instances();
+    let vni = EvpnInstanceId::new(L2_VNI).unwrap();
+    dp.probe(&instances).await.expect("probe");
+    let _ = dp.dump_snapshot().await.expect("pass snapshot");
+    // One pass, one host-wide FDB dump. Every later read is scoped.
+    let pass = dp.fdb_request_counts();
+    assert_eq!(pass.host_dumps, 1, "{pass:?}");
+
+    // One targeted VLAN read for each of the two bridge ports and
+    // three exact keys (native, VLAN 1, self) per unscoped add.
+    for b in 0..8u8 {
+        dp.apply(&guard_add(vni, guard_mac(b), None))
+            .await
+            .expect("unscoped add");
+    }
+    let after_8 = dp.fdb_request_counts();
+    for b in 8..32u8 {
+        dp.apply(&guard_add(vni, guard_mac(b), None))
+            .await
+            .expect("unscoped add");
+    }
+    let after_32 = dp.fdb_request_counts();
+
+    assert_eq!(
+        after_8,
+        rustbgpd_evpn_linux::FdbRequestCounts {
+            host_dumps: 1,
+            vlan_scans: 16,
+            lookups: 24,
+        },
+        "8-op work"
+    );
+    assert_eq!(
+        after_32,
+        rustbgpd_evpn_linux::FdbRequestCounts {
+            host_dumps: 1,
+            vlan_scans: 64,
+            lookups: 96,
+        },
+        "32-op work"
+    );
+}
+
+#[tokio::test]
+async fn l2_foreign_guard_refuses_after_a_cached_member_port_disappears() {
+    const TEST: &str = "l2_foreign_guard_refuses_after_a_cached_member_port_disappears";
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-readfail");
+        setup_l2_topology(&ns);
+        ns.exec("ip", &["link", "add", "ce0", "type", "dummy"]);
+        ns.exec("ip", &["link", "set", "ce0", "master", "br100"]);
+        ns.exec("ip", &["link", "set", "ce0", "up"]);
+        run_inner(&ns, TEST);
+        return;
+    }
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let vni = EvpnInstanceId::new(L2_VNI).unwrap();
+    dp.probe(&l2_instances()).await.expect("probe");
+    dp.dump_snapshot().await.expect("pass snapshot");
+    // ENODEV is neither an empty VLAN list nor an unsupported read.
+    run("ip", &["link", "del", "ce0"]);
+    let mac = guard_mac(0x71);
+    let error = dp
+        .apply(&guard_add(vni, mac, None))
+        .await
+        .expect_err("an unreadable guard scope must refuse the write");
+    assert_eq!(error.class(), FailureClass::Transient, "{error}");
+    assert!(rows_for_bridge("br100", &guard_mac_str(mac)).is_empty());
 }

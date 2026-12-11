@@ -34,7 +34,7 @@ use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservat
 #[cfg_attr(not(test), allow(unused_imports))]
 use tokio::sync::mpsc;
 
-use crate::error::DataplaneError;
+use crate::error::{DataplaneError, ProbeError};
 use crate::snapshot::{InstanceProbes, KernelFdbEntry, KernelSnapshot};
 
 /// Single dataplane operation the actor asks the implementation to
@@ -681,10 +681,18 @@ pub trait Dataplane: Send {
     /// produce per-instance `Ready` / `NotReady` / `Unbound` results.
     /// The actor calls this on every reconcile pass so probe outcomes
     /// reflect current kernel state.
+    ///
+    /// Returns [`ProbeError`] when the kernel topology could not be
+    /// observed well enough to produce verdicts. That is not a
+    /// `NotReady` verdict for every instance: `NotReady` means the
+    /// kernel reported a topology that does not match the instance,
+    /// which justifies withdrawing what we own for it. A failed probe
+    /// means the actor has no evidence either way, so it must skip the
+    /// pass, preserve the last accepted verdicts, and drain nothing.
     fn probe(
         &mut self,
         instances: &EvpnInstanceTable,
-    ) -> impl Future<Output = InstanceProbes> + Send;
+    ) -> impl Future<Output = Result<InstanceProbes, ProbeError>> + Send;
 
     /// Probe each configured IP-VRF against the kernel-observed
     /// topology and produce per-VRF [`IpVrfStatus`] verdicts (Gate 9,

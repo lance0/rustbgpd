@@ -35,6 +35,28 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   Prefix PDU), so a 9M-record transaction can still fail on bytes
   with a 10M cap. No public API changes.
 
+### Removed
+
+- **Breaking:** the plain `VrpUpdate` channel between `RtrClient` and
+  `VrpManager` is removed, and the cache-inventory attachment is the only
+  update path. `RtrClient::new(config, handle)` takes the
+  `CacheUpdateHandle`, `VrpManager::new(attachment, rib_tx)` takes the
+  `CacheInventoryAttachment`, and both `with_cache_inventory` methods are
+  gone. A client queueing updates on the plain channel kept no record charge
+  for them; every queued update now carries its charge to the manager. The
+  manager stops when every update handle is dropped. `VrpUpdate` stays
+  public, but no constructor or channel takes it.
+
+  Migration: replace
+  `RtrClient::new(config, vrp_tx).with_cache_inventory(handle)` with
+  `RtrClient::new(config, handle)`, and
+  `VrpManager::new(update_rx, rib_tx).with_cache_inventory(attachment)` with
+  `VrpManager::new(attachment, rib_tx)`, taking both from
+  `CacheInventoryAttachment::new(servers)`. A consumer that read `VrpUpdate`s
+  from the plain channel itself should read the merged `RpkiTableUpdate` and
+  `AspaTableUpdate` snapshots from a `VrpManager` instead. Data from a cache
+  not listed in the attachment is still merged, without an inventory row.
+
 ## 0.10.1 - 2026-11-15
 
 - Add the hidden `VrpManager::with_test_precommit_panic_on` fault hook for

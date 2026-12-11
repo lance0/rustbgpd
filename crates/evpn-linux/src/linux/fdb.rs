@@ -37,11 +37,10 @@
 //! bridge FDB keys. Entries whose ifindex can't be attributed are silently
 //! dropped from the snapshot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::IpAddr;
 
-use futures::stream::TryStreamExt;
 use netlink_packet_core::Nla;
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::RouteNetlinkMessage;
@@ -49,7 +48,6 @@ use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
 use netlink_packet_route::route::{RouteProtocol, RouteType};
-use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 use tokio::time::Instant;
 
@@ -57,7 +55,9 @@ use crate::dataplane::{DataplaneOp, SelfLegAction, plan_self_leg};
 use crate::error::DataplaneError;
 use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
 
-use super::links::{LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni};
+use super::links::{
+    FdbVxlanTarget, LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni,
+};
 use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite};
 
 /// `NDA_NH_ID` neighbour attribute (kind = 13). Not exposed as a typed
@@ -137,26 +137,6 @@ pub(crate) async fn dump_fdb(
     Ok(rows.finish())
 }
 
-/// Observer-socket dump for [`guard_foreign_fdb`]'s FDB-NHG callers.
-///
-/// That path shares the observer connection, which drops `NLMSG_DONE`, so
-/// it keeps its pre-existing best-effort shape. The dataplane's own
-/// snapshot uses [`dump_fdb`] on the request connection.
-async fn dump_fdb_shared(handle: &Handle, cache: &LinkCache) -> Result<FdbDump, DataplaneError> {
-    let mut rows = DumpRows::new(cache);
-    let mut req = handle.neighbours().get();
-    req.message_mut().header.family = AddressFamily::Bridge;
-    let mut stream = req.execute();
-    while let Some(msg) = stream
-        .try_next()
-        .await
-        .map_err(|e| DataplaneError::Other(format!("fdb dump: {e}")))?
-    {
-        rows.absorb(&msg);
-    }
-    Ok(rows.finish())
-}
-
 /// Accumulated rows for one bridge FDB dump.
 ///
 /// The legacy-copy pass can only classify a row after the whole dump, so
@@ -181,6 +161,20 @@ impl<'a> DumpRows<'a> {
             local: BTreeMap::new(),
             legacy: LegacyMasterCopies::new(cache),
             fixed_self_vlans: fixed_self_vlans(cache),
+        }
+    }
+
+    /// Rows for one guard read. Only the port the mutation writes
+    /// through can contribute a legacy VLAN copy or a VLAN-joined
+    /// self leg, so the pass-wide bridges/bindings scans are skipped.
+    fn for_guard(cache: &'a LinkCache, port: u32) -> Self {
+        Self {
+            cache,
+            unicast: UnicastRows::new(),
+            flood: Vec::new(),
+            local: BTreeMap::new(),
+            legacy: LegacyMasterCopies::for_port(cache, port),
+            fixed_self_vlans: fixed_self_vlan(cache, port).into_iter().collect(),
         }
     }
 
@@ -223,6 +217,12 @@ impl<'a> DumpRows<'a> {
         }
     }
 
+    /// Let the live unscoped guard classify this port's VLAN copies
+    /// against the VLANs it just read from the kernel.
+    fn set_live_port_vlans(&mut self, ifindex: u32, vlans: BTreeSet<u16>) {
+        self.legacy.set_live_vlans(ifindex, vlans);
+    }
+
     fn finish(self) -> FdbDump {
         let Self {
             mut unicast,
@@ -253,26 +253,264 @@ pub(crate) struct FdbDump {
     pub(crate) flood: Vec<(EvpnInstanceId, IpAddr, bool)>,
 }
 
-/// Recheck every foreign row in the mutation's scope after planning.
-pub(crate) async fn guard_foreign_fdb(
-    handle: &Handle,
-    cache: &LinkCache,
-    vni: EvpnInstanceId,
-    mac: MacAddress,
-    vlan: Option<u16>,
-) -> Result<(), DataplaneError> {
-    check_foreign(&dump_fdb_shared(handle, cache).await?, vni, mac, vlan)
+/// Where the guard reads the bridge key from.
+#[derive(Debug, Clone, Copy)]
+enum GuardRoot {
+    /// `NDA_MASTER`: the bridge's FDB hash, wherever the row lives.
+    Bridge(u32),
+    /// `ndm_ifindex` + `NTF_MASTER`: the kernel resolves the port's live
+    /// master, for a caller that programs through a bridge port.
+    Port(u32),
 }
 
-/// [`guard_foreign_fdb`] on the request connection, for FDB apply paths.
-async fn guard_foreign_fdb_fresh(
+/// Which bridge keys one mutation can touch.
+#[derive(Debug, Clone, Copy)]
+enum GuardScope {
+    /// One key: `None` is the native (VLAN 0) key, `Some(vlan)` a VLAN key.
+    Exact(Option<u16>),
+    /// Every key the unscoped guard checks: the native key plus each
+    /// live VLAN on the bridge's member ports. The write visits only its
+    /// own port's VLANs; the historical veto covered the rest.
+    PortVlans,
+}
+
+fn guard_scope(vlan: Option<u16>) -> GuardScope {
+    match vlan {
+        Some(_) => GuardScope::Exact(vlan),
+        None => GuardScope::PortVlans,
+    }
+}
+
+/// One bridge-FDB key lookup body (`bridge fdb get ... master`). A
+/// bridge root is an `NDA_MASTER` attribute; a port root makes the kernel
+/// resolve that port's current master, so the read follows a live
+/// enslavement instead of a cached one.
+fn bridge_lookup_message(root: GuardRoot, mac: MacAddress, vlan: Option<u16>) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = AddressFamily::Bridge;
+    match root {
+        GuardRoot::Bridge(ifindex) => {
+            msg.attributes.push(NeighbourAttribute::Controller(ifindex));
+        }
+        GuardRoot::Port(ifindex) => {
+            msg.header.ifindex = ifindex;
+            msg.header.flags = NeighbourFlags::Controller;
+        }
+    }
+    msg.attributes
+        .push(NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec()));
+    if let Some(vlan) = vlan {
+        msg.attributes.push(NeighbourAttribute::Vlan(vlan));
+    }
+    msg
+}
+
+/// One VXLAN self-leg lookup body (`bridge fdb get ... self`). The VXLAN
+/// FDB hash is keyed by `(MAC, VNI)`, so a foreign leg in another VNI on a
+/// shared collect-metadata port is not part of this scope.
+fn self_lookup_message(ifindex: u32, mac: MacAddress, vni: EvpnInstanceId) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = AddressFamily::Bridge;
+    msg.header.ifindex = ifindex;
+    msg.header.flags = NeighbourFlags::Own;
+    msg.attributes
+        .push(NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec()));
+    // `vxlan_fdb_get` hashes this destination VNI; a fixed-VNI port ignores
+    // it and uses the device's own VNI.
+    msg.attributes.push(NeighbourAttribute::Vni(vni.as_u32()));
+    msg
+}
+
+/// Cached member ports of the guard's bridge, plus the write port.
+///
+/// The unscoped write's own key set is the write port's live VLANs, but
+/// the guard's historical veto also covered foreign rows at any VID a
+/// bridge port carries for the VNI, so every cached member is read. A
+/// port the cached inventory never saw cannot attribute a row to the VNI
+/// either: `parse_fdb_entry` resolves attribution through the same
+/// inventory.
+fn guard_bridge_ports(cache: &LinkCache, bridge_ifindex: u32, write_port: u32) -> BTreeSet<u32> {
+    let mut ports = BTreeSet::from([write_port]);
+    if let Some(bridge) = cache
+        .bridges
+        .values()
+        .find(|bridge| bridge.ifindex == bridge_ifindex)
+    {
+        ports.extend(bridge.ce_port_ifindexes.iter().copied());
+        ports.extend(bridge.port_vlan_inventory.iter().map(|row| row.ifindex));
+        ports.extend(bridge.vxlan_ports.iter().map(|vxlan| vxlan.ifindex));
+        ports.extend(bridge.svd_vxlan_ports.iter().map(|vxlan| vxlan.ifindex));
+        if let Some(vxlan) = bridge.vxlan.as_ref() {
+            ports.insert(vxlan.ifindex);
+        }
+    }
+    ports
+}
+
+/// Read exactly the rows one mutation can affect, from the kernel, at
+/// request time.
+///
+/// This replaces the former whole-host FDB dump per operation. `Exact`
+/// reads one bridge key plus the VXLAN self leg for `vni`. `PortVlans`
+/// reads the live bridge VLAN database for every port of the bridge whose
+/// rows can be attributed to the VNI, then reads each bridge key: an
+/// omitted `NDA_VLAN` visits the write port's VLANs, but the foreign
+/// guard's historical scope also vetoed rows at any other VID a bridge
+/// port carries for that VNI, so a cached link inventory is not enough.
+/// Unsupported scoped requests use a fresh complete FDB dump instead.
+/// Any other read error refuses the operation.
+struct GuardRead {
+    root: GuardRoot,
+    bridge_ifindex: u32,
+    write_port: u32,
+    self_leg: Option<(u32, EvpnInstanceId)>,
+    mac: MacAddress,
+    scope: GuardScope,
+}
+
+impl GuardRead {
+    /// One remote pair programmed through `target`.
+    fn pair(
+        target: &FdbVxlanTarget,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        scope: GuardScope,
+    ) -> Self {
+        Self {
+            root: GuardRoot::Bridge(target.bridge_ifindex),
+            bridge_ifindex: target.bridge_ifindex,
+            write_port: target.ifindex,
+            self_leg: Some((target.ifindex, vni)),
+            mac,
+            scope,
+        }
+    }
+
+    /// One local row programmed through the bridge port `ifindex`.
+    fn local_port(bridge_ifindex: u32, ifindex: u32, mac: MacAddress, scope: GuardScope) -> Self {
+        Self {
+            root: GuardRoot::Port(ifindex),
+            bridge_ifindex,
+            write_port: ifindex,
+            self_leg: None,
+            mac,
+            scope,
+        }
+    }
+}
+
+async fn load_guard_dump(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
+    read: GuardRead,
+) -> Result<FdbDump, DataplaneError> {
+    let guarded = async {
+        let scoped = read_guard_rows(fdb_request, cache, read).await;
+        guard_or_legacy_dump(scoped, dump_fdb(fdb_request, cache)).await
+    };
+    let Ok(result) = tokio::time::timeout(DUMP_TIMEOUT, guarded).await else {
+        fdb_request.retire().await;
+        return Err(DataplaneError::Other(format!(
+            "FDB guard reads exceeded {DUMP_TIMEOUT:?}"
+        )));
+    };
+    result
+}
+
+/// Pre-4.20 kernels lack per-key bridge FDB reads; pre-5.6 kernels lack
+/// VLAN database reads. Only a kernel rejection of that request form
+/// permits switching to the old complete-dump guard. Discard partial
+/// scoped reads; neither path can authorize a write from missing evidence.
+async fn guard_or_legacy_dump(
+    scoped: Result<FdbDump, DataplaneError>,
+    full: impl Future<Output = Result<FdbDump, DataplaneError>>,
+) -> Result<FdbDump, DataplaneError> {
+    match scoped {
+        Err(DataplaneError::Io(err))
+            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) =>
+        {
+            full.await
+        }
+        result => result,
+    }
+}
+
+async fn read_guard_rows(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    read: GuardRead,
+) -> Result<FdbDump, DataplaneError> {
+    let GuardRead {
+        root,
+        bridge_ifindex,
+        write_port,
+        self_leg,
+        mac,
+        scope,
+    } = read;
+    let (vids, write_port_vlans): (Vec<Option<u16>>, Option<BTreeSet<u16>>) = match scope {
+        GuardScope::Exact(vlan) => (vec![vlan], None),
+        GuardScope::PortVlans => {
+            let mut union = BTreeSet::new();
+            let mut write_port_vlans = BTreeSet::new();
+            for port in guard_bridge_ports(cache, bridge_ifindex, write_port) {
+                #[cfg(debug_assertions)]
+                fdb_request.note_vlan_scan();
+                for entry in super::vlan_tunnel::dump_port_vlans(port).await? {
+                    let range = entry.vid_start..=entry.vid_end;
+                    if port == write_port {
+                        write_port_vlans.extend(range.clone());
+                    }
+                    union.extend(range);
+                }
+            }
+            let mut vids = vec![None];
+            vids.extend(union.iter().map(|vid| Some(*vid)));
+            (vids, Some(write_port_vlans))
+        }
+    };
+    let mut rows = DumpRows::for_guard(cache, self_leg.map_or(write_port, |(port, _)| port));
+    if let Some(live) = write_port_vlans {
+        rows.set_live_port_vlans(write_port, live);
+    }
+    for vlan in vids {
+        if let Some(row) = fdb_request
+            .lookup_neighbour("bridge FDB", bridge_lookup_message(root, mac, vlan))
+            .await?
+        {
+            rows.absorb(&row);
+        }
+    }
+    if let Some((ifindex, vni)) = self_leg
+        && let Some(row) = fdb_request
+            .lookup_neighbour("VXLAN self FDB", self_lookup_message(ifindex, mac, vni))
+            .await?
+    {
+        rows.absorb(&row);
+    }
+    Ok(rows.finish())
+}
+
+/// Recheck every foreign row in the mutation's scope before writing.
+///
+/// The bridge key is shared across ports, so the exact lookup returns a
+/// foreign master or dynamic row even when it lives on another port; the
+/// self-leg lookup covers the VXLAN encap leg for this VNI.
+pub(crate) async fn guard_foreign_fdb(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    target: &FdbVxlanTarget,
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
 ) -> Result<(), DataplaneError> {
-    check_foreign(&dump_fdb(fdb_request, cache).await?, vni, mac, vlan)
+    let dump = load_guard_dump(
+        fdb_request,
+        cache,
+        GuardRead::pair(target, vni, mac, guard_scope(vlan)),
+    )
+    .await?;
+    check_foreign(&dump, vni, mac, vlan)
 }
 
 fn check_foreign(
@@ -363,6 +601,25 @@ fn fixed_self_vlans(cache: &LinkCache) -> HashMap<u32, Option<u16>> {
     vlans
 }
 
+/// [`fixed_self_vlans`] for one port only, for a guard read.
+fn fixed_self_vlan(cache: &LinkCache, port: u32) -> Option<(u32, Option<u16>)> {
+    let vni = *cache.vxlan_ifindex_to_vni.get(&port)?;
+    let mut found: Option<u16> = None;
+    for (&(bound_port, vlan), bound_vni) in &cache.vxlan_port_vlan_to_vni {
+        if bound_port != port || *bound_vni != vni {
+            continue;
+        }
+        match found {
+            None => found = Some(vlan),
+            Some(existing) if existing == vlan => {}
+            // Two bindings on one port: the self leg cannot distinguish
+            // them, so it stays unscoped.
+            Some(_) => return Some((port, None)),
+        }
+    }
+    found.map(|vlan| (port, Some(vlan)))
+}
+
 /// An unscoped MASTER write also installs a master row for each bridge-port
 /// VLAN membership. On a VLAN-unaware fixed-VNI bridge these are copies of
 /// the native master, not independent remote MACs. Identify them only after
@@ -370,6 +627,9 @@ fn fixed_self_vlans(cache: &LinkCache) -> HashMap<u32, Option<u16>> {
 #[derive(Default)]
 struct LegacyMasterCopies<'a> {
     port_vlans: HashMap<u32, &'a [crate::snapshot::KernelBridgeVlanInfo]>,
+    /// Live VLAN membership read at guard time, for a port whose cached
+    /// inventory is stale. `None` falls back to [`Self::port_vlans`].
+    live_vlans: HashMap<u32, BTreeSet<u16>>,
     native: HashMap<(u32, MacAddress), NativeLegs>,
     copies: Vec<(u32, FdbSnapshotRow)>,
 }
@@ -381,6 +641,33 @@ struct NativeLegs {
 }
 
 impl<'a> LegacyMasterCopies<'a> {
+    /// Legacy copy tracking for the single port a guard read writes
+    /// through. Non-VXLAN ports never carry these copies.
+    fn for_port(cache: &'a LinkCache, port: u32) -> Self {
+        let mut this = Self::default();
+        for bridge in cache
+            .bridges
+            .values()
+            .filter(|bridge| !bridge.vlan_filtering)
+        {
+            let Some(vxlan) = bridge.vxlan.as_ref() else {
+                continue;
+            };
+            if vxlan.ifindex != port {
+                continue;
+            }
+            if let Some(inventory) = bridge
+                .port_vlan_inventory
+                .iter()
+                .find(|row| row.ifindex == port)
+            {
+                this.port_vlans.insert(port, inventory.vlans.as_slice());
+            }
+            break;
+        }
+        this
+    }
+
     fn new(cache: &'a LinkCache) -> Self {
         let port_vlans = cache
             .bridges
@@ -401,17 +688,36 @@ impl<'a> LegacyMasterCopies<'a> {
         }
     }
 
+    /// Replace one port's cached VLAN membership with the live set read
+    /// for the current guard. An unscoped write created its VLAN copies
+    /// from that live set, so the copies must classify against it even
+    /// when the pass's link inventory predates a VLAN change.
+    fn set_live_vlans(&mut self, ifindex: u32, vlans: BTreeSet<u16>) {
+        if self.port_vlans.contains_key(&ifindex) {
+            self.live_vlans.insert(ifindex, vlans);
+        }
+    }
+
+    fn port_has_vlan(&self, ifindex: u32, vlan: u16) -> bool {
+        if let Some(live) = self.live_vlans.get(&ifindex) {
+            return live.contains(&vlan);
+        }
+        self.port_vlans
+            .get(&ifindex)
+            .is_some_and(|rows| crate::snapshot::vlan_rows_contain(rows, vlan))
+    }
+
     fn is_candidate(&mut self, ifindex: u32, row: &KernelFdbEntry) -> bool {
-        let Some(vlans) = self.port_vlans.get(&ifindex) else {
+        if !self.port_vlans.contains_key(&ifindex) {
             return false;
-        };
+        }
         if !row.is_extern_learned() {
             return false;
         }
         let master =
             row.flags.master && !row.flags.self_flag && row.dst.is_none() && row.nh_id.is_none();
         if let Some(vlan) = row.vlan {
-            return master && crate::snapshot::vlan_rows_contain(vlans, vlan);
+            return master && self.port_has_vlan(ifindex, vlan);
         }
         let legs = self.native.entry((ifindex, row.mac)).or_default();
         legs.master |= master;
@@ -789,7 +1095,27 @@ pub(crate) async fn apply_peer_sync_op(
             .is_some_and(|(port, row)| *port == ifindex && row.is_extern_learned())
     };
     // shortcut: AF_BRIDGE lacks atomic owner comparison, revisit when the kernel supports it.
-    let current = dump_fdb(fdb_request, cache).await?;
+    // The bridge key is shared across ports, so each exact read also sees a
+    // remote pair for the same `(VNI, MAC)` on the VXLAN port. An unscoped
+    // delete visits every VLAN currently configured on this port, so that
+    // scope is read live from the port's VLAN database rather than the
+    // pass's cached link inventory.
+    let bridge_ifindex = cache.bridge_for_port(ifindex).ok_or_else(|| {
+        DataplaneError::Other(format!(
+            "peer-sync port {ifindex} is not a member of a cached bridge"
+        ))
+    })?;
+    let mut read = GuardRead::local_port(bridge_ifindex, ifindex, mac, guard_scope(vlan));
+    if add {
+        // A VXLAN self leg has no bridge-master key when its master leg
+        // is absent. It still vetoes a competing local peer-sync add.
+        match unique_fdb_vxlan_target_for_vni(cache, vni) {
+            Ok(target) => read.self_leg = Some((target.ifindex, vni)),
+            Err(DataplaneError::LinkNotFound { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let current = load_guard_dump(fdb_request, cache, read).await?;
     if add {
         if owns(&current) {
             return Ok(());
@@ -801,11 +1127,17 @@ pub(crate) async fn apply_peer_sync_op(
         if current.local.keys().any(affected) || current.unicast.keys().any(affected) {
             return Err(DataplaneError::LocalMacConflict { vni, mac });
         }
-        // Linux's ExtLearned path ignores EXCL; the fresh dump above is the
+        // Linux's ExtLearned path ignores EXCL; the fresh read above is the
         // available ownership check, not an atomic compare-and-insert.
         let msg = build_peer_sync_fdb_message(ifindex, mac, vlan);
         fdb_request.write_neighbour(FdbWrite::Add, msg).await?;
-        let verified = dump_fdb(fdb_request, cache).await.map_err(|err| {
+        let verified = load_guard_dump(
+            fdb_request,
+            cache,
+            GuardRead::local_port(bridge_ifindex, ifindex, mac, guard_scope(vlan)),
+        )
+        .await
+        .map_err(|err| {
             DataplaneError::Unconfirmed(format!(
                 "peer-sync add acknowledged but not verified: {err}"
             ))
@@ -910,7 +1242,7 @@ pub(crate) async fn apply_op(
     match op {
         DataplaneOp::AddRemoteFdb { dst, vlan, .. }
         | DataplaneOp::UpdateRemoteFdb { dst, vlan, .. } => {
-            guard_foreign_fdb_fresh(fdb_request, cache, vni, mac, *vlan).await?;
+            guard_foreign_fdb(fdb_request, cache, &target, vni, mac, *vlan).await?;
             // Single message matching what iproute2 sends for
             // `bridge fdb add MAC dev vxlanX master dst R self
             // extern_learn` (verified via strace on FRR's exact wire
@@ -923,7 +1255,7 @@ pub(crate) async fn apply_op(
             fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
         DataplaneOp::RemoveRemoteFdb { vlan, .. } => {
-            guard_foreign_fdb_fresh(fdb_request, cache, vni, mac, *vlan).await?;
+            guard_foreign_fdb(fdb_request, cache, &target, vni, mac, *vlan).await?;
             let msg = build_remove_fdb_message(target.ifindex, mac, *vlan, target.source_vni);
             fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
@@ -971,9 +1303,10 @@ pub(crate) async fn apply_op(
 ///
 /// [`apply_op`] programs both legs from one message; this path only ever
 /// writes or removes the encap leg, for a pair whose bridge-master row
-/// survives with unproven ownership. Every mode starts from a fresh
-/// [`dump_fdb`] and the exact `(VNI, VLAN, MAC)` row on the replaceable
-/// request socket; [`plan_self_leg`] holds the guard.
+/// survives with unproven ownership. Every mode reads the exact
+/// `(VNI, VLAN, MAC)` row from the kernel on the replaceable request
+/// socket; a withdrawal also reads every bridge key the target port can
+/// re-key the leg to. [`plan_self_leg`] holds the guard.
 pub(crate) async fn apply_remote_self(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
@@ -986,7 +1319,19 @@ pub(crate) async fn apply_remote_self(
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     fdb_request.confirm_target(target, vni).await?;
     // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
-    let current = dump_fdb(fdb_request, cache).await?;
+    // A withdrawal additionally checks every VLAN the leg could have been
+    // re-keyed to; a create/replace only needs its own key.
+    let scope = if desired.is_none() {
+        GuardScope::PortVlans
+    } else {
+        guard_scope(vlan)
+    };
+    let current = load_guard_dump(
+        fdb_request,
+        cache,
+        GuardRead::pair(&target, vni, mac, scope),
+    )
+    .await?;
     let observed = current.unicast.get(&(vni, vlan, mac));
     match plan_self_leg(vni, mac, observed, expected, desired)? {
         SelfLegAction::Done => {
@@ -1088,8 +1433,9 @@ fn build_remove_fdb_message(
     msg
 }
 
-/// Reap one adopted row only when a fresh dump still shows its adopted shape.
-/// Not atomic: a concurrent writer can still win between dump and delete.
+/// Reap one adopted row only when a fresh read still shows its adopted
+/// shape. Not atomic: a concurrent writer can still win between the read
+/// and the delete.
 pub(crate) async fn reap_remote_fdb(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
@@ -1102,7 +1448,12 @@ pub(crate) async fn reap_remote_fdb(
     use crate::dataplane::ReapOutcome;
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     fdb_request.confirm_target(target, vni).await?;
-    let dump = dump_fdb(fdb_request, cache).await?;
+    let dump = load_guard_dump(
+        fdb_request,
+        cache,
+        GuardRead::pair(&target, vni, mac, guard_scope(vlan)),
+    )
+    .await?;
     let Some(row) = dump
         .unicast
         .get(&(vni, vlan, mac))
@@ -1309,6 +1660,45 @@ mod tests {
 
     fn ipa(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn unsupported_guard_reads_still_veto_foreign_rows_from_the_full_dump() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let mut cache = LinkCache::default();
+        cache.vxlan_ifindex_to_vni.insert(11, vni.as_u32());
+        let mut foreign = build_remote_fdb_message(11, mac, ipa("10.0.0.2"), None, None);
+        foreign.header.flags = NeighbourFlags::Own;
+        foreign
+            .attributes
+            .retain(|attr| !matches!(attr, NeighbourAttribute::Protocol(_)));
+        let nack = |errno| Err(DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
+        for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+            let dump = guard_or_legacy_dump(nack(errno), async {
+                let mut rows = DumpRows::new(&cache);
+                rows.absorb(&foreign);
+                Ok(rows.finish())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                check_foreign(&dump, vni, mac, None),
+                Err(DataplaneError::LocalMacConflict { .. })
+            ));
+        }
+        for errno in [libc::ENOENT, libc::ENODEV, libc::EPERM, libc::EINTR] {
+            let err = guard_or_legacy_dump(nack(errno), async {
+                panic!("unexpected fallback for errno {errno}");
+            })
+            .await
+            .unwrap_err();
+            assert!(matches!(err, DataplaneError::Io(e) if e.raw_os_error() == Some(errno)));
+        }
+        let err = guard_or_legacy_dump(nack(libc::EOPNOTSUPP), async { nack(libc::EIO) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataplaneError::Io(e) if e.raw_os_error() == Some(libc::EIO)));
     }
 
     #[test]
@@ -2301,5 +2691,66 @@ mod tests {
         let dp_err = errno_to_dataplane_error(libc::ENOSPC, "No space left on device");
         assert!(matches!(dp_err, DataplaneError::Other(_)));
         assert_eq!(dp_err.class(), FailureClass::Transient);
+    }
+
+    fn has_attr(msg: &NeighbourMessage, want: &NeighbourAttribute) -> bool {
+        msg.attributes.contains(want)
+    }
+
+    #[test]
+    fn bridge_key_lookup_names_the_bridge_or_port_and_never_a_vlan_zero() {
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let bridge = bridge_lookup_message(GuardRoot::Bridge(10), mac, Some(7));
+        assert_eq!(bridge.header.family, AddressFamily::Bridge);
+        assert_eq!(bridge.header.ifindex, 0);
+        assert_eq!(bridge.header.flags, NeighbourFlags::empty());
+        assert!(has_attr(&bridge, &NeighbourAttribute::Controller(10)));
+        assert!(has_attr(&bridge, &NeighbourAttribute::Vlan(7)));
+        assert!(has_attr(
+            &bridge,
+            &NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec())
+        ));
+
+        // The native key is expressed by omitting NDA_VLAN; the kernel
+        // rejects an explicit VLAN 0 (`fdb_vid_parse`).
+        let native = bridge_lookup_message(GuardRoot::Bridge(10), mac, None);
+        assert!(
+            !native
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr, NeighbourAttribute::Vlan(_)))
+        );
+
+        let port = bridge_lookup_message(GuardRoot::Port(11), mac, Some(7));
+        assert_eq!(port.header.ifindex, 11);
+        assert_eq!(port.header.flags, NeighbourFlags::Controller);
+        assert!(
+            !port
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr, NeighbourAttribute::Controller(_)))
+        );
+    }
+
+    #[test]
+    fn self_lookup_is_vni_scoped_and_self_only() {
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let msg = self_lookup_message(11, mac, vni);
+        assert_eq!(msg.header.family, AddressFamily::Bridge);
+        assert_eq!(msg.header.ifindex, 11);
+        assert_eq!(msg.header.flags, NeighbourFlags::Own);
+        assert!(has_attr(&msg, &NeighbourAttribute::Vni(100)));
+        assert!(
+            !msg.attributes
+                .iter()
+                .any(|attr| matches!(attr, NeighbourAttribute::Controller(_)))
+        );
+    }
+
+    #[test]
+    fn guard_scope_reads_port_vlans_only_for_an_unscoped_write() {
+        assert!(matches!(guard_scope(Some(10)), GuardScope::Exact(Some(10))));
+        assert!(matches!(guard_scope(None), GuardScope::PortVlans));
     }
 }

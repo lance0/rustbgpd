@@ -210,7 +210,7 @@ async fn svd_topology_is_ready_and_programs_vni_scoped_fdb_rows_inner() {
         .await
         .expect("netlink connect inside netns");
     let table = table_with_svd_instances();
-    let probes = dp.probe(&table).await;
+    let probes = dp.probe(&table).await.expect("probe");
     for raw_vni in [100, 200] {
         match probes.get(vni(raw_vni)) {
             Some(InstanceProbe::Ready) => {}
@@ -739,7 +739,7 @@ async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner() {
         .await
         .expect("netlink connect inside netns");
     let table = table_with_svd_instances();
-    let probes = dp.probe(&table).await;
+    let probes = dp.probe(&table).await.expect("probe");
     assert!(
         matches!(probes.get(vni(100)), Some(InstanceProbe::Ready)),
         "SVD VNI 100 must be Ready: {probes:?}"

@@ -1370,6 +1370,167 @@ async fn not_ready_instance_emits_status_no_ops() {
     h.shutdown().await;
 }
 
+// LAN-3831: an unreadable kernel probe is not evidence that an
+// instance disappeared. Existing owned rows must survive the skipped
+// pass, nothing may be planned from the missing evidence, and the
+// report keeps the last accepted verdict instead of flapping
+// readiness (which would also withdraw the SVI MAC upstream).
+#[tokio::test(start_paused = true)]
+async fn probe_failure_never_drains_owned_rows() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let first = wait_for_generation(&mut h, 1).await;
+    assert_eq!(
+        first.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::Ready
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    let applies = h.handle.apply_count();
+
+    // The intent now withdraws the MAC. Only an instance observed
+    // NotReady (or no longer desired) may drain it; this pass cannot
+    // observe the kernel at all.
+    h.handle.inject_probe_dump_failure();
+    h.intent_tx
+        .send(intent(2, inst, RemoteMacTable::new()))
+        .unwrap();
+    let skipped = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        skipped.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::Ready,
+        "a probe failure flapped a previously Ready instance"
+    );
+    assert!(skipped.applied.is_empty());
+    assert!(skipped.failed.is_empty());
+    assert_eq!(
+        h.handle.apply_count(),
+        applies,
+        "a probe failure planned or applied kernel ops"
+    );
+    assert!(
+        h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "a probe failure drained an owned row"
+    );
+
+    // The next readable pass converges normally.
+    h.intent_tx
+        .send(intent(
+            3,
+            one_instance_table(instance(100, Some("br100"), "10.0.0.1")),
+            RemoteMacTable::new(),
+        ))
+        .unwrap();
+    let drained = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        drained.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::Ready
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "readable pass after the probe failure must still withdraw"
+    );
+    h.shutdown().await;
+}
+
+// A cached verdict describes the definition it was probed against.
+// Removing an instance and re-adding an identical one while the kernel
+// is unreadable must not resurrect its previous Ready.
+#[tokio::test(start_paused = true)]
+async fn failed_probe_does_not_resurrect_verdict_after_remove_readd() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    h.handle.inject_probe_dump_failure();
+    h.handle.inject_probe_dump_failure();
+    h.intent_tx
+        .send(intent(2, EvpnInstanceTable::new(), RemoteMacTable::new()))
+        .unwrap();
+    let removed = wait_for_generation(&mut h, 2).await;
+    assert!(
+        removed.instance_status.is_empty(),
+        "the removed instance must not be reported"
+    );
+
+    h.intent_tx
+        .send(intent(3, inst, RemoteMacTable::new()))
+        .unwrap();
+    let readded = wait_for_generation(&mut h, 3).await;
+    assert_eq!(readded.instance_status.len(), 1);
+    assert_eq!(
+        readded.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::NotReady,
+        "remove/re-add during an unreadable period resurrected Ready"
+    );
+    assert!(
+        readded.instance_status[0]
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("not yet probed")),
+        "re-added instance must report that it was never probed: {:?}",
+        readded.instance_status[0].message
+    );
+    assert!(
+        h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "an unreadable pass must not drain the owned row"
+    );
+    h.shutdown().await;
+}
+
+// Negative control for LAN-3831: a real NotReady verdict — the kernel
+// reported a topology that no longer matches — must still drain.
+#[tokio::test(start_paused = true)]
+async fn observed_not_ready_still_drains_owned_rows() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx.send(intent(1, inst, macs.build())).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "bridge br100 not found".into(),
+        },
+    );
+    h.intent_tx
+        .send(intent(
+            2,
+            one_instance_table(instance(100, Some("br100"), "10.0.0.1")),
+            RemoteMacTable::new(),
+        ))
+        .unwrap();
+    let drained = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        drained.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::NotReady
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "an observed NotReady must still drain its owned row"
+    );
+    h.shutdown().await;
+}
+
 // 8. Permanent suppression is per-op-fingerprint. Generation churn
 //    on the same op shape MUST NOT clear suppression — only when the
 //    op shape itself changes (mobility move, add↔remove transition)
@@ -4191,6 +4352,76 @@ async fn failed_l3_guard_dump_defers_due_retry_without_busy_loop() {
         "failed L3 ownership guard left a past-due retry that re-ran the pass without time passing"
     );
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn l3_single_to_all_active_keeps_router_mac_group_row() {
+    let mut h = spawn_l3_harness();
+    let vrfs = l3_ip_vrfs();
+    let single = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(1, vrfs, single)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+
+    send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
+    assert!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .is_some(),
+        "the Router-MAC row must reference the all-active group after replacing its scalar destination"
+    );
+
+    // A stale scalar receipt would suppress the reinstall at the same destination.
+    let vrfs = l3_ip_vrfs();
+    let single = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(3, vrfs, single)).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        None
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_group_install_waits_for_refused_scalar_delete() {
+    let mut h = spawn_l3_harness();
+    let vrfs = l3_ip_vrfs();
+    let single = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(1, vrfs, single)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveL3VxlanFdb {
+            vrf_id: l3_vrf_id(),
+            l3vxlan_ifindex: L3_IFINDEX,
+            router_mac: l3_router_mac(),
+        }));
+    send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
+    assert!(
+        h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+    );
+    assert!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .is_none()
+    );
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "a held delete cannot admit the group"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    send_l3_all_active(&mut h, 3, &["10.0.0.2", "10.0.0.3"]).await;
+    assert!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .is_some()
+    );
+    assert!(h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()));
     h.shutdown().await;
 }
 

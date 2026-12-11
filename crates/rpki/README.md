@@ -30,9 +30,8 @@ newer. Release-by-release crate changes are recorded in the
   `DEFAULT_MAX_CACHE_RECORDS` (4000000) and `DEFAULT_MAX_TOTAL_RECORDS`
   (10000000). A transaction that would exceed a cap is refused while it is
   decoded, with `RtrError::RecordLimit`. The cache's last accepted data is
-  kept, and the next query is a Reset Query. With the cache inventory
-  attached, data queued for or held by `VrpManager` stays charged until the
-  manager replaces or removes it.
+  kept, and the next query is a Reset Query. Data queued for or held by
+  `VrpManager` stays charged until the manager replaces or removes it.
   Starting with `0.3.1`, `RtrClient::new` bounds the configured timers to RFC
   8210 §6 and logs a warning when it changes one: a zero `refresh_interval` or
   `retry_interval` becomes 1 second, a zero `expire_interval` or
@@ -47,10 +46,12 @@ newer. Release-by-release crate changes are recorded in the
 - **ASPA path verification** — a synchronous `AspaTable` plus role-aware path
   verification.
 - **Multi-cache merge** — a `VrpManager` that merges retained contributions
-  from multiple RTR caches and publishes immutable VRP and ASPA snapshots. An
-  optional `CacheInventoryAttachment` supplies distinct enhanced-update and
-  bounded query handles without changing the legacy constructors or
-  `VrpUpdate` contract.
+  from multiple RTR caches and publishes immutable VRP and ASPA snapshots. A
+  `CacheInventoryAttachment` connects them: `VrpManager::new` takes the
+  attachment, each `RtrClient::new` takes a clone of its update handle, and
+  its bounded query handle reads the per-cache inventory. This is the only
+  update path; the plain `VrpUpdate` channel of earlier releases is gone (see
+  the [changelog](CHANGELOG.md) for the migration).
 
 The standalone crate does not select BGP best paths or evaluate rustbgpd policy
 statements. In the daemon, `rustbgpd-rib` consumes these validation results in
@@ -139,8 +140,9 @@ The crate-root facade exports the primary application surface:
 - `RtrClient`, `RtrClientConfig`, `VrpUpdate`, `RTR_EXPIRE_MAX_SECS`,
   `RecordBudget`, `DEFAULT_MAX_CACHE_RECORDS`, and `DEFAULT_MAX_TOTAL_RECORDS`
 - `CacheInventoryAttachment`, `CacheUpdateHandle`, `CacheQueryHandle`,
-  `CacheList`, `CacheState`, `AcceptedCacheState`, and `CacheQueryError` for
-  atomic accepted-epoch inventory when the optional attachment is used
+  `CacheList`, `CacheState`, `AcceptedCacheState`, and `CacheQueryError`,
+  which connect `RtrClient`s to a `VrpManager` and serve its atomic
+  accepted-epoch inventory
 - `VrpManager`, `RpkiTableUpdate`, and `AspaTableUpdate`
 
 The public modules are also part of the public API. They expose the advanced
@@ -173,7 +175,7 @@ Starting with `0.3.0`, these public enums have explicit evolution contracts:
 | `rtr_codec::RtrEncodeError` | `#[non_exhaustive]` | Encoding diagnostics can grow. |
 | `rtr_client::RtrError` | `#[non_exhaustive]` | Client failure diagnostics can grow. |
 | `aspa::ProviderAuth` | Exhaustive | A lookup finds a provider, finds a non-provider, or lacks an attestation. |
-| `VrpUpdate` | Exhaustive | The legacy full-table, incremental-update, and server-down contract stays closed. |
+| `VrpUpdate` | Exhaustive | A cache's change is a full table, a serial delta, or the removal of its data. No constructor or channel takes it. |
 
 The four attributes are on enums, not their variants. Existing unit, tuple,
 and struct variants remain directly constructible, with the same field access.
@@ -203,8 +205,7 @@ irrefutable destructuring of the single `RtrEncodeError` variant. The change is
 part of the `0.3.0` compatibility boundary. Future variants of these four enums
 can be added in a `0.3.x` patch release; changing existing variant fields still
 requires a breaking release. Adding variants to `ProviderAuth` or `VrpUpdate`
-also remains a breaking change. The optional cache-inventory attachment does
-not change the legacy `VrpUpdate` contract.
+also remains a breaking change.
 
 ## License
 

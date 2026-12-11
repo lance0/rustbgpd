@@ -304,7 +304,8 @@ assert_eq!(table.validate(&route, 64_496), RpkiValidation::Valid);
 ```
 
 `RtrClient` and `VrpManager` are the asynchronous layer. They require a Tokio
-runtime and channels supplied by the application; RTR transport is plain TCP,
+runtime and are connected through a `CacheInventoryAttachment`, whose update
+handle each `RtrClient::new` takes; RTR transport is plain TCP,
 not TLS or SSH. The crate README carries the complete runtime, protocol, and
 public-module boundary.
 

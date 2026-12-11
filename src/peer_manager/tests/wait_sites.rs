@@ -2165,6 +2165,7 @@ async fn run(row: &WaitSite) {
             blocked.transport_config.dampening_admission = Some(admission);
             blocked.pending_inbound = Some(PendingInbound {
                 recovery_reset: None,
+                restart_reconnect: false,
                 handle: candidate,
                 session_id: 99,
             });
@@ -2775,9 +2776,10 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         PREDATES_SESSION_INVENTORY,
     ),
+    // Three alternative conditional retirements; one runs per call.
     (
         "inbound.rs::retire_primary_for_promotion",
-        2,
+        3,
         PREDATES_SESSION_INVENTORY,
     ),
     (

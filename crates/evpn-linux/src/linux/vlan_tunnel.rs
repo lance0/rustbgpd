@@ -204,10 +204,7 @@ fn parse_dump_datagram(
             NLMSG_DONE | NLMSG_ERROR => {
                 let errno = read_u32(body, 0).map_or(0, u32::cast_signed);
                 if errno != 0 {
-                    return Err(DataplaneError::Other(format!(
-                        "bridge VLAN db read: kernel errno {}",
-                        -errno
-                    )));
+                    return Err(std::io::Error::from_raw_os_error(errno.saturating_neg()).into());
                 }
                 if kind == NLMSG_DONE {
                     return Ok(true);
@@ -348,7 +345,7 @@ mod tests {
         let mut buf = vlan_message(3, 42, &[entry(10, None, Some(100))]);
         buf.extend(message(NLMSG_DONE, 3, &(-16i32).to_ne_bytes()));
         let err = parse_dump_datagram(&buf, 3, 42, &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("errno 16"), "{err}");
+        assert!(matches!(&err, DataplaneError::Io(e) if e.raw_os_error() == Some(libc::EBUSY)));
         assert_eq!(err.class(), crate::error::FailureClass::Transient);
     }
 
@@ -369,6 +366,6 @@ mod tests {
         body.extend_from_slice(&[0; 16]);
         let err = parse_dump_datagram(&message(NLMSG_ERROR, 3, &body), 3, 42, &mut Vec::new())
             .unwrap_err();
-        assert!(err.to_string().contains("errno 22"), "{err}");
+        assert!(matches!(err, DataplaneError::Io(e) if e.raw_os_error() == Some(libc::EINVAL)));
     }
 }

@@ -23,6 +23,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   attribute or the BGP-LS Attribute, used to be propagated with them. The
   class bits, the Partial rule and the Extended Length form are unchanged,
   and no public item or signature changes.
+- **Breaking:** remove the IPv4-only wrappers
+  `flowspec::decode_vpn_flowspec_nlri` and
+  `flowspec::try_encode_vpn_flowspec_nlri`. Migrate by calling
+  `decode_vpn_flowspec_nlri_for_afi(buf, Afi::Ipv4)` and
+  `try_encode_vpn_flowspec_nlri_for_afi(rules, buf, Afi::Ipv4)`.
 
 ## 0.28.0 - 2026-11-08
 

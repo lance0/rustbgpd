@@ -108,6 +108,36 @@ impl DataplaneError {
     }
 }
 
+/// Failure of a topology probe as a whole.
+///
+/// This is deliberately distinct from an
+/// [`InstanceProbe::NotReady`](crate::snapshot::InstanceProbe::NotReady)
+/// verdict for a topology the kernel reported and that does not match
+/// the configuration. A `NotReady` verdict is evidence that an instance
+/// is absent; a probe error is the absence of evidence. The reconcile
+/// actor must treat every instance's readiness as unknown when it
+/// receives one: it plans no
+/// writes, withdraws nothing it owns, and keeps the last accepted verdicts
+/// visible for reporting.
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    /// The primary kernel link inventory dump failed. No per-instance
+    /// verdict exists.
+    #[error("kernel link inventory dump failed: {0}")]
+    LinkInventory(#[source] DataplaneError),
+
+    /// The optional `AF_BRIDGE` VLAN/tunnel extension dump failed while a
+    /// bound VLAN-aware (ADR-0089) or SVD instance's readiness depends on
+    /// it. Legacy (non-VLAN-aware) instances never read those rows.
+    #[error(
+        "bridge VLAN/tunnel inventory dump failed while a VLAN-aware instance requires it: {reason}"
+    )]
+    VlanInventory {
+        /// Underlying netlink error message from the extension dump.
+        reason: String,
+    },
+}
+
 /// How the actor should react to a [`DataplaneError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {

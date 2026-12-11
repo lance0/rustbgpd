@@ -67,6 +67,7 @@ async fn link_change_also_reaches_a_pending_inbound_collision_candidate() {
     let (candidate, mut candidate_rx) = recording_handle();
     mgr.peers.get_mut(&key(peer)).unwrap().pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: candidate,
         session_id: 99,
     });
@@ -164,6 +165,7 @@ async fn a_pending_check_is_dropped_after_a_hot_applied_opt_out() {
     let (candidate, mut candidate_rx) = full_handle();
     mgr.peers.get_mut(&key(peer)).unwrap().pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: candidate,
         session_id: 99,
     });

@@ -1183,6 +1183,8 @@ async fn rib_park_answers_a_kept_conditional_retirement_by_state() {
         |reply, ticket| PeerCommand::ShutdownUnlessEstablished { reply, ticket },
         |reply, ticket| PeerCommand::ShutdownUnlessConnected { reply, ticket },
         |reply, ticket| PeerCommand::CollisionDumpUnlessEstablished { reply, ticket },
+        // Kept by state too: the fixture negotiated no graceful restart.
+        |reply, ticket| PeerCommand::CloseForGracefulRestart { reply, ticket },
     ] {
         let (reply, response) = oneshot::channel();
         assert_eq!(
@@ -1212,6 +1214,8 @@ async fn rib_park_withdrawn_conditional_retirement_stays_a_no_op() {
         |reply, ticket| PeerCommand::ShutdownUnlessEstablished { reply, ticket },
         |reply, ticket| PeerCommand::ShutdownUnlessConnected { reply, ticket },
         |reply, ticket| PeerCommand::CollisionDumpUnlessEstablished { reply, ticket },
+        // Kept by state too: the fixture negotiated no graceful restart.
+        |reply, ticket| PeerCommand::CloseForGracefulRestart { reply, ticket },
     ] {
         let ticket = crate::handle::CommandTicket::default();
         assert!(ticket.claim(), "the caller already withdrew the command");
@@ -1228,6 +1232,92 @@ async fn rib_park_withdrawn_conditional_retirement_stays_a_no_op() {
         assert!(!session.stop_requested);
         assert_eq!(session.rib_backlog.len(), 1);
     }
+}
+
+/// Negotiate graceful restart for IPv4 unicast on an Established session,
+/// with the local helper on.
+fn negotiate_graceful_restart(session: &mut PeerSession) {
+    session.config.peer.graceful_restart = true;
+    let mut negotiated = (*session.negotiated.clone().unwrap()).clone();
+    negotiated.peer_gr_capable = true;
+    negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        forwarding_preserved: false,
+    }];
+    session.negotiated = Some(Arc::new(negotiated));
+}
+
+/// Unlike the other conditional retirements, the graceful-restart close
+/// acts on an Established session. While its input waits for RIB admission
+/// it is refused before it acts: the connection stays and no session end
+/// is queued behind the held input.
+/// Mutation-red: without the refusal, the close runs and queues
+/// `PeerGracefulRestart` behind the held UPDATE.
+#[tokio::test]
+async fn rib_park_refuses_an_established_graceful_restart_close() {
+    let RibPark {
+        mut session,
+        commands: _commands,
+        rib_rx,
+        server: _server,
+        fillers,
+        ..
+    } = rib_park().await;
+    park_with_buffered(&mut session, &[]).await;
+    negotiate_graceful_restart(&mut session);
+    let (reply, response) = oneshot::channel();
+    assert_eq!(
+        session
+            .handle_command(PeerCommand::CloseForGracefulRestart {
+                reply,
+                ticket: crate::handle::CommandTicket::default(),
+            })
+            .await,
+        ControlFlow::Continue(())
+    );
+    let result = response.await.unwrap();
+    assert!(
+        matches!(result, Err(PeerCommandError::CommandFailed(_))),
+        "held RIB work requires an explicit refusal: {result:?}"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    assert!(session.read_half.is_some(), "the connection is kept");
+    assert!(!session.stop_requested);
+    assert_eq!(session.rib_backlog.len(), 1, "no session end is queued");
+    assert_eq!(rib_rx.len(), fillers, "nothing reached the RIB channel");
+}
+
+/// The close decides on the session's own state in its turn: a session no
+/// longer Established is kept, even with graceful-restart state still set.
+/// Mutation-red: without the Established check the close runs on the idle
+/// session and answers `Ok(true)`.
+#[tokio::test]
+async fn graceful_restart_close_keeps_a_session_that_is_not_established() {
+    let (mut session, _commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    negotiate_graceful_restart(&mut session);
+    let negotiated = session.negotiated.clone();
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    // The predicate's other inputs still say graceful restart.
+    session.negotiated = negotiated;
+    let (reply, response) = oneshot::channel();
+    assert_eq!(
+        session
+            .handle_command(PeerCommand::CloseForGracefulRestart {
+                reply,
+                ticket: crate::handle::CommandTicket::default(),
+            })
+            .await,
+        ControlFlow::Continue(())
+    );
+    assert_eq!(response.await.unwrap(), Ok(false));
+    assert_eq!(session.fsm.state(), SessionState::Idle);
 }
 
 #[expect(

@@ -636,6 +636,7 @@ async fn primary_max_prefix_breach_drains_pending_collision_candidate() {
     let candidate = Arc::new(FakePeerCounters::default());
     mgr.peers.get_mut(&key(addr)).unwrap().pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: fake_peer_handle(addr, SessionState::OpenConfirm, None, candidate.clone()),
         session_id: 2,
     });
@@ -684,6 +685,7 @@ async fn peer_presence_retained_max_prefix_emits_no_removed() {
     managed.is_dynamic = true;
     managed.pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: fake_peer_handle(addr, SessionState::OpenConfirm, None, candidate.clone()),
         session_id: 2,
     });
@@ -749,6 +751,7 @@ async fn pending_candidate_max_prefix_breach_stops_primary_and_drains_candidate(
     let candidate = Arc::new(FakePeerCounters::default());
     mgr.peers.get_mut(&key(addr)).unwrap().pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: fake_peer_handle(addr, SessionState::OpenConfirm, None, candidate.clone()),
         session_id: 2,
     });
@@ -919,6 +922,7 @@ async fn local_wins_collision_preserves_candidate_terminal_breach() {
             peer_addr: addr,
             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
             peer_asn: 65002,
+            graceful_restart: false,
         })
         .unwrap();
 
@@ -977,6 +981,7 @@ async fn remote_wins_collision_preserves_old_primary_terminal_breach() {
             peer_addr: addr,
             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
             peer_asn: 65002,
+            graceful_restart: false,
         })
         .unwrap();
 
@@ -1143,6 +1148,7 @@ async fn pending_breach_rebuilds_unstoppable_primary_for_explicit_recovery() {
         .unwrap()
         .pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: fake_peer_handle(
             addr.addr(),
             SessionState::OpenConfirm,

@@ -212,6 +212,7 @@ async fn notification_round_fixture(held: usize, pending: bool) -> NotificationR
         let peer = key("127.0.0.11".parse().unwrap());
         mgr.peers.get_mut(&peer).unwrap().pending_inbound = Some(PendingInbound {
             recovery_reset: None,
+            restart_reconnect: false,
             handle,
             session_id: 99,
         });
@@ -428,6 +429,7 @@ async fn queued_primary_breach_remains_visible_during_candidate_open_resolution(
             peer_addr: address,
             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
             peer_asn: 65002,
+            graceful_restart: false,
         },
         round_breach(primary_id, address),
         SessionNotification::BackToIdle {
@@ -463,6 +465,7 @@ async fn queued_candidate_idle_prevents_its_promotion_during_open_resolution() {
             peer_addr: address,
             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
             peer_asn: 65002,
+            graceful_restart: false,
         })
         .unwrap();
     mgr.session_notify_tx

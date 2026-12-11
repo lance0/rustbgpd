@@ -1192,6 +1192,7 @@ impl PeerManager {
                 peer_addr,
                 remote_router_id,
                 peer_asn,
+                graceful_restart,
             } => {
                 let Some(peer_key) = self.peer_key_for_session(session_id) else {
                     debug!(peer = %peer_addr, session_id, ?role, "ignoring notification for unknown peer session");
@@ -1219,19 +1220,31 @@ impl PeerManager {
                             peer_addr,
                             remote_router_id,
                             peer_asn,
+                            graceful_restart,
                         })
                         .is_none()
                 {
                     return;
                 }
                 self.learn_dynamic_remote_asn(&peer_key, peer_asn);
-                if self
+                if let Some(pending) = self
                     .peers
                     .get(&peer_key)
-                    .is_some_and(|m| m.pending_inbound.is_some())
+                    .and_then(|m| m.pending_inbound.as_ref())
                 {
+                    // Only the OPEN of a candidate accepted while the
+                    // primary was an Established Graceful Restart session
+                    // can end that session (RFC 4724 §4.2, §5).
+                    let graceful_restart = graceful_restart
+                        && pending.restart_reconnect
+                        && pending.session_id == session_id;
                     super::boxed(|| {
-                        self.resolve_collision(peer_key.clone(), remote_router_id, peer_asn)
+                        self.resolve_collision(
+                            peer_key.clone(),
+                            remote_router_id,
+                            peer_asn,
+                            graceful_restart,
+                        )
                     })
                     .await;
                 }

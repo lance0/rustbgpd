@@ -753,6 +753,7 @@ pub(super) mod tests {
             vxlan_ports_requiring_vlan_attribution: HashSet::new(),
             bridge_ports_by_name: HashMap::new(),
             master_slaves_by_name: HashMap::new(),
+            vlan_inventory_error: None,
         }
     }
 

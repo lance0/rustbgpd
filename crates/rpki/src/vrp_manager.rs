@@ -1,7 +1,7 @@
 //! VRP + ASPA manager — merges tables from multiple RTR cache servers.
 //!
-//! Runs as a single tokio task. Receives [`VrpUpdate`] messages from RTR
-//! clients and maintains merged, deduplicated [`VrpTable`] and [`AspaTable`]
+//! Runs as a single tokio task. Receives cache updates from RTR clients
+//! through its [`CacheInventoryAttachment`] and maintains merged, deduplicated [`VrpTable`] and [`AspaTable`]
 //! snapshots. When either table changes, sends the updated snapshot to the
 //! RIB manager.
 
@@ -109,7 +109,7 @@ struct ServerVrpTable {
     /// when the table is replaced or removed.
     charge: Option<Reservation>,
     /// When the owning client's expire interval ends for this data, as its
-    /// last applied update reported it. `None` on the legacy update channel.
+    /// last applied update reported it.
     expires_at: Option<TokioInstant>,
 }
 
@@ -226,9 +226,9 @@ impl std::panic::RefUnwindSafe for CacheInventoryAttachment {}
 
 /// Inventory state and receivers owned by one [`VrpManager`].
 ///
-/// Attach this to the manager before running it. Retain update senders for
-/// active clients; closing all update senders and the legacy update channel
-/// ends the actor. Query senders alone do not keep it running.
+/// Pass this to [`VrpManager::new`]. Retain update senders for active
+/// clients; closing all update senders ends the actor. Query senders alone
+/// do not keep it running.
 pub struct CacheInventoryAttachment {
     update_rx: mpsc::Receiver<EnhancedVrpUpdate>,
     query_rx: mpsc::Receiver<CacheQuery>,
@@ -258,8 +258,9 @@ struct AcceptedMetadata {
 impl CacheInventoryAttachment {
     /// Initialize rows for configured servers and return the attachment,
     /// update sender, and query sender. Rows start disconnected with no
-    /// accepted data. Pass the attachment to
-    /// [`VrpManager::with_cache_inventory`] and run that manager to serve queries.
+    /// accepted data. Pass the attachment to [`VrpManager::new`], the update
+    /// sender to each [`RtrClient::new`](crate::RtrClient::new), and run that
+    /// manager to serve queries.
     #[must_use]
     pub fn new(
         servers: impl IntoIterator<Item = SocketAddr>,
@@ -384,8 +385,6 @@ pub struct VrpManager {
     current_table: Option<Arc<VrpTable>>,
     /// Current distributed ASPA table; absent until the first accepted update.
     current_aspa_table: Option<Arc<AspaTable>>,
-    /// Receiver for updates from RTR clients.
-    update_rx: mpsc::Receiver<VrpUpdate>,
     /// Sender for VRP table snapshots to the RIB manager.
     rib_tx: mpsc::Sender<RpkiTableUpdate>,
     /// Sender for ASPA table snapshots to the RIB manager.
@@ -395,7 +394,9 @@ pub struct VrpManager {
     end_of_data_observer: Option<EndOfDataObserver>,
     fault_observer: Option<Box<dyn Fn() + Send + Sync>>,
     resync_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
-    cache_inventory: Option<CacheInventoryAttachment>,
+    /// Receivers for updates from RTR clients and inventory queries, and
+    /// the per-cache inventory state.
+    cache_inventory: CacheInventoryAttachment,
     test_precommit_panic_on: Option<std::sync::atomic::AtomicUsize>,
     /// Upcoming [`Self::injected_fault`] calls that panic.
     #[cfg(test)]
@@ -403,10 +404,13 @@ pub struct VrpManager {
 }
 
 impl VrpManager {
-    /// Create a new VRP manager (without ASPA support).
+    /// Create a new VRP manager (without ASPA support) that receives cache
+    /// updates and inventory queries through `cache_inventory`: pass the
+    /// update handle from [`CacheInventoryAttachment::new`] to RTR clients
+    /// and retain its query handle for inventory readers.
     #[must_use]
     pub fn new(
-        update_rx: mpsc::Receiver<VrpUpdate>,
+        cache_inventory: CacheInventoryAttachment,
         rib_tx: mpsc::Sender<RpkiTableUpdate>,
     ) -> Self {
         Self {
@@ -414,7 +418,6 @@ impl VrpManager {
             server_aspa_tables: HashMap::new(),
             current_table: None,
             current_aspa_table: None,
-            update_rx,
             rib_tx,
             aspa_rib_tx: None,
             readiness_observer: None,
@@ -422,22 +425,11 @@ impl VrpManager {
             end_of_data_observer: None,
             fault_observer: None,
             resync_observer: None,
-            cache_inventory: None,
+            cache_inventory,
             test_precommit_panic_on: None,
             #[cfg(test)]
             injected_faults: Arc::default(),
         }
-    }
-
-    /// Attach cache inventory receivers and state before [`Self::run`].
-    /// Pass the update handle from [`CacheInventoryAttachment::new`] to RTR
-    /// clients and retain its query handle for inventory readers. Without
-    /// this attachment, inventory updates and queries have no receiver in
-    /// the manager.
-    #[must_use]
-    pub fn with_cache_inventory(mut self, attachment: CacheInventoryAttachment) -> Self {
-        self.cache_inventory = Some(attachment);
-        self
     }
 
     /// Set the ASPA table update sender.
@@ -541,11 +533,7 @@ impl VrpManager {
     /// Report the cache's current accepted instant to the End-of-Data
     /// observer, from the same state [`Self::cache_list`] serves.
     fn notify_end_of_data(&self, server: SocketAddr) {
-        let Some(state) = self
-            .cache_inventory
-            .as_ref()
-            .and_then(|i| i.states.get(&server))
-        else {
+        let Some(state) = self.cache_inventory.states.get(&server) else {
             return;
         };
         let accepted_at = state.accepted.as_ref().map(|m| m.accepted_at);
@@ -566,11 +554,7 @@ impl VrpManager {
     }
 
     fn set_connected(&mut self, server: SocketAddr, connected: bool) {
-        let Some(state) = self
-            .cache_inventory
-            .as_mut()
-            .and_then(|i| i.states.get_mut(&server))
-        else {
+        let Some(state) = self.cache_inventory.states.get_mut(&server) else {
             return;
         };
         state.connected = connected;
@@ -581,8 +565,8 @@ impl VrpManager {
 
     /// Main event loop.
     ///
-    /// With a [`CacheInventoryAttachment`], a panic while handling one of
-    /// its messages does not end the manager. Every update is built before
+    /// A panic while handling one of the [`CacheInventoryAttachment`]'s
+    /// messages does not end the manager. Every update is built before
     /// any of it is installed, so the per-cache sets and the published
     /// tables are as they were before the message:
     ///
@@ -600,28 +584,13 @@ impl VrpManager {
     ///   notification; the update it reported is already installed.
     /// - A lost connectivity change or inventory query costs only itself.
     ///
-    /// Updates on the legacy channel are not covered: legacy senders have no
-    /// resync channel, even when other senders use an inventory attachment.
     /// A panic outside these per-message and read-only query boundaries ends
     /// the manager; there is no proved state checkpoint for a general restart.
     pub async fn run(mut self) {
-        let mut legacy_updates_open = true;
-        let mut enhanced_updates_open = self.cache_inventory.is_some();
-        loop {
-            if self.cache_inventory.is_none() {
-                let Some(update) = self.update_rx.recv().await else {
-                    break;
-                };
-                self.handle_update(update).await;
-                continue;
-            }
-            if !legacy_updates_open && !enhanced_updates_open {
-                break;
-            }
+        let mut updates_open = true;
+        while updates_open {
             let held_expiry = self.pending_expiry();
-            let Some(inventory) = self.cache_inventory.as_mut() else {
-                continue;
-            };
+            let inventory = &mut self.cache_inventory;
             tokio::select! {
                 biased;
                 // First, so held data leaves at its instant whatever else
@@ -641,13 +610,9 @@ impl VrpManager {
                     );
                     self.receive(EnhancedVrpUpdate::Expired { server }).await;
                 }
-                update = self.update_rx.recv(), if legacy_updates_open => match update {
-                    Some(update) => self.handle_update(update).await,
-                    None => legacy_updates_open = false,
-                },
-                update = inventory.update_rx.recv(), if enhanced_updates_open => match update {
+                update = inventory.update_rx.recv() => match update {
                     Some(update) => self.receive(update).await,
-                    None => enhanced_updates_open = false,
+                    None => updates_open = false,
                 },
                 query = inventory.query_rx.recv(), if inventory.query_open => match query {
                     Some(query) => {
@@ -670,7 +635,6 @@ impl VrpManager {
     /// The earliest expiry among the data held for resync-pending caches.
     fn pending_expiry(&self) -> Option<(TokioInstant, SocketAddr)> {
         self.cache_inventory
-            .as_ref()?
             .resync_pending
             .iter()
             .filter_map(|server| Some((self.server_tables.get(server)?.expires_at?, *server)))
@@ -745,9 +709,7 @@ impl VrpManager {
     /// Ask `server`'s client for a full table and hold what the cache last
     /// delivered until it arrives.
     fn request_resync(&mut self, server: SocketAddr) {
-        let Some(inventory) = self.cache_inventory.as_mut() else {
-            return;
-        };
+        let inventory = &mut self.cache_inventory;
         inventory.resync_pending.insert(server);
         inventory
             .resync_tx
@@ -761,11 +723,7 @@ impl VrpManager {
     async fn remove_cache(&mut self, server: SocketAddr) {
         // Staged first: a panic there leaves the inventory row untouched.
         let staged = self.stage(VrpUpdate::ServerDown { server }, None);
-        if let Some(state) = self
-            .cache_inventory
-            .as_mut()
-            .and_then(|i| i.states.get_mut(&server))
-        {
+        if let Some(state) = self.cache_inventory.states.get_mut(&server) {
             state.accepted = None;
         }
         self.distribute(staged).await;
@@ -780,12 +738,7 @@ impl VrpManager {
 
     fn cache_list(&self) -> CacheList {
         self.injected_fault();
-        let Some(inventory) = &self.cache_inventory else {
-            return CacheList {
-                rows: Vec::new(),
-                omitted: 0,
-            };
-        };
+        let inventory = &self.cache_inventory;
         let total = inventory.states.len();
         let rows = inventory
             .states
@@ -853,7 +806,7 @@ impl VrpManager {
                         entries,
                         aspa_records,
                     },
-                    Some(Accepted {
+                    Accepted {
                         charge,
                         expires_at,
                         metadata: AcceptedMetadata {
@@ -862,7 +815,7 @@ impl VrpManager {
                             serial: Some(serial),
                             accepted_at,
                         },
-                    }),
+                    },
                 )
                 .await;
                 self.notify_end_of_data(server);
@@ -880,11 +833,7 @@ impl VrpManager {
                 accepted_at,
                 expires_at,
             } => {
-                if self
-                    .cache_inventory
-                    .as_ref()
-                    .is_some_and(|i| i.resync_pending.contains(&server))
-                {
+                if self.cache_inventory.resync_pending.contains(&server) {
                     // An earlier update from this cache was lost, so this
                     // delta's base is not the set held here. Dropping it
                     // releases its charge; the full table that is on its
@@ -900,7 +849,7 @@ impl VrpManager {
                         aspa_announced,
                         aspa_withdrawn,
                     },
-                    Some(Accepted {
+                    Accepted {
                         charge,
                         expires_at,
                         metadata: AcceptedMetadata {
@@ -909,7 +858,7 @@ impl VrpManager {
                             serial: Some(serial),
                             accepted_at,
                         },
-                    }),
+                    },
                 )
                 .await;
                 self.notify_end_of_data(server);
@@ -917,16 +866,12 @@ impl VrpManager {
         }
     }
 
-    /// Apply one update in two steps: [`Self::stage`] builds everything that
-    /// can fail, then [`Self::commit`] installs it with plain inserts. A
+    /// Apply one data update in two steps: [`Self::stage`] builds everything
+    /// that can fail, then [`Self::commit`] installs it with plain inserts. A
     /// panic while staging leaves every per-cache set and both published
     /// tables exactly as they were before the update.
-    async fn handle_update(&mut self, update: VrpUpdate) {
-        self.handle_accepted_update(update, None).await;
-    }
-
-    async fn handle_accepted_update(&mut self, update: VrpUpdate, accepted: Option<Accepted>) {
-        let staged = self.stage(canonical_update(update), accepted);
+    async fn handle_accepted_update(&mut self, update: VrpUpdate, accepted: Accepted) {
+        let staged = self.stage(canonical_update(update), Some(accepted));
         let server = staged.server;
         let ready = staged.vrps.is_some();
         self.distribute(staged).await;
@@ -1167,37 +1112,29 @@ impl VrpManager {
                     table.charge = old.charge.take();
                     table.expires_at = old.expires_at;
                 }
-                let metadata = match accepted {
-                    Some(Accepted {
-                        mut charge,
-                        expires_at,
-                        metadata,
-                    }) => {
-                        // The delta's withdrawals are applied; only its
-                        // announcements stay charged with the table.
-                        charge.release_withdrawn();
-                        match &mut table.charge {
-                            Some(held) => held.absorb(charge),
-                            held => *held = Some(charge),
-                        }
-                        table.expires_at = Some(expires_at);
-                        metadata
+                // Every data update arrives with its acceptance; only a
+                // removal is staged without one.
+                if let Some(Accepted {
+                    mut charge,
+                    expires_at,
+                    metadata,
+                }) = accepted
+                {
+                    // The delta's withdrawals are applied; only its
+                    // announcements stay charged with the table.
+                    charge.release_withdrawn();
+                    match &mut table.charge {
+                        Some(held) => held.absorb(charge),
+                        held => *held = Some(charge),
                     }
-                    None => AcceptedMetadata {
-                        version: None,
-                        session_id: None,
-                        serial: None,
-                        accepted_at: Instant::now(),
-                    },
-                };
-                self.server_tables.insert(server, table);
-                if let Some(inventory) = self.cache_inventory.as_mut() {
-                    if let Some(state) = inventory.states.get_mut(&server) {
+                    table.expires_at = Some(expires_at);
+                    if let Some(state) = self.cache_inventory.states.get_mut(&server) {
                         state.accepted = Some(metadata);
                     }
-                    if !incremental && inventory.resync_pending.remove(&server) {
-                        resynchronized = Some(server);
-                    }
+                }
+                self.server_tables.insert(server, table);
+                if !incremental && self.cache_inventory.resync_pending.remove(&server) {
+                    resynchronized = Some(server);
                 }
             }
             None => {
@@ -1385,6 +1322,58 @@ mod tests {
         "10.0.0.2:3323".parse().unwrap()
     }
 
+    /// A manager whose cache inventory lists both test caches.
+    fn manager(rib_tx: mpsc::Sender<RpkiTableUpdate>) -> VrpManager {
+        let (attachment, _updates, _queries) =
+            CacheInventoryAttachment::new([server1(), server2()]);
+        VrpManager::new(attachment, rib_tx)
+    }
+
+    impl VrpManager {
+        /// Apply `update` as its cache's client would send it: a data update
+        /// as an accepted epoch, a removal as an expiry.
+        async fn apply(&mut self, update: VrpUpdate) {
+            let update = match update {
+                VrpUpdate::FullTable {
+                    server,
+                    entries,
+                    aspa_records,
+                } => EnhancedVrpUpdate::Full {
+                    server,
+                    entries,
+                    aspa_records,
+                    charge: test_charge(),
+                    version: 2,
+                    session_id: 7,
+                    serial: 1,
+                    accepted_at: Instant::now(),
+                    expires_at: far_expiry(),
+                },
+                VrpUpdate::IncrementalUpdate {
+                    server,
+                    announced,
+                    withdrawn,
+                    aspa_announced,
+                    aspa_withdrawn,
+                } => EnhancedVrpUpdate::Incremental {
+                    server,
+                    announced,
+                    withdrawn,
+                    aspa_announced,
+                    aspa_withdrawn,
+                    charge: test_charge(),
+                    version: 2,
+                    session_id: 7,
+                    serial: 1,
+                    accepted_at: Instant::now(),
+                    expires_at: far_expiry(),
+                },
+                VrpUpdate::ServerDown { server } => EnhancedVrpUpdate::Expired { server },
+            };
+            self.handle_enhanced_update(update).await;
+        }
+    }
+
     #[test]
     fn cache_query_error_has_stable_error_contract() {
         fn assert_error(error: &dyn std::error::Error) -> String {
@@ -1399,18 +1388,17 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_follows_completed_retained_contribution_lifecycle() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
         let observed = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&observed);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx)
+        let mut mgr = manager(rib_tx)
             .with_aspa_tx(aspa_tx)
             .with_readiness_observer(move |server, ready| {
                 sink.lock().unwrap().push((server, ready));
             });
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![],
@@ -1418,7 +1406,7 @@ mod tests {
         .await;
         assert_eq!(*observed.lock().unwrap(), [(server1(), true)]);
 
-        mgr.handle_update(VrpUpdate::IncrementalUpdate {
+        mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
             announced: vec![entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001)],
             withdrawn: vec![],
@@ -1430,8 +1418,7 @@ mod tests {
         let _ = aspa_rx.try_recv();
         assert_eq!(observed.lock().unwrap().last(), Some(&(server1(), true)));
 
-        mgr.handle_update(VrpUpdate::ServerDown { server: server1() })
-            .await;
+        mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
         assert!(!mgr.server_tables.contains_key(&server1()));
         assert!(!mgr.server_aspa_tables.contains_key(&server1()));
         assert_eq!(observed.lock().unwrap().last(), Some(&(server1(), false)));
@@ -1439,16 +1426,15 @@ mod tests {
 
     #[tokio::test]
     async fn full_table_from_single_server() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
 
         let entries = vec![
             entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001),
             entry(Ipv4Addr::new(192, 168, 0, 0), 16, 24, 65002),
         ];
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries,
             aspa_records: vec![],
@@ -1465,13 +1451,12 @@ mod tests {
 
     #[tokio::test]
     async fn merge_from_two_servers_deduplicates() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
 
         let shared = entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![shared.clone()],
             aspa_records: vec![],
@@ -1479,7 +1464,7 @@ mod tests {
         .await;
         let _ = rib_rx.try_recv(); // consume first update
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server2(),
             entries: vec![
                 shared, // duplicate
@@ -1499,14 +1484,13 @@ mod tests {
     /// both ways counts once.
     #[tokio::test]
     async fn host_bit_prefixes_share_the_canonical_identity() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
         let host_bits = entry(Ipv4Addr::new(10, 0, 0, 1), 8, 8, 65001);
         let canonical = entry(Ipv4Addr::new(10, 0, 0, 0), 8, 8, 65001);
         let other = entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 65002);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![host_bits.clone(), canonical.clone(), other.clone()],
             aspa_records: vec![],
@@ -1515,7 +1499,7 @@ mod tests {
         let update = rib_rx.try_recv().unwrap();
         assert_eq!(update.table.len(), 2, "one VRP sent two ways counted twice");
 
-        mgr.handle_update(VrpUpdate::IncrementalUpdate {
+        mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
             announced: vec![],
             withdrawn: vec![canonical],
@@ -1534,15 +1518,14 @@ mod tests {
 
     #[tokio::test]
     async fn incremental_update_adds_and_removes() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
 
         let e1 = entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001);
         let e2 = entry(Ipv4Addr::new(10, 1, 0, 0), 24, 24, 65002);
         let e3 = entry(Ipv4Addr::new(10, 2, 0, 0), 24, 24, 65003);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![e1.clone(), e2.clone()],
             aspa_records: vec![],
@@ -1550,7 +1533,7 @@ mod tests {
         .await;
         let _ = rib_rx.try_recv();
 
-        mgr.handle_update(VrpUpdate::IncrementalUpdate {
+        mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
             announced: vec![e3.clone()],
             withdrawn: vec![e1.clone()],
@@ -1569,11 +1552,10 @@ mod tests {
 
     #[tokio::test]
     async fn server_down_removes_entries() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001)],
             aspa_records: vec![],
@@ -1581,7 +1563,7 @@ mod tests {
         .await;
         let _ = rib_rx.try_recv();
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server2(),
             entries: vec![entry(Ipv4Addr::new(10, 1, 0, 0), 24, 24, 65002)],
             aspa_records: vec![],
@@ -1589,8 +1571,7 @@ mod tests {
         .await;
         let _ = rib_rx.try_recv();
 
-        mgr.handle_update(VrpUpdate::ServerDown { server: server1() })
-            .await;
+        mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
 
         let update = rib_rx.try_recv().unwrap();
         assert_eq!(update.table.len(), 1);
@@ -1603,11 +1584,10 @@ mod tests {
 
     #[tokio::test]
     async fn empty_table_after_all_servers_down() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001)],
             aspa_records: vec![],
@@ -1615,8 +1595,7 @@ mod tests {
         .await;
         let _ = rib_rx.try_recv();
 
-        mgr.handle_update(VrpUpdate::ServerDown { server: server1() })
-            .await;
+        mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
 
         let update = rib_rx.try_recv().unwrap();
         assert!(update.table.is_empty());
@@ -1624,13 +1603,12 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_table_does_not_redistribute() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx);
+        let mut mgr = manager(rib_tx);
 
         let entries = vec![entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001)];
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: entries.clone(),
             aspa_records: vec![],
@@ -1638,7 +1616,7 @@ mod tests {
         .await;
         let _ = rib_rx.try_recv().unwrap();
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries,
             aspa_records: vec![],
@@ -1664,14 +1642,12 @@ mod tests {
                 aspa_withdrawn: vec![],
             },
         ] {
-            let (_vrp_tx, vrp_rx) = mpsc::channel(16);
             let (rib_tx, mut rib_rx) = mpsc::channel(16);
             let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-            let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+            let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
             // A disconnected cache that never supplied data is still unavailable.
-            mgr.handle_update(VrpUpdate::ServerDown { server: server1() })
-                .await;
+            mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
             assert_eq!(
                 aspa_rx.try_recv().unwrap_err(),
                 mpsc::error::TryRecvError::Empty
@@ -1682,7 +1658,7 @@ mod tests {
                 mpsc::error::TryRecvError::Empty
             );
 
-            mgr.handle_update(first_update).await;
+            mgr.apply(first_update).await;
             let update = rib_rx.try_recv().expect("first accepted empty VRP table");
             assert!(update.table.is_empty());
             let update = aspa_rx.try_recv().expect("first accepted empty ASPA table");
@@ -1710,7 +1686,7 @@ mod tests {
                     aspa_records: vec![],
                 },
             ] {
-                mgr.handle_update(update).await;
+                mgr.apply(update).await;
                 assert_eq!(
                     rib_rx.try_recv().unwrap_err(),
                     mpsc::error::TryRecvError::Empty
@@ -1725,12 +1701,11 @@ mod tests {
 
     #[tokio::test]
     async fn aspa_full_table_distributed() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![AspaRecord {
@@ -1746,12 +1721,11 @@ mod tests {
 
     #[tokio::test]
     async fn aspa_update_change_scope_follows_update_kind() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![
@@ -1768,7 +1742,7 @@ mod tests {
         .await;
         assert!(aspa_rx.try_recv().unwrap().changed_customer_asns.is_none());
 
-        mgr.handle_update(VrpUpdate::IncrementalUpdate {
+        mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
             announced: vec![],
             withdrawn: vec![],
@@ -1787,8 +1761,7 @@ mod tests {
             FxHashSet::from_iter([65001, 65002])
         );
 
-        mgr.handle_update(VrpUpdate::ServerDown { server: server1() })
-            .await;
+        mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
         assert_eq!(
             aspa_rx.try_recv().unwrap().changed_customer_asns.unwrap(),
             FxHashSet::from_iter([65001]),
@@ -1798,12 +1771,11 @@ mod tests {
 
     #[tokio::test]
     async fn aspa_server_down_clears() {
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![AspaRecord {
@@ -1814,8 +1786,7 @@ mod tests {
         .await;
         let _ = aspa_rx.try_recv();
 
-        mgr.handle_update(VrpUpdate::ServerDown { server: server1() })
-            .await;
+        mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
 
         let update = aspa_rx.try_recv().unwrap();
         assert!(update.table.is_empty());
@@ -1825,12 +1796,11 @@ mod tests {
     async fn aspa_reannounce_replaces_provider_set() {
         use crate::aspa::ProviderAuth;
 
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![AspaRecord {
@@ -1843,7 +1813,7 @@ mod tests {
 
         // Re-announce with a different provider set: the new set REPLACES
         // the old one (8210bis), it does not merge.
-        mgr.handle_update(VrpUpdate::IncrementalUpdate {
+        mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
             announced: vec![],
             withdrawn: vec![],
@@ -1873,12 +1843,11 @@ mod tests {
     async fn aspa_empty_provider_withdraw_removes_customer() {
         use crate::aspa::ProviderAuth;
 
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![AspaRecord {
@@ -1891,7 +1860,7 @@ mod tests {
 
         // 8210bis withdraw carries an empty provider set and withdraws the
         // whole customer ASN.
-        mgr.handle_update(VrpUpdate::IncrementalUpdate {
+        mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
             announced: vec![],
             withdrawn: vec![],
@@ -1914,12 +1883,11 @@ mod tests {
     async fn aspa_full_table_last_record_per_customer_wins() {
         use crate::aspa::ProviderAuth;
 
-        let (_vrp_tx, vrp_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = VrpManager::new(vrp_rx, rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
 
-        mgr.handle_update(VrpUpdate::FullTable {
+        mgr.apply(VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
             aspa_records: vec![
@@ -1947,10 +1915,9 @@ mod tests {
 
     #[tokio::test]
     async fn cache_inventory_tracks_atomic_epochs_retention_and_flush() {
-        let (_legacy_tx, legacy_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
-        let mut mgr = VrpManager::new(legacy_rx, rib_tx).with_cache_inventory(attachment);
+        let mut mgr = VrpManager::new(attachment, rib_tx);
 
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server: server1() })
             .await;
@@ -2053,13 +2020,11 @@ mod tests {
     /// disconnected-but-ready assertion red.
     #[tokio::test]
     async fn connectivity_observer_is_independent_of_readiness() {
-        let (_legacy_tx, legacy_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
         let gauges = Arc::new(Mutex::new(HashMap::<(&str, SocketAddr), bool>::new()));
         let (ready_sink, connected_sink) = (Arc::clone(&gauges), Arc::clone(&gauges));
-        let mut mgr = VrpManager::new(legacy_rx, rib_tx)
-            .with_cache_inventory(attachment)
+        let mut mgr = VrpManager::new(attachment, rib_tx)
             .with_readiness_observer(move |server, ready| {
                 ready_sink.lock().unwrap().insert(("ready", server), ready);
             })
@@ -2137,10 +2102,9 @@ mod tests {
     #[tokio::test]
     async fn table_charge_is_released_when_the_data_is_replaced_or_removed() {
         let budget = crate::rtr_client::RecordBudget::new(10);
-        let (_legacy_tx, legacy_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
-        let mut mgr = VrpManager::new(legacy_rx, rib_tx).with_cache_inventory(attachment);
+        let mut mgr = VrpManager::new(attachment, rib_tx);
         let full = |records| EnhancedVrpUpdate::Full {
             charge: Reservation::charged(&budget, records, 0),
             server: server1(),
@@ -2196,16 +2160,15 @@ mod tests {
 
     #[tokio::test]
     async fn end_of_data_observer_tracks_accepted_instant_until_flush_or_expiry() {
-        let (_legacy_tx, legacy_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
         let events = Arc::new(Mutex::new(Vec::<(SocketAddr, Option<Instant>)>::new()));
         let sink = Arc::clone(&events);
-        let mut mgr = VrpManager::new(legacy_rx, rib_tx)
-            .with_cache_inventory(attachment)
-            .with_end_of_data_observer(move |server, accepted_at| {
+        let mut mgr = VrpManager::new(attachment, rib_tx).with_end_of_data_observer(
+            move |server, accepted_at| {
                 sink.lock().unwrap().push((server, accepted_at));
-            });
+            },
+        );
         let earlier = |secs| {
             Instant::now()
                 .checked_sub(Duration::from_secs(secs))
@@ -2281,16 +2244,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_empty_legacy_metadata_expiry_and_cap_are_exact() {
-        let (_legacy_tx, legacy_rx) = mpsc::channel(16);
+    async fn accepted_empty_table_metadata_expiry_and_cap_are_exact() {
         let (rib_tx, _rib_rx) = mpsc::channel(16);
         let servers: Vec<SocketAddr> = (0..257)
             .map(|index| format!("[2001:db8::{:x}]:3323", index + 1).parse().unwrap())
             .collect();
         let first = servers[0];
         let (attachment, _updates, _queries) = CacheInventoryAttachment::new(servers);
-        let mut mgr = VrpManager::new(legacy_rx, rib_tx).with_cache_inventory(attachment);
-        mgr.handle_update(VrpUpdate::FullTable {
+        let mut mgr = VrpManager::new(attachment, rib_tx);
+        mgr.apply(VrpUpdate::FullTable {
             server: first,
             entries: vec![],
             aspa_records: vec![],
@@ -2313,7 +2275,7 @@ mod tests {
                 accepted.session_id,
                 accepted.serial
             ),
-            (None, None, None)
+            (Some(2), Some(7), Some(1))
         );
         assert_eq!(
             (
@@ -2337,16 +2299,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_senders_do_not_keep_manager_alive_after_update_lanes_close() {
-        let (legacy_tx, legacy_rx) = mpsc::channel(1);
+    async fn query_senders_do_not_keep_manager_alive_after_the_update_lane_closes() {
         let (rib_tx, _rib_rx) = mpsc::channel(1);
         let (attachment, updates, queries) = CacheInventoryAttachment::new([server1()]);
-        let task = tokio::spawn(
-            VrpManager::new(legacy_rx, rib_tx)
-                .with_cache_inventory(attachment)
-                .run(),
-        );
-        drop(legacy_tx);
+        let task = tokio::spawn(VrpManager::new(attachment, rib_tx).run());
         drop(updates);
         tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await
@@ -2357,20 +2313,22 @@ mod tests {
 
     #[tokio::test]
     async fn closed_query_lane_does_not_stop_or_spin_the_update_actor() {
-        let (legacy_tx, legacy_rx) = mpsc::channel(1);
         let (rib_tx, mut rib_rx) = mpsc::channel(1);
         let (attachment, updates, queries) = CacheInventoryAttachment::new([server1()]);
-        let task = tokio::spawn(
-            VrpManager::new(legacy_rx, rib_tx)
-                .with_cache_inventory(attachment)
-                .run(),
-        );
+        let task = tokio::spawn(VrpManager::new(attachment, rib_tx).run());
         drop(queries);
-        legacy_tx
-            .send(VrpUpdate::FullTable {
+        updates
+            .0
+            .send(EnhancedVrpUpdate::Full {
+                charge: test_charge(),
                 server: server1(),
                 entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_496)],
                 aspa_records: vec![],
+                version: 2,
+                session_id: 7,
+                serial: 11,
+                accepted_at: Instant::now(),
+                expires_at: far_expiry(),
             })
             .await
             .unwrap();
@@ -2379,7 +2337,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(update.table.len(), 1);
-        drop(legacy_tx);
         drop(updates);
         tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await
@@ -2388,16 +2345,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn either_update_lane_can_close_while_the_other_updates_and_answers_queries() {
-        let (legacy_tx, legacy_rx) = mpsc::channel(1);
+    async fn update_lane_updates_and_answers_queries_until_it_closes() {
         let (rib_tx, mut rib_rx) = mpsc::channel(2);
         let (attachment, updates, queries) = CacheInventoryAttachment::new([server1()]);
-        let task = tokio::spawn(
-            VrpManager::new(legacy_rx, rib_tx)
-                .with_cache_inventory(attachment)
-                .run(),
-        );
-        drop(legacy_tx);
+        let task = tokio::spawn(VrpManager::new(attachment, rib_tx).run());
         updates
             .0
             .send(EnhancedVrpUpdate::Full {
@@ -2427,38 +2378,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-
-        let (legacy_tx, legacy_rx) = mpsc::channel(1);
-        let (rib_tx, mut rib_rx) = mpsc::channel(2);
-        let (attachment, updates, queries) = CacheInventoryAttachment::new([server1()]);
-        let task = tokio::spawn(
-            VrpManager::new(legacy_rx, rib_tx)
-                .with_cache_inventory(attachment)
-                .run(),
-        );
-        drop(updates);
-        legacy_tx
-            .send(VrpUpdate::FullTable {
-                server: server1(),
-                entries: vec![entry(Ipv4Addr::new(198, 51, 100, 0), 24, 24, 64_497)],
-                aspa_records: vec![],
-            })
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), rib_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let list = tokio::time::timeout(std::time::Duration::from_secs(1), queries.list())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(list.rows[0].accepted.as_ref().unwrap().vrp_v4_count, 1);
-        drop(legacy_tx);
-        tokio::time::timeout(std::time::Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     // ── Recovery from a panic in one message ─────────────────────────
@@ -2482,7 +2401,6 @@ mod tests {
     /// A manager with two configured caches, each holding one table that
     /// expires 120 s from now, and every observer attached.
     async fn recovering() -> Recovering {
-        let (_legacy_tx, legacy_rx) = mpsc::channel(16);
         let (rib_tx, rib_rx) = mpsc::channel(16);
         let (aspa_tx, aspa_rx) = mpsc::channel(16);
         let (attachment, updates, queries) = CacheInventoryAttachment::new([server1(), server2()]);
@@ -2495,8 +2413,7 @@ mod tests {
             Arc::clone(&observer_panics),
         );
         let resync_panics = Arc::clone(&observer_panics);
-        let mgr = VrpManager::new(legacy_rx, rib_tx)
-            .with_cache_inventory(attachment)
+        let mgr = VrpManager::new(attachment, rib_tx)
             .with_aspa_tx(aspa_tx)
             .with_fault_observer(move || {
                 fault_count.fetch_add(1, Ordering::SeqCst);
@@ -2578,7 +2495,7 @@ mod tests {
         }
 
         fn pending(&self) -> Vec<SocketAddr> {
-            let inventory = self.mgr.cache_inventory.as_ref().unwrap();
+            let inventory = &self.mgr.cache_inventory;
             let mut pending: Vec<_> = inventory.resync_pending.iter().copied().collect();
             pending.sort();
             pending
@@ -2650,26 +2567,6 @@ mod tests {
         f.mgr.receive(update).await;
         assert!(covers(f.mgr.current_table.as_ref().unwrap(), 1));
         assert_eq!(f.faults.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_legacy_update_panic_ends_the_manager_with_or_without_inventory() {
-        for with_inventory in [false, true] {
-            let (updates, update_rx) = mpsc::channel(1);
-            let (rib_tx, _rib_rx) = mpsc::channel(1);
-            let mut manager = VrpManager::new(update_rx, rib_tx);
-            if with_inventory {
-                let (inventory, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
-                manager = manager.with_cache_inventory(inventory);
-            }
-            manager.injected_faults.store(1, Ordering::SeqCst);
-            let task = tokio::spawn(manager.run());
-            updates
-                .send(VrpUpdate::ServerDown { server: server1() })
-                .await
-                .unwrap();
-            assert!(task.await.unwrap_err().is_panic());
-        }
     }
 
     /// A panic while a full table or a serial delta is being applied loses

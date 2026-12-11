@@ -33,8 +33,12 @@
 //!   becomes a no-op rather than wedging the whole daemon.
 //! - `apply()` failures bubble up per-op so the actor's backoff
 //!   schedule retries individual ops.
-//! - `probe()` never fails; a kernel that can't be queried surfaces
-//!   as `NotReady` with a "kernel inventory dump failed" reason.
+//! - `probe()` returns [`ProbeError`] when the kernel
+//!   topology could not be observed (link dump, or the optional VLAN
+//!   extension dump a bound VLAN-aware instance needs). The actor skips
+//!   the pass and keeps the last accepted verdicts; a topology the
+//!   kernel reported but that does not match the instance stays
+//!   `NotReady`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
@@ -52,7 +56,7 @@ use tokio::time::Instant;
 use tracing::warn;
 
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
-use crate::error::DataplaneError;
+use crate::error::{DataplaneError, ProbeError};
 use crate::snapshot::{InstanceProbes, KernelSnapshot};
 
 mod ac_gate;
@@ -74,6 +78,9 @@ mod probe;
 mod request;
 mod routes;
 mod vlan_tunnel;
+
+#[cfg(debug_assertions)]
+pub use request::FdbRequestCounts;
 
 type ObservationDropHook = Arc<dyn Fn(&'static str) + Send + Sync + 'static>;
 const IP_NEIGHBOUR_MAC_CACHE_LIMIT: usize = 16_384;
@@ -128,9 +135,25 @@ pub struct LinuxDataplane {
     /// socket. Slice 2 (`nexthop_raw::NexthopSocket`) supplies the
     /// underlying primitive; slice 3b uses it via `NexthopOps`.
     nexthop_socket: nexthop_raw::NexthopSocket,
+    /// `true` when the last [`Dataplane::probe`] saw a bound VLAN-aware
+    /// instance whose readiness depends on the optional `AF_BRIDGE`
+    /// VLAN/tunnel extension inventory. [`Dataplane::dump_snapshot`]
+    /// carries no instance table, so it uses this hint to fail closed
+    /// instead of planning from a snapshot whose VLAN attribution is
+    /// empty for reasons other than the kernel's topology.
+    vlan_inventory_required: bool,
 }
 
 impl LinuxDataplane {
+    /// Debug-build instrumentation: FDB request counts at the netlink
+    /// boundary (host dumps, exact key lookups, port VLAN scans).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fdb_request_counts(&self) -> request::FdbRequestCounts {
+        self.fdb_request.counts()
+    }
+
     /// Open a netlink socket and spawn the rtnetlink connection task.
     /// Returns `Err` if the kernel rejects the socket (no
     /// `CAP_NET_ADMIN`, `AF_NETLINK` unavailable, etc.). The daemon's
@@ -304,6 +327,7 @@ impl LinuxDataplane {
             local_mac_rx: Some(local_mac_rx),
             kernel_event_rx,
             nexthop_socket,
+            vlan_inventory_required: false,
         })
     }
 }
@@ -510,40 +534,44 @@ fn forget_ip_neighbour_mac(
 }
 
 impl Dataplane for LinuxDataplane {
-    async fn probe(&mut self, instances: &EvpnInstanceTable) -> InstanceProbes {
+    async fn probe(&mut self, instances: &EvpnInstanceTable) -> Result<InstanceProbes, ProbeError> {
         // Refresh the link cache before probing so probe() sees the
-        // same inventory the next dump_snapshot will see. Failures
-        // here surface as NotReady-with-dump-failed for every
-        // instance, which is the right operational answer: the actor
-        // shouldn't program anything if it can't see what's already
-        // there.
+        // same inventory the next dump_snapshot will see. A failure
+        // here is no evidence about any instance: report it as a typed
+        // probe error so the actor skips the pass instead of treating
+        // every owned row as absent and draining it.
         let refresh = links::dump_links(&self.handle).await;
-        let cache = match refresh {
-            Ok(mut c) => {
-                c.bind_local_mac_vlan_attribution(instances);
-                let c = Arc::new(c);
-                *self.link_cache.lock().await = Arc::clone(&c);
-                c
-            }
+        let mut cache = match refresh {
+            Ok(cache) => cache,
             Err(e) => {
                 tracing::warn!(error = %e, "link inventory dump failed");
-                let mut probes = InstanceProbes::new();
-                for inst in instances.iter() {
-                    probes.insert(
-                        inst.id,
-                        crate::snapshot::InstanceProbe::NotReady {
-                            reason: format!("kernel link dump failed: {e}"),
-                        },
-                    );
-                }
-                return probes;
+                return Err(ProbeError::LinkInventory(e));
             }
         };
-        probe::probe_instances(instances, &cache)
+        cache.bind_local_mac_vlan_attribution(instances);
+        // The AF_BRIDGE extension dump is optional for legacy
+        // topologies. A bound VLAN-aware/SVD instance cannot be
+        // verified without it, so an empty VLAN inventory there is
+        // missing evidence, not a VLAN-less bridge.
+        self.vlan_inventory_required = probe::check_vlan_evidence(instances, &cache)?;
+        let cache = Arc::new(cache);
+        *self.link_cache.lock().await = Arc::clone(&cache);
+        Ok(probe::probe_instances(instances, &cache))
     }
 
     async fn dump_snapshot(&mut self) -> Result<KernelSnapshot, DataplaneError> {
         let mut cache = links::dump_links(&self.handle).await?;
+        // A snapshot without the VLAN/tunnel rows cannot attribute
+        // VLAN-aware rows, so planning from it would be the same
+        // missing-evidence failure the probe refuses. Legacy
+        // deployments never set the hint.
+        if self.vlan_inventory_required
+            && let Some(reason) = &cache.vlan_inventory_error
+        {
+            return Err(DataplaneError::Other(format!(
+                "bridge VLAN/tunnel inventory dump failed while a VLAN-aware instance requires it: {reason}"
+            )));
+        }
         let cache = {
             let mut guard = self.link_cache.lock().await;
             cache.inherit_local_mac_vlan_attribution_from(&guard);
@@ -958,7 +986,16 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         nh_id: u32,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb_nhg::apply_install_fdb_nhg_row(&self.handle, &cache, vni, mac, vlan, nh_id).await
+        fdb_nhg::apply_install_fdb_nhg_row(
+            &self.handle,
+            &mut self.fdb_request,
+            &cache,
+            vni,
+            mac,
+            vlan,
+            nh_id,
+        )
+        .await
     }
 
     async fn remove_fdb_nhg_row(
@@ -968,7 +1005,15 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         vlan: Option<u16>,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb_nhg::apply_remove_fdb_nhg_row(&self.handle, &cache, vni, mac, vlan).await
+        fdb_nhg::apply_remove_fdb_nhg_row(
+            &self.handle,
+            &mut self.fdb_request,
+            &cache,
+            vni,
+            mac,
+            vlan,
+        )
+        .await
     }
 
     async fn install_l3_fdb_nhg_row(

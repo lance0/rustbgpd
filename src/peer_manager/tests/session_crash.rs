@@ -517,6 +517,7 @@ async fn the_crash_latch_retires_a_candidate_and_cancels_a_max_prefix_restart() 
     let candidate_id = mgr.allocate_session_id();
     mgr.peers.get_mut(&key(PEER)).unwrap().pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: fake_peer_handle(PEER, SessionState::OpenConfirm, None, candidate.clone()),
         session_id: candidate_id,
     });

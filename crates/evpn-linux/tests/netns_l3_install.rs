@@ -632,14 +632,35 @@ async fn linux_reconcile_actor_installs_and_withdraws_all_active_l3_writer() {
     let actor_join = tokio::spawn(actor.run());
 
     let ip_vrfs = actor_ip_vrfs(local_router_mac);
+    let mut scalar = RemoteIpPrefixTable::new();
+    scalar.insert_resolved(
+        IpVrfId::new(L3VNI).unwrap(),
+        RemoteIpPrefixEntry::single(
+            v4_prefix([203, 0, 113, 0], 24),
+            nh_a.parse().unwrap(),
+            L3VNI,
+            remote_router_mac,
+        ),
+    );
+    intent_tx
+        .send(actor_intent(1, ip_vrfs.clone(), scalar))
+        .unwrap();
+    let scalar_report = wait_for_report_generation(&mut report_rx, 1).await;
+    assert!(
+        scalar_report.failed.is_empty(),
+        "{:?}",
+        scalar_report.failed
+    );
+    let scalar_dump = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_present(&scalar_dump, &format_mac(remote_router_mac), nh_a);
     intent_tx
         .send(actor_intent(
-            1,
+            2,
             ip_vrfs.clone(),
             actor_all_active_prefixes(remote_router_mac),
         ))
         .expect("send install intent");
-    let install_report = wait_for_report_generation(&mut report_rx, 1).await;
+    let install_report = wait_for_report_generation(&mut report_rx, 2).await;
     assert!(
         install_report.failed.is_empty(),
         "actor install failures: {:?}",
@@ -663,9 +684,9 @@ async fn linux_reconcile_actor_installs_and_withdraws_all_active_l3_writer() {
     assert_fdb_nhid_present(&fdb_dump, &format_mac(remote_router_mac), L3_AA_GROUP_NHID);
 
     intent_tx
-        .send(actor_intent(2, ip_vrfs, RemoteIpPrefixTable::new()))
+        .send(actor_intent(3, ip_vrfs, RemoteIpPrefixTable::new()))
         .expect("send withdraw intent");
-    let withdraw_report = wait_for_report_generation(&mut report_rx, 2).await;
+    let withdraw_report = wait_for_report_generation(&mut report_rx, 3).await;
     assert!(
         withdraw_report.failed.is_empty(),
         "actor withdraw failures: {:?}",

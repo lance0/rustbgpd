@@ -320,7 +320,7 @@ async fn managed_svd_vxlan_create_adopt_and_reap_round_trip_inner() {
             )
             .unwrap();
     }
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let test_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x42]);
     for (raw_vni, vid) in [(100, 10), (101, 11), (102, 12)] {
         let id = EvpnInstanceId::new(raw_vni).unwrap();
@@ -374,7 +374,7 @@ async fn managed_svd_vxlan_create_adopt_and_reap_round_trip_inner() {
         );
     }
     run("ip", &["link", "set", "dev", "vxsvd", "down"]);
-    let down = dp.probe(&instances).await;
+    let down = dp.probe(&instances).await.expect("probe");
     assert!(
         matches!(
             down.get(vni),
@@ -392,7 +392,7 @@ async fn managed_svd_vxlan_create_adopt_and_reap_round_trip_inner() {
         .await
         .expect("adopt existing managed SVD VXLAN");
     assert_eq!(
-        restarted.probe(&instances).await.get(vni),
+        restarted.probe(&instances).await.expect("probe").get(vni),
         Some(&InstanceProbe::Ready),
         "adopt must raise the owned SVD VXLAN"
     );
@@ -625,6 +625,7 @@ async fn managed_svd_binding_change(rekey: bool) {
         restarted
             .probe(&instances)
             .await
+            .expect("probe")
             .get(EvpnInstanceId::new(vni).unwrap()),
         Some(&InstanceProbe::Ready)
     );
@@ -668,7 +669,7 @@ async fn managed_bridge_and_vxlan_make_instance_ready_round_trip_inner() {
         .await
         .expect("netlink connect inside netns");
 
-    let before = dp.probe(&instances).await;
+    let before = dp.probe(&instances).await.expect("probe");
     assert!(
         matches!(
             before.get(vni),
@@ -722,7 +723,7 @@ async fn managed_bridge_and_vxlan_make_instance_ready_round_trip_inner() {
     assert!(bridge.up, "managed bridge must be created up");
     assert!(vxlan.up, "managed VXLAN must be created up");
 
-    let after = dp.probe(&instances).await;
+    let after = dp.probe(&instances).await.expect("probe");
     assert_eq!(after.get(vni), Some(&InstanceProbe::Ready));
 
     // An operator `ip link set ... down` makes the instance NotReady, and
@@ -751,7 +752,7 @@ async fn managed_bridge_and_vxlan_make_instance_ready_round_trip_inner() {
         ),
     ] {
         run("ip", &["link", "set", "dev", link, "down"]);
-        let down = dp.probe(&instances).await;
+        let down = dp.probe(&instances).await.expect("probe");
         assert!(
             matches!(
                 down.get(vni),
@@ -763,7 +764,7 @@ async fn managed_bridge_and_vxlan_make_instance_ready_round_trip_inner() {
         dp.apply(&create)
             .await
             .expect("adopt raises the owned link");
-        let raised = dp.probe(&instances).await;
+        let raised = dp.probe(&instances).await.expect("probe");
         assert_eq!(raised.get(vni), Some(&InstanceProbe::Ready), "{link}");
     }
 }
