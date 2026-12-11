@@ -54,6 +54,39 @@ pub(crate) fn probe_instances(instances: &EvpnInstanceTable, cache: &LinkCache) 
     probes
 }
 
+/// Verdict on the optional `AF_BRIDGE` VLAN/tunnel evidence for this
+/// pass.
+///
+/// Returns `Ok(true)` when a bound VLAN-aware (ADR-0089) or SVD instance
+/// requires the extension rows and the dump produced them, `Ok(false)`
+/// when no configured instance reads them, and
+/// [`crate::ProbeError::VlanInventory`] when one requires evidence the
+/// dump could not produce. An empty inventory from a failed extension
+/// dump must never be read as "the VLAN does not exist": that would turn
+/// missing evidence into an observed `NotReady` and drain owned rows.
+pub(crate) fn check_vlan_evidence(
+    instances: &EvpnInstanceTable,
+    cache: &LinkCache,
+) -> Result<bool, crate::ProbeError> {
+    let required = instances.iter().any(|inst| {
+        inst.bridge_vlan.is_some()
+            && inst
+                .bridge
+                .as_deref()
+                .and_then(|name| cache.bridges.get(name))
+                .is_some_and(|bridge| bridge.vlan_filtering)
+    });
+    if !required {
+        return Ok(false);
+    }
+    match &cache.vlan_inventory_error {
+        Some(reason) => Err(crate::ProbeError::VlanInventory {
+            reason: reason.clone(),
+        }),
+        None => Ok(true),
+    }
+}
+
 fn probe_one(inst: &EvpnInstance, cache: &LinkCache) -> InstanceProbe {
     let Some(bridge_name) = inst.bridge.as_deref() else {
         return InstanceProbe::Unbound;
@@ -377,6 +410,7 @@ mod tests {
             vxlan_ports_requiring_vlan_attribution: HashSet::new(),
             bridge_ports_by_name: HashMap::new(),
             master_slaves_by_name: HashMap::new(),
+            vlan_inventory_error: None,
         }
     }
 
@@ -796,6 +830,60 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn vlan_evidence_only_required_for_bound_vlan_aware_instances() {
+        let mut link = ready_link(100, "10.0.0.1");
+        link.vlan_filtering = true;
+        let complete = cache_with("br100", link);
+        let mut incomplete = complete.clone();
+        incomplete.vlan_inventory_error = Some("extension dump failed".into());
+
+        let bound = {
+            let mut table = EvpnInstanceTable::new();
+            table
+                .insert(instance_with_vlan(100, "br100", "10.0.0.1", 10))
+                .unwrap();
+            table
+        };
+        assert!(
+            matches!(check_vlan_evidence(&bound, &complete), Ok(true)),
+            "a bound VLAN-aware instance needs the extension inventory"
+        );
+        assert!(
+            matches!(
+                check_vlan_evidence(&bound, &incomplete),
+                Err(crate::ProbeError::VlanInventory { .. })
+            ),
+            "missing VLAN evidence must be a typed probe error, not an empty inventory"
+        );
+
+        let legacy = {
+            let mut table = EvpnInstanceTable::new();
+            table
+                .insert(instance(100, Some("br100"), "10.0.0.1"))
+                .unwrap();
+            table
+        };
+        assert!(
+            matches!(check_vlan_evidence(&legacy, &incomplete), Ok(false)),
+            "legacy readiness never reads VLAN rows"
+        );
+
+        // A bridge the kernel reports without VLAN filtering is an
+        // observed mismatch for a bound instance: NotReady either way,
+        // so the missing inventory changes nothing.
+        let mut plain = ready_link(100, "10.0.0.1");
+        plain.vlan_filtering = false;
+        let mut plain = cache_with("br100", plain);
+        plain.vlan_inventory_error = Some("extension dump failed".into());
+        assert!(matches!(check_vlan_evidence(&bound, &plain), Ok(false)));
+
+        // A missing bridge is also an observed verdict.
+        let mut missing = cache_with("other", ready_link(100, "10.0.0.1"));
+        missing.vlan_inventory_error = Some("extension dump failed".into());
+        assert!(matches!(check_vlan_evidence(&bound, &missing), Ok(false)));
     }
 
     #[test]

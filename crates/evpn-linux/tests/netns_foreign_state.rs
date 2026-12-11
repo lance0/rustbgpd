@@ -462,7 +462,7 @@ async fn l2_foreign_pvid_stale_operations_are_rechecked_before_apply() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let vni = EvpnInstanceId::new(L2_VNI).unwrap();
     let mac = mac_str(l2_mac());
     let add = compute_diff(
@@ -598,7 +598,7 @@ async fn l2_foreign_vxlan_on_a_recycled_ifindex_is_not_programmed() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let add = compute_diff(
         &l2_macs(true),
         &dp.dump_snapshot().await.unwrap(),
@@ -757,7 +757,7 @@ async fn l2_foreign_metadata_vxlan_on_a_recycled_ifindex_gets_no_svd_rows() {
         )
         .expect("insert");
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     assert_eq!(
         probes.get(EvpnInstanceId::new(L2_VNI).unwrap()),
         Some(&rustbgpd_evpn_linux::InstanceProbe::Ready)
@@ -830,7 +830,7 @@ async fn l2_foreign_learning_vxlan_on_a_recycled_ifindex_is_not_programmed() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let add = compute_diff(
         &l2_macs(true),
         &dp.dump_snapshot().await.unwrap(),
@@ -910,7 +910,7 @@ async fn l2_foreign_vxlan_moved_to_another_bridge_is_not_programmed() {
 
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     let add = compute_diff(
         &l2_macs(true),
         &dp.dump_snapshot().await.unwrap(),
@@ -1066,7 +1066,7 @@ async fn l2_foreign_svd_vlan_tunnel_removed_after_the_dump_is_not_programmed() {
         )
         .expect("insert");
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
-    let _ = dp.probe(&instances).await;
+    let _ = dp.probe(&instances).await.expect("probe");
     let flood = DataplaneOp::AddFloodFdb {
         vni: EvpnInstanceId::new(L2_VNI).unwrap(),
         dst: "10.0.0.2".parse().unwrap(),
@@ -1354,7 +1354,7 @@ async fn l2_foreign_masters_survive_tracked_self_repair_and_withdrawal() {
     // marked master may become claimable just because SELF was repaired.
     let mut fresh = LinuxDataplane::connect().await.unwrap();
     let instances = l2_instances();
-    let probes = fresh.probe(&instances).await;
+    let probes = fresh.probe(&instances).await.expect("probe");
     let snapshot = fresh.dump_snapshot().await.unwrap();
     let plan = compute_diff(
         &l2_macs(true),

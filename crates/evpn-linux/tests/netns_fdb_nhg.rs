@@ -250,7 +250,9 @@ async fn round_trip_install_and_remove_fdb_nhg() {
             .expect("EvpnInstance"),
         )
         .expect("insert");
-    let probes = rustbgpd_evpn_linux::dataplane::Dataplane::probe(&mut dp, &table).await;
+    let probes = rustbgpd_evpn_linux::dataplane::Dataplane::probe(&mut dp, &table)
+        .await
+        .expect("probe");
     assert!(
         matches!(
             probes.get(vni),
@@ -421,7 +423,9 @@ async fn cve_guard_blocks_install_when_learning_enabled() {
             .expect("EvpnInstance"),
         )
         .expect("insert");
-    let _ = rustbgpd_evpn_linux::dataplane::Dataplane::probe(&mut dp, &table).await;
+    let _ = rustbgpd_evpn_linux::dataplane::Dataplane::probe(&mut dp, &table)
+        .await
+        .expect("probe");
 
     // Now attempt the install; expect InvalidArgument referencing
     // CVE-2025-39851 in the message.

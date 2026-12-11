@@ -494,7 +494,7 @@ async fn linux_dataplane_programs_remote_mac_with_extern_learn() {
         )
         .expect("insert");
 
-    let probes = dp.probe(&table).await;
+    let probes = dp.probe(&table).await.expect("probe");
     match probes.get(vni()) {
         Some(InstanceProbe::Ready) => {}
         Some(other) => panic!("instance not Ready in real netns: {other:?}"),
@@ -690,7 +690,7 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
         .await
         .expect("netlink connect inside netns");
     let table = table_with_vlan_instances(local_ip);
-    let probes = dp.probe(&table).await;
+    let probes = dp.probe(&table).await.expect("probe");
     for raw_vni in [100, 200] {
         let vni = EvpnInstanceId::new(raw_vni).unwrap();
         match probes.get(vni) {
@@ -783,7 +783,7 @@ async fn linux_dataplane_attributes_vlan_local_mac_observations_inner() {
         .expect("netlink connect inside netns");
     let mut rx = dp.take_local_mac_rx().expect("local MAC receiver");
     let table = table_with_vlan_instances(local_ip);
-    let probes = dp.probe(&table).await;
+    let probes = dp.probe(&table).await.expect("probe");
     for raw_vni in [100, 200] {
         let vni = EvpnInstanceId::new(raw_vni).unwrap();
         match probes.get(vni) {
@@ -883,7 +883,7 @@ async fn linux_dataplane_attributes_vlan_mac_ip_observations_inner() {
         .expect("netlink connect inside netns");
     let mut rx = dp.take_local_mac_rx().expect("local MAC receiver");
     let table = table_with_vlan_instances(local_ip);
-    let probes = dp.probe(&table).await;
+    let probes = dp.probe(&table).await.expect("probe");
     for raw_vni in [100, 200] {
         let vni = EvpnInstanceId::new(raw_vni).unwrap();
         match probes.get(vni) {
@@ -1049,6 +1049,7 @@ async fn peer_sync_local_fdb_inner() {
     assert_eq!(
         dp.probe(&instances)
             .await
+            .expect("probe")
             .get(EvpnInstanceId::new(100).unwrap()),
         Some(&InstanceProbe::Ready)
     );
@@ -1238,7 +1239,7 @@ async fn peer_sync_legacy_vlan_guard(dp: &mut LinuxDataplane, mut instances: Evp
         )
         .unwrap();
     assert_eq!(
-        dp.probe(&instances).await.get(v),
+        dp.probe(&instances).await.expect("probe").get(v),
         Some(&InstanceProbe::Ready)
     );
     let ifindex = dp.dump_snapshot().await.unwrap().bridge_ports["eslegacy"].ifindex;
@@ -1469,7 +1470,7 @@ async fn peer_sync_partial_plan_preserves_takeover(
     use rustbgpd_evpn_linux::group_state::GroupOwnedMap;
     use rustbgpd_evpn_linux::{OwnedSet, compute_diff};
 
-    let probes = dp.probe(instances).await;
+    let probes = dp.probe(instances).await.expect("probe");
     let plan = compute_diff(
         desired,
         &dp.dump_snapshot().await.unwrap(),
