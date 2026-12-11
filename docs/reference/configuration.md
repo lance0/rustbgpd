@@ -4569,9 +4569,11 @@ stays legal on a peer that also carries them; a guard the check cannot prove
 exclusive, such as a prefix match alone, is rejected. On import the action
 leaves a labeled or VPN route's next hop unchanged, as before.
 
-Export never encodes an IPv4 next hop for a route with IPv6 NLRI, including a
-VPNv6 route received with a 12-octet RD + IPv4 next hop: such a route is
-withheld from that peer and counted in
+A VPNv6 `MP_REACH_NLRI` carrying a 12-octet RD + IPv4 next hop is rejected as
+malformed at decode (RFC 4659 §3.2.1 requires 24 or 48 octets; an IPv4 core
+uses the 24-octet IPv4-mapped IPv6 form). Export also never encodes an IPv4
+next hop for a route with IPv6 NLRI: any such route is withheld from that peer
+and counted in
 `bgp_exact_export_rejections_total{reason="missing_ipv6_next_hop"}`.
 
 ### Community formats
