@@ -769,12 +769,20 @@ impl InMemoryDataplane {
                     let ifindex = link.ifindex;
                     if let Some(child) = state
                         .kernel
-                        .vxlans
-                        .values()
-                        .find(|v| {
-                            v.master.as_ref() == Some(name) || v.bridge.as_ref() == Some(name)
+                        .master_slaves
+                        .get(name)
+                        .and_then(|slaves| slaves.first())
+                        .or_else(|| {
+                            state
+                                .kernel
+                                .vxlans
+                                .values()
+                                .find(|v| {
+                                    v.master.as_ref() == Some(name)
+                                        || v.bridge.as_ref() == Some(name)
+                                })
+                                .map(|v| &v.name)
                         })
-                        .map(|v| &v.name)
                         .or_else(|| {
                             state
                                 .kernel

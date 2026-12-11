@@ -385,6 +385,37 @@ async fn managed_bridge_lifecycle_reaps_only_safe_owner_orphans() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn managed_bridge_late_slave_blocks_removal_until_detached() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_links(BTreeMap::from([(
+        "br100".into(),
+        managed_link("br100", 10, true, vec!["rustbgpd:bridge:leaf-1:br100"]),
+    )]));
+    let empty = ManagedNetdevTable::from_bridge_map("leaf-1".into(), BTreeMap::new());
+    let (entered, release) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent_with_managed_netdevs(1, empty.clone()))
+        .unwrap();
+    entered.await.unwrap();
+    h.handle.set_master_slaves("br100", &["ce0"]);
+    release.send(()).unwrap();
+    let refused = wait_for_generation(&mut h, 1).await;
+    assert!(
+        matches!(refused.failed.as_slice(), [e] if e.error.contains("ce0") && e.retry_in_ms > 0),
+        "{refused:?}"
+    );
+    assert_eq!(h.handle.kernel_snapshot().links["br100"].ifindex, 10);
+    h.handle.set_master_slaves("br100", &[]);
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    h.intent_tx
+        .send(intent_with_managed_netdevs(2, empty))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    assert!(!h.handle.kernel_snapshot().links.contains_key("br100"));
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn managed_bridge_reaps_after_child_disappears_from_next_dump() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());

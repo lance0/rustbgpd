@@ -129,7 +129,8 @@ struct VlanUpperLink {
     name: String,
     altnames: Vec<String>,
     up: bool,
-    lower_ifindex: u32,
+    /// A remote lower is visible for status only, never local attribution.
+    lower_ifindex: Option<u32>,
     vlan: u16,
 }
 
@@ -938,11 +939,9 @@ fn record_vlan_upper_link(
     vlan_upper_link_infos: &mut HashMap<String, VlanUpperLink>,
 ) {
     if let Some(upper) = parse_vlan_upper_link(msg) {
-        insert_unique_ifindex_binding(
-            vlan_upper_links,
-            (upper.lower_ifindex, upper.vlan),
-            upper.ifindex,
-        );
+        if let Some(lower) = upper.lower_ifindex {
+            insert_unique_ifindex_binding(vlan_upper_links, (lower, upper.vlan), upper.ifindex);
+        }
         vlan_upper_link_infos.insert(upper.name.clone(), upper);
     }
 }
@@ -954,7 +953,10 @@ fn attach_vlan_upper_link_status(
     vlan_upper_links
         .into_iter()
         .map(|(name, link)| {
-            let bridge = bridge_ifindex_to_name.get(&link.lower_ifindex).cloned();
+            let bridge = link
+                .lower_ifindex
+                .and_then(|idx| bridge_ifindex_to_name.get(&idx))
+                .cloned();
             (
                 name.clone(),
                 KernelVlanUpperLinkInfo {
@@ -963,7 +965,7 @@ fn attach_vlan_upper_link_status(
                     altnames: link.altnames,
                     up: link.up,
                     bridge,
-                    lower_ifindex: Some(link.lower_ifindex),
+                    lower_ifindex: link.lower_ifindex,
                     vlan: Some(link.vlan),
                 },
             )
@@ -1508,7 +1510,15 @@ fn local_lower_ifindex(msg: &LinkMessage) -> Option<u32> {
 
 fn parse_vlan_upper_link(msg: &LinkMessage) -> Option<VlanUpperLink> {
     let ifindex = msg.header.index;
-    let lower_ifindex = local_lower_ifindex(msg)?;
+    let lower_ifindex = local_lower_ifindex(msg);
+    if lower_ifindex.is_none()
+        && !msg
+            .attributes
+            .iter()
+            .any(|a| matches!(a, LinkAttribute::LinkNetNsId(_)))
+    {
+        return None;
+    }
     let name = link_kind_and_name(msg).1?;
     let mut vlan = None;
 
@@ -1841,12 +1851,24 @@ mod tests {
             ]
         );
         assert!(upper.up);
-        assert_eq!(upper.lower_ifindex, 10);
+        assert_eq!(upper.lower_ifindex, Some(10));
         assert_eq!(upper.vlan, 20);
 
         // If the upper was moved here, 10 identifies a device elsewhere.
         msg.attributes.push(LinkAttribute::LinkNetNsId(1));
-        assert!(parse_vlan_upper_link(&msg).is_none());
+        let mut dump = LinkDumpState::default();
+        dump.bridge_ifindex_to_name.insert(10, "br100".into());
+        record_link_message(&msg, &HashMap::new(), &mut dump);
+        let cache = finish_link_dump(dump, None);
+        let moved = &cache.vlan_upper_link_infos["br100.20"];
+        assert_eq!(moved.ifindex, 110);
+        assert_eq!(moved.vlan, Some(20));
+        assert!(moved.up);
+        assert_eq!(moved.altnames, upper.altnames);
+        assert_eq!(moved.lower_ifindex, None);
+        assert_eq!(moved.bridge, None);
+        assert!(cache.vlan_upper_links.is_empty());
+        assert!(cache.master_slaves_by_name.is_empty());
     }
 
     #[test]
