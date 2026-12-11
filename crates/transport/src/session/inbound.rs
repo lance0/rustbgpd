@@ -32,6 +32,7 @@ pub(super) enum InboundWarningClass {
     MalformedWithdrawal,
     UnnegotiatedMpReach,
     ScopedIpv4Body,
+    UnnegotiatedIpv4Body,
     ForeignNextHop,
     UnverifiedLinkLocalCompanion,
     UnscopedLinkLocal,
@@ -1033,13 +1034,27 @@ impl PeerSession {
         rejected
     }
 
+    /// Whether `(Ipv4, Unicast)` was negotiated on this session (including
+    /// implicit IPv4 unicast for a capability-less legacy peer).
+    fn ipv4_unicast_negotiated(&self) -> bool {
+        self.negotiated_families()
+            .contains(&(Afi::Ipv4, Safi::Unicast))
+    }
+
+    /// Whether classic IPv4 body NLRI / withdrawals are eligible on this
+    /// session: `(Ipv4, Unicast)` must be negotiated and RFC 8950 scoped
+    /// link-local sessions must use `MP_REACH_NLRI` / `MP_UNREACH_NLRI`.
+    fn ipv4_body_eligible(&self) -> bool {
+        !self.is_scoped_link_local_peer() && self.ipv4_unicast_negotiated()
+    }
+
     /// Iterate over the unicast announcement identities accepted from this
     /// UPDATE's wire surfaces before policy or safety checks.
     fn eligible_unicast_announcement_iter<'a>(
         &'a self,
         parsed: &'a ParsedUpdate,
     ) -> impl Iterator<Item = (Prefix, u32)> + 'a {
-        let body_eligible = !self.is_scoped_link_local_peer();
+        let body_eligible = self.ipv4_body_eligible();
         let negotiated_families = self.negotiated_families();
         let body = parsed
             .announced
@@ -1099,7 +1114,7 @@ impl PeerSession {
     )> {
         let scoped = self.is_scoped_link_local_peer();
         if !parsed.announced.is_empty()
-            && !scoped
+            && self.ipv4_body_eligible()
             && let Some(reason) =
                 strict_peer_next_hop_violation(self.peer_ip, scoped, body_next_hop, None)
         {
@@ -2107,11 +2122,15 @@ impl PeerSession {
         record_wire_history: bool,
     ) {
         let mut rejected_unicast = self.eligible_unicast_announcements(parsed);
-        let mut loop_withdrawn: Vec<(Prefix, u32)> = parsed
-            .withdrawn
-            .iter()
-            .map(|e| (Prefix::V4(e.prefix), e.path_id))
-            .collect();
+        let mut loop_withdrawn: Vec<(Prefix, u32)> = if self.ipv4_body_eligible() {
+            parsed
+                .withdrawn
+                .iter()
+                .map(|e| (Prefix::V4(e.prefix), e.path_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut loop_fs_withdrawn: Vec<FlowSpecKey> = Vec::new();
         let mut loop_fs_rejected: Vec<FlowSpecKey> = Vec::new();
         let mut loop_evpn_withdrawn: Vec<EvpnRouteKey> = Vec::new();
@@ -2889,13 +2908,14 @@ impl PeerSession {
         // verification to IPv4/IPv6 unicast. Apply this before policy/ASPA
         // state so the disposition cannot depend on an operator policy or
         // cache snapshot.
-        let has_unicast_announcements = !parsed.announced.is_empty()
+        let has_unicast_announcements = (self.ipv4_body_eligible() && !parsed.announced.is_empty())
             || parsed.attributes.iter().any(|attr| {
                 matches!(
                     attr,
                     PathAttribute::MpReachNlri(mp)
                         if matches!(mp.afi, Afi::Ipv4 | Afi::Ipv6)
                             && mp.safi == Safi::Unicast
+                            && self.negotiated_families().contains(&(mp.afi, mp.safi))
                             && !mp.announced.is_empty()
                 )
             });
@@ -2952,17 +2972,23 @@ impl PeerSession {
         // empty because malformed attributes were discarded is junk, not an
         // EoR signal — require a clean decode.
         if parsed.announced.is_empty() && parsed.withdrawn.is_empty() && malformed.is_empty() {
-            // IPv4 EoR: empty UPDATE (no NLRI, no withdrawn, no attributes)
+            // IPv4 EoR: empty UPDATE (no NLRI, no withdrawn, no attributes).
+            // Gated on `(Ipv4, Unicast)` being negotiated — NOT on scoped
+            // link-local, because RFC 8950 keeps IPv4 unicast EoR on the
+            // classic empty UPDATE. When ignored, still drive `UpdateReceived`
+            // so the hold timer resets just like an unnegotiated MP EoR.
             if parsed.attributes.is_empty() {
-                info!(peer = %self.peer_label, family = "ipv4_unicast", "received End-of-RIB");
-                self.received_eor_families
-                    .insert((Afi::Ipv4, Safi::Unicast));
-                let _ = self.send_to_rib(RibUpdate::EndOfRib {
-                    peer: self.rib_peer(),
-                    session_id: self.session_identity.id,
-                    afi: Afi::Ipv4,
-                    safi: Safi::Unicast,
-                });
+                if self.ipv4_unicast_negotiated() {
+                    info!(peer = %self.peer_label, family = "ipv4_unicast", "received End-of-RIB");
+                    self.received_eor_families
+                        .insert((Afi::Ipv4, Safi::Unicast));
+                    let _ = self.send_to_rib(RibUpdate::EndOfRib {
+                        peer: self.rib_peer(),
+                        session_id: self.session_identity.id,
+                        afi: Afi::Ipv4,
+                        safi: Safi::Unicast,
+                    });
+                }
                 if from_wire {
                     self.drive_fsm(Event::UpdateReceived).await;
                 }
@@ -3109,15 +3135,18 @@ impl PeerSession {
         if as_path_loop {
             // Count every discarded announcement: body NLRI plus all
             // MP_REACH_NLRI families.
-            let rejected_count = parsed.announced.len()
-                + parsed
-                    .attributes
-                    .iter()
-                    .filter_map(|a| match a {
-                        PathAttribute::MpReachNlri(mp) => Some(mp_reach_announced_count(mp)),
-                        _ => None,
-                    })
-                    .sum::<usize>();
+            let rejected_count = if self.ipv4_body_eligible() {
+                parsed.announced.len()
+            } else {
+                0
+            } + parsed
+                .attributes
+                .iter()
+                .filter_map(|a| match a {
+                    PathAttribute::MpReachNlri(mp) => Some(mp_reach_announced_count(mp)),
+                    _ => None,
+                })
+                .sum::<usize>();
             debug!(
                 peer = %self.peer_label,
                 local_asn = self.config.peer.local_asn,
@@ -3360,18 +3389,28 @@ impl PeerSession {
         };
         let body_aspa = validate_aspa((Afi::Ipv4, Safi::Unicast));
         let body_aspa_state = body_aspa.state;
-        let unnumbered_ipv4_body_forbidden = self.is_scoped_link_local_peer();
-        if unnumbered_ipv4_body_forbidden
-            && (!parsed.announced.is_empty() || !parsed.withdrawn.is_empty())
-        {
-            let (warn, warning_updates) =
-                self.inbound_warning_due(InboundWarningClass::ScopedIpv4Body);
-            if warn {
-                warn!(
-                    peer = %self.peer_label,
-                    warning_updates,
-                    "Ignoring IPv4 body NLRI from scoped link-local peer; RFC 8950 requires MP_REACH_NLRI"
-                );
+        let ipv4_body_eligible = self.ipv4_body_eligible();
+        if !ipv4_body_eligible && (!parsed.announced.is_empty() || !parsed.withdrawn.is_empty()) {
+            if self.is_scoped_link_local_peer() {
+                let (warn, warning_updates) =
+                    self.inbound_warning_due(InboundWarningClass::ScopedIpv4Body);
+                if warn {
+                    warn!(
+                        peer = %self.peer_label,
+                        warning_updates,
+                        "Ignoring IPv4 body NLRI from scoped link-local peer; RFC 8950 requires MP_REACH_NLRI"
+                    );
+                }
+            } else {
+                let (warn, warning_updates) =
+                    self.inbound_warning_due(InboundWarningClass::UnnegotiatedIpv4Body);
+                if warn {
+                    warn!(
+                        peer = %self.peer_label,
+                        warning_updates,
+                        "Ignoring IPv4 body NLRI for non-negotiated IPv4 unicast family"
+                    );
+                }
             }
         }
         // Body NLRI routes (IPv4). `import_decisions` collects every
@@ -3408,7 +3447,7 @@ impl PeerSession {
         // A denied announcement replaces any prior accepted path under the
         // same wire identity; retire it after explicit withdrawals below.
         let mut denied_unicast: Vec<(Prefix, u32)> = Vec::new();
-        let mut announced: Vec<Route> = if unnumbered_ipv4_body_forbidden
+        let mut announced: Vec<Route> = if !ipv4_body_eligible
             || otc_drop_unicast_announcements
             || ownership_drop_unicast_announcements
         {
@@ -3576,14 +3615,14 @@ impl PeerSession {
             self.import_decision_cache.insert(key, decision);
         }
         // Body withdrawn routes (IPv4) — carry path_id for Add-Path peers
-        let mut withdrawn: Vec<(Prefix, u32)> = if unnumbered_ipv4_body_forbidden {
-            Vec::new()
-        } else {
+        let mut withdrawn: Vec<(Prefix, u32)> = if ipv4_body_eligible {
             parsed
                 .withdrawn
                 .iter()
                 .map(|e| (Prefix::V4(e.prefix), e.path_id))
                 .collect()
+        } else {
+            Vec::new()
         };
         // MP-BGP NLRI from attributes. The MP families read the
         // body-NEXT_HOP-stripped variants from `attr_bundle` (`mp` for

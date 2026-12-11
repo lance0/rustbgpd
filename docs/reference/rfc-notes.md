@@ -1121,7 +1121,8 @@ AFI (2 bytes) | SAFI (1) | Withdrawn Routes (variable)
 - An empty NLRI field after AFI/SAFI is End-of-RIB only when that family
   was negotiated on the session and is not IPv4 unicast (RFC 4724 §2).
   IPv4 unicast always uses the minimum-length empty UPDATE marker, including
-  sessions that negotiated Extended Next Hop.
+  sessions that negotiated Extended Next Hop, and is accepted only when IPv4
+  unicast was negotiated on the session.
 
 The current typed MP decoder supports IPv4/IPv6 unicast, IPv4/IPv6 FlowSpec,
 L2VPN EVPN, BGP-LS/BGP-LS VPN, VPNv4/VPNv6, IPv4/IPv6 labeled-unicast, and
@@ -1133,7 +1134,8 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
 - MP-BGP capabilities are advertised in OPEN via `Capability::MultiProtocol`.
 - `intersect_families()` computes the intersection of locally configured
   families (from `PeerConfig.families`) and the peer's advertised
-  `MultiProtocol` capabilities. Only negotiated families are processed.
+  `MultiProtocol` capabilities. Only negotiated families are processed,
+  including classic IPv4 body NLRI, withdrawals, and End-of-RIB markers.
 - Result stored in `NegotiatedSession.negotiated_families`.
 - IPv4 unicast is implicit only when the peer advertises no Multiprotocol
   capability and the local configuration includes IPv4 unicast. A well-formed
