@@ -6299,6 +6299,36 @@ mod tests {
     }
 
     #[test]
+    fn mp_reach_flowspec_multi_octet_dscp_and_ipv4_fragment_are_session_reset() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            (
+                "2-octet DSCP",
+                &[0x09, 0x01, 0x18, 0x0a, 0x00, 0x00, 0x0b, 0x91, 0x00, 0x2e],
+                "one octet",
+            ),
+            (
+                "2-octet IPv4 fragment",
+                &[0x04, 0x0c, 0x91, 0x01, 0x02],
+                "one octet",
+            ),
+        ];
+        for &(label, nlri, expected_detail) in cases {
+            let mut value = vec![
+                0x00, 0x01, // AFI = IPv4
+                0x85, // SAFI = 133 (FlowSpec)
+                0x00, // NH-Len = 0 (required for FlowSpec)
+                0x00, // Reserved
+            ];
+            value.extend_from_slice(nlri);
+            let mut attr = vec![0x80, 14, u8::try_from(value.len()).unwrap()];
+            attr.extend_from_slice(&value);
+            let err = decode_path_attributes_revised(&attr, true, false, &[])
+                .expect_err(&format!("{label} must return Err (session reset)"));
+            assert_mp_optional_attribute_error(err, &attr, expected_detail);
+        }
+    }
+
+    #[test]
     fn originator_id_roundtrip() {
         let attr = PathAttribute::OriginatorId(Ipv4Addr::new(10, 0, 0, 1));
         let mut buf = Vec::new();
