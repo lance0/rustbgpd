@@ -8814,6 +8814,7 @@ mod l3_removed_vrf_cleanup {
                 vrf_ifindex: 43,
                 l3vxlan_ifindex: L3_IFINDEX,
                 table_id: 202,
+                local_vtep_ip: ipa("10.0.0.1"),
                 router_mac: l3_local_mac(),
             },
         )
