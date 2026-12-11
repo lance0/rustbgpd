@@ -374,3 +374,54 @@ async fn transient_group_delete_failure_retries_then_cleans_up() {
     }
     h.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn removed_vrf_failed_nhg_row_delete_eventually_settles() {
+    for keep_other_vrf in [true, false] {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        let mac = l3_router_mac();
+        let (group, members) = install_all_active(&mut h, mac, &["10.0.0.2", "10.0.0.3"]).await;
+        let mut remaining = IpVrfTable::new();
+        if keep_other_vrf {
+            let second = IpVrfId::new(202).unwrap();
+            let mut vrf = l3_ip_vrfs().get_by_id(l3_vrf_id()).unwrap().clone();
+            vrf.id = second;
+            vrf.name = "vrf202".into();
+            vrf.table_id = 202;
+            vrf.vrf_device = "vrf202".into();
+            vrf.l3vxlan_device = "l3vxlan202".into();
+            remaining.insert(vrf).unwrap();
+        }
+        // The foreign replacement spares the route. The next write is the
+        // NHG row delete, which fails once; its scope must survive pruning.
+        h.handle
+            .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, ipa("10.0.1.9"), false);
+        h.handle.inject_failure_io(None);
+        h.intent_tx
+            .send(l3_intent(2, remaining, RemoteIpPrefixTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            h.handle.kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, mac),
+            Some(group)
+        );
+
+        for _ in 0..8 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            h.handle.push_event(KernelEvent::KernelStateChanged).await;
+            h.next_report().await;
+            if !h.handle.nexthop_ops().contains_key(&group) {
+                break;
+            }
+        }
+        assert!(
+            !h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac),
+            "row stranded after VRF removal (other VRF configured: {keep_other_vrf})"
+        );
+        let nhs = h.handle.nexthop_ops();
+        assert!(!nhs.contains_key(&group));
+        assert!(members.iter().all(|id| !nhs.contains_key(id)));
+        assert!(h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()));
+        h.shutdown().await;
+    }
+}

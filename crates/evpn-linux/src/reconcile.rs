@@ -5726,6 +5726,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .map(|receipt| receipt.vrf_id),
         );
         needed.extend(owned.kernel_fdb.values().map(|receipt| receipt.vrf_id));
+        needed.extend(
+            self.state
+                .l3_groups
+                .iter_route_refs()
+                .map(|(_, key)| key.vrf_id),
+        );
         needed.extend(self.state.adopted_l3_routes.keys().map(|(id, _)| *id));
         needed.extend(self.state.adopted_l3_neighbors.values().copied());
         needed.extend(self.state.adopted_l3_fdb.values().map(|row| row.vrf_id));
