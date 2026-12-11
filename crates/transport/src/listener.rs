@@ -2533,11 +2533,9 @@ fn plan_add_only_listener_generation<'a>(
         ));
     }
 
-    let desired_options = ListenerSocketOptions {
-        tcp_ao_keys: desired.to_vec(),
-        ..ListenerSocketOptions::default()
-    };
-    validate_listener_tcp_ao_capacity(&desired_options)?;
+    for is_v4 in [true, false] {
+        validate_listener_tcp_ao_capacity(family_tcp_ao_keys(desired, is_v4))?;
+    }
     let mut additions = Vec::new();
     for old_owner in current {
         let identity = listener_owner_identity(old_owner);
@@ -2697,8 +2695,7 @@ fn family_mkt_owners(
     keys: &[TcpAoListenerKey],
     is_v4: bool,
 ) -> Vec<crate::socket_opts::TcpAoMktOwner<'_>> {
-    keys.iter()
-        .filter(|key| key.peer.is_ipv4() == is_v4)
+    family_tcp_ao_keys(keys, is_v4)
         .map(|owner| crate::socket_opts::TcpAoMktOwner {
             owner: owner.owner,
             peer: owner.peer,
@@ -2753,7 +2750,8 @@ fn bind_socket2_listener_with<F>(
 where
     F: FnMut(&Socket, &TcpAoListenerKey, &TcpAoConfig) -> std::io::Result<()>,
 {
-    validate_listener_tcp_ao_capacity(options)?;
+    let family_keys = family_tcp_ao_keys(&options.tcp_ao_keys, addr.is_ipv4());
+    validate_listener_tcp_ao_capacity(family_keys.clone())?;
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -2781,11 +2779,7 @@ where
     socket.bind(&SockAddr::from(addr))?;
     // Keys whose peer family cannot reach this socket belong to the sibling
     // family listener and are installed there.
-    for key in options
-        .tcp_ao_keys
-        .iter()
-        .filter(|key| key.peer.is_ipv4() == addr.is_ipv4())
-    {
+    for key in family_keys {
         // This installs a peer-specific MKT, not the socket-wide
         // `ao_required` bit. Linux tcp_ao_required() returns true for either
         // ao_info->ao_required or a matching MKT, and tcp_inbound_hash()
@@ -2918,18 +2912,24 @@ fn listener_gtsm_outbound_required(is_v4: bool, policies: &[TtlSecurityListenerP
         .any(|policy| policy.hops.is_some() && policy.peer.is_ipv4() == is_v4)
 }
 
-fn validate_listener_tcp_ao_capacity(options: &ListenerSocketOptions) -> std::io::Result<()> {
-    let key_count = options
-        .tcp_ao_keys
-        .iter()
-        .try_fold(0usize, |count, owner| {
-            count.checked_add(owner.config.0.len()).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "TCP-AO listener key count overflow",
-                )
-            })
-        })?;
+fn family_tcp_ao_keys(
+    keys: &[TcpAoListenerKey],
+    is_v4: bool,
+) -> impl Iterator<Item = &TcpAoListenerKey> + Clone {
+    keys.iter().filter(move |key| key.peer.is_ipv4() == is_v4)
+}
+
+fn validate_listener_tcp_ao_capacity<'a>(
+    mut keys: impl Iterator<Item = &'a TcpAoListenerKey>,
+) -> std::io::Result<()> {
+    let key_count = keys.try_fold(0usize, |count, owner| {
+        count.checked_add(owner.config.0.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TCP-AO listener key count overflow",
+            )
+        })
+    })?;
     if key_count > TCP_AO_MAX_INSPECT_KEYS {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -4691,10 +4691,49 @@ mod tests {
         tokio::task::yield_now().await;
     }
 
+    #[tokio::test]
+    async fn listener_tcp_ao_capacity_is_per_bound_family() {
+        let mut options = listener_options_with_key_count(TCP_AO_MAX_INSPECT_KEYS);
+        let mut v6 = tcp_ao_owner();
+        v6.peer = "::1".parse().unwrap();
+        v6.prefix_len = 128;
+        options.tcp_ao_keys.push(v6);
+        for (addr, expected) in [("127.0.0.1:0", TCP_AO_MAX_INSPECT_KEYS), ("[::1]:0", 1)] {
+            let mut installed = 0;
+            bind_socket2_listener_with(addr.parse().unwrap(), &options, |_, _, _| {
+                installed += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(installed, expected);
+        }
+    }
+
+    #[test]
+    fn listener_tcp_ao_capacity_allows_mixed_family_append() {
+        let mut desired = listener_options_with_key_count(TCP_AO_MAX_INSPECT_KEYS);
+        let mut v6 = tcp_ao_owner();
+        v6.peer = "::1".parse().unwrap();
+        v6.prefix_len = 128;
+        desired.tcp_ao_keys.push(v6);
+        let mut current = desired.tcp_ao_keys.clone();
+        current[0].config.0.pop();
+        let additions = plan_add_only_listener_generation(
+            &current,
+            &desired.tcp_ao_keys,
+            TcpAoRotationGeneration::STARTUP,
+            TcpAoRotationGeneration::new(2).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].1.send_id, 255);
+    }
+
     #[test]
     fn listener_tcp_ao_capacity_accepts_4096_and_rejects_4097_before_install() {
         let at_limit = listener_options_with_key_count(TCP_AO_MAX_INSPECT_KEYS);
-        validate_listener_tcp_ao_capacity(&at_limit).expect("4,096 listener MKTs must be valid");
+        validate_listener_tcp_ao_capacity(at_limit.tcp_ao_keys.iter())
+            .expect("4,096 listener MKTs must be valid");
 
         let over_limit = listener_options_with_key_count(TCP_AO_MAX_INSPECT_KEYS + 1);
         let installed = RefCell::new(0usize);
@@ -5113,6 +5152,7 @@ mod tests {
                 keyring: &staged_static,
             },
         ];
+        crate::socket_opts::seed_tcp_ao_noise(&accepted.stream, 1, 0);
         let selection_preflight = crate::socket_opts::preflight_tcp_ao_rnext(
             &accepted.stream,
             &selection_owners,
@@ -5130,6 +5170,20 @@ mod tests {
         assert_eq!(selection.snapshot.keys.len(), 4);
         assert_eq!(selection.snapshot.current_key, 3);
         assert_eq!(selection.snapshot.rnext_key, 4);
+        assert_eq!(selection.snapshot.pkt_ao_required, 1);
+        // Socket-wide failures during the wait must not turn a retryable
+        // observation into a terminal error that resets the whole cohort.
+        crate::socket_opts::seed_tcp_ao_noise(&accepted.stream, 2, 1);
+        assert!(matches!(
+            crate::socket_opts::observe_tcp_ao_successor(
+                &accepted.stream,
+                &selection_owners,
+                selected_owner,
+                selected_owner.peer,
+                selection.successor_baseline,
+            ),
+            Err(crate::socket_opts::TcpAoSuccessorObservationError::AwaitingPeer(_))
+        ));
 
         let client_successor = desired_static.0[2].clone();
         crate::socket_opts::set_tcp_ao_config(
@@ -5186,7 +5240,7 @@ mod tests {
             &selection_owners,
             selected_owner,
             "127.0.0.2".parse().unwrap(),
-            selection.successor_pkt_good_baseline,
+            selection.successor_baseline,
         )
         .unwrap_or_else(|error| panic!("successor observation failed: {error}"));
         assert_eq!(observed.current_key, 4);
@@ -5206,8 +5260,8 @@ mod tests {
             ]
         );
         assert_eq!(observed.pkt_bad, 0);
-        assert_eq!(observed.pkt_key_not_found, 0);
-        assert_eq!(observed.pkt_ao_required, 0);
+        assert_eq!(observed.pkt_key_not_found, 1);
+        assert_eq!(observed.pkt_ao_required, 2);
         let predecessor = observed
             .keys
             .iter()
@@ -5223,7 +5277,7 @@ mod tests {
         assert!(successor.is_current);
         assert!(successor.is_rnext);
         assert!(
-            successor.pkt_good > selection.successor_pkt_good_baseline,
+            successor.pkt_good > selection.successor_baseline.pkt_good,
             "successor traffic proof must be generation-relative"
         );
         let mut committed_static = staged_static.clone();
@@ -5232,6 +5286,81 @@ mod tests {
             committed_static.0[1].deprecated,
             "predecessor metadata becomes deprecated only after observation"
         );
+
+        // A fresh connection with the right predecessor but wrong successor
+        // material must fail selection, not wait indefinitely for adoption.
+        let client_config = static_config.clone();
+        let wrong = tokio::task::spawn_blocking(move || {
+            connect_from(
+                "127.0.0.2".parse().unwrap(),
+                destination,
+                Some(&client_config),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let child = tokio::time::timeout(Duration::from_secs(2), accept_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let peer = child.peer_addr.ip();
+        crate::socket_opts::set_tcp_ao_config(
+            &socket2::SockRef::from(&child.stream),
+            peer,
+            32,
+            &client_successor,
+            crate::socket_opts::TcpAoSocketRole::Listener,
+        )
+        .unwrap();
+        let proof = crate::socket_opts::preflight_tcp_ao_rnext(
+            &child.stream,
+            &selection_owners,
+            selected_owner,
+            peer,
+        )
+        .unwrap();
+        let applied =
+            crate::socket_opts::apply_tcp_ao_rnext(&child.stream, &proof, selected_owner, peer)
+                .unwrap();
+        let mut wrong_key = client_successor;
+        wrong_key.key = "different-successor".into();
+        crate::socket_opts::set_tcp_ao_config(
+            &wrong,
+            destination.ip(),
+            32,
+            &wrong_key,
+            crate::socket_opts::TcpAoSocketRole::ActiveOpen,
+        )
+        .unwrap();
+        assert_eq!(wrong.send(b"x").unwrap(), 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let info = crate::socket_opts::get_tcp_ao_info(&child.stream).unwrap();
+                if info
+                    .keys
+                    .iter()
+                    .any(|key| key.recv_id == 4 && key.pkt_bad > 0)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the kernel must attribute the mismatch to the successor");
+        assert!(matches!(
+            crate::socket_opts::observe_tcp_ao_successor(
+                &child.stream,
+                &selection_owners,
+                selected_owner,
+                peer,
+                applied.successor_baseline,
+            ),
+            Err(crate::socket_opts::TcpAoSuccessorObservationError::Failed(error))
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        drop((wrong, child));
 
         let mut mismatched = static_config.clone();
         mismatched.0[1].key = "kernel-receipt-wrong-secret".into();

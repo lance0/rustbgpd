@@ -779,9 +779,9 @@ pub(crate) struct PeerSession {
     /// Immutable final selection/deprecation candidate retained between
     /// one-shot SIGHUP observation attempts.
     tcp_ao_pending_selection: Option<crate::config::TcpAoSessionSelection>,
-    /// Successor per-MKT good-packet counter captured immediately before the
-    /// local `RNext` setter. A later observation requires a strict increase.
-    tcp_ao_successor_pkt_good_baseline: Option<u64>,
+    /// Per-MKT proof for this stream and selection only. Identical retries
+    /// retain it; a reconnect or another generation must start afresh.
+    tcp_ao_successor_baseline: Option<crate::socket_opts::TcpAoSuccessorBaseline>,
     tcp_ao_selection_observed: bool,
     /// Teardown was triggered by NOTIFICATION semantics (inbound or outbound).
     /// RFC 8538: only preserves routes when Notification GR was negotiated.
@@ -2800,7 +2800,7 @@ impl PeerSession {
             tcp_ao_accept_only_session,
             tcp_ao_selected_owner,
             tcp_ao_pending_selection: None,
-            tcp_ao_successor_pkt_good_baseline: None,
+            tcp_ao_successor_baseline: None,
             tcp_ao_selection_observed: false,
             notification_teardown: false,
             received_hard_reset: false,
@@ -3764,7 +3764,7 @@ impl PeerSession {
                             self.tcp_ao_stream_was_accepted = false;
                             self.tcp_ao_accept_only_session = false;
                             self.tcp_ao_selected_owner = None;
-                            self.tcp_ao_successor_pkt_good_baseline = None;
+                            self.tcp_ao_successor_baseline = None;
                             self.tcp_ao_selection_observed = false;
                             self.cancel_outbound_replay();
                             self.writer_bulk_admitted = 0;

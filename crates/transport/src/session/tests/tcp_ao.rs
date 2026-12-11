@@ -432,7 +432,7 @@ async fn tcp_ao_disconnect_physically_clears_socket_selected_owner_and_observati
     session.tcp_ao_accept_only_session = true;
     session.tcp_ao_selected_owner = Some(selected_owner);
     session.tcp_ao_pending_selection = Some(pending.clone());
-    session.tcp_ao_successor_pkt_good_baseline = Some(41);
+    session.tcp_ao_successor_baseline = Some(crate::socket_opts::TcpAoSuccessorBaseline::default());
     session.tcp_ao_selection_observed = true;
 
     session.close_tcp();
@@ -441,7 +441,7 @@ async fn tcp_ao_disconnect_physically_clears_socket_selected_owner_and_observati
     assert!(session.tcp_ao_accept_only_session);
     assert!(session.tcp_ao_selected_owner.is_none());
     assert_eq!(session.tcp_ao_pending_selection.as_ref(), Some(&pending));
-    assert!(session.tcp_ao_successor_pkt_good_baseline.is_none());
+    assert!(session.tcp_ao_successor_baseline.is_none());
     assert!(!session.tcp_ao_selection_observed);
 }
 
