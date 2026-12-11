@@ -761,6 +761,314 @@ mod inbound_auth {
         let accepted = expect_accept(&mut accept_rx).await;
         expect_data_flows(v4_still, accepted).await;
     }
+
+    fn pipelined_first_flight_bytes(peer_asn: u32, next_hop: std::net::Ipv4Addr) -> Vec<u8> {
+        use rustbgpd_wire::{
+            Afi, AsPath, AsPathSegment, Capability, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode,
+            Message, OpenMessage, Origin, PathAttribute, Safi, UpdateMessage, encode_message,
+        };
+        let open = Message::Open(OpenMessage {
+            version: 4,
+            my_as: u16::try_from(peer_asn).unwrap(),
+            hold_time: 90,
+            bgp_identifier: std::net::Ipv4Addr::new(10, 0, 0, 2),
+            capabilities: vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::FourOctetAs { asn: peer_asn },
+            ],
+        });
+        let update = Message::Update(UpdateMessage::build(
+            &[Ipv4NlriEntry {
+                path_id: 0,
+                prefix: Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24),
+            }],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![peer_asn])],
+                }),
+                PathAttribute::NextHop(next_hop),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ));
+        let mut flight = Vec::new();
+        flight.extend_from_slice(&encode_message(&open).expect("encode OPEN"));
+        flight.extend_from_slice(&encode_message(&Message::Keepalive).expect("encode KEEPALIVE"));
+        flight.extend_from_slice(&encode_message(&update).expect("encode UPDATE"));
+        flight
+    }
+
+    fn extract_announced_prefixes(update: rustbgpd_rib::RibUpdate) -> Vec<rustbgpd_wire::Prefix> {
+        match update {
+            rustbgpd_rib::RibUpdate::SessionRoutes { routes, .. } => {
+                extract_announced_prefixes(*routes)
+            }
+            rustbgpd_rib::RibUpdate::RoutesReceived { announced, .. }
+            | rustbgpd_rib::RibUpdate::WireRoutesReceived(
+                rustbgpd_rib::update::WireRoutesReceived { announced, .. },
+            ) => announced.into_iter().map(|route| route.prefix).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn gtsm_session_config(peer_addr: SocketAddr) -> rustbgpd_transport::TransportConfig {
+        let mut peer =
+            rustbgpd_fsm::PeerConfig::new(65001, 65002, std::net::Ipv4Addr::new(10, 0, 0, 1));
+        peer.families = vec![(rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Unicast)];
+        let mut config = rustbgpd_transport::TransportConfig::new(peer, peer_addr);
+        config.ttl_security_hops = Some(std::num::NonZeroU8::MIN);
+        config
+    }
+
+    /// Connect to a listening socket before `BgpListener::run()` calls
+    /// `accept()`, write the entire pipelined `OPEN + KEEPALIVE + UPDATE`
+    /// first flight (and optionally `shutdown(Write)`), then run `accept()`
+    /// and drive `PeerHandle::spawn_inbound`.
+    async fn drive_pipelined_gtsm_inbound(
+        bind_addr: SocketAddr,
+        selector_peer: IpAddr,
+        prefix_len: u8,
+        client_ttl: u32,
+        half_close_after_flight: bool,
+    ) -> (
+        rustbgpd_transport::PeerHandle,
+        mpsc::Receiver<rustbgpd_rib::RibUpdate>,
+        std::net::TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (accept_tx, mut accept_rx) = mpsc::channel(4);
+        let options = ListenerSocketOptions {
+            ttl_security: vec![TtlSecurityListenerPolicy {
+                owner: TcpAoListenerOwnerKind::Static,
+                peer: selector_peer,
+                prefix_len,
+                hops: Some(std::num::NonZeroU8::MIN),
+            }],
+            ..ListenerSocketOptions::default()
+        };
+        let listener = BgpListener::bind_with_options(bind_addr, accept_tx, options)
+            .await
+            .expect("listener bind with GTSM selector");
+        let server_addr = listener.local_addr().unwrap();
+
+        // Client completes the 3-way handshake and queues OPEN + KEEPALIVE +
+        // UPDATE in the kernel before `listener.run()` ever calls `accept()`
+        // or installs `IP_MINTTL` / `IPV6_MINHOPCOUNT` on the child socket.
+        let flight = pipelined_first_flight_bytes(65002, std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let client = tokio::task::spawn_blocking(move || {
+            let mut stream =
+                connect_client(server_addr, None, None, Some(client_ttl)).expect("client connect");
+            stream.write_all(&flight).expect("write pipelined flight");
+            stream.flush().expect("flush pipelined flight");
+            if half_close_after_flight {
+                stream
+                    .shutdown(std::net::Shutdown::Write)
+                    .expect("half-close client write side");
+            }
+            stream
+        })
+        .await
+        .expect("client pipelined write task");
+
+        // Now accept: `BgpListener::run` installs `set_gtsm` on the child,
+        // after the client's first flight is already queued on that child.
+        let listener_task = tokio::spawn(listener.run());
+        let accepted = expect_accept(&mut accept_rx).await;
+
+        let (rib_tx, rib_rx) = mpsc::channel(32);
+        let handle = rustbgpd_transport::PeerHandle::spawn_inbound(
+            gtsm_session_config(accepted.peer_addr),
+            rustbgpd_telemetry::BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            accepted.stream,
+            None,
+            None,
+            None,
+            false,
+        );
+        handle.start().await.expect("start inbound session");
+        (handle, rib_rx, client, listener_task)
+    }
+
+    /// Regression: a too-distant peer (TTL 254 against a 1-hop / min-TTL 255
+    /// selector) that pipelines `OPEN + KEEPALIVE + UPDATE` before `accept()`
+    /// installs `IP_MINTTL` must not reach `Established`, expose parsed peer
+    /// OPEN state, or import any route into the RIB. A compliant TTL-255 peer
+    /// using the exact same pipelined first flight must establish and import
+    /// its route.
+    #[tokio::test]
+    async fn ttl_security_blocks_pipelined_first_flight_before_accept() {
+        let (handle, mut rib_rx, _client, listener_task) = drive_pipelined_gtsm_inbound(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            32,
+            254,
+            false,
+        )
+        .await;
+
+        // Give the session plenty of time to send OPEN, poll TCP_INFO, and
+        // (on the buggy path) drain the queued OPEN + KEEPALIVE + UPDATE.
+        let unexpected = tokio::time::timeout(Duration::from_millis(500), rib_rx.recv()).await;
+        assert!(
+            unexpected.is_err(),
+            "too-distant pipelined peer must not produce any RIB update"
+        );
+        let state = handle.query_state().await.expect("query low-TTL session");
+        assert_eq!(
+            state.fsm_state,
+            rustbgpd_fsm::SessionState::OpenSent,
+            "too-distant pipelined peer must remain gated in OpenSent"
+        );
+        assert_eq!(
+            state.remote_router_id, None,
+            "too-distant pipelined peer OPEN must not be parsed"
+        );
+        handle.shutdown().await.unwrap().unwrap();
+        listener_task.abort();
+
+        // Control: compliant TTL-255 peer with the identical pipelined first
+        // flight must establish and import 203.0.113.0/24.
+        let (handle, mut rib_rx, _client, listener_task) = drive_pipelined_gtsm_inbound(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            32,
+            255,
+            false,
+        )
+        .await;
+        let expected_prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(203, 0, 113, 0),
+            24,
+        ));
+        let imported = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(update) = rib_rx.recv().await {
+                if extract_announced_prefixes(update).contains(&expected_prefix) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("compliant TTL-255 pipelined peer timed out waiting for route import");
+        assert!(
+            imported,
+            "compliant TTL-255 pipelined peer must import route"
+        );
+        let state = handle.query_state().await.expect("query compliant session");
+        assert_eq!(state.fsm_state, rustbgpd_fsm::SessionState::Established);
+        handle.shutdown().await.unwrap().unwrap();
+        listener_task.abort();
+    }
+
+    /// A too-distant peer that pipelines `OPEN + KEEPALIVE + UPDATE + FIN`
+    /// before `accept()` must also process zero pipelined bytes and tear down
+    /// without reaching `Established` or importing routes.
+    #[tokio::test]
+    async fn ttl_security_blocks_pipelined_first_flight_with_fin_before_accept() {
+        let (handle, mut rib_rx, _client, listener_task) = drive_pipelined_gtsm_inbound(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            32,
+            254,
+            true,
+        )
+        .await;
+
+        let unexpected = tokio::time::timeout(Duration::from_millis(500), rib_rx.recv()).await;
+        assert!(
+            unexpected.is_err(),
+            "too-distant pipelined+FIN peer must not produce any RIB update"
+        );
+        let state = handle
+            .query_state()
+            .await
+            .expect("query low-TTL+FIN session");
+        assert_ne!(
+            state.fsm_state,
+            rustbgpd_fsm::SessionState::Established,
+            "too-distant pipelined+FIN peer must not establish"
+        );
+        assert_eq!(
+            state.remote_router_id, None,
+            "too-distant pipelined+FIN peer OPEN must not be parsed"
+        );
+        handle.shutdown().await.unwrap().unwrap();
+        listener_task.abort();
+    }
+
+    /// Same pipelined-before-accept regression on IPv6 (`::1`, `IPV6_MINHOPCOUNT`).
+    #[tokio::test]
+    async fn ttl_security_blocks_pipelined_first_flight_before_accept_ipv6() {
+        let (handle, mut rib_rx, _client, listener_task) = drive_pipelined_gtsm_inbound(
+            "[::1]:0".parse().unwrap(),
+            "::1".parse().unwrap(),
+            128,
+            254,
+            false,
+        )
+        .await;
+
+        let unexpected = tokio::time::timeout(Duration::from_millis(500), rib_rx.recv()).await;
+        assert!(
+            unexpected.is_err(),
+            "too-distant IPv6 pipelined peer must not produce any RIB update"
+        );
+        let state = handle
+            .query_state()
+            .await
+            .expect("query low-hop-limit IPv6 session");
+        assert_eq!(
+            state.fsm_state,
+            rustbgpd_fsm::SessionState::OpenSent,
+            "too-distant IPv6 pipelined peer must remain gated in OpenSent"
+        );
+        assert_eq!(
+            state.remote_router_id, None,
+            "too-distant IPv6 pipelined peer OPEN must not be parsed"
+        );
+        handle.shutdown().await.unwrap().unwrap();
+        listener_task.abort();
+
+        let (handle, mut rib_rx, _client, listener_task) = drive_pipelined_gtsm_inbound(
+            "[::1]:0".parse().unwrap(),
+            "::1".parse().unwrap(),
+            128,
+            255,
+            false,
+        )
+        .await;
+        let expected_prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(203, 0, 113, 0),
+            24,
+        ));
+        let imported = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(update) = rib_rx.recv().await {
+                if extract_announced_prefixes(update).contains(&expected_prefix) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("compliant IPv6 hop-limit 255 pipelined peer timed out waiting for route import");
+        assert!(imported, "compliant IPv6 pipelined peer must import route");
+        let state = handle
+            .query_state()
+            .await
+            .expect("query compliant IPv6 session");
+        assert_eq!(state.fsm_state, rustbgpd_fsm::SessionState::Established);
+        handle.shutdown().await.unwrap().unwrap();
+        listener_task.abort();
+    }
 }
 
 #[tokio::test]

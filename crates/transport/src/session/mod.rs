@@ -238,6 +238,49 @@ const MAX_GATE_HOLD_ADMISSIONS: u8 = 8;
 /// input.
 const PARKED_HOLD_PROBE: usize = 4096;
 
+/// Initial poll interval for checking `TCP_INFO.tcpi_bytes_acked` on a gated
+/// inbound GTSM connection after our outbound `OPEN` is queued.
+const GTSM_ACK_POLL_INITIAL: Duration = Duration::from_millis(1);
+/// Maximum poll interval while awaiting a GTSM-verified ACK for our `OPEN`.
+/// Total wait duration is bounded by the existing `OpenSent` Hold timer.
+const GTSM_ACK_POLL_MAX: Duration = Duration::from_millis(50);
+
+/// Inbound GTSM read gate (RFC 5082 passive-open defense).
+///
+/// Holds the TCP read arm closed until Linux `TCP_INFO.tcpi_bytes_acked`
+/// advances by at least our outbound `OPEN`'s encoded length, proving the
+/// peer delivered an ACK that survived `IP_MINTTL` / `IPV6_MINHOPCOUNT`
+/// before any pipelined first-flight bytes are read or parsed.
+struct GtsmOpenAckGate {
+    baseline_bytes_acked: u64,
+    required_bytes: u64,
+    poll_delay: Duration,
+    next_poll: Pin<Box<Sleep>>,
+}
+
+impl GtsmOpenAckGate {
+    fn new(baseline_bytes_acked: u64, required_bytes: u64) -> Self {
+        Self {
+            baseline_bytes_acked,
+            required_bytes,
+            poll_delay: GTSM_ACK_POLL_INITIAL,
+            next_poll: Box::pin(tokio::time::sleep(GTSM_ACK_POLL_INITIAL)),
+        }
+    }
+
+    fn advance_poll(&mut self) {
+        self.poll_delay = self.poll_delay.saturating_mul(2).min(GTSM_ACK_POLL_MAX);
+        self.next_poll = Box::pin(tokio::time::sleep(self.poll_delay));
+    }
+}
+
+async fn poll_gtsm_open_ack_gate_timer(gate: &mut Option<GtsmOpenAckGate>) {
+    match gate.as_mut() {
+        Some(gate) => gate.next_poll.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Runtime for a single BGP peer session.
 ///
 /// Owns the FSM, TCP stream, timers, and read buffer. Runs as a single
@@ -468,6 +511,18 @@ pub(crate) struct PeerSession {
     /// An unpromoted inbound candidate fell to Idle, so its accepted
     /// connection is gone and it can no longer be claimed for promotion.
     collision_candidate_lost: bool,
+    /// Whether this accepted inbound GTSM connection still needs to arm
+    /// [`Self::gtsm_open_ack_gate`] when it sends its initial `OPEN`. Cleared
+    /// once armed or when the accepted socket disconnects, so later active
+    /// outbound reconnects (which install `IP_MINTTL` before `connect(2)`) do
+    /// not wait for an inbound gate.
+    inbound_gtsm_gate_pending: bool,
+    /// Inbound GTSM read gate (RFC 5082 passive-open defense). While `Some`,
+    /// `read_tcp` and `handle_hold_timer_expiry`'s pending-input probe stay
+    /// closed so zero bytes from a pipelined first flight are processed until
+    /// Linux `TCP_INFO.tcpi_bytes_acked` advances across our outbound `OPEN`.
+    /// Wait duration is bounded by the existing `OpenSent` Hold timer.
+    gtsm_open_ack_gate: Option<GtsmOpenAckGate>,
     /// In-flight outbound TCP connect attempt. Polled by the main event loop
     /// so control commands remain responsive during connection establishment.
     connect_task: Option<ConnectTask>,
@@ -2598,6 +2653,8 @@ impl PeerSession {
             }
             None => (None, None, None, None, None, None, None, None, None, None),
         };
+        let inbound_gtsm_gate_pending =
+            cfg!(target_os = "linux") && read_half.is_some() && config.ttl_security_hops.is_some();
         let connection = read_half
             .as_ref()
             .and_then(|read_half| ConnectionStamp::of(read_half, &config.link_state));
@@ -2670,6 +2727,8 @@ impl PeerSession {
             },
             collision_verdict_timer: None,
             collision_candidate_lost: false,
+            inbound_gtsm_gate_pending,
+            gtsm_open_ack_gate: None,
             connect_task: None,
             connect_failure_episode: ConnectFailureEpisode::default(),
             outbound_rx,
@@ -3311,6 +3370,97 @@ impl PeerSession {
         }
     }
 
+    pub(super) fn gtsm_read_gated(&self) -> bool {
+        self.gtsm_open_ack_gate.is_some()
+    }
+
+    pub(super) fn clear_gtsm_open_ack_gate(&mut self) {
+        self.inbound_gtsm_gate_pending = false;
+        self.gtsm_open_ack_gate = None;
+    }
+
+    pub(super) fn arm_gtsm_open_ack_gate(&mut self, baseline_bytes_acked: u64, open_len: u64) {
+        self.gtsm_open_ack_gate = Some(GtsmOpenAckGate::new(baseline_bytes_acked, open_len));
+    }
+
+    pub(super) fn prepare_inbound_gtsm_open_ack_baseline(&self) -> std::io::Result<u64> {
+        let read_half = self.read_half.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "inbound GTSM session has no active socket",
+            )
+        })?;
+        // Idempotent when `BgpListener` already installed GTSM on accept; also
+        // enforces GTSM if the connection was accepted right before a reload
+        // turned `ttl_security` on or was handed directly to `spawn_inbound`.
+        if let Some(hops) = self.config.ttl_security_hops {
+            let peer_addr = read_half.peer_addr()?;
+            crate::socket_opts::set_gtsm(
+                &socket2::SockRef::from(read_half.as_ref()),
+                peer_addr,
+                hops,
+            )?;
+        }
+        let snapshot = crate::socket_opts::tcp_ack_snapshot(read_half.as_ref())?;
+        Ok(snapshot.bytes_acked)
+    }
+
+    async fn poll_gtsm_open_ack_gate(&mut self) {
+        let Some(gate) = self.gtsm_open_ack_gate.as_mut() else {
+            return;
+        };
+        let Some(read_half) = self.read_half.as_ref() else {
+            self.gtsm_open_ack_gate = None;
+            return;
+        };
+        match crate::socket_opts::tcp_ack_snapshot(read_half.as_ref()) {
+            Ok(snapshot)
+                if snapshot
+                    .bytes_acked
+                    .saturating_sub(gate.baseline_bytes_acked)
+                    >= gate.required_bytes =>
+            {
+                debug!(
+                    peer = %self.peer_label,
+                    bytes_acked = snapshot.bytes_acked,
+                    baseline = gate.baseline_bytes_acked,
+                    required = gate.required_bytes,
+                    "outbound OPEN acknowledged under GTSM; opening inbound read arm"
+                );
+                self.gtsm_open_ack_gate = None;
+            }
+            Ok(snapshot) if !snapshot.established => {
+                debug!(
+                    peer = %self.peer_label,
+                    bytes_acked = snapshot.bytes_acked,
+                    baseline = gate.baseline_bytes_acked,
+                    required = gate.required_bytes,
+                    "inbound GTSM peer closed before acknowledging outbound OPEN; tearing down without reading pipelined input"
+                );
+                self.peer_tcp_loss = true;
+                self.session_telemetry_metric_lease
+                    .latch_down_reason(SessionDownReason::RemoteNoNotification);
+                self.handle_tcp_disconnect();
+                self.drive_fsm(Event::TcpConnectionFails).await;
+            }
+            Ok(_) => {
+                gate.advance_poll();
+            }
+            Err(error) => {
+                warn!(
+                    peer = %self.peer_label,
+                    %error,
+                    "failed to inspect TCP_INFO for inbound GTSM gate; closing connection"
+                );
+                self.peer_tcp_loss = true;
+                self.session_telemetry_metric_lease
+                    .latch_down_reason(SessionDownReason::TransportError);
+                self.handle_tcp_disconnect();
+                self.drive_fsm(Event::TcpConnectionFails).await;
+            }
+        }
+    }
+
     pub(super) fn record_otc_routes_blocked(
         &mut self,
         reason: rustbgpd_telemetry::reason_labels::OtcBlockReason,
@@ -3389,6 +3539,7 @@ impl PeerSession {
             let read_active = self.read_half.is_some()
                 && self.fsm.state() != SessionState::Idle
                 && !self.collision_verdict_pending()
+                && !self.gtsm_read_gated()
                 && !input_parked;
 
             let replay_waiting = self
@@ -3407,6 +3558,7 @@ impl PeerSession {
                 commands,
                 reconnect_timer,
                 collision_verdict_timer,
+                gtsm_open_ack_gate,
                 connect_task,
                 outbound_rx,
                 writer_join,
@@ -3529,6 +3681,14 @@ impl PeerSession {
 
                 () = poll_timer(collision_verdict_timer) => {
                     self.expire_collision_verdict_wait().await;
+                }
+
+                // Poll Linux TCP_INFO.tcpi_bytes_acked while an inbound GTSM
+                // connection waits for its outbound OPEN to be acknowledged
+                // through IP_MINTTL / IPV6_MINHOPCOUNT. Total wait is bounded
+                // by the existing OpenSent Hold timer above.
+                () = poll_gtsm_open_ack_gate_timer(gtsm_open_ack_gate) => {
+                    self.poll_gtsm_open_ack_gate().await;
                 }
 
                 // Deferred BMP peer-state reset after a dropped

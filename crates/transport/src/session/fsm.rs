@@ -605,6 +605,17 @@ impl PeerSession {
     /// [`MAX_GATE_HOLD_ADMISSIONS`] consecutive ones with the gate never
     /// reopening, the wait continues under the bounded full-channel policy.
     pub(super) async fn handle_hold_timer_expiry(&mut self) {
+        // An inbound GTSM session whose read arm is gated awaiting a
+        // hop-count-verified ACK for our outbound OPEN must never inspect or
+        // admit pipelined bytes from the receive buffer on hold expiry.
+        if self.gtsm_read_gated() {
+            debug!(
+                peer = %self.peer_label,
+                "hold timer expired while awaiting GTSM-filtered ACK for outbound OPEN; tearing down without reading pipelined input"
+            );
+            self.drive_fsm(Event::HoldTimerExpires).await;
+            return;
+        }
         // Held only for the fleet-wide bound, with channel room, the session
         // waits for the RIB's pace like one behind its own spent budget, and
         // takes the gate's rule below; only a full channel is the bounded
@@ -1004,17 +1015,47 @@ impl PeerSession {
                 Action::SendOpen(mut open) => {
                     self.apply_local_gr_restart_state(&mut open);
                     let msg = Message::Open(open);
+                    let max_len = self.outbound_max_message_len();
+                    let encoded = match rustbgpd_wire::encode_message_with_limit(&msg, max_len) {
+                        Ok(buf) => buf.freeze(),
+                        Err(e) => {
+                            warn!(peer = %self.peer_label, error = %e, "failed to encode OPEN");
+                            self.handle_tcp_disconnect();
+                            follow_up.push(Event::TcpConnectionFails);
+                            return follow_up;
+                        }
+                    };
                     // Cache raw OPEN PDU for BMP Peer Up
-                    if self.bmp_tx.is_some()
-                        && let Ok(encoded) = rustbgpd_wire::encode_message(&msg)
-                    {
-                        self.local_open_pdu = Some(Bytes::from(encoded));
+                    if self.bmp_tx.is_some() {
+                        self.local_open_pdu = Some(encoded.clone());
                     }
-                    if let Err(e) = self.enqueue_priority(&msg) {
+                    let gtsm_baseline = if self.inbound_gtsm_gate_pending {
+                        self.inbound_gtsm_gate_pending = false;
+                        match self.prepare_inbound_gtsm_open_ack_baseline() {
+                            Ok(baseline) => Some(baseline),
+                            Err(e) => {
+                                warn!(
+                                    peer = %self.peer_label,
+                                    error = %e,
+                                    "failed to arm inbound GTSM OPEN-ACK gate; closing connection"
+                                );
+                                self.handle_tcp_disconnect();
+                                follow_up.push(Event::TcpConnectionFails);
+                                return follow_up;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let open_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                    if let Err(e) = self.enqueue_priority_encoded(&msg, encoded) {
                         warn!(peer = %self.peer_label, error = %e, "failed to send OPEN");
                         self.handle_tcp_disconnect();
                         follow_up.push(Event::TcpConnectionFails);
                         return follow_up;
+                    }
+                    if let Some(baseline_bytes_acked) = gtsm_baseline {
+                        self.arm_gtsm_open_ack_gate(baseline_bytes_acked, open_len);
                     }
                     self.metrics.record_message_sent(&self.peer_label, "open");
                 }
