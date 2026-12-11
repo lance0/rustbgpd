@@ -3389,18 +3389,16 @@ async fn complete_segment_df_wait(
     .unwrap();
 }
 
-fn runtime_ip_vrf_ready_status(
-    id: rustbgpd_evpn::IpVrfId,
-    name: &str,
-) -> rustbgpd_evpn::IpVrfDataplaneStatus {
+fn runtime_ip_vrf_ready_status(vrf: &rustbgpd_evpn::IpVrf) -> rustbgpd_evpn::IpVrfDataplaneStatus {
     rustbgpd_evpn::IpVrfDataplaneStatus {
-        vrf_id: id,
-        vrf_name: name.to_string(),
+        vrf_id: vrf.id,
+        vrf_name: vrf.name.clone(),
         status: rustbgpd_evpn::ip_vrf::IpVrfStatus::Ready {
             vrf_ifindex: 60,
             l3vxlan_ifindex: 61,
-            table_id: id.as_u32(),
-            router_mac: rustbgpd_evpn::MacAddress::new([0x02, 0, 0, 0, 0, 0x60]),
+            table_id: vrf.table_id,
+            local_vtep_ip: vrf.local_vtep_ip,
+            router_mac: vrf.router_mac,
         },
     }
 }
@@ -5694,7 +5692,9 @@ async fn runtime_actor_converger_additive_build_up_rollback_restores_imet_and_mo
         shutdown: tokio_util::sync::CancellationToken::new(),
     })
     .expect("Type 5 originator should spawn for a non-empty current IP-VRF table");
-    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(type5_id, "tenant-green")]);
+    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
+        candidate.ip_vrfs().get("tenant-green").unwrap(),
+    )]);
     let mut observations = std::collections::HashMap::new();
     observations.insert(type5_id, vec![runtime_local_ip_observation(type5_id)]);
     obs_tx.send_replace(Arc::new(observations));
@@ -5886,7 +5886,9 @@ async fn runtime_actor_converger_additive_build_up_publishes_all_actor_models() 
     })
     .expect("Type 5 originator should spawn for a non-empty current IP-VRF table");
     let type5_id = rustbgpd_evpn::IpVrfId::new(6000).unwrap();
-    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(type5_id, "tenant-green")]);
+    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
+        candidate.ip_vrfs().get("tenant-green").unwrap(),
+    )]);
     let mut observations = std::collections::HashMap::new();
     observations.insert(type5_id, vec![runtime_local_ip_observation(type5_id)]);
     obs_tx.send_replace(Arc::new(observations));
@@ -8117,7 +8119,9 @@ async fn runtime_actor_converger_ip_vrf_delete_publishes_dataplane_and_l3_model(
     })
     .expect("L3 originator should spawn for non-empty current model");
     let green_id = rustbgpd_evpn::IpVrfId::new(6000).unwrap();
-    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(green_id, "tenant-green")]);
+    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
+        current.ip_vrfs().get("tenant-green").unwrap(),
+    )]);
     let mut observations = std::collections::HashMap::new();
     observations.insert(green_id, vec![runtime_local_ip_observation(green_id)]);
     obs_tx.send_replace(Arc::new(observations));
@@ -8188,11 +8192,8 @@ async fn runtime_actor_converger_ip_vrf_redefine_reoriginates_type5() {
         remote_prefix_drop_counts_rx: watch::channel(Arc::default()).1,
         l2_remote_route_drop_counts_rx: watch::channel(Arc::default()).1,
     };
-    let (obs_tx, obs_rx) = watch::channel(Arc::new(std::collections::HashMap::<
-        rustbgpd_evpn::IpVrfId,
-        Vec<rustbgpd_evpn::ip_vrf::LocalIpRouteObservation>,
-    >::new()));
-    let (status_tx, status_rx) = watch::channel(Vec::<rustbgpd_evpn::IpVrfDataplaneStatus>::new());
+    let (obs_tx, obs_rx) = watch::channel(Arc::new(std::collections::HashMap::new()));
+    let (status_tx, status_rx) = watch::channel(Vec::new());
     let l3_handle = evpn_l3_originator::spawn(evpn_l3_originator::SpawnConfig {
         ip_vrfs: current_ip_vrfs,
         rib_tx: rib_tx.clone(),
@@ -8204,15 +8205,14 @@ async fn runtime_actor_converger_ip_vrf_redefine_reoriginates_type5() {
     })
     .expect("L3 originator should spawn for non-empty current model");
     let blue_id = rustbgpd_evpn::IpVrfId::new(5000).unwrap();
-    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(blue_id, "tenant-blue")]);
-    let mut observations = std::collections::HashMap::new();
-    observations.insert(blue_id, vec![runtime_local_ip_observation(blue_id)]);
-    obs_tx.send_replace(Arc::new(observations));
-    wait_for_recorded_evpn_key(
-        &injects,
-        "Type 5 originator should inject tenant-blue before redefine",
-    )
-    .await;
+    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
+        current.ip_vrfs().get("tenant-blue").unwrap(),
+    )]);
+    obs_tx.send_replace(Arc::new(std::collections::HashMap::from([(
+        blue_id,
+        vec![runtime_local_ip_observation(blue_id)],
+    )])));
+    wait_for_recorded_evpn_key(&injects, "inject tenant-blue before redefine").await;
     let old_key = injects.lock().await[0];
 
     let converger = EvpnRuntimeActorConverger {
@@ -8240,21 +8240,29 @@ async fn runtime_actor_converger_ip_vrf_redefine_reoriginates_type5() {
             .to_string(),
         "65000:5555"
     );
-    let deadline = StdInstant::now() + Duration::from_secs(2);
-    loop {
-        let observed_withdraws = withdraws.lock().await.clone();
-        let observed_injects = injects.lock().await.clone();
-        if observed_withdraws.contains(&old_key)
-            && observed_injects.iter().any(|key| *key != old_key)
-        {
-            break;
-        }
-        assert!(
-            StdInstant::now() < deadline,
-            "timed out waiting for Type 5 withdraw/re-inject after IP-VRF redefine; injects={observed_injects:?} withdraws={observed_withdraws:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Redefining local_vtep_ip and router_mac withdraws the old Type 5 and
+    // withholds re-origination until the dataplane reports Ready for the new
+    // definition.
+    wait_for_recorded_evpn_key_matching(
+        &withdraws,
+        "Type 5 withdraw after IP-VRF redefine",
+        |key| *key == old_key,
+    )
+    .await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        injects.lock().await.as_slice(),
+        &[old_key],
+        "redefined VRF must not re-originate under stale Ready before dataplane probes new local_vtep_ip/router_mac"
+    );
+
+    status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
+        candidate.ip_vrfs().get("tenant-blue").unwrap(),
+    )]);
+    wait_for_recorded_evpn_key_matching(&injects, "Type 5 re-inject after matching Ready", |key| {
+        *key != old_key
+    })
+    .await;
 
     l3_handle.shutdown().await;
     dataplane_handle.shutdown().await;

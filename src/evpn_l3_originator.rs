@@ -61,7 +61,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use rustbgpd_evpn::ip_vrf::{
-    IpVrfStatus, LocalIpRoute, OriginationError, originate_ip_prefix_route, select_overlay_gateway,
+    LocalIpRoute, OriginationError, originate_ip_prefix_route, select_overlay_gateway,
 };
 use rustbgpd_evpn::{
     EvpnIpPrefixValue, IpVrf, IpVrfDataplaneStatus, IpVrfId, IpVrfTable, LocalIpRouteObservation,
@@ -399,7 +399,7 @@ async fn reconcile(
             status_rows
                 .iter()
                 .find(|r| r.vrf_id == vrf.id)
-                .is_some_and(|r| matches!(r.status, IpVrfStatus::Ready { .. }))
+                .is_some_and(|r| r.status.is_ready_for(vrf))
         })
         .map(|vrf| (vrf.id, vrf))
         .collect();
@@ -846,7 +846,7 @@ fn predicted_key(vrf: &IpVrf, prefix: EvpnIpPrefixValue) -> EvpnRouteKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustbgpd_evpn::ip_vrf::IpVrfNotReady;
+    use rustbgpd_evpn::ip_vrf::{IpVrfNotReady, IpVrfStatus};
     use rustbgpd_evpn::{EvpnInstanceId, IpVrf, IpVrfId, MacAddress, RouteSource, RouteTarget};
     use rustbgpd_rib::RibCommandError;
     use rustbgpd_telemetry::BgpMetrics;
@@ -954,17 +954,22 @@ mod tests {
         )
     }
 
-    fn ready_status(vrf_id: u32) -> IpVrfDataplaneStatus {
+    fn ready_status_for(vrf: &IpVrf) -> IpVrfDataplaneStatus {
         IpVrfDataplaneStatus {
-            vrf_id: IpVrfId::new(vrf_id).unwrap(),
-            vrf_name: format!("vrf{vrf_id}"),
+            vrf_id: vrf.id,
+            vrf_name: vrf.name.clone(),
             status: IpVrfStatus::Ready {
                 vrf_ifindex: 10,
                 l3vxlan_ifindex: 20,
-                table_id: vrf_id,
-                router_mac: MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]),
+                table_id: vrf.table_id,
+                local_vtep_ip: vrf.local_vtep_ip,
+                router_mac: vrf.router_mac,
             },
         }
+    }
+
+    fn ready_status(vrf_id: u32) -> IpVrfDataplaneStatus {
+        ready_status_for(&vrf(vrf_id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))))
     }
 
     fn not_ready_status(vrf_id: u32) -> IpVrfDataplaneStatus {
@@ -1305,9 +1310,10 @@ mod tests {
             100,
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
         );
+        let ready = ready_status_for(&v);
         let mut h = Harness::new(vec![v]);
 
-        h.status_tx.send_replace(vec![ready_status(100)]);
+        h.status_tx.send_replace(vec![ready]);
         let mut obs_map = HashMap::new();
         obs_map.insert(
             IpVrfId::new(100).unwrap(),
@@ -1450,6 +1456,111 @@ mod tests {
         handle.shutdown().await;
         drop(obs_tx);
         drop(status_tx);
+    }
+
+    #[tokio::test]
+    async fn runtime_ip_vrf_redefine_of_router_mac_or_vtep_waits_for_matching_ready() {
+        let base_vtep = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let new_vtep = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 11));
+        let new_mac = MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x99]);
+
+        for (case, vtep, rmac) in [
+            ("router_mac", base_vtep, new_mac),
+            ("local_vtep_ip", new_vtep, vrf(100, base_vtep).router_mac),
+        ] {
+            let old_100 = vrf(100, base_vtep);
+            let mut new_100 = vrf(100, vtep);
+            new_100.router_mac = rmac;
+            let fence_200 = vrf(200, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+
+            let obs_100 = observation(100, [10, 1, 0, 0], 24);
+            let obs_200 = observation(200, [10, 2, 0, 0], 24);
+            let obs_200_b = observation(200, [10, 3, 0, 0], 24);
+            let old_key_100 = predicted_key(&old_100, obs_100.prefix);
+            let new_key_100 = predicted_key(&new_100, obs_100.prefix);
+            let key_200 = predicted_key(&fence_200, obs_200.prefix);
+            let key_200_b = predicted_key(&fence_200, obs_200_b.prefix);
+
+            let mut table = IpVrfTable::new();
+            table.insert(old_100.clone()).unwrap();
+            table.insert(fence_200.clone()).unwrap();
+            let (obs_tx, obs_rx) = watch::channel(Arc::new(HashMap::new()));
+            let (status_tx, status_rx) = watch::channel(Vec::<IpVrfDataplaneStatus>::new());
+            let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
+            let handle = spawn(SpawnConfig {
+                ip_vrfs: Arc::new(table),
+                rib_tx,
+                route_observations_rx: obs_rx,
+                ip_vrf_status_rx: status_rx,
+                metrics: BgpMetrics::new(),
+                originated_counts: OriginatedIpVrfRouteCounts::default(),
+                shutdown: CancellationToken::new(),
+            })
+            .expect("non-empty IP-VRF table should spawn originator");
+
+            let ready_200 = ready_status_for(&fence_200);
+            status_tx.send_replace(vec![ready_status_for(&old_100), ready_200.clone()]);
+            let mut obs_map = HashMap::new();
+            obs_map.insert(old_100.id, vec![obs_100]);
+            obs_tx.send_replace(Arc::new(obs_map.clone()));
+            assert_eq!(
+                next_rib_call(&mut rib_rx).await,
+                RibCall::Inject(old_key_100),
+                "{case}"
+            );
+
+            // Redefine VRF 100 without updating status_tx yet.
+            let mut redefined_table = IpVrfTable::new();
+            redefined_table.insert(new_100.clone()).unwrap();
+            redefined_table.insert(fence_200.clone()).unwrap();
+            assert!(handle.replace_ip_vrfs(Arc::new(redefined_table)));
+            assert_eq!(
+                next_rib_call(&mut rib_rx).await,
+                RibCall::Withdraw(old_key_100),
+                "{case}"
+            );
+
+            // Fence via unchanged VRF 200: must NOT re-originate VRF 100 under stale Ready.
+            obs_map.insert(fence_200.id, vec![obs_200]);
+            obs_tx.send_replace(Arc::new(obs_map.clone()));
+            assert_eq!(
+                next_rib_call(&mut rib_rx).await,
+                RibCall::Inject(key_200),
+                "{case}"
+            );
+
+            // A subsequent NotReady must also keep VRF 100 suppressed.
+            status_tx.send_replace(vec![not_ready_status(100), ready_200.clone()]);
+            obs_map.insert(fence_200.id, vec![obs_200, obs_200_b]);
+            obs_tx.send_replace(Arc::new(obs_map));
+            assert_eq!(
+                next_rib_call(&mut rib_rx).await,
+                RibCall::Inject(key_200_b),
+                "{case}"
+            );
+
+            // Matching Ready replays VRF 100 with the new attributes.
+            status_tx.send_replace(vec![ready_status_for(&new_100), ready_200]);
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rib_rx.recv())
+                .await
+                .expect("timed out waiting for replayed Type 5")
+                .expect("RIB channel closed");
+            let RibUpdate::InjectEvpn { route, reply } = msg else {
+                panic!("{case}: expected InjectEvpn");
+            };
+            let _ = reply.send(Ok(()));
+            assert_eq!(route.key(), new_key_100, "{case}");
+            assert_eq!(route.next_hop, new_100.local_vtep_ip, "{case}");
+            assert_eq!(
+                route_router_mac(&route),
+                Some(new_100.router_mac.octets()),
+                "{case}"
+            );
+
+            handle.shutdown().await;
+            drop(obs_tx);
+            drop(status_tx);
+        }
     }
 
     #[tokio::test]

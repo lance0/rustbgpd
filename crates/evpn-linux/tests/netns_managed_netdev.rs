@@ -1010,9 +1010,11 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
                 vrf_ifindex: observed_vrf,
                 l3vxlan_ifindex: observed_l3vxlan,
                 table_id: 50_000,
+                local_vtep_ip: observed_vtep,
                 router_mac: observed_mac,
             }) if *observed_vrf == vrf_ifindex
                 && *observed_l3vxlan == l3vxlan_ifindex
+                && *observed_vtep == "10.0.0.1".parse::<std::net::IpAddr>().unwrap()
                 && *observed_mac == router_mac
         ),
         "IP-VRF did not become ready after managed links: {:?}",
