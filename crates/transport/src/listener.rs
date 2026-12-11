@@ -337,11 +337,21 @@ enum TcpAoListenerCommand {
     },
 }
 
+/// Test-only record of the inbound inventory last requested through a
+/// listener control handle, so reload tests can assert the restore target.
+#[cfg(any(test, feature = "test-support"))]
+type InboundAuthTap =
+    Arc<std::sync::Mutex<Option<(Vec<Md5ListenerKey>, Vec<TtlSecurityListenerPolicy>)>>>;
+
 /// Bounded control handle for listener-owned live TCP-AO rotation generations.
 #[derive(Clone)]
 pub struct TcpAoListenerHandle {
     tx: mpsc::Sender<TcpAoListenerCommand>,
     status_rx: watch::Receiver<TcpAoRotationStatus>,
+    /// Test-only record of the inbound inventory last requested through this
+    /// handle, so reload tests can assert the restore target.
+    #[cfg(any(test, feature = "test-support"))]
+    inbound_auth_tap: InboundAuthTap,
 }
 
 /// Typed delivery boundary for SIGHUP listener mutations.
@@ -593,6 +603,10 @@ impl TcpAoListenerHandle {
     where
         F: FnOnce(),
     {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Ok(mut tap) = self.inbound_auth_tap.lock() {
+            *tap = Some((md5_keys.clone(), ttl_security.clone()));
+        }
         self.dispatch(
             |reply| TcpAoListenerCommand::ReplaceInboundAuth {
                 md5_keys,
@@ -603,6 +617,20 @@ impl TcpAoListenerHandle {
             before_dispatch,
         )
         .await
+    }
+
+    /// Test-only record of the inbound inventory most recently requested
+    /// through this handle, or `None` before the first request. Compiled
+    /// only with the `test-support` feature.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn last_inbound_auth_request(
+        &self,
+    ) -> Option<(Vec<Md5ListenerKey>, Vec<TtlSecurityListenerPolicy>)> {
+        self.inbound_auth_tap
+            .lock()
+            .ok()
+            .and_then(|tap| tap.clone())
     }
 
     /// Install, replace or (`None`) remove the GTSM selector of the
@@ -1087,6 +1115,8 @@ impl BgpListener {
         TcpAoListenerHandle {
             tx: self.rotation_tx.clone(),
             status_rx: self.rotation_status_tx.subscribe(),
+            #[cfg(any(test, feature = "test-support"))]
+            inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -2997,7 +3027,11 @@ mod tests {
         let phase_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel(1);
         let (_status_tx, status_rx) = watch::channel(TcpAoRotationStatus::default());
-        let rejected = TcpAoListenerHandle { tx, status_rx };
+        let rejected = TcpAoListenerHandle {
+            tx,
+            status_rx,
+            inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
+        };
         drop(rx);
         let rejected_phase = phase_calls.clone();
         assert!(matches!(
@@ -3012,7 +3046,11 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(1);
         let (_status_tx, status_rx) = watch::channel(TcpAoRotationStatus::default());
-        let accepted = TcpAoListenerHandle { tx, status_rx };
+        let accepted = TcpAoListenerHandle {
+            tx,
+            status_rx,
+            inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
+        };
         let handler_phase = phase_calls.clone();
         let actor = tokio::spawn(async move {
             let command = rx.recv().await.expect("accepted listener command");
@@ -3039,6 +3077,7 @@ mod tests {
         let handle = TcpAoListenerHandle {
             tx: tx.clone(),
             status_rx,
+            inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
         };
         let (blocking_reply, _blocking_response) = oneshot::channel();
         tx.send(TcpAoListenerCommand::ReplaceInboundAuth {
@@ -4063,7 +4102,11 @@ mod tests {
             phase: TcpAoRotationPhase::AddOnly,
             last_error: None,
         });
-        let handle = TcpAoListenerHandle { tx, status_rx };
+        let handle = TcpAoListenerHandle {
+            tx,
+            status_rx,
+            inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
+        };
         let task = tokio::spawn(async move {
             let Some(TcpAoListenerCommand::AcknowledgeGlobalCommit {
                 generation: requested,

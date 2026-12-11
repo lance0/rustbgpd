@@ -2889,6 +2889,7 @@ impl PeerManager {
                 definition,
                 reply,
             } => {
+                let policy_routes_prior = self.installed_policy_routes_reachability();
                 let event = ConfigEvent::SetPeerGroup {
                     name: name.clone(),
                     definition: (*definition).clone(),
@@ -2903,6 +2904,11 @@ impl PeerManager {
                     self.apply_peer_group_change_owned_with(event, affected, true)
                         .await
                 };
+                // Same retirement as the RPC catalog arm: a policy-only group
+                // edit can retire policy-route counter series.
+                if matches!(&outcome, OwnedCatalogMutationOutcome::Success) {
+                    self.reap_retired_policy_routes(&policy_routes_prior);
+                }
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::OwnedCatalogMutation { mutation, reply } => {

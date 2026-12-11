@@ -533,9 +533,10 @@ struct SighupMutationProgress<'a> {
     completion: SighupCompletion,
     deletions: Vec<policy_admin::CatalogDeletion>,
     trace: Option<SighupReloadTraceHandle>,
-    /// Prior listener inbound inventory once this reload replaced it on the
-    /// live listener; a later failing step restores it before settling.
-    listener_prior: Option<(TcpAoListenerHandle, config::ListenerInboundInventory)>,
+    /// The inbound inventory this reload applied to the live listener; a
+    /// later failing step reconciles the listener with the partial authority
+    /// before settling.
+    listener_applied: Option<(TcpAoListenerHandle, config::ListenerInboundInventory)>,
 }
 
 impl<'a> SighupMutationProgress<'a> {
@@ -546,7 +547,7 @@ impl<'a> SighupMutationProgress<'a> {
             completion: SighupCompletion::Complete,
             deletions: Vec::new(),
             trace: None,
-            listener_prior: None,
+            listener_applied: None,
         };
         if accepted_effect && let Some(operation) = operation {
             operation.mark_sighup_accepted_effect();
@@ -3360,10 +3361,11 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // multi-generation rotation to preserve. The listener is updated before
     // sessions reconcile so a bounced peer's inbound reconnect already meets
     // the new inventory.
-    if let (Some(listener), Some((desired_inventory, prior_inventory))) =
+    if let (Some(listener), Some((desired_inventory, _prior_inventory))) =
         (tcp_ao_listener, listener_replacement)
     {
         {
+            let applied_inventory = desired_inventory.clone();
             let (md5_keys, ttl_security) = desired_inventory;
             if let Err(error) = listener_mutation_step(
                 listener
@@ -3384,7 +3386,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 return fenced_reload_failure(&progress, "listener_auth.apply", error, reason);
             }
             progress.record_applied("listener_auth.apply", "[neighbors]");
-            progress.listener_prior = Some((listener.clone(), prior_inventory.clone()));
+            progress.listener_applied = Some((listener.clone(), applied_inventory));
             info!("listener inbound MD5/GTSM inventory replaced");
         }
     }
@@ -5179,52 +5181,78 @@ async fn acknowledge_partial(
     desired_config: &Arc<AcceptedConfigSnapshot>,
     failure: ReloadStepFailure,
 ) -> SighupReloadOutcome {
-    // A step after `listener_auth.apply` failed: the live listener already
-    // carries the candidate inventory while the durable config stays the
-    // prior one. Restore the prior inventory through the same owned
-    // settlement executor as every other step before reporting partial
-    // authority. The commit point of the listener effect is this apply's
-    // acknowledgement; the durable commit point is config publication.
-    if let Some((listener, (md5_keys, ttl_security))) = progress.listener_prior.clone() {
-        match listener_step(
-            listener
-                .replace_inbound_auth(md5_keys, ttl_security, || {})
-                .await,
-        ) {
-            Ok(()) => {
-                if let Some(trace) = &progress.trace {
-                    trace
-                        .lock()
-                        .expect("SIGHUP trace poisoned")
-                        .unapply("listener_auth.apply", "[neighbors]");
-                }
-            }
-            Err(error) => {
-                // A lost reply is an unknown outcome, not a proven failure:
-                // the listener may hold either inventory while the durable
-                // config is still the prior one. Fence rather than claim a
-                // clean rejection.
-                error!(
-                    error = %error,
-                    "listener inbound inventory restore did not settle; fencing"
-                );
-                return fenced_reload_failure(
-                    progress,
-                    "listener_auth.restore",
-                    ReloadStepError::Rejected(format!(
-                        "listener inbound inventory restore: {error}"
-                    )),
-                    RuntimeConfigFenceReason::KnownDivergence,
-                );
-            }
-        }
-    }
     error!(
         bucket = failure.bucket,
         target = %failure.target,
         error = %failure.error,
         "config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin"
     );
+    // A step after `listener_auth.apply` failed: the live listener carries the
+    // inventory this reload applied, while the receipt adopts `working_config`
+    // as the partial authority. Reconcile the listener with that authority's
+    // inventory through the same owned settlement executor as every other
+    // step. A step that already moved MD5/GTSM-bearing state into
+    // `working_config` leaves the applied set as the target; a later step
+    // failing before that reconciles the listener back instead. The commit
+    // point of the listener effect is this apply's acknowledgement; the
+    // durable commit point is config publication.
+    if let Some((listener, applied)) = progress.listener_applied.clone() {
+        let target = match config::listener_inbound_auth_inventory(&working_config) {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                error!(
+                    error = %error,
+                    failed_step = failure.bucket,
+                    "cannot compute the partial runtime's listener inventory; fencing"
+                );
+                return fenced_reload_failure(
+                    progress,
+                    "listener_auth.restore",
+                    ReloadStepError::Rejected(format!(
+                        "listener inbound inventory for the partial runtime after {}: {error}",
+                        failure.bucket
+                    )),
+                    RuntimeConfigFenceReason::KnownDivergence,
+                );
+            }
+        };
+        if target != applied {
+            match listener_step(
+                listener
+                    .replace_inbound_auth(target.0, target.1, || {})
+                    .await,
+            ) {
+                Ok(()) => {
+                    if let Some(trace) = &progress.trace {
+                        trace
+                            .lock()
+                            .expect("SIGHUP trace poisoned")
+                            .unapply("listener_auth.apply", "[neighbors]");
+                    }
+                }
+                Err(error) => {
+                    // A lost reply is an unknown outcome, not a proven
+                    // failure: the listener may hold either inventory while
+                    // the durable config is still the prior one. Fence rather
+                    // than claim a clean rejection.
+                    error!(
+                        error = %error,
+                        failed_step = failure.bucket,
+                        "listener inbound inventory restore did not settle; fencing"
+                    );
+                    return fenced_reload_failure(
+                        progress,
+                        "listener_auth.restore",
+                        ReloadStepError::Rejected(format!(
+                            "listener inbound inventory restore after {}: {error}",
+                            failure.bucket
+                        )),
+                        RuntimeConfigFenceReason::KnownDivergence,
+                    );
+                }
+            }
+        }
+    }
     if matches!(failure.error, ReloadStepError::AcknowledgementLost) {
         progress.record_recovery_step(failure.bucket);
         return SighupReloadOutcome::RecoveryFenced {
@@ -12385,6 +12413,10 @@ tcp_ao = [
     /// A failure after `listener_auth.apply` on the sequential route restores
     /// the prior inventory before settling known-partial.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the sequential reload harness keeps fixture, mock and assertions together"
+    )]
     async fn reload_sequential_failure_after_listener_auth_restores_inventory() {
         let initial = baseline_toml().replace(
             "hold_time = 90",
@@ -12431,8 +12463,8 @@ tcp_ao = [
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
-                baseline_runtime: current,
-                desired: AcceptedConfigSnapshot::from_config_for_test(candidate),
+                baseline_runtime: current.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(candidate.clone()),
                 honor_redrive: HonorRedrive::default(),
             },
             None,
@@ -12447,7 +12479,6 @@ tcp_ao = [
             Some(Arc::clone(&trace)),
         )
         .await;
-        listener_task.abort();
         drop(peer_tx);
         peer_task.await.unwrap();
         rib_task.await.unwrap();
@@ -12463,21 +12494,92 @@ tcp_ao = [
                 .any(|failure| failure.bucket == "prefix_limit.prepare"),
             "{failures:?}"
         );
-        let trace = trace.lock().unwrap();
-        assert_eq!(trace.route, Some("sequential"));
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.route, Some("sequential"));
+            assert!(
+                trace
+                    .planned
+                    .iter()
+                    .any(|e| e.bucket == "listener_auth.apply"),
+                "the listener step was planned"
+            );
+            assert!(
+                !trace
+                    .applied
+                    .iter()
+                    .any(|e| e.bucket == "listener_auth.apply"),
+                "the restore must unapply the listener step"
+            );
+        }
+        // The restore really reached the listener, with the partial
+        // authority's inventory (here the pre-reload set, because the group
+        // step never ran).
+        let prior_inventory = config::listener_inbound_auth_inventory(&current).unwrap();
+        let candidate_inventory = config::listener_inbound_auth_inventory(&candidate).unwrap();
+        assert_ne!(prior_inventory, candidate_inventory);
+        assert_eq!(
+            handle.last_inbound_auth_request(),
+            Some(prior_inventory.clone()),
+            "the restore must send the partial authority's inventory"
+        );
+
+        // The ticket's revert: SIGHUP the original file from the partial
+        // authority and the listener converges (no replacement is planned).
+        let (revert_tx, mut revert_rx) = mpsc::channel(8);
+        let revert_task = tokio::spawn(async move {
+            while let Some(command) = revert_rx.recv().await {
+                match command {
+                    PeerManagerCommand::SequentialSetPeerGroup { reply, .. }
+                    | PeerManagerCommand::OwnedCatalogMutation { reply, .. } => {
+                        let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                    }
+                    PeerManagerCommand::ReconcilePeers { reply, .. } => {
+                        let _ = reply.send(rustbgpd_api::peer_types::PeerReconcileOutcome {
+                            ..Default::default()
+                        });
+                    }
+                    other => panic!("unexpected revert command: {}", cmd_tag(&other)),
+                }
+            }
+        });
+        let revert_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let revert = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                baseline_runtime: authority.runtime.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(current),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &revert_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&handle),
+            None,
+            Some(Arc::clone(&revert_trace)),
+        )
+        .await;
+        listener_task.abort();
+        drop(revert_tx);
+        revert_task.await.unwrap();
+        revert.expect("reverting the file must settle");
         assert!(
-            trace
+            !revert_trace
+                .lock()
+                .unwrap()
                 .planned
                 .iter()
                 .any(|e| e.bucket == "listener_auth.apply"),
-            "the listener step was planned"
+            "the restored listener already matches the reverted file"
         );
-        assert!(
-            !trace
-                .applied
-                .iter()
-                .any(|e| e.bucket == "listener_auth.apply"),
-            "the restore must unapply the listener step"
+        assert_eq!(
+            handle.last_inbound_auth_request(),
+            Some(prior_inventory),
+            "the revert must not replace the listener again"
         );
     }
 
@@ -12498,7 +12600,7 @@ tcp_ao = [
         let current = load_config_from_toml("restore-fence", baseline_toml());
         let desired = AcceptedConfigSnapshot::from_config_for_test(current.clone());
         let mut progress = SighupMutationProgress::new(None, true);
-        progress.listener_prior = Some((handle, (Vec::new(), Vec::new())));
+        progress.listener_applied = Some((handle, (Vec::new(), Vec::new())));
         let outcome = acknowledge_partial(
             &progress,
             current,
@@ -12519,6 +12621,239 @@ tcp_ao = [
                 }
             ),
             "a restore that cannot settle must fence"
+        );
+    }
+
+    /// After a step that moves the group key into the partial authority, the
+    /// listener must keep that inventory: restoring the pre-reload set would
+    /// leave the socket and the adopted runtime disagreeing, and a retry of
+    /// the fixed file would never converge.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the sequential reload harness keeps fixture, mock and assertions together"
+    )]
+    async fn reload_sequential_restore_matches_the_partial_authority() {
+        let initial = baseline_toml()
+            .replace("hold_time = 90", "peer_group = \"edge\"\nhold_time = 90")
+            .replace(
+                "[[neighbors]]",
+                "[peer_groups.edge]\nmd5_password = \"old-secret\"\n\n[[neighbors]]",
+            );
+        let desired = format!(
+            "{}\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\n",
+            initial.replace(
+                "md5_password = \"old-secret\"",
+                "md5_password = \"new-secret\"",
+            )
+        );
+        let current = load_config_from_toml("partial-prior", &initial);
+        let candidate = load_config_from_toml("partial-candidate", &desired);
+        let fixed = load_config_from_toml(
+            "partial-fixed",
+            &initial.replace(
+                "md5_password = \"old-secret\"",
+                "md5_password = \"new-secret\"",
+            ),
+        );
+        let prior_inventory = config::listener_inbound_auth_inventory(&current).unwrap();
+        let candidate_inventory = config::listener_inbound_auth_inventory(&candidate).unwrap();
+        // The partial authority keeps the new group key but never adopts the
+        // neighbor that failed to reconcile.
+        let partial_inventory = config::listener_inbound_auth_inventory(&fixed).unwrap();
+        assert_ne!(prior_inventory, partial_inventory);
+        assert_ne!(partial_inventory, candidate_inventory);
+        let (peer_tx, mut peer_rx) = mpsc::channel(8);
+        let peer_task = tokio::spawn(async move {
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::SequentialSetPeerGroup { reply, .. }
+                    | PeerManagerCommand::OwnedCatalogMutation { reply, .. } => {
+                        let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                    }
+                    PeerManagerCommand::ReconcilePeers {
+                        added,
+                        changed,
+                        reply,
+                        ..
+                    } => {
+                        // The new neighbor fails; the group step already
+                        // applied, so the partial authority carries the new
+                        // key while the neighbor never joins.
+                        let failures = added
+                            .into_iter()
+                            .chain(changed)
+                            .map(|config| rustbgpd_api::peer_types::ReconcileFailure {
+                                kind: rustbgpd_api::peer_types::ReconcileFailureKind::ChangeAdd,
+                                peer: rustbgpd_api::peer_types::PeerKey::new(
+                                    config.address,
+                                    config.interface,
+                                ),
+                                error: "injected".to_string(),
+                            })
+                            .collect();
+                        let _ = reply.send(rustbgpd_api::peer_types::PeerReconcileOutcome {
+                            failures,
+                            ..Default::default()
+                        });
+                    }
+                    other => panic!("unexpected sequential command: {}", cmd_tag(&other)),
+                }
+            }
+        });
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let outcome = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                baseline_runtime: current.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(candidate.clone()),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &peer_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&handle),
+            None,
+            Some(Arc::clone(&trace)),
+        )
+        .await;
+        let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+            panic!("the failed reconcile must settle known-partial");
+        };
+        assert!(matches!(
+            authority.completion,
+            SighupCompletion::KnownPartial { .. }
+        ));
+        assert_eq!(
+            config::listener_inbound_auth_inventory(&authority.runtime).unwrap(),
+            partial_inventory,
+            "the partial authority keeps the applied group key without the failed neighbor"
+        );
+        assert_eq!(
+            handle.last_inbound_auth_request(),
+            Some(partial_inventory),
+            "the listener is reconciled to the partial authority, not the pre-reload set"
+        );
+
+        // The documented recovery: fix the failing neighbor, keep the key.
+        let retry_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let retry = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                baseline_runtime: authority.runtime.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(fixed),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &peer_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&handle),
+            None,
+            Some(Arc::clone(&retry_trace)),
+        )
+        .await;
+        retry.expect("the fixed file must settle");
+        assert!(
+            !retry_trace
+                .lock()
+                .unwrap()
+                .planned
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "the retry must not need another listener replacement"
+        );
+
+        // The revert converges back to the original key.
+        let revert_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let revert = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                baseline_runtime: authority.runtime.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(current),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &peer_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&handle),
+            None,
+            Some(Arc::clone(&revert_trace)),
+        )
+        .await;
+        listener_task.abort();
+        drop(peer_tx);
+        peer_task.await.unwrap();
+        revert.expect("reverting the file must settle");
+        assert!(
+            revert_trace
+                .lock()
+                .unwrap()
+                .planned
+                .iter()
+                .any(|e| e.bucket == "listener_auth.apply"),
+            "reverting to the old key replaces the listener"
+        );
+        assert_eq!(
+            handle.last_inbound_auth_request(),
+            Some(prior_inventory),
+            "the revert installs the original inventory"
+        );
+    }
+
+    /// A restore whose command is accepted but never answered (the listener's
+    /// control deadline expires) is an unknown outcome and fences.
+    #[tokio::test(start_paused = true)]
+    async fn listener_restore_timeout_fences_known_divergence() {
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        // Bound but never run: the command queues and no reply arrives.
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let current = load_config_from_toml("restore-timeout", baseline_toml());
+        let desired = AcceptedConfigSnapshot::from_config_for_test(current.clone());
+        let mut progress = SighupMutationProgress::new(None, true);
+        progress.listener_applied = Some((handle, (Vec::new(), Vec::new())));
+        let outcome = acknowledge_partial(
+            &progress,
+            current,
+            &desired,
+            ReloadStepFailure {
+                bucket: "prefix_limit.prepare",
+                target: String::new(),
+                error: ReloadStepError::Rejected("injected".to_string()),
+            },
+        )
+        .await;
+        drop(listener);
+        assert!(
+            matches!(
+                outcome,
+                SighupReloadOutcome::RecoveryFenced {
+                    reason: RuntimeConfigFenceReason::KnownDivergence,
+                    ..
+                }
+            ),
+            "a timed-out restore must fence"
         );
     }
 
