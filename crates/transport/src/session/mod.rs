@@ -2574,8 +2574,9 @@ impl PeerSession {
             ),
         );
         // Capability 77 is opt-in and needs a directly attached link-local peer.
-        config.peer.link_local_next_hop &= link_local_next_hop_scope.is_some()
-            && matches!(peer_ip, IpAddr::V6(addr) if is_ipv6_link_local(&addr));
+        // Gate on the interface name rather than a resolved ifindex so a
+        // startup-deferred peer keeps its opt-in once the interface appears.
+        config.peer.link_local_next_hop &= config.link_local_interface().is_some();
         let fsm = Session::new(config.peer.clone());
         let explain_enabled = config.explain_enabled;
         let explain_cache_size = config.explain_cache_size;

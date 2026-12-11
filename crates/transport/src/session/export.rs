@@ -334,6 +334,11 @@ impl SessionExportProfile {
         self.scoped_link_local_peer
     }
 
+    #[cfg(test)]
+    pub(super) fn next_hop_scope(&self) -> Option<&rustbgpd_rib::NextHopScope> {
+        self.next_hop_scope.as_ref()
+    }
+
     pub(super) const fn local_addr(&self) -> Option<IpAddr> {
         self.local_addr
     }

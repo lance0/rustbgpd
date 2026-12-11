@@ -537,12 +537,9 @@ impl PeerSession {
         match self.config.refresh_link_local_scope() {
             Ok(false) => {}
             Ok(true) => {
-                if let (Some(scope), Some(ifindex)) = (
-                    self.link_local_next_hop_scope.as_mut(),
-                    self.config.peer_scope_id,
-                ) {
-                    scope.ifindex = ifindex;
-                }
+                self.link_local_next_hop_scope =
+                    Self::link_local_next_hop_scope_from_config(&self.config);
+                self.publish_export_profile();
                 info!(
                     peer = %self.peer_label,
                     addr = %self.config.remote_addr,
