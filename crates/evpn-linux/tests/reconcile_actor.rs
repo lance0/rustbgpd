@@ -3528,6 +3528,18 @@ fn l3_ready_status() -> IpVrfStatus {
     }
 }
 
+async fn publish_l3(
+    h: &mut Harness,
+    generation: u64,
+    vrfs: &IpVrfTable,
+    routes: RemoteIpPrefixTable,
+) {
+    h.intent_tx
+        .send(l3_intent(generation, vrfs.clone(), routes))
+        .unwrap();
+    wait_for_generation(h, generation).await;
+}
+
 /// Pre-load the three marker rows a crashed daemon leaves behind for
 /// one installed prefix.
 fn pre_load_l3_marker_rows(handle: &InMemoryHandle) {

@@ -131,6 +131,7 @@ struct State {
     /// FIFO injection. Tests use this to validate the "failed dump
     /// leaves the latch unset" path.
     l3_adoption_dump_failures: u32,
+    l3_adoption_dump_calls: u64,
     /// Nexthop IDs whose next `del_nexthop` fails with a transient
     /// I/O error. Each entry is consumed by one call for that ID.
     del_nexthop_failures: Vec<u32>,
@@ -268,6 +269,7 @@ impl InMemoryDataplane {
                 l3vxlan_ifindexes: BTreeMap::new(),
                 l3_devices: BTreeSet::new(),
                 l3_adoption_dump_failures: 0,
+                l3_adoption_dump_calls: 0,
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
                 l3_op_log: Vec::new(),
@@ -1290,6 +1292,7 @@ impl InMemoryDataplane {
             return Some(L3AdoptionDump::default());
         }
         let mut state = self.state.lock().expect("poisoned");
+        state.l3_adoption_dump_calls += 1;
         if state.l3_adoption_dump_failures > 0 {
             state.l3_adoption_dump_failures -= 1;
             return None;
@@ -2216,6 +2219,12 @@ impl InMemoryHandle {
     #[must_use]
     pub fn l3_vxlan_fdb(&self) -> BTreeMap<(u32, MacAddress), InMemoryL3VxlanFdb> {
         self.state.lock().expect("poisoned").l3_vxlan_fdb.clone()
+    }
+
+    /// Number of nonempty L3 census requests, including failed attempts.
+    #[must_use]
+    pub fn l3_adoption_dump_calls(&self) -> u64 {
+        self.state.lock().expect("poisoned").l3_adoption_dump_calls
     }
 
     /// Queue one `dump_l3_adoption_candidates` failure — the next

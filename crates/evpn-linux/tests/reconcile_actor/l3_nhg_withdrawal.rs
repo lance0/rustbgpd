@@ -427,3 +427,94 @@ async fn removed_vrf_failed_nhg_row_delete_eventually_settles() {
         h.shutdown().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn probe_router_mac_move_with_failed_route_delete_retires_old_fdb_row() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let hops = ["10.0.0.2", "10.0.0.3"];
+    let (old, _) = install_all_active(&mut h, l3_router_mac(), &hops).await;
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveRemoteIpRouteEcmp {
+            vrf_id: l3_vrf_id(),
+            prefix: l3_prefix(),
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hops: hops.map(ipa).to_vec(),
+        }));
+    let vrfs = l3_ip_vrfs();
+    for generation in 2..=5 {
+        publish_l3(
+            &mut h,
+            generation,
+            &vrfs,
+            all_active_prefixes(other_router_mac(), &hops),
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+    }
+    let new = h
+        .handle
+        .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, other_router_mac())
+        .unwrap();
+    assert_ne!(old, new);
+    assert!(h.handle.nexthop_ops().contains_key(&new));
+    assert!(
+        !h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+    );
+    assert!(!h.handle.nexthop_ops().contains_key(&old));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn adopted_group_replaced_during_grace_retires_only_the_old_nexthops() {
+    use rustbgpd_evpn_linux::dataplane::{KernelNexthop, KernelNexthopKind};
+
+    let mut first = Harness::spawn(ReconcileActorConfig::for_tests());
+    let (old, members) =
+        install_all_active(&mut first, l3_router_mac(), &["10.0.0.2", "10.0.0.3"]).await;
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    copy_l3_kernel_state(&first.handle, &h.handle);
+    first.shutdown().await;
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    let vrfs = l3_ip_vrfs();
+    publish_l3(&mut h, 1, &vrfs, RemoteIpPrefixTable::new()).await;
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        Some(old)
+    );
+
+    let replacement = 300;
+    h.handle.pre_load_nexthop_op(KernelNexthop {
+        id: 299,
+        kind: KernelNexthopKind::Member {
+            gateway: ipa("10.0.0.9"),
+        },
+    });
+    h.handle.pre_load_nexthop_op(KernelNexthop {
+        id: replacement,
+        kind: KernelNexthopKind::Group {
+            member_ids: vec![299],
+        },
+    });
+    h.handle
+        .pre_load_l3_vxlan_fdb_nhg(L3_IFINDEX, l3_router_mac(), replacement, true);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    for generation in 2..=3 {
+        publish_l3(&mut h, generation, &vrfs, RemoteIpPrefixTable::new()).await;
+    }
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        Some(replacement)
+    );
+    let nhs = h.handle.nexthop_ops();
+    assert!(nhs.contains_key(&replacement) && nhs.contains_key(&299));
+    assert!(!nhs.contains_key(&old) && members.iter().all(|id| !nhs.contains_key(id)));
+    h.shutdown().await;
+}

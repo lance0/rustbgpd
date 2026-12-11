@@ -468,6 +468,8 @@ pub struct L3FdbNhgOwned {
     pub members: BTreeSet<IpAddr>,
     /// Routes whose VRF-table ECMP entries depend on this group.
     pub ref_routes: BTreeSet<L3RouteKey>,
+    /// Cross-key transfer receipt: its kernel row still names this group.
+    pub displaced: Option<L3RouteKey>,
 }
 
 /// One L3VXLAN per-VTEP nexthop installed in the kernel.
@@ -541,6 +543,15 @@ impl L3FdbNhgOwnedMap {
         self.route_refs.iter()
     }
 
+    /// Live route refs plus displaced rows, for Phase A2 and the prunes.
+    pub fn iter_cleanup_refs(&self) -> impl Iterator<Item = (&L3RouteKey, &L3NhgKey)> {
+        self.route_refs.iter().chain(
+            self.groups
+                .iter()
+                .filter_map(|(key, group)| group.displaced.as_ref().map(|route| (route, key))),
+        )
+    }
+
     /// `true` if no L3 groups, per-VTEP NHs, or route refs are tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -601,6 +612,7 @@ impl L3FdbNhgOwnedMap {
                 id,
                 members,
                 ref_routes,
+                displaced: None,
             },
         );
     }
@@ -634,9 +646,8 @@ impl L3FdbNhgOwnedMap {
     }
 
     /// Record a route referencing an existing L3 group. Idempotent.
-    /// If the route previously referenced a different group, that
-    /// old ref is removed and the old group's cleanup delta is
-    /// returned.
+    /// A different physical key returns `None` and leaves the displaced
+    /// row on the old group; a same-key rekey returns its cleanup delta.
     pub fn record_route_ref(&mut self, key: L3NhgKey, route: L3RouteKey) -> Option<L3RefDelta> {
         if !self.groups.contains_key(&key) {
             return None;
@@ -644,13 +655,33 @@ impl L3FdbNhgOwnedMap {
         let previous = self.route_refs.insert(route, key);
         if let Some(group) = self.groups.get_mut(&key) {
             group.ref_routes.insert(route);
+            group.displaced = None;
         }
         match previous {
-            Some(old_key) if old_key != key => {
-                Some(self.remove_route_ref_from_group(old_key, route))
-            }
+            Some(old_key) if old_key != key => self.transfer_route_ref(old_key, key, route),
             _ => None,
         }
+    }
+
+    /// Move the last ref off `old_key`: same row releases its ID, a
+    /// different row keeps the group for deferred retirement.
+    fn transfer_route_ref(
+        &mut self,
+        old_key: L3NhgKey,
+        new_key: L3NhgKey,
+        route: L3RouteKey,
+    ) -> Option<L3RefDelta> {
+        if old_key.l3vxlan_ifindex == new_key.l3vxlan_ifindex
+            && old_key.router_mac == new_key.router_mac
+        {
+            return Some(self.remove_route_ref_from_group(old_key, route));
+        }
+        let group = self.groups.get_mut(&old_key)?;
+        group.ref_routes.remove(&route);
+        if group.ref_routes.is_empty() {
+            group.displaced = Some(route);
+        }
+        None
     }
 
     /// Unref a route by its recorded reverse index.
@@ -1366,44 +1397,23 @@ mod tests {
     }
 
     #[test]
-    fn l3_route_move_releases_old_group_and_refs_new_group() {
+    fn l3_route_move_defers_displaced_row_retirement() {
         let mut map = L3FdbNhgOwnedMap::new();
-        let old = l3_key(101, 55, 0xaa);
-        let new = l3_key(101, 55, 0xbb);
+        let (old, new) = (l3_key(101, 55, 0xaa), l3_key(101, 55, 0xbb));
         let route = l3_route(101, [203, 0, 113, 0], 24);
-
-        map.record_member_install(ipa("10.0.0.2"), 0x5000_0001);
-        map.record_member_install(ipa("10.0.0.3"), 0x5000_0002);
-
-        let mut old_members = BTreeSet::new();
-        old_members.insert(ipa("10.0.0.2"));
-        map.record_group_install(old, 0x6000_0001, old_members);
+        map.record_group_install(old, 0x6000_0001, BTreeSet::from([ipa("10.0.0.2")]));
+        map.record_group_install(new, 0x6000_0002, BTreeSet::from([ipa("10.0.0.3")]));
         assert_eq!(map.record_route_ref(old, route), None);
 
-        let mut new_members = BTreeSet::new();
-        new_members.insert(ipa("10.0.0.3"));
-        map.record_group_install(new, 0x6000_0002, new_members);
-        let old_delta = map.record_route_ref(new, route);
-        assert_eq!(
-            old_delta,
-            Some(L3RefDelta::GroupShouldDelete {
-                id: 0x6000_0001,
-                members: vec![ipa("10.0.0.2")]
-            })
-        );
-        assert_eq!(map.route_group(&route), Some(new));
-        assert!(map.group(&old).is_none());
-        assert_eq!(
-            map.group(&new)
-                .unwrap()
-                .ref_routes
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![route]
-        );
-        assert!(map.vtep_nh_is_orphan(&ipa("10.0.0.2")));
-        assert!(!map.vtep_nh_is_orphan(&ipa("10.0.0.3")));
+        // Different physical key: no kernel ID is released yet.
+        assert_eq!(map.record_route_ref(new, route), None);
+        assert_eq!(map.group(&old).unwrap().displaced, Some(route));
+        let cleanup: Vec<_> = map.iter_cleanup_refs().map(|(r, k)| (*r, *k)).collect();
+        assert_eq!(cleanup, vec![(route, new), (route, old)]);
+
+        assert_eq!(map.record_route_ref(old, route), None);
+        assert_eq!(map.group(&old).unwrap().displaced, None);
+        assert_eq!(map.group(&new).unwrap().displaced, Some(route));
     }
 
     #[test]

@@ -164,34 +164,12 @@ pub struct L3ResolutionReceipt<T> {
     pub value: T,
 }
 
-/// Physical identity of one receipt family member: the owning IP-VRF,
-/// its route table at write time, and the kernel device the row lives
-/// on. The ifindex stays on the physical map key; this view joins the
-/// key's device with the receipt's `(vrf, table)` without duplicating
-/// either in storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct L3ReceiptScope {
-    pub(crate) vrf_id: IpVrfId,
-    pub(crate) table_id: u32,
-    pub(crate) ifindex: u32,
-}
-
 impl<T> L3ResolutionReceipt<T> {
     pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> L3ResolutionReceipt<U> {
         L3ResolutionReceipt {
             vrf_id: self.vrf_id,
             table_id: self.table_id,
             value: f(self.value),
-        }
-    }
-
-    /// Join this receipt's stored `(vrf, table)` identity with the
-    /// device ifindex from its physical map key.
-    pub(crate) fn scope(&self, ifindex: u32) -> L3ReceiptScope {
-        L3ReceiptScope {
-            vrf_id: self.vrf_id,
-            table_id: self.table_id,
-            ifindex,
         }
     }
 }
@@ -563,7 +541,7 @@ pub fn compute_l3_diff(
     // so it is now safe to tear down stale L3 FDB-NHG refs before a
     // new InstallL3FdbNhg records the route against a replacement
     // group.
-    for (route, group_key) in l3_groups.iter_route_refs() {
+    for (route, group_key) in l3_groups.iter_cleanup_refs() {
         if desired_physical_groups.get(route) == Some(group_key) {
             continue;
         }
@@ -934,6 +912,10 @@ fn resolution_receipt<T>(vrf_id: IpVrfId, value: T, plan: &IpVrfTable) -> L3Reso
 ///
 /// Panics if a successful resolution add names a VRF missing from `ip_vrfs`.
 /// Pass the snapshot used to plan the write, not a newer definition table.
+#[allow(
+    clippy::too_many_lines,
+    reason = "exhaustive dispatch requires each new dataplane op to declare whether it records an L3 receipt"
+)]
 pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &IpVrfTable) {
     match op {
         DataplaneOp::AddRemoteIpRoute {
@@ -1023,7 +1005,32 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &I
             owned.kernel_fdb.remove(&(*l3vxlan_ifindex, *router_mac));
         }
         // Other operations (including L3 nexthop groups) have separate ownership.
-        _ => {}
+        DataplaneOp::AddPeerSyncFdb { .. }
+        | DataplaneOp::RemovePeerSyncFdb { .. }
+        | DataplaneOp::AddRemoteFdb { .. }
+        | DataplaneOp::UpdateRemoteFdb { .. }
+        | DataplaneOp::RemoveRemoteFdb { .. }
+        | DataplaneOp::AddFloodFdb { .. }
+        | DataplaneOp::RemoveFloodFdb { .. }
+        | DataplaneOp::SetBumPortFlags { .. }
+        | DataplaneOp::SetAcPortState { .. }
+        | DataplaneOp::CreateManagedBridge { .. }
+        | DataplaneOp::RemoveManagedBridge { .. }
+        | DataplaneOp::CreateManagedVxlan { .. }
+        | DataplaneOp::RemoveManagedVxlan { .. }
+        | DataplaneOp::CreateManagedSvdVxlan { .. }
+        | DataplaneOp::RemoveManagedSvdVxlan { .. }
+        | DataplaneOp::CreateManagedVrf { .. }
+        | DataplaneOp::RemoveManagedVrf { .. }
+        | DataplaneOp::CreateManagedL3Vxlan { .. }
+        | DataplaneOp::RemoveManagedL3Vxlan { .. }
+        | DataplaneOp::CreateManagedVlanUpper { .. }
+        | DataplaneOp::RemoveManagedVlanUpper { .. }
+        | DataplaneOp::InstallFdbNhg { .. }
+        | DataplaneOp::UpdateFdbNhgMembers { .. }
+        | DataplaneOp::RemoveFdbNhg { .. }
+        | DataplaneOp::InstallL3FdbNhg { .. }
+        | DataplaneOp::RemoveL3FdbNhg { .. } => {}
     }
 }
 

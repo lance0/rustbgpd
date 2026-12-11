@@ -1,3 +1,3 @@
 ### Fixed
 
-- Linux EVPN now retires an unused nexthop group when an all-active Type 5 route moves to a new IP-VRF on the same route table and VXLAN device. Groups still referenced by kernel FDB rows are preserved.
+- Linux EVPN now withdraws stale Type 5 resolution rows after a table move followed by a VRF rekey. It also retires unused nexthop groups when a route changes router MAC or an adopted FDB row is replaced, without deleting the replacement.
