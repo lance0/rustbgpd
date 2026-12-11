@@ -1078,6 +1078,21 @@ impl Config {
                         reason: e.to_string(),
                     }
                 })?;
+                // A mapped address can only ever work actively: its passive
+                // SYNs arrive as IPv4 and are dropped as unknown. Write the
+                // IPv4 form instead.
+                if let IpAddr::V6(v6) = addr
+                    && let Some(v4) = v6.to_ipv4_mapped()
+                {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "address".to_string(),
+                        reason: format!(
+                            "IPv4-mapped IPv6 address {v6} is not usable as a neighbor; use \
+                             the IPv4 form {v4}"
+                        ),
+                    });
+                }
                 let is_link_local = matches!(addr, IpAddr::V6(v6) if is_ipv6_link_local_addr(&v6));
                 match (&neighbor.interface, is_link_local) {
                     (Some(interface), true) if interface.trim().is_empty() => {
@@ -1686,6 +1701,24 @@ impl Config {
                 }
                 _ => {}
             }
+            // The IPv6 listener is V6ONLY and range matching is family-exact,
+            // so a mapped range can never cover a member. Name the IPv4 form.
+            if let IpAddr::V6(v6) = addr
+                && let Some(v4) = v6.to_ipv4_mapped()
+            {
+                let hint = if len >= 96 {
+                    format!("{v4}/{}", len - 96)
+                } else {
+                    v4.to_string()
+                };
+                return Err(ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}]: IPv4-mapped IPv6 prefix {:?} is not usable; \
+                         use the IPv4 form {hint}",
+                        dn.prefix
+                    ),
+                });
+            }
 
             // Reject exact-duplicate effective prefixes. Overlapping ranges of
             // DIFFERENT lengths are allowed (longest-prefix-match resolves
@@ -1838,12 +1871,60 @@ impl Config {
             }
         }
 
+        // A host-length range names exactly one address, which a static
+        // neighbor already owns: the range can never accept it, and with MD5
+        // on either side both owners share the kernel selector so the range's
+        // key shadows the neighbor's. Broader ranges keep longest-prefix
+        // ownership and stay allowed.
+        for (i, dn) in self.dynamic_neighbors.iter().enumerate() {
+            let (network, len) = parsed_dynamic_prefixes[i];
+            let host_len = if network.is_ipv4() { 32 } else { 128 };
+            if len != host_len {
+                continue;
+            }
+            if let Some(neighbor) = self
+                .neighbors
+                .iter()
+                .find(|neighbor| neighbor.address.parse::<IpAddr>().ok() == Some(network))
+            {
+                return Err(ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}] {:?} is a host address already owned by static \
+                         neighbor {:?}: the range can never accept it, and with MD5 its kernel \
+                         key would shadow the neighbor's. Remove the range or widen its prefix",
+                        dn.prefix, neighbor.address
+                    ),
+                });
+            }
+        }
+
+        // Interface-only neighbors have no addressed peer to overlap-check,
+        // yet their inbound SYNs arrive unsigned from fe80::/10 and are
+        // dropped by any covering MD5 or TCP-AO range key with no log. Treat
+        // every interface-only neighbor as one unsigned link-local host.
+        let interface_only = !self.neighbors.interface_only().is_empty();
+        let link_local = (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10);
+
         // Linux may inherit every covering MKT onto an accepted child. Permit
         // overlapping TCP-AO owners only when their directional ID namespaces
         // are disjoint; the listener then reconciles the complete owned union
         // while static-exact/dynamic-LPM selects Current and RNext ownership.
         // Any AO/plaintext or AO/MD5 overlap remains fail-closed.
         for (i, left) in self.dynamic_neighbors.iter().enumerate() {
+            if left.tcp_ao.is_some()
+                && interface_only
+                && dynamic_prefixes_intersect(parsed_dynamic_prefixes[i], link_local)
+            {
+                return Err(ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}] {:?} carries TCP-AO and intersects fe80::/10, \
+                         the link-local space used by interface-only neighbors; interface-only \
+                         sessions cannot carry TCP-AO, so their unsigned inbound SYNs would be \
+                         dropped. Move the range off link-local",
+                        left.prefix
+                    ),
+                });
+            }
             for (j, right) in self.dynamic_neighbors.iter().enumerate().skip(i + 1) {
                 if !dynamic_prefixes_intersect(
                     parsed_dynamic_prefixes[i],
@@ -1922,6 +2003,18 @@ impl Config {
                 .is_some_and(|group| group.md5_password.is_some());
             if !range_has_md5 {
                 continue;
+            }
+            if interface_only && dynamic_prefixes_intersect(parsed_dynamic_prefixes[i], link_local)
+            {
+                return Err(ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}] {:?} requires MD5 via peer_group {:?}, but it \
+                         intersects fe80::/10, the link-local space used by interface-only \
+                         neighbors: their unsigned inbound SYNs would be dropped by the \
+                         range's kernel key. Move the range off link-local",
+                        dn.prefix, dn.peer_group
+                    ),
+                });
             }
             for neighbor in &self.neighbors {
                 let Ok(address) = neighbor.address.parse::<IpAddr>() else {
