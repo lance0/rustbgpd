@@ -40,6 +40,7 @@ fn l3_ready_on(table_id: u32) -> IpVrfStatus {
         vrf_ifindex: 41,
         l3vxlan_ifindex: L3_IFINDEX,
         table_id,
+        local_vtep_ip: ipa("10.0.0.1"),
         router_mac: l3_local_mac(),
     }
 }

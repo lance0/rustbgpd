@@ -159,6 +159,7 @@ async fn table_migration_keeps_the_retained_group_ref_until_cleanup() {
             vrf_ifindex: 77,
             l3vxlan_ifindex: 78,
             table_id: L3_TABLE_ID,
+            local_vtep_ip: ipa("10.0.0.1"),
             router_mac: l3_local_mac(),
         },
     );
@@ -172,6 +173,7 @@ async fn table_migration_keeps_the_retained_group_ref_until_cleanup() {
             vrf_ifindex: 41,
             l3vxlan_ifindex: L3_IFINDEX,
             table_id: 301,
+            local_vtep_ip: ipa("10.0.0.1"),
             router_mac: l3_local_mac(),
         },
     );

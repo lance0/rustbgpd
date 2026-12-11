@@ -41,6 +41,7 @@ fn stage_ready(h: &Harness, ifindex: u32, table_id: u32) {
             vrf_ifindex: 41,
             l3vxlan_ifindex: ifindex,
             table_id,
+            local_vtep_ip: ipa("10.0.0.1"),
             router_mac: l3_local_mac(),
         },
     );
@@ -448,6 +449,7 @@ async fn migration_with_old_vrf_device_still_bound_installs_new_route() {
             vrf_ifindex: 77,
             l3vxlan_ifindex: 78,
             table_id: TABLE_201,
+            local_vtep_ip: ipa("10.0.0.1"),
             router_mac: l3_local_mac(),
         },
     );
@@ -552,6 +554,7 @@ fn witness_ready_status() -> IpVrfStatus {
         vrf_ifindex: 45,
         l3vxlan_ifindex: WITNESS_IFINDEX,
         table_id: WITNESS_TABLE,
+        local_vtep_ip: ipa("10.0.0.1"),
         router_mac: l3_local_mac(),
     }
 }
