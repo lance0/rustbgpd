@@ -3163,64 +3163,6 @@ remote_asn = 65002
     ));
 }
 
-/// A supported append-only nonpreferred successor is an ordered live rotation;
-/// SIGHUP does not pin it, so `--diff` must route it sequentially, not report a
-/// generation-class restart pin.
-#[test]
-fn diff_config_routes_a_live_ao_rotation_sequentially() {
-    let old_toml = r#"
-[global]
-asn = 65001
-router_id = "10.0.0.1"
-listen_port = 179
-
-[global.telemetry]
-log_format = "json"
-
-[[neighbors]]
-address = "10.0.0.2"
-remote_asn = 65002
-hold_time = 90
-tcp_ao = { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" }
-"#;
-    let new_toml = r#"
-[global]
-asn = 65001
-router_id = "10.0.0.1"
-listen_port = 179
-
-[global.telemetry]
-log_format = "json"
-
-[[neighbors]]
-address = "10.0.0.2"
-remote_asn = 65002
-hold_time = 120
-tcp_ao = [
-  { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" },
-  { key = "successor", send_id = 2, recv_id = 12, algorithm = "hmac(sha256)" },
-]
-"#;
-    let old = parse(old_toml).unwrap();
-    let new = parse(new_toml).unwrap();
-
-    let diff = super::diff_config(&old, &new);
-    assert!(diff.neighbor_tcp_ao_changed);
-    assert!(
-        !diff.neighbor_tcp_ao_pinned,
-        "a supported live rotation must not be reported as pinned"
-    );
-    assert_eq!(
-        diff.sighup_route,
-        super::SighupReloadRoute::Sequential {
-            reasons: vec!["TCP-AO keyring rotation".to_string()]
-        }
-    );
-    assert!(diff.has_reload_applied_changes(), "hold_time applies");
-}
-
-/// A refused candidate reports no applied edits or counts in the shared JSON
-/// projection, only the rejection reason.
 #[test]
 fn diff_config_json_suppresses_a_refused_candidates_applied_edits() {
     let old_toml = r#"

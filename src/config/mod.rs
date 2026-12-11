@@ -5838,12 +5838,25 @@ pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> S
     out
 }
 
-/// Compare two full configurations and return a structured diff.
+/// Compare two configurations as the library target can: without the reload
+/// planner, no TCP-AO edit is assumed to be an ordered live rotation, so each
+/// is reported under the startup pin. Daemon call sites that can run the
+/// planner use [`diff_config_with`] and pass it.
+pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
+    diff_config_with(old, new, |_, _| false)
+}
+
+/// Compare two full configurations and return a structured diff, with a
+/// caller-supplied TCP-AO live-rotation eligibility check.
 #[expect(
     clippy::too_many_lines,
     reason = "one flag computation per config section, kept together with the struct literal"
 )]
-pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
+pub fn diff_config_with(
+    old: &Config,
+    new: &Config,
+    live_rotation: impl Fn(&Config, &Config) -> bool,
+) -> ConfigDiff {
     let old_rfc8212 = old.rfc8212_posture();
     let new_rfc8212 = new.rfc8212_posture();
     let old_epoch = Rfc8212EpochState {
@@ -5882,7 +5895,7 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
     // successfully committed ordered live rotation is the one TCP-AO shape
     // SIGHUP does not pin; share that eligibility check so `--diff` routes and
     // reports the edit instead of a startup pin.
-    let tcp_ao_live_rotation = crate::reload::tcp_ao_live_rotation_candidate(old, new);
+    let tcp_ao_live_rotation = live_rotation(old, new);
     let mut dynamic_reload_new = new.clone();
     let dynamic_tcp_ao_pinned = if tcp_ao_live_rotation {
         false

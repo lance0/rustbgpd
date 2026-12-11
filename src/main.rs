@@ -3712,7 +3712,11 @@ fn main() -> ExitCode {
                 process::exit(2);
             }
         };
-        let diff = config::diff_config(&config, &new_config);
+        let diff = config::diff_config_with(
+            &config,
+            &new_config,
+            crate::reload::tcp_ao_live_rotation_candidate,
+        );
         let output = if json_output {
             let output = config::config_diff_json_value(&diff);
             match serde_json::to_string_pretty(&output) {

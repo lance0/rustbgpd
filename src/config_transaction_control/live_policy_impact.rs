@@ -8,7 +8,7 @@ use rustbgpd_api::runtime_config_settlement::RuntimeConfigFenceReason;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_transport::ImportPolicyInstall;
 
-use crate::config::{Config, diff_config};
+use crate::config::{Config, diff_config_with};
 use crate::peer_manager::{
     InternalCommand, TransactionConfigRollbackToken, TransactionConfigScope,
 };
@@ -133,7 +133,11 @@ pub(super) fn resolve_live_policy_targets(
     previous: &Config,
     candidate: &Config,
 ) -> Result<LivePolicyTargets, ConfigTransactionApplyError> {
-    let diff = diff_config(previous, candidate);
+    let diff = diff_config_with(
+        previous,
+        candidate,
+        crate::reload::tcp_ao_live_rotation_candidate,
+    );
     let dynamic_range_by_key: std::collections::HashMap<_, _> = candidate
         .dynamic_neighbors
         .iter()

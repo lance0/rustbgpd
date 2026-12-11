@@ -255,13 +255,22 @@ impl PeerManager {
         ))
     }
 
+    /// A config diff with the reload's TCP-AO live-rotation eligibility.
+    fn live_rotation_diff(&self, candidate: &Config) -> crate::config::ConfigDiff {
+        crate::config::diff_config_with(
+            &self.current_config,
+            candidate,
+            crate::reload::tcp_ao_live_rotation_candidate,
+        )
+    }
+
     /// Diff a candidate loaded off the actor by [`load_runtime_candidate`].
     pub(super) fn diff_loaded_runtime_config(
         &self,
         candidate: &Result<Config, crate::config::CandidateLoadError>,
     ) -> Result<RuntimeConfigDiff, RuntimeConfigDiffError> {
         let candidate = candidate.as_ref().map_err(Clone::clone)?;
-        let diff = crate::config::diff_config(&self.current_config, candidate);
+        let diff = self.live_rotation_diff(candidate);
         runtime_config_diff_from_config_diff(&diff, None).map_err(RuntimeConfigDiffError::Internal)
     }
 
@@ -437,7 +446,7 @@ impl PeerManager {
         live_snapshot_identity: [u8; 8],
         runtime_snapshot_token: String,
     ) -> Result<RuntimeConfigTransactionPlan, RuntimeConfigTransactionPlanError> {
-        let mut committed_diff = crate::config::diff_config(&self.current_config, candidate);
+        let mut committed_diff = self.live_rotation_diff(candidate);
         committed_diff.policy.external_inputs_identity = external_inputs;
         let operational_diff = materialization.unwrap_or(&committed_diff);
         // Transaction executors rebuild raw member edits and static reshape

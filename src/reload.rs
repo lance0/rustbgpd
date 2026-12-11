@@ -3453,7 +3453,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     error: ReloadStepError::Rejected(format!("{error:?}")),
                 };
                 if !progress.accepted_effect
-                    && !config::diff_config(current, &new_config).has_any_changes()
+                    && !config::diff_config_with(
+                        current,
+                        &new_config,
+                        tcp_ao_live_rotation_candidate,
+                    )
+                    .has_any_changes()
                     && !dataset_commit_pending
                     && !dataset_events_pending
                 {
@@ -11795,6 +11800,44 @@ hold_time = 90
         assert_tier_authorized_test_config(&config);
         std::fs::remove_file(&path).ok();
         config
+    }
+
+    /// A supported append-only nonpreferred successor is an ordered live
+    /// rotation; SIGHUP does not pin it, so the preview must route it
+    /// sequentially rather than report a generation-class restart pin.
+    #[test]
+    fn diff_preview_routes_a_live_ao_rotation_sequentially() {
+        let old = load_config_from_toml(
+            "ao-live-old",
+            &baseline_toml().replace(
+                "hold_time = 90",
+                "hold_time = 90\ntcp_ao = { key = \"old\", send_id = 1, recv_id = 11, algorithm = \"hmac(sha256)\" }",
+            ),
+        );
+        let new = load_config_from_toml(
+            "ao-live-new",
+            &baseline_toml().replace(
+                "hold_time = 90",
+                r#"hold_time = 120
+tcp_ao = [
+  { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" },
+  { key = "successor", send_id = 2, recv_id = 12, algorithm = "hmac(sha256)" },
+]"#,
+            ),
+        );
+        let diff = config::diff_config_with(&old, &new, tcp_ao_live_rotation_candidate);
+        assert!(diff.neighbor_tcp_ao_changed);
+        assert!(
+            !diff.neighbor_tcp_ao_pinned,
+            "a supported live rotation must not be reported as pinned"
+        );
+        assert_eq!(
+            diff.sighup_route,
+            config::SighupReloadRoute::Sequential {
+                reasons: vec!["TCP-AO keyring rotation".to_string()]
+            }
+        );
+        assert!(diff.has_reload_applied_changes(), "hold_time applies");
     }
 
     #[test]

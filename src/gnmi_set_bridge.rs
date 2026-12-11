@@ -1980,7 +1980,11 @@ description = "old"
             ))]),
         )
         .unwrap();
-        let diff = crate::config::diff_config(&config, &candidate);
+        let diff = crate::config::diff_config_with(
+            &config,
+            &candidate,
+            crate::reload::tcp_ao_live_rotation_candidate,
+        );
         assert!(diff.bfd_members_changed);
         let class = crate::config::classify_config_transaction_v1(&diff);
         assert!(!class.is_committable());
