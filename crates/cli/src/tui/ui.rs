@@ -2110,6 +2110,7 @@ mod tests {
                     capacity: 1024,
                     routes,
                     evictions_since_reset: Some(2),
+                    ..Default::default()
                 },
                 retained,
             };

@@ -48,7 +48,7 @@ use rtnetlink::Handle;
 use rustbgpd_evpn::ip_vrf::{
     IpVrfNotReady, IpVrfRouteDump, IpVrfStatus, IpVrfTable, probe as probe_ip_vrf,
 };
-use rustbgpd_evpn::{EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
+use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
@@ -710,6 +710,27 @@ impl Dataplane for LinuxDataplane {
         out
     }
 
+    async fn apply_remote_self(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        expected: Option<IpAddr>,
+        desired: Option<IpAddr>,
+    ) -> Result<(), DataplaneError> {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        fdb::apply_remote_self(
+            &mut self.fdb_request,
+            &cache,
+            vni,
+            mac,
+            vlan,
+            expected,
+            desired,
+        )
+        .await
+    }
+
     async fn apply(&mut self, op: &DataplaneOp) -> Result<(), DataplaneError> {
         if let Some(result) = apply_l3_op(&self.handle, op).await {
             return result;
@@ -984,6 +1005,15 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
     ) -> Result<Vec<crate::dataplane::KernelNexthop>, DataplaneError> {
         self.nexthop_socket
             .dump_owned_l3()
+            .await
+            .map_err(map_nexthop_error)
+    }
+
+    async fn fdb_nexthop_references(
+        &mut self,
+    ) -> Result<crate::dataplane::FdbNexthopReferences, DataplaneError> {
+        self.nexthop_socket
+            .fdb_nexthop_references()
             .await
             .map_err(map_nexthop_error)
     }

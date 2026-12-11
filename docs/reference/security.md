@@ -94,9 +94,37 @@ Preferred posture:
   client trust or hostname matching, or cover subsequent file changes.
   A positive `tls_expiry_warning_seconds` adds expiry warnings from the same
   staged bytes; the default `0` disables those warnings.
-- Native mTLS accepts TLS 1.2 and TLS 1.3 with the rustls/ring default cipher
-  suites. There is no configuration setting for a different protocol-version
-  floor or cipher list.
+- <a id="grpc-tls-protocol-and-key-exchange"></a>Native mTLS negotiates **TLS 1.3 only** and offers two key-exchange groups,
+  in this order: the post-quantum hybrid `X25519MLKEM768`, then `secp384r1`
+  (P-384). Plain X25519 and P-256 key exchange are not offered. There is no
+  configuration setting for the protocol version, the groups, or the cipher
+  suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
+  `TLS_CHACHA20_POLY1305_SHA256`).
+  - A client that sends an `X25519MLKEM768` key share negotiates it. A client
+    that sends a P-384 share keeps P-384, even when it also lists the hybrid:
+    the listener accepts an offered share it supports.
+  - A TLS 1.3 client that sends an X25519 or P-256 share and also lists P-384
+    is moved to P-384 with one HelloRetryRequest. Clients without ML-KEM
+    support take this path: Go programs built with Go 1.23 or earlier,
+    OpenSSL 3.0, and rustls with the ring provider. In a check against this
+    listener, gnmic 0.46.0 (Go 1.25) and Python grpcio 1.86.0 negotiated
+    `X25519MLKEM768`; grpcurl 1.9.3 built with Go 1.22 and OpenSSL 3.0.13
+    negotiated P-384.
+  - A client that supports neither group, or only TLS 1.2, fails the
+    handshake with a `handshake_failure` or `protocol_version` alert. The
+    daemon logs the refusal and counts it in
+    `bgp_grpc_tls_handshake_failures_total{reason="tls_error"}`.
+  - The `grpc_tls_client_certificate` log event carries the negotiated
+    `key_exchange_group` of each accepted connection, so a log search shows
+    which clients still use P-384.
+- The key-exchange groups do not restrict certificate key types. Server and
+  client certificates may use ECDSA P-256, ECDSA P-384, ECDSA P-521,
+  Ed25519, or RSA from 2048 to 8192 bits. For new certificates use ECDSA
+  P-384 or RSA with at least 3072 bits.
+- Signatures, certificate verification, both key-exchange groups and the
+  cipher suites come from rustls with its aws-lc-rs provider, the default
+  rustls crypto stack: one BoringSSL-derived C and assembly codebase for the
+  whole workspace, built with a plain C compiler on the supported targets.
 - Connect with `rbgp` using an explicit CA and client identity. The server-name
   override verifies the certificate's DNS name when connecting by IP; it does
   not disable verification. The equivalent `grpcurl` invocation is shown below:

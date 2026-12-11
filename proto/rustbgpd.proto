@@ -1244,10 +1244,23 @@ message DynamicNeighborRange {
   string description = 4;
 }
 
-message ListDynamicNeighborsRequest {}
+message ListDynamicNeighborsRequest {
+  // 0 returns all ranges in one response, as before paging existed; page_token
+  // must then be empty. Otherwise at most page_size ranges (values above 1000
+  // clamp), ordered lexicographically by prefix.
+  uint32 page_size = 1;
+  // next_page_token of the previous page; empty for the first page. Opaque and
+  // process-local; a malformed, tampered, or foreign token returns
+  // INVALID_ARGUMENT. page_size may change between pages.
+  string page_token = 2;
+}
 
 message ListDynamicNeighborsResponse {
   repeated DynamicNeighborRange ranges = 1;
+  // Opaque continuation; empty when the listing is complete or page_size was 0.
+  string next_page_token = 2;
+  // Total ranges in the view when page_size > 0; 0 when page_size was 0.
+  uint64 total_count = 3;
 }
 
 message AddDynamicNeighborRequest {
@@ -1283,13 +1296,26 @@ message DeleteNeighborRequest {
 
 message DeleteNeighborResponse {}
 
-message ListNeighborsRequest {}
+message ListNeighborsRequest {
+  // 0 returns all neighbors in one response, as before paging existed;
+  // page_token must then be empty. Otherwise at most page_size neighbors
+  // (values above 1000 clamp) in the canonical order below.
+  uint32 page_size = 1;
+  // next_page_token of the previous page; empty for the first page. Opaque and
+  // process-local; a malformed, tampered, or foreign token returns
+  // INVALID_ARGUMENT. page_size may change between pages.
+  string page_token = 2;
+}
 
 message ListNeighborsResponse {
   // Ordered numerically by IP (IPv4 before IPv6), then lexicographically by
   // interface (absent before present). Interface-only neighbors with no bound
   // address follow, ordered by interface.
   repeated NeighborState neighbors = 1;
+  // Opaque continuation; empty when the listing is complete or page_size was 0.
+  string next_page_token = 2;
+  // Total neighbors in the view when page_size > 0; 0 when page_size was 0.
+  uint64 total_count = 3;
 }
 
 message GetNeighborStateRequest {
@@ -1714,10 +1740,23 @@ message DeleteNeighborSetRequest {
 
 message DeleteNeighborSetResponse {}
 
-message ListPeerGroupsRequest {}
+message ListPeerGroupsRequest {
+  // 0 returns all peer groups in one response, as before paging existed;
+  // page_token must then be empty. Otherwise at most page_size peer groups
+  // (values above 1000 clamp), ordered lexicographically by name.
+  uint32 page_size = 1;
+  // next_page_token of the previous page; empty for the first page. Opaque and
+  // process-local; a malformed, tampered, or foreign token returns
+  // INVALID_ARGUMENT. page_size may change between pages.
+  string page_token = 2;
+}
 
 message ListPeerGroupsResponse {
   repeated NamedPeerGroup peer_groups = 1;
+  // Opaque continuation; empty when the listing is complete or page_size was 0.
+  string next_page_token = 2;
+  // Total peer groups in the view when page_size > 0; 0 when page_size was 0.
+  uint64 total_count = 3;
 }
 
 message GetPeerGroupRequest {
@@ -2052,6 +2091,15 @@ message ListRejectedRoutesRequest {
   // IPv4 or IPv6 literal of the peer whose retention store should be
   // consulted. Required.
   string peer_address = 1;
+  // 0 returns all retained rejections in one response, as before paging
+  // existed; page_token must then be empty. Otherwise at most page_size rows
+  // (values above 1000 clamp), ordered by (afi, safi, prefix, path_id).
+  uint32 page_size = 2;
+  // next_page_token of the previous page; empty for the first page. Opaque and
+  // process-local; binds the requested peer_address so a malformed, tampered,
+  // or cross-peer token returns INVALID_ARGUMENT. page_size may change between
+  // pages.
+  string page_token = 3;
 }
 
 // One retained rejection (LAN-472). Attribute fields are best-effort:
@@ -2114,12 +2162,14 @@ message ListRejectedRoutesResponse {
   // is a configuration fact, not "nothing was rejected".
   bool retention_enabled = 2;
 
-  // The session's retention cap. When routes.len() == capacity the
-  // listing shows the most recent `capacity` rejections, not
-  // necessarily all of them.
+  // The session's retention cap. When the store is full (total_count ==
+  // capacity on paged calls, or routes.len() == capacity when page_size == 0),
+  // the listing shows the most recent `capacity` rejections, not necessarily
+  // all of them.
   uint32 capacity = 3;
 
-  // Every retained rejection, sorted by (afi, safi, prefix, path_id).
+  // Retained rejections in this response (one page when page_size > 0, or the
+  // whole store when page_size == 0), sorted by (afi, safi, prefix, path_id).
   repeated RejectedRoute routes = 4;
 
   // Exact number of older retained rejections displaced by this
@@ -2131,6 +2181,11 @@ message ListRejectedRoutesResponse {
   // neighbor; empty for a numbered one. peer_address stays a bare IP
   // literal.
   string peer_interface = 6;
+  // Opaque continuation; empty when the listing is complete or page_size was 0.
+  string next_page_token = 7;
+  // Total retained rejections in the peer's store when page_size > 0; 0 when
+  // page_size was 0.
+  uint64 total_count = 8;
 }
 
 message TestPolicyRequest {

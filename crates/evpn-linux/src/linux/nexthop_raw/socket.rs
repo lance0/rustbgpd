@@ -22,6 +22,7 @@
 //! slice 3.5 PR 3). The encoder picks `nh_family = AF_INET` /
 //! `AF_INET6` from the gateway form.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 
@@ -31,9 +32,13 @@ use tracing::debug;
 
 use super::encode::{
     NexthopEncodeError, encode_add_fdb_group, encode_add_fdb_member, encode_del, encode_dump,
+    encode_neigh_dump,
 };
-use super::uapi::{NHA_FDB, NHA_GATEWAY, NHA_GROUP, NHA_ID, NexthopGrp, RTM_NEWNEXTHOP};
-use crate::dataplane::{KernelNexthop, KernelNexthopKind};
+use super::uapi::{
+    NDA_NH_ID, NDMSG_SIZE, NHA_FDB, NHA_GATEWAY, NHA_GROUP, NHA_ID, NexthopGrp, RTM_NEWNEIGH,
+    RTM_NEWNEXTHOP,
+};
+use crate::dataplane::{FdbNexthopReferences, KernelNexthop, KernelNexthopKind};
 use crate::nh_id_alloc::NhIdAllocator;
 
 /// Netlink message type for ACK / error responses.
@@ -44,8 +49,22 @@ const NLMSG_NOOP: u16 = 1;
 /// (we don't expect these for our request/reply pattern but skip
 /// them defensively).
 const NLMSG_DONE: u16 = 3;
+/// Netlink message type reporting that the kernel dropped messages
+/// from this socket's receive queue.
+const NLMSG_OVERRUN: u16 = 4;
+/// `NLM_F_DUMP_INTR` — the kernel abandoned a consistent snapshot
+/// (the table changed mid-dump). Present on any multipart frame.
+const NLM_F_DUMP_INTR: u16 = 0x10;
+/// Bound for the GC reference census. The census only reads the
+/// shared nexthop socket and later requests use a fresh sequence, so
+/// a timed-out dump cannot corrupt a subsequent call; it just must
+/// not wedge the reconcile actor waiting for a lost terminator.
+const CENSUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Size of the fixed `nlmsghdr` prefix on every netlink message.
 const NLMSGHDR_SIZE: usize = 16;
+/// Mask off the `NLA_F_NESTED` / `NLA_F_NET_BYTEORDER` flag bits to
+/// recover the attribute kind.
+const NLA_TYPE_MASK: u16 = 0x3fff;
 
 /// Linux's `EEXIST` errno. Treat as idempotent ACK on add per
 /// ADR-0059 §5 invariant 8.
@@ -129,9 +148,17 @@ pub enum NexthopError {
     /// (we negate the on-wire `-errno`).
     #[error("kernel returned errno {0}")]
     Kernel(i32),
-    /// Receive buffer was shorter than the declared `nlmsg_len`.
+    /// Receive buffer was shorter than the declared `nlmsg_len`, or a
+    /// terminator was short.
     #[error("netlink datagram truncated")]
     Truncated,
+    /// The multipart dump did not complete consistently: the kernel
+    /// set `NLM_F_DUMP_INTR`, reported `NLMSG_OVERRUN`, terminated with
+    /// a nonzero `NLMSG_DONE` status, sent a stray ACK instead of
+    /// `NLMSG_DONE`, or the bounded wait expired. The caller must treat
+    /// the observed set as incomplete.
+    #[error("incomplete netlink dump: {0}")]
+    DumpIncomplete(&'static str),
     /// Got something other than `NLMSG_ERROR` for our seq.
     #[error("unexpected netlink message type {0} for our seq")]
     UnexpectedMessage(u16),
@@ -284,19 +311,105 @@ impl NexthopSocket {
         &mut self,
         class: NexthopDumpClass,
     ) -> Result<Vec<KernelNexthop>, NexthopError> {
+        self.dump_into(
+            encode_dump,
+            |buf, seq, out| drain_dump_datagram_for_class(buf, seq, class, out),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Census every NHID that live bridge FDB rows still make
+    /// reachable — the garbage-collection gate for tagged nexthops.
+    ///
+    /// One host-wide `AF_BRIDGE` dump yields the direct `NDA_NH_ID`
+    /// values of every row, *before* VNI / VLAN / MAC attribution, so
+    /// rows on ports rustbgpd cannot attribute and rows belonging to
+    /// other VNIs still count. A second `RTM_GETNEXTHOP` dump returns
+    /// every group currently in the kernel, not just the ones an FDB
+    /// row names: the caller must know a group still exists to keep
+    /// its members alive when the group delete is deferred.
+    /// Foreign-owned and non-rustbgpd IDs are included, because
+    /// another writer's live reference is just as fatal to delete
+    /// through.
+    ///
+    /// Both dumps always run; an empty FDB half does not imply an
+    /// empty group half. All-or-nothing: each dump must end in a clean
+    /// `NLMSG_DONE`. `NLM_F_DUMP_INTR`, `NLMSG_OVERRUN`, a nonzero
+    /// `NLMSG_DONE` status, a stray ACK instead of `NLMSG_DONE`, a
+    /// malformed datagram, or the bounded wait expiring are all
+    /// errors, never a partial view, so the caller must skip
+    /// deletions.
+    ///
+    /// # Errors
+    ///
+    /// - [`NexthopError::Encode`] if either local request exceeds a
+    ///   netlink length field.
+    /// - [`NexthopError::Io`] on socket failure.
+    /// - [`NexthopError::Kernel`] on a kernel error frame or failed
+    ///   `NLMSG_DONE` status.
+    /// - [`NexthopError::Truncated`] / [`NexthopError::UnexpectedMessage`]
+    ///   if a datagram is malformed.
+    /// - [`NexthopError::DumpIncomplete`] if the snapshot is not
+    ///   trustworthy (interrupted, overrun, unterminated, timed out).
+    pub async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, NexthopError> {
+        match tokio::time::timeout(CENSUS_TIMEOUT, self.census_fdb_references()).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(NexthopError::DumpIncomplete("timed out")),
+        }
+    }
+
+    async fn census_fdb_references(&mut self) -> Result<FdbNexthopReferences, NexthopError> {
+        let fdb_ids = self.dump_fdb_nexthop_ids().await?;
+        let groups = self.dump_group_members().await?;
+        Ok(FdbNexthopReferences { fdb_ids, groups })
+    }
+
+    /// One `AF_BRIDGE` neighbour dump, reduced to every `NDA_NH_ID`
+    /// value on every row. No attribution filter is applied.
+    async fn dump_fdb_nexthop_ids(&mut self) -> Result<BTreeSet<u32>, NexthopError> {
+        self.dump_into(
+            encode_neigh_dump,
+            drain_neigh_dump_datagram,
+            BTreeSet::new(),
+        )
+        .await
+    }
+
+    /// One full nexthop dump, reduced to `group id -> member ids` for
+    /// every group object present in the kernel.
+    async fn dump_group_members(&mut self) -> Result<BTreeMap<u32, Vec<u32>>, NexthopError> {
+        self.dump_into(encode_dump, drain_group_dump_datagram, BTreeMap::new())
+            .await
+    }
+
+    /// Send one dump request and collect into `out` until the kernel
+    /// terminates the multipart stream with a clean `NLMSG_DONE`. A
+    /// missing terminator, error frame, or malformed datagram is
+    /// propagated; nothing is returned as a successful partial dump.
+    ///
+    /// `recv_from_full` peeks each datagram's length with `MSG_TRUNC`
+    /// and then reads it whole, so a datagram is never silently cut;
+    /// socket errors surface as [`NexthopError::Io`]. A `nlmsg_len`
+    /// that overruns its datagram is rejected as `Truncated` by the
+    /// walker.
+    async fn dump_into<T>(
+        &mut self,
+        encode: impl FnOnce(u32) -> Result<Vec<u8>, NexthopEncodeError>,
+        mut drain: impl FnMut(&[u8], u32, &mut T) -> Result<DumpProgress, NexthopError>,
+        mut out: T,
+    ) -> Result<T, NexthopError> {
         let seq = self.next_seq();
-        let bytes = encode_dump(seq)?;
+        let bytes = encode(seq)?;
         self.socket.send(&bytes).await?;
 
-        let mut out: Vec<KernelNexthop> = Vec::new();
         // Multipart dumps can span many datagrams; keep reading
         // until we see NLMSG_DONE (or NLMSG_ERROR).
         loop {
             let (buf, _addr) = self.socket.recv_from_full().await?;
-            match drain_dump_datagram_for_class(&buf, seq, class, &mut out)? {
+            match drain(&buf, seq, &mut out)? {
                 DumpProgress::Continue => {}
                 DumpProgress::Done => return Ok(out),
-                DumpProgress::KernelError(e) => return Err(NexthopError::Kernel(e)),
             }
         }
     }
@@ -456,15 +569,15 @@ fn read_i32_ne(buf: &[u8], offset: usize) -> Result<i32, NexthopError> {
     Ok(i32::from_ne_bytes(read_bytes(buf, offset)?))
 }
 
-/// Per-datagram dump-pump state.
+/// Per-datagram dump-pump state. Every failure is an
+/// [`NexthopError`]; this only says whether the stream ended.
+#[derive(Debug)]
 enum DumpProgress {
-    /// Keep reading: this datagram had only `RTM_NEWNEXTHOP` rows and
-    /// no terminator. Multipart dumps span many datagrams.
+    /// Keep reading: this datagram had no terminator. Multipart dumps
+    /// span many datagrams.
     Continue,
-    /// Saw `NLMSG_DONE` — dump complete.
+    /// Saw a clean `NLMSG_DONE` — dump complete.
     Done,
-    /// Kernel returned an error frame for our seq.
-    KernelError(i32),
 }
 
 /// Size of the on-wire `nhmsg` struct (`u8` family + `u8` scope +
@@ -500,6 +613,64 @@ fn drain_dump_datagram_for_class(
     class: NexthopDumpClass,
     out: &mut Vec<KernelNexthop>,
 ) -> Result<DumpProgress, NexthopError> {
+    walk_dump_datagram(buf, seq, |msg_type, body| {
+        if msg_type != RTM_NEWNEXTHOP {
+            return Err(NexthopError::UnexpectedMessage(msg_type));
+        }
+        if let Some(entry) = parse_dump_message_for_class(body, class)? {
+            out.push(entry);
+        }
+        Ok(())
+    })
+}
+
+/// Collect every `NDA_NH_ID` from one `RTM_GETNEIGH` `AF_BRIDGE`
+/// datagram. The row's family, ifindex, port, and VNI are ignored on
+/// purpose: the census must see references the attributed FDB
+/// snapshot drops.
+fn drain_neigh_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    out: &mut BTreeSet<u32>,
+) -> Result<DumpProgress, NexthopError> {
+    walk_dump_datagram(buf, seq, |msg_type, body| {
+        if msg_type != RTM_NEWNEIGH {
+            return Err(NexthopError::UnexpectedMessage(msg_type));
+        }
+        if let Some(nh_id) = parse_neigh_nh_id(body)? {
+            out.insert(nh_id);
+        }
+        Ok(())
+    })
+}
+
+/// Collect every group (`NHA_ID` + `NHA_GROUP`) from one
+/// `RTM_GETNEXTHOP` datagram. Non-group nexthops are ignored;
+/// malformed attribute framing fails the dump.
+fn drain_group_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    out: &mut BTreeMap<u32, Vec<u32>>,
+) -> Result<DumpProgress, NexthopError> {
+    walk_dump_datagram(buf, seq, |msg_type, body| {
+        if msg_type != RTM_NEWNEXTHOP {
+            return Err(NexthopError::UnexpectedMessage(msg_type));
+        }
+        if let Some((id, members)) = parse_group_dump_message(body)? {
+            out.insert(id, members);
+        }
+        Ok(())
+    })
+}
+
+/// Walk one datagram's `nlmsghdr` sequence, letting `visit` consume
+/// every message type other than the `NLMSG_DONE` / `NLMSG_ERROR` /
+/// `NLMSG_NOOP` terminators. Non-matching sequence numbers are skipped.
+fn walk_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    mut visit: impl FnMut(u16, &[u8]) -> Result<(), NexthopError>,
+) -> Result<DumpProgress, NexthopError> {
     let mut offset = 0;
     while offset + NLMSGHDR_SIZE <= buf.len() {
         let hdr = &buf[offset..offset + NLMSGHDR_SIZE];
@@ -519,83 +690,149 @@ fn drain_dump_datagram_for_class(
             continue;
         }
 
+        // `NLM_F_DUMP_INTR` can ride on any frame of the dump: the
+        // kernel's snapshot is not consistent, so no frame set is
+        // trustworthy.
+        if read_u16_ne(hdr, 6)? & NLM_F_DUMP_INTR != 0 {
+            return Err(NexthopError::DumpIncomplete("NLM_F_DUMP_INTR"));
+        }
+
         match nlmsg_type {
-            NLMSG_DONE => return Ok(DumpProgress::Done),
+            NLMSG_DONE => {
+                // A dump may terminate with an `int` status after the
+                // header. Only an absent or zero status is success;
+                // anything else means the snapshot failed or is
+                // inconsistent.
+                let status_len = nlmsg_len - NLMSGHDR_SIZE;
+                if status_len == 0 {
+                    return Ok(DumpProgress::Done);
+                }
+                if status_len < 4 {
+                    return Err(NexthopError::Truncated);
+                }
+                let status = read_i32_ne(buf, offset + NLMSGHDR_SIZE)?;
+                if status == 0 {
+                    return Ok(DumpProgress::Done);
+                }
+                let positive = i32::try_from(status.unsigned_abs()).unwrap_or(i32::MAX);
+                return Err(NexthopError::Kernel(positive));
+            }
             NLMSG_ERROR => {
                 if nlmsg_len < NLMSGHDR_SIZE + 4 {
                     return Err(NexthopError::Truncated);
                 }
                 let raw = read_i32_ne(buf, offset + NLMSGHDR_SIZE)?;
                 if raw == 0 {
-                    // Kernel-side ACK with no data (shouldn't happen on
-                    // a dump request) — treat as end-of-dump.
-                    return Ok(DumpProgress::Done);
+                    // Dump requests do not ask for ACK; a zero-error
+                    // acknowledgement without NLMSG_DONE means the
+                    // snapshot is incomplete.
+                    return Err(NexthopError::DumpIncomplete("ack without done"));
                 }
                 let positive = i32::try_from(raw.unsigned_abs()).unwrap_or(i32::MAX);
-                return Ok(DumpProgress::KernelError(positive));
+                return Err(NexthopError::Kernel(positive));
             }
-            RTM_NEWNEXTHOP => {
-                if let Some(entry) = parse_dump_message_for_class(
-                    &buf[offset + NLMSGHDR_SIZE..offset + nlmsg_len],
-                    class,
-                )? {
-                    out.push(entry);
-                }
-                offset += nla_align(nlmsg_len);
-            }
+            NLMSG_OVERRUN => return Err(NexthopError::DumpIncomplete("overrun")),
             NLMSG_NOOP => {
                 offset += nla_align(nlmsg_len);
             }
-            other => return Err(NexthopError::UnexpectedMessage(other)),
+            other => {
+                visit(other, &buf[offset + NLMSGHDR_SIZE..offset + nlmsg_len])?;
+                offset += nla_align(nlmsg_len);
+            }
         }
     }
     Ok(DumpProgress::Continue)
 }
 
-/// Parse one `RTM_NEWNEXTHOP` body (without the `nlmsghdr`). Returns
-/// `Some` if the entry passes the rustbgpd-owned filter (tag bits +
-/// `NHA_FDB`); `None` if it's a foreign nexthop or non-FDB entry we
-/// should ignore on adoption.
-///
-/// Tolerates unknown attributes including `NHA_GROUP_TYPE` and
-/// `NHA_OP_FLAGS` (research §1).
-fn parse_dump_message_for_class(
-    body: &[u8],
-    class: NexthopDumpClass,
-) -> Result<Option<KernelNexthop>, NexthopError> {
+/// Parse one `RTM_NEWNEIGH` body (`ndmsg` + attributes) and return its
+/// `NDA_NH_ID`, if any. A malformed length is an error, not a silent
+/// miss: an incomplete census must never authorize a delete.
+fn parse_neigh_nh_id(body: &[u8]) -> Result<Option<u32>, NexthopError> {
+    if body.len() < NDMSG_SIZE {
+        return Err(NexthopError::Truncated);
+    }
+    let mut attrs = &body[NDMSG_SIZE..];
+    let mut nh_id = None;
+    while !attrs.is_empty() {
+        let nla_len = read_u16_ne(attrs, 0)? as usize;
+        let nla_type = read_u16_ne(attrs, 2)? & NLA_TYPE_MASK;
+        if nla_len < 4 || nla_len > attrs.len() {
+            return Err(NexthopError::Truncated);
+        }
+        if nla_type == NDA_NH_ID {
+            let payload = &attrs[4..nla_len];
+            if payload.len() != 4 {
+                return Err(NexthopError::Truncated);
+            }
+            nh_id = Some(read_u32_ne(payload, 0)?);
+        }
+        let advance = nla_align(nla_len);
+        if advance > attrs.len() {
+            break;
+        }
+        attrs = &attrs[advance..];
+    }
+    Ok(nh_id)
+}
+
+/// Parse one `RTM_NEWNEXTHOP` body and return `(group id, members)`
+/// when the object is a group. Any other shape yields `None`.
+fn parse_group_dump_message(body: &[u8]) -> Result<Option<(u32, Vec<u32>)>, NexthopError> {
+    let parsed = parse_nexthop_attrs(body)?;
+    match (parsed.id, parsed.member_ids) {
+        (Some(id), Some(member_ids)) => Ok(Some((id, member_ids))),
+        (None, Some(_)) => Err(NexthopError::DumpIncomplete("group without ID")),
+        (_, None) => Ok(None),
+    }
+}
+
+/// The `RTM_NEWNEXTHOP` attributes the dump paths read. Unknown
+/// attributes are tolerated; framing is not.
+struct NexthopAttrs {
+    id: Option<u32>,
+    is_fdb: bool,
+    gateway: Option<IpAddr>,
+    member_ids: Option<Vec<u32>>,
+}
+
+/// Parse `nhmsg` + attributes from one `RTM_NEWNEXTHOP` body (without
+/// the `nlmsghdr`).
+fn parse_nexthop_attrs(body: &[u8]) -> Result<NexthopAttrs, NexthopError> {
     if body.len() < NHMSG_SIZE {
         return Err(NexthopError::Truncated);
     }
     // Skip the nhmsg fixed header; we don't read its fields for dump.
     let mut attrs = &body[NHMSG_SIZE..];
 
-    let mut id: Option<u32> = None;
-    let mut is_fdb = false;
-    let mut gateway: Option<IpAddr> = None;
-    let mut member_ids: Option<Vec<u32>> = None;
+    let mut parsed = NexthopAttrs {
+        id: None,
+        is_fdb: false,
+        gateway: None,
+        member_ids: None,
+    };
 
-    while attrs.len() >= 4 {
+    while !attrs.is_empty() {
         let nla_len = read_u16_ne(attrs, 0)? as usize;
-        let nla_type = read_u16_ne(attrs, 2)?;
+        let nla_type = read_u16_ne(attrs, 2)? & NLA_TYPE_MASK;
         if nla_len < 4 || nla_len > attrs.len() {
             return Err(NexthopError::Truncated);
         }
         let payload = &attrs[4..nla_len];
         match nla_type {
             NHA_ID if payload.len() == 4 => {
-                id = Some(read_u32_ne(payload, 0)?);
+                parsed.id = Some(read_u32_ne(payload, 0)?);
             }
             NHA_FDB => {
-                is_fdb = true;
+                parsed.is_fdb = true;
             }
             NHA_GATEWAY => match payload.len() {
                 4 => {
                     let v4 = read_bytes(payload, 0)?;
-                    gateway = Some(IpAddr::V4(v4.into()));
+                    parsed.gateway = Some(IpAddr::V4(v4.into()));
                 }
                 16 => {
                     let v6 = read_bytes(payload, 0)?;
-                    gateway = Some(IpAddr::V6(v6.into()));
+                    parsed.gateway = Some(IpAddr::V6(v6.into()));
                 }
                 _ => {} // malformed; ignore
             },
@@ -609,7 +846,7 @@ fn parse_dump_message_for_class(
                 for chunk in chunks {
                     ids.push(read_u32_ne(chunk, 0)?);
                 }
-                member_ids = Some(ids);
+                parsed.member_ids = Some(ids);
             }
             // Tolerate NHA_GROUP_TYPE, NHA_OP_FLAGS, NHA_OIF, etc. —
             // we don't need them for adoption.
@@ -622,6 +859,26 @@ fn parse_dump_message_for_class(
         }
         attrs = &attrs[advance..];
     }
+    Ok(parsed)
+}
+
+/// Parse one `RTM_NEWNEXTHOP` body (without the `nlmsghdr`). Returns
+/// `Some` if the entry passes the rustbgpd-owned filter (tag bits +
+/// `NHA_FDB`); `None` if it's a foreign nexthop or non-FDB entry we
+/// should ignore on adoption.
+///
+/// Tolerates unknown attributes including `NHA_GROUP_TYPE` and
+/// `NHA_OP_FLAGS` (research §1).
+fn parse_dump_message_for_class(
+    body: &[u8],
+    class: NexthopDumpClass,
+) -> Result<Option<KernelNexthop>, NexthopError> {
+    let NexthopAttrs {
+        id,
+        is_fdb,
+        gateway,
+        member_ids,
+    } = parse_nexthop_attrs(body)?;
 
     // Filter: must have an ID and be rustbgpd-tagged in the selected
     // ownership domain. Foreign-tagged IDs are invisible to adoption.
@@ -769,7 +1026,7 @@ mod tests {
     // dump_owned multipart parser tests
     // -----------------------------------------------------------------
 
-    use super::super::uapi::{NHA_GROUP_TYPE, NHA_OP_FLAGS};
+    use super::super::uapi::{AF_BRIDGE, NHA_GROUP_TYPE, NHA_OP_FLAGS};
 
     /// Build an `RTM_NEWNEXTHOP` body (nhmsg + attrs). The caller
     /// wraps it with `wrap_dump_msg` to produce a full netlink
@@ -1089,6 +1346,225 @@ mod tests {
         assert!(matches!(progress, DumpProgress::Done));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, id);
+    }
+
+    // -----------------------------------------------------------------
+    // FDB reference census parser tests
+    // -----------------------------------------------------------------
+
+    /// Build an `RTM_NEWNEIGH` body (`ndmsg` + attrs) for `ifindex`.
+    fn build_neigh_body(ifindex: i32, attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(NDMSG_SIZE);
+        body.push(AF_BRIDGE); // ndm_family
+        body.push(0); // ndm_pad1
+        body.extend_from_slice(&0u16.to_ne_bytes()); // ndm_pad2
+        body.extend_from_slice(&ifindex.to_ne_bytes()); // ndm_ifindex
+        body.extend_from_slice(&0u16.to_ne_bytes()); // ndm_state
+        body.push(0); // ndm_flags
+        body.push(0); // ndm_type
+        assert_eq!(body.len(), NDMSG_SIZE);
+        for (kind, payload) in attrs {
+            let nla_len = 4 + payload.len();
+            let nla_len_u16 = u16::try_from(nla_len).expect("test payload fits u16");
+            body.extend_from_slice(&nla_len_u16.to_ne_bytes());
+            body.extend_from_slice(&kind.to_ne_bytes());
+            body.extend_from_slice(payload);
+            let pad = nla_align(nla_len) - nla_len;
+            body.resize(body.len() + pad, 0);
+        }
+        body
+    }
+
+    /// Wrap a neighbour body in an `RTM_NEWNEIGH` nlmsghdr with seq=42.
+    fn wrap_neigh_msg(body: &[u8]) -> Vec<u8> {
+        let total = NLMSGHDR_SIZE + body.len();
+        let mut buf = Vec::with_capacity(total);
+        let total_u32 = u32::try_from(total).expect("test datagram fits u32");
+        buf.extend_from_slice(&total_u32.to_ne_bytes());
+        buf.extend_from_slice(&RTM_NEWNEIGH.to_ne_bytes());
+        buf.extend_from_slice(&0u16.to_ne_bytes()); // flags
+        buf.extend_from_slice(&42u32.to_ne_bytes()); // seq
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // pid
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    fn nh_id_attr(id: u32) -> (u16, Vec<u8>) {
+        (NDA_NH_ID, id.to_ne_bytes().to_vec())
+    }
+
+    #[test]
+    fn neigh_census_includes_unassigned_ports_and_other_vnis() {
+        // ifindex 9999 belongs to no configured VNI, and the second
+        // row carries an explicit NDA_VNI for a foreign VNI. Neither
+        // has any VNI / VLAN / MAC attribution available here; the
+        // census must still see both references.
+        let mut buf = wrap_neigh_msg(&build_neigh_body(
+            9999,
+            &[
+                (2, vec![0, 0, 0, 0, 0, 1]), // NDA_LLADDR
+                nh_id_attr(0x4000_0001),
+            ],
+        ));
+        buf.extend_from_slice(&wrap_neigh_msg(&build_neigh_body(
+            1234,
+            &[
+                (2, vec![0, 0, 0, 0, 0, 2]),
+                (7, 0x00AB_CDEFu32.to_ne_bytes().to_vec()), // NDA_VNI
+                (11, 0x00AB_CDEFu32.to_ne_bytes().to_vec()), // NDA_SRC_VNI
+                nh_id_attr(0x4000_0002),
+            ],
+        )));
+        buf.extend_from_slice(&nlmsg_done(42));
+
+        let mut out = BTreeSet::new();
+        let progress = drain_neigh_dump_datagram(&buf, 42, &mut out).unwrap();
+        assert!(matches!(progress, DumpProgress::Done));
+        assert_eq!(out, BTreeSet::from([0x4000_0001, 0x4000_0002]));
+    }
+
+    #[test]
+    fn neigh_census_ignores_rows_without_nh_id() {
+        // A plain dst row (`NDA_DST`, kind 1) references a VTEP, not a
+        // nexthop group; it must not manufacture an ID.
+        let body = build_neigh_body(
+            7,
+            &[
+                (1, vec![10, 0, 0, 1]), // NDA_DST
+                (2, vec![0, 0, 0, 0, 0, 3]),
+            ],
+        );
+        assert_eq!(parse_neigh_nh_id(&body).unwrap(), None);
+    }
+
+    #[test]
+    fn neigh_census_rejects_malformed_nh_id_length() {
+        let body = build_neigh_body(7, &[(NDA_NH_ID, vec![1, 2])]);
+        assert!(matches!(
+            parse_neigh_nh_id(&body),
+            Err(NexthopError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn neigh_census_rejects_overlong_attribute() {
+        // Claim an attribute longer than the datagram: the census is
+        // incomplete and must fail, not silently skip the row.
+        let mut body = build_neigh_body(7, &[nh_id_attr(0x4000_0001)]);
+        // Rewrite the first attribute's `nla_len` to reach past the end
+        // of the datagram.
+        body[NDMSG_SIZE..NDMSG_SIZE + 2].copy_from_slice(&4096u16.to_ne_bytes());
+        assert!(matches!(
+            parse_neigh_nh_id(&body),
+            Err(NexthopError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn neigh_census_propagates_kernel_error_frame() {
+        let buf = ack_bytes(42, -13); // -EACCES
+        let mut out = BTreeSet::new();
+        assert!(matches!(
+            drain_neigh_dump_datagram(&buf, 42, &mut out),
+            Err(NexthopError::Kernel(13))
+        ));
+    }
+
+    /// Build a full netlink frame with explicit type / flags.
+    fn wrap_raw(msg_type: u16, flags: u16, body: &[u8]) -> Vec<u8> {
+        let total = NLMSGHDR_SIZE + body.len();
+        let mut buf = Vec::with_capacity(total);
+        let total_u32 = u32::try_from(total).expect("test datagram fits u32");
+        buf.extend_from_slice(&total_u32.to_ne_bytes());
+        buf.extend_from_slice(&msg_type.to_ne_bytes());
+        buf.extend_from_slice(&flags.to_ne_bytes());
+        buf.extend_from_slice(&42u32.to_ne_bytes()); // seq
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // pid
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    #[test]
+    fn dump_rejects_inconsistent_or_nonterminal_endings() {
+        let entry = build_dump_body(&[
+            (NHA_ID, 0x3000_0001u32.to_ne_bytes().to_vec()),
+            (NHA_GATEWAY, vec![10, 0, 0, 1]),
+            (NHA_FDB, vec![]),
+        ]);
+        let cases: [(&str, Vec<u8>); 5] = [
+            (
+                "NLM_F_DUMP_INTR data frame",
+                wrap_raw(RTM_NEWNEXTHOP, NLM_F_DUMP_INTR, &entry),
+            ),
+            (
+                "nonzero DONE status",
+                wrap_raw(NLMSG_DONE, 0, &(-5i32).to_ne_bytes()),
+            ),
+            ("short DONE status", wrap_raw(NLMSG_DONE, 0, &[0, 0])),
+            ("NLMSG_OVERRUN", wrap_raw(NLMSG_OVERRUN, 0, &[])),
+            ("zero ACK without DONE", ack_bytes(42, 0)),
+        ];
+        for (name, buf) in cases {
+            let mut out = Vec::new();
+            let result =
+                drain_dump_datagram_for_class(&buf, 42, NexthopDumpClass::L2FdbNhg, &mut out);
+            assert!(result.is_err(), "{name} must fail the dump: {result:?}");
+        }
+    }
+
+    #[test]
+    fn group_dump_collects_every_group_regardless_of_owner() {
+        // A rustbgpd group and a foreign (non-tagged) group, plus a
+        // per-VTEP member that must be ignored as a group.
+        let rustbgpd = build_dump_body(&[
+            (NHA_ID, 0x4000_0001u32.to_ne_bytes().to_vec()),
+            (
+                NHA_GROUP,
+                [0x3000_0001u32, 0x3000_0002u32]
+                    .iter()
+                    .flat_map(|id| {
+                        let mut entry = id.to_ne_bytes().to_vec();
+                        entry.extend_from_slice(&[0, 0, 0, 0]);
+                        entry
+                    })
+                    .collect(),
+            ),
+            (NHA_FDB, vec![]),
+        ]);
+        let foreign = build_dump_body(&[
+            (NHA_ID, 0x00AB_CDEFu32.to_ne_bytes().to_vec()),
+            (
+                NHA_GROUP,
+                [0x00AB_0001u32]
+                    .iter()
+                    .flat_map(|id| {
+                        let mut entry = id.to_ne_bytes().to_vec();
+                        entry.extend_from_slice(&[0, 0, 0, 0]);
+                        entry
+                    })
+                    .collect(),
+            ),
+        ]);
+        let member = build_dump_body(&[
+            (NHA_ID, 0x3000_0009u32.to_ne_bytes().to_vec()),
+            (NHA_GATEWAY, vec![10, 0, 0, 9]),
+            (NHA_FDB, vec![]),
+        ]);
+        let mut buf = wrap_dump_msg(&rustbgpd);
+        buf.extend_from_slice(&wrap_dump_msg(&foreign));
+        buf.extend_from_slice(&wrap_dump_msg(&member));
+        buf.extend_from_slice(&nlmsg_done(42));
+
+        let mut out = BTreeMap::new();
+        let progress = drain_group_dump_datagram(&buf, 42, &mut out).unwrap();
+        assert!(matches!(progress, DumpProgress::Done));
+        assert_eq!(
+            out,
+            BTreeMap::from([
+                (0x4000_0001, vec![0x3000_0001, 0x3000_0002]),
+                (0x00AB_CDEF, vec![0x00AB_0001]),
+            ])
+        );
     }
 
     #[test]

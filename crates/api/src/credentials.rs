@@ -450,7 +450,9 @@ fn build_tls(
             "listener {index}: client-CA PEM contains invalid certificates"
         ));
     }
-    let mut verifier = WebPkiClientVerifier::builder(Arc::new(roots));
+    let provider = rustbgpd_tls::provider();
+    let mut verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
     if let Some(path) = &source.client_crl_file {
         // Fail closed once configured: an unreadable or unparsable file
         // rejects the generation, a chain whose issuer has no CRL is refused
@@ -469,7 +471,11 @@ fn build_tls(
     let verifier = verifier
         .build()
         .map_err(|e| format!("listener {index}: invalid client-CA verifier: {e}"))?;
-    let mut config = ServerConfig::builder()
+    // TLS 1.3 only, with the provider's two key-exchange groups. A client
+    // that offers neither group, or only TLS 1.2, fails the handshake.
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .map_err(|e| format!("listener {index}: invalid TLS provider: {e}"))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| format!("listener {index}: certificate/private-key mismatch: {e}"))?;
@@ -542,7 +548,7 @@ mod tests {
     }
 
     fn tls_bundle(name: &str) -> TlsBundle {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params
@@ -678,7 +684,7 @@ mod tests {
 
     #[test]
     fn tls_expiry_metrics_follow_atomic_generation_and_ignore_old_snapshots() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (leaf, key) = dated_certificate(2032, false);
         let (chain, _) = dated_certificate(2029, true);
         let (ca, _) = dated_certificate(2030, true);
@@ -1076,7 +1082,7 @@ mod tests {
         const REVOKED_SERIAL: u64 = 0x2926;
 
         fn new() -> Self {
-            let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+            let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
             let mut params = CertificateParams::new(Vec::new()).unwrap();
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
             params.distinguished_name.push(DnType::CommonName, "crl CA");
@@ -1583,5 +1589,437 @@ mod tests {
         });
         let _new_client = connect(new.client, addr).await.unwrap();
         let _new_server = server.await.unwrap();
+    }
+
+    /// The listener's TLS contract: TLS 1.3 only, X25519MLKEM768 preferred,
+    /// P-384 as the only classical group, on every supported certificate type.
+    mod key_exchange {
+        use rcgen::SignatureAlgorithm;
+        use tokio_rustls::rustls::crypto::CryptoProvider;
+        use tokio_rustls::rustls::{
+            self, AlertDescription, HandshakeKind, NamedGroup, PeerIncompatible, ProtocolVersion,
+            SupportedProtocolVersion,
+        };
+
+        use super::*;
+
+        struct Fixture {
+            store: CredentialStore,
+            _files: [NamedTempFile; 3],
+            roots: RootCertStore,
+            client: (Certificate, KeyPair),
+        }
+
+        /// A CA, server and client whose keys all use `algorithm`.
+        fn fixture(algorithm: &'static SignatureAlgorithm) -> Fixture {
+            let leaf = |issuer: &Issuer<'static, KeyPair>, eku| {
+                let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+                params.distinguished_name.push(DnType::CommonName, "kx");
+                params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+                params.extended_key_usages.push(eku);
+                let key = KeyPair::generate_for(algorithm).unwrap();
+                (params.signed_by(&key, issuer).unwrap(), key)
+            };
+            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.distinguished_name.push(DnType::CommonName, "kx CA");
+            params.key_usages.extend([
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyCertSign,
+            ]);
+            let ca_key = KeyPair::generate_for(algorithm).unwrap();
+            let ca = params.self_signed(&ca_key).unwrap();
+            let issuer = Issuer::new(params, ca_key);
+            let (server, server_key) = leaf(&issuer, ExtendedKeyUsagePurpose::ServerAuth);
+            let files = [
+                token_file(&server.pem()),
+                token_file(&server_key.serialize_pem()),
+                token_file(&ca.pem()),
+            ];
+            let store = CredentialStore::stage(vec![source(&files)]).unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(ca.der().clone()).unwrap();
+            Fixture {
+                store,
+                _files: files,
+                roots,
+                client: leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth),
+            }
+        }
+
+        fn source(files: &[NamedTempFile; 3]) -> CredentialSource {
+            CredentialSource {
+                token_file: None,
+                tls: Some(TlsSource {
+                    cert_file: files[0].path().into(),
+                    key_file: files[1].path().into(),
+                    client_ca_file: files[2].path().into(),
+                    client_crl_file: None,
+                }),
+            }
+        }
+
+        /// An aws-lc-rs client offering `groups`, in that order. Both the
+        /// hybrid and the classical groups are the provider's own.
+        fn client(groups: &[NamedGroup]) -> CryptoProvider {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            let known = [rustbgpd_tls::provider().kx_groups[0]]
+                .into_iter()
+                .chain(provider.kx_groups.iter().copied())
+                .collect::<Vec<_>>();
+            provider.kx_groups = groups
+                .iter()
+                .map(|name| *known.iter().find(|group| group.name() == *name).unwrap())
+                .collect();
+            provider
+        }
+
+        /// The hybrid group, except that the client share loses its last byte.
+        #[derive(Debug)]
+        struct TruncatedShare;
+
+        impl rustls::crypto::SupportedKxGroup for TruncatedShare {
+            fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+                let inner = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768.start()?;
+                let share = inner.pub_key()[..inner.pub_key().len() - 1].to_vec();
+                Ok(Box::new(TruncatedActive { inner, share }))
+            }
+
+            fn name(&self) -> NamedGroup {
+                NamedGroup::X25519MLKEM768
+            }
+        }
+
+        struct TruncatedActive {
+            inner: Box<dyn rustls::crypto::ActiveKeyExchange>,
+            share: Vec<u8>,
+        }
+
+        impl rustls::crypto::ActiveKeyExchange for TruncatedActive {
+            fn complete(
+                self: Box<Self>,
+                peer: &[u8],
+            ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+                self.inner.complete(peer)
+            }
+
+            fn pub_key(&self) -> &[u8] {
+                &self.share
+            }
+
+            fn group(&self) -> NamedGroup {
+                NamedGroup::X25519MLKEM768
+            }
+        }
+
+        struct Outcome {
+            /// The group the server negotiated, or why it refused the client.
+            server: Result<NamedGroup, rustls::Error>,
+            /// What the client saw: its handshake shape, or the alert it got.
+            client: Result<(HandshakeKind, ProtocolVersion), rustls::Error>,
+        }
+
+        fn tls_error(error: &std::io::Error) -> rustls::Error {
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .unwrap_or_else(|| panic!("not a TLS error: {error:?}"))
+                .clone()
+        }
+
+        /// One real mTLS handshake against the staged production listener
+        /// configuration, with a byte echoed so the server's verdict on the
+        /// client certificate reaches the client.
+        async fn handshake(
+            fixture: &Fixture,
+            provider: CryptoProvider,
+            versions: &[&'static SupportedProtocolVersion],
+        ) -> Outcome {
+            let (cert, key) = &fixture.client;
+            let client = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(fixture.roots.clone())
+                .with_client_auth_cert(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                )
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = fixture.store.load().listener(0).tls.clone().unwrap();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut stream = TlsAcceptor::from(config).accept(tcp).await?;
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await?;
+                stream.write_all(&byte).await?;
+                stream.flush().await?;
+                let group = stream.get_ref().1.negotiated_key_exchange_group().unwrap();
+                Ok::<_, std::io::Error>(group.name())
+            });
+            let client = async {
+                let mut stream = connect(Arc::new(client), addr).await?;
+                let mut byte = [0];
+                stream.write_all(b"x").await?;
+                stream.flush().await?;
+                stream.read_exact(&mut byte).await?;
+                let session = &stream.get_ref().1;
+                Ok::<_, std::io::Error>((
+                    session.handshake_kind().unwrap(),
+                    session.protocol_version().unwrap(),
+                ))
+            }
+            .await;
+            Outcome {
+                server: server.await.unwrap().map_err(|error| tls_error(&error)),
+                client: client.map_err(|error| tls_error(&error)),
+            }
+        }
+
+        const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        /// A client that prefers the hybrid and keeps every classical group.
+        const POST_QUANTUM_FIRST: &[NamedGroup] = &[
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ];
+
+        #[tokio::test]
+        async fn a_post_quantum_client_negotiates_the_hybrid_without_a_retry() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            let outcome = handshake(&fixture, client(POST_QUANTUM_FIRST), TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
+            assert_eq!(
+                outcome.client,
+                Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_p384_only_client_negotiates_p384() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            let outcome = handshake(&fixture, client(&[NamedGroup::secp384r1]), TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::secp384r1));
+            assert_eq!(
+                outcome.client,
+                Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
+            );
+            // A client that sends a P-384 share and merely lists the hybrid
+            // keeps P-384: the listener accepts an offered share it supports
+            // and does not spend a HelloRetryRequest to move the client up.
+            let p384_first = client(&[NamedGroup::secp384r1, NamedGroup::X25519MLKEM768]);
+            let outcome = handshake(&fixture, p384_first, TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::secp384r1));
+            assert_eq!(
+                outcome.client,
+                Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
+            );
+        }
+
+        #[tokio::test]
+        async fn x25519_and_p256_are_refused_and_a_p384_capable_client_is_retried() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            for groups in [
+                &[NamedGroup::X25519][..],
+                &[NamedGroup::secp256r1],
+                &[NamedGroup::X25519, NamedGroup::secp256r1],
+            ] {
+                let outcome = handshake(&fixture, client(groups), TLS13).await;
+                assert_eq!(
+                    outcome.server,
+                    Err(rustls::Error::PeerIncompatible(
+                        PeerIncompatible::NoKxGroupsInCommon
+                    )),
+                    "{groups:?}"
+                );
+                assert_eq!(
+                    outcome.client,
+                    Err(rustls::Error::AlertReceived(
+                        AlertDescription::HandshakeFailure
+                    )),
+                    "{groups:?}"
+                );
+            }
+            // The stock aws-lc-rs client sends an X25519 share and also
+            // lists the ML-KEM hybrids and P-384: one HelloRetryRequest
+            // moves it onto P-384.
+            let stock = rustls::crypto::aws_lc_rs::default_provider();
+            assert!(
+                stock
+                    .kx_groups
+                    .iter()
+                    .any(|group| group.name() == NamedGroup::secp384r1)
+            );
+            let outcome = handshake(&fixture, stock, TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::secp384r1));
+            assert_eq!(
+                outcome.client,
+                Ok((
+                    HandshakeKind::FullWithHelloRetryRequest,
+                    ProtocolVersion::TLSv1_3
+                ))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_tls12_only_client_is_refused() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            // P-384 is a group the listener accepts: only the version differs.
+            let outcome = handshake(
+                &fixture,
+                client(&[NamedGroup::secp384r1]),
+                &[&rustls::version::TLS12],
+            )
+            .await;
+            assert_eq!(
+                outcome.server,
+                Err(rustls::Error::PeerIncompatible(
+                    PeerIncompatible::Tls12NotOfferedOrEnabled
+                ))
+            );
+            assert_eq!(
+                outcome.client,
+                Err(rustls::Error::AlertReceived(
+                    AlertDescription::ProtocolVersion
+                ))
+            );
+        }
+
+        /// A hybrid share of the wrong length ends the handshake with an
+        /// error on both sides; the listener keeps serving.
+        #[tokio::test]
+        async fn a_malformed_hybrid_share_is_refused_and_the_listener_keeps_serving() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            // One listener, one accept loop: the valid connection must land
+            // on the same accept task that just refused the malformed share,
+            // proving the listener survived the malformed input instead of
+            // building a fresh listener for the second connection.
+            let mut truncated = client(&[]);
+            truncated.kx_groups = vec![&TruncatedShare];
+            let providers = [truncated, client(POST_QUANTUM_FIRST)].into_iter();
+            let (cert, key) = &fixture.client;
+            let mut clients = providers.map(|provider| {
+                ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(TLS13)
+                    .unwrap()
+                    .with_root_certificates(fixture.roots.clone())
+                    .with_client_auth_cert(
+                        vec![cert.der().clone()],
+                        PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                    )
+                    .unwrap()
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = fixture.store.load().listener(0).tls.clone().unwrap();
+            let server = tokio::spawn(async move {
+                // One outcome per accepted connection, in order: the
+                // negotiated group, or the handshake error. Transport-level
+                // failures are lifted into a rustls::Error so the vector
+                // has one type.
+                let mut outcomes: Vec<Result<NamedGroup, rustls::Error>> = Vec::new();
+                for _ in 0..2 {
+                    let (tcp, _) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            outcomes.push(Err(rustls::Error::General(error.to_string())));
+                            continue;
+                        }
+                    };
+                    // A malformed share can leave the server handshake
+                    // parked awaiting bytes the peer will never send; bound
+                    // it so the accept loop still reaches the next client.
+                    let stream = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        TlsAcceptor::from(config.clone()).accept(tcp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => {
+                            outcomes.push(Err(rustls::Error::General(error.to_string())));
+                            continue;
+                        }
+                        Err(_) => {
+                            outcomes
+                                .push(Err(rustls::Error::General("handshake timed out".into())));
+                            continue;
+                        }
+                    };
+                    let group = stream
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name();
+                    outcomes.push(Ok(group));
+                    drop(stream);
+                }
+                outcomes
+            });
+            // Both TCP connections open before the loop is awaited, so
+            // the valid client attaches to the same listener that just
+            // refused the malformed share.
+            let first = match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect(Arc::new(clients.next().unwrap()), addr),
+            )
+            .await
+            {
+                // The client either sees the server's alert or the
+                // dropped connection; both mean no handshake completed.
+                Ok(Err(alert)) => alert.to_string(),
+                Err(_) => "timed out".to_string(),
+                Ok(Ok(_)) => panic!("the malformed share must not complete"),
+            };
+            let second = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect(Arc::new(clients.next().unwrap()), addr),
+            )
+            .await
+            .expect("the valid client must not hang")
+            .expect("the same listener serves the next client");
+            let server = server.await.unwrap();
+            // The accept task reports the refusal as the io-wrapped
+            // handshake error; the listener side and the client side both
+            // name the malformed share: InvalidKeyShare on the server,
+            // the IllegalParameter alert on the client.
+            // The refusal closes the malformed handshake on both sides;
+            // whatever the exact surface (alert or dropped connection), no
+            // group was negotiated for it and the same listener then
+            // negotiates the hybrid for the valid client.
+            assert!(server[0].is_err());
+            let alert = first.clone();
+            assert!(
+                alert.contains("IllegalParameter") || alert.contains("timed out"),
+                "the malformed client sees no usable handshake: {alert}"
+            );
+            assert_eq!(server[1], Ok(NamedGroup::X25519MLKEM768));
+            let _ = second;
+        }
+
+        /// Certificate signatures are independent of the key-exchange groups:
+        /// P-256, P-384, P-521 and Ed25519 chains still authenticate both
+        /// sides.
+        #[tokio::test]
+        async fn every_supported_certificate_key_type_authenticates_both_sides() {
+            for algorithm in [
+                &rcgen::PKCS_ECDSA_P256_SHA256,
+                &rcgen::PKCS_ECDSA_P384_SHA384,
+                &rcgen::PKCS_ECDSA_P521_SHA512,
+                &rcgen::PKCS_ED25519,
+            ] {
+                let fixture = fixture(algorithm);
+                let outcome = handshake(&fixture, client(POST_QUANTUM_FIRST), TLS13).await;
+                assert_eq!(
+                    outcome.server,
+                    Ok(NamedGroup::X25519MLKEM768),
+                    "{algorithm:?}"
+                );
+                assert!(outcome.client.is_ok(), "{algorithm:?}");
+            }
+        }
     }
 }

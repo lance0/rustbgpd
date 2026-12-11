@@ -3671,6 +3671,17 @@ fn validate_peer_group(
     local_asn: u32,
     store: &mut rustbgpd_policy::sets::SetStore,
 ) -> Result<(), ConfigError> {
+    if name.len() > rustbgpd_api::MAX_PEER_GROUP_NAME_BYTES {
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: format!("peer_group.{name}"),
+            field: "name".to_string(),
+            reason: format!(
+                "peer-group name exceeds {}-byte limit ({} bytes)",
+                rustbgpd_api::MAX_PEER_GROUP_NAME_BYTES,
+                name.len()
+            ),
+        });
+    }
     EffectiveHoldTimers::for_peer_group(group).validate()?;
 
     if group.ttl_security_hops.is_some() && group.ttl_security != Some(true) {

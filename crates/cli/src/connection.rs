@@ -11,11 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
+use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Status};
 use tower::service_fn;
 
@@ -252,21 +256,43 @@ impl TlsOptions {
         Ok(())
     }
 
-    fn config(&self) -> Result<ClientTlsConfig, CliError> {
-        let mut config = ClientTlsConfig::new().timeout(CONNECT_TIMEOUT);
+    /// Build the TLS client for one HTTPS endpoint whose URI host is `host`.
+    fn connector(&self, host: &str) -> Result<(TlsConnector, ServerName<'static>), CliError> {
+        fn invalid(detail: impl std::fmt::Display) -> CliError {
+            CliError::Tls {
+                detail: format!("invalid TLS configuration: {detail}"),
+                hint: "check the CA bundle, client certificate/key pair and server name; files must contain valid PEM material",
+            }
+        }
+        let mut roots = RootCertStore::empty();
         if let Some(ca) = &self.tls_ca {
-            config = config.ca_certificate(Certificate::from_pem(read_tls_file(ca, "CA bundle")?));
+            let certs = CertificateDer::pem_slice_iter(&read_tls_file(ca, "CA bundle")?)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| invalid(format_args!("CA bundle: {e}")))?;
+            roots.add_parsable_certificates(certs);
         }
-        if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
-            config = config.identity(Identity::from_pem(
-                read_tls_file(cert, "client certificate")?,
-                read_tls_file(key, "client private key")?,
-            ));
+        if roots.is_empty() {
+            return Err(invalid("CA bundle contains no usable certificates"));
         }
-        if let Some(name) = &self.tls_server_name {
-            config = config.domain_name(name);
-        }
-        Ok(config)
+        let builder = ClientConfig::builder_with_provider(rustbgpd_tls::provider())
+            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+            .map_err(invalid)?
+            .with_root_certificates(roots);
+        let mut config = if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
+            let certs = CertificateDer::pem_slice_iter(&read_tls_file(cert, "client certificate")?)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| invalid(format_args!("client certificate: {e}")))?;
+            let key = PrivateKeyDer::from_pem_slice(&read_tls_file(key, "client private key")?)
+                .map_err(|e| invalid(format_args!("client private key: {e}")))?;
+            builder.with_client_auth_cert(certs, key).map_err(invalid)?
+        } else {
+            builder.with_no_client_auth()
+        };
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let name = self.tls_server_name.as_deref().unwrap_or(host);
+        let name = ServerName::try_from(name.to_string())
+            .map_err(|e| invalid(format_args!("server name {name:?}: {e}")))?;
+        Ok((TlsConnector::from(Arc::new(config)), name))
     }
 }
 
@@ -620,17 +646,59 @@ fn load_bearer_token(token_file: Option<&str>) -> Result<Option<AsciiMetadataVal
 }
 
 async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<Channel, CliError> {
-    let mut endpoint = Endpoint::from_shared(uri.to_string())
-        .map_err(|e| CliError::Argument(format!("invalid address: {e}")))?
-        .connect_timeout(CONNECT_TIMEOUT);
-    if uri.starts_with("https://") {
-        endpoint = endpoint.tls_config(tls.config()?).map_err(|error| CliError::Tls {
-            detail: format!("invalid TLS configuration: {}", connect_failure_class(&error)),
-            hint: "check the CA bundle, client certificate/key pair and server name; files must contain valid PEM material",
-        })?;
+    fn invalid_address(error: impl std::fmt::Display) -> CliError {
+        CliError::Argument(format!("invalid address: {error}"))
     }
+    if !uri.starts_with("https://") {
+        return Endpoint::from_shared(uri.to_string())
+            .map_err(invalid_address)?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .connect()
+            .await
+            .map_err(|e| connect_error(display_addr, &e));
+    }
+    let origin: Uri = uri.parse().map_err(invalid_address)?;
+    let host = origin
+        .host()
+        .ok_or_else(|| invalid_address("HTTPS endpoint has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = origin.port_u16().unwrap_or(443);
+    let (connector, server_name) = tls.connector(&host)?;
+    // tonic puts its own rustls client, built from the process-default crypto
+    // provider, on every https:// endpoint. Dial through this connector on an
+    // http:// endpoint instead and keep https:// as the request origin, so
+    // the TLS version and key-exchange groups are the ones chosen above.
+    // The endpoint carries the same explicit port the TCP dial below uses,
+    // so a URI without one dials 443 in both places instead of the scheme's
+    // implied 80.
+    let host_for_uri = if origin.host().is_some_and(|host| host.starts_with('[')) {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let endpoint = Endpoint::from_shared(format!("http://{host_for_uri}:{port}"))
+        .map_err(invalid_address)?
+        .origin(origin)
+        .connect_timeout(CONNECT_TIMEOUT);
     endpoint
-        .connect()
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let connector = connector.clone();
+            let server_name = server_name.clone();
+            let host = host.clone();
+            async move {
+                let stream = TcpStream::connect((host.as_str(), port)).await?;
+                stream.set_nodelay(true)?;
+                let stream = connector.connect(server_name, stream).await?;
+                if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                    return Err(std::io::Error::other(
+                        "server did not negotiate HTTP/2 over ALPN",
+                    ));
+                }
+                Ok(TokioIo::new(stream))
+            }
+        }))
         .await
         .map_err(|e| connect_error(display_addr, &e))
 }
@@ -1480,10 +1548,11 @@ mod tests {
             ".list_orr_topology_links(",
             ".list_orr_status(",
             ".list_conditional_advertisements(",
+            ".list_rejected_routes(",
         ];
         // (file, source, bounded constructor sites, listing RPC invocations)
         let surfaces = [
-            ("commands/rib.rs", include_str!("commands/rib.rs"), 9, 9),
+            ("commands/rib.rs", include_str!("commands/rib.rs"), 10, 11),
             ("commands/evpn.rs", include_str!("commands/evpn.rs"), 5, 6),
             (
                 "commands/flowspec.rs",
@@ -1504,6 +1573,7 @@ mod tests {
                 1,
                 1,
             ),
+            ("tui/data.rs", include_str!("tui/data.rs"), 1, 0),
         ];
 
         let mut total_ctors = 0;
@@ -1529,8 +1599,8 @@ mod tests {
             total_ctors += ctors;
             total_rpcs += rpcs;
         }
-        assert_eq!(total_ctors, 19, "inventoried constructor sites");
-        assert_eq!(total_rpcs, 20, "inventoried listing RPC invocations");
+        assert_eq!(total_ctors, 21, "inventoried constructor sites");
+        assert_eq!(total_rpcs, 22, "inventoried listing RPC invocations");
     }
 
     // `deny(deprecated)` at the crate roots refuses to compile a call to a

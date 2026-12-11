@@ -664,20 +664,43 @@ async fn owned_peer_group_mutation_body(
 impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
     async fn list_peer_groups(
         &self,
-        _request: Request<proto::ListPeerGroupsRequest>,
+        request: Request<proto::ListPeerGroupsRequest>,
     ) -> Result<Response<proto::ListPeerGroupsResponse>, Status> {
+        let req = request.into_inner();
+        let paging = crate::list_page::parse_list_page_params(
+            req.page_size,
+            &req.page_token,
+            "peer_groups",
+            "",
+            crate::list_page::decode_string_cursor,
+        )?;
         let peer_groups = peer_manager_read(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::ListPeerGroups { reply }
         })
         .await?;
+        let mut proto_groups: Vec<proto::NamedPeerGroup> = peer_groups
+            .into_iter()
+            .map(|peer_group| proto::NamedPeerGroup {
+                name: peer_group.name,
+                definition: Some(input_definition_to_proto(&peer_group.definition)),
+            })
+            .collect();
+        proto_groups.sort_by(|left, right| left.name.cmp(&right.name));
+        let (peer_groups, next_page_token, total_count) = match paging {
+            None => (proto_groups, String::new(), 0),
+            Some((limit, after)) => crate::list_page::paginate_sorted_strings(
+                proto_groups,
+                limit,
+                after.as_deref(),
+                |pg| pg.name.as_str(),
+                "peer_groups",
+                "",
+            ),
+        };
         Ok(Response::new(proto::ListPeerGroupsResponse {
-            peer_groups: peer_groups
-                .into_iter()
-                .map(|peer_group| proto::NamedPeerGroup {
-                    name: peer_group.name,
-                    definition: Some(input_definition_to_proto(&peer_group.definition)),
-                })
-                .collect(),
+            peer_groups,
+            next_page_token,
+            total_count,
         }))
     }
 
@@ -725,6 +748,12 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         let req = request.into_inner();
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
+        }
+        if req.name.len() > crate::MAX_PEER_GROUP_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "peer-group name exceeds {}-byte limit",
+                crate::MAX_PEER_GROUP_NAME_BYTES
+            )));
         }
         let definition = req
             .definition
@@ -933,7 +962,7 @@ mod tests {
         match rpc {
             PeerGroupRead::List => PeerGroupServiceRpc::list_peer_groups(
                 service,
-                Request::new(proto::ListPeerGroupsRequest {}),
+                Request::new(proto::ListPeerGroupsRequest::default()),
             )
             .await
             .map(|_| ()),
@@ -1236,7 +1265,7 @@ mod tests {
         let task = tokio::spawn(async move {
             PeerGroupServiceRpc::list_peer_groups(
                 &svc,
-                Request::new(proto::ListPeerGroupsRequest {}),
+                Request::new(proto::ListPeerGroupsRequest::default()),
             )
             .await
         });
@@ -2507,5 +2536,293 @@ mod tests {
             "no mutation after a failed read"
         );
         assert!(terminal.try_recv().is_err(), "a clean owner never fences");
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_pages_deterministically_and_rejects_bad_tokens() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
+                    let def = proto_definition_to_input(sample_definition()).unwrap();
+                    let groups = ["delta", "alpha", "echo", "bravo", "charlie"]
+                        .into_iter()
+                        .map(|name| NamedPeerGroupSnapshot {
+                            name: name.to_string(),
+                            definition: def.clone(),
+                        })
+                        .collect();
+                    let _ = reply.send(groups);
+                }
+            }
+        });
+
+        let mut names = Vec::new();
+        let mut token = String::new();
+        let mut pages = 0;
+        loop {
+            let resp = PeerGroupServiceRpc::list_peer_groups(
+                &svc,
+                Request::new(proto::ListPeerGroupsRequest {
+                    page_size: 2,
+                    page_token: token,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(resp.total_count, 5);
+            names.extend(resp.peer_groups.into_iter().map(|pg| pg.name));
+            pages += 1;
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(names, ["alpha", "bravo", "charlie", "delta", "echo"]);
+
+        // page_size = 0 with token is rejected; bad token with page_size > 0 is rejected.
+        let err = PeerGroupServiceRpc::list_peer_groups(
+            &svc,
+            Request::new(proto::ListPeerGroupsRequest {
+                page_size: 0,
+                page_token: "anything".to_string(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let bad = PeerGroupServiceRpc::list_peer_groups(
+            &svc,
+            Request::new(proto::ListPeerGroupsRequest {
+                page_size: 2,
+                page_token: "bad-token".to_string(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_splits_wide_inline_policies_by_byte_budget() {
+        use prost::Message;
+
+        let mut wide_proto = sample_definition();
+        // ~1.1 MiB of inline import_policy statements per peer group so 4
+        // groups exceed tonic's 4 MiB default limit even at page_size = 100.
+        wide_proto.import_policy = (0..18_000_u32)
+            .map(|i| proto::PolicyStatement {
+                action: "permit".to_string(),
+                prefix: Some(format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff)),
+                match_as_path: Some(format!("^65001_65002_{i}$")),
+                ..Default::default()
+            })
+            .collect();
+        let wide_def = proto_definition_to_input(wide_proto).unwrap();
+        let groups: Vec<NamedPeerGroupSnapshot> = ["g1", "g2", "g3", "g4"]
+            .into_iter()
+            .map(|name| NamedPeerGroupSnapshot {
+                name: name.to_string(),
+                definition: wide_def.clone(),
+            })
+            .collect();
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
+                    let _ = reply.send(groups.clone());
+                }
+            }
+        });
+
+        let (mut names, mut token, mut pages) = (Vec::new(), String::new(), 0);
+        loop {
+            let resp = PeerGroupServiceRpc::list_peer_groups(
+                &svc,
+                Request::new(proto::ListPeerGroupsRequest {
+                    page_size: 100,
+                    page_token: token,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(resp.total_count, 4);
+            assert!(
+                resp.encoded_len() <= crate::list_page::LIST_PAGE_MAX_BYTES + 256,
+                "wide page exceeded byte budget: {} bytes",
+                resp.encoded_len()
+            );
+            assert_ne!(resp.peer_groups.len(), 0);
+            names.extend(resp.peer_groups.into_iter().map(|pg| pg.name));
+            pages += 1;
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert!(pages >= 2, "wide peer groups must split by byte budget");
+        assert_eq!(names, ["g1", "g2", "g3", "g4"]);
+    }
+
+    #[tokio::test]
+    async fn set_peer_group_rejects_name_over_1024_bytes_and_accepts_1024_bytes() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let (config_tx, mut config_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
+
+        let too_long = "g".repeat(crate::MAX_PEER_GROUP_NAME_BYTES + 1);
+        let err = PeerGroupServiceRpc::set_peer_group(
+            &svc,
+            Request::new(proto::SetPeerGroupRequest {
+                name: too_long,
+                definition: Some(sample_definition()),
+            }),
+        )
+        .await
+        .expect_err("1,025-byte peer-group name must be rejected");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("1024"),
+            "error should name the limit: {}",
+            err.message()
+        );
+
+        let max_len = "g".repeat(crate::MAX_PEER_GROUP_NAME_BYTES);
+        let max_len_expected = max_len.clone();
+        let max_len_config = max_len.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                match cmd {
+                    PeerManagerCommand::GetPeerGroup { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                    PeerManagerCommand::OwnedCatalogMutation {
+                        mutation: OwnedCatalogMutation::SetPeerGroup { name, .. },
+                        reply,
+                    } => {
+                        assert_eq!(name, max_len_expected);
+                        let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                    }
+                    PeerManagerCommand::ConfiguredOwnerPublication { operation, reply } => {
+                        assert!(matches!(
+                            operation,
+                            ConfiguredOwnerPublicationOperation::Begin
+                                | ConfiguredOwnerPublicationOperation::Publish(PUBLICATION)
+                        ));
+                        reply.send(Ok(PUBLICATION)).unwrap();
+                    }
+                    _ => panic!("unexpected peer-manager command"),
+                }
+            }
+        });
+        let config_responder = tokio::spawn(async move {
+            match config_rx.recv().await {
+                Some(ConfigEvent::SetPeerGroup { name, ack, .. }) => {
+                    assert_eq!(name, max_len_config);
+                    ack.expect("persisted mutation must carry an ack")
+                        .accept()
+                        .await;
+                }
+                Some(_) => panic!("unexpected config event"),
+                None => panic!("missing config event"),
+            }
+        });
+        PeerGroupServiceRpc::set_peer_group(
+            &svc,
+            Request::new(proto::SetPeerGroupRequest {
+                name: max_len,
+                definition: Some(sample_definition()),
+            }),
+        )
+        .await
+        .expect("1,024-byte peer-group name must be accepted");
+        drop(svc);
+        responder.await.unwrap();
+        config_responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_pages_max_length_names_across_cursor_deletion() {
+        fn names(resp: &proto::ListPeerGroupsResponse) -> Vec<&str> {
+            resp.peer_groups.iter().map(|g| g.name.as_str()).collect()
+        }
+
+        let def = proto_definition_to_input(sample_definition()).unwrap();
+        let make = |name: &String| NamedPeerGroupSnapshot {
+            name: name.clone(),
+            definition: def.clone(),
+        };
+        let shared = "g".repeat(crate::MAX_PEER_GROUP_NAME_BYTES - 2);
+        let (long_a, long_b, long_c) = (
+            format!("{shared}-a"),
+            format!("{shared}-b"),
+            format!("{shared}-c"),
+        );
+        assert_eq!(long_a.len(), crate::MAX_PEER_GROUP_NAME_BYTES);
+        let initial = vec![make(&long_c), make(&long_a), make(&long_b)];
+        let after_delete = vec![make(&long_b), make(&long_c)];
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            let mut call = 0usize;
+            while let Some(PeerManagerCommand::ListPeerGroups { reply }) = peer_rx.recv().await {
+                call += 1;
+                let _ = reply.send(if call == 1 {
+                    initial.clone()
+                } else {
+                    after_delete.clone()
+                });
+            }
+        });
+
+        let fetch = |token: String| {
+            PeerGroupServiceRpc::list_peer_groups(
+                &svc,
+                Request::new(proto::ListPeerGroupsRequest {
+                    page_size: 1,
+                    page_token: token,
+                }),
+            )
+        };
+        let p1 = fetch(String::new()).await.unwrap().into_inner();
+        assert_eq!(p1.total_count, 3);
+        assert!(p1.next_page_token.len() <= crate::list_page::LIST_PAGE_TOKEN_MAX_LEN);
+        assert_eq!(names(&p1), vec![long_a.as_str()]);
+        assert_ne!(p1.next_page_token, "");
+
+        // `long_a` is deleted before page 2; exact keyset resume returns `long_b`.
+        let p2 = fetch(p1.next_page_token).await.unwrap().into_inner();
+        assert_eq!(names(&p2), vec![long_b.as_str()]);
+        assert_ne!(p2.next_page_token, "");
+
+        let p3 = fetch(p2.next_page_token).await.unwrap().into_inner();
+        assert_eq!(names(&p3), vec![long_c.as_str()]);
+        assert_eq!(p3.next_page_token, "");
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_refuses_legacy_hashed_cursor_token() {
+        let (peer_tx, _peer_rx) = mpsc::channel(4);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        let legacy_token =
+            crate::list_page::encode_list_page_token("peer_groups", "", "h:deadbeef");
+        let err = PeerGroupServiceRpc::list_peer_groups(
+            &svc,
+            Request::new(proto::ListPeerGroupsRequest {
+                page_size: 1,
+                page_token: legacy_token,
+            }),
+        )
+        .await
+        .expect_err("legacy h: page_token must be refused");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "invalid page_token");
     }
 }

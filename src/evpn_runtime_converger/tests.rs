@@ -10116,16 +10116,16 @@ async fn forwarding_state_evpn_decomposed_commit_survives_later_failure() {
         let plan = coordinator.lock().unwrap().plan_candidate(&second);
         // Exercise two valid executor primitives directly: the first changes
         // the committed role; the second can have effects before failing.
-        let steps = vec![
-            crate::evpn_plan_decomposer::DecomposedStep {
-                description: "commit first role change".into(),
-                candidate: first,
-            },
-            crate::evpn_plan_decomposer::DecomposedStep {
-                description: "attempt second role change".into(),
-                candidate: second,
-            },
-        ];
+        let steps = crate::evpn_plan_decomposer::DecomposedPlan::from_steps(vec![
+            crate::evpn_plan_decomposer::DecomposedStep::new(
+                "commit first role change".into(),
+                first,
+            ),
+            crate::evpn_plan_decomposer::DecomposedStep::new(
+                "attempt second role change".into(),
+                second,
+            ),
+        ]);
         let converger = ShapeCheckingConverger::failing_on(2);
         let error = apply_decomposed_evpn_runtime_steps(
             steps,
@@ -10257,6 +10257,94 @@ async fn apply_evpn_runtime_mixed_candidate_decomposes_across_generations() {
             .instances()
             .get(rustbgpd_evpn::EvpnInstanceId::new(200).unwrap())
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn apply_evpn_runtime_ip_vrf_redefines_keeps_peak_live_candidates_constant() {
+    use std::fmt::Write as _;
+
+    let build_toml = |count: usize, rt_suffix: u32| {
+        let mut toml = String::from(
+            "[global]\nasn = 65000\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
+             [global.telemetry]\nlog_format = \"json\"\n",
+        );
+        for i in 0..count {
+            let vni = 5000 + i;
+            let table = 100 + i;
+            let _ = writeln!(
+                toml,
+                "\n[[evpn_ip_vrfs]]\n\
+                 name = \"tenant-{i:04}\"\n\
+                 vni = {vni}\n\
+                 rd = \"65000:{vni}\"\n\
+                 route_targets = [\"65000:{rt_suffix}\"]\n\
+                 local_vtep_ip = \"10.0.0.1\"\n\
+                 router_mac = \"02:00:00:00:{:02x}:{:02x}\"\n\
+                 vrf_device = \"vrf-{i:04}\"\n\
+                 l3vxlan_device = \"vxlan{vni}\"\n\
+                 table_id = {table}",
+                (i >> 8) & 0xff,
+                i & 0xff
+            );
+        }
+        toml
+    };
+
+    let run_scale = |count: usize| async move {
+        let current = runtime_candidate_from_toml(&build_toml(count, 1));
+        let coordinator = Arc::new(Mutex::new(rustbgpd_evpn::EvpnRuntimeCoordinator::new(
+            current.instances().clone(),
+            current.ip_vrfs().clone(),
+            current.ethernet_segments().to_vec(),
+        )));
+        let apply_lock = tokio::sync::Mutex::new(());
+        let converger = ShapeCheckingConverger::new();
+
+        crate::evpn_plan_decomposer::reset_peak_live_decomposed_steps();
+        let response = apply_evpn_runtime_request(
+            &proto::ApplyEvpnRuntimeRequest {
+                candidate_toml: build_toml(count, 2),
+                validate_only: false,
+            },
+            coordinator.as_ref(),
+            &apply_lock,
+            &converger,
+        )
+        .await
+        .expect("bulk IP-VRF route-target redefines must commit");
+        let peak = crate::evpn_plan_decomposer::peak_live_decomposed_steps();
+
+        assert_eq!(
+            response.outcome,
+            proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32
+        );
+        assert_eq!(
+            converger.accepted_plans.lock().unwrap().len(),
+            count,
+            "all {count} primitive IP-VRF redefine steps must converge"
+        );
+        assert_eq!(
+            response.runtime.unwrap().generation,
+            (count as u64) + 1,
+            "each decomposed step commits one runtime generation"
+        );
+        peak
+    };
+
+    let peak_16 = run_scale(16).await;
+    let peak_64 = run_scale(64).await;
+    assert!(
+        (1..=2).contains(&peak_16),
+        "16 IP-VRF redefines held {peak_16} live decomposed candidates simultaneously (expected 1..=2)"
+    );
+    assert!(
+        (1..=2).contains(&peak_64),
+        "64 IP-VRF redefines held {peak_64} live decomposed candidates simultaneously (expected 1..=2)"
+    );
+    assert_eq!(
+        peak_64, peak_16,
+        "peak live decomposed candidates must stay constant from 16 ({peak_16}) to 64 ({peak_64}) redefines"
     );
 }
 

@@ -2893,6 +2893,40 @@ fn extern_learn_row(m: MacAddress, dst: &str) -> KernelFdbEntry {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn master_only_remote_reap_requires_our_stamp_at_adoption_and_delete() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let row = |id, stamp| KernelFdbEntry {
+        dst: None,
+        protocol: stamp,
+        ..extern_learn_row(mac(id), "10.0.0.2")
+    };
+    for (id, stamp) in [(1, None), (2, Some(11)), (3, Some(186)), (4, Some(186))] {
+        h.handle.pre_load_fdb(vni(100), row(id, stamp));
+    }
+    h.intent_tx
+        .send(intent(1, instances.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let adopted = wait_for_generation(&mut h, 1).await;
+    assert_eq!(adopted.fdb_nhg_drift_counters.single_dst_adopted, 2);
+    // The row under the fourth claim changed before the deferral expired.
+    h.handle.pre_load_fdb(vni(100), row(4, None));
+    tokio::time::advance(Duration::from_secs(501)).await;
+    h.intent_tx
+        .send(intent(2, instances, RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    for id in [1, 2, 3, 4] {
+        assert_eq!(
+            h.handle.kernel_has_fdb(vni(100), mac(id)),
+            id != 3,
+            "master-only row {id}"
+        );
+    }
+    h.shutdown().await;
+}
+
 // 1. A crash leftover whose MAC is still desired is re-claimed: the
 //    diff emits the claim REPLACE (even though the kernel dst already
 //    matches) and the row lands in the applied report + OwnedSet —
@@ -4103,9 +4137,8 @@ async fn l3_nhg_failed_member_delete_retries_on_next_pass() {
     send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    // Fail the apply-time delete, the same-pass retry, and the first
-    // retry on the next pass.
-    for _ in 0..3 {
+    // Fail the post-apply collection and the first retry on the next pass.
+    for _ in 0..2 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     let report = send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
@@ -4150,9 +4183,9 @@ async fn l3_nhg_drift_cleaned_pending_delete_spares_reused_id() {
     send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    // Fail both deletes in the withdraw pass and the first drain of
+    // Fail collection in the withdrawal pass and the first drain of
     // the drift pass; the drift sweep's own delete then succeeds.
-    for _ in 0..3 {
+    for _ in 0..2 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
@@ -4189,9 +4222,9 @@ async fn l3_nhg_drained_pending_delete_clears_drift_adoption() {
     send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    // Fail both deletes in the withdraw pass, then the first drain and
+    // Fail collection in the withdrawal pass, then the first drain and
     // the sweep in the drift pass; that pass's second drain succeeds.
-    for _ in 0..4 {
+    for _ in 0..3 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
@@ -4230,7 +4263,7 @@ async fn fdb_nhg_drift_cleaned_pending_delete_spares_reused_id() {
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     let stale = member_nh_id(&h.handle, "10.0.0.4").expect("member installed");
 
-    for _ in 0..3 {
+    for _ in 0..2 {
         h.handle.inject_del_nexthop_failure_io(stale);
     }
     h.intent_tx.send(l2_intent(2, &["10.0.0.3"])).unwrap();
@@ -7714,12 +7747,89 @@ mod fdb_request_recovery {
         (h, instances)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn lost_self_repair_settles_only_the_observed_forwarding_leg() {
+        for (applied, replaced) in [(false, false), (true, false), (true, true)] {
+            let mut master = extern_learn_row(mac(1), "10.0.0.2");
+            master.dst = None;
+            let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+            let v = vni(100);
+            h.handle.set_probe(v, InstanceProbe::Ready);
+            let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+            h.intent_tx
+                .send(intent(1, instances.clone(), desired(&[(1, "10.0.0.2")])))
+                .unwrap();
+            wait_for_generation(&mut h, 1).await;
+            // Lose the repair ACK after SELF disappears under a scalar receipt.
+            h.handle.pre_load_fdb(v, master.clone());
+            h.handle.inject_self_lost_reply(applied);
+            h.intent_tx
+                .send(intent(
+                    2,
+                    instances.clone(),
+                    desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+                ))
+                .unwrap();
+            wait_for_generation(&mut h, 2).await;
+            assert_eq!(adopted_row_dst(&h.handle).is_some(), applied);
+            assert!(
+                !h.handle.kernel_has_fdb(v, mac(2)),
+                "later write overtook the lost repair"
+            );
+            let before = h.handle.apply_count();
+            h.handle.inject_snapshot_dump_failure();
+            h.intent_tx
+                .send(intent(3, instances.clone(), desired(&[])))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+            assert_eq!(
+                h.handle.apply_count(),
+                before,
+                "incomplete dump released a write"
+            );
+            if replaced {
+                // Same physical destination, but a permanent SELF, not our
+                // repaired leg. Even the drain must not try to withdraw it.
+                let mut other = extern_learn_row(mac(1), "10.0.0.2");
+                other.flags.self_flag = true;
+                other.flags.permanent = true;
+                h.handle.pre_load_fdb(v, other.clone());
+                let handle = h.handle.clone();
+                h.shutdown().await;
+                assert_eq!(
+                    handle.apply_count(),
+                    before,
+                    "wrong SELF shape was credited"
+                );
+                assert_eq!(handle.kernel_snapshot().find_fdb(v, mac(1)), Some(&other));
+                continue;
+            }
+            h.intent_tx
+                .send(intent(4, instances, desired(&[])))
+                .unwrap();
+            wait_for_generation(&mut h, 4).await;
+            assert_eq!(
+                h.handle.kernel_snapshot().find_fdb(v, mac(1)),
+                Some(&master)
+            );
+            assert_eq!(
+                h.handle.apply_count() - before,
+                usize::from(applied),
+                "only an observed applied repair needs a SELF withdrawal"
+            );
+            h.shutdown().await;
+        }
+    }
+
     // Adoption with a lost reap reply: settlement must keep the row
     // tracked and the next pass must reap it. `master_only` is the
     // crash leftover that landed only the bridge-master leg.
     async fn adopted_reap_retry(master_only: bool) {
         let mut row = extern_learn_row(mac(1), "10.0.0.2");
-        row.dst = row.dst.filter(|_| !master_only);
+        if master_only {
+            row.dst = None;
+            row.protocol = Some(186); // RTPROT_BGP: a marker alone is not ownership.
+        }
         let (mut h, instances) = adopted_harness(Duration::ZERO, row).await;
         h.handle.inject_lost_reply(
             DataplaneOp::RemoveRemoteFdb {
@@ -7809,7 +7919,7 @@ mod fdb_request_recovery {
     async fn adopted_unicast_reap_keeps_prior_vtep_and_spares_other_vtep() {
         // Unchanged target: the lost reply settles Retry, then the reap lands.
         adopted_reap_retry(false).await;
-        // A master-only leftover has no VTEP and reaps the same way.
+        // A positively stamped master-only leftover has no VTEP.
         adopted_reap_retry(true).await;
         // The actor guard sees the replacement; the backend would see the
         // restored original, so removing either the guard or its release

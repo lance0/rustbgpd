@@ -20,12 +20,13 @@ rpki           ──► wire
 bmp            ──► telemetry, wire
 mrt            ──► wire, rib, telemetry
 telemetry      (no internal deps)
+tls            (no internal deps)
 evpn           ──► wire
 evpn-linux     ──► evpn
 rib            ──► wire, policy, telemetry, rpki, bmp
 transport      ──► wire, fsm, rib, policy, rpki, telemetry, bmp
-api            ──► wire, fsm, rib, policy, transport, telemetry, evpn, rpki
-cli            ──► wire, policy    (dev tests also use api, evpn, bmp, telemetry)
+api            ──► wire, fsm, rib, policy, transport, telemetry, evpn, rpki, tls
+cli            ──► wire, policy, tls    (dev tests also use api, evpn, bmp, telemetry)
 ```
 
 The daemon binary (`src/`) depends on every crate above except `cli`; it wires them
@@ -57,6 +58,7 @@ tree excludes that test-only feature.
 | `rustbgpd-evpn-linux` | Linux kernel dataplane for EVPN VTEP mode (`cfg(target_os = "linux")`). Reconciles remote-MAC FDB programming via rtnetlink, surfaces local-MAC observations from `RTNLGRP_NEIGH` upward (plus `RTNLGRP_IPV4_ROUTE` / `RTNLGRP_IPV6_ROUTE` for slice 6a sub-second IP-VRF route observation), supplies Linux rtnetlink dumps for VRF / L3VXLAN inventory (Gate 9), implements the `Dataplane::probe_ip_vrfs` IRB readiness call, and programs FDB nexthop groups via `NDA_NH_ID` / `NHA_FDB` for aliasing-ECMP receive paths (ADR-0059). `linux::nexthop_raw` is the raw-netlink primitive (rtnetlink 0.24 still exposes no nexthop API); `linux::fdb_nhg` is the apply primitive with the CVE-2025-39851 guard; `group_state` + `nh_id_alloc` carry the refcount + NHID-tagging state the reconcile coordinator uses. Consumes domain types from `rustbgpd-evpn`; never imports `rib` or `transport`. See ADR-0054, ADR-0055, ADR-0058, ADR-0059. |
 | `rustbgpd-api` | gRPC server (tonic). Thirteen services (twelve native, plus the vendored OpenConfig `gnmi.gNMI` service — Capabilities/Get/Set/Subscribe), proto codegen at build time. |
 | `rustbgpd-telemetry` | Prometheus metrics + structured tracing. |
+| `rustbgpd-tls` | TLS policy shared by the gRPC listener and `rbgp`: a TLS 1.3-only rustls provider offering the `X25519MLKEM768` hybrid key exchange, then P-384. |
 | `rustbgpctl` | CLI Cargo package/library; ships the `rbgp` binary. Client-only generated gRPC stubs; depends on `wire` for shared route/address-family parsing and formatting and on `policy` for policy tooling. Dev tests use `api`, `evpn`, and `bmp` mock surfaces and `telemetry` for production-rendered metrics fixtures. |
 
 ### Hard rules
@@ -275,12 +277,14 @@ gRPC request
 
 ### Startup
 
-Every Unix signal handler (SIGINT, SIGTERM, SIGHUP) is registered before any
-step below binds or spawns an externally reachable service — the gRPC server,
-the BGP listener, the metrics/readiness listener, or gNMI dial-out. A signal
-delivered during startup stays pending until the select loop begins, so a
-SIGTERM in that window is retained and honored as a graceful shutdown instead
-of taking its default process action. The ordering is a contract, asserted by
+Once the runtime starts (`run()`), after config loading and logging
+initialization, every Unix signal handler (SIGINT, SIGTERM, SIGHUP) is
+registered before any step below binds or spawns an externally reachable
+service — the gRPC server, the BGP listener, the metrics/readiness listener, or
+gNMI dial-out. A signal delivered during that startup window stays pending until
+the select loop begins, so a SIGTERM once the runtime starts is retained and
+honored as a graceful shutdown instead of taking its default process action.
+The ordering is a contract, asserted by
 `signal_handlers_are_registered_before_external_reachability`.
 
 1. `main.rs` loads and validates the TOML config, initializes logging and

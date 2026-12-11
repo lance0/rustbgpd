@@ -23,6 +23,28 @@ pub(crate) const RTM_DELNEXTHOP: u16 = 105;
 /// all-active Type 5 adoption/drift path.
 pub(crate) const RTM_GETNEXTHOP: u16 = 106;
 
+/// A bridge-FDB row emitted by an `RTM_GETNEIGH` dump
+/// (`RTM_NEWNEIGH`). Carries `NDA_NH_ID` when the row targets an FDB
+/// nexthop.
+pub(crate) const RTM_NEWNEIGH: u16 = 28;
+
+/// Dump neighbour / bridge-FDB entries (`RTM_GETNEIGH`). Used to
+/// census the NHIDs that live `AF_BRIDGE` rows still reference.
+pub(crate) const RTM_GETNEIGH: u16 = 30;
+
+/// `AF_BRIDGE` — address family that scopes `RTM_GETNEIGH` to bridge
+/// FDB rows (including VXLAN self rows), independent of any
+/// VNI / VLAN / MAC attribution.
+pub(crate) const AF_BRIDGE: u8 = 7;
+
+/// `NDA_NH_ID` — `u32` attribute on a bridge FDB row that targets an
+/// FDB nexthop (group or per-VTEP member).
+pub(crate) const NDA_NH_ID: u16 = 13;
+
+/// Size of the on-wire `ndmsg` fixed header that follows `nlmsghdr`
+/// on every `RTM_*NEIGH` message.
+pub(crate) const NDMSG_SIZE: usize = 12;
+
 /// `NHA_UNSPEC` — placeholder type 0, never emitted.
 pub(crate) const NHA_UNSPEC: u16 = 0;
 
@@ -152,5 +174,16 @@ mod tests {
         assert_eq!(NHA_GROUP_TYPE, 3);
         assert_eq!(NHA_OP_FLAGS, 15);
         assert_eq!(NEXTHOP_GRP_TYPE_MPATH, 0);
+    }
+
+    #[test]
+    fn fdb_reference_census_constants_match_kernel_uapi() {
+        assert_eq!(RTM_NEWNEIGH, 28);
+        assert_eq!(RTM_GETNEIGH, 30);
+        assert_eq!(NDA_NH_ID, 13);
+        assert_eq!(NDMSG_SIZE, 12);
+        // AF_BRIDGE is kernel ABI; pin it against libc so a typo can
+        // never silently scope the census to the wrong family.
+        assert_eq!(AF_BRIDGE, u8::try_from(libc::AF_BRIDGE).unwrap());
     }
 }

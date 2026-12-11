@@ -3096,7 +3096,21 @@ where
                             // and check availability per step.
                             let total = steps.len();
                             let mut model = current.clone();
-                            for (index, step) in steps.iter().enumerate() {
+                            for (index, step) in steps.iter_steps().enumerate() {
+                                let step = step.map_err(|err| {
+                                    let reason = match err {
+                                        crate::evpn_plan_decomposer::EvpnDecomposeError::AlreadyPrimitive => {
+                                            shape_error.message().to_string()
+                                        }
+                                        crate::evpn_plan_decomposer::EvpnDecomposeError::Unsupported(reason) => {
+                                            reason
+                                        }
+                                    };
+                                    GrpcEvpnRuntimeApplyError::FailedPrecondition(format!(
+                                        "EVPN runtime candidate rejected: {reason}; generation {} remains committed",
+                                        snapshot.generation.as_u64()
+                                    ))
+                                })?;
                                 let step_plan = model.plan_candidate(&step.candidate);
                                 if !step_plan.is_noop()
                                     && let Err(availability_error) = converger
@@ -3125,11 +3139,7 @@ where
                                  decompose it into {} supported steps ({}); generation not \
                                  advanced",
                                 steps.len(),
-                                steps
-                                    .iter()
-                                    .map(|step| step.description.clone())
-                                    .collect::<Vec<_>>()
-                                    .join("; ")
+                                steps.descriptions().collect::<Vec<_>>().join("; ")
                             )
                         }
                         // Primitive but unsupported: surface the same shape
@@ -3192,7 +3202,21 @@ where
                 Ok(steps) => {
                     let total = steps.len();
                     let mut model = current.clone();
-                    for (index, step) in steps.iter().enumerate() {
+                    for (index, step) in steps.iter_steps().enumerate() {
+                        let step = step.map_err(|err| {
+                            let reason = match err {
+                                crate::evpn_plan_decomposer::EvpnDecomposeError::AlreadyPrimitive => {
+                                    shape_error.message().to_string()
+                                }
+                                crate::evpn_plan_decomposer::EvpnDecomposeError::Unsupported(reason) => {
+                                    reason
+                                }
+                            };
+                            GrpcEvpnRuntimeApplyError::FailedPrecondition(format!(
+                                "EVPN runtime mutation failed: {reason}; generation {} remains committed",
+                                snapshot.generation.as_u64()
+                            ))
+                        })?;
                         let step_plan = model.plan_candidate(&step.candidate);
                         if !step_plan.is_noop()
                             && let Err(error) =
@@ -3348,7 +3372,7 @@ where
     reason = "sequential converge, commit publication, and partial-failure reporting share the step executor"
 )]
 async fn apply_decomposed_evpn_runtime_steps(
-    steps: Vec<crate::evpn_plan_decomposer::DecomposedStep>,
+    steps: crate::evpn_plan_decomposer::DecomposedPlan,
     overall_plan: &rustbgpd_evpn::EvpnRuntimePlan,
     coordinator: &Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>,
     converger: &dyn DaemonEvpnRuntimeConverger,
@@ -3369,8 +3393,19 @@ async fn apply_decomposed_evpn_runtime_steps(
          each step commits its own runtime generation ({total} generations for one apply/SIGHUP)"
     );
     let mut committed_generations: Vec<u64> = Vec::new();
-    for (index, step) in steps.into_iter().enumerate() {
+    for (index, step) in steps.into_steps().enumerate() {
         let step_number = index + 1;
+        let step = step.map_err(|err| {
+            let reason = match err {
+                crate::evpn_plan_decomposer::EvpnDecomposeError::AlreadyPrimitive => {
+                    "step is already primitive".to_string()
+                }
+                crate::evpn_plan_decomposer::EvpnDecomposeError::Unsupported(reason) => reason,
+            };
+            GrpcEvpnRuntimeApplyError::FailedPrecondition(format!(
+                "EVPN runtime mutation failed at decomposed step {step_number}/{total}: {reason}"
+            ))
+        })?;
         let (step_current, step_plan) = {
             let coordinator = lock_coordinator()?;
             (

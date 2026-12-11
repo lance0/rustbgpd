@@ -576,7 +576,7 @@ async fn linux_dataplane_programs_remote_mac_with_extern_learn() {
         mac_str(master_only)
     );
     run("sh", &["-ec", &cmd]);
-    reap_is!(master_only, None, true, ReapOutcome::Removed);
+    reap_is!(master_only, None, true, ReapOutcome::Replaced);
     let self_only = mac(0x45);
     let cmd = format!(
         "bridge fdb add {} dev {vxlan} self dst 127.0.0.30 extern_learn permanent",
@@ -586,7 +586,11 @@ async fn linux_dataplane_programs_remote_mac_with_extern_learn() {
     let self_dst: IpAddr = "127.0.0.30".parse().unwrap();
     reap_is!(self_only, Some(self_dst), true, ReapOutcome::Removed);
     let after_reap = dp.dump_snapshot().await.unwrap();
-    for removed in [test_mac, master_only, self_only] {
+    assert!(
+        after_reap.find_fdb(vni(), master_only).is_some(),
+        "unstamped master was reaped"
+    );
+    for removed in [test_mac, self_only] {
         assert!(
             after_reap.find_fdb(vni(), removed).is_none(),
             "reap left {removed}"
