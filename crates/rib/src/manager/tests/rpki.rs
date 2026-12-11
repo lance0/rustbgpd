@@ -551,17 +551,24 @@ fn validate_route_rpki_no_as_path() {
         max_len: 24,
         origin_asn: 65001,
     }]);
-    // Route with no AS_PATH validates against local AS (RFC 6811 §2).
-    let route = make_route(
+    // iBGP / local route with no AS_PATH validates against local AS (RFC 6811 §2).
+    let mut route = make_route(
         Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24),
         Ipv4Addr::new(1, 0, 0, 1),
     );
+    route.origin_type = crate::route::RouteOrigin::Ibgp;
     assert_eq!(
         super::validate_route_rpki(&route, &table, Some(65001)),
         RpkiValidation::Valid,
     );
     assert_eq!(
         super::validate_route_rpki(&route, &table, Some(65002)),
+        RpkiValidation::Invalid,
+    );
+    // eBGP route with no AS_PATH never maps to local AS (origin NONE -> Invalid when covered).
+    route.origin_type = crate::route::RouteOrigin::Ebgp;
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
         RpkiValidation::Invalid,
     );
 }
@@ -575,8 +582,8 @@ fn validate_route_rpki_empty_as_path() {
         max_len: 24,
         origin_asn: 65001,
     }]);
-    // Route with empty AS_PATH (no segments) validates against local AS (RFC 6811 §2).
-    let route = Route {
+    // iBGP route with empty AS_PATH (no segments) validates against local AS (RFC 6811 §2).
+    let mut route = Route {
         prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
         next_hop: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
         link_local_next_hop: None,
@@ -588,7 +595,7 @@ fn validate_route_rpki_empty_as_path() {
             PathAttribute::LocalPref(100),
         ]),
         received_at: crate::route::ReceivedAt::now(),
-        origin_type: crate::route::RouteOrigin::Ebgp,
+        origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: Ipv4Addr::new(1, 0, 0, 1),
         is_stale: false,
         is_llgr_stale: false,
@@ -605,6 +612,17 @@ fn validate_route_rpki_empty_as_path() {
     assert_eq!(
         super::validate_route_rpki(&route, &table, Some(65002)),
         RpkiValidation::Invalid,
+    );
+    // eBGP route with empty AS_PATH must use origin NONE (Invalid when covered, NotFound when uncovered).
+    route.origin_type = crate::route::RouteOrigin::Ebgp;
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::Invalid,
+    );
+    route.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 168, 1, 0), 24));
+    assert_eq!(
+        super::validate_route_rpki(&route, &table, Some(65001)),
+        RpkiValidation::NotFound,
     );
 }
 
@@ -1959,6 +1977,7 @@ fn received_validation_path_preserves_absent_and_empty_origins() {
         Ipv4Addr::new(10, 0, 0, 2),
         vec![65001],
     );
+    route.origin_type = crate::route::RouteOrigin::Ibgp;
     let table = VrpTable::new(vec![VrpEntry {
         prefix: "192.0.2.0".parse().unwrap(),
         prefix_len: 24,

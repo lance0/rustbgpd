@@ -84,26 +84,29 @@ pub use vrp_manager::{
 /// - If the rightmost non-empty segment is an `AS_SET`, the origin AS is
 ///   `NONE` (`None`), which evaluates to `Invalid` when any covering VRP
 ///   exists and `NotFound` otherwise.
-/// - If the `AS_PATH` is absent or empty, the origin AS is the local BGP
-///   speaker's own AS (`Some(own_as)`). RFC 6811 §2 also treats
-///   confederation-only paths (`AS_CONFED_SEQUENCE` / `AS_CONFED_SET` only,
-///   RFC 5065) as empty and therefore validates them against the speaker's
-///   own AS; `rustbgpd-wire` does not represent RFC 5065 confederation
-///   segment types.
+/// - If the `AS_PATH` is absent or empty, returns `own_as`. Pass
+///   `Some(local_asn)` for iBGP-learned and locally originated routes so they
+///   validate against the speaker's own AS per RFC 6811 §2, and `None` for
+///   eBGP routes (where an empty path is a protocol violation and must not
+///   validate as our own AS, yielding origin `NONE`).
+/// - RFC 6811 §2 also specifies that when the final segment is
+///   `AS_CONFED_SEQUENCE` or `AS_CONFED_SET`, the origin AS is the local
+///   speaker's AS; `rustbgpd-wire` refuses confederation segments at decode
+///   today and does not represent them in [`rustbgpd_wire::AsPathSegment`].
 ///
 /// Use this helper strictly as RPKI validation input; do not substitute
 /// `own_as` into `RouteContext::origin_asn` or policy `origin-as` matching.
 #[must_use]
-pub fn rpki_origin(path: Option<&rustbgpd_wire::AsPath>, own_as: u32) -> Option<u32> {
+pub fn rpki_origin(path: Option<&rustbgpd_wire::AsPath>, own_as: Option<u32>) -> Option<u32> {
     use rustbgpd_wire::AsPathSegment;
     let Some(path) = path else {
-        return Some(own_as);
+        return own_as;
     };
     let rightmost = path.segments.iter().rev().find(|seg| match seg {
         AsPathSegment::AsSequence(asns) | AsPathSegment::AsSet(asns) => !asns.is_empty(),
     });
     match rightmost {
-        None => Some(own_as),
+        None => own_as,
         Some(AsPathSegment::AsSequence(asns)) => asns.last().copied(),
         Some(AsPathSegment::AsSet(_)) => None,
     }
@@ -126,9 +129,11 @@ pub struct ValidationSnapshot {
 impl ValidationSnapshot {
     /// Validate a route's origin against the VRP table (RFC 6811).
     ///
-    /// Returns `NotFound` if no VRP table is loaded. When `origin_asn` is
-    /// `None` (RFC 6811 §2 origin `NONE`, e.g., an `AS_SET`-final path),
-    /// returns `Invalid` if any covering VRP exists and `NotFound` otherwise.
+    /// Compute `origin_asn` with [`rpki_origin`] rather than
+    /// `AsPath::origin_asn`. Returns `NotFound` if no VRP table is loaded.
+    /// When `origin_asn` is `None` (RFC 6811 §2 origin `NONE`, e.g., an
+    /// `AS_SET`-final path or an empty eBGP path), returns `Invalid` if any
+    /// covering VRP exists and `NotFound` otherwise.
     #[must_use]
     pub fn validate_rpki(
         &self,
@@ -325,17 +330,19 @@ mod tests {
     fn rpki_origin_follows_rfc6811_section_2() {
         const OWN_AS: u32 = 65001;
 
-        assert_eq!(rpki_origin(None, OWN_AS), Some(OWN_AS));
+        assert_eq!(rpki_origin(None, Some(OWN_AS)), Some(OWN_AS));
+        assert_eq!(rpki_origin(None, None), None);
         assert_eq!(
-            rpki_origin(Some(&AsPath { segments: vec![] }), OWN_AS),
+            rpki_origin(Some(&AsPath { segments: vec![] }), Some(OWN_AS)),
             Some(OWN_AS)
         );
+        assert_eq!(rpki_origin(Some(&AsPath { segments: vec![] }), None), None);
         assert_eq!(
             rpki_origin(
                 Some(&AsPath {
                     segments: vec![AsPathSegment::AsSequence(vec![])],
                 }),
-                OWN_AS
+                Some(OWN_AS)
             ),
             Some(OWN_AS)
         );
@@ -344,7 +351,16 @@ mod tests {
                 Some(&AsPath {
                     segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
                 }),
-                OWN_AS
+                Some(OWN_AS)
+            ),
+            Some(65003)
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
+                }),
+                None
             ),
             Some(65003)
         );
@@ -356,7 +372,7 @@ mod tests {
                         AsPathSegment::AsSequence(vec![65002]),
                     ],
                 }),
-                OWN_AS
+                Some(OWN_AS)
             ),
             Some(65002)
         );
@@ -367,7 +383,7 @@ mod tests {
                 Some(&AsPath {
                     segments: vec![AsPathSegment::AsSet(vec![65001, 65002])],
                 }),
-                OWN_AS
+                Some(OWN_AS)
             ),
             None
         );
@@ -379,7 +395,7 @@ mod tests {
                         AsPathSegment::AsSet(vec![65002, 65003]),
                     ],
                 }),
-                OWN_AS
+                Some(OWN_AS)
             ),
             None
         );

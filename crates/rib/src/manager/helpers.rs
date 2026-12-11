@@ -438,29 +438,19 @@ pub(super) fn vrp_covering_prefix(entry: &rustbgpd_rpki::VrpEntry) -> Option<Pre
 /// Validate a route's origin against the VRP table (RFC 6811 §2).
 ///
 /// Uses [`rustbgpd_rpki::rpki_origin`] on the received `AS_PATH`: an absent or
-/// empty path validates against `local_as` when known, and an `AS_SET`-final
-/// path uses origin `NONE` (`Invalid` if any covering VRP exists, else
-/// `NotFound`).
+/// empty path validates against `local_as` for iBGP and locally originated
+/// routes only; eBGP empty paths and `AS_SET`-final paths use origin `NONE`
+/// (`Invalid` if any covering VRP exists, else `NotFound`).
 pub(super) fn validate_route_rpki(
     route: &crate::route::Route,
     table: &VrpTable,
     local_as: Option<u32>,
 ) -> RpkiValidation {
-    let path = route.validation_as_path();
-    let origin = match local_as {
-        Some(own_as) => rustbgpd_rpki::rpki_origin(path, own_as),
-        None if path.is_none_or(|p| {
-            p.segments.iter().all(|seg| match seg {
-                rustbgpd_wire::AsPathSegment::AsSequence(asns)
-                | rustbgpd_wire::AsPathSegment::AsSet(asns) => asns.is_empty(),
-            })
-        }) =>
-        {
-            return RpkiValidation::NotFound;
-        }
-        // Non-empty path: `own_as` is never consulted by `rpki_origin`.
-        None => rustbgpd_rpki::rpki_origin(path, 0),
+    let own_as = match route.origin_type {
+        crate::route::RouteOrigin::Ebgp => None,
+        crate::route::RouteOrigin::Ibgp | crate::route::RouteOrigin::Local => local_as,
     };
+    let origin = rustbgpd_rpki::rpki_origin(route.validation_as_path(), own_as);
     table.validate_origin(&route.prefix, origin)
 }
 

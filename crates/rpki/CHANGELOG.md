@@ -5,6 +5,16 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 **[Unreleased]**
 
+- Added `rpki_origin` and `VrpTable::validate_origin` to resolve and validate
+  RFC 6811 §2 route origins (including mapping absent/empty `AS_PATH` to an
+  optional speaker `own_as` for iBGP/local routes and treating `AS_SET`-final
+  or empty eBGP paths as origin `NONE`).
+- **Behavior change:** `ValidationSnapshot::validate_rpki(prefix, None)`
+  previously always returned `NotFound` and now delegates to
+  `VrpTable::validate_origin(prefix, None)`, returning `Invalid` whenever a
+  covering VRP exists (RFC 6811 §2 origin `NONE`). Callers that previously
+  passed `AsPath::origin_asn()` should switch to `rpki_origin`.
+
 - `VrpTable::validate` binary-searches each covering group's auth vector
   for the origin instead of scanning every entry, and
   `VrpTable::covering_vrps` bulk-counts the non-authorizing tail once its

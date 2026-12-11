@@ -3322,11 +3322,14 @@ impl PeerSession {
             med: policy_med,
         } = policy_summary;
         // RFC 6811 §2 origin AS for RPKI validation only: an absent or empty
-        // AS_PATH validates against this session's local ASN, while an
-        // AS_SET-final path has origin NONE. `RouteContext.origin_asn` keeps
-        // the wire-derived `origin_asn` unchanged.
-        let rpki_origin_asn =
-            rustbgpd_rpki::rpki_origin(parsed_as_path, self.config.peer.local_asn);
+        // AS_PATH from an iBGP peer validates against this session's local
+        // ASN; an empty eBGP path or an AS_SET-final path has origin NONE.
+        // `RouteContext.origin_asn` keeps the wire-derived `origin_asn`
+        // unchanged.
+        let rpki_origin_asn = rustbgpd_rpki::rpki_origin(
+            parsed_as_path,
+            (!is_ebgp).then_some(self.config.peer.local_asn),
+        );
         // Borrow the current RPKI/ASPA validation snapshot for import policy.
         // Cloning is cheap (two Arc::clone). Falls back to NotFound/Unknown
         // when no RPKI is configured.
