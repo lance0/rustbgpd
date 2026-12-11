@@ -4195,6 +4195,76 @@ async fn failed_l3_guard_dump_defers_due_retry_without_busy_loop() {
 }
 
 #[tokio::test]
+async fn l3_single_to_all_active_keeps_router_mac_group_row() {
+    let mut h = spawn_l3_harness();
+    let vrfs = l3_ip_vrfs();
+    let single = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(1, vrfs, single)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+
+    send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
+    assert!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .is_some(),
+        "the Router-MAC row must reference the all-active group after replacing its scalar destination"
+    );
+
+    // A stale scalar receipt would suppress the reinstall at the same destination.
+    let vrfs = l3_ip_vrfs();
+    let single = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(3, vrfs, single)).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        None
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_group_install_waits_for_refused_scalar_delete() {
+    let mut h = spawn_l3_harness();
+    let vrfs = l3_ip_vrfs();
+    let single = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(1, vrfs, single)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveL3VxlanFdb {
+            vrf_id: l3_vrf_id(),
+            l3vxlan_ifindex: L3_IFINDEX,
+            router_mac: l3_router_mac(),
+        }));
+    send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
+    assert!(
+        h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+    );
+    assert!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .is_none()
+    );
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "a held delete cannot admit the group"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    send_l3_all_active(&mut h, 3, &["10.0.0.2", "10.0.0.3"]).await;
+    assert!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+            .is_some()
+    );
+    assert!(h.handle.kernel_has_l3_route(L3_TABLE_ID, l3_prefix()));
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn l3_all_active_to_single_cleans_up_l3_nhg_state() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());

@@ -2636,6 +2636,24 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         continue;
                     }
                 }
+                // A retained scalar receipt means its prerequisite delete
+                // failed, was deferred, or could not be verified this pass.
+                if let DataplaneOp::InstallL3FdbNhg {
+                    group_key,
+                    l3vxlan_ifindex,
+                    router_mac,
+                    ..
+                } = op
+                    && self
+                        .state
+                        .l3_owned
+                        .kernel_fdb
+                        .contains_key(&(*l3vxlan_ifindex, *router_mac))
+                {
+                    failed_l3_group_keys.insert(*group_key);
+                    l3_pass_had_failures = true;
+                    continue;
+                }
                 let res = match op {
                     crate::dataplane::DataplaneOp::InstallL3FdbNhg { .. }
                     | crate::dataplane::DataplaneOp::RemoveL3FdbNhg { .. } => {
