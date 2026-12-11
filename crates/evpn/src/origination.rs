@@ -102,7 +102,6 @@ use std::net::IpAddr;
 use rustbgpd_wire::{
     EthernetSegmentIdentifier, EthernetTagId, EvpnRouteKey, MacAddress, RouteDistinguisher,
 };
-use tracing::warn;
 
 use crate::EvpnInstanceId;
 
@@ -152,16 +151,13 @@ pub fn is_same_segment_peer(
 /// RFC 7432 §15 contest between our advertisement and a different-segment
 /// contender: does the contender win, so that we must withdraw?
 ///
-/// A sticky (static) advertisement of ours is not subject to MAC moves
-/// (§15.2) and never loses. Otherwise a remote sticky advertisement beats
-/// any non-sticky local entry regardless of sequence or PE IP (§15.2).
-/// When neither is sticky, the higher sequence wins, and on an equal
-/// sequence the lower PE IP wins (the remote's next hop against our
-/// `local_vtep_ip`).
+/// The higher sequence wins; on an equal sequence the lower PE IP wins
+/// (the remote's next hop against our `local_vtep_ip`). A sticky (static)
+/// advertisement of ours is not subject to MAC moves (§15.2) and never
+/// loses.
 pub(crate) fn remote_contender_wins(
     our_seq: u32,
     our_sticky: bool,
-    remote_sticky: bool,
     remote_seq: Option<u32>,
     remote_next_hop: IpAddr,
     local_vtep_ip: IpAddr,
@@ -169,64 +165,42 @@ pub(crate) fn remote_contender_wins(
     if our_sticky {
         return false;
     }
-    if remote_sticky {
-        return true;
-    }
     let remote_seq = remote_seq.unwrap_or(0);
     remote_seq > our_seq || (remote_seq == our_seq && remote_next_hop < local_vtep_ip)
 }
 
-/// The contender an entry withdrew to (or deferred origination to), kept so
-/// the contest can be decided again when our own state changes without a new
-/// contender view (for example a same-segment peer sequence adopted after the
-/// withdrawal).
+/// The contender an entry withdrew to, kept so the contest can be decided
+/// again when our own sequence changes without a new contender view (for
+/// example a same-segment peer sequence adopted after the withdrawal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum YieldedTo {
-    /// Yielded to a remote sticky (static) advertisement (RFC 7432 §15.2).
-    Sticky,
-    /// Yielded to a non-sticky mobility contender (RFC 7432 §15.1).
-    Mobility {
-        remote_seq: Option<u32>,
-        remote_next_hop: IpAddr,
-        local_vtep_ip: IpAddr,
-    },
+pub(crate) struct YieldedTo {
+    remote_seq: Option<u32>,
+    remote_next_hop: IpAddr,
+    local_vtep_ip: IpAddr,
 }
 
 impl YieldedTo {
-    pub(crate) const fn from_remote(
-        remote_sticky: bool,
+    pub(crate) const fn new(
         remote_seq: Option<u32>,
         remote_next_hop: IpAddr,
         local_vtep_ip: IpAddr,
     ) -> Self {
-        if remote_sticky {
-            Self::Sticky
-        } else {
-            Self::Mobility {
-                remote_seq,
-                remote_next_hop,
-                local_vtep_ip,
-            }
+        Self {
+            remote_seq,
+            remote_next_hop,
+            local_vtep_ip,
         }
     }
 
-    /// Does this contender still win against `our_seq` and `our_sticky`?
+    /// Does this contender still win against `our_seq`?
     pub(crate) fn still_wins(self, our_seq: u32, our_sticky: bool) -> bool {
-        match self {
-            Self::Sticky => !our_sticky,
-            Self::Mobility {
-                remote_seq,
-                remote_next_hop,
-                local_vtep_ip,
-            } => remote_contender_wins(
-                our_seq,
-                our_sticky,
-                false,
-                remote_seq,
-                remote_next_hop,
-                local_vtep_ip,
-            ),
-        }
+        remote_contender_wins(
+            our_seq,
+            our_sticky,
+            self.remote_seq,
+            self.remote_next_hop,
+            self.local_vtep_ip,
+        )
     }
 }
 
@@ -459,39 +433,6 @@ impl LocalMacOriginator {
         out
     }
 
-    fn yield_to_remote_sticky(
-        &mut self,
-        mac: MacAddress,
-        ifindex: u32,
-        prior: Option<LocalMacOriginationState>,
-        new_last_seen: Option<u32>,
-        remote_next_hop: IpAddr,
-    ) -> Vec<OriginationAction> {
-        warn!(
-            vni = self.instance_id.as_u32(),
-            mac = %mac,
-            ifindex,
-            remote_next_hop = %remote_next_hop,
-            "local MAC learned against a remote sticky EVPN advertisement (RFC 7432 §15.2); suppressing non-sticky origination"
-        );
-        let prior_seq = prior.as_ref().map_or(0u32, |s| s.our_seq);
-        let withdraw_key = prior.and_then(|s| s.originated_key);
-        self.by_mac.insert(
-            mac,
-            LocalMacOriginationState {
-                ifindex,
-                our_seq: prior_seq,
-                last_seen_remote_seq: new_last_seen,
-                sticky: false,
-                originated_key: None,
-                yielded_to: Some(YieldedTo::Sticky),
-            },
-        );
-        withdraw_key
-            .map(|old_key| vec![OriginationAction::Withdraw { mac, key: old_key }])
-            .unwrap_or_default()
-    }
-
     /// React to a kernel learn event for a local MAC.
     pub fn on_local_learned(
         &mut self,
@@ -547,22 +488,6 @@ impl LocalMacOriginator {
                 entry.last_seen_remote_seq = new_last_seen;
             }
             return Vec::new();
-        }
-
-        // RFC 7432 §15.2: a remote sticky MAC is static and not subject to
-        // MAC moves. A non-sticky local learn must alert the operator and must
-        // not originate a competing non-sticky route at remote_seq + 1. Keep
-        // the entry yielded to the sticky contender so that if the remote
-        // sticky route later withdraws while the MAC is still local, we can
-        // advertise cleanly.
-        if !sticky && let Some(remote) = current_remote.filter(|v| v.sticky) {
-            return self.yield_to_remote_sticky(
-                mac,
-                ifindex,
-                prior,
-                new_last_seen,
-                remote.next_hop,
-            );
         }
 
         let new_seq = match new_last_seen {
@@ -690,7 +615,6 @@ impl LocalMacOriginator {
             remote_contender_wins(
                 entry.our_seq,
                 entry.sticky,
-                v.sticky,
                 v.mobility_sequence,
                 v.next_hop,
                 local_vtep_ip,
@@ -705,8 +629,7 @@ impl LocalMacOriginator {
                 return Vec::new();
             }
             if let Some(v) = view.filter(|_| contender_wins) {
-                entry.yielded_to = Some(YieldedTo::from_remote(
-                    v.sticky,
+                entry.yielded_to = Some(YieldedTo::new(
                     v.mobility_sequence,
                     v.next_hop,
                     local_vtep_ip,
@@ -726,18 +649,8 @@ impl LocalMacOriginator {
         let Some(v) = view.filter(|_| contender_wins) else {
             return Vec::new();
         };
-        if v.sticky && !entry.sticky {
-            warn!(
-                vni = self.instance_id.as_u32(),
-                mac = %mac,
-                ifindex = entry.ifindex,
-                remote_next_hop = %v.next_hop,
-                "remote sticky EVPN advertisement conflicts with locally learned MAC (RFC 7432 §15.2); withdrawing non-sticky origination"
-            );
-        }
         entry.originated_key = None;
-        entry.yielded_to = Some(YieldedTo::from_remote(
-            v.sticky,
+        entry.yielded_to = Some(YieldedTo::new(
             v.mobility_sequence,
             v.next_hop,
             local_vtep_ip,
@@ -1069,52 +982,6 @@ mod tests {
         assert!(actions.is_empty(), "got {actions:?}");
         assert_eq!(o.advertised_count(), 1);
         assert_eq!(o.sequence_for_mac(mac(0xAA)), Some(0));
-    }
-
-    #[test]
-    fn non_sticky_local_learn_against_remote_sticky_does_not_originate_and_recovers_when_sticky_leaves()
-     {
-        let mut o = fresh();
-        let mut sticky_remote = remote(Some(0));
-        sticky_remote.sticky = true;
-
-        // Fresh non-sticky local learn against a remote sticky view must not
-        // originate at remote_seq + 1.
-        let actions = o.on_local_learned(mac(0xAA), 10, false, Some(&sticky_remote));
-        assert!(actions.is_empty(), "got {actions:?}");
-        assert_eq!(o.advertised_count(), 0);
-        assert_eq!(o.sequence_for_mac(mac(0xAA)), Some(0));
-
-        // Even a local port move stays suppressed while yielded to sticky.
-        let moved = o.on_local_learned(mac(0xAA), 11, false, Some(&sticky_remote));
-        assert!(moved.is_empty(), "got {moved:?}");
-        assert_eq!(o.advertised_count(), 0);
-
-        // Once the remote sticky advertisement withdraws while the MAC is
-        // still local, origination resumes cleanly.
-        let resumed = o.on_remote_changed(mac(0xAA), None, local_ip());
-        assert_eq!(resumed.len(), 1);
-        assert_inject(&resumed[0], Some(0), false);
-        assert_eq!(o.advertised_count(), 1);
-    }
-
-    #[test]
-    fn non_sticky_originator_withdraws_when_remote_sticky_arrives_at_lower_seq() {
-        let mut o = fresh();
-        // Local non-sticky already at seq 5.
-        let _ = o.on_local_learned(mac(0xAA), 10, false, Some(&remote(Some(4))));
-        assert_eq!(o.sequence_for_mac(mac(0xAA)), Some(5));
-
-        let mut sticky_remote = remote(Some(0));
-        sticky_remote.sticky = true;
-        sticky_remote.next_hop = "10.0.0.99".parse().unwrap();
-        let actions = o.on_remote_changed(mac(0xAA), Some(&sticky_remote), local_ip());
-        assert!(matches!(actions[..], [OriginationAction::Withdraw { .. }]));
-        assert_eq!(o.advertised_count(), 0);
-
-        // Local age while yielded prevents re-advertisement when sticky leaves.
-        assert_eq!(o.on_local_aged(mac(0xAA)), Vec::new());
-        assert_eq!(o.on_remote_changed(mac(0xAA), None, local_ip()), Vec::new());
     }
 
     // --- u32::MAX boundary (sequence saturation policy) ---

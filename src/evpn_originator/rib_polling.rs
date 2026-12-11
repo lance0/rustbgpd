@@ -437,10 +437,10 @@ fn build_peer_sync_sequences(
 /// `project_evpn_routes` keeps on its winner, so the MAC-only view can
 /// recover the attributes the collapsed `RemoteMacEntry` drops.
 fn sticky_and_esi_by_mac_winner(
-    projected: &[ProjectedEvpnRoute],
+    projected: &[(ProjectedEvpnRoute, bool)],
 ) -> BTreeMap<MacWinnerKey, (bool, EthernetSegmentIdentifier)> {
     let mut by_winner = BTreeMap::new();
-    for route in projected {
+    for (route, sticky) in projected {
         let raw_vni = route.label1.as_vni();
         if raw_vni == 0 {
             continue;
@@ -453,16 +453,16 @@ fn sticky_and_esi_by_mac_winner(
         // to its actual winner, whatever order the RIB yielded them in.
         by_winner
             .entry((vni, route.mac, route.next_hop, route.mobility_sequence))
-            .and_modify(|kept: &mut &ProjectedEvpnRoute| {
-                if route.preference_cmp(kept).is_gt() {
-                    *kept = route;
+            .and_modify(|kept: &mut (&ProjectedEvpnRoute, bool)| {
+                if route.preference_cmp(kept.0).is_gt() {
+                    *kept = (route, *sticky);
                 }
             })
-            .or_insert(route);
+            .or_insert((route, *sticky));
     }
     by_winner
         .into_iter()
-        .map(|(key, route)| (key, (route.sticky, route.esi)))
+        .map(|(key, (route, sticky))| (key, (sticky, route.esi)))
         .collect()
 }
 
@@ -484,15 +484,14 @@ fn sticky_and_esi_by_mac_winner(
 /// - `RemoteMacIpViewMap` — per-`(VNI, MAC, IP)` view for MAC+IP
 ///   contention; built inline because `project_evpn_routes`
 ///   intentionally drops the IP. Same self-NH filter, same total order
-///   ([`ProjectedEvpnRoute::preference_cmp`]: sticky first per RFC 7432
-///   §15.2, then higher seq, then lower `next_hop` per RFC 7432 §15.1,
-///   then the remaining route fields).
+///   ([`ProjectedEvpnRoute::preference_cmp`]: higher seq, then lower
+///   `next_hop` per RFC 7432 §15.1, then the remaining route fields).
 pub(super) fn build_remote_views(
     instances: &EvpnInstanceTable,
     routes: &[EvpnRibRoute],
     vni_to_esi: &BTreeMap<EvpnInstanceId, EthernetSegmentIdentifier>,
 ) -> (RemoteMacViewMap, RemoteMacIpViewMap) {
-    let projected: Vec<ProjectedEvpnRoute> = routes
+    let projected: Vec<(ProjectedEvpnRoute, bool)> = routes
         .iter()
         .filter_map(|r| {
             let EvpnRoute::MacIp(macip) = &r.route else {
@@ -508,23 +507,30 @@ pub(super) fn build_remote_views(
                 return None;
             }
             let (sticky, seq) = extract_mac_mobility_full(&r.attributes);
-            Some(ProjectedEvpnRoute {
-                rd: macip.rd,
-                mac: macip.mac,
-                host_ip: macip.ip,
-                label1: macip.label1,
-                next_hop: r.next_hop,
-                mobility_sequence: seq,
+            Some((
+                ProjectedEvpnRoute {
+                    rd: macip.rd,
+                    mac: macip.mac,
+                    host_ip: macip.ip,
+                    label1: macip.label1,
+                    next_hop: r.next_hop,
+                    mobility_sequence: seq,
+                    // Originator views must keep the highest sequence across RDs
+                    // so `mac_contender_seq`, `remote_ip_owners`, and `remote_seq + 1`
+                    // bumps are never hidden behind a lower-sequence sticky route;
+                    // the winner's actual `sticky` bit rides in the tuple alongside.
+                    sticky: false,
+                    esi: macip.esi,
+                    ethernet_tag: macip.ethernet_tag,
+                },
                 sticky,
-                esi: macip.esi,
-                ethernet_tag: macip.ethernet_tag,
-            })
+            ))
         })
         .collect();
     let attrs_by_winner = sticky_and_esi_by_mac_winner(&projected);
 
     // --- MAC-only map (collapses to per-(VNI, MAC) winner) ---
-    let table = project_evpn_routes(instances, projected.iter().cloned());
+    let table = project_evpn_routes(instances, projected.iter().map(|(p, _)| p.clone()));
     let mut mac_view: RemoteMacViewMap = BTreeMap::new();
     for ((vni, mac), entry) in table.iter() {
         let (sticky, esi) = attrs_by_winner
@@ -547,9 +553,10 @@ pub(super) fn build_remote_views(
     //
     // Walk the projected set, drop self-NH and IP-less rows, group
     // by (VNI, MAC, IP), keep the contender `preference_cmp` prefers.
-    let mut staged: BTreeMap<(EvpnInstanceId, MacAddress, IpAddr), &ProjectedEvpnRoute> =
+    let mut staged: BTreeMap<(EvpnInstanceId, MacAddress, IpAddr), &(ProjectedEvpnRoute, bool)> =
         BTreeMap::new();
-    for p in &projected {
+    for tup in &projected {
+        let p = &tup.0;
         let Some(ip) = p.host_ip else {
             continue;
         };
@@ -569,25 +576,27 @@ pub(super) fn build_remote_views(
         let key = (vni, p.mac, ip);
         match staged.get(&key) {
             None => {
-                staged.insert(key, p);
+                staged.insert(key, tup);
             }
             Some(existing) => {
-                if p.preference_cmp(existing).is_gt() {
-                    staged.insert(key, p);
+                if p.preference_cmp(&existing.0).is_gt() {
+                    staged.insert(key, tup);
                 }
             }
         }
     }
 
     let mut mac_ip_view: RemoteMacIpViewMap = BTreeMap::new();
-    for ((vni, mac, ip), p) in staged {
+    for ((vni, mac, ip), tup) in staged {
+        let p = &tup.0;
+        let sticky = tup.1;
         mac_ip_view.insert(
             (vni, mac, ip),
             RemoteMacIpView {
                 mac,
                 ip,
                 mobility_sequence: p.mobility_sequence,
-                sticky: p.sticky,
+                sticky,
                 next_hop: p.next_hop,
                 esi: p.esi,
             },
@@ -813,7 +822,7 @@ mod partial_extended_community_tests {
     }
 
     #[test]
-    fn remote_views_prefer_sticky_over_newer_non_sticky_across_rds() {
+    fn remote_views_keep_highest_sequence_over_lower_seq_sticky_across_rds() {
         let rt = rustbgpd_evpn::RouteTarget::TwoOctetAs {
             asn: 65_000,
             value: 100,
@@ -830,7 +839,7 @@ mod partial_extended_community_tests {
 
         let mut non_sticky = contender(PathAttribute::ExtendedCommunities(vec![
             rt,
-            ExtendedCommunity::mac_mobility(false, 5),
+            ExtendedCommunity::mac_mobility(false, 7),
         ]));
         if let EvpnRoute::MacIp(macip) = &mut non_sticky.route {
             macip.rd = rd(2, 100);
@@ -862,9 +871,9 @@ mod partial_extended_community_tests {
                     mac_ip_view.sticky,
                 ),
             ] {
-                assert_eq!(next_hop, ipa("10.0.0.4"));
-                assert_eq!(seq, Some(0));
-                assert!(is_sticky);
+                assert_eq!(next_hop, ipa("10.0.0.3"));
+                assert_eq!(seq, Some(7));
+                assert!(!is_sticky);
             }
         }
     }

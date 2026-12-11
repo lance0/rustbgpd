@@ -2063,6 +2063,10 @@ fn project_one(
     }
 
     let (sticky, mobility_sequence) = extract_mac_mobility(&route.attributes);
+    // Match Loc-RIB freshness-before-sticky ordering (`evpn_stale_rank`): a
+    // GR-stale, LLGR-stale, or received-LLGR_STALE route must not beat a fresh
+    // route across RDs by virtue of its sticky bit.
+    let sticky = sticky && rustbgpd_rib::evpn_stale_rank(route) == 0;
     Some(ProjectedEvpnRoute {
         rd: macip.rd,
         mac: macip.mac,
@@ -6612,17 +6616,40 @@ mod tests {
     }
 
     #[test]
-    fn both_sticky_across_rds_tie_breaks_by_lower_next_hop() {
+    fn both_sticky_across_rds_prefers_higher_sequence_then_lower_next_hop() {
         let mut inst = local_instance(100, None);
         inst.local_vtep_ip = ipa("10.0.0.2");
         let mut instances = EvpnInstanceTable::new();
         instances.insert(inst).unwrap();
-        let lower_nh =
-            evpn_macip_route_rd_mobility(100, rd(2, 100), 0xaa, "10.0.0.1", true, Some(0));
-        let higher_nh =
-            evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.3", true, Some(0));
         let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
         let mac = MacAddress::new([0xaa; 6]);
+
+        // Different sequences: higher sequence beats lower next hop.
+        let lower_seq_lower_nh =
+            evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.1", true, Some(2));
+        let higher_seq_higher_nh =
+            evpn_macip_route_rd_mobility(100, rd(2, 100), 0xaa, "10.0.0.3", true, Some(5));
+        for routes in [
+            vec![lower_seq_lower_nh.clone(), higher_seq_higher_nh.clone()],
+            vec![higher_seq_higher_nh, lower_seq_lower_nh],
+        ] {
+            let tables = project_intent_tables(
+                &routes,
+                &instances,
+                &IpVrfTable::new(),
+                &BTreeSet::new(),
+                &no_bias(),
+            );
+            let entry = tables.remote_macs.get(vni, mac).unwrap();
+            assert_eq!(entry.remote_vtep_ip, ipa("10.0.0.3"));
+            assert_eq!(entry.mobility_sequence, Some(5));
+        }
+
+        // Equal sequences: lower next hop wins.
+        let lower_nh =
+            evpn_macip_route_rd_mobility(100, rd(2, 100), 0xaa, "10.0.0.1", true, Some(2));
+        let higher_nh =
+            evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.3", true, Some(2));
         for routes in [
             vec![lower_nh.clone(), higher_nh.clone()],
             vec![higher_nh, lower_nh],
@@ -6636,6 +6663,7 @@ mod tests {
             );
             let entry = tables.remote_macs.get(vni, mac).unwrap();
             assert_eq!(entry.remote_vtep_ip, ipa("10.0.0.1"));
+            assert_eq!(entry.mobility_sequence, Some(2));
         }
     }
 
@@ -6720,5 +6748,73 @@ mod tests {
                 Some("bond0")
             );
         }
+    }
+
+    fn assert_fresh_non_sticky_beats_stale_sticky(form: &str, stale_sticky: EvpnRibRoute) {
+        let mut inst = local_instance(100, None);
+        inst.local_vtep_ip = ipa("10.0.0.2");
+        let mut instances = EvpnInstanceTable::new();
+        instances.insert(inst).unwrap();
+        let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0xaa; 6]);
+        let fresh_non_sticky =
+            evpn_macip_route_rd_mobility(100, rd(2, 100), 0xaa, "10.0.0.3", false, Some(1));
+
+        for (order, routes) in [
+            (
+                "stale-first",
+                vec![stale_sticky.clone(), fresh_non_sticky.clone()],
+            ),
+            ("fresh-first", vec![fresh_non_sticky, stale_sticky]),
+        ] {
+            let tables = project_intent_tables(
+                &routes,
+                &instances,
+                &IpVrfTable::new(),
+                &BTreeSet::new(),
+                &no_bias(),
+            );
+            let entry = tables
+                .remote_macs
+                .get(vni, mac)
+                .expect("remote FDB entry must be programmed");
+            assert_eq!(
+                entry.remote_vtep_ip,
+                ipa("10.0.0.3"),
+                "{form} ({order}): fresh non-sticky seq 1 must beat stale sticky seq 0"
+            );
+            assert_eq!(entry.mobility_sequence, Some(1), "{form} ({order})");
+        }
+    }
+
+    #[test]
+    fn fresh_non_sticky_beats_gr_stale_sticky_in_both_orders() {
+        let mut gr_stale =
+            evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.1", true, Some(0));
+        gr_stale.is_stale = true;
+        assert_fresh_non_sticky_beats_stale_sticky("gr_stale", gr_stale);
+    }
+
+    #[test]
+    fn fresh_non_sticky_beats_llgr_stale_sticky_in_both_orders() {
+        let mut llgr_stale =
+            evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.1", true, Some(0));
+        llgr_stale.is_llgr_stale = true;
+        assert_fresh_non_sticky_beats_stale_sticky("llgr_stale", llgr_stale);
+    }
+
+    #[test]
+    fn fresh_non_sticky_beats_received_llgr_community_sticky_in_both_orders() {
+        let mut received_llgr_community =
+            evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.1", true, Some(0));
+        let mut attrs = received_llgr_community.attributes.to_vec();
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ]));
+        received_llgr_community.attributes = AttrSet::new(attrs);
+        assert_fresh_non_sticky_beats_stale_sticky(
+            "received_llgr_stale_community",
+            received_llgr_community,
+        );
     }
 }
