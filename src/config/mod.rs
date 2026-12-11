@@ -3184,6 +3184,15 @@ pub struct ConfigDiff {
     /// One entry per restart-required `[global]` field edit, with its old and
     /// new value. The SIGHUP reload ERROR uses the same comparator.
     pub global_changes: Vec<FieldChange>,
+    /// The raw candidate's `tcp_ao` change is held by the startup pin; only an
+    /// unpinned change is a live rotation. Set by `diff_config` from the same
+    /// pin SIGHUP applies.
+    pub neighbor_tcp_ao_pinned: bool,
+    /// As [`Self::neighbor_tcp_ao_pinned`], for protected dynamic ranges.
+    pub dynamic_tcp_ao_pinned: bool,
+    /// The post-pin candidate SIGHUP would validate failed; the reload refuses
+    /// it with this message, so `--diff` must not report the edit as applied.
+    pub reload_validation_error: Option<String>,
     /// Root epoch raw/effective/source tuple changed.
     pub config_epoch_changed: bool,
     pub config_epoch: Option<Rfc8212EpochChange>,
@@ -4536,7 +4545,8 @@ impl SighupReloadFamilies {
                 || diff.evpn_core_isolation_changed,
             fib_tables: diff.fib_tables_changed,
             honor_knobs: diff.honor_graceful_shutdown_changed || diff.honor_blackhole_changed,
-            tcp_ao: diff.neighbor_tcp_ao_changed || diff.dynamic_neighbor_tcp_ao_changed,
+            tcp_ao: (diff.neighbor_tcp_ao_changed && !diff.neighbor_tcp_ao_pinned)
+                || (diff.dynamic_neighbor_tcp_ao_changed && !diff.dynamic_tcp_ao_pinned),
             listener_auth: diff.listener_inbound_auth_changed,
             dynamic_range_bfd: diff.dynamic_range_bfd_changed,
         }
@@ -5409,7 +5419,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         || p.rpol_changed
         || p.datasets_changed;
 
-    if diff.has_reload_applied_changes() {
+    if diff.has_reload_applied_changes() && diff.reload_validation_error.is_none() {
         let _ = writeln!(out, "{}\n", style.reload_header);
         let raw_neighbor_changes = !diff.neighbors.added.is_empty()
             || !diff.neighbors.removed.is_empty()
@@ -5722,7 +5732,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         out.push('\n');
     }
 
-    if diff.has_reload_applied_changes() {
+    if diff.has_reload_applied_changes() || diff.reload_validation_error.is_some() {
         let _ = writeln!(
             out,
             "SIGHUP reload route: {}\n",
@@ -5844,20 +5854,27 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
     let neighbor_tcp_ao_changed = neighbor_tcp_ao_restart_required_changed(old, new);
     let dynamic_neighbor_tcp_ao_changed =
         dynamic_neighbor_tcp_ao_restart_required_changed(old, new);
+    // Build the post-pin candidate SIGHUP executes, in the reload's pin order.
+    // The raw candidate stays the source for restart-required reporting.
     let mut dynamic_reload_new = new.clone();
-    pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old);
+    let dynamic_tcp_ao_pinned = pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old) > 0;
     let dynamic_neighbors_reload_applied_changed =
         dynamic_ranges_changed_apart_from_bfd(old, &dynamic_reload_new);
     let tcp_mss_changed = tcp_mss_restart_required_changed(old, new);
     let bfd_changed = !bfd_profiles_equal(&old.bfd_profiles, &new.bfd_profiles);
     let bfd_members_changed = bfd_member_attachments_changed(old, new);
     let mut reload_new = new.clone();
-    pin_tcp_ao_startup_only_runtime(&mut reload_new, old);
+    pin_unreconciled_daemon_runtime_fields(&mut reload_new, old);
+    let neighbor_tcp_ao_pinned = pin_tcp_ao_startup_only_runtime(&mut reload_new, old) > 0;
     // The same tcp_mss pins as SIGHUP, so the route and the reset summary
     // follow execution; `tcp_mss_changed` keeps the raw difference.
     pin_reload_tcp_mss(&mut reload_new, old);
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
+    // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
+    // `--diff` refuses exactly what the reload refuses.
+    let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
+    pin_rfc8212_posture_startup_only(&mut reload_new, old);
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
@@ -5926,19 +5943,15 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
 
     let listener_inbound_auth_changed = match (
         listener_inbound_auth_inventory(old),
-        listener_inbound_auth_inventory(new),
+        listener_inbound_auth_inventory(&reload_new),
     ) {
         (Ok(old_inventory), Ok(new_inventory)) => {
             listener_inbound_auth_edited(&old_inventory, &new_inventory)
         }
         _ => false,
     };
-    // Interface-only reporting follows SIGHUP's daemon-global pins as well:
-    // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
-    // rebinds nothing until restart.
-    let mut interface_new = reload_new.clone();
-    pin_unreconciled_daemon_runtime_fields(&mut interface_new, old);
-    pin_rfc8212_posture_startup_only(&mut interface_new, old);
+    // Interface-only reporting follows the same post-pin candidate.
+    let interface_new = reload_new.clone();
     let global_changes = global_restart_required_changes(&old.global, &new.global);
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
     let bmp_changes = bmp_restart_required_changes(old.bmp.as_ref(), new.bmp.as_ref());
@@ -5955,6 +5968,9 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
             && !blackhole_fib_discard_changed,
         global_changed: !global_changes.is_empty(),
         global_changes,
+        neighbor_tcp_ao_pinned,
+        dynamic_tcp_ao_pinned,
+        reload_validation_error,
         config_epoch_changed: config_epoch.is_some(),
         config_epoch,
         ebgp_requires_policy_changed: ebgp_requires_policy.is_some(),
@@ -5997,11 +6013,16 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
     };
-    diff.sighup_route = reject_unappliable_sequential_reload(
-        classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
-        old,
-        new,
-    );
+    diff.sighup_route = match &diff.reload_validation_error {
+        Some(error) => SighupReloadRoute::Rejected {
+            reasons: vec![format!("reload.validate: {error}")],
+        },
+        None => reject_unappliable_sequential_reload(
+            classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
+            old,
+            new,
+        ),
+    };
     diff
 }
 
@@ -6443,6 +6464,10 @@ fn protected_dynamic_ranges_equal(old: &Config, new: &Config) -> bool {
             .all(|(old, new)| protected_dynamic_range_cmp(old, new).is_eq())
 }
 
+/// Order protected ranges by the startup-owned identity only: the effective
+/// prefix and the keyring. Every other range field (description, peer group,
+/// remote ASN, bfd) applies through its own reload path, so an edit to one is
+/// not a held TCP-AO change.
 fn protected_dynamic_range_cmp(
     left: &DynamicNeighborConfig,
     right: &DynamicNeighborConfig,
@@ -6451,9 +6476,6 @@ fn protected_dynamic_range_cmp(
     let right_ao = right.tcp_ao.as_ref().expect("protected range");
     effective_prefix_str(&left.prefix)
         .cmp(&effective_prefix_str(&right.prefix))
-        .then_with(|| left.peer_group.cmp(&right.peer_group))
-        .then_with(|| left.remote_asn.cmp(&right.remote_asn))
-        .then_with(|| left.description.cmp(&right.description))
         .then_with(|| left_ao.cmp(right_ao))
 }
 
@@ -6493,7 +6515,15 @@ pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: 
         .chain(new_by_prefix.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|prefix| current_by_prefix.get(prefix) != new_by_prefix.get(prefix))
+        .filter(|prefix| {
+            let current = current_by_prefix
+                .get(*prefix)
+                .and_then(|range| range.tcp_ao.as_ref());
+            let new = new_by_prefix
+                .get(*prefix)
+                .and_then(|range| range.tcp_ao.as_ref());
+            current != new
+        })
         .count();
 
     let current_prefixes: Vec<_> = current_protected
@@ -6505,6 +6535,23 @@ pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: 
         let Some(prefix) = effective_prefix_str(&range.prefix) else {
             return true;
         };
+        if range.tcp_ao.is_none() {
+            // A keyring removal on an existing protected prefix is held too:
+            // pin the keyring back but keep every co-edited range field.
+            if let Some((index, startup_range)) =
+                current_protected
+                    .iter()
+                    .enumerate()
+                    .find(|(index, startup_range)| {
+                        !restored[*index]
+                            && effective_prefix_str(&startup_range.prefix) == Some(prefix)
+                    })
+            {
+                range.tcp_ao.clone_from(&startup_range.tcp_ao);
+                restored[index] = true;
+                return true;
+            }
+        }
         if range.tcp_ao.is_some() {
             if let Some((index, startup_range)) =
                 current_protected

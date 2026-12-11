@@ -2625,8 +2625,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              snapshot. Restart rustbgpd to add, remove, move, edit, or reorder \
              dynamic TCP-AO keys; only deprecated, unselected keys can be deleted live, \
              and add/select/delete cannot be combined. Only tcp_ao stays at the live \
-             value; every other co-edited range field (description, limits, bfd, ...) \
-             still applies on this reload."
+             value; every other co-edited range field (description, peer group, remote \
+             ASN, bfd, ...) still applies on this reload."
         );
     }
 
