@@ -952,10 +952,15 @@ impl PeerManager {
                 )
                 .await;
             }
+            // A dynamic member is excluded: its takeover would have to carry
+            // the old session's retention into a `retained_dynamic` record,
+            // or a reconnect that then fails deletes the member and its
+            // stale routes before their restart time.
             SessionState::Established
                 if current_state
                     .as_ref()
-                    .is_some_and(graceful_restart_negotiated) =>
+                    .is_some_and(graceful_restart_negotiated)
+                    && !self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic) =>
             {
                 // RFC 4724 §4.2: a restarting peer may reconnect before this
                 // side sees the old connection fail. The candidate reads the

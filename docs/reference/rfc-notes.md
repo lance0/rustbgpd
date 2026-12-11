@@ -1347,16 +1347,20 @@ connection, so the RIB marks the routes stale under the old session's restart
 time, and the candidate becomes the session. The Restart State bit is not
 required: neither §4.2 nor §5 tests it. An OPEN without the capability is an
 ordinary collision with an Established session and is closed with Cease 6/7.
-This is narrower than the RFC and than
-[`bgp_accept` in FRR](https://github.com/FRRouting/frr/blob/master/bgpd/bgp_network.c),
-which close the old session on the TCP connection alone; waiting for a valid
-OPEN keeps a stray connection from ending a healthy session. A candidate
-accepted before the session reached Established keeps the RFC 4271 §6.8 rule
-even if its OPEN arrives later, as in FRR's `bgp_collision_detect`. If the new
-connection then fails, the routes stay stale until the restart timer or a
-later session's End-of-RIB, as for any graceful restart. While the old
-session's input waits for RIB admission, the close is refused and the new
-connection is dropped; the peer retries.
+This is narrower than the RFC and than FRR
+([`bgp_accept`](https://github.com/FRRouting/frr/blob/master/bgpd/bgp_network.c)),
+BIRD (`bgp_incoming_connection`) and OpenBGPD (`session_accept`), which close
+the old session on the TCP connection alone; waiting for a valid OPEN keeps a
+stray connection from ending a healthy session. A candidate accepted before
+the session reached Established keeps the RFC 4271 §6.8 rule even if its OPEN
+arrives later, as in FRR's `bgp_collision_detect`. If the new connection then
+fails, the routes stay stale until the restart timer or a later session's
+End-of-RIB, as for any graceful restart. While the old session's input waits
+for RIB admission, or while it is inside owned output work past the command
+deadline, the close is refused and the new connection is closed with Cease
+6/7; the peer retries. A `[[dynamic_neighbors]]` member keeps the plain
+§6.8 behavior: its reconnect is closed at accept, before its OPEN, and the
+old session ends on its own.
 
 **Family handling:** ALL families from the peer's GR capability are retained
 as stale (not just those with `forwarding_preserved=true`). The

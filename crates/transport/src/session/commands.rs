@@ -2378,6 +2378,10 @@ impl PeerSession {
                 // transport failure retains the routes, as a lost
                 // connection would.
                 info!(peer = %self.peer_label, "peer reconnected while Established; closing the old connection as a graceful-restart transport failure");
+                // Decided: reply before the awaited close, so a caller whose
+                // deadline passes during it still learns this session is
+                // ending. The caller joins the task before the handover.
+                let _ = reply.send(Ok(true));
                 self.stop_requested = true;
                 self.reconnect_timer = None;
                 self.fail_connection_locally(
@@ -2387,7 +2391,6 @@ impl PeerSession {
                 .await;
                 self.close_tcp();
                 self.timers.stop_all();
-                let _ = reply.send(Ok(true));
                 ControlFlow::Break(())
             }
         }

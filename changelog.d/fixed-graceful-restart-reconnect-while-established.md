@@ -9,5 +9,6 @@
   restart without closing their TCP connection (a fast reboot, a VM restart,
   or a lost RST), especially with TCP-AO, where the old session previously
   lasted until its hold time expired. Other reconnects to an Established
-  session are still refused. See
+  session, including any from a `[[dynamic_neighbors]]` member, are still
+  refused. See
   [RFC implementation notes](../docs/reference/rfc-notes.md#42--procedures-for-the-receiving-speaker).
