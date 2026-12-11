@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use crate::import_roster::ImportRosterReader;
@@ -312,7 +313,7 @@ impl WatchEventsFilter {
             || self.event_types.iter().any(|event_type| {
                 matches!(
                     proto::BgpEventType::try_from(*event_type),
-                    Ok(proto::BgpEventType::PolicyChanged)
+                    Ok(proto::BgpEventType::PolicyChanged | proto::BgpEventType::StreamLagged)
                 )
             })
     }
@@ -393,6 +394,8 @@ pub(super) struct EvpnEventHistoryFilter {
     pub(super) route_type: Option<u8>,
     pub(super) rd: Option<RouteDistinguisher>,
     pub(super) limit: usize,
+    pub(super) before_seq: Option<u64>,
+    pub(super) query_identity: String,
 }
 
 pub(super) fn route_event_type_to_bgp_event_type(
@@ -765,7 +768,7 @@ fn live_event_type_mask(event_type: proto::BgpEventType) -> u8 {
         proto::BgpEventType::BfdSessionUp
         | proto::BgpEventType::BfdSessionDown
         | proto::BgpEventType::BfdSessionStateChanged => 32,
-        proto::BgpEventType::StreamLagged => 1 | 2 | 8 | 16 | 32,
+        proto::BgpEventType::StreamLagged => 1 | 2 | 4 | 8 | 16 | 32,
     }
 }
 
@@ -797,19 +800,136 @@ pub(super) fn parse_list_policy_events_filter(
     })
 }
 
+pub(super) fn encode_evpn_events_page_token(before_seq: u64, query_identity: &str) -> String {
+    crate::rib_service::sign_page_token(&format!("evpn-events:v1:{before_seq:x}:{query_identity}"))
+}
+
+fn evpn_events_query_identity(
+    peer: Option<&PeerKey>,
+    event_types: &BTreeSet<RouteEventType>,
+    route_type: Option<u8>,
+    rd: Option<RouteDistinguisher>,
+) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut bytes = Vec::new();
+    bytes.push(1); // identity encoding version
+    match peer {
+        None => bytes.push(0),
+        Some(key) => {
+            match key.address {
+                IpAddr::V4(v4) => {
+                    bytes.push(4);
+                    bytes.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    bytes.push(6);
+                    bytes.extend_from_slice(&v6.octets());
+                }
+            }
+            match &key.interface {
+                None => bytes.push(0),
+                Some(iface) => {
+                    bytes.push(1);
+                    bytes.extend_from_slice(
+                        &u64::try_from(iface.len())
+                            .expect("interface name length fits in u64")
+                            .to_be_bytes(),
+                    );
+                    bytes.extend_from_slice(iface.as_bytes());
+                }
+            }
+        }
+    }
+    bytes.extend_from_slice(
+        &u64::try_from(event_types.len())
+            .expect("EVPN event-type filter count fits in u64")
+            .to_be_bytes(),
+    );
+    for event_type in event_types {
+        let tag = match event_type {
+            RouteEventType::Added => 1u8,
+            RouteEventType::Withdrawn => 2u8,
+            RouteEventType::BestChanged => 3u8,
+            RouteEventType::PolicyFiltered => 4u8,
+        };
+        bytes.push(tag);
+    }
+    match route_type {
+        None => bytes.push(0),
+        Some(rt) => {
+            bytes.push(1);
+            bytes.push(rt);
+        }
+    }
+    match rd {
+        None => bytes.push(0),
+        Some(rd) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&rd.octets());
+        }
+    }
+
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn decode_evpn_events_page_token(token: &str, expected_identity: &str) -> Result<u64, Status> {
+    let payload = crate::rib_service::verified_page_token_payload(token)
+        .ok_or_else(|| Status::invalid_argument("invalid page_token"))?;
+    let mut parts = payload.split(':');
+    let (Some("evpn-events"), Some("v1"), Some(seq_hex), Some(identity), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(Status::invalid_argument("invalid page_token"));
+    };
+    let seq = u64::from_str_radix(seq_hex, 16)
+        .ok()
+        .filter(|seq| *seq > 0)
+        .ok_or_else(|| Status::invalid_argument("invalid page_token"))?;
+    if identity != expected_identity {
+        return Err(Status::invalid_argument(
+            "page_token belongs to different EVPN event filters",
+        ));
+    }
+    Ok(seq)
+}
+
 pub(super) fn parse_list_evpn_events_filter(
     req: &proto::ListEvpnEventsRequest,
 ) -> Result<EvpnEventHistoryFilter, Status> {
     let event_types = parse_evpn_event_type_filter(&req.event_types)?;
     let peer =
         crate::peer_selector::parse_neighbor("neighbor_address", &req.neighbor_address, "", None)?;
+    let route_type = parse_evpn_route_type_filter(req.route_type_filter)?;
+    let rd = crate::route_distinguisher::parse_family_rd(&req.rd_filter)?;
+    let query_identity = evpn_events_query_identity(peer.as_ref(), &event_types, route_type, rd);
+    let before_seq = if req.page_token.is_empty() {
+        None
+    } else {
+        Some(decode_evpn_events_page_token(
+            &req.page_token,
+            &query_identity,
+        )?)
+    };
 
     Ok(EvpnEventHistoryFilter {
         peer,
         event_types,
-        route_type: parse_evpn_route_type_filter(req.route_type_filter)?,
-        rd: crate::route_distinguisher::parse_family_rd(&req.rd_filter)?,
+        route_type,
+        rd,
         limit: req.limit as usize,
+        before_seq,
+        query_identity,
     })
 }
 
@@ -977,7 +1097,7 @@ mod compatibility_tests {
                 30..=33 => 8,
                 40..=42 => 16,
                 50..=52 => 32,
-                100 => 1 | 2 | 8 | 16 | 32,
+                100 => 1 | 2 | 4 | 8 | 16 | 32,
                 0 | 23 => 0,
                 _ => unreachable!("known enum value covered"),
             };

@@ -347,5 +347,89 @@ class ExportPairsScenarioTests(unittest.TestCase):
                     self.assertFalse(out.exists())
 
 
+class QuietProbeScenarioTests(unittest.TestCase):
+    def generate(self, directory: Path, env: dict[str, str] | None = None,
+                 changed_peers: int | None = None):
+        clean = {key: value for key, value in os.environ.items()
+                 if not key.startswith(("GEN_", "RELOADSTALL_"))}
+        args = [sys.executable, str(GENERATOR), "8", str(directory), "1790"]
+        if changed_peers is not None:
+            args.append(str(changed_peers))
+        return subprocess.run(args, env={**clean, **(env or {})},
+                              capture_output=True, text=True, check=False)
+
+    def test_quiet_probe_adds_an_isolated_third_session(self):
+        with tempfile.TemporaryDirectory(prefix="quiet-gen-", dir="/tmp") as tmp:
+            off, on = Path(tmp) / "off", Path(tmp) / "on"
+            for out, env in ((off, {"GEN_UPDATE_WAIT": "0"}),
+                             (on, {"GEN_UPDATE_WAIT": "1", "GEN_QUIET_PROBE": "1"})):
+                result = self.generate(out, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(tomllib.loads((off / "config.toml").read_text())["neighbors"]), 8)
+            neighbors = tomllib.loads((on / "config.toml").read_text())["neighbors"]
+            self.assertEqual([n["address"] for n in neighbors[8:]],
+                             ["127.1.0.9", "127.1.0.10", "127.1.0.11"])
+            self.assertEqual([(n.get("import_policy_chain"), n.get("export_policy_chain"))
+                              for n in neighbors[8:]],
+                             [(["probe-only"], ["probe-none"]),
+                              (["probe-none"], ["probe-forward"]),
+                              (["quiet-only"], ["probe-none"])])
+            baseline = (off / "gen-a.rpol").read_text()
+            policy = (on / "gen-a.rpol").read_text()
+            self.assertTrue(policy.startswith(baseline))
+            probe = policy[len(baseline):]
+            self.assertIn("policy quiet-only", probe)
+            self.assertIn("term quiet { if route.prefix == 198.18.1.0/24 { accept } }", probe)
+            self.assertIn("policy probe-forward", probe)
+            self.assertNotIn("add community", probe)
+            self.assertNotIn("prefix-set", probe)
+            self.assertIn("quiet_probe(source=127.1.0.11, witness=127.1.0.10)", result.stdout)
+
+    def test_quiet_probe_defaults_from_the_runtime_knob_and_gen_wins(self):
+        with tempfile.TemporaryDirectory(prefix="quiet-gen-", dir="/tmp") as tmp:
+            out = Path(tmp) / "default"
+            result = self.generate(out, {"RELOADSTALL_QUIET_PROBE": "1",
+                                         "RELOADSTALL_UPDATE_WAIT": "1"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(tomllib.loads(
+                (out / "config.toml").read_text())["neighbors"]), 11)
+            explicit = Path(tmp) / "explicit"
+            result = self.generate(explicit, {"RELOADSTALL_QUIET_PROBE": "1",
+                                              "RELOADSTALL_UPDATE_WAIT": "1",
+                                              "GEN_QUIET_PROBE": "0"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(tomllib.loads(
+                (explicit / "config.toml").read_text())["neighbors"]), 10)
+
+    def test_quiet_probe_absent_or_zero_is_byte_identical(self):
+        with tempfile.TemporaryDirectory(prefix="quiet-gen-", dir="/tmp") as tmp:
+            for index, (left, right) in enumerate([
+                ({}, {"GEN_QUIET_PROBE": "0"}),
+                ({"GEN_UPDATE_WAIT": "1"},
+                 {"GEN_UPDATE_WAIT": "1", "GEN_QUIET_PROBE": "0"}),
+            ]):
+                outputs = []
+                out = Path(tmp) / str(index)
+                for env in (left, right):
+                    result = self.generate(out, env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    outputs.append({path.name: path.read_bytes() for path in out.iterdir()})
+                self.assertEqual(outputs[0], outputs[1])
+
+    def test_quiet_probe_rejects_invalid_and_policy_free_shapes(self):
+        cases = [{"GEN_QUIET_PROBE": "yes"}, {"GEN_QUIET_PROBE": "2"},
+                 {"GEN_QUIET_PROBE": "1", "GEN_UPDATE_WAIT": "0"},
+                 {"GEN_QUIET_PROBE": "1", "GEN_UPDATE_WAIT": "1",
+                  "GEN_IBGP_RR_ASN": "64512"}]
+        with tempfile.TemporaryDirectory(prefix="quiet-gen-", dir="/tmp") as tmp:
+            for index, env in enumerate(cases):
+                with self.subTest(env=env):
+                    out = Path(tmp) / str(index)
+                    result = self.generate(out, env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("GEN_QUIET_PROBE", result.stderr)
+                    self.assertFalse(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

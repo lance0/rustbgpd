@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use rustbgpd_telemetry::BgpMetrics;
-use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tokio_stream::StreamExt;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 use crate::gnmi;
 use crate::gnmi_dialout_proto::gnmi_dialout_client::GnmiDialoutClient;
 pub use crate::gnmi_service::GnmiService;
-use crate::gnmi_service::validate_stream_subscription_list;
+use crate::gnmi_service::{SubscribeQueueProbe, validate_stream_subscription_list};
 
 /// How long a single connection attempt may sit in TCP/TLS/HTTP-2
 /// establishment before it counts as failed and enters backoff.
@@ -449,19 +449,11 @@ fn session_restarts_backoff(outcome: &Result<(), SessionError>) -> bool {
     )
 }
 
-fn subscription_queue_depth(
-    probe: &tokio::sync::mpsc::WeakSender<Result<gnmi::SubscribeResponse, tonic::Status>>,
-) -> usize {
-    probe.upgrade().map_or(0, |sender| {
-        sender.max_capacity().saturating_sub(sender.capacity())
-    })
+fn subscription_queue_depth(probe: &SubscribeQueueProbe) -> usize {
+    probe.queued_items()
 }
 
-fn refresh_queue_depth(
-    metrics: &BgpMetrics,
-    target: &str,
-    probe: &tokio::sync::mpsc::WeakSender<Result<gnmi::SubscribeResponse, tonic::Status>>,
-) {
+fn refresh_queue_depth(metrics: &BgpMetrics, target: &str, probe: &SubscribeQueueProbe) {
     metrics.set_gnmi_dialout_queue_depth(target, subscription_queue_depth(probe));
 }
 
@@ -526,7 +518,7 @@ async fn publish_session(
     let published = Arc::new(AtomicBool::new(false));
     let failure = Arc::new(Mutex::new(None::<tonic::Status>));
     let (published_flag, failure_slot) = (Arc::clone(&published), Arc::clone(&failure));
-    let outbound = ReceiverStream::new(subscription.responses).map_while(move |item| match item {
+    let outbound = subscription.responses.map_while(move |item| match item {
         Ok(response) => {
             #[cfg(test)]
             let _writes_done = outbound_poll_gate(&publish_series.target);
@@ -1354,7 +1346,7 @@ mod tests {
     async fn queue_probe_tracks_bounded_subscription_backlog() {
         let metrics = BgpMetrics::new();
         metrics.set_gnmi_dialout_connected("collector-queue", false);
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = crate::gnmi_service::subscribe_channel(2);
         let probe = tx.downgrade();
 
         refresh_queue_depth(&metrics, "collector-queue", &probe);
@@ -1591,5 +1583,118 @@ mod tests {
         wait_for_gauge(&metrics, "collector-late", 1).await;
         server.abort();
         manager.apply(&[]);
+    }
+
+    #[tokio::test]
+    async fn dialout_prefers_pq_hybrid_while_keeping_classical_and_tls12_compat() {
+        use std::sync::Arc;
+
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::{
+            HandshakeKind, NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion,
+        };
+
+        const TLS13: &[&SupportedProtocolVersion] = &[&tokio_rustls::rustls::version::TLS13];
+        const TLS12: &[&SupportedProtocolVersion] = &[&tokio_rustls::rustls::version::TLS12];
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        leaf_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let ca_file = dir.path().join("ca.pem");
+        std::fs::write(&ca_file, ca_cert.pem()).unwrap();
+
+        let connect_to =
+            |provider: Arc<CryptoProvider>,
+             versions: &'static [&'static SupportedProtocolVersion]| {
+                let ca_file = ca_file.clone();
+                let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+                let key_der =
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+                async move {
+                    let mut server_config = ServerConfig::builder_with_provider(provider)
+                        .with_protocol_versions(versions)
+                        .unwrap()
+                        .with_no_client_auth()
+                        .with_single_cert(vec![cert_der], key_der)
+                        .unwrap();
+                    server_config.alpn_protocols = vec![b"h2".to_vec()];
+                    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (info_tx, info_rx) = tokio::sync::oneshot::channel();
+                    let server = tokio::spawn(async move {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        let tls = acceptor.accept(tcp).await.unwrap();
+                        let session = tls.get_ref().1;
+                        let _ = info_tx.send((
+                            session.protocol_version(),
+                            session
+                                .negotiated_key_exchange_group()
+                                .map(SupportedKxGroup::name),
+                            session.handshake_kind(),
+                        ));
+                        let stream = crate::connect_info::RustbgpdTcpStream::from_tls(tls);
+                        let _ = tonic::transport::Server::builder()
+                            .add_service(GnmiDialoutServer::new(StubCollector {
+                                received: mpsc::channel(1).0,
+                            }))
+                            .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(
+                                stream,
+                            )))
+                            .await;
+                    });
+
+                    let mut target = test_target("tls-collector", addr);
+                    target.endpoint = endpoint_uri(&addr.to_string(), true);
+                    target.tls = Some(DialoutTls {
+                        ca_file,
+                        cert_file: None,
+                        key_file: None,
+                        server_name: Some("localhost".into()),
+                    });
+                    let mut warnings = Vec::new();
+                    let _channel = connect(&target, &mut warnings)
+                        .await
+                        .expect("gNMI dial-out TLS connect should succeed");
+                    let negotiated = info_rx.await.unwrap();
+                    server.abort();
+                    negotiated
+                }
+            };
+
+        // 1. Against our PQ-hybrid listener policy: X25519MLKEM768 with no retry.
+        let (version, group, kind) = connect_to(rustbgpd_tls::provider(), TLS13).await;
+        assert_eq!(version, Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(kind, Some(HandshakeKind::Full));
+
+        // 2. Against a classical-only TLS 1.3 external collector (X25519 only).
+        let mut classical_provider = aws_lc_rs::default_provider();
+        classical_provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+        let (version, group, _kind) = connect_to(Arc::new(classical_provider), TLS13).await;
+        assert_eq!(version, Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(group, Some(NamedGroup::X25519));
+
+        // 3. Against a TLS 1.2-only external collector.
+        let mut tls12_provider = aws_lc_rs::default_provider();
+        tls12_provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+        let (version, _group, _kind) = connect_to(Arc::new(tls12_provider), TLS12).await;
+        assert_eq!(version, Some(ProtocolVersion::TLSv1_2));
     }
 }

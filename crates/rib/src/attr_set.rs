@@ -205,6 +205,15 @@ impl AttrSet {
     pub fn into_vec(this: Arc<Self>) -> Vec<PathAttribute> {
         Arc::try_unwrap(this).map_or_else(|shared| shared.attrs.clone(), |set| set.attrs)
     }
+
+    /// Extended communities carried by this attribute set, if any.
+    #[must_use]
+    pub fn extended_communities(&self) -> &[rustbgpd_wire::ExtendedCommunity] {
+        self.attrs
+            .iter()
+            .find_map(PathAttribute::extended_communities)
+            .unwrap_or(&[])
+    }
 }
 
 impl Deref for AttrSet {

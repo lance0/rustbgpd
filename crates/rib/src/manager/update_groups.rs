@@ -704,6 +704,18 @@ pub(in crate::manager) struct GroupRibOut {
     /// large communities used by RFC 7947 control. Such groups derive the
     /// control input from their staged route and keep `source_attrs` empty.
     source_control_passthrough: bool,
+    /// Captured pre-policy SOURCE attributes per staged VPN entry whose export
+    /// policy modified extended communities (RFC 4684 RT-Constrain gates on
+    /// received Route Targets, matching the per-peer path). Stored sparsely:
+    /// absent when `vpn_rt_passthrough` is true or when a row's staged
+    /// extended communities equal its received extended communities, sharing
+    /// the Loc-RIB `Arc<AttrSet>`.
+    vpn_source_attrs: ShardedMap<VpnRouteKey, Arc<AttrSet>>,
+    /// Group-uniform proof that `vpn_source_attrs` is unneeded: either the
+    /// group did not negotiate RT-Constrain (every member passes `filter = None`)
+    /// or its export policy preserves extended communities. Such groups leave
+    /// `vpn_source_attrs` empty and emit no source-RT-only deltas.
+    vpn_rt_passthrough: bool,
     /// Staged-entry count per source peer — O(1) per-member advertised
     /// count synthesis (`len − own`), one slot per staged family
     /// (v4-unicast, v6-unicast, vpnv4, vpnv6) for the BMP stat-17
@@ -947,6 +959,7 @@ impl GroupRibOut {
         release_hash_map(&mut self.evpn_policy_denied, checkpoint);
         self.source_attrs
             .release_with(checkpoint, |row, _| drop(row));
+        crate::adj_rib_out::release_sharded_map(&mut self.vpn_source_attrs, checkpoint);
         release_hash_map(&mut self.source_counts, checkpoint);
         release_hash_map(&mut self.visible_rejections, checkpoint);
         self.policy_filtered
@@ -1006,6 +1019,10 @@ impl GroupRibOut {
         let source_control_passthrough = export_chain
             .as_ref()
             .is_none_or(|chain| !chain.modifies_source_control_communities());
+        let vpn_rt_passthrough = !sendable.contains(&(Afi::Ipv4, Safi::RtConstrain))
+            || export_chain
+                .as_ref()
+                .is_none_or(|chain| !chain.modifies_extended_communities());
         let permit_policy_label = export_chain
             .as_ref()
             .filter(|chain| !chain.policies.is_empty())
@@ -1018,6 +1035,8 @@ impl GroupRibOut {
             evpn_policy_denied: FastMap::default(),
             source_attrs: PolicyRows::default(),
             source_control_passthrough,
+            vpn_source_attrs: ShardedMap::default(),
+            vpn_rt_passthrough,
             source_counts: AddrMap::default(),
             visible_rejections: AddrMap::default(),
             family_totals: [0; 4],
@@ -1331,9 +1350,24 @@ impl GroupRibOut {
         }
     }
 
+    /// Received (pre-policy) extended communities for a staged VPN route, used
+    /// by every RFC 4684 RT-Constrain reader on this group.
+    pub(in crate::manager) fn vpn_rt_ecs<'a>(
+        &'a self,
+        route: &'a VpnRibRoute,
+    ) -> &'a [rustbgpd_wire::ExtendedCommunity] {
+        if self.vpn_rt_passthrough {
+            return route.extended_communities();
+        }
+        self.vpn_source_attrs.get(&route.nlri.key()).map_or_else(
+            || route.extended_communities(),
+            |attrs| attrs.extended_communities(),
+        )
+    }
+
     /// Commit one staged VPN delta into the group table's VPN maps,
-    /// keeping the source counts and label residue in sync. The VPN
-    /// sibling of [`Self::apply_delta`]; `path_id` fixed at 0.
+    /// keeping the source counts, pre-policy RT attributes, and label residue
+    /// in sync. The VPN sibling of [`Self::apply_delta`]; `path_id` fixed at 0.
     fn apply_vpn_delta(&mut self, delta: &VpnGroupDelta) {
         let rib_key = VpnRibRouteKey {
             nlri_key: delta.key,
@@ -1351,9 +1385,22 @@ impl GroupRibOut {
                 "staged VPN Permit attribution must match the immutable chain default"
             );
             self.inc_source_slot(route.peer, slot);
+            if !self.vpn_rt_passthrough {
+                match &delta.new_source_attrs {
+                    Some(attrs) if attrs.extended_communities() != route.extended_communities() => {
+                        self.vpn_source_attrs.insert(delta.key, Arc::clone(attrs));
+                    }
+                    _ => {
+                        self.vpn_source_attrs.remove(&delta.key);
+                    }
+                }
+            }
             self.table.insert_vpn(route.clone());
         } else {
             self.table.remove_vpn(&rib_key);
+            if !self.vpn_rt_passthrough {
+                self.vpn_source_attrs.remove(&delta.key);
+            }
         }
     }
 
@@ -2248,7 +2295,7 @@ impl GroupRibOut {
         let mut counts = [0i64; 2];
         for route in self.table.iter_vpn() {
             checkpoint();
-            if route.peer != member && rt_passes(filter, route) {
+            if route.peer != member && rt_passes(filter, self.vpn_rt_ecs(route)) {
                 counts[Self::vpn_count_slot(&route.nlri.key()) - 2] += 1;
             }
         }
@@ -2442,7 +2489,7 @@ impl GroupRibOut {
         for route in self.table.iter_vpn().filter(|route| {
             checkpoint(false);
             route.peer != member
-                && rt_passes(filter, route)
+                && rt_passes(filter, self.vpn_rt_ecs(route))
                 && !rejected.contains(&ExactExportKey::Vpn(route.key()))
         }) {
             snapshot.insert(route.nlri.key(), route.clone());
@@ -2661,17 +2708,6 @@ fn assert_scoped_visit_bound(visits: usize, scope: usize, residue: usize) {
 
 pub(in crate::manager) use rustbgpd_telemetry::reason_labels::UpdateGroupRecoveryFallbackCause as RecoveryFallbackCause;
 
-impl From<admitted_recovery::FailureCause> for RecoveryFallbackCause {
-    fn from(cause: admitted_recovery::FailureCause) -> Self {
-        match cause {
-            admitted_recovery::FailureCause::PeerLimit => Self::PeerLimit,
-            admitted_recovery::FailureCause::DaemonLimit => Self::DaemonLimit,
-            admitted_recovery::FailureCause::AllocationFailure => Self::AllocationFailure,
-            admitted_recovery::FailureCause::MissingProof => Self::MissingProof,
-        }
-    }
-}
-
 impl RibManager {
     /// Expand named peers through their entry source and destination groups.
     /// Several movers in the same group must enumerate its members only once.
@@ -2797,7 +2833,7 @@ impl RibManager {
     ) {
         #[cfg(feature = "bench-internals")]
         super::bench_support::record_group_capture_refusal(error);
-        self.set_group_recovery_fallback(peer, RecoveryFallbackCause::from(error.cause));
+        self.set_group_recovery_fallback(peer, error.cause);
         warn!(%peer, limiting_peer = ?error.limiting_peer,
             cause = error.cause.as_str(), attempted_peer_bytes = error.attempted_peer_bytes,
             attempted_daemon_bytes = error.attempted_daemon_bytes,
@@ -3368,7 +3404,7 @@ impl RibManager {
                     projections.set(projections.get() + 1);
                     (group.stages_vpn()
                         && route.peer != peer
-                        && rt_passes(old_filter, route)
+                        && rt_passes(old_filter, group.vpn_rt_ecs(route))
                         && !rejected
                             .is_some_and(|keys| keys.contains(&ExactExportKey::Vpn(route.key()))))
                     .then(|| {
@@ -5131,7 +5167,7 @@ impl RibManager {
                 if route.peer == peer {
                     continue;
                 }
-                let rts = route.extended_communities();
+                let rts = group.vpn_rt_ecs(route);
                 let was_visible = old.matches_any_with_checkpoint(rts, &mut matching);
                 let visible = new.matches_any_with_checkpoint(rts, &mut matching);
                 if was_visible != visible
@@ -5921,7 +5957,9 @@ impl RibManager {
                 group
                     .table
                     .iter_vpn()
-                    .filter(|route| route.peer != peer && rt_passes(filter.as_ref(), route))
+                    .filter(|route| {
+                        route.peer != peer && rt_passes(filter.as_ref(), group.vpn_rt_ecs(route))
+                    })
                     .map(|route| (format!("{:?}", route.nlri.key()), route.peer))
                     .collect()
             }

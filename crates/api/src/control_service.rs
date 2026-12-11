@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{Request, Response, Status};
@@ -14,6 +15,12 @@ use rustbgpd_telemetry::BgpMetrics;
 
 /// MRT trigger channel type.
 pub type MrtTriggerTx = mpsc::Sender<oneshot::Sender<Result<PathBuf, String>>>;
+
+/// Server-side bound for an on-demand `TriggerMrtDump` RPC across both
+/// queueing into the MRT manager and awaiting dump completion. On expiry,
+/// dropping the oneshot receiver signals `MrtManager` to cancel an unfinished
+/// queued or in-flight dump (an already-published file stays committed).
+pub const MRT_DUMP_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Daemon lifecycle and observability service.
 ///
@@ -213,14 +220,17 @@ impl proto::control_service_server::ControlService for ControlService {
             .ok_or_else(|| Status::failed_precondition("MRT export is not configured"))?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        trigger_tx
-            .send(reply_tx)
-            .await
-            .map_err(|_| Status::unavailable("MRT manager unavailable"))?;
-
-        let result = reply_rx
-            .await
-            .map_err(|_| Status::internal("MRT manager dropped reply"))?;
+        let result = tokio::time::timeout(MRT_DUMP_TIMEOUT, async {
+            trigger_tx
+                .send(reply_tx)
+                .await
+                .map_err(|_| Status::unavailable("MRT manager unavailable"))?;
+            reply_rx
+                .await
+                .map_err(|_| Status::internal("MRT manager dropped reply"))
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("MRT dump timed out"))??;
 
         match result {
             Ok(path) => Ok(Response::new(proto::TriggerMrtDumpResponse {
@@ -432,6 +442,67 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
         assert_eq!(err.message(), "MRT manager unavailable");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trigger_mrt_dump_times_out_when_manager_stalls_reply() {
+        let (peer_tx, _peer_rx) = mpsc::channel(16);
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (mrt_tx, mut mrt_rx) = mpsc::channel(1);
+        let svc = ControlService::new(
+            AuthTier::OperatorOnly,
+            tokio::time::Instant::now(),
+            BgpMetrics::new(),
+            peer_tx,
+            rib_tx,
+            shutdown_tx,
+            Some(mrt_tx),
+        );
+
+        let manager = tokio::spawn(async move {
+            let mut reply_tx = mrt_rx.recv().await.expect("dump trigger received");
+            reply_tx.closed().await;
+            assert!(reply_tx.is_closed());
+        });
+
+        let start = tokio::time::Instant::now();
+        let err = svc
+            .trigger_mrt_dump(Request::new(proto::TriggerMrtDumpRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(err.message(), "MRT dump timed out");
+        assert_eq!(start.elapsed(), MRT_DUMP_TIMEOUT);
+        manager.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trigger_mrt_dump_times_out_when_trigger_queue_is_full() {
+        let (peer_tx, _peer_rx) = mpsc::channel(16);
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (mrt_tx, _mrt_rx) = mpsc::channel(1);
+        let (blocker_tx, _blocker_rx) = oneshot::channel();
+        mrt_tx.try_send(blocker_tx).unwrap();
+        let svc = ControlService::new(
+            AuthTier::OperatorOnly,
+            tokio::time::Instant::now(),
+            BgpMetrics::new(),
+            peer_tx,
+            rib_tx,
+            shutdown_tx,
+            Some(mrt_tx),
+        );
+
+        let start = tokio::time::Instant::now();
+        let err = svc
+            .trigger_mrt_dump(Request::new(proto::TriggerMrtDumpRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(err.message(), "MRT dump timed out");
+        assert_eq!(start.elapsed(), MRT_DUMP_TIMEOUT);
     }
 
     /// Paused clock: the readiness deadline advances only when the runtime is

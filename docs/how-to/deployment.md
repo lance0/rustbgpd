@@ -345,12 +345,19 @@ sudo systemctl enable --now rustbgpd
 The kernel-dataplane capability drop-in ships as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf`; copy it
 into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
-that program the kernel (see below). Config-mutating RPCs (`rbgp
-neighbor add`, gNMI `Set`) need `/etc/rustbgpd` writable by the
-service user; the packaged default (`0750 root:rustbgpd`, read-only
-for the daemon) supports the SIGHUP-reload workflow — `chown
-rustbgpd /etc/rustbgpd /etc/rustbgpd/config.toml` if you want runtime
-mutation.
+that program the kernel (see below). `/etc/rustbgpd` is packaged as
+`0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
+other write) because the commit-confirmed v3 journal requires a private
+daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
+it also lets config-mutating RPCs (`rbgp neighbor add`, `rbgp config
+apply --confirm`, gNMI `Set`) stage and atomically rename `config.toml`
+out of the box without manual `chown`. The packaged skeleton
+`/etc/rustbgpd/config.toml` starts as `0640 root:rustbgpd`
+(`config|noreplace`); once the daemon persists a mutation, the atomic
+rename replaces the inode with a `0600 rustbgpd:rustbgpd` file. For
+SIGHUP-only deployments that should keep `/etc/rustbgpd` read-only to
+the daemon across upgrades, add a systemd drop-in with
+`ReadOnlyPaths=/etc/rustbgpd`.
 
 Removing the package (`apt-get remove`/`purge`, `dnf remove`) stops and
 disables `rustbgpd` and every `rustbgpd@` instance before the binaries are
@@ -535,14 +542,20 @@ Notes on the sandbox:
   `CAP_NET_ADMIN`, so the unprivileged unit cannot program the kernel.
 - `ProtectSystem=strict` + explicit `ReadWritePaths` confines the
   daemon to `/var/lib/rustbgpd` (state) and `/etc/rustbgpd` (config).
-- `ExecStart` passes `--runtime-state-dir /var/lib/rustbgpd`; the daemon
-  refuses to start when that differs from the config's `runtime_state_dir`,
-  so change both together. `ExecStopPost=` runs
-  `rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd`
-  after every stop, crash or failed start: it raises CE-facing links that an
-  EVPN [core-isolation hold](../reference/configuration.md#evpn_core_isolation)
+- `ExecStart` passes `--runtime-state-dir /var/lib/rustbgpd` (and
+  `--runtime-state-dir /var/lib/rustbgpd/%i` in `rustbgpd@.service`); the
+  daemon refuses to start when that differs from the config's
+  `runtime_state_dir`, so change both together. `ExecStopPost=-` runs
+  `rustbgpd --release-core-isolation --runtime-state-dir ...` after every
+  stop, crash or failed start: it raises CE-facing links that an EVPN
+  [core-isolation hold](../reference/configuration.md#evpn_core_isolation)
   left down, needs `CAP_NET_ADMIN` only when there is something to release,
-  and exits 0 when there is nothing to release.
+  and exits 0 when there is nothing to release. The `-` prefix lets systemd
+  record a helper failure and its stderr in the journal without turning a
+  clean `rbgp shutdown` (exit 0) into a `Restart=on-failure` restart
+  (`RestartPreventExitStatus=` applies only to the main process); any
+  unreleased entries remain in the receipt for the next start or a manual
+  release run.
 - `ExecReload=kill -HUP` is the supported reload path. `systemctl reload`
   returns once the signal is sent; automation that needs the outcome runs
   `rbgp reload`, which sends the same signal, waits for the reload to settle
@@ -991,10 +1004,19 @@ without touching the running container:
 docker run --rm \
   --user=root \
   --cap-drop=ALL \
+  --cap-add=NET_RAW \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
   ghcr.io/lance0/rustbgpd:0.86.0 \
   rustbgpd --check --strict /etc/rustbgpd/config.toml
 ```
+
+`--cap-add=NET_RAW` matters when the config uses interface-only neighbor
+discovery: the preflight's `--check` probes a raw socket, and
+`--cap-drop=ALL` alone makes it exit 1 there — the same requirement the
+daemon's own container run carries for those neighbors (see
+[kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in)).
+Configs with only statically addressed neighbors can drop the flag from
+this preflight command.
 
 Only enable the service after that check succeeds:
 
@@ -1913,7 +1935,7 @@ short version for first deployment:
 | Session won't establish | `rbgp neighbor <addr>` + `journalctl -u rustbgpd -p warning` (or, from JSON logs, `journalctl -u rustbgpd -o cat \| jq -c 'select(.level=="WARN" or .level=="ERROR")'`) |
 | Routes received but not installed | `rbgp rib`, then `rbgp rib received <peer> --rejected`; for the statement-level trace, `rbgp policy explain --neighbor <peer> --prefix <CIDR> --direction import` (opt-in: needs `[policy.explain] enabled = true`) |
 | Reload didn't change behavior | `rbgp config last-reload` for pending restart-required fields and the outcome (`known_partial` lists unapplied identities), then `rbgp config diff /etc/rustbgpd/config.toml` for edits the running config does not hold, such as restart-required fields; cross-reference the [reload matrix](../reference/reload-matrix.md). `rustbgpd --diff` compares two files, so it reports no changes once the new file is installed |
-| FIB programming failures | `bgp_fib_kernel_failures_total` Prometheus counter + `journalctl -u rustbgpd -g 'failed to apply general FIB route op'` |
+| FIB programming failures | `bgp_fib_kernel_failures_total` + `journalctl -u rustbgpd -g 'failed to apply general FIB route op\|general FIB route outcome is unknown'`; an unknown outcome means the kernel may have applied the change |
 | FIB or BLACKHOLE planning stops before kernel access | `increase(bgp_dataplane_reconcile_planning_failures_total[10m]) > 0` + matching structured warning; status remains the last successful snapshot |
 | EVPN-specific issues | [`evpn-vtep-troubleshooting.md`](evpn-vtep-troubleshooting.md) |
 | Anything not above | [`OPERATIONS.md`](../reference/operations.md) "Debugging" section |

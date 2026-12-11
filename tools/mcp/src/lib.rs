@@ -1264,13 +1264,36 @@ impl RustbgpdMcp {
     ) -> Result<Json<ListRejectedResult>, ErrorData> {
         let mut client =
             proto::policy_service_client::PolicyServiceClient::new(self.upstream.clone());
-        let response = self
-            .read(
-                client.list_rejected_routes(proto::ListRejectedRoutesRequest {
-                    peer_address: params.peer_address,
-                }),
-            )
-            .await?;
+        let mut combined: Option<proto::ListRejectedRoutesResponse> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut page_token = String::new();
+        loop {
+            let page = self
+                .read(
+                    client.list_rejected_routes(proto::ListRejectedRoutesRequest {
+                        peer_address: params.peer_address.clone(),
+                        page_size: 1000,
+                        page_token,
+                    }),
+                )
+                .await?;
+            let next = page.next_page_token.clone();
+            if !next.is_empty() && !seen_tokens.insert(next.clone()) {
+                return Err(ErrorData::internal_error(
+                    "ListRejectedRoutes returned a repeated page token",
+                    None,
+                ));
+            }
+            match &mut combined {
+                None => combined = Some(page),
+                Some(acc) => merge_rejected_routes_page(acc, page),
+            }
+            if next.is_empty() {
+                break;
+            }
+            page_token = next;
+        }
+        let response = combined.unwrap_or_default();
 
         Ok(Json(list_rejected_result(response, params.limit)))
     }
@@ -1287,13 +1310,32 @@ impl RustbgpdMcp {
     ) -> Result<Json<ListPeersResult>, ErrorData> {
         let mut client =
             proto::neighbor_service_client::NeighborServiceClient::new(self.upstream.clone());
-        let response = self
-            .read(client.list_neighbors(proto::ListNeighborsRequest {}))
-            .await?;
+        let mut neighbors = Vec::new();
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut page_token = String::new();
+        loop {
+            let page = self
+                .read(client.list_neighbors(proto::ListNeighborsRequest {
+                    page_size: 1000,
+                    page_token,
+                }))
+                .await?;
+            let next = page.next_page_token.clone();
+            if !next.is_empty() && !seen_tokens.insert(next.clone()) {
+                return Err(ErrorData::internal_error(
+                    "ListNeighbors returned a repeated page token",
+                    None,
+                ));
+            }
+            neighbors.extend(page.neighbors);
+            if next.is_empty() {
+                break;
+            }
+            page_token = next;
+        }
 
         Ok(Json(ListPeersResult {
-            peers: response
-                .neighbors
+            peers: neighbors
                 .into_iter()
                 .map(|neighbor| {
                     let address = neighbor_address(&neighbor);
@@ -2066,6 +2108,21 @@ fn push_list<T: std::fmt::Display>(lines: &mut Vec<String>, label: &str, values:
     lines.push(format!("{label} = [{}]", rendered.join(", ")));
 }
 
+fn merge_rejected_routes_page(
+    acc: &mut proto::ListRejectedRoutesResponse,
+    page: proto::ListRejectedRoutesResponse,
+) {
+    acc.retention_enabled = page.retention_enabled;
+    acc.capacity = page.capacity;
+    acc.total_count = page.total_count;
+    acc.evictions_since_reset = match (acc.evictions_since_reset, page.evictions_since_reset) {
+        (Some(prev), Some(next)) => Some(prev.max(next)),
+        _ => None,
+    };
+    acc.routes.extend(page.routes);
+    acc.next_page_token.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2307,6 +2364,67 @@ mod tests {
             "operators hitting this need the tier and role named: {}",
             error.message
         );
+    }
+
+    #[test]
+    fn merge_rejected_routes_page_refreshes_evictions_and_metadata() {
+        let mut combined = proto::ListRejectedRoutesResponse {
+            retention_enabled: true,
+            capacity: 1024,
+            evictions_since_reset: Some(0),
+            total_count: 2,
+            routes: vec![proto::RejectedRoute {
+                prefix: "203.0.113.1".into(),
+                ..Default::default()
+            }],
+            next_page_token: "tok".into(),
+            ..Default::default()
+        };
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: Some(1),
+                total_count: 3,
+                routes: vec![proto::RejectedRoute {
+                    prefix: "203.0.113.2".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, Some(1));
+        assert_eq!(combined.capacity, 2048);
+        assert_eq!(combined.total_count, 3);
+        assert_eq!(combined.routes.len(), 2);
+        assert_eq!(combined.next_page_token, "");
+
+        // Session reset mid-walk keeps the observed eviction warning.
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: Some(0),
+                total_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, Some(1));
+
+        // Unknown eviction count on a later page keeps completeness unknown.
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: None,
+                total_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, None);
     }
 
     #[test]

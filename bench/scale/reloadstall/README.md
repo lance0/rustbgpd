@@ -666,15 +666,36 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   `flapN_down`, `flapN_rejoin`, `flapN_quiesce`, `reloadN`, `reloadN_quiesce`,
   `tripN`, `final_quiesce`), and fails if a recorded sample never arrives or
   a probe session fails.
+- `RELOADSTALL_QUIET_PROBE=1` adds a second source at stub index `n_peers + 2`.
+  It sends `198.18.1.0/24` to the same witness as the 20 ms train. It waits
+  for the witness to receive that UPDATE, then waits `RELOADSTALL_QUIET_GAP_MS`
+  before sending another. The default gap is 75 ms; integers from 50 to
+  100 ms are accepted. There is never more than one quiet UPDATE in flight.
+  Set `GEN_QUIET_PROBE=1` and `GEN_UPDATE_WAIT=1` when generating the scenario.
+  Each generator switch defaults to its matching `RELOADSTALL_` switch.
+  The daemon accepts only the source's own marker on each probe import chain.
+  Neither source receives fleet exports. The witness accepts both markers;
+  fleet members see both, with no new
+  export denial, named set or route-server control community.
+
+  The quiet source measures the wait of an unrelated UPDATE without building
+  its own backlog. A source with more than two small envelopes queued toward
+  the RIB waits for fleet ingest credit. The 20 ms train can reach that limit:
+  on the 700-peer, 400,400-route fixture its observed worst waits were about
+  250 ms during reload and 635 ms during bulk. Keep those waits for comparison;
+  they do not grade a quiet-probe run.
+
 - `RELOADSTALL_PACING_WINDOWS=1` runs a disjoint IPv4 route-server workload
   with two native full-change reloads. The first N−1 peers originate the
   complete table. The last peer opens a new session after the table has
-  converged and both independent probe sessions have received End-of-RIB.
-  On the enabled leg the witness also receives a marker before the join.
+  converged and all configured probe sessions have received End-of-RIB.
+  On the enabled leg the witness also receives a marker from each source before the join.
   Run the same generated scenario twice with `GEN_UPDATE_WAIT=1` and
   `RELOADSTALL_UPDATE_WAIT=1` or `0`. Keep the daemon, harness and workload
-  identical across the pair. Both legs establish the same pair. The off leg
-  sends only keepalives after session establishment. A typical matrix shape uses `N_PEERS=700`,
+  identical across the pair. For a quiet-probe comparison, keep
+  `RELOADSTALL_QUIET_PROBE=1` and the same gap on **both** legs; only
+  `RELOADSTALL_UPDATE_WAIT` changes. The off leg establishes the same sessions
+  and sends only keepalives. A typical matrix shape uses `N_PEERS=700`,
   `TOTAL_PREFIXES=400400` and `RELOADS=2`.
 
   Add `RELOADSTALL_PACING_DENY=1` on both legs to deny
@@ -766,8 +787,19 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   A positive fallback requires work attribution before qualification.
   The lifetime row also includes sends between named windows and during
   final settlement, from the start of the join through the train's final
-  decoded marker. Qualification requires each valid full-size window and
-  the lifetime maximum to be below 50 ms.
+  decoded marker. Without the quiet probe, qualification requires each valid
+  full-size window and the lifetime maximum to be below 50 ms.
+
+  With the quiet probe, `pacing_quiet_sample` records each direct witness
+  receipt. The grader reports the sample count and worst send-to-receipt wait
+  for each probe in each window. Only the quiet wait in each **reload** window
+  is graded for latency; the train and other windows are report-only.
+  A reload with no quiet send in its window is invalid. So is a quiet send
+  less than one configured gap or more than two gaps after the prior receipt.
+  Time spent waiting **for** that receipt is latency, not a missed send.
+  Use `--quiet-reload-ms` to set the inclusive maximum before scoring a run.
+  Its default of 75 ms is provisional, not a measured qualification result.
+  Coverage and export-path checks still apply.
 
 - `RELOADSTALL_CHANGED_ROW=S|X` runs one leg of the
   `one-changed-row-per-reply` campaign. **This report-only stress case isn't

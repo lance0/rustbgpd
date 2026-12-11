@@ -711,11 +711,7 @@ impl PeerSession {
         if self.read_half.take().is_some() {
             debug!(peer = %self.peer_label, "TCP connection closed");
         }
-        // An ordinary close starts the writer's flush budget here, unless a
-        // pre-close drain already started it.
-        if let Some(close_started) = self.writer_close_started.take() {
-            let _ = close_started.set(tokio::time::Instant::now());
-        }
+        self.start_writer_close();
         // Dropping these signals the writer task to exit. The
         // JoinHandle is intentionally not cleared here — the session's
         // writer-exit select arm needs it to observe the exit.
@@ -730,22 +726,24 @@ impl PeerSession {
         self.tcp_ao_selected_owner = None;
         self.tcp_ao_successor_pkt_good_baseline = None;
         self.tcp_ao_selection_observed = false;
+        self.clear_gtsm_open_ack_gate();
         self.clear_bmp_stream_repair();
         self.reset_slow_peer_state();
         self.evpn_discard_warned.fill(false);
         self.inbound_warning_updates.fill(0);
     }
 
-    /// Wait for the writer after a terminal `close_tcp`, so the session task
-    /// resolves only once the frames it enqueued, such as the shutdown Cease,
-    /// have been written or the writer has failed. Without this, the session
-    /// task returns while its detached writer still holds the NOTIFICATION,
-    /// and a process exit that follows it closes the socket first. The
-    /// caller's deadline bounds the wait: `PeerHandle::shutdown_timeout`
-    /// aborts the session task when it expires, and dropping the
-    /// [`super::writer::WriterJoin`] aborts the writer with it, so a backlog
-    /// flushed ahead of the Cease to a peer that has stopped reading cannot
-    /// outlive that deadline.
+    /// Wake a stalled write before dropping the channels. A pre-close drain
+    /// may have started this same budget; do not restart it on disconnect.
+    fn start_writer_close(&mut self) {
+        if let Some(close_started) = self.writer_close_started.take() {
+            close_started.start(tokio::time::Instant::now());
+        }
+    }
+
+    /// Join after `close_tcp` so the session cannot finish before its writer
+    /// releases the socket. The close budget bounds a stalled write; dropping
+    /// the session also aborts the [`super::writer::WriterJoin`].
     pub(super) async fn join_closed_writer(&mut self) {
         debug_assert!(
             self.writer_priority_tx.is_none() && self.writer_bulk_tx.is_none(),
@@ -773,18 +771,19 @@ impl PeerSession {
             task.abort();
         }
         self.read_half = None;
+        self.start_writer_close();
         self.writer_bulk_tx = None;
         self.writer_priority_tx = None;
         self.writer_refresh_pending = None;
         self.writer_keepalive_tx = None;
         self.writer_teardown_tx = None;
-        self.writer_close_started = None;
         self.read_buf.reset_storage();
         self.tcp_ao_info = None;
         self.tcp_ao_stream_was_accepted = false;
         self.tcp_ao_selected_owner = None;
         self.tcp_ao_successor_pkt_good_baseline = None;
         self.tcp_ao_selection_observed = false;
+        self.clear_gtsm_open_ack_gate();
         self.clear_bmp_stream_repair();
         self.reset_slow_peer_state();
         self.evpn_discard_warned.fill(false);

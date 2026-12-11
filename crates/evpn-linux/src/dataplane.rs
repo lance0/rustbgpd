@@ -26,7 +26,7 @@
 //! - ADR-0054 §3 (kernel observation surface)
 //! - ADR-0054 §6 (reconcile-on-event plus periodic full resync)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable};
@@ -35,7 +35,7 @@ use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservat
 use tokio::sync::mpsc;
 
 use crate::error::DataplaneError;
-use crate::snapshot::{InstanceProbes, KernelSnapshot};
+use crate::snapshot::{InstanceProbes, KernelFdbEntry, KernelSnapshot};
 
 /// Single dataplane operation the actor asks the implementation to
 /// apply.
@@ -558,6 +558,86 @@ pub enum DataplaneOp {
     },
 }
 
+/// One SELF-leg action chosen by [`plan_self_leg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfLegAction {
+    /// The post-condition already holds; no kernel write.
+    Done,
+    /// Create the missing SELF leg at this destination.
+    Create(IpAddr),
+    /// Replace the repaired SELF leg with this destination.
+    Replace(IpAddr),
+    /// Remove the repaired SELF leg carrying this destination.
+    Delete(IpAddr),
+}
+
+/// Shared guard for [`Dataplane::apply_remote_self`].
+///
+/// `observed` is the merged row at `(vni, vlan, mac)` from a fresh
+/// dump. A master-only row may be repaired only with `NTF_MASTER` and
+/// ownership-compatible evidence (`extern_learn`, no foreign stamp); a
+/// self leg may be retargeted or withdrawn only at the exact `expected`
+/// destination and with the repair-only shape. Everything else fails
+/// closed: a foreign row, an FDB-NHG self row, or a pair-managed self
+/// leg is not this path's to change.
+pub(crate) fn plan_self_leg(
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    observed: Option<&KernelFdbEntry>,
+    expected: Option<IpAddr>,
+    desired: Option<IpAddr>,
+) -> Result<SelfLegAction, DataplaneError> {
+    if expected.is_none() && desired.is_none() {
+        return Err(DataplaneError::InvalidArgument(format!(
+            "self-only FDB maintenance for {mac} in VNI {vni} needs an expected \
+             or a desired destination"
+        )));
+    }
+    let conflict = || DataplaneError::LocalMacConflict { vni, mac };
+    let Some(observed) = observed else {
+        return if desired.is_some() {
+            // The pair vanished: the normal diff installs it, not this path.
+            Err(DataplaneError::Other(format!(
+                "VXLAN self leg for {mac} in VNI {vni}: no bridge-master row; \
+                 retrying after the next dump"
+            )))
+        } else {
+            // Withdrawal is idempotent once the row is gone.
+            Ok(SelfLegAction::Done)
+        };
+    };
+    match (expected, desired) {
+        (None, None) => unreachable!("rejected before the observation"),
+        (None, Some(dst)) => match observed.dst {
+            Some(_) => Err(conflict()),
+            None if observed.nh_id.is_some()
+                || !observed.flags.master
+                || !observed.is_extern_learned() =>
+            {
+                Err(conflict())
+            }
+            None => Ok(SelfLegAction::Create(dst)),
+        },
+        (Some(expected), Some(dst)) => {
+            if observed.dst != Some(expected) || !observed.is_repaired_self() {
+                return Err(conflict());
+            }
+            Ok(if expected == dst {
+                SelfLegAction::Done
+            } else {
+                SelfLegAction::Replace(dst)
+            })
+        }
+        (Some(expected), None) => match observed.dst {
+            Some(found) if found == expected && observed.is_repaired_self() => {
+                Ok(SelfLegAction::Delete(expected))
+            }
+            Some(_) => Err(conflict()),
+            None => Ok(SelfLegAction::Done),
+        },
+    }
+}
+
 /// Kernel-side notifications the actor consumes through
 /// [`Dataplane::next_event`]. Phase 2 only emits a small subset; Phase 4
 /// extends with the full `RTNLGRP_LINK` / `RTNLGRP_NEIGH` event set.
@@ -572,6 +652,17 @@ pub enum KernelEvent {
     /// them through [`crate::Dataplane::next_event`] verbatim and the
     /// daemon will route them in Phase 5.
     LocalMacObservation(rustbgpd_evpn::LocalMacObservation),
+}
+
+/// Outcome of checking an adopted FDB row immediately before deletion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReapOutcome {
+    /// The matching row was removed.
+    Removed,
+    /// The adopted row no longer exists at that key.
+    Replaced,
+    /// Intent changed during revalidation; leave ownership for the next pass.
+    Deferred,
 }
 
 /// Trait the reconcile actor drives.
@@ -596,15 +687,24 @@ pub trait Dataplane: Send {
     /// lives with the rest of the reconcile-actor wiring (intent
     /// plumbing slice).
     ///
-    /// Default returns an empty map — implementations that don't
+    /// `Some` is one complete, all-or-nothing inventory: it carries a
+    /// verdict for every configured VRF (`NotReady{VrfDeviceMissing}`
+    /// when the device is genuinely absent), and is `Some(empty)` when
+    /// no IP-VRFs are configured. `None` means the link inventory
+    /// failed or was incomplete — the actor must not plan, withdraw,
+    /// reap or program L3 state from it, and must not reuse a
+    /// previously observed ifindex to do so. Same `Option` contract as
+    /// [`Self::dump_ip_vrf_routes`].
+    ///
+    /// Default returns `Some(empty)` — implementations that don't
     /// support Gate 9 (`InMemoryDataplane`, future non-Linux impls)
     /// silently no-op for IP-VRFs. The trait extension stays
     /// non-breaking because of this default.
     fn probe_ip_vrfs(
         &mut self,
         _ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = HashMap<IpVrfId, IpVrfStatus>> + Send {
-        async { HashMap::new() }
+    ) -> impl Future<Output = Option<HashMap<IpVrfId, IpVrfStatus>>> + Send {
+        async { Some(HashMap::new()) }
     }
 
     /// Dump every kernel route in each configured IP-VRF's
@@ -674,6 +774,42 @@ pub trait Dataplane: Send {
     fn apply(
         &mut self,
         op: &DataplaneOp,
+    ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
+
+    /// After the final read, check the adopted destination and `current` before
+    /// submitting the delete. `None` denotes a bridge-master-only leftover.
+    fn reap_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> impl Future<Output = Result<ReapOutcome, DataplaneError>> + Send;
+
+    /// Repair, retarget, or withdraw the VXLAN `NTF_SELF` leg of one
+    /// remote-MAC pair without writing, adopting, stamping, or deleting
+    /// the bridge-master leg.
+    ///
+    /// `expected` is the destination the caller last installed on the
+    /// self leg, `desired` the one it must have afterwards:
+    /// `(None, Some)` repairs a missing self leg over a master-only
+    /// row, `(Some, Some)` retargets it, and `(Some, None)` withdraws
+    /// exactly that leg. `(None, None)` is
+    /// [`DataplaneError::InvalidArgument`].
+    ///
+    /// Implementations program the leg as `NTF_SELF | NTF_EXT_LEARNED`
+    /// with `NUD_NOARP` and without `NUD_PERMANENT`, so later dumps keep
+    /// it distinguishable from a full-pair write (see
+    /// [`crate::snapshot::KernelFdbEntry::is_repaired_self`]).
+    /// `plan_self_leg` carries the guard both implementations use.
+    fn apply_remote_self(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        expected: Option<IpAddr>,
+        desired: Option<IpAddr>,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
 
     /// Wait for the next kernel event, or shutdown signal. Returning
@@ -808,6 +944,52 @@ pub trait NexthopOps: Send {
     ) -> impl Future<Output = Result<Vec<KernelNexthop>, DataplaneError>> + Send {
         async { Ok(Vec::new()) }
     }
+
+    /// Census the kernel-side FDB nexthop references used to gate
+    /// garbage collection of tagged nexthops.
+    ///
+    /// One batched call returns both halves of the live picture:
+    /// [`FdbNexthopReferences::fdb_ids`] is every direct `NDA_NH_ID`
+    /// observed on a fresh host-wide `AF_BRIDGE` dump, before
+    /// VNI/VLAN/MAC attribution, so rows on unassignable ports, rows
+    /// belonging to other VNIs, and L3VXLAN self rows all count.
+    /// [`FdbNexthopReferences::groups`] is every FDB nexthop group
+    /// currently in the kernel with its members. Foreign-owned and
+    /// non-rustbgpd-range IDs are included: an object another writer
+    /// still references must never be deleted just because our
+    /// allocator does not know about it.
+    ///
+    /// Both halves are always fetched: no FDB row naming a group does
+    /// not mean the group is gone. The caller protects every
+    /// `fdb_ids` entry, deletes the groups it decided to collect,
+    /// removes the groups whose delete the kernel acknowledged, and
+    /// only then may
+    /// delete members absent from every remaining group. That order
+    /// keeps a member alive when its group delete failed, while a
+    /// group nobody references stays collectible.
+    ///
+    /// Failure is all-or-nothing. A missing, interrupted, overrun,
+    /// truncated, unterminated, or timed-out dump returns `Err`; it
+    /// never yields a partial view. Callers must skip every deletion
+    /// for that pass.
+    fn fdb_nexthop_references(
+        &mut self,
+    ) -> impl Future<Output = Result<FdbNexthopReferences, DataplaneError>> + Send;
+}
+
+/// Kernel-side FDB nexthop references, for the garbage-collection gate.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FdbNexthopReferences {
+    /// Every `NDA_NH_ID` observed on a live `AF_BRIDGE` row, with no
+    /// VNI / VLAN / MAC attribution filter. Covers the VXLAN-self and
+    /// bridge-master legs, unknown ports, other VNIs, and L3VXLAN
+    /// self rows.
+    pub fdb_ids: BTreeSet<u32>,
+    /// Every FDB nexthop group currently in the kernel, mapped to its
+    /// member IDs, whether or not an FDB row still names it. The
+    /// caller drops groups it successfully deleted before using this
+    /// map to protect members.
+    pub groups: BTreeMap<u32, Vec<u32>>,
 }
 
 /// One nexthop entry surfaced by [`NexthopOps::dump_owned_nexthops`]

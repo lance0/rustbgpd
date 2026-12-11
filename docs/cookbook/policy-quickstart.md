@@ -264,6 +264,7 @@ by design.
 **A test passes but the live daemon disagrees.** Usually chain
 composition — another member of the effective chain rejected first —
 or a peer-context mismatch between the test's `peer` fixture and the
-real neighbor. `rbgp policy chain show --neighbor <addr>` prints the
-effective chain order; `rbgp policy test` with `--neighbor` reproduces
-the live evaluation against the real peer context.
+real neighbor. `rbgp policy chain show --neighbor <addr>` shows only named
+chains assigned directly to that neighbor. It does not show inline policy or
+fallback from a peer group or the global configuration. Use `rbgp policy test`
+with `--neighbor` to evaluate the candidate with the real peer context.

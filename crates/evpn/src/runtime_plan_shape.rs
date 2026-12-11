@@ -999,6 +999,23 @@ pub fn validate_single_ip_vrf_delete(
     Ok(deleted_name)
 }
 
+pub fn validate_ip_vrf_redefine_identity(
+    name: &str,
+    old: &crate::IpVrf,
+    new: &crate::IpVrf,
+) -> Result<(), SupportedPlanShapeError> {
+    if old.id != new.id
+        || old.vrf_device != new.vrf_device
+        || old.l3vxlan_device != new.l3vxlan_device
+        || old.table_id != new.table_id
+    {
+        return Err(SupportedPlanShapeError::unsupported(format!(
+            "ApplyEvpnRuntime IP-VRF redefine supports live route/policy/egress field changes (rd, route_targets, local_vtep_ip, router_mac) for {name:?}; changing the L3VNI, vrf_device, l3vxlan_device, or table_id is restart-required by design (kernel VRF identity lifecycle)"
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_single_ip_vrf_redefine(
     current: &crate::EvpnRuntimeModel,
     candidate: &crate::EvpnRuntimeCandidate,
@@ -1045,15 +1062,7 @@ pub fn validate_single_ip_vrf_redefine(
     // is an accepted live route/policy-field redefine (the Type 5 originator +
     // dataplane self-diff it cleanly), so it is intentionally absent from this
     // guard.
-    if old.id != new.id
-        || old.vrf_device != new.vrf_device
-        || old.l3vxlan_device != new.l3vxlan_device
-        || old.table_id != new.table_id
-    {
-        return Err(SupportedPlanShapeError::unsupported(format!(
-            "ApplyEvpnRuntime IP-VRF redefine supports live route/policy/egress field changes (rd, route_targets, local_vtep_ip, router_mac) for {name:?}; changing the L3VNI, vrf_device, l3vxlan_device, or table_id is restart-required by design (kernel VRF identity lifecycle)"
-        )));
-    }
+    validate_ip_vrf_redefine_identity(&name, old, new)?;
 
     let current_refs = current
         .ip_vrfs()

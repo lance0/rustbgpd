@@ -120,11 +120,12 @@ pub struct BfdStateChange {
     /// re-report** (an "ack") emitted on reconcile rather than a real state
     /// *transition*. The coupling treats an ack as release-only — it may
     /// release a withheld session when BFD now permits BGP but never tears BGP
-    /// down. This re-confirms a session's current state to `PeerManager` across
-    /// a coalesced disable→re-enable (where the session may stay Up with no new
-    /// transition), so the strict withhold can be released without ever
-    /// trusting a possibly-stale cached state — and without a deadlock when no
-    /// fresh edge is coming.
+    /// down. This re-confirms an unchanged session's current state to
+    /// `PeerManager` when no new transition will arrive (startup registration,
+    /// repeated enable, or session-task crash replacement), so a strict
+    /// withhold can be released without trusting cached state or deadlocking.
+    /// An actual disable→re-enable advances the revision and restarts BFD at
+    /// the new revision, so a strict peer waits for a fresh handshake.
     ///
     /// `Some(old)` is carried even when `old == state`: the remote flipping
     /// into or out of `AdminDown` is a coupling-relevant transition without a
@@ -1480,12 +1481,15 @@ mod linux {
 
             // Re-confirm each running session's current state to PeerManager as
             // an "ack" (previous=None), on the coupling channel only (not
-            // the operator broadcast). This is what lets the strict BGP coupling
-            // release a withhold across a coalesced disable→re-enable — where the
-            // session may stay Up with no fresh transition — without ever
-            // trusting a stale cached state, and without deadlocking. The
-            // consumer treats an ack as release-only, so re-confirming a Down
-            // (e.g. a freshly (re)started session) never tears BGP down.
+            // the operator broadcast). This lets strict BGP coupling release a
+            // withhold when an unchanged session stayed Up with no fresh
+            // transition (startup registration, repeated enable, or
+            // session-task crash replacement) without trusting cached state or
+            // deadlocking. An actual disable→re-enable advances the revision
+            // and restarts the session in Down, so strict waits for a fresh
+            // handshake. The consumer treats an ack as release-only, so
+            // re-confirming a Down (e.g. a freshly (re)started session) never
+            // tears BGP down.
             let acks: Vec<BfdStateChange> = self
                 .sessions
                 .values()

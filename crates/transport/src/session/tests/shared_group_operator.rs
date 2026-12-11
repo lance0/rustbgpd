@@ -76,7 +76,11 @@ fn read_command(kind: ReadKind, prefix: Ipv4Prefix) -> (PeerCommand, Reply) {
         ReadKind::Rejected => {
             let (reply, response) = oneshot::channel();
             (
-                PeerCommand::ListRejectedRoutes { reply },
+                PeerCommand::ListRejectedRoutes {
+                    after: None,
+                    page_size: None,
+                    reply,
+                },
                 Reply::Rejected(response),
             )
         }
@@ -162,7 +166,11 @@ async fn operator_reads_answer_at_owned_checkpoints() {
         let (reply, abandoned) = oneshot::channel();
         drop(abandoned);
         commands
-            .try_send(PeerCommand::ListRejectedRoutes { reply })
+            .try_send(PeerCommand::ListRejectedRoutes {
+                after: None,
+                page_size: None,
+                reply,
+            })
             .unwrap();
         let (command, mut read) = read_command(kind, prefix);
         commands.try_send(command).unwrap();

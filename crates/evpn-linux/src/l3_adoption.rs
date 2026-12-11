@@ -48,6 +48,15 @@ pub struct AdoptedL3Route {
     pub next_hops: Vec<IpAddr>,
 }
 
+/// One adopted neighbor on a managed L3VXLAN interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptedL3Neighbor {
+    /// Owning IP-VRF, inferred from the managed L3VXLAN ifindex.
+    pub vrf_id: IpVrfId,
+    /// Observed six-byte `NDA_LLADDR`, if present.
+    pub router_mac: Option<MacAddress>,
+}
+
 /// One adopted crash-leftover L3VXLAN FDB row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdoptedL3VxlanFdb {
@@ -61,7 +70,10 @@ pub struct AdoptedL3VxlanFdb {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptedL3VxlanFdbTarget {
     /// Legacy scalar row (`NDA_DST`) pointing at one remote VTEP.
-    SingleDst,
+    SingleDst {
+        /// Observed remote VTEP, or `None` for an absent or unreadable `NDA_DST`.
+        dst: Option<IpAddr>,
+    },
     /// All-active row (`NDA_NH_ID`) pointing at an L3 FDB nexthop
     /// group.
     NexthopGroup {
@@ -75,15 +87,18 @@ pub enum AdoptedL3VxlanFdbTarget {
 ///
 /// Keys mirror the [`crate::l3_diff::L3OwnedState`] shape so the
 /// reconcile actor can subtract already-owned rows with plain map
-/// lookups. Values carry whichever identity the matching remove op
-/// needs (for neighbors / FDB rows that is just the owning `vrf_id`
-/// accounting tag — the kernel delete keys on the map key itself).
+/// lookups. Values record the observed forwarding state alongside
+/// the identity needed for removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L3AdoptionDump {
+    /// `(table_id, L3VXLAN ifindex)` for each IP-VRF whose configured
+    /// topology was ready in this dump's link inventory. A missing scope
+    /// cannot establish that its route or neighbor was absent.
+    pub verified_scopes: BTreeMap<IpVrfId, (u32, u32)>,
     /// `(vrf_id, prefix)` → everything `RemoveRemoteIpRoute` needs.
     pub routes: BTreeMap<(IpVrfId, EvpnIpPrefixValue), AdoptedL3Route>,
-    /// `(l3vxlan_ifindex, next_hop)` → owning `vrf_id`.
-    pub neighbors: BTreeMap<(u32, IpAddr), IpVrfId>,
+    /// `(l3vxlan_ifindex, next_hop)` → observed neighbor.
+    pub neighbors: BTreeMap<(u32, IpAddr), AdoptedL3Neighbor>,
     /// `(l3vxlan_ifindex, router_mac)` → adopted FDB row identity.
     pub l3vxlan_fdb: BTreeMap<(u32, MacAddress), AdoptedL3VxlanFdb>,
     /// LAN-283 foreign-state visibility: `(vrf_id, prefix)` keys in a

@@ -268,7 +268,7 @@ fn replies(ctx: &Ctx, round: u32) -> Result<[u64; 7], String> {
 async fn reading(metrics: SocketAddr, peers: u32) -> Result<(Snapshot, u64), String> {
     let body = fetch_metrics(metrics, Instant::now() + METRICS_DEADLINE).await?;
     Ok((
-        parse_counters(&body, Some(peers))?,
+        parse_counters(&body, Some(peers + 2))?,
         session_transitions(&body)?,
     ))
 }

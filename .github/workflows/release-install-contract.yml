@@ -173,19 +173,24 @@ jobs:
               grep -qxF "$directive" "$unit"
             done
             template="$tree/lib/systemd/system/rustbgpd@.service"
-            grep -qxF 'ExecStart=/usr/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml' "$template"
+            grep -qxF 'ExecStart=/usr/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i /var/lib/rustbgpd/%i/activation/current/config.toml' "$template"
+            grep -qxF 'ExecStopPost=-/usr/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i' "$template"
             grep -qxF 'StateDirectory=rustbgpd/%i rustbgpd/%i/activation' "$template"
             grep -qxF 'ReadWritePaths=/var/lib/rustbgpd/%i' "$template"
           python3 - "$unit" "$template" <<'PY'
           import sys
           from pathlib import Path
-          from scripts.check_release_install_contract import check_systemd_template, systemd_assignments, systemd_status_is_70
+          from scripts.check_release_install_contract import check_systemd_core_isolation, check_systemd_template, systemd_assignments, systemd_status_is_70
 
-          for _, key, value in systemd_assignments(Path(sys.argv[1]).read_text()):
+          unit_text = Path(sys.argv[1]).read_text()
+          for _, key, value in systemd_assignments(unit_text):
               if key in {"SuccessExitStatus", "RestartPreventExitStatus"} and any(
                   systemd_status_is_70(token) for token in value.split()
               ):
                   raise SystemExit(f"exit 70/SOFTWARE must remain restartable: {sys.argv[1]}")
+          unit_errors = []
+          check_systemd_core_isolation(unit_errors, unit_text, packaged=True)
+          if unit_errors: raise SystemExit("; ".join(unit_errors))
           template_errors = []
           check_systemd_template(template_errors, Path(sys.argv[2]).read_text(), packaged=True)
           if template_errors: raise SystemExit("; ".join(template_errors))

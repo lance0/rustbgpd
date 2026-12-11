@@ -111,7 +111,7 @@ refused outbound commits, RFC 9687
 send-hold teardown, session event source loss, live event-stream
 lag/desynchronization, BMP feed loss and stream divergence, BMP
 control-event and Loc-RIB source drops, policy evaluation errors, BLACKHOLE
-discard install activity and admission limits, RPKI cache RTR session loss,
+discard install activity and admission limits, repeated general FIB planning failures, RPKI cache RTR session loss,
 End-of-Data readiness and retained-data near-expiry, stale MRT dumps, skipped
 systemd watchdog pings, a stalled RIB readiness verdict, inbound connections
 dropped by NOTIFICATION backoff, EVPN core-isolation hold and fault states, and

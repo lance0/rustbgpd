@@ -382,8 +382,8 @@ pub(super) fn read_counters(body: &str, family: &str) -> Result<Counters, String
     Ok(values)
 }
 
-// Ordered fleet, source, witness. The daemon exposes -1 for ungrouped peers.
-fn group_roster(body: &str, peers: u32) -> Result<Vec<i64>, String> {
+// Stub order: fleet, train source, witness, then the optional quiet source.
+fn group_roster(body: &str, sessions: u32) -> Result<Vec<i64>, String> {
     let mut groups = BTreeMap::new();
     for line in body
         .lines()
@@ -396,10 +396,10 @@ fn group_roster(body: &str, peers: u32) -> Result<Vec<i64>, String> {
             return Err(format!("unexpected or duplicate group gauge for {peer}"));
         }
     }
-    if groups.len() != peers as usize + 2 {
-        return Err("group gauges do not cover exactly the fleet and probe pair".into());
+    if groups.len() != sessions as usize {
+        return Err("group gauges do not cover exactly the fleet and probe sessions".into());
     }
-    (0..peers + 2)
+    (0..sessions)
         .map(|i| {
             groups
                 .get(&stub_addr(i))
@@ -478,6 +478,16 @@ struct Window {
     pid: i32,
 }
 
+fn roster_size(ctx: &Ctx) -> u32 {
+    ctx.n_peers
+        + 2
+        + u32::from(
+            ctx.wait_probe
+                .as_ref()
+                .is_some_and(|p| p.quiet_gap().is_some()),
+        )
+}
+
 impl Window {
     async fn open(
         ctx: &Ctx,
@@ -487,7 +497,7 @@ impl Window {
     ) -> Result<Self, String> {
         let reload =
             name.starts_with("reload_") && std::env::var_os("RELOADSTALL_DAEMON_LOG").is_some();
-        let before = counters(metrics, reload.then_some(ctx.n_peers)).await?;
+        let before = counters(metrics, reload.then(|| roster_size(ctx))).await?;
         update_wait::set_phase(ctx, name);
         Ok(Self {
             name,
@@ -906,7 +916,7 @@ pub(super) async fn run(
                     let turns = metric_value(&body,EOR_TURNS)?.checked_sub(w.before.eor_turns).ok_or("EoR counter decreased")?;
                     if turns > u64::from(n) {return Err(format!("{name}: unexpected EoR count {turns}"));}
                     if turns == u64::from(n) && reload_applied(w.before.sighup, reload_outcomes(&body)?)? {
-                        return w.before.groups.as_ref().map(|_|group_roster(&body,n)).transpose();
+                        return w.before.groups.as_ref().map(|_|group_roster(&body,roster_size(ctx))).transpose();
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1138,11 +1148,15 @@ mod tests {
             )
         };
         let complete = [row(1, 3), row(0, 3), row(2, -1), row(3, 0)].concat();
-        assert_eq!(group_roster(&complete, 2).unwrap(), [3, 3, -1, 0]);
-        assert!(group_roster(&complete.replace(&row(3, 0), ""), 2).is_err());
-        assert!(group_roster(&complete.replace(&row(3, 0), &row(4, 0)), 2).is_err());
-        assert!(group_roster(&complete.replace(&row(3, 0), &row(1, 0)), 2).is_err());
-        assert!(group_roster(&complete.replace("-1", "-2"), 2).is_err());
+        assert_eq!(group_roster(&complete, 4).unwrap(), [3, 3, -1, 0]);
+        assert!(group_roster(&complete, 5).is_err(), "missing quiet source");
+        let quiet = complete.clone() + &row(4, -1);
+        assert_eq!(group_roster(&quiet, 5).unwrap(), [3, 3, -1, 0, -1]);
+        assert!(group_roster(&quiet, 4).is_err(), "unexpected quiet source");
+        assert!(group_roster(&complete.replace(&row(3, 0), ""), 4).is_err());
+        assert!(group_roster(&complete.replace(&row(3, 0), &row(4, 0)), 4).is_err());
+        assert!(group_roster(&complete.replace(&row(3, 0), &row(1, 0)), 4).is_err());
+        assert!(group_roster(&complete.replace("-1", "-2"), 4).is_err());
     }
 
     #[test]

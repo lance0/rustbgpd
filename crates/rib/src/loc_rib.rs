@@ -1487,7 +1487,11 @@ impl LocRib {
 
     /// Iterate over all selected VPN routes.
     pub fn iter_vpn(&self) -> impl Iterator<Item = &VpnRibRoute> {
-        self.vpn_routes.values().map(|(route, _)| route)
+        self.vpn_routes.values().map(|(route, _)| {
+            #[cfg(test)]
+            crate::manager::grouped_move_work::count("vpn route iter visits", 1);
+            route
+        })
     }
 
     /// Return the number of selected VPN routes.

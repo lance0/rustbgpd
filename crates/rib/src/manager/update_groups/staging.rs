@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::PeerId;
 use crate::manager::{ReplacementReadinessContext, checkpoint_with_summary_reader, retire_vec};
 use crate::update::ExactExportKey;
@@ -1153,23 +1155,80 @@ impl RibManager {
                         .unwrap_or_default();
                     denials.push((*key, (source, label, rts)));
                 }
+                let rib_key = VpnRibRouteKey {
+                    nlri_key: *key,
+                    path_id: 0,
+                };
                 if announce.is_empty() && withdraw.is_empty() {
+                    if group.vpn_rt_passthrough {
+                        continue;
+                    }
+                    // Export policy can normalize extended communities so the
+                    // post-policy route compares equal even though the received
+                    // Route Targets changed. Borrow first so unchanged keys
+                    // allocate nothing, and emit a delta only when the source
+                    // extended communities differ so `vpn_source_attrs` updates
+                    // and RTC members whose membership flips receive the
+                    // announce or withdrawal.
+                    let Some(existing) = group.table.get_vpn(&rib_key) else {
+                        continue;
+                    };
+                    let old_source = group.vpn_source_attrs.get(key);
+                    let new_source = self.loc_rib.get_vpn(key).map(|best| &best.attributes);
+                    let old_ecs = old_source.map_or_else(
+                        || existing.extended_communities(),
+                        |attrs| attrs.extended_communities(),
+                    );
+                    let new_ecs = new_source.map_or_else(
+                        || existing.extended_communities(),
+                        |attrs| attrs.extended_communities(),
+                    );
+                    if old_ecs != new_ecs {
+                        let existing_owned = existing.clone();
+                        let new_src = new_source
+                            .filter(|attrs| {
+                                attrs.extended_communities()
+                                    != existing_owned.extended_communities()
+                            })
+                            .map(Arc::clone);
+                        out.deltas.push(VpnGroupDelta {
+                            key: *key,
+                            new: Some(existing_owned.clone()),
+                            new_source_attrs: new_src,
+                            old: Some(existing_owned),
+                            old_source_attrs: old_source.map(Arc::clone),
+                            post_policy_unchanged: true,
+                            policy_label: label,
+                        });
+                    }
                     continue;
                 }
-                // Prior staged entry, cloned before commit — one clone
-                // per delta, total (slice 2's Φ(old) input).
-                let old = group
-                    .table
-                    .get_vpn(&VpnRibRouteKey {
-                        nlri_key: *key,
-                        path_id: 0,
+                // Prior staged entry and pre-policy source attributes,
+                // captured before commit — one clone per delta, total
+                // (slice 2's Φ(old) / Φ(new) inputs).
+                let old = group.table.get_vpn(&rib_key).cloned();
+                let old_source_attrs = (!group.vpn_rt_passthrough)
+                    .then(|| group.vpn_source_attrs.get(key).cloned())
+                    .flatten();
+                let new_source_attrs = (!group.vpn_rt_passthrough)
+                    .then(|| {
+                        self.loc_rib
+                            .get_vpn(key)
+                            .map(|best| Arc::clone(&best.attributes))
                     })
-                    .cloned();
+                    .flatten();
                 for route in announce.drain(..) {
+                    let new_src = new_source_attrs.as_ref().and_then(|attrs| {
+                        (attrs.extended_communities() != route.extended_communities())
+                            .then(|| Arc::clone(attrs))
+                    });
                     out.deltas.push(VpnGroupDelta {
                         key: *key,
                         new: Some(route),
+                        new_source_attrs: new_src,
                         old: old.clone(),
+                        old_source_attrs: old_source_attrs.clone(),
+                        post_policy_unchanged: false,
                         policy_label: label.clone(),
                     });
                 }
@@ -1178,7 +1237,10 @@ impl RibManager {
                     out.deltas.push(VpnGroupDelta {
                         key: *key,
                         new: None,
+                        new_source_attrs: None,
                         old: old.clone(),
+                        old_source_attrs: old_source_attrs.clone(),
+                        post_policy_unchanged: false,
                         policy_label: None,
                     });
                 }

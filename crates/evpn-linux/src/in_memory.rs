@@ -23,14 +23,15 @@ use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
     parse_ownership_stamp,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
-    Dataplane, DataplaneOp, KernelEvent, KernelNexthop, KernelNexthopKind, NexthopOps,
+    Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
+    NexthopOps, SelfLegAction, plan_self_leg,
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
-    AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
+    AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -67,6 +68,7 @@ pub struct InMemoryDataplane {
 struct State {
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
+    snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
     /// per matching `apply` call; once the queue empties, applies
@@ -107,9 +109,13 @@ struct State {
     l3_vxlan_fdb: BTreeMap<(u32, MacAddress), InMemoryL3VxlanFdb>,
     /// Per-IP-VRF readiness verdicts returned by `probe_ip_vrfs`,
     /// staged by tests via [`InMemoryHandle::set_ip_vrf_status`].
-    /// VRFs without an entry are simply absent from the probe result
-    /// (the actor synthesizes `NotReady` for them).
+    /// VRFs without an entry are absent from the probe result; the
+    /// actor omits them from the report (readiness unknown) and treats
+    /// them as not-ready for planning.
     ip_vrf_statuses: HashMap<IpVrfId, IpVrfStatus>,
+    /// When set, `probe_ip_vrfs` models a failed kernel link
+    /// inventory by returning `None`.
+    ip_vrf_probe_unknown: bool,
     /// `vrf_id → l3vxlan_ifindex` "the device exists" map consulted
     /// by `dump_l3_adoption_candidates` — the fake's stand-in for the
     /// real impl's link-dump name resolution. Deliberately separate
@@ -125,6 +131,11 @@ struct State {
     /// Nexthop IDs whose next `del_nexthop` fails with a transient
     /// I/O error. Each entry is consumed by one call for that ID.
     del_nexthop_failures: Vec<u32>,
+    /// Pending lost replies for guarded SELF-leg writes. Each entry is
+    /// consumed by the next write that changes the kernel; `true`
+    /// applies it before reporting `Unconfirmed`, `false` leaves the
+    /// pre-write row in place.
+    self_lost_replies: VecDeque<bool>,
     /// Successful L3 `apply` calls in arrival order. The ADR-0079
     /// reap-order test asserts route → neighbor → FDB teardown
     /// sequencing, which no end-state map can capture.
@@ -207,6 +218,7 @@ struct InjectedFailure {
 enum ErrorTemplate {
     Io,
     Other(String),
+    LostReply { applied: bool },
     KernelTooOld,
 }
 
@@ -215,6 +227,7 @@ impl ErrorTemplate {
         match self {
             Self::Io => DataplaneError::Io(std::io::Error::other("injected I/O failure")),
             Self::Other(s) => DataplaneError::Other(s.clone()),
+            Self::LostReply { .. } => DataplaneError::Unconfirmed("injected lost reply".into()),
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
             },
@@ -238,6 +251,7 @@ impl InMemoryDataplane {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
                 snapshot_dump_failures: 0,
+                snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
@@ -247,9 +261,11 @@ impl InMemoryDataplane {
                 l3_neighbors: BTreeMap::new(),
                 l3_vxlan_fdb: BTreeMap::new(),
                 ip_vrf_statuses: HashMap::new(),
+                ip_vrf_probe_unknown: false,
                 l3vxlan_ifindexes: BTreeMap::new(),
                 l3_adoption_dump_failures: 0,
                 del_nexthop_failures: Vec::new(),
+                self_lost_replies: VecDeque::new(),
                 l3_op_log: Vec::new(),
             })),
             events_rx,
@@ -316,7 +332,12 @@ impl Dataplane for InMemoryDataplane {
         let failed = state.snapshot_dump_failures > 0;
         state.snapshot_dump_failures = state.snapshot_dump_failures.saturating_sub(1);
         let snap = state.kernel.clone();
+        let gate = state.snapshot_gate.take();
         async move {
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
             if failed {
                 Err(DataplaneError::Io(std::io::Error::other(
                     "injected snapshot dump failure",
@@ -335,24 +356,54 @@ impl Dataplane for InMemoryDataplane {
         async move { result }
     }
 
+    async fn reap_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<crate::ReapOutcome, DataplaneError> {
+        let snapshot = self.dump_snapshot().await?;
+        if !snapshot
+            .find_fdb_in_vlan(vni, mac, vlan)
+            .is_some_and(|row| row.matches_adopted(dst))
+        {
+            return Ok(crate::ReapOutcome::Replaced);
+        }
+        if !current() {
+            return Ok(crate::ReapOutcome::Deferred);
+        }
+        self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })?;
+        Ok(crate::ReapOutcome::Removed)
+    }
+
     fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = HashMap<IpVrfId, IpVrfStatus>> + Send {
+    ) -> impl Future<Output = Option<HashMap<IpVrfId, IpVrfStatus>>> + Send {
         // Return test-staged verdicts for configured VRFs only — a
         // status recorded for a VRF the intent no longer carries must
         // not leak into the probe result, matching the real impl's
-        // per-configured-VRF probe loop.
+        // per-configured-VRF probe loop. An injected inventory
+        // failure returns `None`, modeling a failed or incomplete
+        // kernel link dump.
         let state = self.state.lock().expect("poisoned");
-        let out: HashMap<IpVrfId, IpVrfStatus> = ip_vrfs
-            .iter()
-            .filter_map(|vrf| {
-                state
-                    .ip_vrf_statuses
-                    .get(&vrf.id)
-                    .map(|status| (vrf.id, status.clone()))
-            })
-            .collect();
+        let out: Option<HashMap<IpVrfId, IpVrfStatus>> = if state.ip_vrf_probe_unknown {
+            None
+        } else {
+            Some(
+                ip_vrfs
+                    .iter()
+                    .filter_map(|vrf| {
+                        state
+                            .ip_vrf_statuses
+                            .get(&vrf.id)
+                            .map(|status| (vrf.id, status.clone()))
+                    })
+                    .collect(),
+            )
+        };
         drop(state);
         async move { out }
     }
@@ -375,16 +426,77 @@ impl Dataplane for InMemoryDataplane {
     fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
         self.local_mac_rx.take()
     }
+
+    fn apply_remote_self(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        expected: Option<IpAddr>,
+        desired: Option<IpAddr>,
+    ) -> impl Future<Output = Result<(), DataplaneError>> + Send {
+        let result = self.apply_remote_self_inner(vni, mac, vlan, expected, desired);
+        async move { result }
+    }
 }
 
 impl InMemoryDataplane {
+    /// Synchronous half of [`Dataplane::apply_remote_self`].
+    ///
+    /// Uses the shared [`plan_self_leg`] guard, then models the split
+    /// legs inside the merged snapshot entry: a write touches only
+    /// `dst` and the self markers, a withdrawal clears exactly those.
+    fn apply_remote_self_inner(
+        &self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        expected: Option<IpAddr>,
+        desired: Option<IpAddr>,
+    ) -> Result<(), DataplaneError> {
+        let mut state = self.state.lock().expect("poisoned");
+        state.apply_count += 1;
+        if let Some(error) = take_universal_failure(&mut state) {
+            return Err(error);
+        }
+        let observed = state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned();
+        let action = plan_self_leg(vni, mac, observed.as_ref(), expected, desired)?;
+        let lost_reply = if matches!(action, SelfLegAction::Done) {
+            None
+        } else {
+            state.self_lost_replies.pop_front()
+        };
+        let Some(mut row) = observed else {
+            return Ok(());
+        };
+        let lost = || DataplaneError::Unconfirmed("injected lost SELF-leg reply".into());
+        if lost_reply == Some(false) {
+            return Err(lost());
+        }
+        match action {
+            SelfLegAction::Done => {}
+            SelfLegAction::Create(dst) | SelfLegAction::Replace(dst) => {
+                row.dst = Some(dst);
+                row.flags.self_flag = true;
+                row.flags.self_repair = true;
+                state.kernel.insert_fdb(vni, row);
+            }
+            SelfLegAction::Delete(_) => {
+                row.dst = None;
+                row.flags.self_flag = false;
+                row.flags.self_repair = false;
+                state.kernel.insert_fdb(vni, row);
+            }
+        }
+        if lost_reply == Some(true) {
+            return Err(lost());
+        }
+        Ok(())
+    }
+
     /// Synchronous half of `apply` — does the fail-injection lookup
     /// and the kernel-state mutation under the same lock so the test
     /// can't observe a partially-applied op.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per operation shape keeps the in-memory dispatch mirror readable"
-    )]
     fn apply_inner(&self, op: &DataplaneOp) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.apply_count += 1;
@@ -395,9 +507,19 @@ impl InMemoryDataplane {
             Some(target) => target == op,
         }) {
             let failure = state.failures.remove(idx).unwrap();
+            if matches!(failure.error, ErrorTemplate::LostReply { applied: true }) {
+                Self::apply_to_kernel(&mut state, op)?;
+            }
             return Err(failure.error.realize());
         }
+        Self::apply_to_kernel(&mut state, op)
+    }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation shape keeps the in-memory dispatch mirror readable"
+    )]
+    fn apply_to_kernel(state: &mut State, op: &DataplaneOp) -> Result<(), DataplaneError> {
         match op {
             DataplaneOp::AddPeerSyncFdb {
                 vni,
@@ -1164,6 +1286,19 @@ impl InMemoryDataplane {
             .collect();
 
         let mut out = L3AdoptionDump::default();
+        for vrf in ip_vrfs.iter() {
+            if let Some(IpVrfStatus::Ready {
+                table_id,
+                l3vxlan_ifindex,
+                ..
+            }) = state.ip_vrf_statuses.get(&vrf.id)
+                && *table_id == vrf.table_id
+                && managed.get(l3vxlan_ifindex) == Some(&vrf.id)
+            {
+                out.verified_scopes
+                    .insert(vrf.id, (*table_id, *l3vxlan_ifindex));
+            }
+        }
         for (&(table_id, prefix), row) in &state.l3_routes {
             let Some(vrf_id) = tables.get(&table_id).copied() else {
                 continue;
@@ -1195,7 +1330,13 @@ impl InMemoryDataplane {
                 out.foreign_neighbors.insert((ifindex, next_hop));
                 continue;
             }
-            out.neighbors.insert((ifindex, next_hop), vrf_id);
+            out.neighbors.insert(
+                (ifindex, next_hop),
+                AdoptedL3Neighbor {
+                    vrf_id,
+                    router_mac: Some(row.router_mac),
+                },
+            );
         }
         for (&(ifindex, router_mac), row) in &state.l3_vxlan_fdb {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
@@ -1206,7 +1347,11 @@ impl InMemoryDataplane {
                 continue;
             }
             let target = match row.target {
-                InMemoryL3VxlanFdbTarget::SingleDst { .. } => AdoptedL3VxlanFdbTarget::SingleDst,
+                InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
+                    AdoptedL3VxlanFdbTarget::SingleDst {
+                        dst: Some(next_hop),
+                    }
+                }
                 InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
                     AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
                 }
@@ -1400,6 +1545,47 @@ impl NexthopOps for InMemoryDataplane {
             .cloned()
             .collect())
     }
+
+    async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, DataplaneError> {
+        let mut state = self.state.lock().expect("poisoned");
+        if let Some(e) = take_universal_failure(&mut state) {
+            return Err(e);
+        }
+        // Mirror the raw kernel dump: every AF_BRIDGE row that names
+        // an NHID, whatever tag range or owner it belongs to
+        // (including L3VXLAN self rows), plus every group currently
+        // in the kernel.
+        let fdb_ids: BTreeSet<u32> = state
+            .kernel
+            .iter_fdb()
+            .filter_map(|(_, entry)| entry.nh_id)
+            .chain(
+                state
+                    .kernel
+                    .local_fdb
+                    .values()
+                    .filter_map(|(_, entry)| entry.nh_id),
+            )
+            .chain(
+                state
+                    .l3_vxlan_fdb
+                    .values()
+                    .filter_map(|row| match &row.target {
+                        InMemoryL3VxlanFdbTarget::Nhg { nh_id } => Some(*nh_id),
+                        InMemoryL3VxlanFdbTarget::SingleDst { .. } => None,
+                    }),
+            )
+            .collect();
+        let groups: BTreeMap<u32, Vec<u32>> = state
+            .nexthop_ops
+            .values()
+            .filter_map(|nh| match &nh.kind {
+                KernelNexthopKind::Group { member_ids } => Some((nh.id, member_ids.clone())),
+                KernelNexthopKind::Member { .. } | KernelNexthopKind::ShapeConflict => None,
+            })
+            .collect();
+        Ok(FdbNexthopReferences { fdb_ids, groups })
+    }
 }
 
 /// Test-side handle for inspecting / mutating fake state.
@@ -1501,6 +1687,16 @@ impl InMemoryHandle {
             .insert(vni, probe);
     }
 
+    /// Pause one snapshot after it captures the kernel view. The caller waits
+    /// for entry, then releases it after publishing the concurrent change.
+    #[must_use]
+    pub fn gate_next_snapshot(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
+        (started, release)
+    }
+
     /// Fail the next complete snapshot dump, before a plan is available.
     pub fn inject_snapshot_dump_failure(&self) {
         self.state.lock().expect("poisoned").snapshot_dump_failures += 1;
@@ -1529,6 +1725,29 @@ impl InMemoryHandle {
                 target,
                 error: ErrorTemplate::Other(msg.to_owned()),
             });
+    }
+
+    /// Lose the reply to the next matching mutation, with or without changing the kernel.
+    pub fn inject_lost_reply(&self, op: DataplaneOp, applied: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target: Some(op),
+                error: ErrorTemplate::LostReply { applied },
+            });
+    }
+
+    /// Lose the reply to the next guarded SELF-leg write, with or
+    /// without changing the kernel. Consumed only by a write that
+    /// actually changes the leg (`Done` leaves it queued).
+    pub fn inject_self_lost_reply(&self, applied: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .self_lost_replies
+            .push_back(applied);
     }
 
     /// Inject a `KernelTooOld` failure (permanent, unretryable).
@@ -1724,6 +1943,12 @@ impl InMemoryHandle {
             .expect("poisoned")
             .ip_vrf_statuses
             .insert(vrf_id, status);
+    }
+
+    /// Model a failed IP-VRF link inventory: `probe_ip_vrfs` returns
+    /// `None` instead of the staged verdicts.
+    pub fn set_ip_vrf_probe_unknown(&self, unknown: bool) {
+        self.state.lock().expect("poisoned").ip_vrf_probe_unknown = unknown;
     }
 
     /// Record that an IP-VRF's L3VXLAN device "exists" at `ifindex`,
@@ -2418,6 +2643,149 @@ mod tests {
             .map(|nh| nh.id)
             .collect();
         assert_eq!(l3, vec![0x5000_0001, 0x6000_0001]);
+    }
+
+    fn fdb_nh_row(mac_b: u8, nh_id: u32) -> KernelFdbEntry {
+        KernelFdbEntry {
+            mac: mac(mac_b),
+            vlan: None,
+            dst: None,
+            nh_id: Some(nh_id),
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                master: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_returns_groups_without_fdb_rows() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0001,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0001],
+            },
+        });
+        // A dst-only FDB row references a VTEP, not a nexthop.
+        h.pre_load_fdb(
+            vni(100),
+            KernelFdbEntry {
+                mac: mac(1),
+                vlan: None,
+                dst: Some(ip("10.0.0.2")),
+                nh_id: None,
+                protocol: None,
+                flags: KernelFdbFlags::default(),
+            },
+        );
+
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert!(refs.fdb_ids.is_empty());
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([(0x4000_0001, vec![0x3000_0001])]),
+            "the group half must be fetched even when no FDB row names a group"
+        );
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_separates_direct_ids_from_all_groups() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.pre_load_fdb(vni(100), fdb_nh_row(1, 0x4000_0001));
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0001,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0001, 0x3000_0002],
+            },
+        });
+        // The actor, not the dataplane, decides whether an
+        // unreferenced group is collectible.
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0009,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0009],
+            },
+        });
+
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert_eq!(refs.fdb_ids, BTreeSet::from([0x4000_0001]));
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([
+                (0x4000_0001, vec![0x3000_0001, 0x3000_0002]),
+                (0x4000_0009, vec![0x3000_0009]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_keeps_foreign_ids_shared_members_and_l3_rows() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        // A foreign writer's group (outside every rustbgpd tag range)
+        // is directly referenced; its tagged member is shared with a
+        // second group reached through a local FDB row.
+        h.pre_load_fdb(vni(100), fdb_nh_row(1, 0x00AB_CDEF));
+        h.pre_load_local_fdb(vni(200), 7, fdb_nh_row(2, 0x4000_0002));
+        // The kernel emits an L3VXLAN FDB row as an AF_BRIDGE self row
+        // too, so its NHID is a direct reference.
+        h.pre_load_l3_vxlan_fdb_nhg(9, mac(3), 0x6000_0001, true);
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x00AB_CDEF,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0007, 0x00AB_0001],
+            },
+        });
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0002,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0007],
+            },
+        });
+
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert_eq!(
+            refs.fdb_ids,
+            BTreeSet::from([0x00AB_CDEF, 0x4000_0002, 0x6000_0001])
+        );
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([
+                (0x00AB_CDEF, vec![0x3000_0007, 0x00AB_0001]),
+                (0x4000_0002, vec![0x3000_0007]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_fails_closed_on_injected_dump_failure() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.pre_load_fdb(vni(100), fdb_nh_row(1, 0x4000_0001));
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0001,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0001],
+            },
+        });
+        h.inject_failure_io(None);
+
+        assert!(
+            dp.fdb_nexthop_references().await.is_err(),
+            "a failed census must not look like an empty reference set"
+        );
+        // The injection is one-shot; the retry returns the real picture.
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert_eq!(refs.fdb_ids, BTreeSet::from([0x4000_0001]));
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([(0x4000_0001, vec![0x3000_0001])])
+        );
     }
 
     #[tokio::test]

@@ -51,6 +51,8 @@ mod kernel_route_notify;
 #[cfg(target_os = "linux")]
 mod link_failover;
 mod metrics_server;
+#[cfg(target_os = "linux")]
+use rustbgpd_evpn_linux::linux::netlink_request;
 mod peer_manager;
 mod policy_admin;
 mod ra_discovery;
@@ -2800,11 +2802,7 @@ fn print_startup_banner(config: &Config, grpc_listeners: &[GrpcListenerConfig]) 
             ListenerEndpoint::Tcp(addr) => format!("grpc: tcp://{addr}"),
             ListenerEndpoint::Uds { path, .. } => format!("grpc: unix://{}", path.display()),
         };
-        let auth = if listener.auth_enabled() {
-            " (token auth)"
-        } else {
-            ""
-        };
+        let auth = grpc_listener_auth_label(listener.auth_enabled(), listener.mtls_enabled());
         let access = if listener.max_tier.is_read_only_ceiling() {
             " (read-only)"
         } else {
@@ -2836,6 +2834,60 @@ fn print_startup_banner(config: &Config, grpc_listeners: &[GrpcListenerConfig]) 
     }
 
     eprintln!();
+}
+
+fn grpc_listener_auth_label(bearer: bool, mtls: bool) -> &'static str {
+    match (mtls, bearer) {
+        (true, true) => " (mTLS + token auth)",
+        (true, false) => " (mTLS)",
+        (false, true) => " (token auth)",
+        (false, false) => "",
+    }
+}
+
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "pure decision table keyed on the four independent listener security axes"
+)]
+fn non_loopback_grpc_tcp_warning(
+    loopback: bool,
+    tls: bool,
+    bearer: bool,
+    mtls: bool,
+) -> Option<&'static str> {
+    if loopback {
+        return None;
+    }
+    match (tls, bearer, mtls) {
+        (false, false, false) => Some(
+            "gRPC TCP listener bound to a non-loopback address without authentication; \
+             prefer UDS for local administration or native mTLS for remote access",
+        ),
+        (true, false, false) => Some(
+            "gRPC TCP listener bound to a non-loopback address with TLS but without client \
+             authentication; prefer native mTLS or bearer authentication for remote access",
+        ),
+        (false, true, false) => Some(
+            "gRPC TCP listener bound to a non-loopback address with bearer authentication \
+             but no transport encryption; prefer native mTLS or a proxy with mTLS for remote access",
+        ),
+        (false, _, true) => Some(
+            "gRPC TCP listener bound to a non-loopback address without transport encryption; \
+             prefer native mTLS or a proxy with mTLS for remote access",
+        ),
+        (true, true, false) => Some(
+            "gRPC TCP listener bound to a non-loopback address with TLS and bearer \
+             authentication; restrict network access to management hosts",
+        ),
+        (true, false, true) => Some(
+            "gRPC TCP listener bound to a non-loopback address with mTLS; \
+             restrict network access to management hosts",
+        ),
+        (true, true, true) => Some(
+            "gRPC TCP listener bound to a non-loopback address with mTLS and bearer \
+             authentication; restrict network access to management hosts",
+        ),
+    }
 }
 
 fn fatal_startup_error(message: &'static str, error: impl std::fmt::Display) -> ! {
@@ -3156,8 +3208,9 @@ loaded exits 2 there. A running daemon also exits
 1 when a component failure ends it (legacy BGP listen mode could bind
 neither family; explicit
 .B listen_addresses
-mode could not bind every configured endpoint; a configured gRPC or
-metrics/readiness listener failed to start; or the RIB manager, peer manager,
+mode could not bind every configured endpoint; a configured gRPC listener
+failed to start or a configured metrics/readiness listener failed to bind; or
+the RIB manager, peer manager,
 RPKI subsystem, BGP listener task, BGP accept-forwarding task, or injection
 lease expiry task exited unexpectedly),
 so that a supervisor configured
@@ -3188,7 +3241,8 @@ that arrives during startup is held until the reload handler is
 installed, then runs one reload.
 .TP
 \fBSIGTERM\fR
-Shut down gracefully.
+Shut down gracefully once the runtime starts (registered before any listener
+binds).
 .SH FILES
 .TP
 \fI/etc/rustbgpd/config.toml\fR
@@ -3285,8 +3339,9 @@ fn main() -> ExitCode {
                   For --diff: the diff carries actionable changes.\n     \
                   A running daemon exits 1 on a component failure that ends it\n     \
                   (legacy BGP mode bound neither family; an explicit listen_addresses\n     \
-                  endpoint failed to bind; a configured gRPC or metrics/readiness\n     \
-                  listener failed to start; or unexpected RIB manager, peer manager,\n     \
+                  endpoint failed to bind; a configured gRPC listener failed to\n     \
+                  start or a configured metrics/readiness listener failed to bind;\n     \
+                  or unexpected RIB manager, peer manager,\n     \
                   RPKI subsystem, BGP listener task, BGP accept-forwarding task, or\n     \
                   injection lease expiry task exit)\n  \
                2  Invalid invocation (unknown flag combination, missing argument).\n     \
@@ -5607,6 +5662,7 @@ async fn run<T>(
     // instead stop the RIB actor (`notice_failed`).
     let (dampening_capacity_tx, dampening_capacity_rx) = mpsc::unbounded_channel();
     let mut rib_manager = RibManager::new(rib_rx, rib_query_rx, None, cluster_id, metrics.clone())
+        .with_local_as(config.global.asn)
         .with_readiness_queries(rib_readiness_rx)
         .with_summary_queries(rib_summary_rx)
         .with_dampening_capacity_notices(dampening_capacity_tx)
@@ -6166,21 +6222,20 @@ async fn run<T>(
     for listener in &grpc_listeners {
         match &listener.endpoint {
             ListenerEndpoint::Tcp(addr) => {
+                let tls = listener.tls_enabled();
+                let bearer = listener.auth_enabled();
+                let mtls = listener.mtls_enabled();
                 info!(
                     %addr,
-                    auth_enabled = listener.auth_enabled(),
+                    auth_enabled = bearer || mtls,
+                    tls_enabled = tls,
+                    mtls_enabled = mtls,
                     "configured gRPC TCP listener"
                 );
-                if !addr.ip().is_loopback() && !listener.auth_enabled() {
-                    warn!(
-                        %addr,
-                        "gRPC TCP listener bound to a non-loopback address without authentication; prefer UDS for local administration or a proxy with mTLS for remote access"
-                    );
-                } else if !addr.ip().is_loopback() {
-                    warn!(
-                        %addr,
-                        "gRPC TCP listener bound to a non-loopback address with bearer authentication but no transport encryption; prefer a proxy with mTLS for remote access"
-                    );
+                if let Some(warning) =
+                    non_loopback_grpc_tcp_warning(addr.ip().is_loopback(), tls, bearer, mtls)
+                {
+                    warn!(%addr, "{warning}");
                 }
             }
             ListenerEndpoint::Uds { path, mode } => {
@@ -14247,5 +14302,65 @@ graceful_restart = false
         let (v4, v6) = family_partitioned_listener_mss(&neighbors);
         assert_eq!(v4, None);
         assert_eq!(v6, None);
+    }
+
+    #[test]
+    fn non_loopback_grpc_tcp_warning_covers_all_combinations() {
+        for tls in [false, true] {
+            for bearer in [false, true] {
+                for mtls in [false, true] {
+                    assert_eq!(
+                        non_loopback_grpc_tcp_warning(true, tls, bearer, mtls),
+                        None,
+                        "loopback listener must not warn (tls={tls}, bearer={bearer}, mtls={mtls})"
+                    );
+                }
+            }
+        }
+
+        let unauth_plain = non_loopback_grpc_tcp_warning(false, false, false, false)
+            .expect("non-loopback unauthenticated plaintext must warn");
+        assert!(unauth_plain.contains("without authentication"));
+
+        let unauth_tls = non_loopback_grpc_tcp_warning(false, true, false, false)
+            .expect("non-loopback TLS without client auth must warn");
+        assert!(unauth_tls.contains("without client authentication"));
+
+        let bearer_plain = non_loopback_grpc_tcp_warning(false, false, true, false)
+            .expect("non-loopback plaintext bearer must warn");
+        assert!(bearer_plain.contains("bearer authentication"));
+        assert!(bearer_plain.contains("no transport encryption"));
+
+        for bearer in [false, true] {
+            let unencrypted_mtls = non_loopback_grpc_tcp_warning(false, false, bearer, true)
+                .expect("non-loopback unencrypted posture must warn");
+            assert!(unencrypted_mtls.contains("without transport encryption"));
+        }
+
+        let tls_bearer = non_loopback_grpc_tcp_warning(false, true, true, false)
+            .expect("non-loopback TLS + bearer emits exposure reminder");
+        assert!(tls_bearer.contains("TLS and bearer authentication"));
+        assert!(!tls_bearer.contains("without authentication"));
+        assert!(!tls_bearer.contains("no transport encryption"));
+
+        let mtls_only = non_loopback_grpc_tcp_warning(false, true, false, true)
+            .expect("non-loopback mTLS emits exposure reminder");
+        assert!(mtls_only.contains("with mTLS;"));
+        assert!(!mtls_only.contains("without authentication"));
+        assert!(!mtls_only.contains("no transport encryption"));
+
+        let mtls_and_bearer = non_loopback_grpc_tcp_warning(false, true, true, true)
+            .expect("non-loopback mTLS + bearer emits exposure reminder");
+        assert!(mtls_and_bearer.contains("with mTLS and bearer authentication"));
+        assert!(!mtls_and_bearer.contains("without authentication"));
+        assert!(!mtls_and_bearer.contains("no transport encryption"));
+    }
+
+    #[test]
+    fn grpc_listener_auth_label_covers_all_combinations() {
+        assert_eq!(grpc_listener_auth_label(false, false), "");
+        assert_eq!(grpc_listener_auth_label(true, false), " (token auth)");
+        assert_eq!(grpc_listener_auth_label(false, true), " (mTLS)");
+        assert_eq!(grpc_listener_auth_label(true, true), " (mTLS + token auth)");
     }
 }

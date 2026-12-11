@@ -89,8 +89,12 @@ Only accepted unicast routes whose import policy changes AS_PATH retain a shared
 copy of the original path. Selection and export use the modified attributes;
 attribute interning and outbound equality do not include validation provenance.
 RPKI origin validation follows the same received-path rule: an empty or absent
-received path remains NotFound even if an import prepend creates an origin ASN.
-Unmodified and locally injected routes use their stored path.
+received path on an iBGP session validates against the speaker's own local ASN
+(RFC 6811 §2) — not an origin ASN added by an import prepend — while an empty
+path received over eBGP or a path ending in an `AS_SET` validates with origin
+`NONE` (`Invalid` if covered by any VRP, else `NotFound`). Unmodified and
+locally injected routes use their stored path (and locally injected routes
+validate against the RIB's local ASN when empty or absent).
 
 The session/RIB regressions in `crates/transport/src/session/tests/rpki_aspa.rs`
 cover import `prepend as self`, mixed IPv4/IPv6 NLRI, initial validation, and full

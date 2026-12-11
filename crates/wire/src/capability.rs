@@ -742,6 +742,14 @@ impl Capability {
                         value: value_len.to_string(),
                     });
                 }
+                // stale_time is a 24-bit field (RFC 9494 §7.2): refuse a
+                // value that does not fit instead of writing its low bytes.
+                if let Some(fam) = families.iter().find(|fam| fam.stale_time > 0xFF_FFFF) {
+                    return Err(EncodeError::ValueOutOfRange {
+                        field: "llgr_stale_time",
+                        value: fam.stale_time.to_string(),
+                    });
+                }
                 buf.put_u8(capability_code::LONG_LIVED_GRACEFUL_RESTART);
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -752,10 +760,11 @@ impl Capability {
                     buf.put_u16(fam.afi as u16);
                     buf.put_u8(fam.safi as u8);
                     buf.put_u8(if fam.forwarding_preserved { 0x80 } else { 0 });
-                    // stale_time is 24-bit (3 bytes, big-endian)
+                    // stale_time is 24-bit (3 bytes, big-endian), bounded
+                    // above so the shift fits one byte.
                     #[expect(
                         clippy::cast_possible_truncation,
-                        reason = "codec bounds or masks the value before narrowing to the protocol field width"
+                        reason = "codec rejects stale_time above 24 bits before this narrowing"
                     )]
                     buf.put_u8((fam.stale_time >> 16) as u8);
                     buf.put_u16((fam.stale_time & 0xFFFF) as u16);
@@ -1678,6 +1687,51 @@ mod tests {
         let mut buf = Bytes::copy_from_slice(data);
         let cap = Capability::decode(&mut buf).unwrap();
         assert!(matches!(cap, Capability::Unknown { code: 69, .. }));
+    }
+
+    #[test]
+    fn llgr_stale_time_above_24_bits_is_refused() {
+        // 0x0100_0000 is one past the 24-bit field; the low bytes would
+        // decode as LLST 0, so the encoder refuses it.
+        let cap = Capability::LongLivedGracefulRestart(vec![LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+            stale_time: 0x0100_0000,
+        }]);
+        let mut buf = bytes::BytesMut::new();
+        let err = cap.encode(&mut buf).unwrap_err();
+        match err {
+            EncodeError::ValueOutOfRange { field, value } => {
+                assert_eq!(field, "llgr_stale_time");
+                assert_eq!(value, "16777216");
+            }
+            other => panic!("expected ValueOutOfRange, got {other:?}"),
+        }
+        assert!(
+            buf.is_empty(),
+            "nothing is written for a refused capability"
+        );
+    }
+
+    #[test]
+    fn llgr_stale_time_at_the_24_bit_maximum_roundtrips() {
+        let cap = Capability::LongLivedGracefulRestart(vec![LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+            stale_time: 0xFF_FFFF,
+        }]);
+        let mut buf = bytes::BytesMut::new();
+        cap.encode(&mut buf).unwrap();
+        let mut frozen = buf.freeze();
+        match Capability::decode(&mut frozen).unwrap() {
+            Capability::LongLivedGracefulRestart(fams) => {
+                assert_eq!(fams.len(), 1);
+                assert_eq!(fams[0].stale_time, 0xFF_FFFF);
+            }
+            other => panic!("expected LongLivedGracefulRestart, got {other:?}"),
+        }
     }
 
     #[test]

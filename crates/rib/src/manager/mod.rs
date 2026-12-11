@@ -82,6 +82,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rpki::VrpTable;
 use rustbgpd_telemetry::BgpMetrics;
+use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 use rustbgpd_telemetry::metrics::RibInboundOvertakeSeam;
 use rustbgpd_telemetry::metrics::RibPeerSeries;
 use rustbgpd_telemetry::metrics::RibPolicyTransitionOutcome;
@@ -1204,6 +1205,10 @@ pub struct RibManager {
     /// Route-refresh responses received while family convergence and `EoR`
     /// remain held. Replayed after the convergence `EoR` is queued.
     selection_deferred_refresh: HashMap<(Afi, Safi), BTreeSet<PeerId>>,
+    /// Local BGP autonomous system number used for RFC 6811 §2 origin
+    /// validation of routes with an absent or empty `AS_PATH` (locally
+    /// injected routes and received routes revalidated in the RIB).
+    local_as: Option<u32>,
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
@@ -1246,6 +1251,9 @@ pub struct RibManager {
     /// operator timeline queries. Live streaming still uses
     /// `evpn_events_tx`.
     evpn_route_event_history: VecDeque<Arc<crate::event::EvpnRouteEvent>>,
+    /// Next monotonic sequence number assigned to an entry pushed into
+    /// `evpn_route_event_history` (starts at 1; `back()` has `next - 1`).
+    next_evpn_route_event_seq: u64,
     /// RFC 9069 Loc-RIB BMP tap. When set, every Loc-RIB best-path
     /// change on a streamed family (unicast + VPN) is synthesized into
     /// an UPDATE PDU and sent as a `LocRibRouteMonitoring` event; `None`
@@ -2560,7 +2568,11 @@ const DIRTY_RESYNC_BACKLOG_INTERVAL: std::time::Duration = std::time::Duration::
 const ATTR_INTERN_GC_DISPLACED_LIMIT: usize = 4096;
 const ATTR_INTERN_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
+/// Maximum number of EVPN best-path events retained in the process-local ring.
 const EVPN_ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
+/// Maximum number of EVPN best-path events returned in a single history page so
+/// wide route-target lists stay safely below default gRPC message limits.
+pub const EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE: usize = 256;
 /// Loc-RIB size at which a `PeerUp` initial dump is expensive enough to
 /// defer behind queued actor work (LAN-475). Below this an inline dump is
 /// sub-10-ms-class (measured ~2M NLRI/s staged-dump throughput at the IXP
@@ -3179,7 +3191,7 @@ impl RibManager {
         let started = std::time::Instant::now();
         self.gc_attr_intern();
         self.metrics
-            .observe_rib_actor_work("attribute_gc", started.elapsed());
+            .observe_rib_actor_work(RibActorWorkUnit::AttributeGc, started.elapsed());
     }
 
     /// Amortize the whole-table sweep across received batches of every family
@@ -3522,6 +3534,7 @@ impl RibManager {
             authoritative_transition_receipts: Vec::new(),
             #[cfg(any(test, feature = "bench-internals"))]
             adj_rib_out_commit_stats: AdjRibOutCommitStats::default(),
+            local_as: None,
             vrp_table: None,
             aspa_table: None,
             route_events_tx,
@@ -3533,6 +3546,7 @@ impl RibManager {
             route_event_id_exhausted: false,
             evpn_events_tx,
             evpn_route_event_history: VecDeque::new(),
+            next_evpn_route_event_seq: 1,
             bmp_tx: None,
             metrics,
             rx,
@@ -3624,6 +3638,14 @@ impl RibManager {
     #[must_use]
     pub fn with_member_full_pass(mut self) -> Self {
         self.full_pass_path = FullPassPath::Member;
+        self
+    }
+
+    /// Configure the local BGP ASN for RFC 6811 §2 origin validation of
+    /// empty-`AS_PATH` routes (locally injected routes and RIB revalidation).
+    #[must_use]
+    pub fn with_local_as(mut self, local_as: u32) -> Self {
+        self.local_as = Some(local_as);
         self
     }
 
@@ -6604,16 +6626,18 @@ impl RibManager {
                 rd,
                 event_types,
                 limit,
+                before_seq,
                 reply,
             } => {
-                self.handle_query_evpn_route_event_history(
+                let page = self.handle_query_evpn_route_event_history(
                     peer.map(|peer| (peer, peer_interface.as_deref())),
                     route_type,
                     rd,
                     &event_types,
                     limit,
-                    reply,
+                    before_seq,
                 );
+                let _ = reply.send(page);
             }
             RibUpdate::QueryLocRibCount { reply } => self.handle_query_loc_rib_count(reply),
             RibUpdate::QueryBmpPeerStats { reply } => {
@@ -7896,6 +7920,7 @@ impl RibManager {
         }
         let event = Arc::new(event);
         self.evpn_route_event_history.push_back(Arc::clone(&event));
+        self.next_evpn_route_event_seq = self.next_evpn_route_event_seq.saturating_add(1);
         let _ = self.evpn_events_tx.send(event);
     }
 

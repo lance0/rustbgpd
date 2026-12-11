@@ -3,6 +3,38 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+**[Unreleased]**
+
+- Added `rpki_origin` and `VrpTable::validate_origin` to resolve and validate
+  RFC 6811 §2 route origins (including mapping absent/empty `AS_PATH` to an
+  optional speaker `own_as` for iBGP/local routes and treating `AS_SET`-final
+  or empty eBGP paths as origin `NONE`).
+- **Behavior change:** `ValidationSnapshot::validate_rpki(prefix, None)`
+  previously always returned `NotFound` and now delegates to
+  `VrpTable::validate_origin(prefix, None)`, returning `Invalid` whenever a
+  covering VRP exists (RFC 6811 §2 origin `NONE`). Callers that previously
+  passed `AsPath::origin_asn()` should switch to `rpki_origin`.
+
+- `VrpTable::validate` binary-searches each covering group's auth vector
+  for the origin instead of scanning every entry, and
+  `VrpTable::covering_vrps` bulk-counts the non-authorizing tail once its
+  bounded row set is full. Results are unchanged, including for
+  duplicate origins with different max-lengths (one differential test
+  pins exact row and omitted equality against the previous scan on
+  randomized tables). No public API changes.
+
+- `RtrClient::with_record_limits` raises the per-transaction record cap
+  with the configured per-cache cap when that cap exceeds the
+  4,000,000-record default: a `max_records_per_cache` above the default
+  could previously make a cache refuse a transaction of
+  `MAX_TRANSACTION_RECORDS + 1` records, higher than the cap the
+  operator configured. The wire-byte budget (256 MiB) still backstops
+  the raise, and how early it binds depends on the PDU mix: at most
+  22M records fit in it (the 12-byte ASPA withdrawal PDU, the
+  smallest), and larger PDUs hit it sooner (8.4M of the 32-byte IPv6
+  Prefix PDU), so a 9M-record transaction can still fail on bytes
+  with a 10M cap. No public API changes.
+
 ## 0.10.1 - 2026-11-15
 
 - Add the hidden `VrpManager::with_test_precommit_panic_on` fault hook for

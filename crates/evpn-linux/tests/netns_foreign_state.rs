@@ -1311,6 +1311,77 @@ async fn l2_owned_destination_drift_is_repaired_and_unmarked_rewrite_relinquishe
     assert_eq!(l2_self_row(&mac), foreign, "shutdown drain");
 }
 
+#[tokio::test]
+async fn l2_foreign_masters_survive_tracked_self_repair_and_withdrawal() {
+    const TEST: &str = "l2_foreign_masters_survive_tracked_self_repair_and_withdrawal";
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("self-repair");
+        setup_l2_topology(&ns);
+        run_inner(&ns, TEST);
+        return;
+    }
+
+    let (tx, mut reports, shutdown, actor) = spawn_reconcile_actor().await;
+    let mac = mac_str(l2_mac());
+    tx.send(l2_intent(1, true)).unwrap();
+    wait_for_report_generation(&mut reports, 1).await;
+    let masters = || {
+        l2_mac_rows()
+            .into_iter()
+            .filter(|r| r.contains("master br100"))
+            .collect::<Vec<_>>()
+    };
+    let before = masters();
+    assert_eq!(
+        before.len(),
+        2,
+        "expected native and VLAN 1 masters: {before:?}"
+    );
+    assert!(before.iter().all(|r| r.contains("extern_learn")));
+    run("bridge", &["fdb", "del", &mac, "dev", "vxlan100", "self"]);
+    tx.send(l2_intent(2, true)).unwrap();
+    wait_for_report_generation(&mut reports, 2).await;
+    assert!(has_tokens(
+        &l2_self_row(&mac),
+        "self extern_learn dst 10.0.0.2"
+    ));
+    assert_eq!(masters(), before, "repair rewrote master state");
+
+    // A fresh observer has no record of installing this MAC. Neither
+    // marked master may become claimable just because SELF was repaired.
+    let mut fresh = LinuxDataplane::connect().await.unwrap();
+    let instances = l2_instances();
+    let probes = fresh.probe(&instances).await;
+    let snapshot = fresh.dump_snapshot().await.unwrap();
+    let plan = compute_diff(
+        &l2_macs(true),
+        &snapshot,
+        &OwnedSet::default(),
+        &probes,
+        &GroupOwnedMap::default(),
+        &instances,
+    );
+    assert!(
+        plan.ops.is_empty(),
+        "fresh owner attempted to claim the pair: {:?}",
+        plan.ops
+    );
+
+    tx.send(l2_intent(3, false)).unwrap();
+    wait_for_report_generation(&mut reports, 3).await;
+    assert!(
+        l2_self_row(&mac).is_none(),
+        "withdrawal left our repaired SELF"
+    );
+    assert_eq!(masters(), before, "withdrawal changed unproven masters");
+    shutdown.cancel();
+    actor.await.unwrap();
+    assert_eq!(masters(), before, "shutdown changed unproven masters");
+}
+
 // ─────────────────────────────────────────────────────────────────
 // LAN-290: reserved NHID range single-writer contract
 // ─────────────────────────────────────────────────────────────────

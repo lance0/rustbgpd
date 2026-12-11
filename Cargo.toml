@@ -8,6 +8,7 @@ members = [
     "crates/policy",
     "crates/api",
     "crates/telemetry",
+    "crates/tls",
     "crates/rpki",
     "crates/cli",
     "crates/bmp",
@@ -35,6 +36,7 @@ default-members = [
     "crates/policy",
     "crates/api",
     "crates/telemetry",
+    "crates/tls",
     "crates/rpki",
     "crates/cli",
     "crates/bmp",
@@ -70,6 +72,7 @@ rustbgpd-rib = { path = "crates/rib", version = "0.86.0" }
 rustbgpd-policy = { path = "crates/policy", version = "0.86.0" }
 rustbgpd-api = { path = "crates/api", version = "0.86.0" }
 rustbgpd-telemetry = { path = "crates/telemetry", version = "0.86.0" }
+rustbgpd-tls = { path = "crates/tls", version = "0.86.0" }
 rustbgpd-rpki = { path = "crates/rpki", version = "0.10.1" }
 rustbgpd-bmp = { path = "crates/bmp", version = "0.86.0" }
 rustbgpd-mrt = { path = "crates/mrt", version = "0.86.0" }
@@ -83,7 +86,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-tonic = { version = "0.14", features = ["tls-ring"] }
+tonic = { version = "0.14", features = ["tls-aws-lc"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 prost = "0.14"
@@ -95,7 +98,10 @@ socket2 = { version = "0.6", features = ["all"] }
 # data (RFC 5881 TTL=255 receive check). Linux-only consumer.
 nix = { version = "0.32", features = ["socket", "net", "uio"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+# The shared TLS provider source for rustbgpd-tls; aws-lc-rs is the one
+# crypto stack in the tree (see crates/tls).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws-lc-rs", "prefer-post-quantum"] }
 axum = "0.8"
 tower = "0.5"
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -140,12 +146,15 @@ lru = "0.19"
 tikv-jemallocator = { version = "0.7", features = ["profiling", "stats"] }
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
 dhat = "0.3"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = "3"
 flate2 = "1"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
-ureq = { version = "3.4.1", default-features = false, features = ["rustls", "platform-verifier"] }
+ureq = { version = "3.4.1", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# ureq's rustls has no provider compiled in: rs-config-render passes the
+# workspace's aws-lc-rs provider explicitly through ureq's TlsConfig, keeping
+# one crypto stack without depending on a process-default provider.
 
 [package]
 name = "rustbgpd"

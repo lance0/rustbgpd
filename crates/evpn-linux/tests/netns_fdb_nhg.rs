@@ -144,6 +144,69 @@ fn ip_nexthop_show() -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn has_marked_vlan_copy(dump: &str) -> bool {
+    dump.lines().any(|line| {
+        line.starts_with("02:aa:bb:cc:dd:01 ")
+            && line.contains("vlan 1 ")
+            && line.contains("extern_learn")
+            && line.contains("master br100")
+    })
+}
+
+async fn assert_partial_pair_is_preserved(
+    dp: &mut LinuxDataplane,
+    vni: EvpnInstanceId,
+    test_mac: MacAddress,
+    nhid: &str,
+) {
+    // A marked membership row and encap leg without the native bridge master
+    // are not a complete pair. An unscoped delete must leave both intact.
+    let mac = test_mac.to_string();
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            &mac,
+            "dev",
+            "vxlan100",
+            "self",
+            "nhid",
+            nhid,
+            "extern_learn",
+            "permanent",
+        ],
+    );
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            &mac,
+            "dev",
+            "vxlan100",
+            "master",
+            "vlan",
+            "1",
+            "extern_learn",
+        ],
+    );
+    assert!(matches!(
+        dp.remove_fdb_nhg_row(vni, test_mac, None).await,
+        Err(rustbgpd_evpn_linux::DataplaneError::LocalMacConflict { .. })
+    ));
+    let partial = bridge_fdb_show();
+    assert!(
+        has_marked_vlan_copy(&partial) && partial.contains(&format!("nhid {nhid}")),
+        "{partial}"
+    );
+    run(
+        "bridge",
+        &["fdb", "del", &mac, "dev", "vxlan100", "master", "vlan", "1"],
+    );
+    run("bridge", &["fdb", "del", &mac, "dev", "vxlan100", "self"]);
+}
+
 /// Round-trip: install per-VTEP member + group + FDB row pointing at
 /// nhid; verify kernel state; remove all; verify empty.
 #[tokio::test]
@@ -235,6 +298,10 @@ async fn round_trip_install_and_remove_fdb_nhg() {
         "expected 'nhid {expected_nhid}' in: {fdb}",
     );
 
+    assert!(
+        has_marked_vlan_copy(&fdb),
+        "missing marked VLAN 1 master copy: {fdb}"
+    );
     // dump_owned_nexthops should see both entries (filtered by tag bits).
     let dumped = dp.dump_owned_nexthops().await.expect("dump_owned_nexthops");
     let ids: Vec<u32> = dumped.iter().map(|n| n.id).collect();
@@ -253,6 +320,12 @@ async fn round_trip_install_and_remove_fdb_nhg() {
     dp.remove_fdb_nhg_row(vni, test_mac, None)
         .await
         .expect("remove_fdb_nhg_row");
+    assert!(
+        !has_marked_vlan_copy(&bridge_fdb_show()),
+        "withdrawal left the membership copy"
+    );
+    assert_partial_pair_is_preserved(&mut dp, vni, test_mac, &expected_nhid).await;
+
     dp.del_nexthop(group_id).await.expect("del group");
     dp.del_nexthop(member_id).await.expect("del member");
 

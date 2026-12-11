@@ -85,6 +85,16 @@ generations, so no reload touches them. It defaults to
 `RELOADSTALL_UPDATE_WAIT`. Absent, the emitted files are byte-for-byte the
 historical ones.
 
+Quiet-probe extension: `GEN_QUIET_PROBE=1` (default `RELOADSTALL_QUIET_PROBE`,
+requires `GEN_UPDATE_WAIT=1`) adds a quiet source at stub index `n_peers + 2`
+beside the update-wait pair. It admits only `198.18.1.0/24` and sends nothing
+back, so fleet rows never reach it; the witness export chain admits both probe
+prefixes while its import chain still sends nothing. A pacing leg turns the
+runtime train off (`RELOADSTALL_UPDATE_WAIT=0`), leaving the same three
+sessions silent. Fleet chains gain no probe term, export denial, control
+community or named set, and the trio's chains are identical in both
+generations. Absent, the emitted files are byte-for-byte the historical ones.
+
 Filtering extension: setting `GEN_FILTER_COUNT=K` (K >= 1) makes generation B
 a filtering change instead of a permit-set-preserving one: `member-out`
 rejects the named prefix-set `filtered` (base indexes `0..K` of every emitted
@@ -177,6 +187,15 @@ update_wait = os.environ.get("GEN_UPDATE_WAIT", os.environ.get("RELOADSTALL_UPDA
 if update_wait not in ("0", "1"):
     sys.exit("GEN_UPDATE_WAIT must be 0 or 1")
 update_wait = update_wait == "1"
+# Defaults to the harness knob, so one variable configures both sides.
+quiet_probe = os.environ.get("GEN_QUIET_PROBE", os.environ.get("RELOADSTALL_QUIET_PROBE", "0"))
+if quiet_probe not in ("0", "1"):
+    sys.exit("GEN_QUIET_PROBE must be 0 or 1")
+quiet_probe = quiet_probe == "1"
+if quiet_probe and not update_wait:
+    sys.exit("GEN_QUIET_PROBE requires GEN_UPDATE_WAIT=1")
+if quiet_probe and ibgp_rr_asn is not None:
+    sys.exit("GEN_QUIET_PROBE needs the route-server policy section; it excludes GEN_IBGP_RR_ASN")
 if update_wait and ibgp_rr_asn is not None:
     sys.exit("GEN_UPDATE_WAIT needs the route-server policy section; it excludes GEN_IBGP_RR_ASN")
 converged_rejoin = os.environ.get("GEN_CONVERGED_REJOIN", "0")
@@ -331,16 +350,32 @@ policy stable-out {
     term tag { add community 65400:9000; accept }
 }
 """ if mixed_export_only else ""
-    probe_policies = """
+    probe_policies = ""
+    if update_wait:
+        probe_policies = """
 policy probe-only {
     term probe { if route.prefix == 198.18.0.0/24 { accept } }
     term rest { reject }
 }
+"""
+        if quiet_probe:
+            probe_policies += """
+policy quiet-only {
+    term quiet { if route.prefix == 198.18.1.0/24 { accept } }
+    term rest { reject }
+}
 
+policy probe-forward {
+    term probe { if route.prefix == 198.18.0.0/24 { accept } }
+    term quiet { if route.prefix == 198.18.1.0/24 { accept } }
+    term rest { reject }
+}
+"""
+        probe_policies += """
 policy probe-none {
     term rest { reject }
 }
-""" if update_wait else ""
+"""
     rpki_term = (
         "    term reject-rpki-invalid { if route.rpki == invalid { reject } }\n"
         if rpki_cache is not None else ""
@@ -449,9 +484,13 @@ for i in range(n_peers):
         neighbor.append(f'export_policy_chain = ["member-out-{pair_of[i]}"]')
     config += neighbor + [""]
 if update_wait:
-    # Source then witness; route-server transparency keeps the sequence MED.
-    for i, (import_chain, export_chain) in ((n_peers, ("probe-only", "probe-none")),
-                                            (n_peers + 1, ("probe-none", "probe-only"))):
+    # Train source, witness, then quiet source; route-server transparency keeps
+    # the sequence MED. The witness admits both probe prefixes and sends none.
+    pairs = [(n_peers, ("probe-only", "probe-none")),
+             (n_peers + 1, ("probe-none", "probe-forward" if quiet_probe else "probe-only"))]
+    if quiet_probe:
+        pairs.append((n_peers + 2, ("quiet-only", "probe-none")))
+    for i, (import_chain, export_chain) in pairs:
         config += [
             "[[neighbors]]",
             f'address = "{stub_addr(i)}"',
@@ -493,6 +532,9 @@ if export_peer_context:
     filter_note += ", export_peer_context(changed chains ungrouped)"
 if update_wait:
     filter_note += f", update_wait(source={stub_addr(n_peers)}, witness={stub_addr(n_peers + 1)})"
+if quiet_probe:
+    filter_note += (f", quiet_probe(source={stub_addr(n_peers + 2)}, "
+                    f"witness={stub_addr(n_peers + 1)})")
 if export_pairs > 1:
     filter_note += (
         f", export_pairs={export_pairs}(cohort={export_cohort}, "

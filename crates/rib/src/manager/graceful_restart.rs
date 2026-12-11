@@ -868,7 +868,7 @@ impl RibManager {
                     };
                     routes_revalidated += rib.revalidate_rpki_covered(
                         &covering,
-                        |route| validate_route_rpki(route, &table),
+                        |route| validate_route_rpki(route, &table, self.local_as),
                         |prefix| {
                             changed_routes += 1;
                             affected.insert(prefix);
@@ -883,7 +883,7 @@ impl RibManager {
             for rib in self.ribs.values_mut() {
                 let changed_before = changed_routes;
                 routes_revalidated += rib.revalidate_rpki_all(
-                    |route| validate_route_rpki(route, &table),
+                    |route| validate_route_rpki(route, &table, self.local_as),
                     |prefix| {
                         changed_routes += 1;
                         affected.insert(prefix);
@@ -1094,23 +1094,14 @@ impl RibManager {
         reason = "family-scoped sweeps and recomputes across all seven route tables"
     )]
     fn sweep_gr_stale_with_readiness(&mut self, peer: PeerId) {
-        /// Every tuple a GR-stale route can belong to.
-        const TUPLES: [(Afi, Safi); 14] = [
-            (Afi::Ipv4, Safi::Unicast),
-            (Afi::Ipv6, Safi::Unicast),
-            (Afi::Ipv4, Safi::FlowSpec),
-            (Afi::Ipv6, Safi::FlowSpec),
-            (Afi::Ipv4, Safi::FlowSpecVpn),
-            (Afi::Ipv6, Safi::FlowSpecVpn),
-            (Afi::L2Vpn, Safi::Evpn),
-            (Afi::BgpLs, Safi::BgpLs),
-            (Afi::BgpLs, Safi::BgpLsVpn),
-            (Afi::Ipv4, Safi::MplsVpn),
-            (Afi::Ipv6, Safi::MplsVpn),
-            (Afi::Ipv4, Safi::LabeledUnicast),
-            (Afi::Ipv6, Safi::LabeledUnicast),
-            (Afi::Ipv4, Safi::RtConstrain),
-        ];
+        // Every tuple a GR-stale route can belong to, derived from the
+        // wire crate's one family list: a family added there is swept
+        // here without a hand-maintained copy to miss. Pinned equal to
+        // the old hand-written list by a test.
+        let tuples: Vec<(Afi, Safi)> = rustbgpd_wire::CONFIGURED_FAMILIES
+            .iter()
+            .map(|&(_, afi, safi)| (afi, safi))
+            .collect();
         let peer_label = Self::owned_label(peer);
         let readiness = self.replacement_readiness.clone();
         let mut inventory =
@@ -1122,7 +1113,7 @@ impl RibManager {
         inventory();
         let capacities = self.ribs.get(&peer).map_or([0; 7], |rib| {
             let mut capacities = [0; 7];
-            for family in TUPLES {
+            for &family in &tuples {
                 inventory();
                 let index = match family.1 {
                     Safi::Unicast => 0,
@@ -1155,7 +1146,7 @@ impl RibManager {
         let mut evpn_len = 0;
         if let Some(rib) = self.ribs.get_mut(&peer) {
             // Each helper is a family-scoped no-op for non-matching tuples.
-            for family in TUPLES {
+            for &family in &tuples {
                 extend_llgr_affected(
                     &mut affected,
                     rib.sweep_stale_family_with_checkpoint(family, false, &mut purge),

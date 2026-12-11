@@ -1115,13 +1115,25 @@ impl RibManager {
                 {
                     let member_emits = stage.deltas.iter().any(|delta| {
                         self.replacement_checkpoint_at("selection_vpn", false);
-                        [&delta.old, &delta.new].into_iter().flatten().any(|route| {
-                            route.peer != peer
+                        let had = delta.old.as_ref().is_some_and(|old| {
+                            old.peer != peer
                                 && crate::manager::update_groups::rt_passes(
                                     member_filter.as_ref(),
-                                    route,
+                                    delta.old_rt_ecs(),
                                 )
-                        })
+                        });
+                        let gets = delta.new.as_ref().is_some_and(|new| {
+                            new.peer != peer
+                                && crate::manager::update_groups::rt_passes(
+                                    member_filter.as_ref(),
+                                    delta.new_rt_ecs(),
+                                )
+                        });
+                        if delta.post_policy_unchanged {
+                            had != gets
+                        } else {
+                            had || gets
+                        }
                     });
                     if !member_emits {
                         continue;
@@ -1158,13 +1170,14 @@ impl RibManager {
                     && !self.outbound_channel_full(peer)
                     && stage.deltas.iter().all(|delta| {
                         self.replacement_checkpoint_at("selection_vpn", false);
-                        delta.new.as_ref().is_none_or(|route| {
-                            route.peer != peer
-                                && crate::manager::update_groups::rt_passes(
-                                    member_filter.as_ref(),
-                                    route,
-                                )
-                        })
+                        !delta.post_policy_unchanged
+                            && delta.new.as_ref().is_none_or(|route| {
+                                route.peer != peer
+                                    && crate::manager::update_groups::rt_passes(
+                                        member_filter.as_ref(),
+                                        delta.new_rt_ecs(),
+                                    )
+                            })
                     }))
                 .then(|| {
                     std::sync::Arc::clone(stage.shared_announce.get_or_init(|| {
@@ -1220,7 +1233,7 @@ impl RibManager {
                             old.peer != peer
                                 && crate::manager::update_groups::rt_passes(
                                     member_filter.as_ref(),
-                                    old,
+                                    delta.old_rt_ecs(),
                                 )
                         }) && !rejected.is_some_and(|keys| {
                             keys.contains(&crate::update::ExactExportKey::Vpn(key.clone()))

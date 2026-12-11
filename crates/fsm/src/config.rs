@@ -112,6 +112,9 @@ pub struct PeerConfig {
     /// Restart time advertised in GR capability (seconds, max 4095).
     pub gr_restart_time: u16,
     /// Long-lived stale routes time (RFC 9494, seconds). 0 = disabled.
+    /// The field is 24-bit (`0..=16_777_215`); the wire encoder refuses a
+    /// larger value with `EncodeError::ValueOutOfRange` instead of
+    /// truncating it.
     pub llgr_stale_time: u32,
     /// Accept multiple paths per prefix from this peer (RFC 7911).
     pub add_path_receive: bool,

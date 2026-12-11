@@ -75,6 +75,20 @@ fn parse_nonzero_asn(value: &str) -> Result<u32, String> {
     Ok(asn)
 }
 
+/// `ListRoutesRequest.origin_asn = 0` means "no origin filter" in the API,
+/// so an explicit `--origin-asn 0` must fail rather than widen a listing.
+fn parse_origin_asn(value: &str) -> Result<u32, String> {
+    let asn = value
+        .parse::<u32>()
+        .map_err(|_| "origin ASN must be an unsigned 32-bit integer".to_string())?;
+    if asn == 0 {
+        return Err(
+            "origin ASN 0 is not a filter; omit --origin-asn to match every origin".to_string(),
+        );
+    }
+    Ok(asn)
+}
+
 /// An empty address selects every peer or the global chain on the daemon, so
 /// a scope-selecting `--neighbor` must name one.
 fn parse_scope_neighbor(value: &str) -> Result<String, String> {
@@ -266,6 +280,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     64 parser or usage error (unknown flag or subcommand, missing or malformed argument)\n\n\
     Detailed contracts after parsing (also in each subcommand's --help):\n  \
     diff advertised      0 no differences / 1 differences / 2 non-comparable input or error\n  \
+    diff snapshots       0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshot ...    0 snapshot emitted / 2 refused or malformed input\n  \
     config diff          0 no changes / 1 changes present / 2 error / 3 rejected\n  \
     config plan          0 no changes / 1 error / 2 changes present / 3 rejected\n  \
@@ -276,7 +291,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     config import        0 clean / 1 error / 2 warnings or skips / 3 nothing translatable\n  \
     reload               0 complete / 1 error or timeout / 2 known partial / 3 rejected or failed\n  \
     doctor               0 no red checks (warnings allowed) / 1 error / 2 red checks found\n  \
-    policy check         0 clean / 1 diagnostics / 2 test failures / 3 coverage below a threshold\n  \
+    policy check         0 clean / 1 diagnostics / 2 test failures / 3 coverage below a threshold / 4 a lint denied by --deny-lints\n  \
     policy test          0 ran / 1 compile diagnostics\n  \
     policy compare       0 ran / 1 compile diagnostics\n  \
     policy fmt           0 clean or formatted / 1 needs formatting (--check) or error";
@@ -477,8 +492,8 @@ enum Command {
         #[arg(long, requires = "explain")]
         explain_peer: Option<String>,
 
-        /// Filter by origin ASN (last ASN in AS_PATH)
-        #[arg(long)]
+        /// Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)
+        #[arg(long, value_parser = parse_origin_asn)]
         origin_asn: Option<u32>,
 
         /// Filter by community (e.g., 65001:100 or BLACKHOLE); may be repeated
@@ -486,7 +501,7 @@ enum Command {
         community: Vec<String>,
 
         /// Filter by large community (e.g., 65001:100:200); may be repeated
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', value_parser = parse_large_community_str)]
         large_community: Vec<String>,
 
         /// Filter by recorded RPKI verdict
@@ -954,7 +969,9 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum PolicyAction {
-    /// List configured policies (names + statement counts)
+    /// List configured TOML policy definitions (names + statement counts)
+    ///
+    /// Definitions come from `[policy.definitions]`; `.rpol` policies are not listed.
     List,
     /// Check an `.rpol` policy file locally (parse, typecheck, tests)
     ///
@@ -1135,7 +1152,9 @@ enum PolicyAction {
         #[arg(long = "dataset")]
         datasets: Vec<String>,
     },
-    /// Show one policy by name
+    /// Show one TOML policy definition by name
+    ///
+    /// Looks up `[policy.definitions]` only, not `.rpol` policies.
     Get {
         /// Policy name
         name: String,
@@ -1220,10 +1239,12 @@ enum PolicyAction {
 
 #[derive(Subcommand)]
 enum PolicyChainAction {
-    /// Show the global or per-neighbor chains
+    /// Show the global or per-neighbor chain assignments
     ///
-    /// Shows the global chains, or the per-neighbor chains when
-    /// `--neighbor` is given.
+    /// With `--neighbor`, shows that neighbor's own assigned chain only.
+    /// It does not resolve an inline policy, a peer-group chain, or the
+    /// global fallback, so an empty listing is not proof that no policy
+    /// applies.
     Show {
         /// Neighbor address (omit for the global chains)
         #[arg(long)]
@@ -1758,8 +1779,8 @@ struct RouteViewArgs {
     #[arg(short = 'l', long)]
     longer: bool,
 
-    /// Filter by origin ASN (last ASN in AS_PATH)
-    #[arg(long)]
+    /// Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)
+    #[arg(long, value_parser = parse_origin_asn)]
     origin_asn: Option<u32>,
 
     /// Filter by community (e.g., 65001:100 or BLACKHOLE); may be repeated
@@ -1767,7 +1788,7 @@ struct RouteViewArgs {
     community: Vec<String>,
 
     /// Filter by large community (e.g., 65001:100:200); may be repeated
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', value_parser = parse_large_community_str)]
     large_community: Vec<String>,
 
     /// Filter by recorded RPKI verdict
@@ -3257,6 +3278,31 @@ fn parse_community_str(s: &str) -> Result<u32, String> {
     Ok((h << 16) | l)
 }
 
+/// Parse a canonical `global:local1:local2` large-community filter.
+///
+/// The API treats a malformed filter as matching no routes.
+fn parse_large_community_str(value: &str) -> Result<String, String> {
+    let invalid = || {
+        format!(
+            "invalid large community {value:?} (expected global:local1:local2 with canonical 32-bit values)"
+        )
+    };
+    let mut parts = value.split(':');
+    for _ in 0..3 {
+        let part = parts.next().ok_or_else(invalid)?;
+        if !part.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || (part.len() > 1 && part.starts_with('0'))
+            || part.parse::<u32>().is_err()
+        {
+            return Err(invalid());
+        }
+    }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(value.to_owned())
+}
+
 /// One-shot commands do not need a worker per host core: building that pool
 /// dominated startup on many-core hosts. Nothing in the CLI uses
 /// `block_in_place`, which panics on this flavor.
@@ -3549,6 +3595,11 @@ fn with_command_tip(mut error: clap::Error) -> clap::Error {
             "monitor" => {
                 "use `rbgp watch` for route updates or `rbgp events watch` for live events"
             }
+            "peer" | "peers" => "use `rbgp neighbor` to inspect peers",
+            "interface" | "interfaces" => {
+                "use `rbgp neighbor` and pass the interface name for an unnumbered peer"
+            }
+            "ls" => "use `rbgp rib` to list routes",
             _ => return error,
         };
         error.remove(ContextKind::SuggestedSubcommand);
@@ -10610,7 +10661,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     async fn events_watch_rejects_impossible_filters_before_connect() {
         for tail in [
             "--category session --type added",
-            "--category policy --type stream_lagged",
+            "--category policy --type added",
         ] {
             let args = format!("rbgp --addr http://127.0.0.1:1 events watch {tail}");
             let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
@@ -10623,15 +10674,15 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "{tail} reached transport"
             );
         }
-        let args = "rbgp --addr http://127.0.0.1:1 events watch \
-                    --category route,session --type added";
-        let err = run(
-            Cli::try_parse_from(args.split_whitespace()).unwrap(),
-            BINARY_NAME,
-        )
-        .await
-        .unwrap_err();
-        assert!(!err.to_string().contains("no possible intersection"));
+        for tail in [
+            "--category route,session --type added",
+            "--category policy --type stream_lagged",
+        ] {
+            let args = format!("rbgp --addr http://127.0.0.1:1 events watch {tail}");
+            let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
+            let err = run(cli, BINARY_NAME).await.unwrap_err();
+            assert!(matches!(err, CliError::Connect { .. }), "{tail}: {err}");
+        }
     }
 
     #[test]
@@ -10890,6 +10941,130 @@ printf '%s\n' "${COMPREPLY[@]}"
         );
         assert!(parse_community_str("invalid").is_err());
         assert!(parse_community_str("70000:1").is_err());
+    }
+
+    /// Both option positions must reject typos instead of reporting no matches.
+    #[test]
+    fn read_filter_hints_large_community_rejects_noncanonical_values() {
+        for value in [
+            "65000:1",
+            "65000-1-100",
+            "065000:1:100",
+            "65000:01:100",
+            "4294967296:1:100",
+            "65000:1:100:200",
+        ] {
+            for args in [
+                vec!["rbgp", "rib", "--large-community", value, "--count"],
+                vec![
+                    "rbgp",
+                    "rib",
+                    "received",
+                    "192.0.2.1",
+                    "--large-community",
+                    value,
+                ],
+                vec![
+                    "rbgp",
+                    "rib",
+                    "advertised",
+                    "192.0.2.1",
+                    "--large-community",
+                    value,
+                ],
+            ] {
+                let error = match Cli::try_parse_from(&args) {
+                    Ok(_) => panic!("noncanonical large community parsed: {args:?}"),
+                    Err(error) => error,
+                };
+                assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+                assert!(
+                    error.to_string().contains("invalid large community"),
+                    "{args:?}: {error}"
+                );
+            }
+        }
+        for args in [
+            vec!["rbgp", "rib", "--large-community", "65000:1:100"],
+            vec![
+                "rbgp",
+                "rib",
+                "received",
+                "192.0.2.1",
+                "--large-community",
+                "0:4294967295:1",
+            ],
+        ] {
+            Cli::try_parse_from(args).expect("canonical large community rejected");
+        }
+    }
+
+    /// `ListRoutesRequest.origin_asn = 0` disables the filter server-side, so
+    /// `--origin-asn 0` would list every origin instead of refusing.
+    #[test]
+    fn read_filter_hints_origin_asn_rejects_zero() {
+        for args in [
+            vec!["rbgp", "rib", "--origin-asn", "0", "--count"],
+            vec!["rbgp", "rib", "received", "192.0.2.1", "--origin-asn", "0"],
+            vec![
+                "rbgp",
+                "rib",
+                "advertised",
+                "192.0.2.1",
+                "--origin-asn",
+                "0",
+            ],
+        ] {
+            let error = match Cli::try_parse_from(&args) {
+                Ok(_) => panic!("origin ASN 0 parsed: {args:?}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(
+                error.to_string().contains("origin ASN 0"),
+                "{args:?}: {error}"
+            );
+        }
+        for args in [
+            vec!["rbgp", "rib", "--origin-asn", "64496"],
+            vec![
+                "rbgp",
+                "rib",
+                "received",
+                "192.0.2.1",
+                "--origin-asn",
+                "64496",
+            ],
+        ] {
+            Cli::try_parse_from(args).expect("nonzero origin ASN rejected");
+        }
+    }
+
+    /// Clap's fuzzy suggestions point at the wrong command for common
+    /// spellings from other CLIs; replace the suggestion, never append a
+    /// second one.
+    #[test]
+    fn common_wrong_subcommands_suggest_the_read_command() {
+        for (wrong, expected) in [
+            ("peer", "use `rbgp neighbor`"),
+            ("peers", "use `rbgp neighbor`"),
+            ("interface", "use `rbgp neighbor`"),
+            ("interfaces", "use `rbgp neighbor`"),
+            ("ls", "use `rbgp rib`"),
+        ] {
+            let error = match cli_command("rbgp").try_get_matches_from(["rbgp", wrong]) {
+                Ok(_) => panic!("wrong subcommand parsed: {wrong}"),
+                Err(error) => error,
+            };
+            let rendered = with_command_tip(error).to_string();
+            assert!(rendered.contains(expected), "{wrong}: {rendered}");
+            for stale in ["peer-group", "metrics", "flowspec"] {
+                assert!(
+                    !rendered.contains(stale),
+                    "{wrong}: stale suggestion {stale}: {rendered}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -11193,6 +11368,21 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert!(help.contains("config plan"), "help was: {help}");
         assert!(help.contains("config rollback"), "help was: {help}");
         assert!(help.contains("policy fmt"), "help was: {help}");
+        let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains(
+                "policy check 0 clean / 1 diagnostics / 2 test failures / \
+                 3 coverage below a threshold / 4 a lint denied by --deny-lints"
+            ),
+            "help was: {help}"
+        );
+        assert!(
+            normalized.contains(
+                "diff snapshots 0 no differences / 1 differences / \
+                 2 non-comparable input or error"
+            ),
+            "help was: {help}"
+        );
     }
 
     #[test]

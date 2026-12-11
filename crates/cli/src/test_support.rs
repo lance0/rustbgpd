@@ -216,6 +216,8 @@ pub(crate) struct MockState {
     pub(crate) session_events: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) policy_events: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) evpn_events: Mutex<Vec<server_proto::BgpEvent>>,
+    pub(crate) evpn_event_page_size: Mutex<Option<usize>>,
+    pub(crate) list_evpn_events_calls: AtomicUsize,
     pub(crate) session_events_error: Mutex<Option<(Code, String)>>,
     pub(crate) policy_events_error: Mutex<Option<(Code, String)>>,
     pub(crate) config_confirm_error: Mutex<Option<(Code, String)>>,
@@ -296,8 +298,16 @@ pub(crate) struct MockState {
     // Canned ListNeighbors response — drives `rbgp diff` peer-availability
     // gating. Empty = no neighbors configured on the daemon.
     pub(crate) list_neighbors_response: Mutex<Vec<server_proto::NeighborState>>,
+    pub(crate) list_neighbors_page_size: Mutex<Option<usize>>,
     pub(crate) list_dynamic_neighbors_response: Mutex<Vec<server_proto::DynamicNeighborRange>>,
+    pub(crate) list_dynamic_neighbors_page_size: Mutex<Option<usize>>,
     pub(crate) list_dynamic_neighbors_error: Mutex<Option<(Code, String)>>,
+    pub(crate) list_peer_groups_response: Mutex<Vec<server_proto::NamedPeerGroup>>,
+    pub(crate) list_peer_groups_page_size: Mutex<Option<usize>>,
+    pub(crate) list_peer_groups_calls: AtomicUsize,
+    pub(crate) list_rejected_routes_response: Mutex<Vec<server_proto::RejectedRoute>>,
+    pub(crate) list_rejected_routes_page_size: Mutex<Option<usize>>,
+    pub(crate) list_rejected_routes_evictions: Mutex<std::collections::VecDeque<Option<u64>>>,
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
     // request index, and an empty list serves one sample row.
@@ -1346,7 +1356,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
 
     async fn list_neighbors(
         &self,
-        _request: Request<server_proto::ListNeighborsRequest>,
+        request: Request<server_proto::ListNeighborsRequest>,
     ) -> Result<Response<server_proto::ListNeighborsResponse>, Status> {
         self.state
             .list_neighbors_calls
@@ -1357,8 +1367,15 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
         if consume_failure(&self.state.list_neighbors_failures_remaining) {
             return Err(Status::unavailable("transient neighbor-list failure"));
         }
+        let req = request.into_inner();
+        let all = self.state.list_neighbors_response.lock().await.clone();
+        let cap = *self.state.list_neighbors_page_size.lock().await;
+        let (neighbors, next_page_token, total_count) =
+            slice_mock_page(&all, req.page_size, &req.page_token, cap)?;
         Ok(Response::new(server_proto::ListNeighborsResponse {
-            neighbors: self.state.list_neighbors_response.lock().await.clone(),
+            neighbors,
+            next_page_token,
+            total_count,
         }))
     }
 
@@ -1563,7 +1580,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
 
     async fn list_dynamic_neighbors(
         &self,
-        _request: Request<server_proto::ListDynamicNeighborsRequest>,
+        request: Request<server_proto::ListDynamicNeighborsRequest>,
     ) -> Result<Response<server_proto::ListDynamicNeighborsResponse>, Status> {
         self.state
             .list_dynamic_neighbors_calls
@@ -1572,13 +1589,20 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
         {
             return Err(Status::new(code, message));
         }
+        let req = request.into_inner();
+        let all = self
+            .state
+            .list_dynamic_neighbors_response
+            .lock()
+            .await
+            .clone();
+        let cap = *self.state.list_dynamic_neighbors_page_size.lock().await;
+        let (ranges, next_page_token, total_count) =
+            slice_mock_page(&all, req.page_size, &req.page_token, cap)?;
         Ok(Response::new(server_proto::ListDynamicNeighborsResponse {
-            ranges: self
-                .state
-                .list_dynamic_neighbors_response
-                .lock()
-                .await
-                .clone(),
+            ranges,
+            next_page_token,
+            total_count,
         }))
     }
 
@@ -2208,10 +2232,57 @@ impl rustbgpd_api::proto::event_service_server::EventService for MockEventServic
 
     async fn list_evpn_events(
         &self,
-        _request: Request<server_proto::ListEvpnEventsRequest>,
+        request: Request<server_proto::ListEvpnEventsRequest>,
     ) -> Result<Response<server_proto::ListEvpnEventsResponse>, Status> {
+        self.state
+            .list_evpn_events_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let req = request.into_inner();
+        let all = self.state.evpn_events.lock().await.clone();
+        let Some(page_size) = *self.state.evpn_event_page_size.lock().await else {
+            return Ok(Response::new(server_proto::ListEvpnEventsResponse {
+                events: all,
+                next_page_token: String::new(),
+            }));
+        };
+        let page_size = if req.limit == 0 {
+            page_size
+        } else {
+            (req.limit as usize).min(page_size)
+        }
+        .max(1);
+        let end = if req.page_token.is_empty() {
+            all.len()
+        } else {
+            req.page_token
+                .strip_prefix("before:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| Status::invalid_argument("invalid page_token"))?
+                .min(all.len())
+        };
+        const MAX_BYTES: usize = 3 * 1024 * 1024;
+        let mut kept = Vec::new();
+        let mut bytes = 0usize;
+        let mut start = end;
+        while start > 0 && kept.len() < page_size {
+            let candidate = &all[start - 1];
+            let sz = prost::Message::encoded_len(candidate) + 8;
+            if !kept.is_empty() && bytes.saturating_add(sz) > MAX_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(sz);
+            start -= 1;
+            kept.push(candidate.clone());
+        }
+        kept.reverse();
+        let next_page_token = if start > 0 {
+            format!("before:{start}")
+        } else {
+            String::new()
+        };
         Ok(Response::new(server_proto::ListEvpnEventsResponse {
-            events: self.state.evpn_events.lock().await.clone(),
+            events: kept,
+            next_page_token,
         }))
     }
 
@@ -3133,13 +3204,31 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         let req = request.into_inner();
         *self.state.last_list_rejected.lock().await = Some(req.clone());
         let (peer_address, peer_interface) = daemon_peer(&req.peer_address);
+        let all = self
+            .state
+            .list_rejected_routes_response
+            .lock()
+            .await
+            .clone();
+        let cap = *self.state.list_rejected_routes_page_size.lock().await;
+        let (routes, next_page_token, total_count) =
+            slice_mock_page(&all, req.page_size, &req.page_token, cap)?;
+        let evictions_since_reset = self
+            .state
+            .list_rejected_routes_evictions
+            .lock()
+            .await
+            .pop_front()
+            .flatten();
         Ok(Response::new(server_proto::ListRejectedRoutesResponse {
             peer_address,
             peer_interface,
             retention_enabled: true,
             capacity: 1024,
-            routes: Vec::new(),
-            evictions_since_reset: None,
+            routes,
+            evictions_since_reset,
+            next_page_token,
+            total_count,
         }))
     }
 
@@ -3403,6 +3492,44 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
     }
 }
 
+fn slice_mock_page<T: Clone>(
+    items: &[T],
+    page_size: u32,
+    page_token: &str,
+    mock_cap: Option<usize>,
+) -> Result<(Vec<T>, String, u64), Status> {
+    if page_size == 0 {
+        if !page_token.is_empty() {
+            return Err(Status::invalid_argument("page_token requires page_size"));
+        }
+        return Ok((items.to_vec(), String::new(), 0));
+    }
+    let Some(cap) = mock_cap else {
+        return Ok((items.to_vec(), String::new(), items.len() as u64));
+    };
+    let limit = (page_size as usize).min(cap).max(1);
+    let offset = if page_token.is_empty() {
+        0
+    } else {
+        page_token
+            .strip_prefix("off:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| Status::invalid_argument("invalid page_token"))?
+    };
+    let end = offset.saturating_add(limit).min(items.len());
+    let page = if offset < items.len() {
+        items[offset..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let next_page_token = if end < items.len() {
+        format!("off:{end}")
+    } else {
+        String::new()
+    };
+    Ok((page, next_page_token, items.len() as u64))
+}
+
 struct MockPeerGroupService {
     state: Arc<MockState>,
 }
@@ -3411,10 +3538,20 @@ struct MockPeerGroupService {
 impl rustbgpd_api::proto::peer_group_service_server::PeerGroupService for MockPeerGroupService {
     async fn list_peer_groups(
         &self,
-        _request: Request<server_proto::ListPeerGroupsRequest>,
+        request: Request<server_proto::ListPeerGroupsRequest>,
     ) -> Result<Response<server_proto::ListPeerGroupsResponse>, Status> {
+        self.state
+            .list_peer_groups_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let req = request.into_inner();
+        let all = self.state.list_peer_groups_response.lock().await.clone();
+        let cap = *self.state.list_peer_groups_page_size.lock().await;
+        let (peer_groups, next_page_token, total_count) =
+            slice_mock_page(&all, req.page_size, &req.page_token, cap)?;
         Ok(Response::new(server_proto::ListPeerGroupsResponse {
-            peer_groups: vec![],
+            peer_groups,
+            next_page_token,
+            total_count,
         }))
     }
 

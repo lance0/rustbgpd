@@ -28,7 +28,7 @@ use rustbgpd_evpn::{EvpnInstanceId, MacAddress, ManagedSvdVxlanBinding};
 /// `NDA_PROTOCOL` stamp on every FDB/neighbor install. Kept as a raw
 /// `u8` here because the snapshot types are platform-independent (the
 /// netlink crates are Linux-only deps).
-const RTPROT_BGP: u8 = 186;
+pub(crate) const RTPROT_BGP: u8 = 186;
 
 /// Bridge / VXLAN link inventory entry.
 ///
@@ -649,6 +649,53 @@ impl KernelFdbEntry {
         self.flags.extern_learn && self.protocol.is_none_or(|p| p == RTPROT_BGP)
     }
 
+    /// `true` when the observed row still carries the shape this daemon
+    /// adopted for `dst`: ownership proof through
+    /// [`Self::is_owned_remote`], the same exact destination, no nexthop
+    /// alias, and — for a bridge-master-only adoption — the master leg
+    /// without a SELF row.
+    ///
+    /// A bridge-master-only row matches only when it carries positive
+    /// ownership evidence (the `NDA_PROTOCOL` stamp); an unstamped master
+    /// is another controller's leg and the reap must preserve it. A
+    /// repair-only SELF leg is a veto signal in `is_owned_remote`, so it
+    /// never matches an adoption either.
+    pub(crate) fn matches_adopted(&self, dst: Option<IpAddr>) -> bool {
+        self.is_owned_remote()
+            && self.nh_id.is_none()
+            && self.dst == dst
+            && (dst.is_some() || (self.flags.master && !self.flags.self_flag))
+    }
+
+    /// A remote FDB row with no VXLAN destination or nexthop ID may be
+    /// another controller's bridge-master leg. Its marker alone is not
+    /// evidence of ownership. Local peer-sync entries have a separate contract.
+    ///
+    /// A repair-only SELF leg vetoes combined ownership outright: the
+    /// self-only path deliberately leaves the bridge-master leg
+    /// unproven, so a merged row carrying that leg must never let the
+    /// actor adopt or reap the pair, whatever the master leg looks
+    /// like. See [`KernelFdbFlags::self_repair`].
+    pub(crate) fn is_owned_remote(&self) -> bool {
+        !self.flags.self_repair
+            && self.is_extern_learned()
+            && (self.dst.is_some() || self.nh_id.is_some() || self.protocol == Some(RTPROT_BGP))
+    }
+
+    /// `true` when the observed SELF leg is the repair-only shape (see
+    /// [`KernelFdbFlags::self_repair`]).
+    ///
+    /// That leg is maintained only through
+    /// [`crate::Dataplane::apply_remote_self`], which re-proves the
+    /// exact current destination before it updates or withdraws the
+    /// leg. It is a veto signal, never positive ownership proof for an
+    /// untracked row: it cannot make an unstamped bridge-master leg
+    /// adoptable or reapable.
+    #[must_use]
+    pub fn is_repaired_self(&self) -> bool {
+        self.flags.self_repair && self.dst.is_some()
+    }
+
     /// `true` if this entry is dynamic (no static/permanent flags) and
     /// not externally-learned — i.e., the kernel learned it from
     /// data-plane traffic. Diff loop treats these as foreign and
@@ -673,12 +720,16 @@ impl ForeignFdbEntries {
     ) -> Self {
         let mut foreign = Self::default();
         for ((vni, mac), row) in rows {
-            if !row.is_extern_learned() {
-                foreign.exact.insert((vni, row.vlan, mac));
-                foreign.unscoped.insert((vni, mac));
+            if !row.is_owned_remote() {
+                foreign.insert(vni, row.vlan, mac);
             }
         }
         foreign
+    }
+
+    pub(crate) fn insert(&mut self, vni: EvpnInstanceId, vlan: Option<u16>, mac: MacAddress) {
+        self.exact.insert((vni, vlan, mac));
+        self.unscoped.insert((vni, mac));
     }
 
     pub(crate) fn contains(&self, vni: EvpnInstanceId, mac: MacAddress, vlan: Option<u16>) -> bool {
@@ -731,9 +782,23 @@ pub struct KernelFdbFlags {
     /// `NTF_MASTER` — bridge-owned entry (vs. `NTF_SELF` device-local).
     /// rustbgpd's remote-MAC entries are always `master`-routed.
     pub master: bool,
-    /// `NTF_SELF` — device-local entry. We never program these in
-    /// Gate 7b; foreign `self` entries are preserved.
+    /// `NTF_SELF` — device-local entry. The full-pair write sets it
+    /// together with `NTF_MASTER`; the self-only repair path
+    /// ([`crate::Dataplane::apply_remote_self`]) sets it alone.
     pub self_flag: bool,
+    /// The observed SELF leg uses the repair-only shape:
+    /// `NTF_EXT_LEARNED` with `NUD_NOARP` and without
+    /// `NUD_PERMANENT`. Set per raw row while decoding a dump and
+    /// unioned across an entry's legs.
+    ///
+    /// Linux stores that combination for a `self`-only write (it dumps
+    /// as `... self extern_learn static`) and `NUD_NOARP |
+    /// NUD_PERMANENT` for the self leg of a full-pair write (dumped as
+    /// `... permanent`), so the two shapes stay distinguishable across
+    /// fresh dumps and restarts. The bit is a veto, never proof: see
+    /// `KernelFdbEntry::is_owned_remote` and
+    /// [`KernelFdbEntry::is_repaired_self`].
+    pub self_repair: bool,
 }
 
 impl KernelFdbFlags {

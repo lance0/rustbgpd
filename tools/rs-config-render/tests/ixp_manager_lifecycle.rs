@@ -1239,6 +1239,36 @@ fn release_resume_preserves_the_original_refusal_or_rollback_exit() {
 }
 
 #[test]
+fn https_lifecycle_uses_explicit_tls_provider_without_process_default() {
+    let _lifecycle_guard = lifecycle_test_guard();
+    assert!(
+        rustls::crypto::CryptoProvider::get_default().is_none(),
+        "test binary must not rely on a process-default TLS provider"
+    );
+    let rig = Rig::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_client_hello = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).is_ok() && header[0] == 0x16
+    });
+
+    let origin = format!("https://127.0.0.1:{port}");
+    let mut options = rig.options(&origin);
+    options.timeout = Duration::from_secs(2);
+    let result = lifecycle::run(&options);
+    assert_eq!(result, Err(Error::ManualRecovery));
+    assert!(
+        seen_client_hello.join().unwrap(),
+        "HTTPS client must initiate a TLS handshake without a process-default provider"
+    );
+}
+
+#[test]
 fn every_lifecycle_test_acquires_the_process_guard_first() {
     let _lifecycle_guard = lifecycle_test_guard();
     let lines: Vec<_> = include_str!("ixp_manager_lifecycle.rs").lines().collect();
@@ -1259,6 +1289,6 @@ fn every_lifecycle_test_acquires_the_process_guard_first() {
         .collect::<Vec<_>>();
     assert_eq!(
         tests.join(","),
-        "noop_lifecycle_uses_exact_authenticated_order_and_acknowledges,definite_lock_and_render_failures_have_bounded_release_semantics,failed_callback_is_durable_and_resume_never_refetches_or_activates,started_activation_uncertainty_retains_remote_lock_for_manual_recovery,redirects_and_unsafe_origins_or_key_files_are_refused_without_key_forwarding,control_body_cannot_continue_past_the_global_deadline,control_and_configuration_body_caps_fail_closed,in_memory_renderer_is_byte_identical_to_private_file_entry_point,host_lock_is_exclusive_before_any_network_request,guard_clear_is_bound_to_the_claimed_host,per_handle_state_lock_refuses_before_publishing_host_fence,topology_mismatches_are_refused_before_network_effects,killed_run_retains_owner_fence_and_foreign_resume_cannot_bypass_it,journal_write_failure_after_lock_acquisition_fences_without_activation,callback_cleanup_failure_retains_fence_until_matching_resume,additive_cli_help_pins_run_and_callback_only_resume,poisoned_proxy_is_ignored_and_cli_reports_the_exact_terminal_status,only_the_pinned_definite_lock_statuses_clear_the_intent,corrupt_or_contradictory_durable_state_never_sends_a_callback,release_resume_preserves_the_original_refusal_or_rollback_exit,every_lifecycle_test_acquires_the_process_guard_first"
+        "noop_lifecycle_uses_exact_authenticated_order_and_acknowledges,definite_lock_and_render_failures_have_bounded_release_semantics,failed_callback_is_durable_and_resume_never_refetches_or_activates,started_activation_uncertainty_retains_remote_lock_for_manual_recovery,redirects_and_unsafe_origins_or_key_files_are_refused_without_key_forwarding,control_body_cannot_continue_past_the_global_deadline,control_and_configuration_body_caps_fail_closed,in_memory_renderer_is_byte_identical_to_private_file_entry_point,host_lock_is_exclusive_before_any_network_request,guard_clear_is_bound_to_the_claimed_host,per_handle_state_lock_refuses_before_publishing_host_fence,topology_mismatches_are_refused_before_network_effects,killed_run_retains_owner_fence_and_foreign_resume_cannot_bypass_it,journal_write_failure_after_lock_acquisition_fences_without_activation,callback_cleanup_failure_retains_fence_until_matching_resume,additive_cli_help_pins_run_and_callback_only_resume,poisoned_proxy_is_ignored_and_cli_reports_the_exact_terminal_status,only_the_pinned_definite_lock_statuses_clear_the_intent,corrupt_or_contradictory_durable_state_never_sends_a_callback,release_resume_preserves_the_original_refusal_or_rollback_exit,https_lifecycle_uses_explicit_tls_provider_without_process_default,every_lifecycle_test_acquires_the_process_guard_first"
     );
 }

@@ -158,10 +158,13 @@ async fn stats(service: &PolicyService, peer: IpAddr) -> proto::GetPolicyStatsRe
 }
 
 async fn neighbors(service: &NeighborService) -> proto::ListNeighborsResponse {
-    NeighborRpc::list_neighbors(service, Request::new(proto::ListNeighborsRequest {}))
-        .await
-        .unwrap()
-        .into_inner()
+    NeighborRpc::list_neighbors(
+        service,
+        Request::new(proto::ListNeighborsRequest::default()),
+    )
+    .await
+    .unwrap()
+    .into_inner()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -743,7 +746,8 @@ async fn down_dynamic_neighbor_retention_row_lasts_until_sweep() {
                     let _ = reply.send(None);
                 }
                 PeerManagerOperatorQuery::HasPeerAddress { .. }
-                | PeerManagerOperatorQuery::SubscribeSessionEvents { .. } => {
+                | PeerManagerOperatorQuery::SubscribeSessionEvents { .. }
+                | PeerManagerOperatorQuery::SubscribePolicyEvents { .. } => {
                     panic!("unexpected operator query")
                 }
             }

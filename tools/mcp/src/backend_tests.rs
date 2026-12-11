@@ -329,3 +329,180 @@ fn printed_mtls_config_preserves_options_without_credential_paths() {
             .is_err()
     );
 }
+
+struct AcceptedTls(tokio_rustls::server::TlsStream<tokio::net::TcpStream>);
+
+impl tonic::transport::server::Connected for AcceptedTls {
+    type ConnectInfo = ();
+
+    fn connect_info(&self) -> Self::ConnectInfo {}
+}
+
+impl tokio::io::AsyncRead for AcceptedTls {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for AcceptedTls {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+struct HandshakeHealth;
+
+#[tonic::async_trait]
+impl proto::control_service_server::ControlService for HandshakeHealth {
+    async fn check_liveness(
+        &self,
+        _: Request<proto::CheckLivenessRequest>,
+    ) -> Result<Response<proto::CheckLivenessResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_health(
+        &self,
+        _: Request<proto::HealthRequest>,
+    ) -> Result<Response<proto::HealthResponse>, Status> {
+        Ok(Response::new(proto::HealthResponse {
+            healthy: true,
+            ..Default::default()
+        }))
+    }
+
+    async fn get_metrics(
+        &self,
+        _: Request<proto::MetricsRequest>,
+    ) -> Result<Response<proto::MetricsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn shutdown(
+        &self,
+        _: Request<proto::ShutdownRequest>,
+    ) -> Result<Response<proto::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn trigger_mrt_dump(
+        &self,
+        _: Request<proto::TriggerMrtDumpRequest>,
+    ) -> Result<Response<proto::TriggerMrtDumpResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+}
+
+#[tokio::test]
+async fn mcp_client_negotiates_pq_hybrid_with_listener_without_retry() {
+    use std::sync::Arc;
+
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::crypto::SupportedKxGroup;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::server::WebPkiClientVerifier;
+    use tokio_rustls::rustls::{
+        HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let (ca, issuer) = authority();
+    let (server_cert, server_key) = leaf(&issuer, ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth);
+    let options = TlsOptions {
+        ca_file: Some(directory.path().join("ca.pem")),
+        cert_file: Some(directory.path().join("client.pem")),
+        key_file: Some(directory.path().join("client.key")),
+        server_name: Some("localhost".into()),
+    };
+    std::fs::write(options.ca_file.as_ref().unwrap(), ca.pem()).unwrap();
+    std::fs::write(options.cert_file.as_ref().unwrap(), &client_cert).unwrap();
+    std::fs::write(options.key_file.as_ref().unwrap(), &client_key).unwrap();
+
+    let provider = rustbgpd_tls::provider();
+    let mut roots = RootCertStore::empty();
+    let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.pem().as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    roots.add_parsable_certificates(ca_certs);
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .unwrap();
+    let server_certs: Vec<_> = CertificateDer::pem_slice_iter(server_cert.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let server_key = PrivateKeyDer::from_pem_slice(server_key.as_bytes()).unwrap();
+    let mut server_config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_certs, server_key)
+        .unwrap();
+    server_config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint =
+        parse_daemon_endpoint(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+    let (info_tx, info_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let session = tls.get_ref().1;
+        assert!(
+            session
+                .peer_certificates()
+                .is_some_and(|certs| !certs.is_empty()),
+            "mutual TLS must present a client certificate"
+        );
+        let _ = info_tx.send((
+            session.protocol_version(),
+            session
+                .negotiated_key_exchange_group()
+                .map(SupportedKxGroup::name),
+            session.handshake_kind(),
+        ));
+        let _ = Server::builder()
+            .add_service(proto::control_service_server::ControlServiceServer::new(
+                HandshakeHealth,
+            ))
+            .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(AcceptedTls(
+                tls,
+            ))))
+            .await;
+    });
+
+    let result = adapter(options.channel(&endpoint).unwrap())
+        .get_health(Parameters(NoParams {}))
+        .await;
+    assert!(result.unwrap().0.healthy);
+
+    let (version, group, kind) = info_rx.await.unwrap();
+    assert_eq!(version, Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+    assert_eq!(kind, Some(HandshakeKind::Full));
+    server.abort();
+}

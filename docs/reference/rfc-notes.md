@@ -683,6 +683,15 @@ one or two seconds" (§6.2). We enforce it.
 An optional per-neighbor or peer-group `min_hold_time` raises that acceptance
 floor and also rejects a zero proposal with NOTIFICATION (2, 6).
 
+When the two OPENs negotiate zero, rustbgpd sends no periodic BGP KEEPALIVEs.
+On Linux, the socket sends TCP keepalive probes after 60 idle seconds, at
+10-second intervals. Six unanswered probes detect a lost idle path in about
+120 seconds. Stalled writes remain subject to `send_hold_time` (480 seconds
+by default at hold time zero).
+The probes are visible on the wire. They test the TCP path, not the remote
+BGP process: a host that still acknowledges probes can keep the session up.
+Non-zero negotiations leave the socket's liveness settings unchanged.
+
 ---
 
 ## RFC 7606 — Revised BGP UPDATE Error Handling
@@ -1112,7 +1121,8 @@ AFI (2 bytes) | SAFI (1) | Withdrawn Routes (variable)
 - An empty NLRI field after AFI/SAFI is End-of-RIB only when that family
   was negotiated on the session and is not IPv4 unicast (RFC 4724 §2).
   IPv4 unicast always uses the minimum-length empty UPDATE marker, including
-  sessions that negotiated Extended Next Hop.
+  sessions that negotiated Extended Next Hop, and is accepted only when IPv4
+  unicast was negotiated on the session.
 
 The current typed MP decoder supports IPv4/IPv6 unicast, IPv4/IPv6 FlowSpec,
 L2VPN EVPN, BGP-LS/BGP-LS VPN, VPNv4/VPNv6, IPv4/IPv6 labeled-unicast, and
@@ -1124,7 +1134,8 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
 - MP-BGP capabilities are advertised in OPEN via `Capability::MultiProtocol`.
 - `intersect_families()` computes the intersection of locally configured
   families (from `PeerConfig.families`) and the peer's advertised
-  `MultiProtocol` capabilities. Only negotiated families are processed.
+  `MultiProtocol` capabilities. Only negotiated families are processed,
+  including classic IPv4 body NLRI, withdrawals, and End-of-RIB markers.
 - Result stored in `NegotiatedSession.negotiated_families`.
 - IPv4 unicast is implicit only when the peer advertises no Multiprotocol
   capability and the local configuration includes IPv4 unicast. A well-formed
@@ -2249,11 +2260,10 @@ or finite.
 - **Detection shape (documented deviation from §4.3's letter):** the
   RFC models a free-running timer restarted on every sent message; we
   run a per-write deadline that only ticks while a write is pending.
-  The trigger condition is equivalent — a wedged peer stalls the
-  pending write, which times out — and the variant cannot fire on an
-  idle session, so the §4.3 "stop when negotiated HoldTime is zero"
-  rule is unnecessary and protection stays active with keepalives
-  disabled. FRR's SendQ-progress check is the same shape.
+  A write that stops progressing can therefore time out even with
+  a negotiated HoldTime of zero. The send hold timer does not detect an
+  idle, unreachable peer; [TCP keepalive](#hold-time-floor) handles that
+  case when HoldTime is zero.
 - **Expiry actions (§4.3, Event 29 §4.2):** teardown reuses the
   TCP-failure path — session down, TCP close, `ConnectRetryCounter`
   increment, transition to Idle — **without** sending a NOTIFICATION.

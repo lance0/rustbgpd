@@ -4481,7 +4481,10 @@ fn vpn_announce_delta(n: u8, src: PeerId, old: Option<PeerId>) -> VpnGroupDelta 
     VpnGroupDelta {
         key: vpn_key(n),
         new: Some(vpn_route(n, src)),
+        new_source_attrs: None,
         old: old.map(|peer| vpn_route(n, peer)),
+        old_source_attrs: None,
+        post_policy_unchanged: false,
         policy_label: None,
     }
 }
@@ -4490,7 +4493,10 @@ fn vpn_withdraw_delta(n: u8, old: Option<PeerId>) -> VpnGroupDelta {
     VpnGroupDelta {
         key: vpn_key(n),
         new: None,
+        new_source_attrs: None,
         old: old.map(|peer| vpn_route(n, peer)),
+        old_source_attrs: None,
+        post_policy_unchanged: false,
         policy_label: None,
     }
 }
@@ -5167,7 +5173,10 @@ fn vpn_matrix_rt_filter_dimension() {
     let delta = VpnGroupDelta {
         key: vpn_key(1),
         new: Some(new_r2.clone()),
+        new_source_attrs: None,
         old: Some(old_r1.clone()),
+        old_source_attrs: None,
+        post_policy_unchanged: false,
         policy_label: None,
     };
     let mut announce = Vec::new();
@@ -5187,7 +5196,10 @@ fn vpn_matrix_rt_filter_dimension() {
     let delta = VpnGroupDelta {
         key: vpn_key(1),
         new: Some(old_r1.clone()),
+        new_source_attrs: None,
         old: Some(new_r2.clone()),
+        old_source_attrs: None,
+        post_policy_unchanged: false,
         policy_label: None,
     };
     let mut announce = Vec::new();
@@ -5208,13 +5220,19 @@ fn vpn_matrix_rt_filter_dimension() {
         VpnGroupDelta {
             key: vpn_key(1),
             new: Some(old_r1.clone()),
+            new_source_attrs: None,
             old: None,
+            old_source_attrs: None,
+            post_policy_unchanged: false,
             policy_label: None,
         },
         VpnGroupDelta {
             key: vpn_key(1),
             new: None,
+            new_source_attrs: None,
             old: Some(old_r1.clone()),
+            old_source_attrs: None,
+            post_policy_unchanged: false,
             policy_label: None,
         },
     ] {
@@ -5259,13 +5277,19 @@ fn vpn_dirty_resync_rt_filter_dimension() {
     group.apply_vpn_delta(&VpnGroupDelta {
         key: in_phi.nlri.key(),
         new: Some(in_phi.clone()),
+        new_source_attrs: None,
         old: None,
+        old_source_attrs: None,
+        post_policy_unchanged: false,
         policy_label: None,
     });
     group.apply_vpn_delta(&VpnGroupDelta {
         key: out_phi.nlri.key(),
         new: Some(out_phi.clone()),
+        new_source_attrs: None,
         old: None,
+        old_source_attrs: None,
+        post_policy_unchanged: false,
         policy_label: None,
     });
 
@@ -7745,7 +7769,10 @@ fn vpn_resync_assembly_timing() {
         group.apply_vpn_delta(&VpnGroupDelta {
             key: route.nlri.key(),
             new: Some(route),
+            new_source_attrs: None,
             old: None,
+            old_source_attrs: None,
+            post_policy_unchanged: false,
             policy_label: None,
         });
     }
@@ -8127,6 +8154,159 @@ fn optional_group_retirement_releases_source_attributes_with_each_live_slot() {
             left
         );
     }
+}
+
+fn vpn_group_for_test(export_chain: Option<PolicyChain>, rtc: bool) -> GroupRibOut {
+    let mut sendable = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)];
+    if rtc {
+        sendable.push((Afi::Ipv4, Safi::RtConstrain));
+    }
+    GroupRibOut::new(
+        export_chain,
+        false,
+        false,
+        true,
+        None,
+        sendable,
+        vec![],
+        false,
+        0,
+    )
+}
+
+fn rt_remove_policy_chain(rt_val: u64) -> PolicyChain {
+    PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![rustbgpd_policy::PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: PolicyAction::Permit,
+            match_community: vec![],
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            modifications: rustbgpd_policy::RouteModifications {
+                extended_communities_remove: vec![rustbgpd_wire::ExtendedCommunity::new(rt_val)],
+                ..rustbgpd_policy::RouteModifications::default()
+            },
+        }],
+        default_action: PolicyAction::Permit,
+    }])
+}
+
+#[test]
+fn vpn_source_attrs_non_rtc_group_stays_passthrough() {
+    let mut non_rtc = vpn_group_for_test(Some(rt_remove_policy_chain(rt(1))), false);
+    assert!(non_rtc.vpn_rt_passthrough);
+    let stripped = vpn_route_with_rts(9, OTHER1, &[]);
+    let src = AttrSet::new(vec![PathAttribute::ExtendedCommunities(vec![
+        rustbgpd_wire::ExtendedCommunity::new(rt(1)),
+    ])]);
+    non_rtc.apply_vpn_delta(&VpnGroupDelta {
+        key: stripped.nlri.key(),
+        new: Some(stripped),
+        new_source_attrs: Some(src),
+        old: None,
+        old_source_attrs: None,
+        post_policy_unchanged: false,
+        policy_label: non_rtc.permit_policy_label.clone(),
+    });
+    assert!(
+        non_rtc.vpn_source_attrs.is_empty(),
+        "non-RTC groups must never populate vpn_source_attrs"
+    );
+}
+
+#[test]
+fn vpn_source_attrs_is_sparse_passthrough_zero_and_retires_cleanly() {
+    let passthrough = vpn_group_for_test(None, true);
+    assert!(passthrough.vpn_rt_passthrough);
+    assert!(passthrough.vpn_source_attrs.is_empty());
+
+    let mut group = vpn_group_for_test(Some(rt_remove_policy_chain(rt(1))), true);
+    assert!(!group.vpn_rt_passthrough);
+    assert!(group.vpn_source_attrs.is_empty());
+
+    let apply_announce = |group: &mut GroupRibOut, route: &VpnRibRoute, src: Arc<AttrSet>| {
+        group.apply_vpn_delta(&VpnGroupDelta {
+            key: route.nlri.key(),
+            new: Some(route.clone()),
+            new_source_attrs: Some(src),
+            old: None,
+            old_source_attrs: None,
+            post_policy_unchanged: false,
+            policy_label: group.permit_policy_label.clone(),
+        });
+    };
+
+    // Row 1: staged ECs match source ECs -> stored sparsely (absent from vpn_source_attrs).
+    let same = vpn_route_with_rts(1, OTHER1, &[rt(2)]);
+    apply_announce(&mut group, &same, Arc::clone(&same.attributes));
+    assert!(
+        group.vpn_source_attrs.is_empty(),
+        "unchanged extended communities must not allocate a vpn_source_attrs row"
+    );
+    assert_eq!(
+        group.vpn_rt_ecs(&same),
+        &[rustbgpd_wire::ExtendedCommunity::new(rt(2))]
+    );
+
+    // Row 2 & 3: policy stripped rt(1) -> stored sparsely sharing the Arc<AttrSet>.
+    let stripped_2 = vpn_route_with_rts(2, OTHER1, &[]);
+    let src_2 = AttrSet::new(vec![PathAttribute::ExtendedCommunities(vec![
+        rustbgpd_wire::ExtendedCommunity::new(rt(1)),
+    ])]);
+    let weak_2 = Arc::downgrade(&src_2);
+    apply_announce(&mut group, &stripped_2, Arc::clone(&src_2));
+    assert_eq!(group.vpn_source_attrs.len(), 1);
+    assert!(Arc::ptr_eq(
+        group.vpn_source_attrs.get(&stripped_2.nlri.key()).unwrap(),
+        &src_2
+    ));
+    assert_eq!(
+        group.vpn_rt_ecs(&stripped_2),
+        &[rustbgpd_wire::ExtendedCommunity::new(rt(1))]
+    );
+    drop(src_2);
+    assert_eq!(weak_2.strong_count(), 1);
+
+    let stripped_3 = vpn_route_with_rts(3, OTHER1, &[]);
+    let src_3 = AttrSet::new(vec![PathAttribute::ExtendedCommunities(vec![
+        rustbgpd_wire::ExtendedCommunity::new(rt(1)),
+    ])]);
+    let weak_3 = Arc::downgrade(&src_3);
+    apply_announce(&mut group, &stripped_3, src_3);
+    assert_eq!(group.vpn_source_attrs.len(), 2);
+
+    // Withdrawing row 2 drops its source Arc immediately.
+    group.apply_vpn_delta(&VpnGroupDelta {
+        key: stripped_2.nlri.key(),
+        new: None,
+        new_source_attrs: None,
+        old: Some(stripped_2),
+        old_source_attrs: None,
+        post_policy_unchanged: false,
+        policy_label: None,
+    });
+    assert_eq!(weak_2.strong_count(), 0);
+    assert_eq!(group.vpn_source_attrs.len(), 1);
+
+    // Paced retirement checkpoints and releases remaining vpn_source_attrs.
+    let mut checkpoints = 0usize;
+    group.retire_with(&mut || checkpoints += 1);
+    assert!(checkpoints > 0);
+    assert_eq!(weak_3.strong_count(), 0);
+    assert!(group.vpn_source_attrs.is_empty());
 }
 
 #[test]

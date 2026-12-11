@@ -1252,6 +1252,22 @@ impl Config {
         Self::load_from_toml_source(content, source_name, None)
     }
 
+    /// [`Self::load_toml_with_diagnostics`], resolving relative
+    /// `rpol_files`, `rpol_roots` and dataset paths against `base_dir`
+    /// instead of the process working directory.
+    ///
+    /// The offline config migrator passes the lexical parent of the
+    /// spelled `CONFIG_PATH` — [`absolute_config_path`] keeps symlinks — so
+    /// it resolves exactly like boot (`load_from_toml_source_with_capture`
+    /// with `file_path.parent()`).
+    pub(crate) fn load_toml_with_diagnostics_at(
+        content: &str,
+        source_name: &str,
+        base_dir: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        Self::load_from_toml_source(content, source_name, base_dir)
+    }
+
     /// [`Self::load_toml_with_diagnostics`] additionally capturing the
     /// byte identity of every external policy source the load actually
     /// read (`.rpol` module graphs and dataset files) into

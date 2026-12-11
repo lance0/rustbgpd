@@ -39,26 +39,28 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use futures::stream::TryStreamExt;
 use netlink_packet_core::Nla;
 use netlink_packet_route::AddressFamily;
+use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteNextHopFlags, RouteProtocol,
 };
-use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
+use rtnetlink::IpVersion;
+use tokio::time::Instant;
 
-use rustbgpd_evpn::ip_vrf::{IpVrfId, IpVrfTable};
+use rustbgpd_evpn::ip_vrf::{IpVrfId, IpVrfStatus, IpVrfTable, probe};
 use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
-    AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
+    AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
 };
 
 use super::ip_vrf;
+use super::request::{DUMP_TIMEOUT, FdbRequest, neighbour_dump};
 use super::routes::{
     IpVrfRoutingResolution, extract_output_ifindex, extract_prefix, extract_table_id,
 };
@@ -207,13 +209,13 @@ pub(crate) fn classify_foreign_route(
 /// not adopted either: the ADR-0082 decision 4 stamp-or-legacy
 /// migration window closed once v0.38.0 shipped stamping on every
 /// install site, so absence means "not ours".
-/// Returns the `(ifindex, next_hop) → vrf_id` pair the
-/// adoption dump records, or `None` for foreign / unmanaged rows.
+/// Keeps the observed router MAC if present; adoption eligibility does
+/// not depend on the presence of a link-layer address.
 #[must_use]
 pub(crate) fn classify_adoption_neighbor(
     msg: &NeighbourMessage,
     managed_l3vxlan: &HashMap<u32, IpVrfId>,
-) -> Option<((u32, IpAddr), IpVrfId)> {
+) -> Option<((u32, IpAddr), AdoptedL3Neighbor)> {
     let ifindex = msg.header.ifindex;
     let vrf_id = managed_l3vxlan.get(&ifindex).copied()?;
     if !state_has_permanent(msg.header.state)
@@ -232,7 +234,13 @@ pub(crate) fn classify_adoption_neighbor(
         NeighbourAttribute::Destination(NeighbourAddress::Inet6(v6)) => Some(IpAddr::V6(*v6)),
         _ => None,
     })?;
-    Some(((ifindex, next_hop), vrf_id))
+    Some((
+        (ifindex, next_hop),
+        AdoptedL3Neighbor {
+            vrf_id,
+            router_mac: super::notify::extract_mac(msg),
+        },
+    ))
 }
 
 /// LAN-283 foreign-neighbor classifier: a row on a managed L3VXLAN
@@ -322,14 +330,7 @@ pub(crate) fn classify_adoption_l3vxlan_fdb(
     if extract_protocol(msg).is_some_and(|p| p != RouteProtocol::Bgp) {
         return None;
     }
-    let router_mac = msg.attributes.iter().find_map(|attr| match attr {
-        NeighbourAttribute::LinkLayerAddress(bytes) if bytes.len() == 6 => {
-            let mut arr = [0u8; 6];
-            arr.copy_from_slice(bytes);
-            Some(MacAddress::new(arr))
-        }
-        _ => None,
-    })?;
+    let router_mac = super::notify::extract_mac(msg)?;
     let target = if let Some(nh_id) = extract_nh_id(msg) {
         if !crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(nh_id) {
             return None;
@@ -341,7 +342,11 @@ pub(crate) fn classify_adoption_l3vxlan_fdb(
         {
             return None;
         }
-        AdoptedL3VxlanFdbTarget::SingleDst
+        let dst = msg.attributes.iter().find_map(|attr| match attr {
+            NeighbourAttribute::Destination(addr) => super::fdb::neighbour_address_ip(addr),
+            _ => None,
+        });
+        AdoptedL3VxlanFdbTarget::SingleDst { dst }
     };
     Some(((ifindex, router_mac), AdoptedL3VxlanFdb { vrf_id, target }))
 }
@@ -402,13 +407,21 @@ fn state_has_noarp(state: NeighbourState) -> bool {
 /// `dump_ip_vrf_routes`). Returns `None` when *any* sub-dump fails so
 /// the caller never acts on a partial kernel view; failures are
 /// logged here with the failing surface named.
+///
+/// The link inventory, both route families and the neighbor / FDB
+/// dumps share one deadline and the replaceable request socket, so a
+/// wedged or silent kernel reply cannot stall the census and is never
+/// published as an empty or partial view.
 pub(crate) async fn dump_l3_adoption_candidates(
-    handle: &Handle,
+    request: &mut FdbRequest,
     ip_vrfs: &IpVrfTable,
 ) -> Option<L3AdoptionDump> {
     if ip_vrfs.is_empty() {
         return Some(L3AdoptionDump::default());
     }
+    // One read budget for the whole census. A dump that outlives it
+    // retires the request connection and fails this pass.
+    let deadline = Instant::now() + DUMP_TIMEOUT;
     // Resolve table_id → vrf and vrf → L3VXLAN ifindex through the
     // same link-dump + name-resolution pass the slice-6a route
     // observation uses, so "managed device" means the same thing on
@@ -416,7 +429,7 @@ pub(crate) async fn dump_l3_adoption_candidates(
     // simply contributes no managed ifindex — its neighbor / FDB rows
     // are invisible this pass and a later pass (or the reap's
     // re-dump) picks them up once the device returns.
-    let observations = match ip_vrf::dump_ip_vrf_observations(handle).await {
+    let observations = match ip_vrf::dump_ip_vrf_observations(request, deadline).await {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!(error = %e, "L3 adoption: ip-vrf link dump failed");
@@ -432,8 +445,28 @@ pub(crate) async fn dump_l3_adoption_candidates(
         .collect();
 
     let mut out = L3AdoptionDump::default();
+    // Record only a topology this link dump proved: table id, named
+    // L3VXLAN ifindex, VRF master, VNI, local VTEP and router MAC all
+    // match configuration. `probe` is the same readiness predicate
+    // the reconcile pass uses.
+    for vrf in ip_vrfs.iter() {
+        let scope = observations.snapshot_for(&vrf.vrf_device, &vrf.l3vxlan_device);
+        if let IpVrfStatus::Ready {
+            table_id,
+            l3vxlan_ifindex,
+            ..
+        } = probe(vrf, &scope)
+        {
+            out.verified_scopes
+                .insert(vrf.id, (table_id, l3vxlan_ifindex));
+        }
+    }
     for version in [IpVersion::V4, IpVersion::V6] {
-        if let Err(e) = dump_routes_one_family(handle, version, &resolution.tables, &mut out).await
+        if let Err(e) =
+            super::routes::dump_route_family(request, version, deadline, &mut out, |row, out| {
+                ingest_route(row, &resolution.tables, out);
+            })
+            .await
         {
             tracing::warn!(error = %e, "L3 adoption: route dump failed");
             return None;
@@ -441,14 +474,30 @@ pub(crate) async fn dump_l3_adoption_candidates(
     }
     if !managed_l3vxlan.is_empty() {
         for family in [AddressFamily::Inet, AddressFamily::Inet6] {
-            if let Err(e) =
-                dump_neighbors_one_family(handle, family, &managed_l3vxlan, &mut out).await
+            if let Err(e) = dump_neighbor_family(
+                request,
+                family,
+                "L3 adoption neighbors",
+                &managed_l3vxlan,
+                deadline,
+                &mut out,
+            )
+            .await
             {
                 tracing::warn!(error = %e, "L3 adoption: neighbor dump failed");
                 return None;
             }
         }
-        if let Err(e) = dump_l3vxlan_fdb(handle, &managed_l3vxlan, &mut out).await {
+        if let Err(e) = dump_neighbor_family(
+            request,
+            AddressFamily::Bridge,
+            "L3 adoption L3VXLAN FDB",
+            &managed_l3vxlan,
+            deadline,
+            &mut out,
+        )
+        .await
+        {
             tracing::warn!(error = %e, "L3 adoption: L3VXLAN FDB dump failed");
             return None;
         }
@@ -456,93 +505,80 @@ pub(crate) async fn dump_l3_adoption_candidates(
     Some(out)
 }
 
-async fn dump_routes_one_family(
-    handle: &Handle,
-    version: IpVersion,
+fn ingest_route(
+    route_msg: &RouteMessage,
     tables: &HashMap<u32, IpVrfId>,
     out: &mut L3AdoptionDump,
-) -> Result<(), DataplaneError> {
-    let msg = match version {
-        IpVersion::V4 => RouteMessageBuilder::<std::net::Ipv4Addr>::new().build(),
-        IpVersion::V6 => RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
-    };
-    let mut stream = handle.route().get(msg).execute();
-    while let Some(route_msg) = stream
-        .try_next()
-        .await
-        .map_err(|e| DataplaneError::Other(format!("L3 adoption route dump ({version:?}): {e}")))?
-    {
-        match classify_adoption_route(&route_msg, tables) {
-            RouteAdoptionVerdict::Candidate {
-                vrf_id,
-                prefix,
-                route,
-            } => {
-                out.routes.insert((vrf_id, prefix), route);
-            }
-            RouteAdoptionVerdict::MarkedButUnusable => {
-                // Marker matched but the row is missing the identity
-                // a remove op needs. Skipping leaves it in the kernel
-                // unmanaged — debug-visible, never silently deleted.
-                tracing::debug!(
-                    table_id = extract_table_id(&route_msg),
-                    "L3 adoption: marker route missing gateway/oif/dst; skipping"
-                );
-            }
-            RouteAdoptionVerdict::NotOurs => {
-                // LAN-283: surface foreign same-table route keys so
-                // the reconcile actor can fail closed on exact-key
-                // collisions instead of replacing / deleting them.
-                if let Some(key) = classify_foreign_route(&route_msg, tables) {
-                    out.foreign_routes.insert(key);
-                }
+) {
+    match classify_adoption_route(route_msg, tables) {
+        RouteAdoptionVerdict::Candidate {
+            vrf_id,
+            prefix,
+            route,
+        } => {
+            out.routes.insert((vrf_id, prefix), route);
+        }
+        RouteAdoptionVerdict::MarkedButUnusable => {
+            // Marker matched but the row is missing the identity
+            // a remove op needs. Skipping leaves it in the kernel
+            // unmanaged — debug-visible, never silently deleted.
+            tracing::debug!(
+                table_id = extract_table_id(route_msg),
+                "L3 adoption: marker route missing gateway/oif/dst; skipping"
+            );
+        }
+        RouteAdoptionVerdict::NotOurs => {
+            // LAN-283: surface foreign same-table route keys so
+            // the reconcile actor can fail closed on exact-key
+            // collisions instead of replacing / deleting them.
+            if let Some(key) = classify_foreign_route(route_msg, tables) {
+                out.foreign_routes.insert(key);
             }
         }
     }
-    Ok(())
 }
 
-async fn dump_neighbors_one_family(
-    handle: &Handle,
+async fn dump_neighbor_family(
+    request: &mut FdbRequest,
+    family: AddressFamily,
+    label: &str,
+    managed_l3vxlan: &HashMap<u32, IpVrfId>,
+    deadline: Instant,
+    out: &mut L3AdoptionDump,
+) -> Result<(), DataplaneError> {
+    request
+        .dump(
+            label,
+            neighbour_dump(family),
+            |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
+            deadline,
+            out,
+            |row, out| {
+                if let RouteNetlinkMessage::NewNeighbour(msg) = row {
+                    ingest_neighbor(msg, family, managed_l3vxlan, out);
+                }
+            },
+        )
+        .await
+}
+
+fn ingest_neighbor(
+    msg: &NeighbourMessage,
     family: AddressFamily,
     managed_l3vxlan: &HashMap<u32, IpVrfId>,
     out: &mut L3AdoptionDump,
-) -> Result<(), DataplaneError> {
-    let mut req = handle.neighbours().get();
-    req.message_mut().header.family = family;
-    let mut stream = req.execute();
-    while let Some(msg) = stream.try_next().await.map_err(|e| {
-        DataplaneError::Other(format!("L3 adoption neighbor dump ({family:?}): {e}"))
-    })? {
-        if let Some((key, vrf_id)) = classify_adoption_neighbor(&msg, managed_l3vxlan) {
-            out.neighbors.insert(key, vrf_id);
-        } else if let Some(key) = classify_foreign_neighbor(&msg, managed_l3vxlan) {
-            out.foreign_neighbors.insert(key);
-        }
-    }
-    Ok(())
-}
-
-async fn dump_l3vxlan_fdb(
-    handle: &Handle,
-    managed_l3vxlan: &HashMap<u32, IpVrfId>,
-    out: &mut L3AdoptionDump,
-) -> Result<(), DataplaneError> {
-    let mut req = handle.neighbours().get();
-    req.message_mut().header.family = AddressFamily::Bridge;
-    let mut stream = req.execute();
-    while let Some(msg) = stream
-        .try_next()
-        .await
-        .map_err(|e| DataplaneError::Other(format!("L3 adoption fdb dump: {e}")))?
-    {
-        if let Some((key, row)) = classify_adoption_l3vxlan_fdb(&msg, managed_l3vxlan) {
+) {
+    if family == AddressFamily::Bridge {
+        if let Some((key, row)) = classify_adoption_l3vxlan_fdb(msg, managed_l3vxlan) {
             out.l3vxlan_fdb.insert(key, row);
-        } else if let Some(key) = classify_foreign_l3vxlan_fdb(&msg, managed_l3vxlan) {
+        } else if let Some(key) = classify_foreign_l3vxlan_fdb(msg, managed_l3vxlan) {
             out.foreign_fdb.insert(key);
         }
+    } else if let Some((key, row)) = classify_adoption_neighbor(msg, managed_l3vxlan) {
+        out.neighbors.insert(key, row);
+    } else if let Some(key) = classify_foreign_neighbor(msg, managed_l3vxlan) {
+        out.foreign_neighbors.insert(key);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -934,6 +970,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn observation_distinguishes_neighbor_mac_at_the_same_key() {
+        let observed = |mac| {
+            let msg = with_protocol(
+                neigh_msg(
+                    AddressFamily::Inet,
+                    42,
+                    NeighbourState::Permanent,
+                    NeighbourFlags::ExtLearned,
+                    Some(Ipv4Addr::new(10, 0, 0, 2)),
+                    Some(mac),
+                ),
+                RouteProtocol::Bgp,
+            );
+            classify_adoption_neighbor(&msg, &managed(&[(42, 101)])).unwrap()
+        };
+        assert_ne!(observed([2, 0, 0, 0, 0, 1]), observed([2, 0, 0, 0, 0, 2]));
+        assert_eq!(
+            observed([2, 0, 0, 0, 0, 1]).1.router_mac,
+            Some(MacAddress::new([2, 0, 0, 0, 0, 1]))
+        );
+    }
+
+    #[test]
+    fn observation_distinguishes_fdb_destination_at_the_same_key() {
+        let observed = |dst: &[u8]| {
+            let mut msg = neigh_msg(
+                AddressFamily::Bridge,
+                42,
+                NeighbourState::Permanent,
+                NeighbourFlags::Own | NeighbourFlags::ExtLearned,
+                None,
+                Some([2, 0, 0, 0, 0, 1]),
+            );
+            // AF_BRIDGE dumps decode NDA_DST as raw IPv4 or IPv6 octets.
+            msg.attributes
+                .push(NeighbourAttribute::Destination(NeighbourAddress::Other(
+                    dst.to_vec(),
+                )));
+            classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])).unwrap()
+        };
+        assert_ne!(observed(&[192, 0, 2, 1]), observed(&[192, 0, 2, 2]));
+        for ip in [IpAddr::from([192, 0, 2, 1]), IpAddr::from([0xab; 16])] {
+            let row = match ip {
+                IpAddr::V4(v4) => observed(&v4.octets()),
+                IpAddr::V6(v6) => observed(&v6.octets()),
+            };
+            assert_eq!(
+                row.1.target,
+                AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(ip) }
+            );
+        }
+        assert_eq!(
+            observed(&[0; 5]).1.target,
+            AdoptedL3VxlanFdbTarget::SingleDst { dst: None }
+        );
+    }
+
     // ── neighbor classifier ──
 
     #[test]
@@ -1026,7 +1120,13 @@ mod tests {
         );
         assert_eq!(
             classify_adoption_neighbor(&msg, &managed(&[(42, 101)])),
-            Some(((42, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), vrf_id(101))),
+            Some((
+                (42, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+                AdoptedL3Neighbor {
+                    vrf_id: vrf_id(101),
+                    router_mac: None
+                },
+            )),
         );
     }
 
@@ -1094,7 +1194,7 @@ mod tests {
             classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])),
             Some((
                 (42, MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])),
-                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst),
+                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
     }
@@ -1244,7 +1344,7 @@ mod tests {
             classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])),
             Some((
                 (42, MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])),
-                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst),
+                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
     }
@@ -1291,7 +1391,7 @@ mod tests {
             classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])),
             Some((
                 (42, MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])),
-                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst),
+                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
     }

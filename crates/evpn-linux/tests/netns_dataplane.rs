@@ -37,7 +37,7 @@ use rustbgpd_evpn::{
     BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress,
     RouteDistinguisher, RouteTarget,
 };
-use rustbgpd_evpn_linux::{Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane};
+use rustbgpd_evpn_linux::{Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane, ReapOutcome};
 
 fn netns_gate() -> bool {
     std::env::var("EVPN_LINUX_NETNS").as_deref() == Ok("1")
@@ -557,6 +557,87 @@ async fn linux_dataplane_programs_remote_mac_with_extern_learn() {
         "programmed MAC missing the VXLAN-self+dst row with extern_learn (dst={remote_ip}):\n{after_add}"
     );
 
+    // Adopted reap: stale/claimed rows stay; exact and partial legs delete alone.
+    macro_rules! reap_is {
+        ($mac:expr, $dst:expr, $live:expr, $want:pat) => {
+            assert!(matches!(
+                dp.reap_remote_fdb(vni(), None, $mac, $dst, || $live).await,
+                Ok($want)
+            ));
+        };
+    }
+    let other: IpAddr = "127.0.0.99".parse().unwrap();
+    reap_is!(test_mac, Some(other), true, ReapOutcome::Replaced);
+    reap_is!(test_mac, Some(dst), false, ReapOutcome::Deferred);
+    reap_is!(test_mac, Some(dst), true, ReapOutcome::Removed);
+    let master_only = mac(0x44);
+    let cmd = format!(
+        "bridge fdb add {} dev {vxlan} master extern_learn permanent",
+        mac_str(master_only)
+    );
+    run("sh", &["-ec", &cmd]);
+    reap_is!(master_only, None, true, ReapOutcome::Replaced);
+    let self_only = mac(0x45);
+    let cmd = format!(
+        "bridge fdb add {} dev {vxlan} self dst 127.0.0.30 extern_learn permanent",
+        mac_str(self_only)
+    );
+    run("sh", &["-ec", &cmd]);
+    let self_dst: IpAddr = "127.0.0.30".parse().unwrap();
+    reap_is!(self_only, Some(self_dst), true, ReapOutcome::Removed);
+    let after_reap = dp.dump_snapshot().await.unwrap();
+    assert!(
+        after_reap.find_fdb(vni(), master_only).is_some(),
+        "unstamped master was reaped"
+    );
+    for removed in [test_mac, self_only] {
+        assert!(
+            after_reap.find_fdb(vni(), removed).is_none(),
+            "reap left {removed}"
+        );
+    }
+    // Change only the VXLAN destination after the final dump. A delete
+    // without NDA_DST would silently remove the replacement.
+    let add_self = |verb, addr| {
+        run(
+            "bridge",
+            &[
+                "fdb",
+                verb,
+                &mac_str(self_only),
+                "dev",
+                vxlan,
+                "self",
+                "dst",
+                addr,
+                "extern_learn",
+                "permanent",
+            ],
+        );
+    };
+    add_self("add", "127.0.0.30");
+    dp.reap_remote_fdb(vni(), None, self_only, Some(self_dst), || {
+        add_self("replace", "127.0.0.99");
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        dp.dump_snapshot()
+            .await
+            .unwrap()
+            .find_fdb(vni(), self_only)
+            .and_then(|row| row.dst),
+        Some(other)
+    );
+    dp.apply(&DataplaneOp::AddRemoteFdb {
+        vni: vni(),
+        mac: test_mac,
+        vlan: None,
+        dst,
+    })
+    .await
+    .unwrap();
     dp.apply(&DataplaneOp::RemoveRemoteFdb {
         vni: vni(),
         mac: test_mac,

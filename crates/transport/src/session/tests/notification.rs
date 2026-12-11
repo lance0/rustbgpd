@@ -90,6 +90,10 @@ impl tracing::Subscriber for SessionLogCapture {
 
 fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
     metadata.target() == "authoritative_batch_phase"
+        || (*metadata.level() == tracing::Level::INFO
+            && ["peer", "afi", "safi", "reason"]
+                .iter()
+                .all(|field| metadata.fields().field(field).is_some()))
         || notification_log_metadata(metadata)
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)
@@ -3409,4 +3413,49 @@ fn ignored_refresh_warnings_follow_schedule_and_reconnect_reset() {
             }
         }
     }
+}
+
+/// RFC 5291 §5 via RFC 5492: a structurally malformed ORF capability in an
+/// OPEN — a family block whose ORF-Type/role count overruns the value — is
+/// rejected with OPEN Message Error / Unspecific before the session
+/// negotiates; the peer never reaches Established, its ORF ROUTE-REFRESH
+/// would otherwise fall back to an unfiltered table because the capability
+/// did not survive the wire decode.
+#[tokio::test]
+async fn a_malformed_orf_capability_rejects_the_open_before_negotiation() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    let open = rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            rustbgpd_wire::Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            rustbgpd_wire::Capability::FourOctetAs { asn: 65002 },
+            // Family block (Ipv4, Unicast) claiming two ORF-Type/role
+            // pairs but carrying one: the count overruns the value.
+            rustbgpd_wire::Capability::Unknown {
+                code: rustbgpd_wire::constants::capability_code::OUTBOUND_ROUTE_FILTERING,
+                data: bytes::Bytes::from_static(&[0, 1, 0, 1, 2, 64]),
+            },
+        ],
+    };
+    session.drive_fsm(Event::OpenReceived(open)).await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    let notification = read_until_notification(&mut server).await;
+    assert_eq!(
+        (notification.code, notification.subcode),
+        (rustbgpd_wire::NotificationCode::OpenMessage, 0),
+        "a malformed ORF capability is an OPEN Message Error / Unspecific"
+    );
+    assert!(
+        session.negotiated.is_none(),
+        "the session never negotiated with the malformed OPEN"
+    );
 }

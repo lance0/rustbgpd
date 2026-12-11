@@ -361,10 +361,18 @@ fn locked_captured_bytes_are_the_only_source_semantics_authority() {
     let start = source.find("fn migrate(").unwrap();
     let end = source[start..].find("\nfn apply(").unwrap() + start;
     let migrate = &source[start..end];
-    assert!(migrate.contains("load_captured_config(text, &resolved, \"migration source\")"));
+    assert!(
+        migrate.contains("load_captured_config(text, load_base.as_deref(), \"migration source\")")
+    );
     assert!(!migrate.contains("Config::load_with_diagnostics("));
+    // Relative inputs resolve from boot's lexical base (the symlink's
+    // directory), never from the canonical target or the process cwd.
+    assert!(migrate.contains("load_base_dir(&request.config_path)"));
+    let base = &source[source.find("fn load_base_dir(").unwrap()..];
+    assert!(base.contains("absolute_config_path(spelled)"));
+    assert!(!migrate.contains("set_current_dir"));
     let loader = &source[source.find("fn load_captured_config(").unwrap()..];
-    assert!(loader.contains("Config::load_toml_with_diagnostics(content, label)"));
+    assert!(loader.contains("Config::load_toml_with_diagnostics_at(content, label, base_dir)"));
 }
 
 #[test]
@@ -386,6 +394,116 @@ fn symlink_is_preserved_and_resolved_target_is_replaced() {
         fs::read_to_string(target)
             .unwrap()
             .contains("config_epoch = 1")
+    );
+}
+
+const MIGRATION_CONFIG_WITH_RPOL: &str = r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+runtime_state_dir = "/tmp/rustbgpd-config-migration"
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+enabled = true
+path = "/tmp/rustbgpd-config-migration/grpc.sock"
+mode = 0o600
+principal = "operator"
+
+[security.grpc]
+enforcement = "tier"
+
+[security.grpc.roles]
+operator = "operator"
+
+[policy]
+rpol_files = ["policy.rpol"]
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+import_policy_chain = ["guard"]
+"#;
+
+const MIGRATION_POLICY: &str = r#"policy guard {
+    term accept-all { accept }
+}
+"#;
+
+/// Relative `rpol_files` resolve from the symlink's own directory, exactly
+/// as boot resolves them (`--migrate-config` used to canonicalize first and
+/// fail a layout boot accepts).
+#[test]
+fn migration_resolves_relative_policy_files_beside_the_symlink_like_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("srv");
+    let etc_dir = dir.path().join("etc");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::create_dir_all(&etc_dir).unwrap();
+    let target = real_dir.join("config.toml");
+    let link = etc_dir.join("config.toml");
+    fs::write(&target, MIGRATION_CONFIG_WITH_RPOL).unwrap();
+    fs::write(etc_dir.join("policy.rpol"), MIGRATION_POLICY).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let output = run(&[&link], &["pin-legacy", "--offline"]);
+    let (stdout, stderr) = text(&output);
+    assert!(
+        output.status.success(),
+        "{stdout}
+{stderr}"
+    );
+    assert_eq!(
+        stdout,
+        "migration action=pin-legacy result=changed written=true\n"
+    );
+    // The write side still lands on the real target and keeps the symlink.
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::read_to_string(&target)
+            .unwrap()
+            .contains("config_epoch = 1")
+    );
+}
+
+/// The reverse layout — the policy file only beside the target — is refused,
+/// exactly as boot refuses it.
+#[test]
+fn migration_refuses_policy_files_that_only_resolve_beside_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("srv");
+    let etc_dir = dir.path().join("etc");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::create_dir_all(&etc_dir).unwrap();
+    let target = real_dir.join("config.toml");
+    let link = etc_dir.join("config.toml");
+    fs::write(&target, MIGRATION_CONFIG_WITH_RPOL).unwrap();
+    fs::write(real_dir.join("policy.rpol"), MIGRATION_POLICY).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let output = run(&[&link], &["pin-legacy", "--offline"]);
+    let (stdout, stderr) = text(&output);
+    assert!(
+        !output.status.success(),
+        "{stdout}
+{stderr}"
+    );
+    assert!(
+        stderr.contains("migration source validation failed"),
+        "{stderr}"
+    );
+    assert!(
+        !fs::read_to_string(&target)
+            .unwrap()
+            .contains("config_epoch = 1"),
+        "a refused migration writes nothing"
     );
 }
 

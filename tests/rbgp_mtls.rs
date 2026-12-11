@@ -141,6 +141,33 @@ remote_asn = 65002
         command.args(args);
         assert_success(&output(command).await);
     }
+    // rbgp and the listener prefer the same post-quantum hybrid group:
+    // every certificate event this test's connections produced carries the
+    // hybrid group, and none carries the classical fallback. The daemon
+    // runs log_format = "json" here, so the events are the JSON spelling;
+    // the text format quotes both fields differently and is out of scope
+    // for this assertion.
+    let logs = fs::read_to_string(&log).unwrap();
+    let groups: Vec<Option<String>> = logs
+        .lines()
+        .filter(|line| line.contains(r#""event":"grpc_tls_client_certificate""#))
+        .map(|line| {
+            line.split(r#""key_exchange_group":""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .map(str::to_string)
+        })
+        .collect();
+    assert!(
+        !groups.is_empty(),
+        "no grpc_tls_client_certificate events: {logs}"
+    );
+    assert!(
+        groups
+            .iter()
+            .all(|group| group.as_deref() == Some("X25519MLKEM768")),
+        "{groups:?}"
+    );
     let token = dir.join("bearer.token");
     fs::write(&token, "private-fixture-token\n").unwrap();
     let mut command = cli(&addr, &certs, Some("operator"));

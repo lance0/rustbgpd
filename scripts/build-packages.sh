@@ -65,13 +65,22 @@ for unit in rustbgpd.service 'rustbgpd@.service'; do
         echo "error: $source ExecStart no longer matches the expected /usr/local/bin path; update this script" >&2
         exit 1
     }
+    grep -q '^ExecStopPost=-/usr/local/bin/rustbgpd ' "$source" || {
+        echo "error: $source ExecStopPost no longer matches the expected -/usr/local/bin path; update this script" >&2
+        exit 1
+    }
     sed -e 's|^ExecStart=/usr/local/bin/rustbgpd |ExecStart=/usr/bin/rustbgpd |' \
-        -e 's|^ExecStopPost=/usr/local/bin/rustbgpd |ExecStopPost=/usr/bin/rustbgpd |' \
+        -e 's|^ExecStopPost=-/usr/local/bin/rustbgpd |ExecStopPost=-/usr/bin/rustbgpd |' \
         "$source" > "$pkgroot/lib/systemd/system/$unit"
 done
-grep -qxF 'ExecStart=/usr/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml' \
+grep -qxF 'ExecStart=/usr/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i /var/lib/rustbgpd/%i/activation/current/config.toml' \
     "$pkgroot/lib/systemd/system/rustbgpd@.service" || {
     echo "error: packaged template changed the per-handle activation config path" >&2
+    exit 1
+}
+grep -qxF 'ExecStopPost=-/usr/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i' \
+    "$pkgroot/lib/systemd/system/rustbgpd@.service" || {
+    echo "error: packaged template changed the per-handle core-isolation ExecStopPost" >&2
     exit 1
 }
 

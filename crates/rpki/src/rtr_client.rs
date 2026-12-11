@@ -67,9 +67,10 @@ pub const EXPIRE_MAX_SECS: u64 = 172_800;
 /// complete within this window is broken or hostile.
 const TRANSACTION_DEADLINE: Duration = Duration::from_mins(5);
 
-/// Record budget for one RTR transaction (VRPs + ASPAs, announce +
+/// Default record budget for one RTR transaction (VRPs + ASPAs, announce +
 /// withdraw). The global VRP set is well under 1M; 4M leaves years of
-/// headroom while bounding worst-case collection memory.
+/// headroom. A configured `max_records_per_cache` above this raises the
+/// transaction cap with it; the wire-byte budget bounds collection memory.
 const MAX_TRANSACTION_RECORDS: usize = 4_000_000;
 
 /// Wire-byte budget for one RTR transaction.
@@ -570,6 +571,18 @@ impl RtrClient {
     #[must_use]
     pub fn with_record_limits(mut self, max_records: usize, budget: Arc<RecordBudget>) -> Self {
         self.max_records = max_records;
+        // A configured per-cache cap above the default transaction cap
+        // raises the transaction cap with it: the fixed 4M default would
+        // refuse a config the operator raised on purpose. The wire-byte
+        // budget backstops the raise, and how early it binds depends on
+        // the PDU mix: 268435456 bytes allows at most 22M records (the
+        // 12-byte ASPA withdrawal PDU, the smallest) and larger PDUs hit
+        // it sooner (8.4M of the 32-byte IPv6 Prefix PDU), so a
+        // transaction between those points fails on bytes even with a
+        // 10M record cap. Staging adds allocation beyond the wire bytes
+        // (about 2.7x: 32 B per 12 B withdrawal, 24 B per 20 B IPv4
+        // PDU).
+        self.max_transaction_records = MAX_TRANSACTION_RECORDS.max(max_records);
         self.record_budget = budget;
         self
     }
@@ -4609,6 +4622,31 @@ mod tests {
                 session_id: 7,
                 serial: prior,
             }
+        );
+    }
+
+    /// A configured per-cache record cap above the default transaction
+    /// cap raises the transaction cap with it
+    /// (`max(MAX_TRANSACTION_RECORDS, max_records)`): without this, a
+    /// `max_records_per_cache` of 5,000,000 still refused a 4M+1-record
+    /// transaction with `TransactionLimit` the operator's config was
+    /// meant to allow. The wire-byte budget continues to bound collection
+    /// memory. Red on the parent: the parent leaves the cap at 4,000,000.
+    #[test]
+    fn a_configured_record_cap_above_default_raises_the_transaction_cap() {
+        let budget = std::sync::Arc::new(RecordBudget::new(10_000_000));
+        let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), mpsc::channel(1).0);
+        assert_eq!(client.max_transaction_records, 4_000_000);
+
+        let raised = zero_retry_client("127.0.0.1:1".parse().unwrap(), mpsc::channel(1).0)
+            .with_record_limits(5_000_000, std::sync::Arc::clone(&budget));
+        assert_eq!(raised.max_transaction_records, 5_000_000);
+
+        let lowered = zero_retry_client("127.0.0.1:1".parse().unwrap(), mpsc::channel(1).0)
+            .with_record_limits(1_000, std::sync::Arc::clone(&budget));
+        assert_eq!(
+            lowered.max_transaction_records, 4_000_000,
+            "a cap below the default never lowers the transaction cap"
         );
     }
 

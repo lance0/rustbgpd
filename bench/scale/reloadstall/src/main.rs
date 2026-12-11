@@ -2776,15 +2776,10 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                         };
                         let [total_prefixes, total_prefixes6] = rctx.totals;
                         let mut nlri = split_unicast_families(&parsed);
-                        if let Some(probe) = rctx.wait_probe.as_ref() {
-                            // Members receive the probe prefix (fleet chains carry no
-                            // probe term); count it and keep it out of every other measure.
-                            if update_wait::WaitProbe::take(&mut nlri, &parsed.attributes).is_some()
-                            {
-                                probe.member_receipt();
-                                if nlri.families() == 0 {
-                                    continue;
-                                }
+                        if let Some(probe) = &rctx.wait_probe {
+                            // Members receive the markers; exclude them from fleet inventory.
+                            if probe.strip_member_markers(&mut nlri) && nlri.families() == 0 {
+                                continue;
                             }
                         }
                         if let Some(fleet) = &rctx.pacing {
@@ -4011,6 +4006,24 @@ fn env_u64(name: &str, default: u64) -> u64 {
     }
 }
 
+fn quiet_probe_gap(
+    mode: Option<&str>,
+    gap: Option<&str>,
+) -> Result<Option<Duration>, &'static str> {
+    match mode {
+        None | Some("0") if gap.is_none() => Ok(None),
+        None | Some("0") => Err("RELOADSTALL_QUIET_GAP_MS requires RELOADSTALL_QUIET_PROBE=1"),
+        Some("1") => gap
+            .unwrap_or("75")
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| (50..=100).contains(ms))
+            .map(|ms| Some(Duration::from_millis(ms)))
+            .ok_or("RELOADSTALL_QUIET_GAP_MS must be an integer from 50 to 100"),
+        _ => Err("RELOADSTALL_QUIET_PROBE must be 0 or 1"),
+    }
+}
+
 /// Reload slots that carry a trailing max-prefix trip cycle (soak mode).
 fn is_trip_slot(reload: u32, trip_every: u32) -> bool {
     trip_every != 0 && reload.is_multiple_of(trip_every)
@@ -5004,6 +5017,19 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let gap = quiet_probe_gap(
+        std::env::var("RELOADSTALL_QUIET_PROBE").ok().as_deref(),
+        std::env::var("RELOADSTALL_QUIET_GAP_MS").ok().as_deref(),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
+    assert!(
+        gap.is_none() || wait_probe.is_some(),
+        "RELOADSTALL_QUIET_PROBE needs the update-wait probe or its silent pacing twin"
+    );
+    let wait_probe = wait_probe.map(|p| p.with_quiet_gap(gap));
     assert!(
         rejoin_metrics_addr.ip().is_loopback() && rejoin_metrics_addr.port() > 0,
         "RELOADSTALL_REJOIN_METRICS_ADDR must be loopback with nonzero port"
@@ -7465,6 +7491,22 @@ mod tests {
             Some(30),
             "completion time is stable"
         );
+    }
+
+    #[test]
+    fn quiet_source_requires_a_receipt_gap_between_50_and_100_ms() {
+        assert_eq!(quiet_probe_gap(None, None), Ok(None));
+        for (value, ms) in [(None, 75), (Some("50"), 50), (Some("100"), 100)] {
+            assert_eq!(
+                quiet_probe_gap(Some("1"), value),
+                Ok(Some(Duration::from_millis(ms)))
+            );
+        }
+        for value in ["", "-1", "49", "101", "75.5"] {
+            assert!(quiet_probe_gap(Some("1"), Some(value)).is_err());
+        }
+        assert!(quiet_probe_gap(None, Some("75")).is_err());
+        assert!(quiet_probe_gap(Some("yes"), None).is_err());
     }
 
     #[test]

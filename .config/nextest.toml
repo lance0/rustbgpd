@@ -1,0 +1,26 @@
+# cargo-nextest configuration for the dispatch-only nextest spike and, if the
+# spike adopts it, the core test jobs.
+#
+# The default filter drops the harness=false allocation binary: it ignores
+# `--list`, so nextest cannot enumerate it. Run it with
+# `cargo test -p rustbgpd-transport --bin rejected-route-store-allocation`.
+[profile.default]
+default-filter = "not binary_id(rustbgpd-transport::bin/rejected-route-store-allocation)"
+
+# The two BFD flood tests open real sockets on UDP/3784. Their in-process
+# mutex does not cross nextest's process boundary, so serialize them.
+[test-groups]
+bfd-udp-3784 = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary_id(rustbgpd::bin/rustbgpd) & (test(=bfd_runtime::linux::flood::shutdown_is_serviced_under_packet_flood) | test(=bfd_runtime::linux::flood::flood_on_one_receive_socket_does_not_starve_another))"
+test-group = "bfd-udp-3784"
+
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 10 }
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+path = "junit.xml"

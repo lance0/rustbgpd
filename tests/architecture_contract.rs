@@ -188,7 +188,10 @@ fn root_daemon_depends_on_every_graphed_library_crate() {
     let daemon_dependencies = regular_internal_dependencies(&root_manifest);
     let expected = graph
         .keys()
-        .filter(|name| name.as_str() != "cli")
+        // `cli` belongs to the root integration-test surface (asserted
+        // below), and `tls` is the one graphed crate the daemon reaches
+        // only indirectly through `api` (asserted below as well).
+        .filter(|name| !matches!(name.as_str(), "cli" | "tls"))
         .cloned()
         .collect::<BTreeSet<_>>();
     let graphed_crates = graph.keys().cloned().collect::<BTreeSet<_>>();
@@ -207,6 +210,21 @@ fn root_daemon_depends_on_every_graphed_library_crate() {
             .collect::<BTreeSet<_>>(),
         BTreeSet::from(["cli".to_owned()]),
         "the client crate belongs only to the root integration-test surface"
+    );
+
+    // The `tls` exemption, spelled out: the daemon never depends on it
+    // directly; every daemon-reaching path into `tls` goes through `api`,
+    // which owns the gRPC listener's TLS configuration. The daemon crate
+    // reaches `tls` only through `api`, never directly.
+    let api_manifest = read_toml(&repository_root().join("crates/api/Cargo.toml"));
+    let api_dependencies = regular_internal_dependencies(&api_manifest);
+    assert!(
+        daemon_dependencies.iter().all(|name| name != "tls"),
+        "the daemon must not depend on tls directly"
+    );
+    assert!(
+        api_dependencies.contains("tls"),
+        "api must carry tls; the daemon reaches it only through api"
     );
 }
 

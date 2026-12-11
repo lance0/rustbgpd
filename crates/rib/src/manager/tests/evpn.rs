@@ -3347,10 +3347,10 @@ fn evpn_history_and_live_broadcast_share_arc() {
         &broadcast
     ));
 
-    let (reply, result) = oneshot::channel();
-    manager.handle_query_evpn_route_event_history(None, None, None, &BTreeSet::new(), 0, reply);
-    let mut owned = result.blocking_recv().unwrap();
-    owned[0].timestamp_unix_ms = 42;
+    let mut owned = manager
+        .handle_query_evpn_route_event_history(None, None, None, &BTreeSet::new(), 0, None)
+        .events;
+    owned[0].1.timestamp_unix_ms = 42;
     assert_eq!(
         manager
             .evpn_route_event_history
@@ -3361,14 +3361,15 @@ fn evpn_history_and_live_broadcast_share_arc() {
     );
 }
 
-async fn query_evpn_event_history(
+async fn query_evpn_event_history_page(
     tx: &mpsc::Sender<RibUpdate>,
     peer: Option<PeerId>,
     route_type: Option<u8>,
     rd: Option<RouteDistinguisher>,
     event_types: BTreeSet<RouteEventType>,
     limit: usize,
-) -> Vec<crate::event::EvpnRouteEvent> {
+    before_seq: Option<u64>,
+) -> crate::event::EvpnRouteEventHistoryPage {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryEvpnRouteEventHistory {
         peer: peer.map(PeerId::addr),
@@ -3379,11 +3380,28 @@ async fn query_evpn_event_history(
         rd,
         event_types,
         limit,
+        before_seq,
         reply: reply_tx,
     })
     .await
     .unwrap();
     reply_rx.await.unwrap()
+}
+
+async fn query_evpn_event_history(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: Option<PeerId>,
+    route_type: Option<u8>,
+    rd: Option<RouteDistinguisher>,
+    event_types: BTreeSet<RouteEventType>,
+    limit: usize,
+) -> Vec<crate::event::EvpnRouteEvent> {
+    query_evpn_event_history_page(tx, peer, route_type, rd, event_types, limit, None)
+        .await
+        .events
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
 }
 
 #[tokio::test]
@@ -3564,13 +3582,106 @@ async fn evpn_event_history_capacity_evicts_oldest_event() {
         .unwrap();
     }
 
-    let history = query_evpn_event_history(&tx, None, Some(2), None, BTreeSet::new(), 0).await;
+    let mut pages = Vec::new();
+    let mut before_seq = None;
+    loop {
+        let page =
+            query_evpn_event_history_page(&tx, None, Some(2), None, BTreeSet::new(), 0, before_seq)
+                .await;
+        assert!(page.events.len() <= EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE);
+        let next = page.has_more.then(|| page.events[0].0);
+        pages.push(page.events.into_iter().map(|(_, e)| e).collect::<Vec<_>>());
+        let Some(next) = next else {
+            break;
+        };
+        before_seq = Some(next);
+    }
+    assert_eq!(
+        pages.len(),
+        EVPN_ROUTE_EVENT_HISTORY_CAPACITY / EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE
+    );
+    let history: Vec<_> = pages.into_iter().rev().flatten().collect();
     assert_eq!(history.len(), EVPN_ROUTE_EVENT_HISTORY_CAPACITY);
     assert_eq!(history[0].key.route_type(), 2);
     let rustbgpd_wire::EvpnRouteKey::MacIp { mac: first_mac, .. } = history[0].key else {
         panic!("expected Type 2 key");
     };
     assert_eq!(first_mac.octets(), [0x02, 0x00, 0x00, 0, 0, 1]);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn evpn_event_history_paging_across_live_pushes_and_evictions() {
+    let (tx, rx) = mpsc::channel(256);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let peer_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let peer = peer_v4(peer_addr);
+    tx.send(registering_peer_up(peer, 0)).await.unwrap();
+    let push_mac = |index: usize| {
+        let b = u32::try_from(index).unwrap().to_be_bytes();
+        let mac = [0x02, 0x00, 0x00, b[1], b[2], b[3]];
+        RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![make_evpn_macip(peer_addr, mac, Some(0), false)],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }
+    };
+    // Fill the ring completely: seqs 1..=4096 (indices 0..4096).
+    for index in 0..EVPN_ROUTE_EVENT_HISTORY_CAPACITY {
+        tx.send(push_mac(index)).await.unwrap();
+    }
+
+    // Fetch first (newest) page: seqs 3841..=4096.
+    let first =
+        query_evpn_event_history_page(&tx, None, Some(2), None, BTreeSet::new(), 0, None).await;
+    assert_eq!(first.events.len(), EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE);
+    assert!(first.has_more);
+    let mut before_seq = Some(first.events[0].0);
+    let mut pages = vec![first.events];
+
+    // Push 100 new events mid-walk, evicting the oldest 100 retained events (seqs 1..=100).
+    let evicted = 100usize;
+    for index in EVPN_ROUTE_EVENT_HISTORY_CAPACITY..(EVPN_ROUTE_EVENT_HISTORY_CAPACITY + evicted) {
+        tx.send(push_mac(index)).await.unwrap();
+    }
+
+    // Continue walking backward to exhaustion: no duplicates, only evicted 1..=100 missing.
+    while let Some(bound) = before_seq {
+        let page = query_evpn_event_history_page(
+            &tx,
+            None,
+            Some(2),
+            None,
+            BTreeSet::new(),
+            0,
+            Some(bound),
+        )
+        .await;
+        before_seq = page.has_more.then(|| page.events[0].0);
+        if !page.events.is_empty() {
+            pages.push(page.events);
+        }
+    }
+
+    let seqs: Vec<u64> = pages
+        .into_iter()
+        .rev()
+        .flatten()
+        .map(|(seq, _)| seq)
+        .collect();
+    let expected: Vec<u64> =
+        ((evicted as u64 + 1)..=(EVPN_ROUTE_EVENT_HISTORY_CAPACITY as u64)).collect();
+    assert_eq!(seqs, expected);
 
     drop(tx);
     handle.await.unwrap();

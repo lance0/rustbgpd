@@ -27,8 +27,11 @@ derive_memory_harness() {
 prepare_role_tree() {
     local tree=$1 harness=$2
     # Preserve each source's manifests, dependency pins and lockfile. The
-    # harness manifest must already agree before freezing only its source.
-    cmp "$repository/bench/scale/rrharness/Cargo.toml" "$tree/bench/scale/rrharness/Cargo.toml" ||
+    # harness manifest must agree apart from the profiling-only pprof unwinder
+    # feature before freezing only its source.
+    python3 "$checker" check-harness-manifest \
+        "$repository/bench/scale/rrharness/Cargo.toml" \
+        "$tree/bench/scale/rrharness/Cargo.toml" ||
         fail 'harness manifest drift would confound the shared harness'
     cp -- "$harness/main.rs" "$harness/recovery_memory.rs" "$tree/bench/scale/rrharness/src/"
     python3 "$checker" instrument-observer "$tree"

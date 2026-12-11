@@ -500,7 +500,8 @@ replacement by an identical marker remains the value-identity limit.
 BLACKHOLE-marked best route the daemon has observed: `installed`
 (`installed` / `owned` / `adopted` / `adopted_pending_reap`), `rejected`
 (`broad_prefix` / `not_ebgp` / `active_limit_exceeded` / `install_rate_limited`), or `failed` (`foreign_route_exists`,
-`dump_failed`, `remove_failed`, `reap_failed`, `ownership_state_unavailable`,
+`dump_failed`, `install_unknown`, `remove_unknown`, `kernel_unresponsive`,
+`remove_failed`, `reap_failed`, `ownership_state_unavailable`,
 `receipt_write_failed`, or the kernel install error). The same surface is available as JSON with
 `rbgp -j rib blackholes`. Adoption and reaping are counted by
 `bgp_blackhole_discard_adopted_total` and
@@ -759,6 +760,8 @@ rejected at `Config::load`. There is no "TLS-without-mTLS" half-mode by
 design. When enabled, the daemon presents the server certificate, requires
 every client to present a certificate signed by `tls_client_ca_file`, and
 rejects unverified clients at the TLS layer before any gRPC handler runs.
+The listener negotiates TLS 1.3 only, with two key-exchange groups; see
+[TLS protocol and key exchange](security.md#grpc-tls-protocol-and-key-exchange).
 Config loading checks file readability and PEM framing. Both `--check` modes
 also run startup credential staging to parse the TLS material and check the
 cert/key match without binding listeners. SIGHUP
@@ -1053,7 +1056,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `peer_group`           | string   | no       | --      | Named peer-group to inherit transport and policy defaults from      |
 | `admin_down`           | bool     | no       | false   | Keep the configured neighbor administratively down: added disabled at startup, no connection attempts, inbound connections refused, still listed in `rbgp neighbor` and metrics. Inherits from the peer group. See [Administrative down](#administrative-down-admin_down) |
 | `admin_down_reason`    | string   | no       | --      | RFC 9003 shutdown communication sent with the Cease/Administrative Shutdown when `admin_down` takes an Established session down. UTF-8, at most 128 bytes: RFC 9003 allows 255 octets, but rustbgpd [sends at most 128](rfc-notes.md#rfc-8203--admin-shutdown-communication) so an RFC 8203-only peer still accepts it. Inherits from the peer group |
-| `hold_time`            | u16      | no       | 90      | BGP hold timer in seconds (0 or >= 3)            |
+| `hold_time`            | u16      | no       | 90      | BGP hold timer in seconds (0 or >= 3). A negotiated value of 0 disables BGP Hold and Keepalive timers but enables TCP keepalive on that connection. See [Hold Time Floor](rfc-notes.md#hold-time-floor) for probe timing. |
 | `min_hold_time`        | u16      | no       | unset   | Minimum hold time accepted from the peer (3..=65535). The effective local `hold_time` must be non-zero and at least this value; a peer proposal of 0 is rejected. |
 | `send_hold_time`       | u32      | no       | (auto)  | RFC 9687 send hold timer in seconds: tear the session down when the peer stops draining its TCP socket for this long. 0 disables; non-zero must be > `hold_time`. Default: `max(480, 2 × hold_time)` per RFC 9687 §6. Pending outbound queue admission uses the same interval: with the writer's frame queue full and no write completing for that long, the session sends Cease/8; when the next frame's reserved byte allowance cannot fit the writer's byte budget, the send hold timer itself bounds the write in flight. When 0, admission still has the default finite resource deadline (Cease/8) for either wait, counted from the last completed write |
 | `slow_peer_threshold_pct` | u8    | no       | 50      | Slow-peer detection: backlog threshold as a percentage (1--100) of the outbound writer buffer. The peer is a slow-peer candidate while its buffered outbound updates stay at or above this fraction of the writer's frame capacity, or its writer's unwritten bytes stay at or above this fraction of the byte admission ceiling. That ceiling is the 655,358-byte writer budget less one maximum-size UPDATE, plus one byte (589,824 B with Extended Messages, 651,263 B without): the level at which admission waits for writes to complete, so 100 means byte-blocked |
@@ -1082,8 +1085,8 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `tcp_ao`               | table or array | no | -- | Ordered TCP-AO keyring for static neighbors (RFC 5925; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation) |
 | `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882; `multihop = true` selects RFC 5883; static neighbors only; attachment changes apply on SIGHUP, profile definitions require restart) |
 | `tcp_mss`              | u16      | no       | --      | TCP maximum segment size clamp in bytes (`TCP_MAXSEG`, 88..=32767; Linux). Set on the active-open socket before connect; each bound passive listener socket takes the smallest effective value across resolved static neighbors of the same address family before listen, so an IPv4 tunnel constraint does not down-clamp IPv6 sessions. Dynamic-range peer groups cannot set it. Restart-required |
-| `ttl_security`         | bool     | no       | false   | Enable GTSM / TTL security (RFC 5082, Linux only). Outbound packets use TTL/Hop-Limit 255. Without `ttl_security_hops`, inbound packets must arrive with exactly 255, preserving the historical one-hop policy |
-| `ttl_security_hops`    | non-zero u8 | no    | 1 when GTSM is enabled | Maximum expected peer distance for GTSM (1--255). Requires effective `ttl_security = true`; inbound packets below `256 - ttl_security_hops` are dropped by `IP_MINTTL` / `IPV6_MINHOPCOUNT`. Inherits from peer groups and may be overridden per neighbor |
+| `ttl_security`         | bool     | no       | false   | Enable GTSM / TTL security (RFC 5082, Linux >= 4.2). Outbound packets use TTL/Hop-Limit 255. Without `ttl_security_hops`, inbound packets must arrive with exactly 255, preserving the historical one-hop policy. Passive-open sessions gate reads until `TCP_INFO.tcpi_bytes_acked` covers our outbound `OPEN`, preventing pipelined pre-`accept()` flights from bypassing post-accept `IP_MINTTL` / `IPV6_MINHOPCOUNT` |
+| `ttl_security_hops`    | non-zero u8 | no    | 1 when GTSM is enabled | Maximum expected peer distance for GTSM (1--255). Requires effective `ttl_security = true`; inbound packets below `256 - ttl_security_hops` are dropped by `IP_MINTTL` / `IPV6_MINHOPCOUNT` (and passive-open sessions wait for a filtered ACK of our outbound `OPEN` before reading pipelined input). Inherits from peer groups and may be overridden per neighbor |
 | `families`             | [string] | no       | (auto)  | Address families to negotiate (see below)        |
 | `required_families`    | [string] | no       | `[]`    | Families that must appear in the final negotiated intersection; must be a subset of effective `families` |
 | `graceful_restart`     | bool     | no       | true    | Enable Graceful Restart receiving speaker (RFC 4724) |
@@ -2079,6 +2082,8 @@ the peer via MP-BGP capabilities. Supported values:
 - `"rtc"` — Route Target Constrain (AFI 1, SAFI 132, RFC 4684). Strict
   per-peer VPN and EVPN reflection filtering: a negotiated peer with empty
   RTC interest receives nothing, with RFC-faithful 96-bit prefix matching.
+  The gate reads each route's received Route Targets before export policy
+  for grouped and private peers alike.
   EVPN routes are filtered by their Route Targets (RFC 7432 §7.10), and
   Type 4 Ethernet Segment routes by their ES-Import RT (§7.6).
 - `"l3vpn_ipv4_flowspec"` — IPv4 VPN FlowSpec (AFI 1, SAFI 134, RFC 8955 §8)
@@ -6111,7 +6116,9 @@ otherwise. Dropping an entry never raises a link. Held links are released:
 
 - on clean shutdown, after the EVPN sessions close;
 - after any exit by `rustbgpd --release-core-isolation --runtime-state-dir DIR`,
-  which the shipped systemd unit runs as `ExecStopPost=`. It does not read the
+  which both shipped systemd units (`rustbgpd.service` and `rustbgpd@.service`)
+  run as `ExecStopPost=-` (recording any helper failure in the journal without
+  restarting a cleanly stopped daemon). It does not read the
   config, refuses while a daemon holds the lock, exits 0 only when no owned link
   is left down, and exits 1 for a missing directory, an unreadable receipt or an
   ambiguous entry. Supervisors without a stop hook (plain containers, runit,

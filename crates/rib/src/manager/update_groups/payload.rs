@@ -2008,12 +2008,46 @@ pub(in crate::manager) struct VpnGroupDelta {
     /// Newly staged post-policy route (source-faithful, ADR-0077 §6), or
     /// `None` for a withdrawal.
     pub(in crate::manager) new: Option<VpnRibRoute>,
+    /// Pre-policy source attributes for `new` when export policy changed
+    /// extended communities; `None` when `new`'s extended communities equal
+    /// the received Route Targets.
+    pub(in crate::manager) new_source_attrs: Option<Arc<AttrSet>>,
     /// Prior staged entry for the key, cloned before commit (one clone
     /// per delta, total). `None` = the key was not previously staged.
     pub(in crate::manager) old: Option<VpnRibRoute>,
+    /// Pre-policy source attributes for `old` when stored in
+    /// `group.vpn_source_attrs` before commit; `None` when `old`'s extended
+    /// communities equaled its received Route Targets.
+    pub(in crate::manager) old_source_attrs: Option<Arc<AttrSet>>,
+    /// True when export policy normalized the post-policy route to be equal to
+    /// `old`, so only the pre-policy Route Targets changed: members whose
+    /// visibility did not flip skip re-announcing an identical wire route.
+    pub(in crate::manager) post_policy_unchanged: bool,
     /// Decision attribution of the permitting evaluation — join-time counter
     /// replay residue, exactly like [`GroupDelta::policy_label`].
     pub(in crate::manager) policy_label: Option<PolicyLabel>,
+}
+
+impl VpnGroupDelta {
+    /// Received (pre-policy) extended communities for `old`, or `&[]` when
+    /// absent.
+    pub(in crate::manager) fn old_rt_ecs(&self) -> &[ExtendedCommunity] {
+        self.old_source_attrs
+            .as_deref()
+            .map(AttrSet::extended_communities)
+            .or_else(|| self.old.as_ref().map(VpnRibRoute::extended_communities))
+            .unwrap_or(&[])
+    }
+
+    /// Received (pre-policy) extended communities for `new`, or `&[]` when
+    /// absent.
+    pub(in crate::manager) fn new_rt_ecs(&self) -> &[ExtendedCommunity] {
+        self.new_source_attrs
+            .as_deref()
+            .map(AttrSet::extended_communities)
+            .or_else(|| self.new.as_ref().map(VpnRibRoute::extended_communities))
+            .unwrap_or(&[])
+    }
 }
 
 /// Result of one shared VPN staging pass over a group: deltas (already
@@ -2060,24 +2094,27 @@ impl VpnGroupStageOutput {
             let had = delta
                 .old
                 .as_ref()
-                .is_some_and(|old| old.peer != member && rt_passes(filter, old));
+                .is_some_and(|old| old.peer != member && rt_passes(filter, delta.old_rt_ecs()));
             let gets = delta
                 .new
                 .as_ref()
-                .is_some_and(|new| new.peer != member && rt_passes(filter, new));
+                .is_some_and(|new| new.peer != member && rt_passes(filter, delta.new_rt_ecs()));
             (delta.new.is_some() && had && !gets).then_some(delta.key)
         })
     }
 }
 
-/// Whether a staged VPN route passes a member's RFC 4684 RT filter:
-/// no filter (SAFI 132 not negotiated — group-uniform via the key), or
-/// any of the route's extended communities falls inside the membership.
-/// REUSES [`RtcMembership::matches_any`] — the one implementation of
-/// RTC matching semantics (design §2.2: there is no second copy of the
-/// 96-bit covering-prefix core to drift).
-pub(in crate::manager) fn rt_passes(filter: Option<&RtcMembership>, route: &VpnRibRoute) -> bool {
-    filter.is_none_or(|membership| membership.matches_any(route.extended_communities()))
+/// Whether a route's received (pre-policy) extended communities pass a
+/// member's RFC 4684 RT filter: no filter (SAFI 132 not negotiated —
+/// group-uniform via the key), or any extended community falls inside the
+/// membership. REUSES [`RtcMembership::matches_any`] — the one
+/// implementation of RTC matching semantics (design §2.2: there is no second
+/// copy of the 96-bit covering-prefix core to drift).
+pub(in crate::manager) fn rt_passes(
+    filter: Option<&RtcMembership>,
+    rts: &[ExtendedCommunity],
+) -> bool {
+    filter.is_none_or(|membership| membership.matches_any(rts))
 }
 
 /// Per-member VPN emit for one shared staging pass — the design §2.2
@@ -2085,10 +2122,10 @@ pub(in crate::manager) fn rt_passes(filter: Option<&RtcMembership>, route: &VpnR
 /// `Φ_m.matches_any`; a non-RTC group passes `None` = the slice-1
 /// degenerate `pass ≡ true` case):
 ///
-/// - `had`  = `old` exists ∧ `old.peer ≠ member` ∧ `pass_m(old)`
-/// - `gets` = `new` exists ∧ `new.peer ≠ member` ∧ `pass_m(new)`
-/// - emit: `gets` → announce `new`; `had ∧ ¬gets` → withdraw `(key, 0)`;
-///   else skip.
+/// - `had`  = `old` exists ∧ `old.peer ≠ member` ∧ `pass_m(old_rt_ecs)`
+/// - `gets` = `new` exists ∧ `new.peer ≠ member` ∧ `pass_m(new_rt_ecs)`
+/// - emit: `gets` (and `!had ∨ !post_policy_unchanged`) → announce `new`;
+///   `had ∧ ¬gets` → withdraw `(key, 0)`; else skip.
 ///
 /// Returns the member's net advertised-count delta per VPN family slot
 /// `[vpnv4, vpnv6]` (`gets ∧ ¬had` = +1, `had ∧ ¬gets` = −1) — the
@@ -2126,14 +2163,16 @@ pub(in crate::manager) fn emit_vpn_group_deltas_for_member_with_checkpoint(
         let had = delta
             .old
             .as_ref()
-            .is_some_and(|old| old.peer != member && rt_passes(filter, old));
+            .is_some_and(|old| old.peer != member && rt_passes(filter, delta.old_rt_ecs()));
         let gets = delta
             .new
             .as_ref()
-            .is_some_and(|new| new.peer != member && rt_passes(filter, new));
+            .is_some_and(|new| new.peer != member && rt_passes(filter, delta.new_rt_ecs()));
         let slot = GroupRibOut::vpn_count_slot(&delta.key) - 2;
         if gets {
-            announce(delta.new.as_ref().expect("gets implies new exists"));
+            if !had || !delta.post_policy_unchanged {
+                announce(delta.new.as_ref().expect("gets implies new exists"));
+            }
             if !had {
                 count_delta[slot] += 1;
             }

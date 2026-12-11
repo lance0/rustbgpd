@@ -38,8 +38,8 @@ use std::net::IpAddr;
 use thiserror::Error;
 
 use super::uapi::{
-    NHA_FDB, NHA_GATEWAY, NHA_GROUP, NHA_ID, NexthopGrp, Nhmsg, RTM_DELNEXTHOP, RTM_GETNEXTHOP,
-    RTM_NEWNEXTHOP,
+    AF_BRIDGE, NDMSG_SIZE, NHA_FDB, NHA_GATEWAY, NHA_GROUP, NHA_ID, NexthopGrp, Nhmsg,
+    RTM_DELNEXTHOP, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
 };
 
 // ---------------------------------------------------------------------
@@ -308,6 +308,31 @@ pub(crate) fn encode_dump(seq: u32) -> Result<Vec<u8>, NexthopEncodeError> {
     Ok(out)
 }
 
+/// Encode an `RTM_GETNEIGH` dump request scoped to `AF_BRIDGE` — the
+/// host-wide bridge-FDB dump the GC reference census parses for
+/// `NDA_NH_ID`. `ndm_ifindex` is zero (every port), and no
+/// VNI / VLAN / MAC filter is set, so rows on unassignable ports or
+/// other VNIs are returned too.
+pub(crate) fn encode_neigh_dump(seq: u32) -> Result<Vec<u8>, NexthopEncodeError> {
+    let mut body = Vec::with_capacity(NDMSG_SIZE);
+    body.push(AF_BRIDGE); // ndm_family
+    body.push(0); // ndm_pad1
+    body.extend_from_slice(&0u16.to_ne_bytes()); // ndm_pad2
+    body.extend_from_slice(&0i32.to_ne_bytes()); // ndm_ifindex: all ports
+    body.extend_from_slice(&0u16.to_ne_bytes()); // ndm_state: any
+    body.push(0); // ndm_flags
+    body.push(0); // ndm_type
+    debug_assert_eq!(body.len(), NDMSG_SIZE);
+
+    let flags = NLM_F_REQUEST | NLM_F_DUMP;
+    let hdr = build_nlmsghdr(body.len(), RTM_GETNEIGH, flags, seq)?;
+
+    let mut out = Vec::with_capacity(16 + body.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +544,33 @@ mod tests {
         assert_outbound_pid_zero(&bytes);
         normalize_seq(&mut bytes);
         assert_eq!(bytes, DEL_ID200);
+    }
+
+    /// Expected bytes for `encode_neigh_dump(seq=0)`.
+    /// Total 28 bytes = 16 `nlmsghdr` + 12 `ndmsg`.
+    const GETNEIGH_AF_BRIDGE_DUMP: &[u8] = &[
+        // nlmsghdr (16 bytes)
+        0x1C, 0x00, 0x00, 0x00, // nlmsg_len = 28
+        0x1E, 0x00, // nlmsg_type = RTM_GETNEIGH (30 = 0x1E)
+        0x01, 0x03, // flags = REQUEST(1) | DUMP(0x300) = 0x301
+        0x00, 0x00, 0x00, 0x00, // seq (normalized)
+        0x00, 0x00, 0x00, 0x00, // pid
+        // ndmsg (12 bytes)
+        0x07, // ndm_family = AF_BRIDGE
+        0x00, // ndm_pad1
+        0x00, 0x00, // ndm_pad2
+        0x00, 0x00, 0x00, 0x00, // ndm_ifindex = 0 (every port)
+        0x00, 0x00, // ndm_state = 0 (any state)
+        0x00, // ndm_flags
+        0x00, // ndm_type
+    ];
+
+    #[test]
+    fn neigh_dump_matches_expected_af_bridge_bytes() {
+        let mut bytes = encode_neigh_dump(42).unwrap();
+        assert_outbound_pid_zero(&bytes);
+        normalize_seq(&mut bytes);
+        assert_eq!(bytes, GETNEIGH_AF_BRIDGE_DUMP);
     }
 
     #[test]
