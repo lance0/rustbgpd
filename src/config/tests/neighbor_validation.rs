@@ -1920,3 +1920,13 @@ fn tcp_ao_pin_keeps_same_address_neighbors_apart() {
     );
     assert_eq!(identities(&runtime), owned(&[("eth0", false)]));
 }
+
+#[test]
+fn neighbor_address_rejects_ipv4_mapped_ipv6() {
+    let err =
+        parse(&valid_toml().replace(r#"address = "10.0.0.2""#, r#"address = "::ffff:10.0.0.2""#))
+            .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("IPv4-mapped IPv6"), "{text}");
+    assert!(text.contains("use the IPv4 form 10.0.0.2"), "{text}");
+}

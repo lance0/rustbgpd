@@ -1,5 +1,6 @@
 use rustbgpd_rib::PeerId;
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
@@ -1083,6 +1084,29 @@ impl PeerManager {
         }
     }
 
+    /// A dynamic range whose peer group enforces MD5 or GTSM on the
+    /// startup-pinned listener covers `address`; runtime CRUD cannot extend
+    /// that listener inventory, so an add there must go through SIGHUP.
+    fn covering_listener_auth_range(&self, address: IpAddr) -> Option<&str> {
+        let host = (address, if address.is_ipv4() { 32 } else { 128 });
+        self.current_config
+            .dynamic_neighbors
+            .iter()
+            .find_map(|range| {
+                let (range_addr, range_len) = crate::config::effective_prefix_str(&range.prefix)?;
+                if !crate::config::dynamic_prefixes_intersect(host, (range_addr, range_len)) {
+                    return None;
+                }
+                let groups = &self.current_config.peer_groups;
+                let md5 =
+                    crate::config::md5_listener_key_for_dynamic_range(range, groups).is_some();
+                let gtsm =
+                    crate::config::ttl_security_listener_policy_for_dynamic_range(range, groups)
+                        .is_some_and(|policy| policy.hops.is_some());
+                (md5 || gtsm).then_some(range.prefix.as_str())
+            })
+    }
+
     pub(super) async fn runtime_create_peer_classified(
         &mut self,
         spec: Box<PresenceAwareNeighborCreate>,
@@ -1094,6 +1118,19 @@ impl PeerManager {
         let peer = PeerKey::new(address, spec.interface.clone());
         if self.peers.contains_key(&peer) {
             return Err(PeerLifecycleError::AlreadyExists(peer));
+        }
+        // A covering dynamic range's peer group applies MD5 or GTSM as a
+        // prefix selector on the same startup-pinned BGP listener. Accepting
+        // this create would add a static neighbor the range's kernel key or
+        // floor applies to, while the persisted file fails validation at the
+        // next SIGHUP (MD5) or silently inherits the range floor (GTSM).
+        if let Some(range) = self.covering_listener_auth_range(peer.address) {
+            return Err(PeerLifecycleError::RestartRequired(format!(
+                "peer {peer} is covered by dynamic range {range:?}, whose peer group applies \
+                 md5_password or ttl_security on the startup-pinned BGP listener; runtime peer \
+                 CRUD cannot change inbound listener enforcement — add the neighbor through \
+                 the config file and SIGHUP"
+            )));
         }
 
         let mut next_config = self.current_config.clone();
