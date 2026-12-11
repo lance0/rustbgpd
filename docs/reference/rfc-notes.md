@@ -2080,8 +2080,9 @@ or finite.
   resumable revalidation, including losing Add-Path changes; infeasible rules
   remain available in the received-peer diagnostic view. Local injection stays
   trusted origination. This adds no FlowSpec forwarding dataplane.
-- See [ADR-0035](../adr/0035-flowspec.md) and the superseding validation decision
-  in [ADR-0135](../adr/0135-flowspec-feasibility.md).
+- See [ADR-0035](../adr/0035-flowspec.md) and
+  [ADR-0135](../adr/0135-flowspec-feasibility.md), which supersedes only its
+  deferred feasibility-validation decision.
 
 ---
 

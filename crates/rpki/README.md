@@ -137,6 +137,7 @@ The crate-root facade exports the primary application surface:
 - `VrpEntry`, `VrpTable`, `CoveringVrp`, `CoveringVrps`,
   `MAX_COVERING_VRPS`, `AspaRecord`, and `AspaTable`
 - `AspaInvalidHop`, `AspaVerificationResult`, and `ValidationSnapshot`
+- `rpki_origin`, which resolves the RFC 6811 §2 origin ASN of an `AS_PATH`
 - `RtrClient`, `RtrClientConfig`, `VrpUpdate`, `RTR_EXPIRE_MAX_SECS`,
   `RecordBudget`, `DEFAULT_MAX_CACHE_RECORDS`, and `DEFAULT_MAX_TOTAL_RECORDS`
 - `CacheInventoryAttachment`, `CacheUpdateHandle`, `CacheQueryHandle`,

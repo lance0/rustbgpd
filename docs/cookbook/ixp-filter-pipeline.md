@@ -227,6 +227,9 @@ will change — compare the candidate with the running daemon:
 rbgp config diff "$STATE/candidate/config.toml"
 ```
 
+`rbgp config diff` is `operator_only`, so a read-only monitoring credential
+is refused; use the local Unix socket or an operator credential.
+
 A joining member is listed under `Neighbors:` as `+ <address> (AS <asn>)`
 and a leaving one as `-`; changed neighbor fields are annotated hot-applied /
 session reset / restart required. The output ends with the route the reload

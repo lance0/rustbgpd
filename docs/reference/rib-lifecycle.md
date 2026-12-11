@@ -10,7 +10,10 @@ question about any operation is: how long is the longest single turn, and
 what waits behind it? The answer depends on the shape of the session. This
 page gives it per shape and per stage.
 
-It describes v0.84.0 and changes on main through November 23, 2026.
+It was written for v0.84.0 and changes on main through November 23, 2026.
+Later changes updated the sections they touched, and the
+[policy](#policy-or-config-change) and [restart](#restart) sections were
+checked again against v0.87.0.
 rustbgpd is public alpha overall; nothing here is a compatibility promise.
 The [stability guide](stability.md) says which route-server and
 route-reflector surfaces carry the narrow v1 contract and which families
@@ -41,7 +44,7 @@ finishes the unit it is in, and one unit can be a whole table.
 
 | Shape | [Session comes up](#session-comes-up) | [Steady state](#steady-state) | [Receiver falls behind](#receiver-falls-behind) | [Refresh, ORF, RTC](#refresh-orf-and-rt-constrain) | [Policy change](#policy-or-config-change) | [Restart](#restart) | [Session ends](#session-ends) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | Read gate and window bound the input ahead of another peer's update, not one pass | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | Nothing filtered: **bounded turns**, updates held until commit. Otherwise one shared turn | **paced** between batches; input held inside a batch | Selection **one turn**. Large fanout **paced** |
+| Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | Read gate and window bound the input ahead of another peer's update, not one pass | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | Filtered routes unchanged: **bounded turns**, updates held until the inventory is sealed. Otherwise one shared turn | **paced** between batches; input held inside a batch | Selection **one turn**. Large fanout **paced** |
 | Group-shareable export policy | Single-best unicast table build and initial table **paced** | As plain | As plain | As plain | As plain | As plain; not measured with policy | As plain. Policy shape not measured |
 | Route-server control, single best | Table build **one turn**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | Configured role | Table build and initial table together in **one turn**; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
@@ -127,12 +130,16 @@ What backs each **paced** and **bounded turns** mark:
   [ADR-0105](../adr/0105-grouped-export-policy-transition.md) and its
   [receipt](../perf/prestaged-transition-inventory-2026-10.md): 700 peers
   with export policy, 400,400 prefixes. The path takes only a change that
-  filters no route in either the old or the new group (an attribute-only
+  leaves the set of filtered routes as it was (an attribute-only
   change). While the transition is pending
   the actor serves readiness at every poll and a bounded number of reads
-  between the polls before commit; route input, timers and resync work
+  between the polls before commit. Route input waits until the inventory is
+  sealed; unicast updates can then run between polls, while session
+  changes, timers and resync work
   stay queued until the commit finishes or the transition falls back
-  (`run_actor` in [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs)).
+  (`run_actor` in [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs);
+  `an_update_at_a_sealed_seam_reaches_the_outside_receiver_before_the_next_poll`
+  in [`clean_transition_wire_order.rs`](../../crates/rib/src/manager/tests/work_scaling/clean_transition_wire_order.rs)).
 - *Policy change, members paced by command.*
   `paced_reload_matches_the_per_peer_reference_with_route_chunks_between_steps`
   and `paced_budget_admits_exactly_while_the_predicted_turn_fits` in
@@ -262,9 +269,12 @@ table, and hands updates to each session over a bounded channel.
     queued at once.
   - **The trade:** the small UPDATEs served between queued departures each
     cost one distribution pass, so in a 50-member simultaneous flap on a
-    700-member server the withdrawals reach surviving members about 1.45
-    times slower at the median. The departure rule below bounds that at
-    about 1.5 times.
+    700-member server the withdrawals reach surviving members later at the
+    median: about 1.1 times with ordinary traffic and about 1.6 times under
+    a steady stream of small UPDATEs
+    ([measurement](https://github.com/lance0/rustbgpd/pull/3987)). The
+    departure rule below bounds the number of these passes per departure,
+    not their wall-clock cost.
   - **Bounds:** after each such UPDATE the queue's head is admitted before
     the next one, so queued work always advances. A paced departure lets one
     pass per 16,384 receiver-keys of its own completed pages, as the first
@@ -319,7 +329,8 @@ one an ordinary registration waits behind queued input. A session
 eligible for the paced build (single-best unicast, first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
 in paced turns that run between queued input. A later member skips the
-build. Every session then gets its table in one turn; for a first member
+build. Every session then gets its table, in pages if it takes the paged
+replay below and otherwise in one turn; for a first member
 that did not take the paced build, that is the same turn as the build.
 
 **Registration.** The transport sends `PeerUp` with the negotiated families
@@ -434,7 +445,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   build and the replay together. Not measured for those shapes.
 
 **Initial table.** `send_initial_table` replays the group table (or, for a
-private receiver, walks the Loc-RIB) and commits the result in one turn:
+private receiver, walks the Loc-RIB). Unless the paged replay below
+applies, it commits the result in one turn:
 its own turn after a paced build, the registration turn otherwise. It is
 a whole-table operation: one per peer at a time, not charged against the
 receiver's row credit ([`outbound_credit.rs`](../../crates/rib/src/outbound_credit.rs)).
@@ -755,7 +767,7 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
 and the receiver is marked dirty and resynced as a whole peer, counted in
-the same metric (`owing_fallback`).
+`bgp_rib_outbound_owing_fallback_total`.
 
 **Group member.** A shared family has no owed set. A member whose channel
 cannot take a group update is marked dirty, and the group keeps what the
@@ -931,28 +943,46 @@ changed sessions to the RIB, which moves them by one of three paths.
   [receipt](../perf/prestaged-transition-inventory-2026-10.md), 700 peers,
   400,400 prefixes). Clean means grouped to grouped across one pair of
   groups, with no dirty member, Add-Path, per-client best, ORF,
-  RT-Constrain, VPN or other private family, and no route filtered by
-  policy or blocked by a role's OTC check in either group. So the path
-  covers changes that alter attributes only; a policy that filters even
-  one route takes one of the paths below. A poll works in strides of
+  RT-Constrain, VPN or other private family, and no route blocked by a
+  role's OTC check in either group. Both groups must filter the same routes
+  for the same reasons (`stable_denials`). The check scans the smaller of
+  the two filtered-route tables, and only if it has at most 64 slots. In a
+  hashed table a slot is an allocated bucket, not a route: 64 buckets hold
+  up to 56 routes, and two tables that keep large allocations can be refused
+  with very few routes in them. So the path covers changes that alter attributes
+  only; a change in what is filtered, or a check refused by that bound,
+  takes one of the paths below. A poll works in strides of
   1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
   so several strides can run in one poll
   (`commit_flush_uses_full_poll_budget_before_parking` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  The strides are not caps on a poll. Two snapshot steps can still walk a
-  whole table in one poll (the Loc-RIB's prefixes when the destination
-  group is new, and the destination table's keys when no pre-staged
-  inventory can be used:
-  `begin_policy_transition_group` and
-  `begin_clean_policy_transition_inventory` in
+  The strides are not caps on a poll. One snapshot step can still walk a
+  whole table in one poll: the destination table's keys, when no pre-staged
+  inventory can be used (`begin_clean_policy_transition_inventory` in
   [`policy_transition.rs`](../../crates/rib/src/manager/update_groups/policy_transition.rs)).
+  A new destination group reads the Loc-RIB in pages, one per poll.
   The last commit poll settles pending End-of-RIB markers and helper-stale
-  withdrawals for the movers. From the first poll to the commit or the
-  fallback, route input, timers and resync work stay queued. The RIB
+  withdrawals for the movers. The RIB
   answers readiness at every poll and a bounded number of reads between
-  polls before commit. Other peers' updates therefore wait for the whole transition,
-  in bounded turns.
+  polls before commit. Route input waits while the destination is staged and
+  its inventory is built. Once that inventory is sealed, queued unicast-only
+  UPDATEs can run between polls (`admit_clean_transition_seam` in
+  [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)):
+  - Peers outside the two groups get the change at once. Members of the two
+    groups get it after the last commit envelope, or before the reply if the
+    transition falls back.
+  - At most 1,024 prefixes can be owed to the two groups this way. An UPDATE
+    that does not fit closes the lane for the rest of the transition,
+    counted as
+    `bgp_rib_paced_fallback_total{job="clean_transition",cause="scan_repair_limit"}`.
+  - Session changes, refreshes, End-of-RIB, policy and prefix-limit
+    commands, timers and resync work still wait for the commit or the
+    fallback, with everything queued behind them.
+  - The lane stays closed while a conditional advertisement is defined,
+    FlowSpec validation is enabled, a selection deferral may hold a family,
+    or a member of either group is dirty, has a refused exact export or has
+    an outbound prefix limit.
 - **Shared cohort in an authoritative batch.** When a reload or rollback
   moves one group to a new destination and the Loc-RIB holds at least
   10,000 winners, the RIB can build the destination across several turns. The movers must export a single best path and send
@@ -984,17 +1014,23 @@ changed sessions to the RIB, which moves them by one of three paths.
   wait for commit. The RIB accounts for changed winners before publishing
   the destination. Inventory comparison, membership and outbound commit
   still run together, and the batch replies after that work finishes.
-  An occupied destination already has its table. Larger or more complex
-  policies, dual-stack, mixed-family and multi-pair batches keep their
-  previous construction path. A whole per-client-best group moving to one
+  An occupied destination already has its table. Below 10,000 winners, and
+  for larger or more complex policies, dual-stack and multi-pair batches,
+  one turn builds any missing destination table, compares the tables and
+  commits the members (`apply_batched_group_transition` in
+  [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
+  A cohort that cannot move together, such as one that also sends another
+  family, joins the remaining members below.
+  A whole per-client-best group moving to one
   new chain can still share one payload
   and skip per-member resync
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
 - **Remaining members, paced by command.** Every other changed member
   (ungrouped, still in its initial replay or a paced reconcile, per-client
-  best outside a shared cohort, or sending EVPN, VPN, labeled unicast,
-  FlowSpec or BGP-LS) is handed back, and the peer
+  best outside a shared cohort, with an outbound prefix limit, held by a
+  selection deferral that cannot prove the member holds its group's rows, or
+  sending EVPN, VPN, labeled unicast, FlowSpec or BGP-LS) is handed back, and the peer
   manager applies them a few per command (`walk_paced_export_policies` in
   [`policy.rs`](../../src/peer_manager/policy.rs)). A command takes as
   many members as are predicted to fit 250 ms and always at least one;
@@ -1241,8 +1277,9 @@ threshold applies to ordinary loss outside graceful restart.
   checkpoint around allocation or release. Owned buffers and nonempty
   filtered work keep those checkpoints. In the 150-receiver, 37,000-route
   private-unicast departure, the measured change took convergence from
-  3.05 s to 2.54 s against the preceding paced implementation, about 1.24×
-  the earlier single-turn baseline. The test with eight private receivers
+  3.05 s to 2.54 s against the preceding paced implementation. The
+  single-turn departure before pacing was faster: 2.54 s is about 1.24
+  times its duration, down from about 1.50 times. The test with eight private receivers
   holds the forced allocation checkpoint count flat from 256 to 1,024
   prefixes per receiver. Grouped unicast and private FlowSpec have separate
   measurements. A dual-stack route server with export policy remains unmeasured.

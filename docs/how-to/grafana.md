@@ -24,7 +24,7 @@ VTEP surface.
 ## Enable the metrics endpoint
 
 Metrics are served by the daemon's built-in Prometheus listener,
-configured in [`CONFIGURATION.md`](../reference/configuration.md#globaltelemetry):
+configured in [`[global.telemetry]`](../reference/configuration.md#globaltelemetry):
 
 ```toml
 [global.telemetry]

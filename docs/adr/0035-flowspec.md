@@ -1,6 +1,7 @@
 # ADR-0035: FlowSpec (RFC 8955 / RFC 8956)
 
-**Status:** Accepted
+**Status:** Accepted (deferred feasibility-validation decision superseded by
+[ADR-0135](0135-flowspec-feasibility.md))
 **Date:** 2026-03-03
 
 ## Context
