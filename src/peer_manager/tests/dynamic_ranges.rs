@@ -897,6 +897,7 @@ async fn dynamic_peer_open_received_updates_remote_asn_and_metric_without_state_
         peer_addr: addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65099,
+        graceful_restart: false,
     })
     .await;
 

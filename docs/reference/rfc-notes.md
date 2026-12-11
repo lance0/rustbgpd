@@ -394,7 +394,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   reconnect backoff, the inbound connection is closed without a
   NOTIFICATION.
 - A configured session that is already Established keeps its connection;
-  the inbound one is closed with Cease 6/7.
+  the inbound one is closed with Cease 6/7. The one exception is a Graceful
+  Restart peer that reconnects while that session is Established; see
+  [RFC 4724 §4.2](#42--procedures-for-the-receiving-speaker).
 - If the configured session's state cannot be read within the peer-query
   deadline when the inbound connection's OPEN arrives, it is treated as
   possibly Established: it keeps its connection and the inbound one is
@@ -412,7 +414,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   candidate exists, the raw TCP connection is closed without a NOTIFICATION,
   and before any BGP message is exchanged, when any of these holds:
   - the neighbor is disabled or BFD-held;
-  - the configured session is Established or in NOTIFICATION backoff;
+  - the configured session is Established without negotiated Graceful
+    Restart, or is in NOTIFICATION backoff;
   - the query for its state times out.
 
 ### §8 — Finite State Machine
@@ -1328,6 +1331,36 @@ restart state in the NEW OPEN after reconnection, not in the dying session.
 A peer whose GR capability lists no usable family also enters retention when
 it advertised LLGR and `llgr_stale_time` is non-zero locally (RFC 9494 §4.2,
 below).
+
+**Reconnect while Established:** RFC 4724 §4.2 covers a restarting peer whose
+old TCP session this side has not seen end: it "MUST treat the subsequent open
+connection from the peer as an indication of the termination of the old TCP
+session", and "the previous TCP session MUST be closed, and the new one
+retained" with no NOTIFICATION. §5 places this on a TCP connection that
+arrives in Established when the session negotiated the capability with at
+least one family. When the Established session negotiated GR for a family and
+local `graceful_restart` is on, an inbound connection becomes a collision
+candidate instead of being dropped, and its OPEN is read on the candidate's
+own task. If that OPEN carries the GR capability, the old connection is closed
+without a NOTIFICATION through the same transport-failure path as a lost
+connection, so the RIB marks the routes stale under the old session's restart
+time, and the candidate becomes the session. The Restart State bit is not
+required: neither §4.2 nor §5 tests it. An OPEN without the capability is an
+ordinary collision with an Established session and is closed with Cease 6/7.
+This is narrower than the RFC and than FRR
+([`bgp_accept`](https://github.com/FRRouting/frr/blob/master/bgpd/bgp_network.c)),
+BIRD (`bgp_incoming_connection`) and OpenBGPD (`session_accept`), which close
+the old session on the TCP connection alone; waiting for a valid OPEN keeps a
+stray connection from ending a healthy session. A candidate accepted before
+the session reached Established keeps the RFC 4271 §6.8 rule even if its OPEN
+arrives later, as in FRR's `bgp_collision_detect`. If the new connection then
+fails, the routes stay stale until the restart timer or a later session's
+End-of-RIB, as for any graceful restart. While the old session's input waits
+for RIB admission, or while it is inside owned output work past the command
+deadline, the close is refused and the new connection is closed with Cease
+6/7; the peer retries. A `[[dynamic_neighbors]]` member keeps the plain
+§6.8 behavior: its reconnect is closed at accept, before its OPEN, and the
+old session ends on its own.
 
 **Family handling:** ALL families from the peer's GR capability are retained
 as stale (not just those with `forwarding_preserved=true`). The

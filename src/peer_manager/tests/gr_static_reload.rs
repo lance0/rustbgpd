@@ -9,6 +9,7 @@
 //! that merely stayed empty.
 
 mod established_import_claim;
+mod restart_reconnect;
 mod staged_commit;
 
 use super::collision::{peer_update, read_bgp_message, send_bgp_message};

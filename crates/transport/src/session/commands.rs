@@ -1744,9 +1744,16 @@ impl PeerSession {
             // A conditional retirement that keeps the session changes
             // nothing, so it is answered below as usual.
             let state = self.fsm.state();
-            let kept = state == SessionState::Established
-                || (matches!(cmd, PeerCommand::ShutdownUnlessConnected { .. })
-                    && matches!(state, SessionState::OpenSent | SessionState::OpenConfirm));
+            let kept = match cmd {
+                PeerCommand::CloseForGracefulRestart { .. } => {
+                    !self.graceful_restart_close_applies()
+                }
+                PeerCommand::ShutdownUnlessConnected { .. } => matches!(
+                    state,
+                    SessionState::Established | SessionState::OpenSent | SessionState::OpenConfirm
+                ),
+                _ => state == SessionState::Established,
+            };
             // Input held only for the fleet-wide ingest bound is ordinary
             // pacing while many peers send at once, not an overloaded RIB:
             // a reload's policy and runtime-config changes still apply. Any
@@ -1786,6 +1793,7 @@ impl PeerSession {
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
                 | PeerCommand::ShutdownUnlessConnected { reply, ticket }
                 | PeerCommand::CollisionDumpUnlessEstablished { reply, ticket }
+                | PeerCommand::CloseForGracefulRestart { reply, ticket }
                     if !kept =>
                 {
                     // A refusal keeps the live actor owned by its caller;
@@ -1852,6 +1860,7 @@ impl PeerSession {
             PeerCommand::ShutdownUnlessEstablished { ticket, .. }
             | PeerCommand::ShutdownUnlessConnected { ticket, .. }
             | PeerCommand::CollisionDumpUnlessEstablished { ticket, .. }
+            | PeerCommand::CloseForGracefulRestart { ticket, .. }
                 if !ticket.claim() =>
             {
                 info!(peer = %self.peer_label, "conditional retirement withdrawn by its caller; ignoring it");
@@ -2357,7 +2366,48 @@ impl PeerSession {
                 self.collision_dump()
             }
             PeerCommand::CollisionDump => self.collision_dump(),
+            PeerCommand::CloseForGracefulRestart { reply, .. }
+                if !self.graceful_restart_close_applies() =>
+            {
+                let _ = reply.send(Ok(false));
+                ControlFlow::Continue(())
+            }
+            PeerCommand::CloseForGracefulRestart { reply, .. } => {
+                // RFC 4724 §4.2: "the previous TCP session MUST be closed,
+                // and the new one retained", with no NOTIFICATION. The
+                // transport failure retains the routes, as a lost
+                // connection would.
+                info!(peer = %self.peer_label, "peer reconnected while Established; closing the old connection as a graceful-restart transport failure");
+                // Decided: reply before the awaited close, so a caller whose
+                // deadline passes during it still learns this session is
+                // ending. The caller joins the task before the handover.
+                let _ = reply.send(Ok(true));
+                self.stop_requested = true;
+                self.reconnect_timer = None;
+                self.fail_connection_locally(
+                    "peer opened a new connection while this one was Established (RFC 4724 §4.2)"
+                        .to_owned(),
+                )
+                .await;
+                self.close_tcp();
+                self.timers.stop_all();
+                ControlFlow::Break(())
+            }
         }
+    }
+
+    /// The session is Established and the peer negotiated Graceful Restart
+    /// for at least one family (RFC 4724 §5), so a transport failure now
+    /// retains its routes. The `SessionDown` check stays the authority.
+    fn graceful_restart_close_applies(&self) -> bool {
+        self.fsm.state() == SessionState::Established
+            && self.config.peer.graceful_restart
+            && !self.received_hard_reset
+            && !self.sent_hard_reset
+            && self
+                .negotiated
+                .as_ref()
+                .is_some_and(|neg| neg.peer_gr_capable)
     }
 
     /// Send Cease/7 (Connection Collision Resolution) and tear down.
