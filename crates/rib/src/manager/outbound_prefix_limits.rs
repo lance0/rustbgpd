@@ -390,9 +390,9 @@ struct PreparedOutboundLimits {
     txn: u64,
     epoch: u64,
     config: OutboundPrefixLimitConfig,
-    /// The sessions the candidate was preflighted against, sorted. They
-    /// decide only who the activation recheck may reject: limits resolve
-    /// for the sessions live at activation.
+    /// The sessions whose complete tables the candidate was preflighted
+    /// against, sorted. They decide only who the activation recheck may
+    /// reject: limits resolve for the sessions live at activation.
     sessions: Vec<(PeerId, u64)>,
 }
 
@@ -427,7 +427,7 @@ fn warn_late_session_over_limit(peer: PeerId, afi: Afi, usage: usize, limit: Non
         family = family_label(afi),
         %usage,
         %limit,
-        "session registered during an outbound prefix-limit change and is above \
+        "session came up around an outbound prefix-limit change and is above \
          its new limit: advertised prefixes stay and net-new prefixes are withheld \
          until usage drops below the limit"
     );
@@ -1405,13 +1405,22 @@ impl RibManager {
             let candidate = self.resolve_outbound_limits(&config, peer);
             let grouped = self.grouped_member_of(peer).is_some();
             for afi in LIMITED_FAMILIES {
-                let Some(limit) = self.changed_outbound_limit(peer, afi, candidate) else {
+                let Some(limit) = self.tightened_outbound_limit(peer, afi, candidate) else {
                     continue;
                 };
                 let usage = self.outbound_limit_install_usage(peer, afi, grouped);
                 if usage > limit.get() as usize {
                     violations.push(over_limit_violation(peer, afi, usage, limit));
                 }
+            }
+            // A session still owed a unicast End-of-RIB has not been sent its
+            // whole initial table, so the count above proves nothing about
+            // the rest of it. Activation treats it like a later arrival.
+            if LIMITED_FAMILIES
+                .into_iter()
+                .any(|afi| self.eor.owes(peer, (afi, Safi::Unicast)))
+            {
+                continue;
             }
             let session_id = self.outbound_session_ids.get(&peer).copied().unwrap_or(0);
             sessions.push((peer, session_id));
@@ -1431,12 +1440,12 @@ impl RibManager {
         }
     }
 
-    /// The maximum `candidate` would newly install for one family, or `None`
-    /// when it removes the limit or keeps the installed one. Keeping a limit
-    /// is neither an addition nor a lowering, so it has no usage
-    /// precondition: a session that activation left above its maximum must
-    /// not make every later transaction fail.
-    fn changed_outbound_limit(
+    /// The maximum `candidate` adds or lowers for one family, or `None` when
+    /// it keeps, raises or removes the installed one. Only an addition or a
+    /// lowering has a usage precondition: a session that activation left
+    /// above its maximum must not make a raise, or any later transaction
+    /// that leaves the limit alone, fail.
+    fn tightened_outbound_limit(
         &self,
         peer: PeerId,
         afi: Afi,
@@ -1449,7 +1458,7 @@ impl RibManager {
             .and_then(|family| family.limit);
         candidate
             .family(afi)
-            .filter(|limit| installed != Some(*limit))
+            .filter(|limit| installed.is_none_or(|installed| *limit < installed))
     }
 
     /// Activate or discard a prepared outbound prefix-limit transaction.
@@ -1463,10 +1472,10 @@ impl RibManager {
     /// Activation rechecks the admission epoch and the lowering
     /// preconditions in one commit, and a prepared session that has grown
     /// past its candidate rejects all of it. A session that registered after
-    /// preparation never had that preflight, and an ordinary session flap
-    /// must not fail a configuration that is already persisted, so one above
-    /// its candidate takes the limit and withholds net-new prefixes until
-    /// its usage drops.
+    /// preparation, or was still being sent its initial table then, never had
+    /// that preflight, and an ordinary session flap must not fail a
+    /// configuration that is already persisted, so one above its candidate
+    /// takes the limit and withholds net-new prefixes until its usage drops.
     pub(super) fn handle_apply_outbound_prefix_limits(
         &mut self,
         txn: u64,
@@ -1554,7 +1563,7 @@ impl RibManager {
             let preflighted = prepared.sessions.binary_search(&(peer, session_id)).is_ok();
             let mut counts = [0; 2];
             for afi in LIMITED_FAMILIES {
-                let Some(limit) = self.changed_outbound_limit(peer, afi, candidate) else {
+                let Some(limit) = self.tightened_outbound_limit(peer, afi, candidate) else {
                     continue;
                 };
                 let usage = self.outbound_limit_install_usage(peer, afi, grouped);
@@ -1653,8 +1662,8 @@ impl RibManager {
     /// Distinct prefixes a limit on `afi` would charge this peer once
     /// installed: the set [`Self::install_outbound_limit`] seeds for a
     /// still-unlimited grouped member, else its current usage. Prepare and
-    /// the apply-time recheck both read this, so a reload is refused before
-    /// any mutation rather than leaving a member over its new limit.
+    /// the apply-time recheck both read this, so a reload that would leave a
+    /// preflighted member over its new limit is refused before any mutation.
     fn outbound_limit_install_usage(&self, peer: PeerId, afi: Afi, grouped: bool) -> usize {
         let usage = self.outbound_family_usage(peer, afi, grouped);
         let Some(proof) = (usage != usize::MAX)
@@ -1680,7 +1689,7 @@ impl RibManager {
 
     /// Move one live family to its new maximum. `seeded` is the family's
     /// [`Self::outbound_limit_install_usage`] from the apply-time recheck. It
-    /// is above `limit` only for a session that registered after preparation,
+    /// is above `limit` only for a session preparation did not preflight,
     /// which opens a blocking episode here and keeps what it was sent.
     fn install_outbound_limit(
         &mut self,
@@ -1712,9 +1721,9 @@ impl RibManager {
         // A formerly unlimited grouped member owns no admitted set, so
         // materialize it as the bounded set the limiter now maintains. The
         // transaction checks measured it (`outbound_limit_install_usage`).
-        // One above its limit holds everything the member was sent, so every
-        // later withdrawal still reaches the peer; it can only shrink until
-        // it is back under the limit.
+        // One above its limit holds everything the member was sent, so while
+        // the member stays grouped a withdrawal of any of it still reaches
+        // the peer; it can only shrink until it is back under the limit.
         let materialized =
             ((grouped || incomplete) && limit.is_some() && previous.is_none()).then(|| {
                 if incomplete {

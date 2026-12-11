@@ -1196,11 +1196,12 @@ live peer — static or accepted dynamic, evaluated by effective value after
 peer-group inheritance — is already at or below the candidate. An over-limit
 family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
-is not a pruning tool. A session that establishes while the edit is being
-applied takes the new maximum too. If it was already sent more, the edit still
-succeeds: the session keeps those prefixes, net-new ones are withheld until
-usage drops below the maximum, and one warning names the peer, family, usage,
-and maximum. For a client whose table v0.61–v0.84 left wrong, see
+is not a pruning tool. An edit that keeps or raises a maximum has no usage
+condition. A session that establishes, or is still being sent its initial
+table, while the edit is being applied takes the new maximum too. If it was
+already sent more, the edit still succeeds: the session keeps those prefixes,
+net-new ones are withheld until usage drops below the maximum, and one warning
+per family names the peer, family, usage, and maximum. For a client whose table v0.61–v0.84 left wrong, see
 [Repair after v0.61–v0.84 export-policy reloads](#repair-after-v061v084-export-policy-reloads).
 Commit-confirmed transactions may only tighten, because
 their automatic undo can only loosen.

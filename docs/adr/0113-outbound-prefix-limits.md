@@ -445,11 +445,14 @@ and generation checks:
   already holds more than its candidate, it takes the limit anyway, and the
   activation succeeds. What it was sent stays advertised, net-new prefixes are
   withheld, headroom reads zero, and the family reports blocking. One warning
-  names the peer, family, usage, and limit. Withdrawals that bring usage below
-  the limit end the episode through the ordinary recovery resync.
+  per family names the peer, family, usage, and limit. Withdrawals that bring
+  usage below the limit end the episode through the ordinary recovery resync.
+- A session still owed a unicast End-of-RIB at preparation was counted before
+  its initial table was complete. Activation treats it like one that registered
+  later. Preparation still rejects it if the partial count is already too high.
 - The usage precondition covers only a family whose limit the candidate adds or
-  changes. An edit that leaves a limit as it is cannot be rejected for that
-  family's usage.
+  lowers. An edit that keeps, raises, or removes a limit cannot be rejected for
+  that family's usage.
 
 A limited grouped member's admitted set is therefore bounded by its limit or
 by what it had been sent at activation, whichever is larger, and only shrinks

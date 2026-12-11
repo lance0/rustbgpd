@@ -6,6 +6,6 @@
   or config transaction reported success. The change now covers every session
   that is up when it takes effect. If such a session was already sent more
   than its new limit, the change still succeeds: the session keeps those
-  prefixes, net-new prefixes are withheld until usage drops below the
-  limit, the family reports blocking, and one warning names the peer, family,
-  usage and limit.
+  prefixes, net-new prefixes are withheld until usage drops below the limit,
+  the family reports blocking, and one warning per family names the peer,
+  family, usage and limit.

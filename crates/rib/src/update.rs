@@ -4135,8 +4135,9 @@ pub enum RibUpdate {
     /// atomically rechecks the admission epoch and the lowering
     /// preconditions; a prepared session that grew past its candidate
     /// rejects the whole activation rather than applying part of it. A
-    /// session that registered after preparation takes the new limit even
-    /// when it is already above it, and withholds net-new prefixes.
+    /// session that registered after preparation, or was still being sent its
+    /// initial table then, takes the new limit even when it is already above
+    /// it, and withholds net-new prefixes.
     ApplyOutboundPrefixLimits {
         /// Transaction identity from the matching prepare.
         txn: u64,

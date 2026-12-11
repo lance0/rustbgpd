@@ -631,20 +631,22 @@ fn replay_wire(output: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut BTre
     }
 }
 
-/// A session that registered after Prepare, under no limit, and already
-/// holds more than its new limit takes it without failing the edit, which is
-/// persisted by then: what it was sent stays, net-new prefixes are withheld,
-/// and dropping below the limit recovers them.
+/// A session that registered after Prepare, under no limit or a higher one,
+/// and already holds more than its new limit takes it without failing the
+/// edit, which is persisted by then: what it was sent stays, net-new prefixes
+/// are withheld, and dropping below the limit recovers them.
 #[test]
 fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
-    for add_path_send_max in [0, 2] {
+    for (add_path_send_max, old) in [(0, None), (2, None), (0, Some(64))] {
         let (mut manager, mut expected) = window_fixture();
         let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
         let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
         let b = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
         let _a_output = session_up(&mut manager, a, 1, 0);
-        let config = || limit_config(&[(a, Some(64), None), (b, Some(2), None)], &[]);
-        prepare(&mut manager, 1, config()).unwrap();
+        let config = |b_limit| limit_config(&[(a, Some(64), None), (b, b_limit, None)], &[]);
+        prepare(&mut manager, 1, config(old)).unwrap();
+        apply(&mut manager, 1, true).unwrap();
+        prepare(&mut manager, 2, config(Some(2))).unwrap();
         let mut output = session_up_with_paths(&mut manager, b, 2, 0, add_path_send_max);
         assert_eq!(
             manager.grouped_member_of(b).is_some(),
@@ -654,7 +656,26 @@ fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
         replay_wire(&mut output, &mut wire);
         assert_eq!(wire, expected);
 
-        apply(&mut manager, 1, true).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            level: tracing::Level::WARN,
+            events: Arc::clone(&captured),
+        }
+        .scoped();
+        apply(&mut manager, 2, true).unwrap();
+        drop(subscriber);
+        let events = std::mem::take(&mut *captured.lock().unwrap());
+        let [warning] = &events[..] else {
+            panic!("expected one warning: {events:?}");
+        };
+        for (field, value) in [
+            ("peer", b.label().clone()),
+            ("family", "ipv4_unicast".to_string()),
+            ("usage", "4".to_string()),
+            ("limit", "2".to_string()),
+        ] {
+            assert_eq!(warning.0.get(field), Some(&value), "{events:?}");
+        }
         assert_eq!(ipv4_limit(&manager, a), NonZeroU32::new(64));
         let row = |manager: &RibManager| {
             let row = manager.outbound_prefix_limit_rows(b).swap_remove(0);
@@ -664,8 +685,8 @@ fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
         assert_eq!(manager.outbound_limit_recovery_for(b), Vec::<Afi>::new());
 
         // A later edit that keeps this limit is not refused for the usage.
-        prepare(&mut manager, 2, config()).unwrap();
-        apply(&mut manager, 2, true).unwrap();
+        prepare(&mut manager, 3, config(Some(2))).unwrap();
+        apply(&mut manager, 3, true).unwrap();
         assert_eq!(row(&manager), (4, Some(2), Some(0), true));
 
         // A net-new prefix is withheld; an admitted one still updates.
@@ -681,8 +702,19 @@ fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
         );
         assert_eq!(row(&manager), (4, Some(2), Some(0), true));
 
-        // Still at the limit after two withdrawals, below it after a third.
-        for (gone, usage) in [(0..2, 2), (2..3, 1)] {
+        // A lowering is still refused for the usage. A raise never is, even
+        // one that stays below it: the session goes on blocking.
+        let refused = prepare(&mut manager, 4, config(Some(1))).unwrap_err();
+        assert_eq!((refused[0].peer, refused[0].usage), (b, 4));
+        prepare(&mut manager, 5, config(Some(3))).unwrap();
+        apply(&mut manager, 5, true).unwrap();
+        while manager.drain_outbound_limit_recovery() {}
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected);
+        assert_eq!(row(&manager), (4, Some(3), Some(0), true));
+
+        // At the limit after one withdrawal, below it after a second.
+        for (gone, usage) in [(0..1, 3), (1..2, 2)] {
             let gone: Vec<_> = gone
                 .map(|index| (install_route(Afi::Ipv4, index, source).prefix, 0))
                 .collect();
@@ -699,14 +731,19 @@ fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
         expected.insert(withheld.prefix);
         replay_wire(&mut output, &mut wire);
         assert_eq!(wire, expected);
-        assert_eq!(row(&manager), (2, Some(2), Some(0), false));
+        assert_eq!(row(&manager), (3, Some(3), Some(0), false));
     }
 }
 
 /// A grouped member above its limit keeps its advertised state in step with
 /// what the peer holds when it answers a route refresh, when its writer falls
-/// behind, and when it leaves its group: every prefix it was sent is
-/// withdrawn once its route goes.
+/// behind, and when it leaves its group with nothing unsent: every prefix it
+/// was sent is withdrawn once its route goes.
+///
+/// A member that is behind when it leaves its group is not covered, because
+/// that case does not work for any member at or above its limit. Its private
+/// table starts empty, so the limit admits a new set of prefixes, and ones the
+/// peer already holds can be withheld without a withdrawal.
 #[test]
 fn outbound_limit_member_above_its_limit_tracks_its_wire() {
     for leaves_group in [false, true] {
