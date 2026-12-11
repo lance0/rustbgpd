@@ -1000,6 +1000,24 @@ peer_group = "{group}"
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ipv4_mapped_looking_short_prefix_is_accepted() {
+    // Only the effective network matters: `::ffff:192.0.2.0/0` masks to
+    // `::/0`, an ordinary IPv6 default range, and `/64` masks inside `::/64`.
+    for prefix in ["::ffff:192.0.2.0/0", "::ffff:192.0.2.0/64"] {
+        parse(&dynamic_tcp_ao_toml(&format!(
+            r#"
+[[dynamic_neighbors]]
+prefix = "{prefix}"
+peer_group = "ix-members"
+"#
+        )))
+        .unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn md5_range_over_link_local_rejects_interface_only_neighbor() {
     let err = parse(&dynamic_tcp_ao_toml(
@@ -1024,6 +1042,7 @@ families = ["ipv6_unicast"]
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn tcp_ao_range_over_link_local_rejects_interface_only_neighbor() {
     let err = parse(&dynamic_tcp_ao_toml(
@@ -1092,6 +1111,7 @@ md5_password = "host-secret"
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn md5_range_outside_link_local_is_accepted_with_interface_only_neighbor() {
     parse(&dynamic_tcp_ao_toml(

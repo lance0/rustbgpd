@@ -1701,31 +1701,31 @@ impl Config {
                 }
                 _ => {}
             }
-            // The IPv6 listener is V6ONLY and range matching is family-exact,
-            // so a mapped range can never cover a member. Name the IPv4 form.
-            if let IpAddr::V6(v6) = addr
-                && let Some(v4) = v6.to_ipv4_mapped()
-            {
-                let hint = if len >= 96 {
-                    format!("{v4}/{}", len - 96)
-                } else {
-                    v4.to_string()
-                };
-                return Err(ConfigError::InvalidDynamicNeighbor {
-                    reason: format!(
-                        "dynamic_neighbors[{i}]: IPv4-mapped IPv6 prefix {:?} is not usable; \
-                         use the IPv4 form {hint}",
-                        dn.prefix
-                    ),
-                });
-            }
-
             // Reject exact-duplicate effective prefixes. Overlapping ranges of
             // DIFFERENT lengths are allowed (longest-prefix-match resolves
             // them); two ranges covering the IDENTICAL prefix are ambiguous, so
             // fail at config time rather than letting the runtime matcher pick
             // one by declaration order.
             let key = effective_prefix(addr, len);
+
+            // The IPv6 listener is V6ONLY and range matching is family-exact,
+            // so a range inside the IPv4-mapped space can never cover a
+            // member. Judge the effective network: a shorter prefix that only
+            // looks mapped before masking (for example `::ffff:192.0.2.0/0`
+            // is `::/0`) is an ordinary IPv6 range.
+            if len >= 96
+                && let IpAddr::V6(v6) = key.0
+                && let Some(v4) = v6.to_ipv4_mapped()
+            {
+                return Err(ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}]: IPv4-mapped IPv6 prefix {:?} is not usable; \
+                         use the IPv4 form {v4}/{}",
+                        dn.prefix,
+                        len - 96
+                    ),
+                });
+            }
             if !seen_prefixes.insert(key) {
                 return Err(ConfigError::InvalidDynamicNeighbor {
                     reason: format!(
