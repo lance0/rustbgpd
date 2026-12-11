@@ -238,6 +238,24 @@ these causes:
   flood entry`. Delete every zero-MAC row on that port; see
   [BUM flooding](evpn-vtep-setup.md#bum-flooding-ingress-replication).
 
+### Access port still suppresses flooding after a crash
+
+If an Ethernet Segment port was non-DF when rustbgpd stopped, Linux keeps
+its bridge-port flood flags. If the segment or port binding was removed
+before restart, rustbgpd no longer manages that port and cannot tell who
+set its flags. This is separate from a missing zero-MAC VXLAN flood row.
+
+Inspect the affected access port with `bridge -d link show dev "$port"`.
+If it has left EVPN management **and its intended policy allows all three
+flood classes**, restore unknown-unicast, multicast and broadcast flooding:
+
+```bash
+bridge link set dev "$port" flood on mcast_flood on bcast_flood on
+bridge -d link show dev "$port"
+```
+
+Do not apply this to a port still suppressed by DF election or another controller.
+
 ## Duplicate-MAC / mobility noise
 
 Duplicate-MAC detection runs per `(VNI, MAC)` using the RFC 7432 §15.1

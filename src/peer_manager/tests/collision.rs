@@ -688,6 +688,7 @@ async fn collision_local_wins_drops_inbound_candidate() {
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
 
@@ -752,6 +753,7 @@ async fn collision_equal_router_ids_larger_remote_as_promotes_dynamic_inbound() 
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 4_200_000_001,
+        graceful_restart: false,
     })
     .await;
 
@@ -817,6 +819,7 @@ async fn collision_equal_router_ids_larger_local_four_octet_as_drops_inbound() {
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
 
@@ -881,6 +884,7 @@ async fn collision_equal_router_id_and_as_drops_inbound_defensively() {
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65001,
+        graceful_restart: false,
     })
     .await;
 
@@ -1092,7 +1096,7 @@ async fn production_collision_promotion_transfers_capacity_after_primary_termina
         "inactive candidate must not overwrite the primary"
     );
 
-    mgr.resolve_collision(key(peer_addr), Ipv4Addr::new(10, 0, 0, 2), 65002)
+    mgr.resolve_collision(key(peer_addr), Ipv4Addr::new(10, 0, 0, 2), 65002, false)
         .await;
 
     assert!(terminated.load(Ordering::SeqCst));
@@ -1162,6 +1166,7 @@ async fn stale_collision_notifications_do_not_mutate_current_peer() {
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
     mgr.handle_session_notification(SessionNotification::BackToIdle {
@@ -1476,41 +1481,6 @@ async fn disable_peer_stays_disabled() {
     handle.await.unwrap();
 }
 
-#[tokio::test]
-async fn inbound_during_established_dropped() {
-    // Verify the handle_inbound match arm for Established works.
-    let (tx, rx) = mpsc::channel(16);
-    let (rib_tx, _rib_rx) = mpsc::channel(64);
-    let metrics = BgpMetrics::new();
-    let mgr = PeerManager::new(
-        rx,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
-        None,
-        None,
-        metrics,
-        rib_tx,
-        None,
-    );
-    let handle = tokio::spawn(mgr.run());
-
-    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-
-    // Add peer
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(PeerManagerCommand::AddPeer {
-        config: make_config(addr, 65002),
-        sync_config_snapshot: false,
-        reply: reply_tx,
-    })
-    .await
-    .unwrap();
-    assert!(reply_rx.await.unwrap().is_ok());
-
-    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
-    handle.await.unwrap();
-}
-
 /// Load-bearing capacity telemetry proof: removing the constructor seed, the
 /// successful-accept refresh, or the ordinary `BackToIdle` removal refresh
 /// breaks the exact 0 → 1 → 0 process-global gauge sequence.
@@ -1754,6 +1724,7 @@ async fn assert_candidate_promoted_over_connectionless_primary(primary_state: Se
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
 
@@ -1800,6 +1771,7 @@ async fn assert_candidate_promoted_over_connectionless_primary(primary_state: Se
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
     mgr.handle_session_notification(SessionNotification::BackToIdle {
@@ -1884,6 +1856,7 @@ async fn collision_primary_established_keeps_primary_even_when_remote_id_higher(
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
 
@@ -1955,6 +1928,7 @@ async fn collision_primary_established_during_resolution_keeps_primary() {
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
 
@@ -2023,6 +1997,7 @@ async fn a_timed_out_collision_dump_never_ends_the_kept_primary() {
         peer_addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
     wait_counter(&pending.collision_dump, 1).await;
@@ -2865,6 +2840,7 @@ fn collision_promotion_burst_does_not_nest_one_level_per_peer() {
                                 peer_addr,
                                 remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
                                 peer_asn: 65002,
+                                graceful_restart: false,
                             })
                             .expect("notification queued");
                     }
@@ -2976,6 +2952,7 @@ fn run_loop_accepts_inbound_during_collision_burst_on_reduced_stack() {
                                         peer_addr,
                                         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
                                         peer_asn: 65002,
+                                        graceful_restart: false,
                                     })
                                     .unwrap();
                             }
@@ -3118,6 +3095,7 @@ fn run_loop_resolves_nested_collision_notices_on_half_a_worker_stack() {
                             peer_addr,
                             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
                             peer_asn: 65002,
+                            graceful_restart: false,
                         };
                         for notification in [
                             open(primary),
@@ -3419,6 +3397,7 @@ fn insert_active_peer_with_candidate(mgr: &mut PeerManager, peer_key: &PeerKey, 
     );
     mgr.peers.get_mut(peer_key).unwrap().pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: fake_peer_handle(
             addr,
             SessionState::OpenConfirm,
@@ -3438,6 +3417,7 @@ fn queue_candidate_open(mgr: &PeerManager, session_id: u64, peer_addr: IpAddr) {
             peer_addr,
             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
             peer_asn: 65002,
+            graceful_restart: false,
         })
         .unwrap();
 }

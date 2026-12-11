@@ -113,6 +113,7 @@ async fn open_from(mgr: &mut PeerManager, asn: u32) -> PeerId {
         peer_addr: MEMBER,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: asn,
+        graceful_restart: false,
     })
     .await;
     peer
@@ -1906,6 +1907,7 @@ async fn primary_handoff_releases_losing_candidate(primary_asn: u32) {
         peer_addr: MEMBER,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: primary_asn,
+        graceful_restart: false,
     })
     .await;
 
@@ -3080,5 +3082,107 @@ async fn unestablished_retained_reconnect_with_a_published_owner_keeps_gr_routes
     assert!(!owner.records_wire_history());
     assert_eq!(mgr.retained_dynamic[&key(MEMBER)].retained_at, retained_at);
     assert_eq!(retention(&rib_tx, peer).await.stale_routes, 3);
+    rib_task.abort();
+}
+
+/// A restarting member reconnects while its old session still looks
+/// Established (RFC 4724 §4.2), and the new connection then fails before it
+/// establishes. The old session's routes and the member's identity must
+/// survive: the member's next reconnect resumes them. Red proof: closing
+/// the old session for the reconnect without carrying its retention into
+/// the member's `retained_dynamic` record lets the failed reconnect's empty
+/// end delete the member and withdraw the routes.
+#[tokio::test]
+async fn reconnect_while_established_that_fails_keeps_the_members_routes() {
+    use super::collision::{read_bgp_message, send_bgp_message};
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    announce_burst(&mut old, 1, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while loc_rib_count(&rib_tx).await != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the member's route is installed");
+
+    let mut new = Some(accept_at(&mut mgr, MEMBER).await);
+    let candidate = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .map(|pending| pending.session_id);
+    if let Some(candidate) = candidate {
+        let client = new.as_mut().unwrap();
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            read_bgp_message(client, &mut buf).await,
+            Message::Open(_)
+        ));
+        send_bgp_message(client, &Message::Open(restarting_open(MEMBER_ASN))).await;
+        let handled = |notice: &SessionNotification| {
+            matches!(
+                notice,
+                SessionNotification::OpenReceived { session_id, .. }
+                    | SessionNotification::BackToIdle { session_id, .. }
+                    if *session_id == candidate
+            )
+        };
+        for round in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notice = mgr.session_notify_rx.recv().await.unwrap();
+                    let done = handled(&notice);
+                    mgr.handle_session_notification(notice).await;
+                    if done {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("the candidate reports its OPEN, then going idle");
+            if round == 0 {
+                // The reconnect fails before it establishes.
+                drop(new.take());
+            }
+        }
+    }
+    drop(new);
+
+    assert_eq!(
+        loc_rib_count(&rib_tx).await,
+        1,
+        "the member's route is not withdrawn"
+    );
+    assert!(
+        mgr.peers.contains_key(&key(MEMBER)) || mgr.retained_dynamic.contains_key(&key(MEMBER)),
+        "the member keeps its identity"
+    );
+    drop(old);
+    rib_task.abort();
+}
+
+/// Dynamic members keep the RFC 4271 §6.8 drop for a reconnect while their
+/// session is Established: the takeover does not yet carry the old
+/// session's retention into the member's `retained_dynamic` record.
+#[tokio::test]
+async fn member_reconnect_while_established_is_dropped_before_its_open() {
+    use tokio::io::AsyncReadExt;
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let session = mgr.peers[&key(MEMBER)].session_id();
+
+    let mut new = accept_at(&mut mgr, MEMBER).await;
+
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), new.read_to_end(&mut buf))
+        .await
+        .expect("the dropped connection closes");
+    assert!(read.is_err() || buf.is_empty(), "no OPEN is sent: {buf:?}");
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), session);
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
+    drop(old);
     rib_task.abort();
 }

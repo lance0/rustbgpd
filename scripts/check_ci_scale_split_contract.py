@@ -84,6 +84,7 @@ BENCH_SMOKE_COMMANDS = (
     "cargo test --locked -p rustbgpd-rib --features bench-internals --bench selection_deferral_release -- --self-test",
     "cargo test --locked -p rustbgpd-mrt --bench snapshot_allocation -- timing --candidate --smoke",
     "cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke",
+    "cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec",
 )
 # Every shard builds the full workspace test set and runs its own nextest
 # count partition; the steps nextest cannot run (the harness=false allocation

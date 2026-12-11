@@ -275,6 +275,7 @@ async fn capacity_disable_joins_both_producers_before_primary_barrier() {
         .unwrap()
         .pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle: candidate,
         session_id: 2,
     });
@@ -558,6 +559,7 @@ async fn dynamic_retirement_waits_for_queued_wire_capacity_decision() {
             .unwrap()
             .pending_inbound = Some(PendingInbound {
             recovery_reset: None,
+            restart_reconnect: false,
             handle: candidate,
             session_id: 2,
         });

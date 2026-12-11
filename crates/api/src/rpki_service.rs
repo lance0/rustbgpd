@@ -748,15 +748,10 @@ mod tests {
 
     #[tokio::test]
     async fn configured_initial_cache_is_present_without_accepted_epoch() {
-        let (legacy_tx, legacy_rx) = tokio::sync::mpsc::channel(1);
         let (rib_tx, _rib_rx) = tokio::sync::mpsc::channel(1);
         let (attachment, updates, queries) =
             rustbgpd_rpki::CacheInventoryAttachment::new(["192.0.2.1:3323".parse().unwrap()]);
-        let manager = tokio::spawn(
-            rustbgpd_rpki::VrpManager::new(legacy_rx, rib_tx)
-                .with_cache_inventory(attachment)
-                .run(),
-        );
+        let manager = tokio::spawn(rustbgpd_rpki::VrpManager::new(attachment, rib_tx).run());
         let service = RpkiService::new(Arc::new(ValidationSnapshot::default))
             .with_cache_queries(Some(queries));
         let response = service
@@ -768,7 +763,6 @@ mod tests {
         assert_eq!(response.caches[0].address, "192.0.2.1:3323");
         assert!(!response.caches[0].connected);
         assert!(response.caches[0].accepted.is_none());
-        drop(legacy_tx);
         drop(updates);
         manager.await.unwrap();
     }

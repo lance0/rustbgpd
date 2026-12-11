@@ -470,7 +470,7 @@ pub fn compute_l3_diff(
     //
     // Each entry carries `(owner VRF, programmed value)`. The values
     // matter: kernel neighbor rows are `(dev, dst) → lladdr` and FDB
-    // rows are `(dev, lladdr) → dst`. The router_mac-conflict check
+    // rows are `(dev, lladdr) → dst or NHG`. The router_mac-conflict check
     // in `build_want` already drops any `want` set with multiple
     // distinct values per key, so each map entry has exactly one
     // value. The owner is also part of the desired identity: a Ready
@@ -478,7 +478,7 @@ pub fn compute_l3_diff(
     // an older VRF's receipt. First definition wins, matching the
     // previous op-owner map.
     let mut desired_neighbors: BTreeMap<(u32, IpAddr), (IpVrfId, MacAddress)> = BTreeMap::new();
-    let mut desired_fdb: BTreeMap<(u32, MacAddress), (IpVrfId, IpAddr)> = BTreeMap::new();
+    let mut desired_fdb = BTreeMap::new();
     let mut desired_l3_groups: BTreeMap<(IpVrfId, EvpnIpPrefixValue), (L3NhgKey, Vec<IpAddr>)> =
         BTreeMap::new();
     // Physical `(table, prefix)` → group. A table migration can leave
@@ -492,17 +492,15 @@ pub fn compute_l3_diff(
                 .entry((target.l3vxlan_ifindex, *next_hop))
                 .or_insert((*vrf_id, target.router_mac));
         }
-        match &target.targets {
-            L3RouteTargetSet::Single { next_hop } => {
-                desired_fdb
-                    .entry((target.l3vxlan_ifindex, target.router_mac))
-                    .or_insert((*vrf_id, *next_hop));
-            }
-            L3RouteTargetSet::AllActive { next_hops } => {
-                let group_key = target.l3_nhg_key(*vrf_id);
-                desired_l3_groups.insert((*vrf_id, *prefix), (group_key, next_hops.clone()));
-                desired_physical_groups.insert((target.table_id, *prefix), group_key);
-            }
+        // A destination and an NHID occupy the same physical slot. Neither
+        // is a stale key for Phase D while the other is desired.
+        desired_fdb
+            .entry((target.l3vxlan_ifindex, target.router_mac))
+            .or_insert((*vrf_id, &target.targets));
+        if let L3RouteTargetSet::AllActive { next_hops } = &target.targets {
+            let group_key = target.l3_nhg_key(*vrf_id);
+            desired_l3_groups.insert((*vrf_id, *prefix), (group_key, next_hops.clone()));
+            desired_physical_groups.insert((target.table_id, *prefix), group_key);
         }
     }
 
@@ -571,8 +569,23 @@ pub fn compute_l3_diff(
             });
         }
     }
-    for ((idx, router_mac), (vrf_id, desired_next_hop)) in &desired_fdb {
+    for ((idx, router_mac), (vrf_id, targets)) in &desired_fdb {
         let installed = owned.kernel_fdb.get(&(*idx, *router_mac));
+        let L3RouteTargetSet::Single {
+            next_hop: desired_next_hop,
+        } = targets
+        else {
+            // Linux refuses to replace a destination with an NHID in place.
+            // Remove the exact owned scalar before any group installs.
+            if let Some(receipt) = installed {
+                plan.ops.push(DataplaneOp::RemoveL3VxlanFdb {
+                    vrf_id: receipt.vrf_id,
+                    l3vxlan_ifindex: *idx,
+                    router_mac: *router_mac,
+                });
+            }
+            continue;
+        };
         if installed.is_none_or(|r| r.vrf_id != *vrf_id || r.value != *desired_next_hop) {
             plan.ops.push(DataplaneOp::AddL3VxlanFdb {
                 vrf_id: *vrf_id,
@@ -1667,6 +1680,30 @@ mod tests {
                 .ops
                 .iter()
                 .any(|op| matches!(op, DataplaneOp::AddL3VxlanFdb { .. }))
+        );
+
+        let mut scalar = L3OwnedState::default();
+        scalar.kernel_fdb.insert(
+            (42, rmac),
+            L3ResolutionReceipt {
+                vrf_id,
+                value: ip4(10, 0, 0, 2),
+            },
+        );
+        let replacing =
+            compute_l3_diff(&intent, &scalar, &L3FdbNhgOwnedMap::new(), &ready, &ip_vrfs);
+        let mut expected = plan.ops;
+        expected.insert(
+            2,
+            DataplaneOp::RemoveL3VxlanFdb {
+                vrf_id,
+                l3vxlan_ifindex: 42,
+                router_mac: rmac,
+            },
+        );
+        assert_eq!(
+            replacing.ops, expected,
+            "remove the scalar before installing the group, never after"
         );
     }
 

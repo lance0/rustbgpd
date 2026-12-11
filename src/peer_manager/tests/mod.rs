@@ -1320,6 +1320,7 @@ fn attach_test_pending_inbound(
         .expect("managed peer")
         .pending_inbound = Some(PendingInbound {
         recovery_reset: None,
+        restart_reconnect: false,
         handle,
         session_id,
     });

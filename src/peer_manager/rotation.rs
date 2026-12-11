@@ -2470,6 +2470,7 @@ mod tests {
         manager.peers.get_mut(&peer_a).unwrap().pending_inbound =
             Some(super::super::PendingInbound {
                 recovery_reset: None,
+                restart_reconnect: false,
                 handle: deletion_apply_reset_peer_handle("a-pending", order.clone(), Ok(())),
                 session_id: 3,
             });

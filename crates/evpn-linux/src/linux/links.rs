@@ -217,6 +217,13 @@ pub(crate) struct LinkCache {
     /// rustbgpd-stamped VRF is not safe to delete while any slave
     /// remains attached.
     pub master_slaves_by_name: HashMap<String, Vec<String>>,
+    /// `None` when the optional `AF_BRIDGE` VLAN/tunnel extension dump
+    /// completed; `Some(error)` when it failed. Legacy topology checks
+    /// never read VLAN rows, so a kernel that refuses the extension
+    /// mask keeps working. A bound VLAN-aware (ADR-0089) or SVD
+    /// instance's readiness does depend on them, so the probe treats
+    /// this as unknown evidence rather than an empty VLAN setup.
+    pub vlan_inventory_error: Option<String>,
 }
 
 /// Kernel target for programming one remote-MAC FDB row.
@@ -682,16 +689,21 @@ struct LinkDumpState {
     all_enslaved: Vec<EnslavedLink>,
 }
 
-async fn dump_bridge_vlan_inventory_optional(handle: &Handle) -> BridgeVlanInventory {
+async fn dump_bridge_vlan_inventory_optional(
+    handle: &Handle,
+) -> (BridgeVlanInventory, Option<String>) {
     match dump_bridge_vlan_inventory(handle).await {
-        Ok(inventory) => inventory,
+        Ok(inventory) => (inventory, None),
         Err(e) => {
             // Best-effort: a kernel that refuses the extension mask (or any
-            // dump error) leaves us with no VLAN-aware substrate this pass,
-            // which is the fail-closed default. Log so an unexpected refusal
-            // is still diagnosable rather than silently invisible.
+            // dump error) leaves us with no VLAN-aware substrate this pass.
+            // Legacy topology checks never read it, but a bound VLAN-aware
+            // instance's probe must not read the empty result as "the VLAN
+            // does not exist" — the probe sees the error and treats the
+            // verdict as unknown. Log so an unexpected refusal stays
+            // diagnosable.
             tracing::debug!(error = %e, "bridge VLAN inventory dump unavailable; continuing without VLAN-aware substrate");
-            BridgeVlanInventory::default()
+            (BridgeVlanInventory::default(), Some(e.to_string()))
         }
     }
 }
@@ -709,8 +721,9 @@ pub(crate) async fn dump_links(handle: &Handle) -> Result<LinkCache, DataplaneEr
     // rows, but on real kernels it is not a substitute for the normal
     // RTM_GETLINK walk: VXLAN InfoData/learning attributes can be absent
     // there. Keep this diagnostic substrate optional so a kernel that
-    // refuses the extension mask does not break existing readiness.
-    let vlan_inventory = dump_bridge_vlan_inventory_optional(handle).await;
+    // refuses the extension mask does not break existing readiness; the
+    // error rides along for the probe to judge whether it matters.
+    let (vlan_inventory, vlan_inventory_error) = dump_bridge_vlan_inventory_optional(handle).await;
 
     let mut stream = handle.link().get().execute();
     while let Some(msg) = stream
@@ -763,6 +776,7 @@ pub(crate) async fn dump_links(handle: &Handle) -> Result<LinkCache, DataplaneEr
         vxlan_ports_requiring_vlan_attribution: HashSet::new(),
         bridge_ports_by_name,
         master_slaves_by_name,
+        vlan_inventory_error,
     })
 }
 

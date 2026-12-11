@@ -574,23 +574,6 @@ pub fn decode_flowspec_nlri(buf: &[u8], afi: Afi) -> Result<Vec<FlowSpecRule>, D
     Ok(rules)
 }
 
-/// Decode one or more RFC 8955 §8 VPN `FlowSpec` NLRIs (AFI 1 / SAFI 134)
-/// from wire bytes, using the IPv4 component grammar.
-/// See [`decode_vpn_flowspec_nlri_for_afi`] for IPv6.
-///
-/// Each NLRI uses the `FlowSpec` length prefix, whose value covers the
-/// 8-octet Route Distinguisher and the rule that follows it.
-///
-/// # Errors
-///
-/// Returns `DecodeError` if any NLRI is shorter than its RD, has no
-/// components, or is otherwise truncated or malformed. Framing is exact:
-/// one malformed NLRI fails the whole attribute rather than shifting the
-/// boundaries of the others.
-pub fn decode_vpn_flowspec_nlri(buf: &[u8]) -> Result<Vec<VpnFlowSpecRule>, DecodeError> {
-    decode_vpn_flowspec_nlri_for_afi(buf, Afi::Ipv4)
-}
-
 /// Decode VPN `FlowSpec` NLRIs with the IPv4 or IPv6 component grammar.
 ///
 /// The RFC 8955 §8 length includes the eight-octet Route Distinguisher.
@@ -677,20 +660,6 @@ pub fn try_encode_flowspec_nlri(
     try_encode_framed(rules, buf, |rule, value| {
         encode_flowspec_rule(rule, value, afi);
     })
-}
-
-/// Encode RFC 8955 §8 VPN `FlowSpec` NLRIs (AFI 1 / SAFI 134) to wire
-/// bytes, in the IPv4 component grammar.
-///
-/// # Errors
-///
-/// Returns [`EncodeError`] for an invalid prefix or if the RD plus rule of
-/// any NLRI exceeds 4095 bytes. On error, `buf` retains its original contents.
-pub fn try_encode_vpn_flowspec_nlri(
-    rules: &[VpnFlowSpecRule],
-    buf: &mut Vec<u8>,
-) -> Result<(), EncodeError> {
-    try_encode_vpn_flowspec_nlri_for_afi(rules, buf, Afi::Ipv4)
 }
 
 /// Encode VPN `FlowSpec` NLRIs with the IPv4 or IPv6 component grammar.
@@ -1673,13 +1642,14 @@ mod tests {
             },
         };
         let mut wire = Vec::new();
-        try_encode_vpn_flowspec_nlri(std::slice::from_ref(&vpn), &mut wire).unwrap();
+        try_encode_vpn_flowspec_nlri_for_afi(std::slice::from_ref(&vpn), &mut wire, Afi::Ipv4)
+            .unwrap();
         assert_eq!(
             wire,
             [11, 0, 0, 0xfb, 0xf4, 0, 0, 0, 0x28, 0x03, 0x81, 0x11]
         );
         assert_eq!(
-            decode_vpn_flowspec_nlri(&wire).unwrap(),
+            decode_vpn_flowspec_nlri_for_afi(&wire, Afi::Ipv4).unwrap(),
             std::slice::from_ref(&vpn)
         );
         assert_eq!(vpn.to_string(), format!("rd 64500:40 {}", vpn.rule));
@@ -2145,8 +2115,9 @@ mod tests {
             rule: with_label,
         };
         let mut buf = Vec::new();
-        try_encode_vpn_flowspec_nlri(std::slice::from_ref(&vpn), &mut buf).unwrap();
-        let err = decode_vpn_flowspec_nlri(&buf).unwrap_err();
+        try_encode_vpn_flowspec_nlri_for_afi(std::slice::from_ref(&vpn), &mut buf, Afi::Ipv4)
+            .unwrap();
+        let err = decode_vpn_flowspec_nlri_for_afi(&buf, Afi::Ipv4).unwrap_err();
         assert!(err.to_string().contains("component type 13"), "{err}");
     }
 
