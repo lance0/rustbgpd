@@ -12393,6 +12393,39 @@ mod l3_identity_guard_tests {
     }
 
     #[test]
+    fn census_drops_departed_device_after_resolution_receipts_settle() {
+        let (_, intent) = watch::channel(Arc::new(DataplaneIntent::empty()));
+        let (report, _) = mpsc::channel(1);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            crate::in_memory::InMemoryDataplane::new(),
+            intent,
+            report,
+            CancellationToken::new(),
+        );
+        actor.invalidate_changed_ip_vrf_status(&Arc::new(current()));
+        actor.state.l3_owned = resolution_withdrawals().0;
+        let remaining = Arc::new(table_with(202, 302));
+        actor.invalidate_changed_ip_vrf_status(&remaining);
+        assert!(
+            actor
+                .state
+                .l3_census
+                .tables(&remaining)
+                .get_by_id(vrf(101))
+                .is_some()
+        );
+
+        actor.state.l3_owned.kernel_neighbors.clear();
+        actor.state.l3_owned.kernel_fdb.clear();
+        actor.invalidate_changed_ip_vrf_status(&remaining);
+        assert_eq!(
+            actor.state.l3_census.tables(&remaining).as_ref(),
+            remaining.as_ref()
+        );
+    }
+
+    #[test]
     fn foreign_row_owner_under_a_verified_scope_is_never_deleted() {
         let current = current();
         let departed = BTreeMap::new();
