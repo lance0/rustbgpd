@@ -657,7 +657,7 @@ fn diff_config_flags_inbound_admission_as_restart_required() {
 }
 
 #[test]
-fn diff_config_pins_entire_neighbor_when_tcp_ao_changes() {
+fn diff_config_reports_hot_neighbor_fields_with_a_pinned_tcp_ao_edit() {
     let mut old = parse(valid_toml()).unwrap();
     old.neighbors[0].hold_time = Some(90);
     old.neighbors[0].tcp_ao = Some(
@@ -687,9 +687,13 @@ fn diff_config_pins_entire_neighbor_when_tcp_ao_changes() {
 
     let diff = super::diff_config(&old, &new);
 
+    // The keyring edit needs a restart, but the co-edited hold time is hot: the
+    // pin keeps only the authentication boundary, so `--diff` reports the
+    // applied field instead of hiding it with the whole neighbor.
     assert!(diff.neighbor_tcp_ao_changed);
-    assert!(diff.neighbors.changed.is_empty());
-    assert!(!diff.has_reload_applied_changes());
+    assert_eq!(diff.neighbors.changed.len(), 1);
+    assert_eq!(diff.neighbors.changed[0].address, "10.0.0.2");
+    assert!(diff.has_reload_applied_changes());
     assert!(diff.has_restart_required_changes());
 }
 
@@ -879,7 +883,7 @@ log_format = "json"
 }
 
 #[test]
-fn tcp_ao_pinning_keeps_global_asn_with_removed_rr_neighbor() {
+fn reload_pins_global_asn_before_tcp_ao_pin_with_removed_rr_neighbor() {
     let old_toml = r#"
 [global]
 asn = 65001
@@ -907,6 +911,8 @@ log_format = "json"
     let old = parse(old_toml).unwrap();
     let mut runtime = parse(new_toml).unwrap();
 
+    // The reload pins startup-owned globals in their own step first.
+    super::pin_unreconciled_daemon_runtime_fields(&mut runtime, &old);
     let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
 
     assert_eq!(pinned, 1);
@@ -921,7 +927,7 @@ log_format = "json"
 }
 
 #[test]
-fn tcp_ao_pinning_keeps_global_asn_with_rotated_rr_neighbor() {
+fn reload_pins_global_asn_and_rejects_ebgp_rr_under_a_pinned_tcp_ao_edit() {
     let old_toml = r#"
 [global]
 asn = 65001
@@ -955,23 +961,23 @@ tcp_ao = { key = "new-secret", send_id = 2, recv_id = 2, algorithm = "hmac(sha25
     let old = parse(old_toml).unwrap();
     let mut runtime = parse(new_toml).unwrap();
 
+    // The reload pins startup-owned globals in their own step first.
+    super::pin_unreconciled_daemon_runtime_fields(&mut runtime, &old);
     let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
 
     assert_eq!(pinned, 1);
     assert_eq!(runtime.global.asn, 65001);
-    assert!(runtime.validate().is_ok());
-    let neighbor = runtime
-        .neighbors
-        .iter()
-        .find(|neighbor| neighbor.address == "10.0.0.2")
-        .expect("pinned neighbor restored");
-    assert_eq!(neighbor.remote_asn, crate::config::RemoteAsn::Asn(65001));
-    assert_eq!(
-        neighbor
-            .tcp_ao
-            .as_ref()
-            .map(|tcp_ao| tcp_ao.0[0].key.as_str()),
-        Some("old-secret")
+    // The neighbor keeps its co-edited remote ASN, so the pinned global ASN
+    // makes the route-reflector client an eBGP session: the reload rejects it
+    // loudly instead of silently restoring the whole neighbor record.
+    let error = runtime
+        .validate()
+        .expect_err("an eBGP RR client under a pinned ASN must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("route_reflector_client requires iBGP"),
+        "{error}"
     );
 }
 
@@ -1261,6 +1267,130 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         new.neighbors
             .iter()
             .all(|neighbor| neighbor.address != "10.0.0.3")
+    );
+}
+
+#[test]
+fn tcp_ao_neighbor_pin_keeps_hot_coedited_fields() {
+    let live = parse(&valid_toml().replace(
+        "hold_time = 90",
+        "hold_time = 90\ntcp_ao = { key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+    ))
+    .unwrap();
+    let mut candidate = parse(
+        &valid_toml()
+            .replace("description = \"peer-1\"", "description = \"edited\"")
+            .replace(
+                "hold_time = 90",
+                "hold_time = 90\nadmin_down = true\nmax_prefixes = 5\n\
+                 tcp_ao = { key = \"edited-key\", send_id = 7, recv_id = 9, algorithm = \"hmac(sha256)\" }",
+            ),
+    )
+    .unwrap();
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live);
+    assert_eq!(pinned, 1);
+    let neighbor = &candidate.neighbors[0];
+    // The authentication boundary is pinned...
+    let keyring = neighbor.tcp_ao.as_ref().expect("AO stays pinned");
+    assert_eq!((keyring.0[0].send_id, keyring.0[0].recv_id), (1, 1));
+    // ...and every hot co-edit stays with the reload.
+    assert_eq!(neighbor.admin_down, Some(true));
+    assert_eq!(neighbor.description.as_deref(), Some("edited"));
+    assert_eq!(neighbor.max_prefixes, Some(5));
+    assert!(candidate.validate().is_ok());
+}
+
+#[test]
+fn dynamic_tcp_ao_pin_keeps_hot_range_fields() {
+    let live = parse(&format!(
+        "{}\n[peer_groups.ix-members]\nhold_time = 90\n\n[[dynamic_neighbors]]\n\
+         prefix = \"192.0.2.0/24\"\npeer_group = \"ix-members\"\n\
+         description = \"live\"\ntcp_ao = {{ key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }}\n",
+        valid_toml()
+    ))
+    .unwrap();
+    let mut candidate = live.clone();
+    let index = candidate
+        .dynamic_neighbors
+        .iter()
+        .position(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    let range = &mut candidate.dynamic_neighbors[index];
+    range.description = Some("edited".to_string());
+    let keyring = range.tcp_ao.as_mut().expect("the live range has AO");
+    keyring.0[0].key = "edited-key".to_string();
+    keyring.0[0].send_id = 7;
+    keyring.0[0].recv_id = 9;
+    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    assert_eq!(pinned, 1);
+    let range = candidate
+        .dynamic_neighbors
+        .iter()
+        .find(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    let keyring = range.tcp_ao.as_ref().expect("AO stays pinned");
+    assert_eq!((keyring.0[0].send_id, keyring.0[0].recv_id), (1, 1));
+    assert_eq!(range.description.as_deref(), Some("edited"));
+}
+
+#[test]
+fn tcp_ao_global_pin_census_has_a_decision_for_every_field() {
+    // Every top-level [global] field is either reloaded by a dedicated hot
+    // path (the TCP-AO dependency pin must keep the candidate value) or pinned
+    // as restart-required by an earlier or later reload step. A new field must
+    // be added here with its decision.
+    const HOT: &[&str] = &[
+        "honor_graceful_shutdown",
+        "honor_blackhole",
+        "install_blackhole_discard",
+        "allow_blackhole_broad_prefixes",
+        "blackhole_discard_max_active",
+        "blackhole_discard_install_rate_per_minute",
+        "blackhole_discard_install_burst",
+        "dynamic_neighbor_limit",
+    ];
+    const PINNED_ELSEWHERE: &[&str] = &[
+        "asn",
+        "router_id",
+        "listen_port",
+        "listen_addresses",
+        "cluster_id",
+        "worker_threads",
+        "multipath_relax",
+        "link_bandwidth_weighted",
+        "fast_external_failover",
+        "warm_cache_checkpoint_on_shutdown",
+        "max_as_path_length",
+        "gr_eor_replay_owners",
+        "runtime_state_dir",
+        "unnumbered",
+        "telemetry",
+        "ebgp_requires_policy",
+    ];
+    let live = parse(valid_toml()).unwrap();
+    let mut global = live.global.clone();
+    // Fill every `skip_serializing_if` optional so the serialized census sees
+    // the complete field roster.
+    global.fast_external_failover = Some(true);
+    global.ebgp_requires_policy = Some(false);
+    global.unnumbered = Some(crate::config::UnnumberedConfig {
+        router_advertisements: Some(true),
+        ra_interval_secs: Some(10),
+    });
+    global.gr_eor_replay_owners = vec!["probe".to_string()];
+    let value = serde_json::to_value(&global).unwrap();
+    let actual: std::collections::BTreeSet<&str> = value
+        .as_object()
+        .expect("[global] serializes as an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let classified: std::collections::BTreeSet<&str> =
+        HOT.iter().chain(PINNED_ELSEWHERE).copied().collect();
+    assert_eq!(
+        actual, classified,
+        "a new [global] field needs a reload decision: hot (kept by reload) or \
+         restart-required (pinned elsewhere)"
     );
 }
 

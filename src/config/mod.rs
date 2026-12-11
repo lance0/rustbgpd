@@ -6514,7 +6514,10 @@ pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: 
                             && effective_prefix_str(&startup_range.prefix) == Some(prefix)
                     })
             {
-                *range = startup_range.clone();
+                // Keep every co-edited range field (description, limits, a
+                // `bfd` attachment, ...) and pin only the startup-owned
+                // keyring.
+                range.tcp_ao.clone_from(&startup_range.tcp_ao);
                 restored[index] = true;
                 return true;
             }
@@ -6556,12 +6559,12 @@ pub(crate) fn dynamic_prefixes_intersect(left: (IpAddr, u8), right: (IpAddr, u8)
 /// dependencies can synthesize an invalid runtime shape, for example old
 /// TCP-AO plus newly-inherited TCP MD5, or an old route-reflector client under
 /// a newly edited local ASN. When any TCP-AO neighbor is pinned, pin the
-/// restart-required global fields and the peer-group/policy dependency graph
-/// with it.
+/// neighbor's authentication boundary and the peer-group/policy dependency
+/// graph with it. Restart-required `[global]` fields are pinned by the reload's
+/// own earlier and later steps; hot-applied fields keep the candidate value.
 pub(crate) fn pin_tcp_ao_startup_only_runtime(new_config: &mut Config, current: &Config) -> usize {
     let result = pin_tcp_ao_startup_only_neighbors(&mut new_config.neighbors, &current.neighbors);
     if result.pinned > 0 {
-        pin_tcp_ao_restart_required_globals(new_config, current);
         pin_tcp_ao_dependency_graph(
             new_config,
             current,
@@ -6574,24 +6577,14 @@ pub(crate) fn pin_tcp_ao_startup_only_runtime(new_config: &mut Config, current: 
     result.pinned
 }
 
-fn pin_tcp_ao_restart_required_globals(new_config: &mut Config, current: &Config) {
-    let honor_graceful_shutdown = new_config.global.honor_graceful_shutdown;
-    let honor_blackhole = new_config.global.honor_blackhole;
-    let install_blackhole_discard = new_config.global.install_blackhole_discard;
-    let allow_blackhole_broad_prefixes = new_config.global.allow_blackhole_broad_prefixes;
-
-    new_config.global.clone_from(&current.global);
-
-    // These knobs have explicit reload paths or are pinned before TCP-AO
-    // pinning when their startup-gated actor is live. Preserve the already
-    // shaped value so TCP-AO dependency pinning does not hide unrelated
-    // hot-apply intent.
-    new_config.global.honor_graceful_shutdown = honor_graceful_shutdown;
-    new_config.global.honor_blackhole = honor_blackhole;
-    new_config.global.install_blackhole_discard = install_blackhole_discard;
-    new_config.global.allow_blackhole_broad_prefixes = allow_blackhole_broad_prefixes;
-}
-
+// The TCP-AO dependency pin pins neighbor records and their dependency graph
+// only. `pin_unreconciled_daemon_runtime_fields`, the blackhole-limit pin and
+// the RFC 8212 posture pin already keep every restart-required `[global]`
+// field at its live value before or after it, so this pin leaves `[global]`
+// alone and an unrelated hot-applied field (for example
+// `dynamic_neighbor_limit`) still applies on the same SIGHUP. The `[global]`
+// census in the config tests fails when a field is added without classifying
+// it as hot-applied or pinned elsewhere.
 struct TcpAoPinResult {
     pinned: usize,
     /// `(address, interface)` of each live neighbor kept by the pin.
@@ -6613,7 +6606,15 @@ fn pin_tcp_ao_startup_only_neighbors(
     for neighbor in new_neighbors.iter_mut() {
         match current_by_key.get(&owned_key(neighbor)) {
             Some(current_neighbor) if current_neighbor.tcp_ao != neighbor.tcp_ao => {
-                *neighbor = (*current_neighbor).clone();
+                // Pin only the startup-owned authentication boundary. Every
+                // other co-edited field (admin state, description, prefix
+                // limits, GTSM, ...) keeps the candidate value and applies
+                // through its own reload path.
+                neighbor.tcp_ao.clone_from(&current_neighbor.tcp_ao);
+                neighbor
+                    .md5_password
+                    .clone_from(&current_neighbor.md5_password);
+                neighbor.peer_group.clone_from(&current_neighbor.peer_group);
                 pinned += 1;
                 pinned_current_neighbors.push(owned_key(current_neighbor));
             }
