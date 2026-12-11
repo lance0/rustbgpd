@@ -7434,6 +7434,16 @@ fn attribute_rpol_term_changes(
     }
 }
 
+/// A copy of `transport` without the startup-fixed cluster id, for
+/// comparisons that must not report a reflection-mode change.
+fn transport_ignoring_cluster_id(
+    transport: &rustbgpd_transport::TransportConfig,
+) -> rustbgpd_transport::TransportConfig {
+    let mut transport = transport.clone();
+    transport.cluster_id = None;
+    transport
+}
+
 /// Surface `[[dynamic_neighbors]]` ranges whose resolved effective policy moves
 /// between `old` and `new`.
 ///
@@ -7454,16 +7464,6 @@ fn attribute_rpol_term_changes(
 ///
 /// The prefix's network address is a faithful stand-in for resolution (it only
 /// picks the address family, which does not affect policy chains).
-/// A copy of `transport` without the startup-fixed cluster id, for
-/// comparisons that must not report a reflection-mode change.
-fn transport_ignoring_cluster_id(
-    transport: &rustbgpd_transport::TransportConfig,
-) -> rustbgpd_transport::TransportConfig {
-    let mut transport = transport.clone();
-    transport.cluster_id = None;
-    transport
-}
-
 fn dynamic_range_effective_impact(
     old: &Config,
     new: &Config,
