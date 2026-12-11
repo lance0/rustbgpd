@@ -4845,14 +4845,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if Instant::now() < reap_after {
             return;
         }
-        // A removed VRF still supplies cleanup scope for its adopted
-        // rows. Only a fresh dump under that scope authorizes a delete.
+        // Departed VRFs still scope their adopted rows.
         let scope_owned = self.l3_scope_with_retained(ip_vrfs);
         let scope: &IpVrfTable = scope_owned.as_ref().unwrap_or(ip_vrfs);
-        // An empty scope can't prove any receipt: a `Some(empty)`
-        // dump would retire every adopted key without a reap, losing
-        // track of the kernel rows permanently. Keep the adopted sets
-        // untouched until a scope exists again.
+        // An empty scope proves nothing about those rows.
         if scope.is_empty() {
             return;
         }
@@ -4863,9 +4859,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // replacement row (same rationale as the slice-2 snapshot
         // re-check). On dump failure, keep everything and retry next
         // pass — never reap off a stale view.
-        // Only adopted route slots need prior-table coverage in this
-        // recheck: a receipt on a table its definition migrated away
-        // from is admissible only when the dump read that table.
+        // Admit prior tables only for migrated route receipts.
         let mut prior_tables = BTreeMap::new();
         for (&(table_id, _), receipt) in &self.state.adopted_l3_routes {
             if scope
@@ -4882,10 +4876,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         else {
             return;
         };
-        // Classification happens once per candidate inside the reap
-        // loops below: only an exact fresh match authorizes the delete;
-        // proven absence or a foreign row retires the receipt without a
-        // write, and unverified or ambiguous evidence keeps it.
         // Desired-exempt: never reap a key the current intent still
         // wants — its claim arrives once the VRF is ready and the
         // apply succeeds. Resolution keys are derived exactly as
@@ -4897,8 +4887,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut desired_neighbor_keys: BTreeSet<(u32, IpAddr)> = BTreeSet::new();
         let mut desired_fdb_keys: BTreeSet<(u32, MacAddress)> = BTreeSet::new();
         for ((vrf_id, prefix), entry) in desired.iter() {
-            // Physical slot: a receipt in another table is a different
-            // row and stays reapable after a table move.
             if let Some(vrf) = ip_vrfs.get_by_id(*vrf_id) {
                 desired_route_keys.insert((vrf.table_id, *prefix));
             }
@@ -4910,8 +4898,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // Snapshot the physical keys so the loop bodies can mutate the
-        // adopted maps; receipts are read only when needed.
+        // A refused route delete keeps forwarding through its original device.
+        let mut failed_route_ifindexes = BTreeSet::new();
         let route_candidates: Vec<(u32, EvpnIpPrefixValue)> =
             self.state.adopted_l3_routes.keys().copied().collect();
         for (table_id, prefix) in route_candidates {
@@ -4921,8 +4909,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 L3Withdrawal::Exact => {}
                 L3Withdrawal::Inconclusive => continue,
                 L3Withdrawal::Absent | L3Withdrawal::Foreign => {
-                    // Proven gone or replaced: retire the receipt, never
-                    // delete through the old key.
                     self.state.adopted_l3_routes.remove(&(table_id, prefix));
                     continue;
                 }
@@ -4962,6 +4948,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
                 Err(e) => {
+                    failed_route_ifindexes.insert(receipt.l3vxlan_ifindex);
                     tracing::warn!(
                         error = %e,
                         vrf_id = vrf_id.as_u32(),
@@ -4982,6 +4969,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.adopted_l3_neighbors.keys().copied().collect();
         for (ifindex, next_hop) in neighbor_candidates {
             self.state.progress.checkpoint();
+            if failed_route_ifindexes.contains(&ifindex) {
+                continue;
+            }
             let receipt = self.state.adopted_l3_neighbors[&(ifindex, next_hop)];
             match l3_neighbor_receipt_withdrawal(
                 &receipt,
@@ -5036,6 +5026,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut released_nhg = false;
         for (ifindex, router_mac) in fdb_candidates {
             self.state.progress.checkpoint();
+            if failed_route_ifindexes.contains(&ifindex) {
+                continue;
+            }
             let receipt = self.state.adopted_l3_fdb[&(ifindex, router_mac)];
             let (vrf_id, target) = (receipt.vrf_id, receipt.value);
             match l3_fdb_receipt_withdrawal(

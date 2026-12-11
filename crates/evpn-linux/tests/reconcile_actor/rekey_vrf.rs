@@ -312,7 +312,19 @@ async fn removed_vrf_adoption_reaps_once_and_stops_redumping() {
         .unwrap();
     let mut h = adopt_rows(&both).await;
     publish_l3(&mut h, 2, &remaining, RemoteIpPrefixTable::new()).await;
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id: l3_vrf_id(),
+            prefix: l3_prefix(),
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.2"),
+        }));
+    let before_reap = h.handle.apply_count();
     tokio::time::advance(Duration::from_secs(61)).await;
+    h.next_report().await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    assert_eq!(h.handle.apply_count(), before_reap + 1);
     publish_l3(&mut h, 3, &remaining, RemoteIpPrefixTable::new()).await;
     assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
     let before = h.handle.l3_adoption_dump_calls();
