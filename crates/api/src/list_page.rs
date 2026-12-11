@@ -20,7 +20,7 @@ pub(crate) const LIST_PAGE_TOKEN_MAX_LEN: usize = 4096;
 /// at least one row so wide entries still make progress.
 pub(crate) const LIST_PAGE_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// Maximum byte length of a peer-group name so exact keyset cursors stay
-/// comfortably within [`LIST_PAGE_TOKEN_MAX_LEN`].
+/// comfortably within `LIST_PAGE_TOKEN_MAX_LEN`.
 pub const MAX_PEER_GROUP_NAME_BYTES: usize = 1024;
 
 pub(crate) fn repeated_message_encoded_len<T: Message>(item: &T) -> usize {
