@@ -546,6 +546,19 @@ jobs:
             "$HOME/.cargo/bin"
       - name: Build every workspace test target
         run: cargo nextest run --locked --workspace --no-run
+      # Root tests start these binaries through a nested Cargo `run -p <package>`.
+      # One package resolves smaller feature sets than the workspace test build
+      # (tokio without test-util, rustbgpd-wire without tokio-codec), so the
+      # step above leaves about 170 of their units unbuilt. Built inside the
+      # partition, the first nested run compiles them within a test's timeout
+      # while every other nested run waits on the build-directory lock. One
+      # command per package keeps each package's own feature resolution, so the
+      # nested runs find fresh fingerprints.
+      - name: Build the binaries root tests start through nested Cargo
+        run: |
+          cargo build --locked -p rustbgpctl --bin rbgp
+          cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter
+          cargo build --locked -p rs-config-render --bin rs-config-render
       - name: Run this shard's test partition
         run: cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.shard }}/2
       # The harness=false allocation binary cannot be listed by nextest; the

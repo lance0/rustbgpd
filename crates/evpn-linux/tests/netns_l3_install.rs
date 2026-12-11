@@ -1717,3 +1717,98 @@ async fn linux_reconcile_actor_same_id_forwarding_edit_shutdown_drains_original_
     let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
     assert_fdb_absent(&fdb_after, &format_mac(remote_mac));
 }
+
+fn assert_adopted_triple(mac: MacAddress) {
+    let route = shell_capture("ip", &["route", "show", "table", &TABLE_ID.to_string()]);
+    let neighbor = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    let fdb = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    let mac = format_mac(mac);
+    assert_owned_route_present(&route, "203.0.113.0/24", "10.0.0.2", "l3vxlan-test");
+    assert_neighbor_present(&neighbor, "10.0.0.2", &mac);
+    assert_fdb_present(&fdb, &mac, "10.0.0.2");
+}
+
+/// A stale startup definition can adopt rows by device name before the
+/// corrected VNI is Ready. Keep forwarding until that successor claims them.
+#[tokio::test]
+async fn linux_reconcile_actor_rekeyed_successor_reap_waits_for_readiness() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged successor-reap proof");
+        return;
+    }
+    let kernel_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xde]);
+    let stale_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]);
+    let remote_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xee]);
+    let test_name = "linux_reconcile_actor_rekeyed_successor_reap_waits_for_readiness";
+
+    if !is_inner() {
+        let ns = NetnsFixture::create("rekeyed-reap");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, kernel_mac);
+        run_inner(&ns, test_name);
+        return;
+    }
+
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let stale_def = edited_actor_vrfs(|v| v.id = IpVrfId::new(L3VNI + 1).unwrap());
+    let not_ready = actor_ip_vrfs(stale_mac);
+    let ready = actor_ip_vrfs(kernel_mac);
+    let mut desired = RemoteIpPrefixTable::new();
+    let prefix = v4_prefix([203, 0, 113, 0], 24);
+    let next_hop = "10.0.0.2".parse().unwrap();
+    desired.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::single(prefix, next_hop, L3VNI, remote_mac),
+    );
+
+    // Lifetime 1 installs the triple under the VNI the port carries.
+    let (tx1, mut rx1, _shutdown1, join1) =
+        spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+    tx1.send(actor_intent(1, ready.clone(), desired.clone()))
+        .unwrap();
+    let installed = wait_for_report_generation(&mut rx1, 1).await;
+    assert!(installed.failed.is_empty());
+    assert_adopted_triple(remote_mac);
+    join1.abort();
+    let _ = join1.await;
+
+    // Restart without a graceful drain. The VXLAN port keeps its VNI and ifindex.
+    let cfg = ReconcileActorConfig {
+        l3_adoption_reap_deferral: std::time::Duration::ZERO,
+        ..ReconcileActorConfig::for_tests()
+    };
+    let (intent_tx, mut reports, shutdown, actor_join) = spawn_reconcile_actor(cfg).await;
+
+    intent_tx
+        .send(actor_intent(1, stale_def, RemoteIpPrefixTable::new()))
+        .unwrap();
+    let adopted = wait_for_report_generation(&mut reports, 1).await;
+    let counters = adopted.l3_adoption_counters;
+    assert_eq!(counters.routes_adopted, 1);
+    assert_eq!(counters.neighbors_adopted, 1);
+    assert_eq!(counters.l3vxlan_fdb_adopted, 1);
+
+    intent_tx
+        .send(actor_intent(2, not_ready, desired.clone()))
+        .unwrap();
+    let held = wait_for_report_generation(&mut reports, 2).await;
+    assert!(held.failed.is_empty(), "hold: {:?}", held.failed);
+    assert!(
+        held.ip_vrf_status
+            .iter()
+            .any(|s| s.vrf_id == vrf_id && !s.status.is_ready())
+    );
+    assert_adopted_triple(remote_mac);
+
+    // Recovery: once Ready it claims the rows.
+    intent_tx.send(actor_intent(3, ready, desired)).unwrap();
+    let claimed = wait_for_report_generation(&mut reports, 3).await;
+    assert!(claimed.failed.is_empty(), "claim: {:?}", claimed.failed);
+    assert_eq!(claimed.ip_vrf_installed_routes.get(&vrf_id), Some(&1));
+    assert_adopted_triple(remote_mac);
+
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), actor_join)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor join");
+}
