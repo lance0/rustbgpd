@@ -6083,9 +6083,10 @@ fn neighbor_effective_bfd<'a>(neighbor: &'a Neighbor, config: &'a Config) -> Opt
     resolved.filter(|bfd| bfd.enabled)
 }
 
-/// Compare attachment intent, including unused groups and disabled overrides.
-/// Add/remove and group reassignment must also be rejected by transactions,
-/// whose field summaries alone cannot expose inherited BFD changes.
+/// Compare attachment intent across addressed and interface-only neighbors,
+/// including unused groups and disabled overrides. Add/remove and group
+/// reassignment must also be rejected by transactions, whose field summaries
+/// alone cannot expose inherited BFD changes.
 pub(crate) fn bfd_member_attachments_changed(old: &Config, new: &Config) -> bool {
     let groups = |config: &Config| -> BTreeMap<_, _> {
         config
@@ -6097,7 +6098,7 @@ pub(crate) fn bfd_member_attachments_changed(old: &Config, new: &Config) -> bool
     let members = |config: &Config| -> BTreeMap<_, _> {
         config
             .neighbors
-            .iter()
+            .all()
             .filter_map(|neighbor| {
                 let bfd = neighbor.bfd.as_ref().or_else(|| {
                     config

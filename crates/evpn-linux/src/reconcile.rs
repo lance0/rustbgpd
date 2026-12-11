@@ -49,6 +49,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 use tokio_util::sync::CancellationToken;
 
+mod l3_census;
+use l3_census::ReceiptSource;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rustbgpd_evpn::ip_vrf::{IpVrf, IpVrfStatus, IpVrfTable};
@@ -706,11 +709,7 @@ struct ActorState {
     /// The one FDB write whose kernel outcome is unknown
     /// ([`DataplaneError::Unconfirmed`]), settled by the next snapshot.
     pending_fdb_attempt: Option<PendingFdbAttempt>,
-    /// Original IP-VRF definitions retained for cleanup after their
-    /// config leaves current intent.
-    l3_retained_vrfs: BTreeMap<IpVrfId, IpVrf>,
-    /// Tables that still contain an owned install after a VRF's table changed.
-    l3_prior_tables: BTreeMap<u32, IpVrfId>,
+    l3_census: l3_census::L3CensusIndex,
     /// Retry schedule for FDB ops, keyed by `(VNI, MAC)`.
     retry: RetrySchedule<(EvpnInstanceId, MacAddress)>,
     /// Flood-row ops keyed by `(VNI, dst)`: one VNI's zero-MAC entry
@@ -1041,8 +1040,7 @@ impl ActorState {
             progress: WorkerProgress::default(),
             owned: OwnedSet::new(),
             pending_fdb_attempt: None,
-            l3_retained_vrfs: BTreeMap::new(),
-            l3_prior_tables: BTreeMap::new(),
+            l3_census: l3_census::L3CensusIndex::default(),
             retry: RetrySchedule::new(),
             flood_retry: RetrySchedule::new(),
             flood_permanent_failures: BTreeMap::new(),
@@ -2138,10 +2136,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // inventory resumes the retry on its timer.
             self.state.l3_retry.defer_due(self.state.now_ms());
         } else if let Some(statuses) = &ip_vrf_status_map
-            && (!intent.ip_vrfs.is_empty()
-                || !self.state.l3_owned.is_empty()
-                || !self.state.l3_retained_vrfs.is_empty()
-                || !self.state.l3_groups.is_empty())
+            && self.state.needs_l3_census(&intent)
         {
             let ready_l3vxlan_ifindex: std::collections::BTreeMap<IpVrfId, u32> = statuses
                 .iter()
@@ -2172,8 +2167,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // Adds for everything desired, and every L3 add applies
             // with netlink replace semantics: the re-install over the
             // leftover row *is* the claim, landing in `l3_owned` via
-            // `record_l3_success` while the apply loop below drops
-            // the key from the adopted sets.
+            // `record_l3_success` and retiring its adopted receipt in
+            // the same acknowledgement.
             //
             // Gated on a non-empty `ip_vrfs` table (the markers are
             // only recognizable relative to configured tables /
@@ -2181,29 +2176,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // first pass that sees it. A failed dump leaves the latch
             // unset so the next pass retries; never sweep a partial
             // kernel view.
-            // LAN-283 live ownership guard plus withdrawn-VRF cleanup
-            // scope: one complete census per pass, covering current config
-            // and every retained definition that still owns rows. A
-            // census that omits that scope cannot prove absence, and a
-            // departed VRF is never resolved through a current identity.
-            // An unavailable census skips every L3 mutation (fail closed).
-            let l3_scope_owned = self.l3_scope_with_retained(intent.ip_vrfs.as_ref());
-            let l3_scope: &IpVrfTable = l3_scope_owned
-                .as_ref()
-                .unwrap_or_else(|| intent.ip_vrfs.as_ref());
-            let l3_work_requires_census = !intent.ip_vrfs.is_empty()
-                || !self.state.l3_owned.is_empty()
-                || !self.state.l3_retained_vrfs.is_empty()
-                || !self.state.l3_groups.is_empty();
-            let l3_live: Option<crate::l3_adoption::L3AdoptionDump> =
-                if !l3_work_requires_census || l3_scope.is_empty() {
-                    None
-                } else {
-                    self.dataplane
-                        .dump_l3_adoption_candidates(l3_scope, &self.state.l3_prior_tables)
-                        .await
-                };
-            let l3_guard_failed = l3_work_requires_census && l3_live.is_none();
+            // Current config scopes discovery and new writes. Receipts extend
+            // the census to departed devices and prior tables.
+            let scope = self.state.l3_census.tables(&intent.ip_vrfs);
+            let l3_live = self
+                .state
+                .l3_census
+                .observe(&mut self.dataplane, &scope, ReceiptSource::Written)
+                .await;
+            let l3_guard_failed = l3_live.is_none();
             if l3_guard_failed {
                 tracing::warn!(
                     "L3 ownership/settlement census unavailable; skipping all L3 kernel \
@@ -2407,7 +2388,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         op,
                         live,
                         &self.state.l3_owned,
-                        &self.state.l3_retained_vrfs,
+                        &self.state.l3_census.departed,
                         intent.ip_vrfs.as_ref(),
                     )
                 {
@@ -2468,7 +2449,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         live,
                         &self.state.l3_owned,
                         &self.state.l3_groups,
-                        &self.state.l3_retained_vrfs,
+                        &self.state.l3_census.departed,
                         intent.ip_vrfs.as_ref(),
                         &mut occupied_fdb,
                     ) {
@@ -2777,13 +2758,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.warned_foreign_l3 = blocked_l3_now;
             }
 
-            // ADR-0079 L3 sweep: drop claimed keys from the adopted
-            // sets and, once the deferral has elapsed and this L3
-            // pass converged cleanly, reap adopted-but-unclaimed
-            // rows.
+            // ADR-0079 L3 sweep: once the deferral has elapsed and
+            // this L3 pass converged cleanly, reap adopted-but-
+            // unclaimed rows. Claims were already retired from the
+            // adopted sets by their successful apply above.
             self.reap_adopted_l3(
                 intent.remote_ip_prefixes.as_ref(),
                 intent.ip_vrfs.as_ref(),
+                &scope,
                 &ready_l3vxlan_ifindex,
                 l3_pass_had_failures,
             )
@@ -2795,13 +2777,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         } else {
             self.state.last_l3_drop_counts.clear();
             self.state.l3_permanent_failures.clear();
+            self.state.warned_foreign_l3.clear();
             // No L3 intent — clear any leftover retry entries so a
             // removed VRF's stale deadlines cannot keep waking the
             // actor.
             self.state.l3_retry.retain(|_| false);
         }
-
-        self.prune_l3_retained_vrfs();
 
         let status = build_instance_status(&intent.instances, &probes);
         let managed_netdevs =
@@ -4794,9 +4775,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// Claims are implicit (ADR-0079 rule 2): every L3 add applies
     /// with netlink replace semantics, so a desired prefix's
     /// re-install lands in [`crate::l3_diff::L3OwnedState`] via
-    /// `record_l3_success` and the apply loop drops the key from the
-    /// adopted sets. This method additionally retain-sweeps against
-    /// `l3_owned` first so a claim through any path shrinks the sets.
+    /// `record_l3_success`, and the apply loop retires the matching
+    /// adopted receipt at that acknowledgement. An adopted receipt and
+    /// its owned receipt therefore never coexist at one physical slot,
+    /// so this pass needs no retained-against-owned sweep.
     /// Before the deadline, adopted-but-unclaimed rows are left
     /// exactly as-is: they keep forwarding, which is the point. A
     /// failed removal stays in its set and retries next pass.
@@ -4815,6 +4797,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         &mut self,
         desired: &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable,
         ip_vrfs: &rustbgpd_evpn::ip_vrf::IpVrfTable,
+        scope: &IpVrfTable,
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
         pass_had_failures: bool,
     ) {
@@ -4823,18 +4806,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             && self.state.adopted_l3_fdb.is_empty()
         {
             return;
-        }
-        {
-            let ActorState {
-                adopted_l3_routes,
-                adopted_l3_neighbors,
-                adopted_l3_fdb,
-                l3_owned,
-                ..
-            } = &mut self.state;
-            adopted_l3_routes.retain(|slot, _| !l3_owned.installs.contains_key(slot));
-            adopted_l3_neighbors.retain(|key, _| !l3_owned.kernel_neighbors.contains_key(key));
-            adopted_l3_fdb.retain(|key, _| !l3_owned.kernel_fdb.contains_key(key));
         }
         if pass_had_failures {
             return;
@@ -4845,13 +4816,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if Instant::now() < reap_after {
             return;
         }
-        // Departed VRFs still scope their adopted rows.
-        let scope_owned = self.l3_scope_with_retained(ip_vrfs);
-        let scope: &IpVrfTable = scope_owned.as_ref().unwrap_or(ip_vrfs);
-        // An empty scope proves nothing about those rows.
-        if scope.is_empty() {
-            return;
-        }
         // Re-dump before removing anything: a row that vanished, lost
         // its markers, or was replaced by a foreign row since
         // adoption is no longer ours to reap — kernel reality wins,
@@ -4859,19 +4823,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // replacement row (same rationale as the slice-2 snapshot
         // re-check). On dump failure, keep everything and retry next
         // pass — never reap off a stale view.
-        // Admit prior tables only for migrated route receipts.
-        let mut prior_tables = BTreeMap::new();
-        for (&(table_id, _), receipt) in &self.state.adopted_l3_routes {
-            if scope
-                .get_by_id(receipt.vrf_id)
-                .is_some_and(|vrf| vrf.table_id != table_id)
-            {
-                prior_tables.entry(table_id).or_insert(receipt.vrf_id);
-            }
-        }
         let Some(fresh) = self
-            .dataplane
-            .dump_l3_adoption_candidates(scope, &prior_tables)
+            .state
+            .l3_census
+            .observe(&mut self.dataplane, scope, ReceiptSource::Adopted)
             .await
         else {
             return;
@@ -4978,7 +4933,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ifindex,
                 next_hop,
                 &fresh,
-                &self.state.l3_retained_vrfs,
+                &self.state.l3_census.departed,
                 ip_vrfs,
             ) {
                 L3Withdrawal::Exact => {}
@@ -5036,7 +4991,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ifindex,
                 router_mac,
                 &fresh,
-                &self.state.l3_retained_vrfs,
+                &self.state.l3_census.departed,
                 ip_vrfs,
             ) {
                 L3Withdrawal::Exact => {}
@@ -5696,110 +5651,31 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     }
 
     /// A failed probe may reuse a verdict only for the same VRF definition.
-    /// A definition that leaves current config while owned rows still
-    /// reference its table/device is retained verbatim so a later
-    /// cleanup pass can revalidate the original identity.
+    /// On departure or migration, project the outstanding receipts before
+    /// replacing the last definition that names their devices.
     fn invalidate_changed_ip_vrf_status(&mut self, current: &Arc<IpVrfTable>) {
+        let mut refresh = !self.state.l3_census.current_only();
         if let Some(previous) = &self.state.last_ip_vrf_definitions {
             if Arc::ptr_eq(previous, current) {
+                if refresh {
+                    self.state.refresh_l3_census(current);
+                }
                 return;
             }
             for old in previous.iter() {
                 if current.get(&old.name) == Some(old) {
                     continue;
                 }
-                if current.get_by_id(old.id).is_none() {
-                    self.state.l3_retained_vrfs.insert(old.id, old.clone());
-                }
+                refresh |= current
+                    .get_by_id(old.id)
+                    .is_none_or(|vrf| vrf.table_id != old.table_id);
                 self.state.last_ip_vrf_status.remove(&old.id);
             }
         }
-        self.state
-            .l3_retained_vrfs
-            .retain(|id, _| current.get_by_id(*id).is_none());
-        // Only rebuild this small census supplement on config publication.
-        // Derive it from actual receipts, not from the first definition of
-        // the VRF: a second migration may arrive before cleanup finishes.
-        self.state.l3_prior_tables.clear();
-        for (&(table, _), install) in &self.state.l3_owned.installs {
-            let definition = current
-                .get_by_id(install.vrf_id)
-                .or_else(|| self.state.l3_retained_vrfs.get(&install.vrf_id));
-            if definition.is_some_and(|vrf| vrf.table_id != table) {
-                self.state.l3_prior_tables.insert(table, install.vrf_id);
-            }
+        if refresh {
+            self.state.refresh_l3_census(current);
         }
         self.state.last_ip_vrf_definitions = Some(Arc::clone(current));
-        self.prune_l3_retained_vrfs();
-    }
-
-    /// Census scope: current config plus retained departed definitions.
-    /// `None` on the healthy path means the caller passes current config
-    /// directly, without copying its table.
-    fn l3_scope_with_retained(&self, current: &IpVrfTable) -> Option<IpVrfTable> {
-        if self.state.l3_retained_vrfs.is_empty() {
-            return None;
-        }
-        let mut scope = current.clone();
-        for retained in self.state.l3_retained_vrfs.values() {
-            insert_l3_scope(&mut scope, retained);
-        }
-        Some(scope)
-    }
-
-    /// Drop scopes as soon as their last receipt retires.
-    fn prune_l3_retained_vrfs(&mut self) {
-        if !self.state.l3_prior_tables.is_empty() {
-            let mut needed = BTreeMap::new();
-            for (&(table, _), install) in &self.state.l3_owned.installs {
-                if self.state.l3_prior_tables.get(&table) == Some(&install.vrf_id) {
-                    needed.insert(table, install.vrf_id);
-                }
-            }
-            self.state.l3_prior_tables = needed;
-        }
-        if self.state.l3_retained_vrfs.is_empty() {
-            return;
-        }
-        let owned = &self.state.l3_owned;
-        let mut needed: BTreeSet<IpVrfId> = BTreeSet::new();
-        needed.extend(owned.installs.values().map(|install| install.vrf_id));
-        // Resolution receipts name the VRF that actually programmed the
-        // row; there is no second ifindex-owner map.
-        needed.extend(
-            owned
-                .kernel_neighbors
-                .values()
-                .map(|receipt| receipt.vrf_id),
-        );
-        needed.extend(owned.kernel_fdb.values().map(|receipt| receipt.vrf_id));
-        needed.extend(
-            self.state
-                .l3_groups
-                .iter_cleanup_refs()
-                .map(|(_, key)| key.vrf_id),
-        );
-        needed.extend(
-            self.state
-                .adopted_l3_routes
-                .values()
-                .map(|receipt| receipt.vrf_id),
-        );
-        needed.extend(
-            self.state
-                .adopted_l3_neighbors
-                .values()
-                .map(|receipt| receipt.vrf_id),
-        );
-        needed.extend(
-            self.state
-                .adopted_l3_fdb
-                .values()
-                .map(|receipt| receipt.vrf_id),
-        );
-        self.state
-            .l3_retained_vrfs
-            .retain(|id, _| needed.contains(id));
     }
 
     /// Diff `current` IP-VRF readiness against `last` and emit one
@@ -6430,18 +6306,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // the whole L3 drain is skipped (fail closed — durable markers
             // let the next startup adopt it). With no scope at all the
             // drain is withheld, never run through a fallback identity.
-            let l3_drain_scope_owned = self.l3_scope_with_retained(l3_ip_vrfs.as_ref());
-            let l3_drain_scope: &IpVrfTable = l3_drain_scope_owned
-                .as_ref()
-                .unwrap_or_else(|| l3_ip_vrfs.as_ref());
-            let l3_drain_live: Option<crate::l3_adoption::L3AdoptionDump> =
-                if l3_drain_plan.ops.is_empty() || l3_drain_scope.is_empty() {
-                    None
-                } else {
-                    self.dataplane
-                        .dump_l3_adoption_candidates(l3_drain_scope, &self.state.l3_prior_tables)
-                        .await
-                };
+            let l3_drain_live = if l3_drain_plan.ops.is_empty() {
+                None
+            } else {
+                let scope = self.state.l3_census.tables(l3_ip_vrfs);
+                self.state
+                    .l3_census
+                    .observe(&mut self.dataplane, &scope, ReceiptSource::Written)
+                    .await
+            };
             let mut l3_drain_withheld = !l3_drain_plan.ops.is_empty() && l3_drain_live.is_none();
             if l3_drain_withheld {
                 tracing::warn!(
@@ -6460,7 +6333,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         op,
                         live,
                         &self.state.l3_owned,
-                        &self.state.l3_retained_vrfs,
+                        &self.state.l3_census.departed,
                         l3_ip_vrfs.as_ref(),
                     )
                 {
@@ -6510,7 +6383,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         live,
                         &self.state.l3_owned,
                         &self.state.l3_groups,
-                        &self.state.l3_retained_vrfs,
+                        &self.state.l3_census.departed,
                         l3_ip_vrfs.as_ref(),
                         &mut occupied_fdb,
                     ) {
@@ -12517,6 +12390,39 @@ mod l3_identity_guard_tests {
             router_mac: router_mac(),
         };
         (owned, neighbor, fdb)
+    }
+
+    #[test]
+    fn census_drops_departed_device_after_resolution_receipts_settle() {
+        let (_, intent) = watch::channel(Arc::new(DataplaneIntent::empty()));
+        let (report, _) = mpsc::channel(1);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            crate::in_memory::InMemoryDataplane::new(),
+            intent,
+            report,
+            CancellationToken::new(),
+        );
+        actor.invalidate_changed_ip_vrf_status(&Arc::new(current()));
+        actor.state.l3_owned = resolution_withdrawals().0;
+        let remaining = Arc::new(table_with(202, 302));
+        actor.invalidate_changed_ip_vrf_status(&remaining);
+        assert!(
+            actor
+                .state
+                .l3_census
+                .tables(&remaining)
+                .get_by_id(vrf(101))
+                .is_some()
+        );
+
+        actor.state.l3_owned.kernel_neighbors.clear();
+        actor.state.l3_owned.kernel_fdb.clear();
+        actor.invalidate_changed_ip_vrf_status(&remaining);
+        assert_eq!(
+            actor.state.l3_census.tables(&remaining).as_ref(),
+            remaining.as_ref()
+        );
     }
 
     #[test]
