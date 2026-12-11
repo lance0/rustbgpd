@@ -12738,25 +12738,25 @@ hold_time = 90
 
         // Compound with an existing-neighbor listener auth edit is rejected
         // cleanly before any actor mutation, matching addressed neighbors.
-        let auth_and_bfd = fast.replace(
-            "hold_time = 90",
-            "hold_time = 90\nmd5_password = \"secret\"",
-        );
-        let (outcome, tags, calls) =
-            drive_generation(&none, &auth_and_bfd, GenerationReply::Applied).await;
-        let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = outcome else {
-            panic!("interface-only BFD + listener auth must be rejected");
-        };
-        assert!(
-            failure
-                .error
-                .to_string()
-                .contains("BFD member changes with listener MD5/GTSM changes"),
-            "{}",
-            failure.error
-        );
-        assert!(tags.is_empty(), "no sequential mutation: {tags:?}");
-        assert!(calls.is_empty(), "no generation mutation");
+        for auth in ["md5_password = \"secret\"", "ttl_security = true"] {
+            let auth_and_bfd = fast.replace("hold_time = 90", &format!("hold_time = 90\n{auth}"));
+            let (outcome, tags, calls) =
+                drive_generation(&none, &auth_and_bfd, GenerationReply::Applied).await;
+            let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = outcome
+            else {
+                panic!("interface-only BFD + {auth} must be rejected");
+            };
+            assert!(
+                failure
+                    .error
+                    .to_string()
+                    .contains("BFD member changes with listener MD5/GTSM changes"),
+                "{auth}: {}",
+                failure.error
+            );
+            assert!(tags.is_empty(), "{auth}: no sequential mutation: {tags:?}");
+            assert!(calls.is_empty(), "{auth}: no generation mutation");
+        }
     }
 
     /// ADR-0142: interface-only neighbors are reloaded, not pinned. Adding,

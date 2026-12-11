@@ -802,9 +802,28 @@ fn interface_only_bfd_member_edits_are_reload_applied_and_transaction_unsupporte
             assert!(!class.is_committable());
             assert_eq!(class.restart_required_sections.len(), 0);
             assert!(class.unsupported_sections.iter().any(|s| s.contains("BFD")));
+            let families = SighupReloadFamilies::from_diff(&diff);
             assert_eq!(
-                classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
+                classify_sighup_reload(families),
                 SighupReloadRoute::Generation
+            );
+            assert_eq!(
+                classify_sighup_reload(SighupReloadFamilies {
+                    tcp_ao: true,
+                    ..families
+                }),
+                SighupReloadRoute::Rejected {
+                    reasons: vec!["BFD member changes with TCP-AO keyring rotation".to_string()],
+                }
+            );
+            assert_eq!(
+                classify_sighup_reload(SighupReloadFamilies {
+                    listener_auth: true,
+                    ..families
+                }),
+                SighupReloadRoute::Rejected {
+                    reasons: vec!["BFD member changes with listener MD5/GTSM changes".to_string()],
+                }
             );
         }
     }
