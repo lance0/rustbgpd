@@ -1965,6 +1965,16 @@ impl InMemoryHandle {
             .insert(vrf_id, ifindex);
     }
 
+    /// Model a complete dump whose link inventory does not resolve the
+    /// VRF's L3VXLAN device: its rows and verified scope are omitted.
+    pub fn clear_l3vxlan_ifindex(&self, vrf_id: IpVrfId) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .l3vxlan_ifindexes
+            .remove(&vrf_id);
+    }
+
     /// Pre-load a kernel route row — `marked: true` for the ADR-0079
     /// crash-leftover shape (`proto bgp` + onlink), `false` for a
     /// foreign row the sweep must never touch.

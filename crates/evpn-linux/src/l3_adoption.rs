@@ -97,6 +97,9 @@ pub struct L3AdoptionDump {
     pub verified_scopes: BTreeMap<IpVrfId, (u32, u32)>,
     /// `(vrf_id, prefix)` → everything `RemoveRemoteIpRoute` needs.
     pub routes: BTreeMap<(IpVrfId, EvpnIpPrefixValue), AdoptedL3Route>,
+    /// Marked routes whose forwarding value is missing or ambiguous.
+    /// Their absence from `routes` is not proof of withdrawal.
+    pub unusable_routes: BTreeSet<(IpVrfId, EvpnIpPrefixValue)>,
     /// `(l3vxlan_ifindex, next_hop)` → observed neighbor.
     pub neighbors: BTreeMap<(u32, IpAddr), AdoptedL3Neighbor>,
     /// `(l3vxlan_ifindex, router_mac)` → adopted FDB row identity.

@@ -516,12 +516,20 @@ fn ingest_route(
             prefix,
             route,
         } => {
-            out.routes.insert((vrf_id, prefix), route);
+            if out.routes.insert((vrf_id, prefix), route).is_some() {
+                // Multiple priorities can share this prefix. One value
+                // cannot identify which row a withdrawal would remove.
+                out.unusable_routes.insert((vrf_id, prefix));
+            }
         }
         RouteAdoptionVerdict::MarkedButUnusable => {
-            // Marker matched but the row is missing the identity
-            // a remove op needs. Skipping leaves it in the kernel
-            // unmanaged — debug-visible, never silently deleted.
+            let vrf = tables[&extract_table_id(route_msg)];
+            if let Some(prefix) = extract_prefix(route_msg) {
+                out.unusable_routes.insert((vrf, prefix));
+            } else {
+                // No key: this census cannot prove absence within the VRF.
+                out.verified_scopes.remove(&vrf);
+            }
             tracing::debug!(
                 table_id = extract_table_id(route_msg),
                 "L3 adoption: marker route missing gateway/oif/dst; skipping"
@@ -968,6 +976,38 @@ mod tests {
             classify_adoption_route(&no_oif, &tables(&[(201, 101)])),
             RouteAdoptionVerdict::MarkedButUnusable,
         );
+        let tables = tables(&[(201, 101)]);
+        let mut census = L3AdoptionDump::default();
+        ingest_route(&no_gateway, &tables, &mut census);
+        let key = (vrf_id(101), extract_prefix(&no_gateway).unwrap());
+        assert!(census.unusable_routes.contains(&key));
+        assert!(!census.foreign_routes.contains(&key));
+        assert!(!census.routes.contains_key(&key));
+    }
+
+    #[test]
+    fn ambiguous_marked_route_cannot_authorize_cleanup() {
+        let tables = tables(&[(201, 101)]);
+        let mut census = L3AdoptionDump::default();
+        let mut row = route_msg(
+            201,
+            RouteProtocol::Bgp,
+            true,
+            Some([198, 51, 100, 0].into()),
+            Some([10, 0, 0, 2].into()),
+            Some(42),
+        );
+        let vrf = vrf_id(101);
+        let key = (vrf, extract_prefix(&row).unwrap());
+        census.verified_scopes.insert(vrf, (201, 42));
+        ingest_route(&row, &tables, &mut census);
+        assert!(!census.unusable_routes.contains(&key));
+        row.attributes.push(RouteAttribute::Priority(100));
+        ingest_route(&row, &tables, &mut census);
+        assert!(census.unusable_routes.contains(&key));
+        row.header.destination_prefix_length = 33;
+        ingest_route(&row, &tables, &mut census);
+        assert!(!census.verified_scopes.contains_key(&vrf));
     }
 
     #[test]
