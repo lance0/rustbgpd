@@ -5,6 +5,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- Encoding a Long-Lived Graceful Restart family whose `stale_time` exceeds
+  the 24-bit field (`0xFF_FFFF`) now returns
+  `EncodeError::ValueOutOfRange` with field `llgr_stale_time` instead of
+  writing the low 24 bits and silently advertising a truncated (or zero)
+  LLST. Values at or below the maximum encode and decode unchanged.
 - Add `UpdateValidationOptions::allow_scoped_unspecified_link_local_next_hop`
   (default off). When set, unicast `MP_REACH_NLRI` validation accepts the
   32-octet `[::, fe80::/10]` next hop that BIRD sends by default on
