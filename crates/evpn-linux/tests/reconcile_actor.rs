@@ -9007,3 +9007,6 @@ mod rekey_vrf;
 
 #[path = "reconcile_actor/l3_nhg_withdrawal.rs"]
 mod l3_nhg_withdrawal;
+
+#[path = "reconcile_actor/census_work_count.rs"]
+mod census_work_count;

@@ -84,6 +84,35 @@ async fn withdraw(h: &mut Harness, generation: u64, vrfs: IpVrfTable) {
     send_intent(h, generation, vrfs, RemoteIpPrefixTable::new()).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn adopted_route_on_migrated_table_is_reaped() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    stage_ready(&h, IFINDEX_A, TABLE_201);
+    pre_load_l3_marker_rows(&h.handle);
+    withdraw(&mut h, 1, l3_ip_vrfs()).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+
+    let migrated = edited_vrfs(|vrf| vrf.table_id = TABLE_301);
+    stage_ready(&h, IFINDEX_A, TABLE_301);
+    withdraw(&mut h, 2, migrated.clone()).await;
+    assert!(h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
+    tokio::time::advance(Duration::from_secs(61)).await;
+    withdraw(&mut h, 3, migrated.clone()).await;
+    assert!(
+        !h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()),
+        "the adopted route must be reaped from the former table"
+    );
+    let settled = h.handle.l3_adoption_dump_calls();
+    for generation in 4..9 {
+        withdraw(&mut h, generation, migrated.clone()).await;
+    }
+    assert_eq!(h.handle.l3_adoption_dump_calls(), settled);
+    h.shutdown().await;
+}
+
 /// Fresh actor with `P` installed at table 201 / ifindex 42.
 async fn install_p() -> Harness {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
