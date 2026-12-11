@@ -1003,6 +1003,87 @@ mod inbound_auth {
         );
         handle.shutdown().await.unwrap().unwrap();
         listener_task.abort();
+
+        // In-range control: a compliant TTL-255 peer that pipelines
+        // OPEN + KEEPALIVE + UPDATE, reads our OPEN (acknowledging it with
+        // TTL 255), and then half-closes (`TCP_CLOSE_WAIT`) must still open
+        // the gate and deliver its pipelined route before observing EOF.
+        let (accept_tx, mut accept_rx) = mpsc::channel(4);
+        let options = ListenerSocketOptions {
+            ttl_security: vec![TtlSecurityListenerPolicy {
+                owner: TcpAoListenerOwnerKind::Static,
+                peer: "127.0.0.1".parse().unwrap(),
+                prefix_len: 32,
+                hops: Some(std::num::NonZeroU8::MIN),
+            }],
+            ..ListenerSocketOptions::default()
+        };
+        let listener =
+            BgpListener::bind_with_options("127.0.0.1:0".parse().unwrap(), accept_tx, options)
+                .await
+                .expect("listener bind with GTSM selector");
+        let server_addr = listener.local_addr().unwrap();
+        let flight = pipelined_first_flight_bytes(65002, std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let (accepted_ready_tx, accepted_ready_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut stream =
+                connect_client(server_addr, None, None, Some(255)).expect("compliant client");
+            stream.write_all(&flight).expect("write pipelined flight");
+            stream.flush().expect("flush pipelined flight");
+            let _ = accepted_ready_tx.send(());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            // Reading the daemon's OPEN ensures our TTL-255 ACK is delivered
+            // before half-closing our write side into TCP_CLOSE_WAIT.
+            let mut open_hdr = [0u8; 19];
+            stream
+                .read_exact(&mut open_hdr)
+                .expect("read daemon OPEN header");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("half-close compliant write side");
+            stream
+        });
+        accepted_ready_rx.await.expect("client queued flight");
+        let listener_task = tokio::spawn(listener.run());
+        let accepted = expect_accept(&mut accept_rx).await;
+        let (rib_tx, mut rib_rx) = mpsc::channel(32);
+        let handle = rustbgpd_transport::PeerHandle::spawn_inbound(
+            gtsm_session_config(accepted.peer_addr),
+            rustbgpd_telemetry::BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            accepted.stream,
+            None,
+            None,
+            None,
+            false,
+        );
+        handle.start().await.expect("start compliant FIN session");
+        let expected_prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(203, 0, 113, 0),
+            24,
+        ));
+        let imported = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(update) = rib_rx.recv().await {
+                if extract_announced_prefixes(update).contains(&expected_prefix) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("compliant TTL-255 pipelined+FIN peer timed out waiting for route import");
+        assert!(
+            imported,
+            "compliant TTL-255 peer that half-closes after ACKing OPEN must still import route"
+        );
+        let _client = client_task.await.expect("client task");
+        handle.shutdown().await.unwrap().unwrap();
+        listener_task.abort();
     }
 
     /// Same pipelined-before-accept regression on IPv6 (`::1`, `IPV6_MINHOPCOUNT`).

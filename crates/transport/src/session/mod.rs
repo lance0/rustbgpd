@@ -3429,7 +3429,7 @@ impl PeerSession {
                 );
                 self.gtsm_open_ack_gate = None;
             }
-            Ok(snapshot) if !snapshot.established => {
+            Ok(snapshot) if !snapshot.awaiting_ack => {
                 debug!(
                     peer = %self.peer_label,
                     bytes_acked = snapshot.bytes_acked,
@@ -3438,8 +3438,16 @@ impl PeerSession {
                     "inbound GTSM peer closed before acknowledging outbound OPEN; tearing down without reading pipelined input"
                 );
                 self.peer_tcp_loss = true;
+                if self.pending_outbound_teardown_cause.is_none() {
+                    self.record_transport_cause(
+                        "inbound GTSM connection closed before OPEN was acknowledged".to_string(),
+                    );
+                }
+                // Deliberately avoid `RemoteNoNotification`: we never read the
+                // gated receive buffer, so the close may be a TCP RST or an
+                // unread peer NOTIFICATION.
                 self.session_telemetry_metric_lease
-                    .latch_down_reason(SessionDownReason::RemoteNoNotification);
+                    .latch_down_reason(SessionDownReason::TransportError);
                 self.handle_tcp_disconnect();
                 self.drive_fsm(Event::TcpConnectionFails).await;
             }

@@ -3314,8 +3314,9 @@ pub(crate) struct TcpAckSnapshot {
     /// Cumulative outbound application bytes acknowledged by the peer
     /// (`tcpi_bytes_acked`, Linux >= 4.2, RFC 4898).
     pub bytes_acked: u64,
-    /// Whether the kernel TCP state is still `TCP_ESTABLISHED`.
-    pub established: bool,
+    /// Whether the kernel TCP state can still deliver a peer ACK while waiting
+    /// (`TCP_ESTABLISHED`, or `TCP_SYN_RECV` under server-side TCP Fast Open).
+    pub awaiting_ack: bool,
 }
 
 /// Prefix of Linux `<linux/tcp.h>` `struct tcp_info` through `tcpi_bytes_acked`
@@ -3335,9 +3336,21 @@ struct LinuxTcpInfoPrefix {
 /// Linux `TCP_ESTABLISHED` socket state (`<netinet/tcp.h>`).
 #[cfg(target_os = "linux")]
 const LINUX_TCP_ESTABLISHED: u8 = 1;
+/// Linux `TCP_SYN_RECV` socket state (`<netinet/tcp.h>`). An accepted child
+/// can enter `PeerSession` in `TCP_SYN_RECV` when host-wide server-side TCP
+/// Fast Open (`net.ipv4.tcp_fastopen` bit `0x400`) is enabled.
+#[cfg(target_os = "linux")]
+const LINUX_TCP_SYN_RECV: u8 = 3;
+
+/// Whether a Linux `tcpi_state` value represents an accepted connection that
+/// is still open and awaiting an ACK for our outbound `OPEN`.
+#[cfg(target_os = "linux")]
+pub(crate) const fn tcp_state_awaiting_ack(tcpi_state: u8) -> bool {
+    matches!(tcpi_state, LINUX_TCP_ESTABLISHED | LINUX_TCP_SYN_RECV)
+}
 
 /// Query `TCP_INFO` on a Linux TCP socket for its `tcpi_bytes_acked` counter
-/// and whether the kernel state is still `TCP_ESTABLISHED`.
+/// and whether the kernel state is still awaiting an ACK.
 ///
 /// # Errors
 ///
@@ -3373,7 +3386,7 @@ pub(crate) fn tcp_ack_snapshot(socket: &impl AsRawFd) -> io::Result<TcpAckSnapsh
     }
     Ok(TcpAckSnapshot {
         bytes_acked: info.tcpi_bytes_acked,
-        established: info.tcpi_state == LINUX_TCP_ESTABLISHED,
+        awaiting_ack: tcp_state_awaiting_ack(info.tcpi_state),
     })
 }
 
@@ -3440,6 +3453,18 @@ mod tests {
     }
 
     #[test]
+    fn tcp_state_awaiting_ack_allows_established_and_tfo_syn_recv() {
+        assert!(tcp_state_awaiting_ack(LINUX_TCP_ESTABLISHED));
+        assert!(tcp_state_awaiting_ack(LINUX_TCP_SYN_RECV));
+        for closed_or_other in [2_u8, 4, 5, 6, 7, 8, 9, 10, 11] {
+            assert!(
+                !tcp_state_awaiting_ack(closed_or_other),
+                "tcpi_state {closed_or_other} must not stay pending"
+            );
+        }
+    }
+
+    #[test]
     fn tcp_ack_snapshot_tracks_gtsm_filtered_acks() {
         use std::io::Write;
         use std::net::TcpListener;
@@ -3461,7 +3486,7 @@ mod tests {
         )
         .unwrap();
         let before = tcp_ack_snapshot(&low_server).unwrap();
-        assert!(before.established);
+        assert!(before.awaiting_ack);
         assert_eq!(before.bytes_acked, 0);
         low_server.write_all(b"0123456789abcdef").unwrap();
         std::thread::sleep(Duration::from_millis(80));
