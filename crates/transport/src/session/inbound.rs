@@ -3321,6 +3321,12 @@ impl PeerSession {
             local_pref: policy_local_pref,
             med: policy_med,
         } = policy_summary;
+        // RFC 6811 §2 origin AS for RPKI validation only: an absent or empty
+        // AS_PATH validates against this session's local ASN, while an
+        // AS_SET-final path has origin NONE. `RouteContext.origin_asn` keeps
+        // the wire-derived `origin_asn` unchanged.
+        let rpki_origin_asn =
+            rustbgpd_rpki::rpki_origin(parsed_as_path, self.config.peer.local_asn);
         // Borrow the current RPKI/ASPA validation snapshot for import policy.
         // Cloning is cheap (two Arc::clone). Falls back to NotFound/Unknown
         // when no RPKI is configured.
@@ -3422,7 +3428,7 @@ impl PeerSession {
                     let rpki_state = validation
                         .as_ref()
                         .map_or(rustbgpd_wire::RpkiValidation::NotFound, |v| {
-                            v.validate_rpki(&prefix, origin_asn)
+                            v.validate_rpki(&prefix, rpki_origin_asn)
                         });
                     let ctx = RouteContext {
                         prefix: Some(prefix),
@@ -3653,7 +3659,7 @@ impl PeerSession {
                                     .zip(dest_prefix.as_ref())
                                     .map_or(
                                         rustbgpd_wire::RpkiValidation::NotFound,
-                                        |(v, prefix)| v.validate_rpki(prefix, origin_asn),
+                                        |(v, prefix)| v.validate_rpki(prefix, rpki_origin_asn),
                                     ),
                                 aspa_state: mp_aspa_state,
                                 peer_address: Some(self.peer_ip),
@@ -4073,7 +4079,7 @@ impl PeerSession {
                         let mp_rpki_state = validation
                             .as_ref()
                             .map_or(rustbgpd_wire::RpkiValidation::NotFound, |v| {
-                                v.validate_rpki(&entry.prefix, origin_asn)
+                                v.validate_rpki(&entry.prefix, rpki_origin_asn)
                             });
                         let ctx = RouteContext {
                             prefix: Some(entry.prefix),

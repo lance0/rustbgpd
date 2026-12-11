@@ -868,7 +868,7 @@ impl RibManager {
                     };
                     routes_revalidated += rib.revalidate_rpki_covered(
                         &covering,
-                        |route| validate_route_rpki(route, &table),
+                        |route| validate_route_rpki(route, &table, self.local_as),
                         |prefix| {
                             changed_routes += 1;
                             affected.insert(prefix);
@@ -883,7 +883,7 @@ impl RibManager {
             for rib in self.ribs.values_mut() {
                 let changed_before = changed_routes;
                 routes_revalidated += rib.revalidate_rpki_all(
-                    |route| validate_route_rpki(route, &table),
+                    |route| validate_route_rpki(route, &table, self.local_as),
                     |prefix| {
                         changed_routes += 1;
                         affected.insert(prefix);

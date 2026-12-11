@@ -5609,6 +5609,7 @@ async fn run<T>(
     // instead stop the RIB actor (`notice_failed`).
     let (dampening_capacity_tx, dampening_capacity_rx) = mpsc::unbounded_channel();
     let mut rib_manager = RibManager::new(rib_rx, rib_query_rx, None, cluster_id, metrics.clone())
+        .with_local_as(config.global.asn)
         .with_readiness_queries(rib_readiness_rx)
         .with_summary_queries(rib_summary_rx)
         .with_dampening_capacity_notices(dampening_capacity_tx)

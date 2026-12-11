@@ -76,6 +76,39 @@ pub use vrp_manager::{
     CacheQueryHandle, CacheState, CacheUpdateHandle, RpkiTableUpdate, VrpManager,
 };
 
+/// Resolve the RFC 6811 §2 route origin ASN for RPKI origin validation.
+///
+/// Per RFC 6811 §2:
+/// - If the rightmost non-empty `AS_PATH` segment is an `AS_SEQUENCE`, the
+///   origin AS is its final ASN.
+/// - If the rightmost non-empty segment is an `AS_SET`, the origin AS is
+///   `NONE` (`None`), which evaluates to `Invalid` when any covering VRP
+///   exists and `NotFound` otherwise.
+/// - If the `AS_PATH` is absent or empty, the origin AS is the local BGP
+///   speaker's own AS (`Some(own_as)`). RFC 6811 §2 also treats
+///   confederation-only paths (`AS_CONFED_SEQUENCE` / `AS_CONFED_SET` only,
+///   RFC 5065) as empty and therefore validates them against the speaker's
+///   own AS; `rustbgpd-wire` does not represent RFC 5065 confederation
+///   segment types.
+///
+/// Use this helper strictly as RPKI validation input; do not substitute
+/// `own_as` into `RouteContext::origin_asn` or policy `origin-as` matching.
+#[must_use]
+pub fn rpki_origin(path: Option<&rustbgpd_wire::AsPath>, own_as: u32) -> Option<u32> {
+    use rustbgpd_wire::AsPathSegment;
+    let Some(path) = path else {
+        return Some(own_as);
+    };
+    let rightmost = path.segments.iter().rev().find(|seg| match seg {
+        AsPathSegment::AsSequence(asns) | AsPathSegment::AsSet(asns) => !asns.is_empty(),
+    });
+    match rightmost {
+        None => Some(own_as),
+        Some(AsPathSegment::AsSequence(asns)) => asns.last().copied(),
+        Some(AsPathSegment::AsSet(_)) => None,
+    }
+}
+
 /// Snapshot of RPKI validation tables, broadcast to transport sessions
 /// via `tokio::sync::watch` for import-time route validation.
 ///
@@ -93,16 +126,18 @@ pub struct ValidationSnapshot {
 impl ValidationSnapshot {
     /// Validate a route's origin against the VRP table (RFC 6811).
     ///
-    /// Returns `NotFound` if no VRP table is loaded or no origin ASN present.
+    /// Returns `NotFound` if no VRP table is loaded. When `origin_asn` is
+    /// `None` (RFC 6811 §2 origin `NONE`, e.g., an `AS_SET`-final path),
+    /// returns `Invalid` if any covering VRP exists and `NotFound` otherwise.
     #[must_use]
     pub fn validate_rpki(
         &self,
         prefix: &rustbgpd_wire::Prefix,
         origin_asn: Option<u32>,
     ) -> rustbgpd_wire::RpkiValidation {
-        match (&self.vrp_table, origin_asn) {
-            (Some(table), Some(asn)) => table.validate(prefix, asn),
-            _ => rustbgpd_wire::RpkiValidation::NotFound,
+        match &self.vrp_table {
+            Some(table) => table.validate_origin(prefix, origin_asn),
+            None => rustbgpd_wire::RpkiValidation::NotFound,
         }
     }
 
@@ -283,6 +318,94 @@ mod tests {
                 AspaValidationContext::default(),
             ),
             AspaValidation::Unknown,
+        );
+    }
+
+    #[test]
+    fn rpki_origin_follows_rfc6811_section_2() {
+        const OWN_AS: u32 = 65001;
+
+        assert_eq!(rpki_origin(None, OWN_AS), Some(OWN_AS));
+        assert_eq!(
+            rpki_origin(Some(&AsPath { segments: vec![] }), OWN_AS),
+            Some(OWN_AS)
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![])],
+                }),
+                OWN_AS
+            ),
+            Some(OWN_AS)
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
+                }),
+                OWN_AS
+            ),
+            Some(65003)
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![
+                        AsPathSegment::AsSet(vec![65004, 65005]),
+                        AsPathSegment::AsSequence(vec![65002]),
+                    ],
+                }),
+                OWN_AS
+            ),
+            Some(65002)
+        );
+        // RFC 6811 §2: final segment AS_SET yields origin NONE (not OWN_AS,
+        // and not the preceding AS_SEQUENCE's last ASN).
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![AsPathSegment::AsSet(vec![65001, 65002])],
+                }),
+                OWN_AS
+            ),
+            None
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![
+                        AsPathSegment::AsSequence(vec![65001]),
+                        AsPathSegment::AsSet(vec![65002, 65003]),
+                    ],
+                }),
+                OWN_AS
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_rpki_origin_none_is_invalid_when_covered_and_not_found_when_uncovered() {
+        use rustbgpd_wire::{Ipv4Prefix, Prefix, RpkiValidation};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let covered = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let uncovered = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let table = Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65001,
+        }]));
+        let snap = ValidationSnapshot {
+            vrp_table: Some(table),
+            aspa_table: None,
+        };
+        assert_eq!(snap.validate_rpki(&covered, None), RpkiValidation::Invalid);
+        assert_eq!(
+            snap.validate_rpki(&uncovered, None),
+            RpkiValidation::NotFound
         );
     }
 }

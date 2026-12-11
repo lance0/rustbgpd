@@ -605,6 +605,7 @@ impl RibManager {
     /// Enable startup-only RFC 9117 receive-side `FlowSpec` validation.
     #[must_use]
     pub fn with_flowspec_validation(mut self, local_as: u32) -> Self {
+        self.local_as = Some(local_as);
         self.flowspec_validation.local_as = Some(local_as);
         self
     }

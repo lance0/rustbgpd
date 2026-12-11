@@ -1203,6 +1203,10 @@ pub struct RibManager {
     /// Route-refresh responses received while family convergence and `EoR`
     /// remain held. Replayed after the convergence `EoR` is queued.
     selection_deferred_refresh: HashMap<(Afi, Safi), BTreeSet<PeerId>>,
+    /// Local BGP autonomous system number used for RFC 6811 §2 origin
+    /// validation of routes with an absent or empty `AS_PATH` (locally
+    /// injected routes and received routes revalidated in the RIB).
+    local_as: Option<u32>,
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
@@ -3528,6 +3532,7 @@ impl RibManager {
             authoritative_transition_receipts: Vec::new(),
             #[cfg(any(test, feature = "bench-internals"))]
             adj_rib_out_commit_stats: AdjRibOutCommitStats::default(),
+            local_as: None,
             vrp_table: None,
             aspa_table: None,
             route_events_tx,
@@ -3631,6 +3636,14 @@ impl RibManager {
     #[must_use]
     pub fn with_member_full_pass(mut self) -> Self {
         self.full_pass_path = FullPassPath::Member;
+        self
+    }
+
+    /// Configure the local BGP ASN for RFC 6811 §2 origin validation of
+    /// empty-`AS_PATH` routes (locally injected routes and RIB revalidation).
+    #[must_use]
+    pub fn with_local_as(mut self, local_as: u32) -> Self {
+        self.local_as = Some(local_as);
         self
     }
 
