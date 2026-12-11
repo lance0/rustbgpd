@@ -833,6 +833,11 @@ impl InstanceProbes {
         self.by_vni.insert(vni, probe);
     }
 
+    pub(crate) fn remove(&mut self, vni: EvpnInstanceId) {
+        self.by_vni.remove(&vni);
+        self.bridge_macs.remove(&vni);
+    }
+
     /// Record the kernel-reported bridge MAC for one instance. Surfaced
     /// to the daemon on `InstanceDataplaneStatus.bridge_mac` for the
     /// SVI-MAC origination path (RFC 9135 §6.1) — Linux observes,

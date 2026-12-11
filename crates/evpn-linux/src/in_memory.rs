@@ -72,6 +72,10 @@ pub struct InMemoryDataplane {
 struct State {
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
+    /// Probe calls still to fail with [`crate::ProbeError::LinkInventory`].
+    /// Models an unreadable kernel link inventory; consumed once per
+    /// probe call.
+    probe_dump_failures: u32,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
@@ -258,6 +262,7 @@ impl InMemoryDataplane {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
                 snapshot_dump_failures: 0,
+                probe_dump_failures: 0,
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
@@ -329,9 +334,21 @@ impl Dataplane for InMemoryDataplane {
     fn probe(
         &mut self,
         _instances: &EvpnInstanceTable,
-    ) -> impl Future<Output = InstanceProbes> + Send {
-        let probes = self.state.lock().expect("poisoned").probes.clone();
-        async move { probes }
+    ) -> impl Future<Output = Result<InstanceProbes, crate::ProbeError>> + Send {
+        let mut state = self.state.lock().expect("poisoned");
+        let failed = state.probe_dump_failures > 0;
+        state.probe_dump_failures = state.probe_dump_failures.saturating_sub(1);
+        let probes = state.probes.clone();
+        drop(state);
+        async move {
+            if failed {
+                Err(crate::ProbeError::LinkInventory(DataplaneError::Io(
+                    std::io::Error::other("injected probe dump failure"),
+                )))
+            } else {
+                Ok(probes)
+            }
+        }
     }
 
     fn dump_snapshot(
@@ -1880,6 +1897,13 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").snapshot_dump_failures += 1;
     }
 
+    /// Fail the next topology probe with a typed
+    /// [`crate::ProbeError::LinkInventory`], modeling an unreadable
+    /// kernel link inventory.
+    pub fn inject_probe_dump_failure(&self) {
+        self.state.lock().expect("poisoned").probe_dump_failures += 1;
+    }
+
     /// Inject a failure for the next matching apply call. `target =
     /// None` matches any op.
     pub fn inject_failure_io(&self, target: Option<DataplaneOp>) {
@@ -2768,7 +2792,7 @@ mod tests {
         let h = dp.handle();
         h.set_probe(vni(100), InstanceProbe::Ready);
         h.set_probe(vni(200), InstanceProbe::NotReady { reason: "x".into() });
-        let probes = dp.probe(&EvpnInstanceTable::new()).await;
+        let probes = dp.probe(&EvpnInstanceTable::new()).await.expect("probe");
         assert!(probes.is_ready(vni(100)));
         assert!(!probes.is_ready(vni(200)));
     }

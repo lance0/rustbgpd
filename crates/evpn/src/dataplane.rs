@@ -725,10 +725,11 @@ pub enum InstanceState {
     /// All probe checks passed; remote MACs for this instance are
     /// being reconciled into the kernel FDB.
     Ready,
-    /// Bridge missing, VXLAN port missing/mismatched, learning mode
-    /// wrong, VLAN-aware bridge, or local IP mismatched. Remote MACs
-    /// for this instance are NOT programmed; existing kernel state is
-    /// not modified. Detail in [`InstanceDataplaneStatus::message`].
+    /// The configured bridge or VXLAN binding is not ready. A completed
+    /// probe that finds a mismatch stops new installs and triggers cleanup
+    /// of this instance's owned rows. A failed inventory does not trigger
+    /// cleanup. See [`InstanceDataplaneStatus::message`] for the mismatch
+    /// or `not yet probed` if the current binding has no observed verdict.
     NotReady,
     /// Instance has `bridge = None` — never enters the dataplane
     /// reconcile loop. Visible via `ListEvpnInstances` but inert.

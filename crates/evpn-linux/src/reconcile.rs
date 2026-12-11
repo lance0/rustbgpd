@@ -61,7 +61,7 @@ use crate::backoff::RetrySchedule;
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
 use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::build_bum_enforcement_status;
-use crate::error::{DataplaneError, FailureClass};
+use crate::error::{DataplaneError, FailureClass, ProbeError};
 use crate::l3_adoption::AdoptedL3VxlanFdbTarget;
 use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
@@ -876,6 +876,16 @@ struct ActorState {
     last_ip_vrf_status: BTreeMap<IpVrfId, IpVrfStatus>,
     /// Last intent table against which cached probe verdicts were validated.
     last_ip_vrf_definitions: Option<Arc<IpVrfTable>>,
+    /// Last accepted per-instance probe verdicts. A probe error carries
+    /// no verdict at all, so the skipped pass reports these instead of
+    /// synthesizing `NotReady` and flapping readiness (or the SVI MAC).
+    /// Shared by `Arc` so a successful pass pays one reference-count
+    /// bump, not a per-row clone of the map.
+    last_probes: Arc<InstanceProbes>,
+    /// Instance definitions `last_probes` was derived from. Verdicts are
+    /// reused only for definitions that are byte-for-byte unchanged,
+    /// like the IP-VRF cache above.
+    last_probed_instances: Arc<EvpnInstanceTable>,
     /// L3 owned set: installed routes, refcounted neighbor entries,
     /// refcounted L3VXLAN FDB entries (Gate 9 slice 6c). Updated
     /// only on successful kernel apply; a failed op leaves the
@@ -1076,6 +1086,8 @@ impl ActorState {
             last_bum_port_names: BTreeMap::new(),
             last_ip_vrf_status: BTreeMap::new(),
             last_ip_vrf_definitions: None,
+            last_probes: Arc::new(InstanceProbes::new()),
+            last_probed_instances: Arc::new(EvpnInstanceTable::new()),
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
@@ -1280,6 +1292,76 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.reconcile_once().await;
     }
 
+    /// Observable pass for a probe that produced no verdicts.
+    ///
+    /// The kernel topology could not be read, so nothing may be planned,
+    /// withdrawn, reaped or programmed: an unreadable inventory is not
+    /// evidence that every instance disappeared. The level-triggered
+    /// report still goes out (progress advances, intent generation is
+    /// echoed) carrying the last accepted verdicts for unchanged
+    /// instance definitions. The daemon's readiness and SVI-MAC
+    /// consumers therefore see steady state, not a flap.
+    async fn skip_pass_after_probe_failure(
+        &mut self,
+        intent: &rustbgpd_evpn::DataplaneIntent,
+        error: &ProbeError,
+    ) {
+        tracing::warn!(
+            error = %error,
+            instances = intent.instances.len(),
+            "instance topology probe failed; skipping reconcile pass without planning, \
+             withdrawing or programming kernel state"
+        );
+        // No apply can spend a due retry this pass; push past-due
+        // deadlines to their next backoff window so the retry timer
+        // does not resolve immediately and busy-loop unreadable passes.
+        self.defer_due_retries();
+
+        // An edited or removed IP-VRF definition must not republish its
+        // predecessor's verdict even on a skipped pass.
+        self.invalidate_changed_ip_vrf_status(&intent.ip_vrfs);
+        if !Arc::ptr_eq(&intent.instances, &self.state.last_probed_instances) {
+            forget_changed_probes(
+                Arc::make_mut(&mut self.state.last_probes),
+                &self.state.last_probed_instances,
+                &intent.instances,
+            );
+            self.state.last_probed_instances = Arc::clone(&intent.instances);
+        }
+        let status = build_instance_status(&intent.instances, &self.state.last_probes);
+        let ip_vrf_status = build_ip_vrf_status(&intent.ip_vrfs, &self.state.last_ip_vrf_status);
+        let bum_enforcement =
+            build_bum_enforcement_status(&intent.bum_enforcement, &KernelSnapshot::new());
+        let managed_netdevs = build_managed_netdev_status(&intent.managed_netdevs, None);
+        self.emit_report(ReconcileReportPayload {
+            instance_status: status,
+            applied: vec![],
+            failed: vec![],
+            bum_enforcement,
+            ip_vrf_status,
+            // `None` preserves the daemon's last L3 route observation
+            // rather than publishing an empty dump (ADR-0054 §6).
+            ip_vrf_routes: None,
+            managed_netdevs,
+        })
+        .await;
+    }
+
+    /// Push every retry schedule's past-due deadline to its next
+    /// backoff window. Called by passes that return before apply: a
+    /// due key left untouched would pin the actor's retry timer in the
+    /// past and re-run the same unreadable pass in a hot loop.
+    fn defer_due_retries(&mut self) {
+        let now_ms = self.state.now_ms();
+        self.state.retry.defer_due(now_ms);
+        self.state.flood_retry.defer_due(now_ms);
+        self.state.bum_retry.defer_due(now_ms);
+        self.state.ac_gate_retry.defer_due(now_ms);
+        self.state.nhg_retry.defer_due(now_ms);
+        self.state.managed_retry.defer_due(now_ms);
+        self.state.l3_retry.defer_due(now_ms);
+    }
+
     /// One reconcile pass: probe → dump → diff → apply → emit report.
     #[expect(
         clippy::too_many_lines,
@@ -1299,7 +1381,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let intent: Arc<DataplaneIntent> = self.intent_rx.borrow_and_update().clone();
         self.state.last_intent_generation = intent.generation;
 
-        let probes = self.dataplane.probe(&intent.instances).await;
+        // A probe error is the absence of evidence about every
+        // instance, not a `NotReady` verdict: record the accepted
+        // verdicts and last probed definitions, then skip the pass
+        // before anything can plan a write or withdraw an owned row.
+        let probes = match self.dataplane.probe(&intent.instances).await {
+            Ok(probes) => {
+                let probes = Arc::new(probes);
+                self.state.last_probes = Arc::clone(&probes);
+                self.state.last_probed_instances = Arc::clone(&intent.instances);
+                probes
+            }
+            Err(e) => {
+                self.skip_pass_after_probe_failure(&intent, &e).await;
+                return;
+            }
+        };
         self.state.progress.checkpoint();
 
         // Gate 9 IP-VRF readiness pass. `probe_ip_vrfs` short-circuits
@@ -1343,8 +1440,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // Dump failed — emit a report with no applied/failed
                 // ops but instance_status echoing what we know, then
                 // bail out and let the next event/timer trigger a
-                // retry.
+                // retry. No apply can spend a due retry this pass, so
+                // push past-due deadlines out first: leaving them in
+                // the past would make the retry timer resolve
+                // immediately and busy-loop a persistent dump failure.
                 tracing::warn!(error = %e, "kernel snapshot dump failed");
+                self.defer_due_retries();
                 let status = build_instance_status(&intent.instances, &probes);
                 let bum_enforcement =
                     build_bum_enforcement_status(&intent.bum_enforcement, &KernelSnapshot::new());
@@ -1508,6 +1609,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             error = %e,
                             "adoption: dump_owned_nexthops failed transiently; deferring this reconcile pass to avoid allocator collisions"
                         );
+                        // No apply this pass; keep due retries from
+                        // pinning the retry timer in the past.
+                        self.defer_due_retries();
                         let status = build_instance_status(&intent.instances, &probes);
                         // `dump_snapshot` already succeeded — use the real
                         // snapshot so BUM enforcement reflects actual link
@@ -1568,6 +1672,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 error = %e,
                                 "adoption: dump_owned_l3_nexthops failed transiently; deferring this reconcile pass to avoid L3 allocator collisions"
                             );
+                            // No apply this pass; same retry-timer
+                            // hazard as the adoption return above.
+                            self.defer_due_retries();
                             let status = build_instance_status(&intent.instances, &probes);
                             let bum_enforcement =
                                 build_bum_enforcement_status(&intent.bum_enforcement, &snapshot);
@@ -8554,6 +8661,21 @@ fn build_ip_vrf_status(
     rows
 }
 
+/// A failed read cannot renew a verdict for a changed binding. Drop the
+/// observation itself so removing and re-adding the same definition during
+/// the outage cannot resurrect its old bridge MAC or readiness.
+fn forget_changed_probes(
+    probes: &mut InstanceProbes,
+    previous: &EvpnInstanceTable,
+    current: &EvpnInstanceTable,
+) {
+    for inst in previous.iter() {
+        if current.get(inst.id) != Some(inst) {
+            probes.remove(inst.id);
+        }
+    }
+}
+
 /// Build the per-instance status block for a [`DataplaneReport`].
 fn build_instance_status(
     instances: &EvpnInstanceTable,
@@ -12974,5 +13096,97 @@ mod l3_identity_guard_tests {
             L3Withdrawal::Inconclusive,
             "unreadable target"
         );
+    }
+}
+
+#[cfg(test)]
+mod accepted_probe_tests {
+    use rustbgpd_evpn::{
+        BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, RouteDistinguisher,
+        RouteTarget,
+    };
+
+    use super::*;
+
+    fn vni(n: u32) -> EvpnInstanceId {
+        EvpnInstanceId::new(n).unwrap()
+    }
+
+    fn rd(v: u32) -> RouteDistinguisher {
+        let mut bytes = [0u8; 8];
+        bytes[2..4].copy_from_slice(&65_001u16.to_be_bytes());
+        bytes[4..8].copy_from_slice(&v.to_be_bytes());
+        RouteDistinguisher::new(bytes)
+    }
+
+    fn instance(v: u32, bridge: &str) -> EvpnInstance {
+        EvpnInstance::new(
+            vni(v),
+            rd(v),
+            vec![RouteTarget::TwoOctetAs {
+                asn: 65_001,
+                value: v,
+            }],
+            "10.0.0.1".parse().unwrap(),
+            Some(bridge.to_string()),
+            false,
+        )
+        .unwrap()
+    }
+
+    fn table(insts: impl IntoIterator<Item = EvpnInstance>) -> EvpnInstanceTable {
+        let mut table = EvpnInstanceTable::new();
+        for inst in insts {
+            table.insert(inst).unwrap();
+        }
+        table
+    }
+
+    #[test]
+    fn unchanged_definition_keeps_verdict_and_bridge_mac() {
+        let inst = instance(100, "br100");
+        let table = table([inst.clone()]);
+        let mut probes = InstanceProbes::new();
+        probes.insert(inst.id, InstanceProbe::Ready);
+        probes.set_bridge_mac(inst.id, MacAddress::new([2, 0, 0, 0, 0, 1]));
+
+        forget_changed_probes(&mut probes, &table, &table);
+        assert!(probes.is_ready(inst.id));
+        assert_eq!(
+            probes.bridge_mac(inst.id),
+            Some(MacAddress::new([2, 0, 0, 0, 0, 1]))
+        );
+    }
+
+    #[test]
+    fn edited_or_new_definition_is_not_reused() {
+        let previous = table([instance(100, "br100")]);
+        let edited = table([instance(100, "br200"), instance(200, "br200")]);
+        let mut probes = InstanceProbes::new();
+        probes.insert(vni(100), InstanceProbe::Ready);
+
+        forget_changed_probes(&mut probes, &previous, &edited);
+        assert_eq!(
+            probes.get(vni(100)),
+            None,
+            "a verdict must not describe an unprobed bridge rename"
+        );
+        assert_eq!(
+            probes.get(vni(200)),
+            None,
+            "a never-probed instance has no accepted verdict"
+        );
+    }
+
+    #[test]
+    fn vlan_bound_definition_is_compared_whole() {
+        let previous =
+            table([instance(100, "br100").with_bridge_vlan(Some(BridgeVlan::new(10).unwrap()))]);
+        let edited = table([instance(100, "br100")]);
+        let mut probes = InstanceProbes::new();
+        probes.insert(vni(100), InstanceProbe::Ready);
+
+        forget_changed_probes(&mut probes, &previous, &edited);
+        assert_eq!(probes.get(vni(100)), None);
     }
 }
