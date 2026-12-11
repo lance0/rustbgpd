@@ -169,6 +169,7 @@ fn natively_originated_gateway_ip_type5_resolves_through_own_projection() {
         mac: gw_mac,
         next_hop: ip("10.0.0.9"),
         mobility_sequence: None,
+        sticky: false,
     };
 
     // Project the originated Type 5 (as if reflected back to us by a

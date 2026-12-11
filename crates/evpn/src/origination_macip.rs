@@ -76,6 +76,7 @@ use std::ops::RangeInclusive;
 use rustbgpd_wire::{
     EthernetSegmentIdentifier, EthernetTagId, EvpnRouteKey, MacAddress, RouteDistinguisher,
 };
+use tracing::warn;
 
 use crate::EvpnInstanceId;
 use crate::origination::OriginationAction;
@@ -387,6 +388,32 @@ impl LocalMacIpOriginator {
             return Vec::new();
         }
 
+        // RFC 7432 §15.2: a remote sticky MAC+IP route is static and not
+        // subject to MAC moves. Suppress non-sticky origination and alert.
+        if !sticky && let Some(remote) = current_remote.filter(|v| v.sticky) {
+            warn!(
+                vni = self.instance_id.as_u32(),
+                mac = %mac,
+                ip = %ip,
+                remote_next_hop = %remote.next_hop,
+                "local MAC+IP learned against a remote sticky EVPN advertisement (RFC 7432 §15.2); suppressing non-sticky origination"
+            );
+            let withdraw_key = prior.and_then(|s| s.originated_key);
+            self.by_key.insert(
+                composite,
+                LocalMacIpOriginationState {
+                    our_seq: prior_seq,
+                    last_seen_remote_seq: new_last_seen,
+                    sticky: false,
+                    originated_key: None,
+                    yielded_to: Some(YieldedTo::Sticky),
+                },
+            );
+            return withdraw_key
+                .map(|old_key| vec![OriginationAction::Withdraw { mac, key: old_key }])
+                .unwrap_or_default();
+        }
+
         let new_seq = match new_last_seen {
             None => {
                 if is_first_ever {
@@ -579,6 +606,7 @@ impl LocalMacIpOriginator {
             crate::origination::remote_contender_wins(
                 entry.our_seq,
                 entry.sticky,
+                v.sticky,
                 v.mobility_sequence,
                 v.next_hop,
                 local_vtep_ip,
@@ -590,7 +618,8 @@ impl LocalMacIpOriginator {
                 return Vec::new();
             }
             if let Some(v) = view.filter(|_| contender_wins) {
-                entry.yielded_to = Some(YieldedTo::new(
+                entry.yielded_to = Some(YieldedTo::from_remote(
+                    v.sticky,
                     v.mobility_sequence,
                     v.next_hop,
                     local_vtep_ip,
@@ -610,8 +639,18 @@ impl LocalMacIpOriginator {
         let Some(v) = view.filter(|_| contender_wins) else {
             return Vec::new();
         };
+        if v.sticky && !entry.sticky {
+            warn!(
+                vni = self.instance_id.as_u32(),
+                mac = %mac,
+                ip = %ip,
+                remote_next_hop = %v.next_hop,
+                "remote sticky EVPN MAC+IP advertisement conflicts with locally learned binding (RFC 7432 §15.2); withdrawing non-sticky origination"
+            );
+        }
         entry.originated_key = None;
-        entry.yielded_to = Some(YieldedTo::new(
+        entry.yielded_to = Some(YieldedTo::from_remote(
+            v.sticky,
             v.mobility_sequence,
             v.next_hop,
             local_vtep_ip,
@@ -1286,5 +1325,42 @@ mod tests {
             unchanged.is_empty(),
             "second (MAC, IP) ratchet must be untouched"
         );
+    }
+
+    #[test]
+    fn non_sticky_ip_learn_against_remote_sticky_is_suppressed_and_withdraws_on_sticky_arrival() {
+        let mut o = fresh();
+        let sticky_remote = RemoteMacIpView {
+            mac: mac(0xAA),
+            ip: ipa("192.0.2.10"),
+            mobility_sequence: Some(0),
+            sticky: true,
+            next_hop: ipa("10.0.0.99"),
+            esi: EthernetSegmentIdentifier::ZERO,
+        };
+        assert_eq!(
+            o.on_local_ip_learned(mac(0xAA), ipa("192.0.2.10"), false, Some(&sticky_remote)),
+            Vec::new()
+        );
+        assert_eq!(o.advertised_count(), 0);
+        // Once sticky withdraws, local binding originates cleanly.
+        let resumed = o.on_remote_ip_changed(mac(0xAA), ipa("192.0.2.10"), None, local_ip());
+        assert_eq!(resumed.len(), 1);
+        assert_inject(&resumed[0], Some(0), false);
+
+        // If a remote sticky route later arrives against an advertised
+        // higher-seq non-sticky binding, it withdraws.
+        let _ = o.on_local_mac_moved(mac(0xAA), Some(4));
+        let withdrawn = o.on_remote_ip_changed(
+            mac(0xAA),
+            ipa("192.0.2.10"),
+            Some(&sticky_remote),
+            local_ip(),
+        );
+        assert!(matches!(
+            withdrawn[..],
+            [OriginationAction::Withdraw { .. }]
+        ));
+        assert_eq!(o.advertised_count(), 0);
     }
 }

@@ -147,10 +147,13 @@ pub struct ProjectedOverlayIndexRoute {
     pub next_hop: IpAddr,
     /// MAC mobility sequence (RFC 7432 §15) of the originating Type 2
     /// route, when it carried a `MAC Mobility` extended community. Used
-    /// to resolve overlay-index contenders the same way the Type 2
-    /// projection does — the highest sequence reflects the most recent
-    /// host location.
+    /// with `sticky` to resolve overlay-index contenders the same way
+    /// the Type 2 projection does.
     pub mobility_sequence: Option<u32>,
+    /// Static/sticky flag (RFC 7432 §7.7 / §15.2) from the `MAC Mobility`
+    /// extended community. Sticky gateway MACs outrank non-sticky
+    /// contenders regardless of sequence.
+    pub sticky: bool,
 }
 
 /// Redundancy mode resolved for one ESI overlay-index Type 5 EAD candidate.
@@ -1102,6 +1105,7 @@ struct OverlayIndexTarget {
     mac: MacAddress,
     next_hop: IpAddr,
     mobility_sequence: Option<u32>,
+    sticky: bool,
 }
 
 type OverlayIndexMap = BTreeMap<(EvpnInstanceId, IpAddr), Vec<OverlayIndexTarget>>;
@@ -1119,6 +1123,7 @@ where
                 mac: route.mac,
                 next_hop: route.next_hop,
                 mobility_sequence: route.mobility_sequence,
+                sticky: route.sticky,
             });
     }
     index
@@ -1150,21 +1155,22 @@ fn resolve_overlay_index_gateway(
             vrf: vrf.name.clone(),
         });
     }
-    // Mobility tie-break, mirroring the Type 2 projection: the highest
-    // MAC mobility sequence reflects the most recent host location, so
-    // it wins (an absent sequence is zero per RFC 7432 section 15).
-    // Among the top-sequence contenders, a single MAC — possibly
-    // multi-homed across several VTEPs — is unambiguous; resolve it to
-    // the lowest next_hop for determinism. Distinct MACs tied at the
-    // top sequence are a genuine conflict and stay fail-closed.
-    let top_seq = matches
+    // Mobility tie-break, mirroring the Type 2 projection: a sticky route
+    // (RFC 7432 §15.2) outranks any non-sticky route regardless of
+    // sequence; otherwise the highest MAC mobility sequence reflects the
+    // most recent host location (an absent sequence is zero per RFC 7432
+    // section 15). Among the top-ranked contenders, a single MAC —
+    // possibly multi-homed across several VTEPs — is unambiguous; resolve
+    // it to the lowest next_hop for determinism. Distinct MACs tied at
+    // the top rank are a genuine conflict and stay fail-closed.
+    let top_rank = matches
         .iter()
-        .map(|t| t.mobility_sequence.unwrap_or(0))
+        .map(|t| (t.sticky, t.mobility_sequence.unwrap_or(0)))
         .max()
         .expect("matches is non-empty");
     let winners: Vec<OverlayIndexTarget> = matches
         .into_iter()
-        .filter(|t| t.mobility_sequence.unwrap_or(0) == top_seq)
+        .filter(|t| (t.sticky, t.mobility_sequence.unwrap_or(0)) == top_rank)
         .collect();
     let mut distinct_macs: Vec<MacAddress> = Vec::new();
     for w in &winners {
@@ -1393,6 +1399,7 @@ mod tests {
             mac: mac_with_tail(mac_tail),
             next_hop: next_hop.parse().unwrap(),
             mobility_sequence,
+            sticky: false,
         }
     }
 
@@ -2145,6 +2152,33 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.next_hop, "10.0.0.3".parse::<IpAddr>().unwrap());
         assert_eq!(entries[0].1.router_mac, mac_with_tail(0xbb));
+    }
+
+    #[test]
+    fn overlay_index_gateway_sticky_beats_higher_sequence_non_sticky() {
+        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
+        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
+        let mut r = route(v4([10, 1, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
+        r.gateway = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        r.router_mac = None;
+
+        let mut sticky_gw = overlay_seq(100, "192.0.2.10", 0xaa, "10.0.0.2", Some(0));
+        sticky_gw.sticky = true;
+        let non_sticky = overlay_seq(100, "192.0.2.10", 0xbb, "10.0.0.3", Some(5));
+
+        for overlays in [
+            vec![sticky_gw.clone(), non_sticky.clone()],
+            vec![non_sticky, sticky_gw],
+        ] {
+            let table =
+                project_ip_prefix_routes_with_overlay_index(&vrfs, vec![r.clone()], overlays);
+            assert_eq!(table.drops().len(), 0);
+            let blue = IpVrfId::new(5000).unwrap();
+            let entries: Vec<_> = table.for_vrf(blue).collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1.next_hop, "10.0.0.2".parse::<IpAddr>().unwrap());
+            assert_eq!(entries[0].1.router_mac, mac_with_tail(0xaa));
+        }
     }
 
     #[test]
