@@ -321,6 +321,15 @@ impl PathCell {
 const LIVE_ROUTE: &str = "a prefix cell names a live route";
 const LIVE_LIST: &str = "a tagged prefix cell names a live path list";
 
+/// Single-lookup snapshot of a prefix in [`AdjRibOut`]: its `path_id = 0`
+/// route handle/reference (if present) plus every advertised path ID
+/// (including any non-zero Add-Path residue).
+pub(crate) struct PrefixLookup<'a> {
+    pub(crate) handle: Option<u32>,
+    pub(crate) route: Option<&'a Route>,
+    pub(crate) path_ids: SmallVec<[u32; 1]>,
+}
+
 /// Per-peer Adj-RIB-Out: routes advertised to a specific peer.
 ///
 /// Routes are keyed by `(Prefix, path_id)` for Add-Path (RFC 7911).
@@ -695,7 +704,7 @@ impl AdjRibOut {
         route: Route,
         action: Option<NextHopAction>,
         checkpoint: &mut impl FnMut(),
-    ) {
+    ) -> Option<PeerId> {
         let key = (route.prefix, route.path_id);
         self.next_hop_overrides.remove(&key);
         checkpoint();
@@ -703,6 +712,7 @@ impl AdjRibOut {
         checkpoint();
         let v6 = matches!(key.0, Prefix::V6(_));
         let mut added_key = false;
+        let mut replaced_peer = None;
         let handle = match cell.route() {
             Err(_) if *cell == PathCell::VACANT => {
                 checkpoint();
@@ -715,9 +725,11 @@ impl AdjRibOut {
                 handle
             }
             Ok(first) => {
-                let first_id = self.routes.get(first).expect(LIVE_ROUTE).path_id;
+                let first_route = self.routes.get(first).expect(LIVE_ROUTE);
+                let (first_id, first_peer) = (first_route.path_id, first_route.peer);
                 checkpoint();
                 if first_id == key.1 {
+                    replaced_peer = Some(first_peer);
                     self.routes.set(first, route);
                     checkpoint();
                     first
@@ -749,6 +761,7 @@ impl AdjRibOut {
                 match position {
                     Ok(position) => {
                         let handle = ids[position].1;
+                        replaced_peer = Some(self.routes.get(handle).expect(LIVE_ROUTE).peer);
                         checkpoint();
                         self.routes.set(handle, route);
                         checkpoint();
@@ -782,6 +795,7 @@ impl AdjRibOut {
             self.next_hop_overrides.insert(key, action);
             checkpoint();
         }
+        replaced_peer
     }
 
     pub(crate) fn has_local_export_sources(&self) -> bool {
@@ -958,11 +972,23 @@ impl AdjRibOut {
         prefix: &Prefix,
         path_id: u32,
     ) -> Option<&NextHopAction> {
+        let handle = (self.self_next_hop_count != 0)
+            .then(|| self.handle(prefix, path_id))
+            .flatten();
+        self.next_hop_override_with_handle(prefix, path_id, handle)
+    }
+
+    /// Look up the next-hop override using an already-resolved route handle,
+    /// avoiding a second prefix-trie lookup when `self_next_hop_count != 0`.
+    pub(crate) fn next_hop_override_with_handle(
+        &self,
+        prefix: &Prefix,
+        path_id: u32,
+        handle: Option<u32>,
+    ) -> Option<&NextHopAction> {
         static SELF_ACTION: NextHopAction = NextHopAction::Self_;
         if self.self_next_hop_count != 0
-            && self
-                .handle(prefix, path_id)
-                .is_some_and(|handle| self.self_next_hop.get(handle as usize) == Some(&true))
+            && handle.is_some_and(|handle| self.self_next_hop.get(handle as usize) == Some(&true))
         {
             return Some(&SELF_ACTION);
         }
@@ -972,6 +998,16 @@ impl AdjRibOut {
     /// Withdraw a route by prefix and path ID. Returns `true` if it existed.
     pub fn withdraw(&mut self, prefix: &Prefix, path_id: u32) -> bool {
         self.withdraw_with(prefix, path_id, &mut || {})
+    }
+
+    /// Withdraw a route by prefix and path ID, returning the removed route's
+    /// source peer if it existed.
+    pub(crate) fn withdraw_returning_peer(
+        &mut self,
+        prefix: &Prefix,
+        path_id: u32,
+    ) -> Option<PeerId> {
+        self.withdraw_with_peer(prefix, path_id, &mut || {})
     }
 
     /// Remove one physical slot of an abandoned, unpublished single-best table.
@@ -1005,9 +1041,17 @@ impl AdjRibOut {
         path_id: u32,
         checkpoint: &mut impl FnMut(),
     ) -> bool {
-        let Some(cell) = self.prefix_path_ids.get_mut(prefix) else {
-            return false;
-        };
+        self.withdraw_with_peer(prefix, path_id, checkpoint)
+            .is_some()
+    }
+
+    fn withdraw_with_peer(
+        &mut self,
+        prefix: &Prefix,
+        path_id: u32,
+        checkpoint: &mut impl FnMut(),
+    ) -> Option<PeerId> {
+        let cell = self.prefix_path_ids.get_mut(prefix)?;
         checkpoint();
         // A cell still holding the creation value decodes as a list here;
         // only a panic inside an insert can leave one.
@@ -1015,7 +1059,7 @@ impl AdjRibOut {
             Ok(handle) => {
                 checkpoint();
                 if self.routes.get(handle).expect(LIVE_ROUTE).path_id != path_id {
-                    return false;
+                    return None;
                 }
                 checkpoint();
                 (handle, true)
@@ -1026,7 +1070,7 @@ impl AdjRibOut {
                     checkpoint();
                     id.cmp(&path_id)
                 }) else {
-                    return false;
+                    return None;
                 };
                 let handle = ids[pos].1;
                 for index in pos..ids.len() - 1 {
@@ -1057,7 +1101,8 @@ impl AdjRibOut {
         self.set_local_export_source((*prefix, path_id), None);
         self.set_self_next_hop(handle, false);
         let retired = self.routes.remove(handle);
-        let removed = retired.is_some();
+        let removed_peer = retired.as_ref().map(|route| route.peer);
+        let removed = removed_peer.is_some();
         track(
             &mut self.second_family.unicast,
             matches!(prefix, Prefix::V6(_)),
@@ -1069,7 +1114,79 @@ impl AdjRibOut {
         }
         drop(retired);
         checkpoint();
-        removed
+        removed_peer
+    }
+
+    fn lookup_cell(&self, prefix: &Prefix) -> Option<&PathCell> {
+        #[cfg(test)]
+        crate::manager::record_work("adj_rib_out_prefix_lookup", 1);
+        self.prefix_path_ids.get(prefix)
+    }
+
+    /// Resolve a `(prefix, path_id)` route and its arena handle in a single
+    /// prefix-trie lookup (used for rare non-zero Add-Path residue paths).
+    pub(crate) fn lookup_route_and_handle(
+        &self,
+        prefix: &Prefix,
+        path_id: u32,
+    ) -> (Option<&Route>, Option<u32>) {
+        let handle = self.handle(prefix, path_id);
+        let route = handle.and_then(|h| self.routes.get(h));
+        (route, handle)
+    }
+
+    /// Resolve a prefix's single-best (`path_id = 0`) route and all advertised
+    /// path IDs in a single prefix-trie lookup.
+    pub(crate) fn lookup_prefix(&self, prefix: &Prefix) -> PrefixLookup<'_> {
+        let mut path_ids = SmallVec::new();
+        let Some(cell) = self.lookup_cell(prefix) else {
+            return PrefixLookup {
+                handle: None,
+                route: None,
+                path_ids,
+            };
+        };
+        match cell.route() {
+            Ok(handle) => {
+                let Some(route) = self.routes.get(handle) else {
+                    return PrefixLookup {
+                        handle: None,
+                        route: None,
+                        path_ids,
+                    };
+                };
+                path_ids.push(route.path_id);
+                if route.path_id == 0 {
+                    PrefixLookup {
+                        handle: Some(handle),
+                        route: Some(route),
+                        path_ids,
+                    }
+                } else {
+                    PrefixLookup {
+                        handle: None,
+                        route: None,
+                        path_ids,
+                    }
+                }
+            }
+            Err(slot) => {
+                let mut zero_handle = None;
+                let mut zero_route = None;
+                for &(id, handle) in self.path_lists.get(slot).into_iter().flatten() {
+                    path_ids.push(id);
+                    if id == 0 {
+                        zero_handle = Some(handle);
+                        zero_route = self.routes.get(handle);
+                    }
+                }
+                PrefixLookup {
+                    handle: zero_handle,
+                    route: zero_route,
+                    path_ids,
+                }
+            }
+        }
     }
 
     /// Look up a route by prefix and path ID.
@@ -1080,7 +1197,7 @@ impl AdjRibOut {
 
     /// The current table-local slab slot. A withdrawal makes the slot reusable.
     pub(crate) fn handle(&self, prefix: &Prefix, path_id: u32) -> Option<u32> {
-        match self.prefix_path_ids.get(prefix)?.route() {
+        match self.lookup_cell(prefix)?.route() {
             Ok(handle) => (self.routes.get(handle)?.path_id == path_id).then_some(handle),
             Err(slot) => {
                 let ids = self.path_lists.get(slot)?;
@@ -1205,7 +1322,7 @@ impl AdjRibOut {
     #[must_use]
     pub fn path_ids_for_prefix(&self, prefix: &Prefix) -> SmallVec<[u32; 1]> {
         let mut path_ids = SmallVec::new();
-        match self.prefix_path_ids.get(prefix).map(|cell| cell.route()) {
+        match self.lookup_cell(prefix).map(|cell| cell.route()) {
             Some(Ok(handle)) => path_ids.extend(self.routes.get(handle).map(|route| route.path_id)),
             Some(Err(slot)) => {
                 let ids = self.path_lists.get(slot).into_iter().flatten();

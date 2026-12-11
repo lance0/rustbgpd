@@ -57,6 +57,8 @@ mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
 mod slice_timing;
+#[cfg(test)]
+pub(crate) use slice_timing::record_work;
 mod source_departure;
 mod update_groups;
 

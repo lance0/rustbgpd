@@ -5410,7 +5410,12 @@ fn source_control_passthrough_keeps_dense_residue_empty() {
             .0,
         &[CONTROL]
     );
-    assert!(group.rs_tag_transition(p, None).is_none());
+    let prior = group.table.lookup_prefix(&p);
+    assert!(
+        group
+            .rs_tag_transition_with_staged(p, prior.route, prior.handle, None)
+            .is_none()
+    );
 
     group.apply_delta(&withdraw_delta(p, Some(OTHER1)));
     assert_eq!(
@@ -5446,8 +5451,9 @@ fn source_control_modifying_mode_preserves_historical_residue_and_transition() {
 
     assert_eq!(group.source_attrs.len(), 1);
     assert_eq!(group.source_control((p, 0)).0, &[CONTROL]);
+    let prior = group.table.lookup_prefix(&p);
     let transition = group
-        .rs_tag_transition(p, None)
+        .rs_tag_transition_with_staged(p, prior.route, prior.handle, None)
         .expect("source tag removal is invisible post-policy");
     assert_eq!(
         source_control_input(transition.prior_source_attrs.as_ref()).0,
@@ -8301,4 +8307,210 @@ fn vpn_source_attrs_is_sparse_passthrough_zero_and_retires_cleanly() {
     assert!(checkpoints > 0);
     assert_eq!(weak_3.strong_count(), 0);
     assert!(group.vpn_source_attrs.is_empty());
+}
+
+#[test]
+fn group_staging_looks_up_prior_row_once_per_staged_prefix_across_groups() {
+    use rustbgpd_policy::{Policy, PolicyStatement, RouteModifications};
+
+    let self_nh_chain = PolicyChain::new(vec![Policy {
+        entries: vec![PolicyStatement {
+            action: PolicyAction::Permit,
+            match_next_hop: None,
+            modifications: RouteModifications {
+                set_next_hop: Some(NextHopAction::Self_),
+                ..RouteModifications::default()
+            },
+            ..deny_next_hop_statement(OTHER1.addr())
+        }],
+        default_action: PolicyAction::Permit,
+    }]);
+
+    let work_counts = || {
+        let work = super::super::slice_timing::group_work();
+        (
+            work.get("adj_rib_out_prefix_lookup").copied().unwrap_or(0),
+            work.get("group_staged_key").copied().unwrap_or(0),
+        )
+    };
+
+    for group_count in [8usize, 32] {
+        let mut manager = staging_manager();
+        for gid in 0..group_count {
+            let group = match gid % 3 {
+                0 => plain_group_with_chain(None),
+                1 => plain_group_with_chain(Some(self_nh_chain.share())),
+                _ => per_client_best_group(None),
+            };
+            manager.group_ribs.insert(gid + 1, group);
+        }
+
+        let prefixes: Vec<Prefix> = (1u8..=4).map(prefix).collect();
+        let scope: HashSet<Prefix> = prefixes.iter().copied().collect();
+
+        let assert_exact_counts = |m: &RibManager, expected: Option<PeerId>, phase: &str| {
+            for gid in 1..=group_count {
+                let g = &m.group_ribs[&gid];
+                let want = expected.map_or([0, 0, 0, 0], |_| [prefixes.len(), 0, 0, 0]);
+                assert_eq!(g.family_totals, want, "k={group_count} gid={gid} {phase}");
+                if let Some(peer) = expected {
+                    assert_eq!(g.source_counts.get(&peer), Some(&want));
+                    assert_eq!(g.source_counts.len(), 1);
+                } else {
+                    assert!(g.source_counts.is_empty());
+                }
+            }
+        };
+
+        let stage_and_assert_one_lookup = |m: &mut RibManager,
+                                           expected_old: Option<PeerId>,
+                                           phase: &str| {
+            let changed = m.recompute_best(&scope);
+            let mut memo = super::super::distribution::ExportMemo::default();
+            let (before_lookups, before_staged) = work_counts();
+            let outputs = m.stage_update_groups(&changed, &scope, &mut memo, None);
+            let (after_lookups, after_staged) = work_counts();
+            let (lookups, staged) = (after_lookups - before_lookups, after_staged - before_staged);
+            assert_eq!(
+                staged,
+                group_count * prefixes.len(),
+                "k={group_count} {phase}"
+            );
+            assert_eq!(
+                lookups, staged,
+                "k={group_count} {phase}: got {lookups}/{staged}"
+            );
+            for gid in 1..=group_count {
+                let deltas = &outputs[&gid].deltas;
+                assert_eq!(deltas.len(), prefixes.len());
+                assert!(
+                    deltas.iter().all(|d| d.old_source == expected_old),
+                    "k={group_count} gid={gid} {phase}: old_source must reflect prior row"
+                );
+            }
+        };
+
+        // 1. Fresh announce (absent -> OTHER1)
+        for &p in &prefixes {
+            seed(&mut manager, cand(p, OTHER1, 200));
+        }
+        stage_and_assert_one_lookup(&mut manager, None, "announce");
+        assert_exact_counts(&manager, Some(OTHER1), "announce");
+
+        // 2. Same-source replacement (OTHER1 LP 200 -> OTHER1 LP 250)
+        for &p in &prefixes {
+            seed(&mut manager, cand(p, OTHER1, 250));
+        }
+        stage_and_assert_one_lookup(&mut manager, Some(OTHER1), "same-source-replace");
+        assert_exact_counts(&manager, Some(OTHER1), "same-source-replace");
+
+        // 3. Source flip (OTHER1 -> OTHER2)
+        for &p in &prefixes {
+            seed(&mut manager, cand(p, OTHER2, 300));
+        }
+        stage_and_assert_one_lookup(&mut manager, Some(OTHER1), "source-flip");
+        assert_exact_counts(&manager, Some(OTHER2), "source-flip");
+
+        // 4. Withdrawal (OTHER2 -> absent)
+        for &p in &prefixes {
+            unseed(&mut manager, OTHER1, p);
+            unseed(&mut manager, OTHER2, p);
+        }
+        stage_and_assert_one_lookup(&mut manager, Some(OTHER2), "withdraw");
+        assert_exact_counts(&manager, None, "withdraw");
+    }
+}
+
+#[test]
+fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
+    for per_client_best in [false, true] {
+        let mut manager = staging_manager();
+        let mut group = if per_client_best {
+            per_client_best_group(None)
+        } else {
+            plain_group_with_chain(None)
+        };
+        let p = prefix(9);
+
+        // Seed path_id = 0 (OTHER1) plus a non-zero Add-Path residue path_id = 7 (OTHER2).
+        group.apply_delta(&announce_delta(p, OTHER1, None));
+        let mut residue_route = route(p, OTHER2);
+        residue_route.path_id = 7;
+        let mut residue_delta = announce_delta(p, OTHER2, None);
+        residue_delta.path_id = 7;
+        residue_delta.new = Some((residue_route, None));
+        group.apply_delta(&residue_delta);
+        assert_eq!(group.family_totals, [2, 0, 0, 0]);
+        assert_eq!(group.source_counts.get(&OTHER1), Some(&[1, 0, 0, 0]));
+        assert_eq!(group.source_counts.get(&OTHER2), Some(&[1, 0, 0, 0]));
+
+        let gid = 1;
+        manager.group_ribs.insert(gid, group);
+
+        // Stage a replacement winner from OTHER3: replaces path_id = 0 and withdraws path_id = 7.
+        seed(&mut manager, cand(p, OTHER3, 300));
+        let scope = HashSet::from([p]);
+        let changed = manager.recompute_best(&scope);
+        let mut memo = super::super::distribution::ExportMemo::default();
+        let staged = manager.stage_update_groups(&changed, &scope, &mut memo, None);
+        let out = &staged[&gid];
+        assert!(
+            out.deltas.iter().any(|d| d.prefix == p
+                && d.path_id == 0
+                && d.old_source == Some(OTHER1)
+                && d.new.as_ref().is_some_and(|(r, _)| r.peer == OTHER3)),
+            "per_client_best={per_client_best}: path_id 0 replaced with OTHER3 carrying prior OTHER1"
+        );
+        assert!(
+            out.deltas.iter().any(|d| d.prefix == p
+                && d.path_id == 7
+                && d.old_source == Some(OTHER2)
+                && d.new.is_none()),
+            "per_client_best={per_client_best}: non-zero path_id 7 residue withdrawn with its own OTHER2 source"
+        );
+        // Member-level delivery: OTHER1 received path_id 7 (sourced from OTHER2)
+        // and must receive its withdrawal; OTHER2 was its source and skips it.
+        for (member, expects_residue_withdraw) in [(OTHER1, true), (MEMBER, true), (OTHER2, false)]
+        {
+            let mut announce = Vec::new();
+            let mut withdraw = Vec::new();
+            let mut nh_flags = Vec::new();
+            emit_group_deltas_for_member(
+                &out.deltas,
+                member,
+                None,
+                &mut announce,
+                &mut withdraw,
+                &mut nh_flags,
+            );
+            assert_eq!(
+                withdraw.contains(&(p, 7)),
+                expects_residue_withdraw,
+                "per_client_best={per_client_best} member={member}: path_id 7 residue withdraw delivery"
+            );
+        }
+        let g = &manager.group_ribs[&gid];
+        assert_eq!(g.table.path_ids_for_prefix(&p).as_slice(), &[0]);
+        assert_eq!(g.family_totals, [1, 0, 0, 0]);
+        assert_eq!(g.source_counts.get(&OTHER3), Some(&[1, 0, 0, 0]));
+        assert!(!g.source_counts.contains_key(&OTHER1));
+        assert!(!g.source_counts.contains_key(&OTHER2));
+
+        // Withdraw all candidates: path_id = 0 removed and counts drop to zero.
+        unseed(&mut manager, OTHER3, p);
+        let changed = manager.recompute_best(&scope);
+        let mut memo = super::super::distribution::ExportMemo::default();
+        let withdraw_out = manager.stage_update_groups(&changed, &scope, &mut memo, None);
+        assert!(
+            withdraw_out[&gid].deltas.iter().any(|d| d.prefix == p
+                && d.path_id == 0
+                && d.old_source == Some(OTHER3)
+                && d.new.is_none()),
+            "per_client_best={per_client_best}: path_id 0 withdrawal carries prior OTHER3"
+        );
+        let g = &manager.group_ribs[&gid];
+        assert!(g.table.path_ids_for_prefix(&p).is_empty());
+        assert_eq!(g.family_totals, [0, 0, 0, 0]);
+        assert!(g.source_counts.is_empty());
+    }
 }

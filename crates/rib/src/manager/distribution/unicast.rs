@@ -107,6 +107,7 @@ impl RibManager {
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
         rib_out: &AdjRibOut,
+        prior: &crate::adj_rib_out::PrefixLookup<'_>,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         prefix: &Prefix,
         local_only: bool,
@@ -127,6 +128,7 @@ impl RibManager {
             ribs,
             prefix_peers,
             rib_out,
+            prior,
             peer_is_rr_client,
             prefix,
             local_only,
@@ -172,9 +174,10 @@ impl RibManager {
         result: &mut UnicastDistributionResult,
         force: bool,
     ) {
-        Self::distribute_single_best_prefix_with_checkpoint(
+        Self::distribute_single_best_prefix_with_prior(
             loc_rib,
             rib_out,
+            None,
             peer_is_rr_client,
             prefix,
             local_only,
@@ -2588,6 +2591,7 @@ impl RibManager {
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
         rib_out: &AdjRibOut,
+        prior: &crate::adj_rib_out::PrefixLookup<'_>,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         prefix: &Prefix,
         local_only: bool,
@@ -2612,7 +2616,7 @@ impl RibManager {
             Prefix::V6(_) => (Afi::Ipv6, Safi::Unicast),
         };
         if !sendable.is_some_and(|f| f.contains(&family)) {
-            for path_id in rib_out.path_ids_for_prefix(prefix) {
+            for &path_id in &prior.path_ids {
                 checkpoint();
                 out.withdraw.push((*prefix, path_id));
             }
@@ -2650,7 +2654,7 @@ impl RibManager {
         for candidate in candidates {
             if walk.consume(
                 candidate,
-                Some(rib_out),
+                Some((rib_out, Some(prior))),
                 prefix,
                 group_local_role,
                 export_pol,
@@ -2664,7 +2668,7 @@ impl RibManager {
                 break;
             }
         }
-        walk.finish(rib_out, prefix, out, checkpoint)
+        walk.finish(&prior.path_ids, prefix, out, checkpoint)
     }
 
     /// Single-best export tail for one prefix. `target` selects the
@@ -2675,7 +2679,6 @@ impl RibManager {
     /// (design risk 1: parameterized, never copied).
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         clippy::fn_params_excessive_bools,
         reason = "single-best export keeps target, policy, and Adj-RIB-Out diff state together"
     )]
@@ -2701,9 +2704,70 @@ impl RibManager {
         force: bool,
         checkpoint: &mut impl FnMut(),
     ) {
+        Self::distribute_single_best_prefix_with_prior(
+            loc_rib,
+            rib_out,
+            None,
+            peer_is_rr_client,
+            prefix,
+            local_only,
+            target,
+            target_is_ebgp,
+            interpret_rfc1997,
+            rs_control_asn,
+            target_is_rr_client,
+            cluster_id,
+            sendable,
+            llgr,
+            export_pol,
+            orf_filter,
+            conditional,
+            memo,
+            result,
+            force,
+            checkpoint,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools,
+        reason = "single-best export keeps target, policy, and Adj-RIB-Out diff state together"
+    )]
+    pub(in crate::manager) fn distribute_single_best_prefix_with_prior(
+        loc_rib: &LocRib,
+        rib_out: &AdjRibOut,
+        prior: Option<&crate::adj_rib_out::PrefixLookup<'_>>,
+        peer_is_rr_client: &HashMap<PeerId, bool>,
+        prefix: &Prefix,
+        local_only: bool,
+        target: &mut super::ExportTarget<'_>,
+        target_is_ebgp: bool,
+        interpret_rfc1997: bool,
+        rs_control_asn: Option<u32>,
+        target_is_rr_client: bool,
+        cluster_id: Option<Ipv4Addr>,
+        sendable: Option<&Vec<(Afi, Safi)>>,
+        llgr: Option<&Vec<(Afi, Safi)>>,
+        export_pol: Option<&PolicyChain>,
+        orf_filter: Option<&crate::orf::OrfFilterSet>,
+        conditional: Option<&crate::manager::conditional_advertisement::ConditionalGate>,
+        memo: &mut super::ExportMemo,
+        result: &mut UnicastDistributionResult,
+        force: bool,
+        checkpoint: &mut impl FnMut(),
+    ) {
         use crate::update::ExportGateVerdict::{NotApplicable, Pass, Stop};
 
-        let existing_path_ids = rib_out.path_ids_for_prefix(prefix);
+        let resolved;
+        let prior = if let Some(prior) = prior {
+            prior
+        } else {
+            resolved = rib_out.lookup_prefix(prefix);
+            &resolved
+        };
+        let existing_path_ids = &prior.path_ids;
 
         checkpoint();
         let Some(best) = loc_rib
@@ -2713,7 +2777,7 @@ impl RibManager {
             target.gate("best_route", "no_best_route", Stop, || {
                 "no best route exists for this prefix".to_string()
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2743,7 +2807,7 @@ impl RibManager {
                 "route is suppressed by split horizon because it originated from the target peer"
                     .to_string()
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2771,7 +2835,7 @@ impl RibManager {
                 );
                 trace.push("rr_reflection", code, Stop, detail.to_string());
             }
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2787,7 +2851,7 @@ impl RibManager {
             target.gate("family", "family_not_sendable", Stop, || {
                 format!("peer cannot receive {} routes", family_label(family))
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2811,7 +2875,7 @@ impl RibManager {
                  Long-Lived Graceful Restart capability for this family (RFC 9494 §4.4)"
                     .to_string()
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2840,7 +2904,7 @@ impl RibManager {
                     "peer-pushed Outbound Route Filter (RFC 5291) does not permit this prefix"
                         .to_string()
                 });
-                for &path_id in &existing_path_ids {
+                for &path_id in existing_path_ids {
                     checkpoint();
                     result.withdraw.push((*prefix, path_id));
                 }
@@ -2864,7 +2928,7 @@ impl RibManager {
                      peer"
                     .to_string()
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2881,7 +2945,7 @@ impl RibManager {
                      advertisement to an eBGP peer"
                     .to_string()
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2908,7 +2972,7 @@ impl RibManager {
                      announcing it toward this peer's ASN"
                     .to_string()
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2935,7 +2999,7 @@ impl RibManager {
             trace.gates.push(conditional_verdict.step());
         }
         if conditional_verdict.suppresses() {
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -2968,7 +3032,7 @@ impl RibManager {
                 prefix: *prefix,
                 path_id: best.path_id,
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -3029,7 +3093,7 @@ impl RibManager {
                 prefix: *prefix,
                 path_id: best.path_id,
             });
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -3063,7 +3127,7 @@ impl RibManager {
                     .to_string()
             });
             target.record_otc_blocked(modified);
-            for &path_id in &existing_path_ids {
+            for &path_id in existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
             }
@@ -3097,10 +3161,10 @@ impl RibManager {
         let changed = force
             || rib_out.local_export_source(prefix, 0)
                 != crate::adj_rib_out::LocalExportSource::from_route(best)
-            || rib_out.get(prefix, 0).is_none_or(|existing| {
+            || prior.route.is_none_or(|existing| {
                 !unicast_routes_equal_for_profile(
                     existing,
-                    rib_out.next_hop_override(prefix, modified.path_id),
+                    rib_out.next_hop_override_with_handle(prefix, modified.path_id, prior.handle),
                     &modified,
                     nh_action.as_ref(),
                     target_is_ebgp,
@@ -3119,7 +3183,7 @@ impl RibManager {
                     "adj_rib_out",
                     "staged_announce",
                     crate::update::ExportGateVerdict::Pass,
-                    if rib_out.get(prefix, 0).is_some() {
+                    if prior.route.is_some() {
                         "staged route differs from the advertised state — would re-announce"
                             .to_string()
                     } else {
@@ -3146,7 +3210,7 @@ impl RibManager {
 
         // Clean up any stale multi-path entries if this prefix was previously
         // advertised via Add-Path and is now single-best.
-        for &path_id in &existing_path_ids {
+        for &path_id in existing_path_ids {
             checkpoint();
             if path_id != 0 {
                 result.withdraw.push((*prefix, path_id));
@@ -4074,7 +4138,7 @@ impl PcbWalk {
     pub(super) fn consume(
         &mut self,
         candidate: &crate::route::Route,
-        advertised: Option<&AdjRibOut>,
+        advertised: Option<(&AdjRibOut, Option<&crate::adj_rib_out::PrefixLookup<'_>>)>,
         prefix: &Prefix,
         group_local_role: Option<rustbgpd_wire::BgpRole>,
         export_pol: Option<&PolicyChain>,
@@ -4224,17 +4288,25 @@ impl PcbWalk {
         self.stage.winner_source_attrs = capture_source_attrs(candidate);
         // A cold group's repair must store the current winner even when its
         // wire payload is identical: future replay also reads source metadata.
-        let changed = advertised.is_none_or(|rib_out| {
-            rib_out.local_export_source(prefix, 0)
+        let changed = advertised.is_none_or(|(rib_out, prior)| {
+            if rib_out.local_export_source(prefix, 0)
                 != crate::adj_rib_out::LocalExportSource::from_route(candidate)
-                || rib_out.get(prefix, 0).is_none_or(|existing| {
-                    !unicast_routes_equal(
-                        existing,
-                        rib_out.next_hop_override(prefix, modified.path_id),
-                        &modified,
-                        nh_action.as_ref(),
-                    )
-                })
+            {
+                return true;
+            }
+            let (existing, nh_override) = match prior {
+                Some(prior) => (
+                    prior.route,
+                    rib_out.next_hop_override_with_handle(prefix, modified.path_id, prior.handle),
+                ),
+                None => (
+                    rib_out.get(prefix, 0),
+                    rib_out.next_hop_override(prefix, modified.path_id),
+                ),
+            };
+            existing.is_none_or(|existing| {
+                !unicast_routes_equal(existing, nh_override, &modified, nh_action.as_ref())
+            })
         });
         if changed {
             checkpoint();
@@ -4247,7 +4319,7 @@ impl PcbWalk {
 
     pub(super) fn finish(
         mut self,
-        rib_out: &AdjRibOut,
+        existing_path_ids: &[u32],
         prefix: &Prefix,
         out: &mut UnicastDistributionResult<(PolicyFilteredRouteKey, Option<PolicyLabel>)>,
         checkpoint: &mut impl FnMut(),
@@ -4267,7 +4339,7 @@ impl PcbWalk {
         // residue, and 0 itself when no candidate was permitted — an
         // implicit replace otherwise.
         let staged_winner = self.winner_source.is_some();
-        for path_id in rib_out.path_ids_for_prefix(prefix) {
+        for &path_id in existing_path_ids {
             checkpoint();
             if path_id != 0 || !staged_winner {
                 out.withdraw.push((*prefix, path_id));
