@@ -418,6 +418,27 @@ async fn linux_dataplane_installs_and_withdraws_l3_triple() {
     assert_neighbor_absent(&neigh_after, "10.0.0.2");
     let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
     assert_fdb_absent(&fdb_after, &format_mac(router_mac));
+
+    check_empty_scope(&mut dp, router_mac, l3vxlan_ifindex).await;
+}
+
+async fn check_empty_scope(dp: &mut LinuxDataplane, router_mac: MacAddress, ifindex: u32) {
+    let vrfs = actor_ip_vrfs(router_mac);
+    let id = IpVrfId::new(L3VNI).unwrap();
+    let empty = dp.dump_l3_adoption_candidates(&vrfs).await.unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        empty.verified_scopes.get(&id),
+        Some(&(TABLE_ID, ifindex)),
+        "an empty, fully observed VRF must still have a verified scope"
+    );
+
+    // The device name, VXLAN ID and ifindex still match, but the device
+    // no longer belongs to this VRF. An empty result cannot prove absence.
+    run("ip", &["link", "set", "l3vxlan-test", "nomaster"]);
+    let detached = dp.dump_l3_adoption_candidates(&vrfs).await.unwrap();
+    assert!(detached.is_empty());
+    assert!(!detached.verified_scopes.contains_key(&id));
 }
 
 /// Foreign preservation (ADR-0054 §5): an operator-pre-installed

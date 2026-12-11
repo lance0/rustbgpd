@@ -1273,6 +1273,19 @@ impl InMemoryDataplane {
             .collect();
 
         let mut out = L3AdoptionDump::default();
+        for vrf in ip_vrfs.iter() {
+            if let Some(IpVrfStatus::Ready {
+                table_id,
+                l3vxlan_ifindex,
+                ..
+            }) = state.ip_vrf_statuses.get(&vrf.id)
+                && *table_id == vrf.table_id
+                && managed.get(l3vxlan_ifindex) == Some(&vrf.id)
+            {
+                out.verified_scopes
+                    .insert(vrf.id, (*table_id, *l3vxlan_ifindex));
+            }
+        }
         for (&(table_id, prefix), row) in &state.l3_routes {
             let Some(vrf_id) = tables.get(&table_id).copied() else {
                 continue;

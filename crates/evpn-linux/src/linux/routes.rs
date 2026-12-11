@@ -50,21 +50,21 @@
 //! both paths must work.
 
 use std::collections::HashMap;
-
-use futures::stream::TryStreamExt;
-use netlink_packet_route::AddressFamily;
 use std::net::IpAddr;
 
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteType,
 };
-use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+use rtnetlink::{IpVersion, RouteMessageBuilder};
+use tokio::time::Instant;
 
 use rustbgpd_evpn::ip_vrf::{
     IpVrfId, IpVrfRouteDump, IpVrfTable, LocalIpRouteObservation, RouteFilterReason, RouteSource,
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
+use super::request::FdbRequest;
 use crate::error::DataplaneError;
 
 /// What the classifier returns for one route.
@@ -212,13 +212,13 @@ fn note_filter(dump: &mut IpVrfRouteDump, vrf_id: IpVrfId, reason: RouteFilterRe
 ///
 /// # Errors
 ///
-/// Returns [`DataplaneError::Other`] if the underlying rtnetlink
-/// route dump stream yields an error. The reconciler treats this as
-/// "do not advance observations this pass" and retries on the next
-/// dump.
+/// A silent or incomplete family dump surfaces as
+/// [`DataplaneError::Unconfirmed`] and publishes nothing. One deadline
+/// bounds both families so the caller's read budget is shared.
 pub(crate) async fn dump_routes(
-    handle: &Handle,
+    request: &mut FdbRequest,
     resolution: &IpVrfRoutingResolution,
+    deadline: Instant,
 ) -> Result<IpVrfRouteDump, DataplaneError> {
     let mut out = IpVrfRouteDump::default();
     if resolution.tables.is_empty() {
@@ -230,30 +230,48 @@ pub(crate) async fn dump_routes(
         out.observations.entry(*vrf_id).or_default();
     }
 
-    dump_one_family(handle, IpVersion::V4, resolution, &mut out).await?;
-    dump_one_family(handle, IpVersion::V6, resolution, &mut out).await?;
+    for version in [IpVersion::V4, IpVersion::V6] {
+        dump_route_family(request, version, deadline, &mut out, |row, out| {
+            ingest_route_message(row, resolution, out);
+        })
+        .await?;
+    }
     Ok(out)
 }
 
-async fn dump_one_family(
-    handle: &Handle,
+/// One bounded address-family route dump, staging the rows the caller
+/// accepts. Shared with the L3 adoption census, which owns its own
+/// deadline and accumulator.
+///
+/// # Errors
+///
+/// [`DataplaneError::Io`] before the send, or
+/// [`DataplaneError::Unconfirmed`] when the dump did not complete.
+pub(super) async fn dump_route_family<T>(
+    request: &mut FdbRequest,
     version: IpVersion,
-    resolution: &IpVrfRoutingResolution,
-    out: &mut IpVrfRouteDump,
+    deadline: Instant,
+    out: &mut T,
+    mut ingest: impl FnMut(&RouteMessage, &mut T),
 ) -> Result<(), DataplaneError> {
     let msg = match version {
         IpVersion::V4 => RouteMessageBuilder::<std::net::Ipv4Addr>::new().build(),
         IpVersion::V6 => RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
     };
-    let mut stream = handle.route().get(msg).execute();
-    while let Some(route) = stream
-        .try_next()
+    request
+        .dump(
+            "IP-VRF routes",
+            RouteNetlinkMessage::GetRoute(msg).into(),
+            |row| matches!(row, RouteNetlinkMessage::NewRoute(_)),
+            deadline,
+            out,
+            |row, out| {
+                if let RouteNetlinkMessage::NewRoute(route) = row {
+                    ingest(route, out);
+                }
+            },
+        )
         .await
-        .map_err(|e| DataplaneError::Other(format!("route dump ({version:?}): {e}")))?
-    {
-        ingest_route_message(&route, resolution, out);
-    }
-    Ok(())
 }
 
 /// Classify one `RouteMessage` and record it. Public-in-crate so
@@ -785,6 +803,78 @@ mod tests {
         assert_eq!(
             out.observations.get(&vrf_id).unwrap()[0].prefix,
             v4([0, 0, 0, 0], 0),
+        );
+    }
+}
+
+/// LAN-3905 slice 3: the route read path is bounded and never publishes a
+/// partial snapshot.
+#[cfg(test)]
+mod read_deadline_controls {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+    use tokio::time::{Duration, timeout};
+
+    const READ_DEADLINE: Duration = Duration::from_secs(30);
+
+    fn resolution() -> IpVrfRoutingResolution {
+        IpVrfRoutingResolution {
+            tables: HashMap::from([(100, IpVrfId::new(100).unwrap())]),
+            l3vxlan_ifindexes: HashMap::new(),
+        }
+    }
+
+    async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) {
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("read completed before the connection was lost"),
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_route_dump_is_bounded_and_publishes_nothing() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let resolution = resolution();
+        let outcome = timeout(
+            READ_DEADLINE * 2,
+            dump_routes(&mut request, &resolution, Instant::now() + READ_DEADLINE),
+        )
+        .await
+        .expect("silent IP-VRF route dump outlived its deadline");
+        assert!(
+            matches!(outcome, Err(DataplaneError::Unconfirmed(_))),
+            "silent route dump: {outcome:?}"
+        );
+        drop(connection);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_route_dump_does_not_publish_a_partial_snapshot() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let resolution = resolution();
+        let mut read = Box::pin(dump_routes(
+            &mut request,
+            &resolution,
+            Instant::now() + READ_DEADLINE,
+        ));
+        poll_once(read.as_mut()).await;
+        drop(connection);
+        let outcome = read.await;
+        assert!(
+            matches!(
+                outcome,
+                Err(DataplaneError::Unconfirmed(_) | DataplaneError::Io(_))
+            ),
+            "disconnected route dump published a snapshot: {outcome:?}"
         );
     }
 }

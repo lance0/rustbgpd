@@ -50,6 +50,7 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
@@ -633,18 +634,21 @@ impl Dataplane for LinuxDataplane {
         // rather than re-emitting empty (which would cascade into the
         // L3 originator withdrawing every active Type 5 on a
         // transient netlink hiccup).
-        let observations = match ip_vrf::dump_ip_vrf_observations(&self.handle).await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(error = %e, "ip-vrf link dump (route observation) failed");
-                return None;
-            }
-        };
+        // One read budget for the link inventory and both route families.
+        let deadline = Instant::now() + request::DUMP_TIMEOUT;
+        let observations =
+            match ip_vrf::dump_ip_vrf_observations(&mut self.fdb_request, deadline).await {
+                Ok(o) => o,
+                Err(e) => {
+                    tracing::warn!(error = %e, "ip-vrf link dump (route observation) failed");
+                    return None;
+                }
+            };
         let resolution = routes::IpVrfRoutingResolution::from_table(
             ip_vrfs,
             &observations.vxlan_name_to_ifindex(),
         );
-        match routes::dump_routes(&self.handle, &resolution).await {
+        match routes::dump_routes(&mut self.fdb_request, &resolution, deadline).await {
             Ok(dump) => Some(dump),
             Err(e) => {
                 tracing::warn!(error = %e, "ip-vrf route dump failed");
@@ -661,7 +665,7 @@ impl Dataplane for LinuxDataplane {
         // marker classifiers, and the all-or-nothing failure handling
         // (any sub-dump error → `None`, with the failing surface
         // logged) live in `linux::l3_adoption`.
-        l3_adoption::dump_l3_adoption_candidates(&self.handle, ip_vrfs).await
+        l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs).await
     }
 
     async fn probe_ip_vrfs(&mut self, ip_vrfs: &IpVrfTable) -> HashMap<IpVrfId, IpVrfStatus> {
@@ -677,7 +681,12 @@ impl Dataplane for LinuxDataplane {
         // synthesize a NotReady-with-dump-failed verdict for every
         // configured VRF so the operator-visible state reflects the
         // outage rather than going silent.
-        let observations = match ip_vrf::dump_ip_vrf_observations(&self.handle).await {
+        let observations = match ip_vrf::dump_ip_vrf_observations(
+            &mut self.fdb_request,
+            Instant::now() + request::DUMP_TIMEOUT,
+        )
+        .await
+        {
             Ok(o) => o,
             Err(e) => {
                 tracing::warn!(error = %e, "ip-vrf link dump failed");

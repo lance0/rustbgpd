@@ -121,7 +121,9 @@ pub(crate) async fn dump_fdb(
     let mut rows = DumpRows::new(cache);
     fdb_request
         .dump(
+            "FDB",
             request::neighbour_dump(AddressFamily::Bridge),
+            |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
             Instant::now() + DUMP_TIMEOUT,
             &mut rows,
             |message, rows| {

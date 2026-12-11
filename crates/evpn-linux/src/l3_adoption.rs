@@ -91,6 +91,10 @@ pub enum AdoptedL3VxlanFdbTarget {
 /// the identity needed for removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L3AdoptionDump {
+    /// `(table_id, L3VXLAN ifindex)` for each IP-VRF whose configured
+    /// topology was ready in this dump's link inventory. A missing scope
+    /// cannot establish that its route or neighbor was absent.
+    pub verified_scopes: BTreeMap<IpVrfId, (u32, u32)>,
     /// `(vrf_id, prefix)` → everything `RemoveRemoteIpRoute` needs.
     pub routes: BTreeMap<(IpVrfId, EvpnIpPrefixValue), AdoptedL3Route>,
     /// `(l3vxlan_ifindex, next_hop)` → observed neighbor.
