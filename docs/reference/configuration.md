@@ -6490,6 +6490,13 @@ SVD VXLAN rows derive their bridge VLAN / VNI bindings from configured
 The lifecycle creates an `external` / `vnifilter` / `nolearning` VXLAN, enables
 bridge `vlan_tunnel` on the VXLAN port, and programs each bridge VLAN tunnel
 mapping (`bridge VLAN -> VNI`) from those EVPN instance rows.
+Changing that mapping requires a restart. SIGHUP keeps the **whole EVPN
+runtime model** at its committed values, even if the new file also removes
+the managed device. Independent changes such as neighbor additions can
+still apply. Check `rbgp config last-reload` for the SVD name and each
+VLAN-to-VNI addition or removal. `ApplyEvpnRuntime` rejects the change
+even with `validate_only`. Instance edits that leave the mappings intact
+still follow the [EVPN reload rules](reload-matrix.md#evpn_instances-evpn_ip_vrfs-ethernet_segments).
 
 The derived ownership stamps are:
 

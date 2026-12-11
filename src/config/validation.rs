@@ -2904,6 +2904,16 @@ pub(super) fn require_managed_netdev_owner_token(
     Ok(())
 }
 
+pub(super) fn svd_binding_rows<'a>(
+    config: &'a Config,
+    svd: &'a ManagedSvdVxlanNetdevConfig,
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    config.evpn_instances.iter().filter_map(move |inst| {
+        (inst.bridge.as_deref() == Some(svd.bridge.as_str()))
+            .then_some((inst.bridge_vlan?, inst.vni))
+    })
+}
+
 /// Resolve one managed SVD VXLAN's VLAN→VNI bindings from the
 /// `[[evpn_instances]]` rows on its bridge. Shared by config-load
 /// validation and [`Config::resolve_managed_netdevs`] so both call
@@ -2914,31 +2924,22 @@ pub(super) fn svd_vxlan_vlan_bindings(
     svd: &ManagedSvdVxlanNetdevConfig,
 ) -> Result<BTreeMap<u16, u32>, ConfigError> {
     let mut bindings = BTreeMap::new();
-    for inst in config
-        .evpn_instances
-        .iter()
-        .filter(|inst| inst.bridge.as_deref() == Some(svd.bridge.as_str()))
-    {
-        let Some(vlan) = inst.bridge_vlan else {
-            continue;
-        };
+    for (vlan, vni) in svd_binding_rows(config, svd) {
         let vlan = u16::try_from(vlan).map_err(|_| ConfigError::InvalidManagedNetdev {
             reason: format!(
-                "managed SVD VXLAN {:?}: bridge {:?} instance VNI {} has invalid bridge_vlan {}",
-                svd.name, svd.bridge, inst.vni, vlan
+                "managed SVD VXLAN {:?}: bridge {:?} instance VNI {vni} has invalid bridge_vlan {vlan}",
+                svd.name, svd.bridge
             ),
         })?;
-        if let Some(&existing) = bindings.get(&vlan) {
-            if existing != inst.vni {
-                return Err(ConfigError::InvalidManagedNetdev {
-                    reason: format!(
-                        "managed SVD VXLAN {:?}: bridge {:?} bridge_vlan {} maps to conflicting VNIs {} and {}; each VLAN must map to exactly one VNI",
-                        svd.name, svd.bridge, vlan, existing, inst.vni
-                    ),
-                });
-            }
-        } else {
-            bindings.insert(vlan, inst.vni);
+        if let Some(existing) = bindings.insert(vlan, vni)
+            && existing != vni
+        {
+            return Err(ConfigError::InvalidManagedNetdev {
+                reason: format!(
+                    "managed SVD VXLAN {:?}: bridge {:?} bridge_vlan {vlan} maps to conflicting VNIs {existing} and {vni}; each VLAN must map to exactly one VNI",
+                    svd.name, svd.bridge
+                ),
+            });
         }
     }
     Ok(bindings)

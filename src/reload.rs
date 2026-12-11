@@ -39,7 +39,9 @@ use rustbgpd_transport::{
 
 use crate::config::{self, AcceptedConfigSnapshot, Config, pin_unreconciled_daemon_runtime_fields};
 use crate::config_persister::ConfigMutation;
-use crate::evpn_runtime_converger::{EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal};
+use crate::evpn_runtime_converger::{
+    EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal, copy_evpn_runtime_fields,
+};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
 use crate::policy_admin::{self, CatalogKind, apply_config_event, catalog_config_error};
@@ -1306,19 +1308,6 @@ fn evpn_runtime_changed(new_config: &Config, current: &Config) -> bool {
         || new_config.evpn_ip_vrfs != current.evpn_ip_vrfs
         || new_config.ethernet_segments != current.ethernet_segments
         || new_config.evpn_core_isolation != current.evpn_core_isolation
-}
-
-/// ADR-0140 `[evpn_core_isolation]` rides the EVPN runtime commit: the
-/// committed config republishes it to the core-isolation controller.
-fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
-    target.evpn_instances.clone_from(&source.evpn_instances);
-    target.evpn_ip_vrfs.clone_from(&source.evpn_ip_vrfs);
-    target
-        .ethernet_segments
-        .clone_from(&source.ethernet_segments);
-    target
-        .evpn_core_isolation
-        .clone_from(&source.evpn_core_isolation);
 }
 
 fn copy_outbound_prefix_limit_fields(target: &mut Config, source: &Config) {
@@ -2704,6 +2693,22 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
         new_config.inbound_admission = current.inbound_admission.clone();
     }
+    // Pin the coupled EVPN model before choosing the executor. Otherwise
+    // an unrelated generation edit would be rejected as a mixed reload.
+    let binding_changes = config::managed_svd_binding_changes(current, &new_config);
+    let svd_pinned = !binding_changes.is_empty();
+    if svd_pinned {
+        progress.pending_evpn_restart(current, &new_config);
+        for change in binding_changes {
+            progress.pending_restart(&change);
+            error!("{change} requires restart; keeping the committed EVPN runtime model");
+        }
+        if let Some(apply) = evpn_runtime_apply {
+            apply.copy_committed_evpn_fields_to(&mut new_config);
+        } else {
+            copy_evpn_runtime_fields(&mut new_config, current);
+        }
+    }
     if new_config.managed_netdevs != current.managed_netdevs {
         progress.pending_restart("[managed_netdevs]");
         error!(
@@ -2846,7 +2851,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         progress.pending_restart("[[fib_tables]]");
     }
     let dynamic_neighbors_changed = new_config.dynamic_neighbors != current.dynamic_neighbors;
-    let evpn_runtime_pending = evpn_runtime_changed(&new_config, current);
+    let evpn_runtime_pending = !svd_pinned && evpn_runtime_changed(&new_config, current);
     // The listener inbound-auth inventory is config-derived, so the family
     // is known even where no listener handle is attached; only the
     // replacement itself needs the handle.
@@ -3414,11 +3419,15 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     if let Some(apply) = evpn_runtime_apply {
         let evpn_operation = operation.cloned();
         let attempt = apply
-            .apply_config_if_changed(&new_config, evpn_runtime_changed, move || {
-                if let Some(operation) = evpn_operation.as_ref() {
-                    operation.advance_phase(RuntimeConfigSettlementPhase::Mutating);
-                }
-            })
+            .apply_config_if_changed(
+                &new_config,
+                move |new, live| !svd_pinned && evpn_runtime_changed(new, live),
+                move || {
+                    if let Some(operation) = evpn_operation.as_ref() {
+                        operation.advance_phase(RuntimeConfigSettlementPhase::Mutating);
+                    }
+                },
+            )
             .await;
         match attempt.terminal {
             EvpnRuntimeReloadTerminal::Applied(result) => {
@@ -3430,6 +3439,11 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 );
             }
             EvpnRuntimeReloadTerminal::Unchanged => {
+                // ApplyEvpnRuntime may have committed other EVPN changes
+                // since the peer-manager snapshot. Never replay that snapshot.
+                if svd_pinned {
+                    copy_evpn_runtime_fields(&mut new_config, &attempt.baseline);
+                }
                 if let Some(trace) = &progress.trace {
                     trace
                         .lock()
@@ -5591,6 +5605,149 @@ rd = "65000:200"
 route_targets = ["65000:200"]
 local_vtep_ip = "10.0.0.1"
 "#;
+
+    const SVD_DEVICE: &str = r#"
+[managed_netdevs]
+owner_token = "leaf-1"
+[[managed_netdevs.svd_vxlans]]
+name = "vx-svd"
+bridge = "br100"
+"#;
+
+    fn managed_svd_source(second: Option<u32>) -> String {
+        let additional = second.map_or_else(String::new, |vni| {
+            format!(
+                "\n[[evpn_instances]]\nvni = {vni}\nrd = \"65000:{vni}\"\n\
+             route_targets = [\"65000:{vni}\"]\nlocal_vtep_ip = \"10.0.0.1\"\n\
+             bridge = \"br100\"\nbridge_vlan = 20\n"
+            )
+        });
+        format!(
+            "{EVPN_VNI_100_TOML}\nbridge = \"br100\"\nbridge_vlan = 10\n{additional}{SVD_DEVICE}"
+        )
+    }
+
+    async fn check_managed_svd_reload(old: Option<u32>, new: Option<u32>, expected: &str) {
+        let source = managed_svd_source(old);
+        let initial = load_config_from_toml("svd-start", &source);
+        let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
+        // A newer API baseline has changed an RT without changing any binding.
+        let live = load_config_from_toml("svd-api", &source.replace("65000:100", "65001:100"));
+        apply.apply_config(&live).await.unwrap();
+        let generation = coordinator.lock().unwrap().model().generation();
+        let desired = managed_svd_source(new)
+            .replace("asn = 65001", "asn = 65001\ndynamic_neighbor_limit = 149");
+        let candidate = load_config_from_toml("svd-target", &desired);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, &desired).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let authority = reload_config_recorded(
+            path.to_str().unwrap(),
+            &initial,
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &tx,
+            None,
+            Some(&apply),
+            Some(trace.clone()),
+        )
+        .await
+        .expect("independent hot edit must be accepted");
+        assert_eq!(coordinator.lock().unwrap().model().generation(), generation);
+        assert_eq!(authority.runtime.evpn_instances, live.evpn_instances);
+        assert_eq!(authority.desired.evpn_instances, candidate.evpn_instances);
+        assert_eq!(authority.runtime.effective_dynamic_neighbor_limit(), 149);
+        let record = crate::last_sighup_record(
+            std::time::SystemTime::now(),
+            &Ok(Ok(authority)),
+            &trace.lock().unwrap(),
+        );
+        assert!(
+            record
+                .pending_restart_required_fields
+                .iter()
+                .any(|field| field.contains("vx-svd") && field.contains(expected)),
+            "{record:?}"
+        );
+        // The independent limit is credited later, at snapshot publication.
+        // A pinned EVPN change is neither an attempted nor a failed apply.
+        assert!(
+            record
+                .applied
+                .iter()
+                .chain(&record.unapplied)
+                .all(|effect| effect.bucket != "evpn_runtime.apply")
+        );
+        let diff = config::diff_config(&initial, &candidate);
+        let text = config::format_config_diff(&diff);
+        assert!(text.contains("vx-svd") && text.contains(expected), "{text}");
+        let json = config::config_diff_json_value(&diff);
+        assert_eq!(json["restart_required"]["evpn_instances_changed"], true);
+        assert!(json["restart_required"].to_string().contains(expected));
+    }
+
+    #[tokio::test]
+    async fn managed_svd_reload_add() {
+        check_managed_svd_reload(None, Some(200), "VLAN 20 -> VNI 200").await;
+    }
+
+    #[tokio::test]
+    async fn managed_svd_reload_remove() {
+        check_managed_svd_reload(Some(200), None, "VLAN 20 -> VNI 200").await;
+    }
+
+    #[tokio::test]
+    async fn managed_svd_reload_remap() {
+        check_managed_svd_reload(Some(200), Some(300), "VLAN 20 -> VNI 300").await;
+    }
+
+    #[tokio::test]
+    async fn managed_svd_diff_allows_independent_generation_and_same_bindings() {
+        let source = managed_svd_source(None);
+        let initial = load_config_from_toml("svd-start", &source);
+        let desired = format!(
+            "{}\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65002\n",
+            managed_svd_source(Some(200))
+        );
+        let candidate = load_config_from_toml("svd-generation", &desired);
+        let diff = config::diff_config(&initial, &candidate);
+        assert_eq!(diff.sighup_route, config::SighupReloadRoute::Generation);
+        let unchanged = load_config_from_toml("svd-rt", &source.replace("65000:100", "65001:100"));
+        let diff = config::diff_config(&initial, &unchanged);
+        assert_eq!(
+            diff.evpn_runtime_change_class,
+            config::EvpnRuntimeChangeClass::ReloadApplied
+        );
+        let (apply, _) = evpn_reload_apply(&initial, Ok(()));
+        apply.apply_config(&unchanged).await.unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let (internal, actor) = spawn_generation_mock(Vec::new(), None);
+        let outcome = reload_config_with_tcp_ao(
+            SighupReloadPlan {
+                baseline_runtime: initial.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(candidate.clone()),
+                honor_redrive: HonorRedrive::default(),
+            },
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &tx,
+            Some(&internal),
+            None,
+            None,
+            Some(&apply),
+            None,
+            None,
+        )
+        .await;
+        drop(internal);
+        let calls = actor.await.unwrap();
+        let runtime = outcome.expect("independent neighbor generation");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(runtime.evpn_instances, unchanged.evpn_instances);
+        assert_eq!(runtime.neighbors, candidate.neighbors);
+    }
 
     const EVPN_VNI_100_200_300_TOML: &str = r#"
 [global]

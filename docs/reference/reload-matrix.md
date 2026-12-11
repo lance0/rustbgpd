@@ -792,6 +792,14 @@ identity changes in restart-required. The static diff still cannot predict
 live actor availability or a later convergence failure; those remain runtime
 SIGHUP outcomes.
 
+**Managed SVD exception:** adding, removing or remapping a VLAN-to-VNI
+binding on a bridge with a startup-managed SVD requires a restart. SIGHUP
+pins the EVPN model before choosing the reload route, so independent edits
+can still apply. `rustbgpd --diff`, the reload log and `rbgp config
+last-reload` name the SVD and the affected mappings. `ApplyEvpnRuntime`
+refuses these edits, including validation-only requests. Changing route
+targets without changing the binding does not trigger this restriction.
+
 | Section | Class | Notes |
 |---|---|---|
 | `[[evpn_instances]]` | coordinator-gated | Supported ADR-0063 L2VNI shapes hot-apply, including standalone L2VNI swaps and L2VNI-only batch redefines; mixed edits decompose into ordered primitive steps ([#268](https://github.com/lance0/rustbgpd/issues/268)), one committed generation per step; undecomposable shapes, missing actors, or convergence failure pin/log. |
