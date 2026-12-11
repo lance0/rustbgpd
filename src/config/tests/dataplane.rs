@@ -720,6 +720,96 @@ fn bfd_member_edits_are_reload_applied_and_transaction_unsupported() {
     }
 }
 
+/// Interface-only neighbors (`interface = "swp1"`, no address) participate in
+/// `bfd_member_attachments_changed` just like addressed neighbors: adding,
+/// removing, editing, or reassigning BFD on one sets `bfd_members_changed`,
+/// refuses v1 config transactions, and keeps SIGHUP on the generation route.
+#[cfg(target_os = "linux")]
+#[test]
+fn interface_only_bfd_member_edits_are_reload_applied_and_transaction_unsupported() {
+    let base = format!(
+        "{}\n[[bfd_profiles]]\nname = \"fast\"\n\
+         [[bfd_profiles]]\nname = \"slow\"\nmultiplier = 5\n\
+         [peer_groups.rrc]\nbfd = {{ profile = \"fast\" }}\n\
+         [peer_groups.plain]\nhold_time = 30\n\
+         [[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n\
+         bfd = {{ profile = \"fast\" }}\n",
+        valid_toml()
+    );
+    let live = parse(&base).unwrap();
+    let edit_if = |cfg: &Config, iface: &str, f: fn(&mut Neighbor)| {
+        let mut c = cfg.clone();
+        let mut n = c.neighbors.interface_only_on(iface).unwrap().clone();
+        f(&mut n);
+        c.neighbors.set_interface_only(iface, Some(n));
+        c
+    };
+
+    // Non-BFD metadata edit on the interface-only neighbor stays committable.
+    let meta = edit_if(&live, "swp1", |n| n.description = Some("updated".into()));
+    let meta_diff = diff_config(&live, &meta);
+    assert!(!meta_diff.bfd_members_changed);
+    assert!(classify_config_transaction_v1(&meta_diff).is_committable());
+
+    let added_neighbor = parse(&format!(
+        "{base}\n[[neighbors]]\ninterface = \"swp2\"\nremote_asn = \"external\"\n\
+         peer_group = \"rrc\"\n"
+    ))
+    .unwrap();
+    let plain_base = parse(&format!(
+        "{base}\n[[neighbors]]\ninterface = \"swp2\"\nremote_asn = \"external\"\n\
+         peer_group = \"plain\"\n"
+    ))
+    .unwrap();
+    let moved_to_bfd = edit_if(&plain_base, "swp2", |n| n.peer_group = Some("rrc".into()));
+
+    let pairs = [
+        (&live, edit_if(&live, "swp1", |n| n.bfd = None)),
+        (
+            &live,
+            edit_if(&live, "swp1", |n| {
+                n.bfd.as_mut().unwrap().profile = "slow".into();
+            }),
+        ),
+        (
+            &live,
+            edit_if(&live, "swp1", |n| n.bfd.as_mut().unwrap().strict = true),
+        ),
+        (
+            &live,
+            edit_if(&live, "swp1", |n| n.bfd.as_mut().unwrap().enabled = false),
+        ),
+        (
+            &live,
+            edit_if(&live, "swp1", |n| {
+                n.bfd = None;
+                n.peer_group = Some("rrc".into());
+            }),
+        ),
+        (&live, added_neighbor),
+        (&plain_base, moved_to_bfd),
+    ];
+
+    for (a, b) in &pairs {
+        b.validate().unwrap();
+        for (prior, next) in [(*a, b), (b, *a)] {
+            let diff = diff_config(prior, next);
+            assert!(!diff.bfd_changed);
+            assert!(diff.bfd_members_changed);
+            assert!(diff.has_reload_applied_changes());
+            assert!(!diff.has_restart_required_changes());
+            let class = classify_config_transaction_v1(&diff);
+            assert!(!class.is_committable());
+            assert_eq!(class.restart_required_sections.len(), 0);
+            assert!(class.unsupported_sections.iter().any(|s| s.contains("BFD")));
+            assert_eq!(
+                classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
+                SighupReloadRoute::Generation
+            );
+        }
+    }
+}
+
 #[test]
 fn bfd_profile_reordering_is_not_a_restart_required_change() {
     let mut live = bfd_reload_config();
