@@ -24,7 +24,7 @@ tls            (no internal deps)
 evpn           ──► wire
 evpn-linux     ──► evpn
 rib            ──► wire, policy, telemetry, rpki, bmp
-transport      ──► wire, fsm, rib, policy, rpki, telemetry, bmp
+transport      ──► wire, fsm, rib, policy, rpki, telemetry, bmp    (dev tests also use mrt)
 api            ──► wire, fsm, rib, policy, transport, telemetry, evpn, rpki, tls
 cli            ──► wire, policy, tls    (dev tests also use api, evpn, bmp, telemetry)
 ```
@@ -246,7 +246,7 @@ gRPC request
 | FlowSpec NLRI | `crates/wire/src/flowspec.rs` |
 | FSM state transitions | `crates/fsm/src/session.rs` — `Session::handle_event()` |
 | Capability negotiation | `crates/fsm/src/negotiation.rs` |
-| Peer session runtime | `crates/transport/src/session/` (split into `mod.rs`, `fsm.rs`, `inbound.rs`, `outbound.rs`, `io.rs`, `commands.rs`, `writer.rs`, `import_decision_cache.rs`, `rejected_routes.rs`, `export.rs`, `refresh_accounting.rs`, `shared_group.rs`, `replay.rs`, `tests/`) |
+| Peer session runtime | `crates/transport/src/session/` (split into `mod.rs`, `fsm.rs`, `inbound.rs`, `outbound.rs`, `io.rs`, `commands.rs`, `writer.rs`, `import_decision_cache.rs`, `rejected_routes.rs`, `export.rs`, `refresh_accounting.rs`, `shared_group.rs`, `replay.rs`, `packing.rs`, `family_limits.rs`, `validation_retention.rs`, `tests/`) |
 | Outbound UPDATE construction | `crates/transport/src/session/outbound.rs` — `prepare_outbound_attributes()` |
 | Policy evaluation and runtime administration | `crates/policy/src/engine.rs` (evaluation), `src/policy_admin.rs` (daemon policy catalog and runtime CRUD) |
 | Best-path selection | `crates/rib/src/best_path.rs` — `best_path_cmp` / `best_path_cmp_with_reason` |
