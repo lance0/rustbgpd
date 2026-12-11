@@ -221,13 +221,6 @@ async fn remove_bridge(
         .master_slaves_by_name
         .get(name)
         .and_then(|names| names.first())
-        .or_else(|| {
-            fresh
-                .vlan_upper_link_infos
-                .values()
-                .find(|upper| upper.lower_ifindex == Some(bridge.ifindex))
-                .map(|upper| &upper.name)
-        })
     {
         return Err(transient_link_race(format!(
             "managed bridge {name} still in use by {child}"
@@ -843,7 +836,7 @@ async fn remove_vrf(
     };
     ensure_exact_vrf_stamp(name, &vrf, ownership_stamp)?;
     if !fresh.slave_names.is_empty() {
-        return Err(unsafe_managed_vrf(format!(
+        return Err(transient_link_race(format!(
             "managed VRF {name} cannot be removed while slave link(s) remain attached: {:?}",
             fresh.slave_names
         )));
@@ -1841,8 +1834,11 @@ fn transient_link_race(message: String) -> DataplaneError {
     DataplaneError::Other(message)
 }
 
+// Create is planned only for a vacant name or an exactly owned device.
+// A different kind at apply time raced the plan. The next dump suppresses
+// create while the name stays occupied; don't suppress it after removal.
 fn foreign_link_collision(name: &str) -> DataplaneError {
-    unsafe_managed_bridge(format!(
+    transient_link_race(format!(
         "managed bridge {name} cannot be created: desired name is occupied by a non-bridge link"
     ))
 }
@@ -1852,7 +1848,7 @@ fn unsafe_managed_bridge(message: String) -> DataplaneError {
 }
 
 fn foreign_vxlan_collision(name: &str) -> DataplaneError {
-    unsafe_managed_vxlan(format!(
+    transient_link_race(format!(
         "managed VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
     ))
 }
@@ -1887,7 +1883,7 @@ fn unsafe_managed_vxlan(message: String) -> DataplaneError {
 }
 
 fn foreign_svd_vxlan_collision(name: &str) -> DataplaneError {
-    unsafe_managed_svd_vxlan(format!(
+    transient_link_race(format!(
         "managed SVD VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
     ))
 }
@@ -1897,7 +1893,7 @@ fn unsafe_managed_svd_vxlan(message: String) -> DataplaneError {
 }
 
 fn foreign_vrf_collision(name: &str) -> DataplaneError {
-    unsafe_managed_vrf(format!(
+    transient_link_race(format!(
         "managed VRF {name} cannot be created: desired name is occupied by a non-VRF link"
     ))
 }
@@ -1907,7 +1903,7 @@ fn unsafe_managed_vrf(message: String) -> DataplaneError {
 }
 
 fn foreign_l3vxlan_collision(name: &str) -> DataplaneError {
-    unsafe_managed_l3vxlan(format!(
+    transient_link_race(format!(
         "managed L3VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
     ))
 }
@@ -1917,7 +1913,7 @@ fn unsafe_managed_l3vxlan(message: String) -> DataplaneError {
 }
 
 fn foreign_vlan_upper_collision(name: &str) -> DataplaneError {
-    unsafe_managed_vlan_upper(format!(
+    transient_link_race(format!(
         "managed VLAN upper {name} cannot be created: desired name is occupied by a non-VLAN-upper link"
     ))
 }

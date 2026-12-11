@@ -1080,13 +1080,14 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
         Some(l3vxlan_ifindex)
     );
 
-    restarted
+    let busy = restarted
         .apply(&DataplaneOp::RemoveManagedVrf {
             name: "vrf5000".to_string(),
             ownership_stamp: "rustbgpd:vrf:leaf-1:vrf5000".to_string(),
         })
         .await
         .expect_err("VRF remove must refuse while L3VXLAN is still enslaved");
+    assert_eq!(busy.class(), FailureClass::Transient);
 
     restarted
         .apply(&DataplaneOp::RemoveManagedL3Vxlan {
@@ -1317,6 +1318,18 @@ async fn managed_bridge_create_adopt_and_reap_round_trip_inner() {
     let held = restarted.dump_snapshot().await.unwrap();
     assert_eq!(held.vlan_uppers["svi10"].lower_ifindex, Some(ifindex));
     run("ip", &["link", "del", "svi10"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "link", "brmgd", "name", "mv0", "type", "macvlan",
+        ],
+    );
+    let err = restarted
+        .apply(&remove)
+        .await
+        .expect_err("macvlan must prevent deletion");
+    assert!(err.to_string().contains("mv0"), "{err}");
+    run("ip", &["link", "del", "mv0"]);
     restarted
         .apply(&remove)
         .await
@@ -1395,7 +1408,7 @@ async fn managed_bridge_create_adopt_and_reap_round_trip_inner() {
         })
         .await
         .expect_err("same-name non-bridge link is foreign");
-    assert_eq!(err.class(), FailureClass::Permanent);
+    assert_eq!(err.class(), FailureClass::Transient);
     assert!(
         err.to_string().contains("non-bridge link"),
         "unexpected error: {err}"

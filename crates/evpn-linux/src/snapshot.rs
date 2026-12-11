@@ -926,7 +926,7 @@ pub struct KernelSnapshot {
     /// link kind. This lets managed-netdev status report a same-name
     /// non-bridge collision separately from a genuinely absent bridge.
     pub(crate) link_names: LinkInventory,
-    /// All master relationships, not just ports usable for MAC attribution.
+    /// Slaves of each master, plus local uppers that depend on a bridge.
     pub(crate) master_slaves: Arc<HashMap<String, Vec<String>>>,
     /// Per-bridge link info, indexed by bridge name. Used by the probe
     /// pass; the diff function itself does not read this.

@@ -386,6 +386,110 @@ async fn managed_bridge_lifecycle_reaps_only_safe_owner_orphans() {
 }
 
 #[tokio::test]
+async fn managed_bridge_reaps_after_child_disappears_from_next_dump() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_links(BTreeMap::from([(
+        "br100".into(),
+        managed_link("br100", 10, true, vec!["rustbgpd:bridge:leaf-1:br100"]),
+    )]));
+    h.handle.set_vxlans(BTreeMap::from([(
+        "vx100".into(),
+        managed_vxlan_link("vx100", 11, vec!["rustbgpd:vxlan:leaf-1:vx100"], 100),
+    )]));
+    let empty = ManagedNetdevTable::from_bridge_map("leaf-1".into(), BTreeMap::new());
+    h.intent_tx
+        .send(intent_with_managed_netdevs(1, empty.clone()))
+        .unwrap();
+    let first = wait_for_generation(&mut h, 1).await;
+    assert!(
+        matches!(first.applied.as_slice(), [op] if matches!(op.kind, rustbgpd_evpn::DataplaneOpKind::RemoveManagedVxlan { .. })),
+        "{first:?}"
+    );
+    let kernel = h.handle.kernel_snapshot();
+    assert!(!kernel.vxlans.contains_key("vx100"));
+    assert!(kernel.links.contains_key("br100"));
+    h.intent_tx
+        .send(intent_with_managed_netdevs(2, empty))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    assert!(!h.handle.kernel_snapshot().links.contains_key("br100"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_vrf_reaps_after_non_vxlan_slave_detaches() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let desired = ManagedNetdevTable::from_all_maps(
+        "leaf-1".into(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::from([(
+            "blue".into(),
+            rustbgpd_evpn::ManagedVrfNetdevSpec { table_id: 5000 },
+        )]),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
+    h.intent_tx
+        .send(intent_with_managed_netdevs(1, desired))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_snapshot().vrfs.contains_key("blue"));
+    let empty = ManagedNetdevTable::from_bridge_map("leaf-1".into(), BTreeMap::new());
+    h.handle.set_master_slaves("blue", &["ce0"]);
+    let before = h.handle.apply_count();
+    h.intent_tx
+        .send(intent_with_managed_netdevs(2, empty.clone()))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle.apply_count(),
+        before,
+        "attempted to delete a busy VRF"
+    );
+    assert!(h.handle.kernel_snapshot().vrfs.contains_key("blue"));
+    h.handle.set_master_slaves("blue", &[]);
+    h.intent_tx
+        .send(intent_with_managed_netdevs(3, empty))
+        .unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_snapshot().vrfs.contains_key("blue"));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_own_name_race_recovers_when_foreign_link_leaves() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let desired = ManagedNetdevTable::from_bridge_map(
+        "leaf-1".into(),
+        BTreeMap::from([("br100".into(), true)]),
+    );
+    let (entered, release) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent_with_managed_netdevs(1, desired.clone()))
+        .unwrap();
+    entered.await.unwrap();
+    h.handle.set_link_names(["br100".to_owned()].into());
+    release.send(()).unwrap();
+    let refused = wait_for_generation(&mut h, 1).await;
+    assert!(
+        matches!(refused.failed.as_slice(), [e] if e.error.contains("non-bridge")),
+        "{refused:?}"
+    );
+    h.handle.set_link_names(Default::default());
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    h.intent_tx
+        .send(intent_with_managed_netdevs(2, desired))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    assert!(
+        h.handle.kernel_snapshot().links.contains_key("br100"),
+        "create stayed suppressed"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn managed_parent_blocker_rearms_only_when_identity_changes() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     let intent = |generation| {

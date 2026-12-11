@@ -212,10 +212,8 @@ pub(crate) struct LinkCache {
     /// bridge topology is otherwise `NotReady` (e.g. mid-bring-up),
     /// so a non-DF port is never silently left forwarding.
     pub bridge_ports_by_name: HashMap<String, crate::snapshot::KernelBridgePortInfo>,
-    /// Master device name -> enslaved link names observed in the same
-    /// dump. Managed VRF lifecycle uses this as a deletion guard: a
-    /// rustbgpd-stamped VRF is not safe to delete while any slave
-    /// remains attached.
+    /// Deletion guard: slaves of each master, plus local uppers on bridges.
+    /// Uppers are not bridge ports and must not enter MAC attribution.
     pub master_slaves_by_name: std::sync::Arc<HashMap<String, Vec<String>>>,
     /// `None` when the optional `AF_BRIDGE` VLAN/tunnel extension dump
     /// completed; `Some(error)` when it failed. Legacy topology checks
@@ -687,6 +685,7 @@ struct LinkDumpState {
     vlan_upper_links: HashMap<(u32, u16), Option<u32>>,
     vlan_upper_link_infos: HashMap<String, VlanUpperLink>,
     all_enslaved: Vec<EnslavedLink>,
+    local_uppers: Vec<(u32, u32)>,
 }
 
 async fn dump_bridge_vlan_inventory_optional(
@@ -777,6 +776,7 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         vlan_upper_links,
         vlan_upper_link_infos,
         all_enslaved,
+        local_uppers,
     } = state;
 
     let (vxlan_ifindex_to_vni, svd_vxlan_ifindexes) =
@@ -786,7 +786,12 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
     let vlan_upper_link_infos =
         attach_vlan_upper_link_status(vlan_upper_link_infos, &bridge_ifindex_to_name);
 
-    let master_slaves_by_name = index_master_slaves(&all_enslaved, &link_ifindex_to_name);
+    let master_slaves_by_name = index_master_slaves(
+        &all_enslaved,
+        &link_ifindex_to_name,
+        &bridge_ifindex_to_name,
+        local_uppers,
+    );
     let (bridge_port_to_vni, bridge_ports_by_name) =
         index_bridge_ports(&all_enslaved, &bridge_ifindex_to_name, &mut bridges);
 
@@ -833,6 +838,9 @@ fn record_link_message(
         .cloned()
         .unwrap_or_else(|| extract_bridge_vlan_inventory(msg));
     let ifindex = msg.header.index;
+    if let Some(lower) = local_lower_ifindex(msg) {
+        state.local_uppers.push((lower, ifindex));
+    }
     if let Some(master) = extract_controller(msg) {
         state.all_enslaved.push(EnslavedLink {
             ifindex,
@@ -1160,6 +1168,8 @@ fn index_bridge_ports(
 fn index_master_slaves(
     all_enslaved: &[EnslavedLink],
     link_ifindex_to_name: &HashMap<u32, String>,
+    bridges: &HashMap<u32, String>,
+    local_uppers: Vec<(u32, u32)>,
 ) -> HashMap<String, Vec<String>> {
     let mut by_master: HashMap<String, Vec<String>> = HashMap::new();
     for link in all_enslaved {
@@ -1174,6 +1184,15 @@ fn index_master_slaves(
             .entry(master_name.clone())
             .or_default()
             .push(slave_name);
+    }
+    for (lower, upper) in local_uppers {
+        if let Some(bridge) = bridges.get(&lower) {
+            let name = link_ifindex_to_name
+                .get(&upper)
+                .cloned()
+                .unwrap_or_else(|| format!("ifindex:{upper}"));
+            by_master.entry(bridge.clone()).or_default().push(name);
+        }
     }
     for names in by_master.values_mut() {
         names.sort();
@@ -1473,27 +1492,37 @@ fn extract_vrf_table_id(msg: &LinkMessage) -> Option<u32> {
     None
 }
 
+fn local_lower_ifindex(msg: &LinkMessage) -> Option<u32> {
+    let mut lower = None;
+    for attr in &msg.attributes {
+        match attr {
+            LinkAttribute::Link(idx) if *idx != 0 && *idx != msg.header.index => lower = Some(*idx),
+            // IFLA_LINK is an index in the other namespace, even if the
+            // same number happens to identify one of our bridges.
+            LinkAttribute::LinkNetNsId(_) => return None,
+            _ => {}
+        }
+    }
+    lower
+}
+
 fn parse_vlan_upper_link(msg: &LinkMessage) -> Option<VlanUpperLink> {
     let ifindex = msg.header.index;
+    let lower_ifindex = local_lower_ifindex(msg)?;
     let name = link_kind_and_name(msg).1?;
-    let mut lower_ifindex = None;
     let mut vlan = None;
 
     for attr in &msg.attributes {
-        match attr {
-            LinkAttribute::Link(idx) => lower_ifindex = Some(*idx),
-            LinkAttribute::LinkInfo(infos) => {
-                for info in infos {
-                    if let LinkInfo::Data(InfoData::Vlan(items)) = info {
-                        for item in items {
-                            if let InfoVlan::Id(id) = item {
-                                vlan = Some(*id);
-                            }
+        if let LinkAttribute::LinkInfo(infos) = attr {
+            for info in infos {
+                if let LinkInfo::Data(InfoData::Vlan(items)) = info {
+                    for item in items {
+                        if let InfoVlan::Id(id) = item {
+                            vlan = Some(*id);
                         }
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -1502,7 +1531,7 @@ fn parse_vlan_upper_link(msg: &LinkMessage) -> Option<VlanUpperLink> {
         name,
         altnames: extract_altnames(msg),
         up: msg.header.flags.contains(LinkFlags::Up),
-        lower_ifindex: lower_ifindex?,
+        lower_ifindex,
         vlan: vlan?,
     })
 }
@@ -1814,6 +1843,10 @@ mod tests {
         assert!(upper.up);
         assert_eq!(upper.lower_ifindex, 10);
         assert_eq!(upper.vlan, 20);
+
+        // If the upper was moved here, 10 identifies a device elsewhere.
+        msg.attributes.push(LinkAttribute::LinkNetNsId(1));
+        assert!(parse_vlan_upper_link(&msg).is_none());
     }
 
     #[test]

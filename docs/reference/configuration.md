@@ -6572,8 +6572,11 @@ rustbgpd-stamped fixed-VNI VXLAN or L3VXLAN that has drifted into a
 collect-metadata or vnifilter mode — modes the fixed-VNI lifecycles never
 create — is preserved (`owned-unsafe`), not reaped.
 A bridge stays `orphaned` while a configured VXLAN or VLAN upper needs it,
-or while any port or VLAN upper remains attached. `rbgp evpn managed-netdevs`
-names a blocking device. Once it is clear, a later pass can reap the bridge.
+or while any port or local upper (such as a VLAN or macvlan) remains attached.
+`rbgp evpn managed-netdevs` names a blocking device. The daemon cannot see
+an upper moved to another network namespace. A VRF stays `orphaned` while
+any slave remains attached. A later pass can remove the bridge or VRF once
+the last dependent is gone.
 If a non-bridge or non-VRF link blocks a child device's creation, removing
 or replacing that link allows another attempt without restarting the daemon.
 

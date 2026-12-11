@@ -7196,7 +7196,14 @@ fn compute_managed_netdev_orphan_reap_ops(
         let Some(ownership_stamp) = safe_orphan_vrf_stamp_for_owner(link, owner_token) else {
             continue;
         };
-        if vrf_has_unremovable_vxlan_slave(snapshot, name, owner_token, &desired.l3vxlans) {
+        // Even a scheduled L3VXLAN removal can fail. Reap the VRF only
+        // once a later dump confirms every slave is gone.
+        if snapshot.master_slaves.contains_key(name)
+            || snapshot
+                .vxlans
+                .values()
+                .any(|link| link.master.as_deref() == Some(name))
+        {
             continue;
         }
         ops.push(DataplaneOp::RemoveManagedVrf {
@@ -7204,19 +7211,6 @@ fn compute_managed_netdev_orphan_reap_ops(
             ownership_stamp,
         });
     }
-}
-
-fn vrf_has_unremovable_vxlan_slave(
-    snapshot: &KernelSnapshot,
-    vrf_name: &str,
-    owner_token: &str,
-    desired_l3vxlan_names: &BTreeSet<String>,
-) -> bool {
-    snapshot.vxlans.iter().any(|(name, link)| {
-        link.master.as_deref() == Some(vrf_name)
-            && (desired_l3vxlan_names.contains(name)
-                || safe_orphan_l3vxlan_stamp_for_owner(link, owner_token).is_none())
-    })
 }
 
 fn desired_managed_bridge_status(
@@ -11499,17 +11493,19 @@ mod managed_netdev_tests {
         }));
         assert_eq!(
             compute_managed_netdev_ops(&table, &snapshot),
-            vec![
-                DataplaneOp::RemoveManagedL3Vxlan {
-                    name: "l3vxlan200".to_string(),
-                    ownership_stamp: "rustbgpd:l3vxlan:leaf-1:l3vxlan200".to_string(),
-                },
-                DataplaneOp::RemoveManagedVrf {
-                    name: "vrf200".to_string(),
-                    ownership_stamp: "rustbgpd:vrf:leaf-1:vrf200".to_string(),
-                },
-            ],
-            "L3VXLAN orphans must be reaped before their VRF"
+            vec![DataplaneOp::RemoveManagedL3Vxlan {
+                name: "l3vxlan200".to_string(),
+                ownership_stamp: "rustbgpd:l3vxlan:leaf-1:l3vxlan200".to_string(),
+            }],
+            "an L3VXLAN removal plan is not proof of detachment"
+        );
+        snapshot.vxlans.clear();
+        assert_eq!(
+            compute_managed_netdev_ops(&table, &snapshot),
+            vec![DataplaneOp::RemoveManagedVrf {
+                name: "vrf200".to_string(),
+                ownership_stamp: "rustbgpd:vrf:leaf-1:vrf200".to_string(),
+            }]
         );
     }
 
