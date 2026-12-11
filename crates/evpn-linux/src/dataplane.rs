@@ -35,7 +35,7 @@ use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservat
 use tokio::sync::mpsc;
 
 use crate::error::DataplaneError;
-use crate::snapshot::{InstanceProbes, KernelSnapshot};
+use crate::snapshot::{InstanceProbes, KernelFdbEntry, KernelSnapshot};
 
 /// Single dataplane operation the actor asks the implementation to
 /// apply.
@@ -558,6 +558,86 @@ pub enum DataplaneOp {
     },
 }
 
+/// One SELF-leg action chosen by [`plan_self_leg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfLegAction {
+    /// The post-condition already holds; no kernel write.
+    Done,
+    /// Create the missing SELF leg at this destination.
+    Create(IpAddr),
+    /// Replace the repaired SELF leg with this destination.
+    Replace(IpAddr),
+    /// Remove the repaired SELF leg carrying this destination.
+    Delete(IpAddr),
+}
+
+/// Shared guard for [`Dataplane::apply_remote_self`].
+///
+/// `observed` is the merged row at `(vni, vlan, mac)` from a fresh
+/// dump. A master-only row may be repaired only with `NTF_MASTER` and
+/// ownership-compatible evidence (`extern_learn`, no foreign stamp); a
+/// self leg may be retargeted or withdrawn only at the exact `expected`
+/// destination and with the repair-only shape. Everything else fails
+/// closed: a foreign row, an FDB-NHG self row, or a pair-managed self
+/// leg is not this path's to change.
+pub(crate) fn plan_self_leg(
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    observed: Option<&KernelFdbEntry>,
+    expected: Option<IpAddr>,
+    desired: Option<IpAddr>,
+) -> Result<SelfLegAction, DataplaneError> {
+    if expected.is_none() && desired.is_none() {
+        return Err(DataplaneError::InvalidArgument(format!(
+            "self-only FDB maintenance for {mac} in VNI {vni} needs an expected \
+             or a desired destination"
+        )));
+    }
+    let conflict = || DataplaneError::LocalMacConflict { vni, mac };
+    let Some(observed) = observed else {
+        return if desired.is_some() {
+            // The pair vanished: the normal diff installs it, not this path.
+            Err(DataplaneError::Other(format!(
+                "VXLAN self leg for {mac} in VNI {vni}: no bridge-master row; \
+                 retrying after the next dump"
+            )))
+        } else {
+            // Withdrawal is idempotent once the row is gone.
+            Ok(SelfLegAction::Done)
+        };
+    };
+    match (expected, desired) {
+        (None, None) => unreachable!("rejected before the observation"),
+        (None, Some(dst)) => match observed.dst {
+            Some(_) => Err(conflict()),
+            None if observed.nh_id.is_some()
+                || !observed.flags.master
+                || !observed.is_extern_learned() =>
+            {
+                Err(conflict())
+            }
+            None => Ok(SelfLegAction::Create(dst)),
+        },
+        (Some(expected), Some(dst)) => {
+            if observed.dst != Some(expected) || !observed.is_repaired_self() {
+                return Err(conflict());
+            }
+            Ok(if expected == dst {
+                SelfLegAction::Done
+            } else {
+                SelfLegAction::Replace(dst)
+            })
+        }
+        (Some(expected), None) => match observed.dst {
+            Some(found) if found == expected && observed.is_repaired_self() => {
+                Ok(SelfLegAction::Delete(expected))
+            }
+            Some(_) => Err(conflict()),
+            None => Ok(SelfLegAction::Done),
+        },
+    }
+}
+
 /// Kernel-side notifications the actor consumes through
 /// [`Dataplane::next_event`]. Phase 2 only emits a small subset; Phase 4
 /// extends with the full `RTNLGRP_LINK` / `RTNLGRP_NEIGH` event set.
@@ -674,6 +754,31 @@ pub trait Dataplane: Send {
     fn apply(
         &mut self,
         op: &DataplaneOp,
+    ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
+
+    /// Repair, retarget, or withdraw the VXLAN `NTF_SELF` leg of one
+    /// remote-MAC pair without writing, adopting, stamping, or deleting
+    /// the bridge-master leg.
+    ///
+    /// `expected` is the destination the caller last installed on the
+    /// self leg, `desired` the one it must have afterwards:
+    /// `(None, Some)` repairs a missing self leg over a master-only
+    /// row, `(Some, Some)` retargets it, and `(Some, None)` withdraws
+    /// exactly that leg. `(None, None)` is
+    /// [`DataplaneError::InvalidArgument`].
+    ///
+    /// Implementations program the leg as `NTF_SELF | NTF_EXT_LEARNED`
+    /// with `NUD_NOARP` and without `NUD_PERMANENT`, so later dumps keep
+    /// it distinguishable from a full-pair write (see
+    /// [`crate::snapshot::KernelFdbEntry::is_repaired_self`]).
+    /// `plan_self_leg` carries the guard both implementations use.
+    fn apply_remote_self(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        expected: Option<IpAddr>,
+        desired: Option<IpAddr>,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
 
     /// Wait for the next kernel event, or shutdown signal. Returning

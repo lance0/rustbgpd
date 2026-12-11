@@ -234,6 +234,40 @@ fn bounded_apply_error(error: &str) -> String {
     error[..end].chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Combined snapshot row that keeps only unproven `extern_learn`
+/// bridge-master legs: no VXLAN SELF destination, no nexthop ID, and
+/// no positive ownership stamp on either leg. Mainline kernels never
+/// round-trip `NDA_PROTOCOL` for FDB rows, so a master-only row after
+/// our SELF leg disappears matches this shape exactly. Only a tracked
+/// key may use it to repair the SELF leg; the masters themselves are
+/// never written, adopted, stamped or deleted.
+fn unproven_master_only(entry: &crate::snapshot::KernelFdbEntry) -> bool {
+    entry.flags.master
+        && !entry.flags.self_flag
+        && entry.is_extern_learned()
+        && !entry.is_owned_remote()
+        && entry.dst.is_none()
+        && entry.nh_id.is_none()
+        && !entry.is_repaired_self()
+}
+
+/// `(VNI, MAC)` key set used by the scoped tracked-SELF ledger.
+type FdbKeySet = BTreeSet<(EvpnInstanceId, MacAddress)>;
+
+/// `(VNI, MAC)` targeted by a remote-FDB plan op, if the op programs one.
+/// Used to suppress pair planning for a key whose self-only receipt was
+/// relinquished this pass.
+fn remote_fdb_key(op: &DataplaneOp) -> Option<(EvpnInstanceId, MacAddress)> {
+    match op {
+        DataplaneOp::AddRemoteFdb { vni, mac, .. }
+        | DataplaneOp::UpdateRemoteFdb { vni, mac, .. }
+        | DataplaneOp::RemoveRemoteFdb { vni, mac, .. }
+        | DataplaneOp::InstallFdbNhg { vni, mac, .. }
+        | DataplaneOp::RemoveFdbNhg { vni, mac, .. } => Some((*vni, *mac)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod current_failure_tests {
     use super::{
@@ -674,6 +708,17 @@ struct ActorState {
     /// the diff (claim lands in `owned`, key drops out of this set)
     /// or the reap deadline passes and they're removed.
     adopted_fdb: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Tracked scalar MACs whose VXLAN SELF leg was repaired on behalf
+    /// of unproven `extern_learn` bridge-master legs. This is the one
+    /// owner of repaired-self provenance: the kernel rows are written
+    /// with `NUD_NOARP` only (no `NUD_PERMANENT`), so the snapshot vetoes
+    /// them from combined ownership, adoption and reaping. The set only
+    /// decides which tracked keys this actor may repair, update or
+    /// withdraw through [`Dataplane::apply_remote_self`]; ordinary owned
+    /// keys carry no extra per-row state. It is always a subset of the
+    /// [`OwnedSet`]'s single-dst receipts — a marker without a receipt
+    /// is removed, never left as a tombstone.
+    repaired_self: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// When adopted-but-unclaimed single-dst rows become reapable.
     /// `None` until the one-shot sweep runs; `Some` doubles as the
     /// "swept" latch and is never reset within a process lifetime —
@@ -819,6 +864,7 @@ impl ActorState {
             adopted_unreferenced: BTreeMap::new(),
             adoption_done: false,
             adopted_fdb: BTreeSet::new(),
+            repaired_self: BTreeSet::new(),
             fdb_adoption_reap_after: None,
             adopted_l3_routes: BTreeMap::new(),
             adopted_l3_neighbors: BTreeMap::new(),
@@ -1297,6 +1343,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
+        // Scoped tracked-SELF repair runs before the normal failing
+        // pass: a tracked scalar MAC whose VXLAN SELF leg vanished
+        // leaves only unproven `extern_learn` masters behind, which the
+        // full-pair path must not rewrite. The guarded SELF-only write
+        // restores/updates/withdraws just our leg. The returned keys
+        // are excluded from later foreign-takeover counting, and a
+        // receipt relinquished here keeps its key out of pair planning
+        // so a replacement is never promoted.
+        let (scoped_self, suppressed_self) = self
+            .reconcile_tracked_self_legs(
+                intent.remote_macs.as_ref(),
+                intent.instances.as_ref(),
+                &snapshot,
+                &probes,
+            )
+            .await;
+
         // LAN-283 rule 2 (relinquish on foreign replacement): a key
         // we own whose live kernel row is no longer extern_learned
         // was replaced by another writer. Stop claiming it BEFORE the
@@ -1304,7 +1367,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // row, and the install pass must not "repair" ours back over
         // it (the diff's own foreign gates then fail closed for the
         // key while the foreign row persists).
-        self.relinquish_foreign_l2(&snapshot);
+        self.relinquish_foreign_l2(&snapshot, &scoped_self);
 
         // A locally learned takeover relinquishes peer-sync ownership before
         // any withdrawal can target it. Adopted rows share the startup grace.
@@ -1388,6 +1451,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &self.state.groups,
             intent.instances.as_ref(),
         );
+        // A tracked MAC whose unproven masters sit under a repaired (or
+        // yet-to-be-repaired) SELF leg is not a foreign takeover: the
+        // scoped pass above owns that state. Keep it out of the
+        // fail-closed counter/warn transition so the operator only sees
+        // real foreign replacements. A relinquished receipt also
+        // suppresses pair planning for its key: a replacement must not
+        // be promoted back to full-pair ownership.
+        plan.foreign_blocked_keys
+            .retain(|(vni, mac)| !scoped_self.contains(&(*vni, *mac)));
+        plan.ops
+            .retain(|op| remote_fdb_key(op).is_none_or(|key| !suppressed_self.contains(&key)));
         self.prune_stale_fdb_permanent_failures(intent.remote_macs.as_ref());
 
         // LAN-283 rule 1 observability: warn once per key entering
@@ -3750,6 +3824,254 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Scoped VXLAN SELF-leg reconciliation for tracked scalar MACs.
+    ///
+    /// A full-pair write installs both the VXLAN SELF (encapsulation)
+    /// leg and the bridge-master leg. If the SELF leg disappears, the
+    /// surviving masters carry only `extern_learn` — mainline kernels
+    /// do not round-trip `NDA_PROTOCOL` — so the pair no longer proves
+    /// ownership and normal planning fails closed; rewriting the pair
+    /// would claim those masters. This pass maintains only our SELF leg
+    /// through [`Dataplane::apply_remote_self`] and records a self-only
+    /// receipt in [`ActorState::repaired_self`]. A receipt is always
+    /// backed by an [`OwnedEntry`]; the marker is never a tombstone.
+    ///
+    /// For updates and withdrawals, `expected` is always the destination
+    /// this actor recorded (the missing-SELF create passes `None` per
+    /// the trait contract), so a repair-shaped replacement is not ours:
+    /// the receipt is relinquished instead of being promoted back to
+    /// full-pair ownership. A missing whole row is left to normal
+    /// planning, which installs a full pair on the now-unoccupied slot.
+    ///
+    /// Returns the keys this pass took responsibility for and the keys
+    /// whose plan must be suppressed because their receipt was
+    /// relinquished.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one receipt ledger keeps repair, withdrawal and retirement policy together"
+    )]
+    async fn reconcile_tracked_self_legs(
+        &mut self,
+        desired: &RemoteMacTable,
+        instances: &EvpnInstanceTable,
+        snapshot: &KernelSnapshot,
+        probes: &InstanceProbes,
+    ) -> (FdbKeySet, FdbKeySet) {
+        enum OnOk {
+            Own(IpAddr),
+            KeepReceipt,
+            DropReceipt,
+        }
+        enum Step {
+            Apply {
+                key: (EvpnInstanceId, Option<u16>, MacAddress),
+                expected: Option<IpAddr>,
+                want: Option<IpAddr>,
+                on_ok: OnOk,
+            },
+            Retire {
+                key: (EvpnInstanceId, Option<u16>, MacAddress),
+                count: bool,
+            },
+        }
+
+        let mut scoped = BTreeSet::new();
+        let mut steps = Vec::new();
+        for (&(vni, mac), owned) in self.state.owned.iter() {
+            let OwnedEntryKind::SingleDst {
+                dst: receipt_dst, ..
+            } = owned.kind
+            else {
+                continue;
+            };
+            let key = (vni, owned.vlan, mac);
+            let self_only = self.state.repaired_self.contains(&key);
+            let row = snapshot.find_fdb_in_vlan(vni, mac, owned.vlan);
+            let repair_shape = row.is_some_and(crate::snapshot::KernelFdbEntry::is_repaired_self);
+            let live_repair = repair_shape && row.and_then(|row| row.dst) == Some(receipt_dst);
+            let master_only = row.is_some_and(unproven_master_only);
+            if !self_only && !repair_shape && !master_only {
+                continue;
+            }
+            // This pass owns the key's foreign classification: the
+            // unproven masters under a tracked receipt are not a
+            // takeover.
+            scoped.insert((vni, mac));
+
+            let desired_vlan = instances
+                .get(vni)
+                .and_then(|instance| instance.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16));
+            let want = (desired_vlan == owned.vlan)
+                .then_some(desired.get(vni, mac))
+                .flatten()
+                .filter(|entry| crate::diff::desired_programs_single_dst(entry, instances.get(vni)))
+                .map(|entry| entry.remote_vtep_ip);
+            let ready = probes.is_ready(vni);
+            let apply = |expected, want, on_ok| Step::Apply {
+                key,
+                expected,
+                want,
+                on_ok,
+            };
+            let retire = |count| Step::Retire { key, count };
+
+            if !self_only {
+                if repair_shape {
+                    // A repair-shaped SELF is never a full-pair receipt.
+                    steps.push(retire(true));
+                } else if master_only {
+                    match want.filter(|_| ready) {
+                        Some(target) => steps.push(apply(None, Some(target), OnOk::Own(target))),
+                        // Still desired but not ready: keep the receipt
+                        // for the ready pass's initial repair.
+                        None if want.is_some() => {}
+                        // Withdrawal or shape/VLAN change: our SELF leg
+                        // is already gone, so only the receipt retires.
+                        None => steps.push(retire(false)),
+                    }
+                }
+                continue;
+            }
+
+            match (ready.then_some(want).flatten(), row.is_none()) {
+                (Some(target), false) if master_only => {
+                    steps.push(apply(None, Some(target), OnOk::Own(target)));
+                }
+                (Some(target), false) if live_repair => {
+                    if receipt_dst != target {
+                        steps.push(apply(Some(receipt_dst), Some(target), OnOk::Own(target)));
+                    }
+                }
+                // The whole row vanished: normal planning installs a
+                // full pair on the unoccupied slot.
+                (_, true) => steps.push(retire(false)),
+                (None, false) if live_repair || master_only => {
+                    let on_ok = if want.is_some() {
+                        OnOk::KeepReceipt
+                    } else {
+                        OnOk::DropReceipt
+                    };
+                    steps.push(apply(Some(receipt_dst), None, on_ok));
+                }
+                // Mismatched repair-shaped, foreign, or full-pair
+                // replacement: not ours, and never promoted.
+                (_, false) => steps.push(retire(true)),
+            }
+        }
+
+        let mut suppressed = BTreeSet::new();
+        for step in steps {
+            match step {
+                Step::Retire { key, count } => {
+                    let (vni, vlan, mac) = key;
+                    self.state.owned.record_withdrawn(vni, mac);
+                    self.state.repaired_self.remove(&key);
+                    self.state.retry.record_success((vni, mac));
+                    if count {
+                        suppressed.insert((vni, mac));
+                        self.state.foreign_since_report.owned_relinquished += 1;
+                        tracing::warn!(
+                            ?vni,
+                            %mac,
+                            ?vlan,
+                            "tracked VXLAN SELF receipt was replaced by state this writer \
+                             does not own; relinquishing (row preserved)"
+                        );
+                    }
+                }
+                Step::Apply {
+                    key,
+                    expected,
+                    want,
+                    on_ok,
+                } => {
+                    let (vni, vlan, mac) = key;
+                    if self
+                        .state
+                        .retry
+                        .next_due_for((vni, mac))
+                        .is_some_and(|due| due > self.state.now_ms())
+                    {
+                        continue;
+                    }
+                    match self
+                        .dataplane
+                        .apply_remote_self(vni, mac, vlan, expected, want)
+                        .await
+                    {
+                        Ok(()) => {
+                            match on_ok {
+                                OnOk::Own(dst) => {
+                                    let seq = desired
+                                        .get(vni, mac)
+                                        .and_then(|entry| entry.mobility_sequence);
+                                    self.state.owned.record_applied(
+                                        vni,
+                                        mac,
+                                        OwnedEntry::single_dst_in_vlan(dst, seq, vlan),
+                                    );
+                                    self.state.repaired_self.insert((vni, vlan, mac));
+                                }
+                                OnOk::KeepReceipt => {
+                                    self.state.repaired_self.insert((vni, vlan, mac));
+                                }
+                                OnOk::DropReceipt => {
+                                    self.state.owned.record_withdrawn(vni, mac);
+                                    self.state.repaired_self.remove(&(vni, vlan, mac));
+                                }
+                            }
+                            self.state.retry.record_success((vni, mac));
+                        }
+                        Err(error) => match (error.class(), want.is_none()) {
+                            (FailureClass::Transient, _) | (FailureClass::Conflict, true) => {
+                                let now = self.state.now_ms();
+                                self.state.retry.record_failure((vni, mac), now);
+                                tracing::debug!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    "tracked VXLAN SELF leg write deferred for re-plan"
+                                );
+                            }
+                            (FailureClass::Conflict, false) => {
+                                // A replacement appeared between the
+                                // snapshot and the guarded write.
+                                self.state.owned.record_withdrawn(vni, mac);
+                                self.state.repaired_self.remove(&(vni, vlan, mac));
+                                self.state.retry.record_success((vni, mac));
+                                suppressed.insert((vni, mac));
+                                self.state.foreign_since_report.owned_relinquished += 1;
+                                tracing::warn!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    "tracked VXLAN SELF receipt was replaced before the \
+                                     guarded write; relinquishing (row preserved)"
+                                );
+                            }
+                            (FailureClass::Permanent, _) => {
+                                self.state.owned.record_withdrawn(vni, mac);
+                                self.state.repaired_self.remove(&(vni, vlan, mac));
+                                self.state.retry.record_success((vni, mac));
+                                tracing::warn!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    "tracked VXLAN SELF leg cannot be programmed in this \
+                                     kernel shape; leaving the kernel row untouched"
+                                );
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        (scoped, suppressed)
+    }
+
     /// LAN-283 rule 2 for the L2 FDB surface: drop every owned
     /// `(VNI, MAC)` whose live snapshot row exists but is not ours
     /// (`extern_learn` missing, or a foreign `NDA_PROTOCOL` stamp) —
@@ -3758,7 +4080,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// tagged kernel nexthop objects (still ours) are GC'd when this
     /// MAC was the last referrer. A missing row is NOT a takeover
     /// (interface flap self-heals through the normal diff).
-    fn relinquish_foreign_l2(&mut self, snapshot: &KernelSnapshot) {
+    fn relinquish_foreign_l2(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        scoped_self: &BTreeSet<(EvpnInstanceId, MacAddress)>,
+    ) {
         let flood_takeovers: Vec<(EvpnInstanceId, IpAddr)> = self
             .state
             .owned
@@ -3782,14 +4108,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .iter()
             .filter(|entry| {
                 let (&(vni, mac), owned) = *entry;
-                snapshot
-                    .find_fdb_in_vlan(vni, mac, owned.vlan)
-                    .is_some_and(|k| !k.is_owned_remote())
+                !scoped_self.contains(&(vni, mac))
+                    && snapshot
+                        .find_fdb_in_vlan(vni, mac, owned.vlan)
+                        .is_some_and(|k| !k.is_owned_remote())
             })
             .map(|(&(vni, mac), owned)| (vni, mac, owned.vlan, owned.kind.clone()))
             .collect();
         for (vni, mac, vlan, kind) in takeovers {
             self.state.owned.record_withdrawn(vni, mac);
+            self.state.repaired_self.remove(&(vni, vlan, mac));
             self.state.retry.record_success((vni, mac));
             if let OwnedEntryKind::FdbNhg { group_key } = kind {
                 release_fdb_nhg_group_refs(&mut self.state, vni, mac, group_key);
@@ -4229,6 +4557,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    fn record_full_fdb(&mut self, vni: EvpnInstanceId, mac: MacAddress, entry: OwnedEntry) {
+        self.state.repaired_self.remove(&(vni, entry.vlan, mac));
+        self.state.owned.record_applied(vni, mac, entry);
+        self.state.retry.record_success((vni, mac));
+    }
+
     /// On successful apply, mirror state into `owned` so the next
     /// diff pass treats the entry as ours and the next failure
     /// schedule resets.
@@ -4262,17 +4596,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 dst,
             } => {
                 let seq = desired.get(*vni, *mac).and_then(|e| e.mobility_sequence);
-                self.state.owned.record_applied(
-                    *vni,
-                    *mac,
-                    OwnedEntry::single_dst_in_vlan(*dst, seq, *vlan),
-                );
-                self.state.retry.record_success((*vni, *mac));
+                self.record_full_fdb(*vni, *mac, OwnedEntry::single_dst_in_vlan(*dst, seq, *vlan));
             }
             DataplaneOp::RemoveRemoteFdb { vni, mac, vlan }
             | DataplaneOp::RemoveFdbNhg { vni, mac, vlan, .. } => {
                 self.state.adopted_fdb.remove(&(*vni, *vlan, *mac));
                 self.state.owned.record_withdrawn(*vni, *mac);
+                self.state.repaired_self.remove(&(*vni, *vlan, *mac));
                 self.state.retry.record_success((*vni, *mac));
             }
             DataplaneOp::AddFloodFdb { vni, dst } => {
@@ -4304,13 +4634,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 group_key,
                 ..
             } => {
-                // Record FDB-row ownership via the new group-aware kind.
-                self.state.owned.record_applied(
-                    *vni,
-                    *mac,
-                    OwnedEntry::fdb_nhg_in_vlan(*group_key, *vlan),
-                );
-                self.state.retry.record_success((*vni, *mac));
+                self.record_full_fdb(*vni, *mac, OwnedEntry::fdb_nhg_in_vlan(*group_key, *vlan));
             }
             // Gate 9 slice 6c L3 ops have their own owned-set and retry
             // tracking inside the L3 diff loop, handled by
@@ -4851,6 +5175,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if self.state.owned.is_empty()
             && self.state.owned.peer_sync.is_empty()
             && self.state.owned.iter_flood().next().is_none()
+            && self.state.repaired_self.is_empty()
             && bum_restore_ops.is_empty()
             && ac_gate_restore_ops.is_empty()
             && l3_drain_plan.ops.is_empty()
@@ -5020,16 +5345,60 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // `RemoveRemoteFdb` for FdbNhg-owned MACs — which
             // `Dataplane::apply` rejects with `InvalidArgument` and
             // the kernel group/members stay orphaned across restart.
+            //
+            // Repaired-SELF receipts are drained through the guarded
+            // SELF-only path only: the unproven masters under them
+            // must survive shutdown exactly as observed. The expected
+            // destination is the one this writer recorded, so a
+            // mismatched replacement is left untouched.
+            let repaired_drain: Vec<(EvpnInstanceId, MacAddress, Option<u16>, IpAddr)> =
+                if drain_snapshot.is_some() {
+                    self.state
+                        .repaired_self
+                        .iter()
+                        .filter_map(|&(vni, vlan, mac)| {
+                            match self.state.owned.get(vni, mac).map(|entry| &entry.kind) {
+                                Some(OwnedEntryKind::SingleDst { dst, .. }) => {
+                                    Some((vni, mac, vlan, *dst))
+                                }
+                                Some(OwnedEntryKind::FdbNhg { .. }) | None => None,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let owned_drain: Vec<(EvpnInstanceId, MacAddress, Option<u16>, OwnedEntryKind)> =
                 if drain_snapshot.is_some() {
                     self.state
                         .owned
                         .iter()
+                        .filter(|entry| {
+                            let (&(vni, mac), owned) = *entry;
+                            !self.state.repaired_self.contains(&(vni, owned.vlan, mac))
+                        })
                         .map(|(&(vni, mac), entry)| (vni, mac, entry.vlan, entry.kind.clone()))
                         .collect()
                 } else {
                     Vec::new()
                 };
+            for (vni, mac, vlan, expected) in repaired_drain {
+                if let Err(e) = self
+                    .dataplane
+                    .apply_remote_self(vni, mac, vlan, Some(expected), None)
+                    .await
+                {
+                    tracing::debug!(
+                        error = %e,
+                        ?vni,
+                        %mac,
+                        ?vlan,
+                        "repaired SELF drain failed; leaving kernel row for the next startup"
+                    );
+                }
+                self.state.owned.record_withdrawn(vni, mac);
+                self.state.repaired_self.remove(&(vni, vlan, mac));
+            }
             for (vni, mac, vlan, kind) in owned_drain {
                 if drain_snapshot.as_ref().is_some_and(|snap| {
                     snap.find_fdb_in_vlan(vni, mac, vlan)

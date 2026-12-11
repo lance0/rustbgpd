@@ -48,7 +48,7 @@ use rtnetlink::Handle;
 use rustbgpd_evpn::ip_vrf::{
     IpVrfNotReady, IpVrfRouteDump, IpVrfStatus, IpVrfTable, probe as probe_ip_vrf,
 };
-use rustbgpd_evpn::{EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
+use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
@@ -703,6 +703,18 @@ impl Dataplane for LinuxDataplane {
             out.insert(vrf.id, probe_ip_vrf(vrf, &snap));
         }
         out
+    }
+
+    async fn apply_remote_self(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        expected: Option<IpAddr>,
+        desired: Option<IpAddr>,
+    ) -> Result<(), DataplaneError> {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        fdb::apply_remote_self(&self.handle, &cache, vni, mac, vlan, expected, desired).await
     }
 
     async fn apply(&mut self, op: &DataplaneOp) -> Result<(), DataplaneError> {

@@ -183,11 +183,15 @@ route with the lowest RD.
    bridge fdb show br br100 | grep -i 02:aa:bb:cc:dd:01
    ```
 
-   A working programmed remote MAC has a VXLAN self row with `dst
-   <remote-vtep>` and a bridge-master row with `extern_learn`.
-   If only the master row remains, `extern_learn` does not identify its
-   writer. Unless the kernel also reports the BGP protocol stamp, rustbgpd
-   leaves the row alone. Check other controllers before removing it.
+   A programmed remote MAC has a VXLAN self row with `dst <remote-vtep>`
+   or `nhid <group-id>` and a marked bridge-master row. On a VLAN-unaware
+   bridge, Linux also reports a marked master copy for each VLAN on the
+   VXLAN port (often `vlan 1`). Withdrawal removes those copies with the
+   complete native pair. If only a master remains, `extern_learn` does
+   not identify its writer. Unless Linux reports the BGP protocol stamp,
+   rustbgpd leaves that master alone. For a still-desired single-VTEP MAC
+   it was already tracking, rustbgpd restores only the missing self row.
+   Withdrawing that MAC removes the restored self row, not the masters.
 
 ## IMET missing or not withdrawn
 

@@ -719,6 +719,21 @@ fn desired_vlan(instances: &EvpnInstanceTable, vni: EvpnInstanceId) -> Option<u1
         .and_then(|inst| inst.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16))
 }
 
+/// `true` when the normal diff programs this desired entry through the
+/// single-dst path rather than an FDB nexthop group. Mirrors the
+/// dispatch in [`compute_diff`] for the shape gates the scoped tracked
+/// SELF-leg pass needs; same-key conflicting group intents still take
+/// the single-dst arm in the diff without being modelled here.
+#[must_use]
+pub(crate) fn desired_programs_single_dst(
+    entry: &RemoteMacEntry,
+    instance: Option<&rustbgpd_evpn::EvpnInstance>,
+) -> bool {
+    entry.alias_group_key.is_none()
+        || instance.is_none_or(|instance| !instance.apply_aliasing_ecmp)
+        || !all_same_family(entry)
+}
+
 /// Pass 1 / IPv6-fallback emission — emit `AddRemoteFdb` /
 /// `UpdateRemoteFdb` for a single-dst entry.
 #[expect(
