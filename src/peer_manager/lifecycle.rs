@@ -1128,12 +1128,35 @@ impl PeerManager {
             })
     }
 
+    /// The interface-only branch of
+    /// [`Self::runtime_create_peer_classified`]: refuse a create whose group
+    /// would enable a derived RFC 4456 RR mode.
+    fn refuse_interface_only_derived_rr_enable(
+        &self,
+        spec: &PresenceAwareNeighborCreate,
+    ) -> Result<(), PeerLifecycleError> {
+        let mut next_config = self.current_config.clone();
+        apply_config_event(
+            &mut next_config,
+            &ConfigEvent::PresenceAwareNeighborAdded {
+                spec: Box::new(spec.clone()),
+                ack: None,
+            },
+        )
+        .map_err(|error| PeerLifecycleError::Invalid(error.to_string()))?;
+        match self.refuse_derived_rr_enable(&next_config) {
+            Some(message) => Err(PeerLifecycleError::RestartRequired(message)),
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn runtime_create_peer_classified(
         &mut self,
         spec: Box<PresenceAwareNeighborCreate>,
         mut failure_effect: Option<&mut RuntimeCreatePeerFailureEffect>,
     ) -> Result<(), PeerLifecycleError> {
         let Some(address) = spec.address else {
+            self.refuse_interface_only_derived_rr_enable(&spec)?;
             return self.add_interface_only_neighbor(spec);
         };
         let peer = PeerKey::new(address, spec.interface.clone());
@@ -1160,6 +1183,12 @@ impl PeerManager {
             &ConfigEvent::PresenceAwareNeighborAdded { spec, ack: None },
         )
         .map_err(|error| PeerLifecycleError::Invalid(error.to_string()))?;
+        // RFC 4456: the RIB's reflection mode (and CLUSTER_LIST stamping) is
+        // fixed at startup. An edit that would enable a derived RR mode cannot
+        // start reflecting, so it needs a restart.
+        if let Some(message) = self.refuse_derived_rr_enable(&next_config) {
+            return Err(PeerLifecycleError::RestartRequired(message));
+        }
         let neighbor = next_config
             .neighbors
             .iter()
@@ -1387,8 +1416,13 @@ impl PeerManager {
                 let resolved = next_config
                     .resolve_neighbor(neighbor)
                     .map_err(|e| PeerLifecycleError::Invalid(e.to_string()))?;
+                // The RIB fixes the reflection mode at startup; a config's
+                // derived id must not start a new session reflecting on one
+                // half. The manager's running value is the session's.
+                let mut transport = resolved.transport_config;
+                transport.cluster_id = self.cluster_id;
                 (
-                    resolved.transport_config,
+                    transport,
                     resolved.label,
                     resolved.peer_group,
                     resolved.import_policy,

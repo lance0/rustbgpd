@@ -497,6 +497,7 @@ impl ConfigTransactionController {
         snapshot: Arc<AcceptedConfigSnapshot>,
         expected_runtime_snapshot_token: Option<String>,
         read_coordinator: Option<rustbgpd_api::server::RuntimeConfigCoordinator>,
+        restore: bool,
     ) -> Result<PlannedTransactionConfig, ConfigTransactionApplyError> {
         let (barrier_tx, barrier_rx) = oneshot::channel();
         self.deps
@@ -524,6 +525,7 @@ impl ConfigTransactionController {
             snapshot,
             expected_runtime_snapshot_token,
             read_coordinator,
+            restore,
             reply: reply_tx,
         })
         .await
@@ -580,6 +582,7 @@ impl ConfigTransactionController {
                         snapshot.clone(),
                         Some(expected_runtime_snapshot_token),
                         read_coordinator,
+                        false,
                     )
                     .await?;
                 Ok((normalized_toml, plan))
@@ -2146,7 +2149,7 @@ impl ConfigTransactionController {
         };
         let prior = &pending.prior_snapshot;
         let plan = self
-            .plan_preloaded_snapshot(Arc::clone(prior), None, None)
+            .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
             .await?;
         let peer_mgr_internal_tx = self.peer_mgr_internal_tx.as_ref().ok_or_else(|| {
             ConfigTransactionApplyError::Unavailable(

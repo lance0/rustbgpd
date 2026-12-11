@@ -432,6 +432,10 @@ fn bind_time_projection(resolved: ResolvedNeighbor) -> BindTimeProjection {
     // `[[fib_tables]]`) follows a reload without a rebind, as
     // `compute_effective_neighbor_impact` treats it.
     transport_config.local_forwarding_state = None;
+    // The cluster id is the startup-fixed reflection mode, not a bind-time
+    // setting; keep it out of the comparison so an RR-mode edit cannot rebind
+    // an interface-only neighbor.
+    transport_config.cluster_id = None;
     // `[policy.explain]` and `[policy.reject_retention]` apply to sessions
     // created after the reload and leave live ones untouched, as for a
     // static neighbor; a rebind for another reason takes them.

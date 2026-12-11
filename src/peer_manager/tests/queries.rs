@@ -684,6 +684,7 @@ log_format = "json"
                     snapshot: crate::config::AcceptedConfigSnapshot::from_config_for_test(config),
                     expected_runtime_snapshot_token: None,
                     read_coordinator: None,
+                    restore: false,
                     reply,
                 }
             } else {
@@ -780,6 +781,7 @@ log_format = "json"
             snapshot: snapshot.clone(),
             expected_runtime_snapshot_token: None,
             read_coordinator: Some(coordinator.clone()),
+            restore: false,
             reply,
         })
         .await
@@ -816,6 +818,7 @@ log_format = "json"
             snapshot: snapshot.clone(),
             expected_runtime_snapshot_token: None,
             read_coordinator: Some(coordinator.clone()),
+            restore: false,
             reply,
         })
         .await
@@ -842,6 +845,7 @@ log_format = "json"
             snapshot,
             expected_runtime_snapshot_token: None,
             read_coordinator: Some(coordinator),
+            restore: false,
             reply,
         })
         .await

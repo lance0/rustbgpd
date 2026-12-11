@@ -3386,10 +3386,14 @@ See the [Policy entries](#policy-entries) section below for field details.
 ### Route Reflector (RFC 4456)
 
 rustbgpd can act as a route reflector, relaxing the iBGP full-mesh requirement.
-An explicit `cluster_id`, or any valid static or dynamic iBGP client with
-`route_reflector_client = true`, enables route-reflector mode. Without an
-explicit cluster ID, rustbgpd uses `router_id`. iBGP-learned routes from clients
-are reflected to all iBGP peers, while routes from non-clients go to clients only.
+An explicit `cluster_id` enables route-reflector mode at boot. Without an
+explicit cluster ID, the first static or dynamic iBGP client with
+`route_reflector_client = true` derives the cluster id from `router_id`, but
+the RIB fixes its reflection mode at startup: a client added later by SIGHUP
+or gRPC does not start reflecting until rustbgpd restarts, and the SIGHUP
+reports `cluster_id (derived)` as restart-required until then. iBGP-learned
+routes from clients are reflected to all iBGP peers, while routes from
+non-clients go to clients only.
 
 ```toml
 [global]
