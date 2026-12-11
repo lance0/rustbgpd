@@ -736,11 +736,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test_name='manager::tests::first_group_build::authoritative_reload::grouped_limit_work::limited_moves_match_ordinary_one_client_work_in_both_directions'
+          test_name='manager::tests::first_group_build::authoritative_reload::grouped_limit_work::limited_route_work_cell_'
           # Keep test-profile assertions and optimize just the RIB for the large fixtures.
+          # The sixteen independent cells run on the runner's four slots.
           cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' \
-            "$test_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/limited-route-work.log"
-          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/limited-route-work.log"
+            "$test_name" -- --ignored --nocapture --test-threads 4 | tee "$RUNNER_TEMP/limited-route-work.log"
+          grep -Fq 'test result: ok. 16 passed; 0 failed;' "$RUNNER_TEMP/limited-route-work.log"
       - name: Check receipt classifier and soak analyzer tests
         run: |
           set -euo pipefail

@@ -63,7 +63,7 @@ MIN_ROOT_COMMANDS = {
 # job may lose its Cargo commands to the other.
 SCALE_ROUTE_WORK_COMMANDS = (
     "cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' "
-    '"$test_name" -- --ignored --exact --nocapture',
+    '"$test_name" -- --ignored --nocapture --test-threads 4',
 )
 SCALE_COMMANDS = (
     "cargo test --locked -p enhanced-route-refresh-receipt -p reloadstall -p rrharness -p rrtransport",

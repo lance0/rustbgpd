@@ -616,7 +616,8 @@ class ScaleSplitContractTests(unittest.TestCase):
     def test_semantic_mutations_fail_closed(self) -> None:
         cases = (
             ("  core:\n", "  renamed_core:\n"),
-            ('"$test_name" -- --ignored --exact --nocapture', '"$test_name" -- --exact --nocapture'),
+            ('"$test_name" -- --ignored --nocapture --test-threads 4', '"$test_name" -- --nocapture --test-threads 4'),
+            ('"$test_name" -- --ignored --nocapture --test-threads 4', '"$test_name" -- --ignored --exact --nocapture'),
             ("  core_tests:\n", "  renamed_core_tests:\n"),
             ("  bench_smoke:\n", "  renamed_bench_smoke:\n"),
             ("  scale_receipts:\n", "  renamed_scale:\n"),
@@ -698,7 +699,7 @@ class ScaleSplitContractTests(unittest.TestCase):
         route_work_step = text[start : text.index("      - name: ", start + 1)]
         route_work = (
             "cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' "
-            '"$test_name" -- --ignored --exact --nocapture'
+            '"$test_name" -- --ignored --nocapture --test-threads 4'
         )
         harness_step = "      - name: Check scale harnesses and receipt classifiers\n        run: |\n          set -euo pipefail\n"
         reloadstall_build = "          cargo build --locked -p reloadstall\n"
