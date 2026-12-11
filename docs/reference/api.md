@@ -3408,8 +3408,8 @@ category, type, peer, family, and prefix filters after compatibility validation.
 |----------|------------------------|
 | Route | `BGP_EVENT_TYPE_ROUTE_ADDED`, `BGP_EVENT_TYPE_ROUTE_WITHDRAWN`, `BGP_EVENT_TYPE_ROUTE_BEST_CHANGED`, `BGP_EVENT_TYPE_ROUTE_POLICY_FILTERED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 | Session | `BGP_EVENT_TYPE_SESSION_STATE_CHANGED`, `BGP_EVENT_TYPE_SESSION_ESTABLISHED`, `BGP_EVENT_TYPE_SESSION_LOST`, `BGP_EVENT_TYPE_PEER_ADDED`, `BGP_EVENT_TYPE_PEER_REMOVED`, `BGP_EVENT_TYPE_PEER_ENABLED`, `BGP_EVENT_TYPE_PEER_DISABLED`, `BGP_EVENT_TYPE_MAX_PREFIX_WARNING`, `BGP_EVENT_TYPE_NOTIFICATION_SENT`, `BGP_EVENT_TYPE_NOTIFICATION_RECEIVED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
-| Policy | `BGP_EVENT_TYPE_POLICY_CHANGED` (never `BGP_EVENT_TYPE_STREAM_LAGGED`) |
-| Dataplane | `BGP_EVENT_TYPE_DATAPLANE_STATUS_CHANGED`, `BGP_EVENT_TYPE_DATAPLANE_ROUTE_INSTALLED`, `BGP_EVENT_TYPE_DATAPLANE_ROUTE_WITHDRAWN`, `BGP_EVENT_TYPE_DATAPLANE_ROUTE_FAILED`, plus `BGP_EVENT_TYPE_STREAM_LAGGED` only for the per-route source (not the peerless summary source) |
+| Policy | `BGP_EVENT_TYPE_POLICY_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
+| Dataplane | `BGP_EVENT_TYPE_DATAPLANE_STATUS_CHANGED`, `BGP_EVENT_TYPE_DATAPLANE_ROUTE_INSTALLED`, `BGP_EVENT_TYPE_DATAPLANE_ROUTE_WITHDRAWN`, `BGP_EVENT_TYPE_DATAPLANE_ROUTE_FAILED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 | EVPN | `BGP_EVENT_TYPE_EVPN_ROUTE_ADDED`, `BGP_EVENT_TYPE_EVPN_ROUTE_WITHDRAWN`, `BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 | BFD | `BGP_EVENT_TYPE_BFD_SESSION_UP`, `BGP_EVENT_TYPE_BFD_SESSION_DOWN`, `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 
@@ -3441,8 +3441,8 @@ with empty categories selects the corresponding opt-in stream, and
 state-change lifecycle events over
 a bounded channel that is separate from the lossless TCP collision-coordination
 path, so high churn can drop observability events without risking collision
-handling. Live lag warnings emit for route, session, per-route dataplane, EVPN,
-and BFD sources, but not policy or peerless dataplane.
+handling. Live lag warnings emit for every `WatchEvents` source (route,
+session, policy, dataplane summary and per-route, EVPN, and BFD).
 `afi_safi` accepts only `ADDRESS_FAMILY_UNSPECIFIED` (no family filter),
 `ADDRESS_FAMILY_IPV4_UNICAST`, and `ADDRESS_FAMILY_IPV6_UNICAST`; non-unicast
 families — including EVPN (`ADDRESS_FAMILY_L2VPN_EVPN`), BGP-LS
@@ -3540,10 +3540,9 @@ empty and prints all retained events in chronological order.
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
 skipped and `bgp_event_stream_lagged_total{service,source}` records the missed
-count. `WatchEvents` emits an in-band `stream_lagged` warning for route,
-session, per-route dataplane, EVPN, and BFD sources.
-Policy and peerless dataplane lag is metric-only and discarded without an
-in-band warning. Use
+count. `WatchEvents` emits an in-band `stream_lagged` warning for every live
+source (route, session, policy, dataplane summary and per-route, EVPN, and
+BFD). Use
 `bgp_event_stream_subscribers{service,source}` to see active stream readers and
 `bgp_route_event_history_depth` /
 `bgp_route_event_history_capacity` to understand how much recent unicast route
@@ -3583,7 +3582,7 @@ Stream health event types:
 
 | Type | Meaning |
 |------|---------|
-| `BGP_EVENT_TYPE_STREAM_LAGGED` | Source-scoped route, session, per-route dataplane, EVPN, or BFD loss on the live stream. |
+| `BGP_EVENT_TYPE_STREAM_LAGGED` | Source-scoped route, session, policy, dataplane (summary or per-route), EVPN, or BFD loss on the live stream. |
 
 Policy event types:
 

@@ -1309,6 +1309,23 @@ impl ListenerConfig {
     }
 
     #[must_use]
+    pub fn tls_enabled(&self) -> bool {
+        self.credential_store
+            .load()
+            .listener(self.credential_index)
+            .tls
+            .is_some()
+    }
+
+    /// Whether mutual TLS client-certificate authentication is enabled on this
+    /// listener. Today gRPC TLS always requires `tls_client_ca_file`, so TLS
+    /// and mTLS coincide.
+    #[must_use]
+    pub fn mtls_enabled(&self) -> bool {
+        self.tls_enabled()
+    }
+
+    #[must_use]
     pub fn credential_store(&self) -> CredentialStore {
         self.credential_store.clone()
     }

@@ -2721,6 +2721,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_only_stream_lagged_filter_is_accepted_and_emits_lag() {
+        let (rib_tx, _) = spawn_fake_rib();
+        let (peer_tx, _, policy_events_tx) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+        let response = service
+            .watch_events(Request::new(proto::WatchEventsRequest {
+                categories: vec![proto::EventCategory::Policy as i32],
+                event_types: vec![proto::BgpEventType::StreamLagged as i32],
+                ..Default::default()
+            }))
+            .await
+            .expect("policy + stream_lagged filter must be accepted");
+        let mut stream = response.into_inner();
+
+        for _ in 0..32 {
+            policy_events_tx.send(Arc::new(policy_event(None))).unwrap();
+        }
+
+        let event = stream.next().await.unwrap().unwrap();
+        assert_eq!(event.category, proto::EventCategory::Policy as i32);
+        assert_eq!(event.event_type, proto::BgpEventType::StreamLagged as i32);
+        let Some(proto::bgp_event::Payload::StreamLag(lag)) = event.payload else {
+            panic!("expected stream lag payload");
+        };
+        assert_eq!(lag.source_category, proto::EventCategory::Policy as i32);
+        assert!(lag.missed_count > 0);
+    }
+
+    #[tokio::test]
     async fn evpn_lag_emits_missed_event_signal() {
         let (rib_tx, evpn_events_tx) = spawn_fake_evpn_rib();
         let (peer_tx, _, _) = spawn_fake_peer_manager();

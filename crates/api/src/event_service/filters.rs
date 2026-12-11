@@ -313,7 +313,7 @@ impl WatchEventsFilter {
             || self.event_types.iter().any(|event_type| {
                 matches!(
                     proto::BgpEventType::try_from(*event_type),
-                    Ok(proto::BgpEventType::PolicyChanged)
+                    Ok(proto::BgpEventType::PolicyChanged | proto::BgpEventType::StreamLagged)
                 )
             })
     }
@@ -768,7 +768,7 @@ fn live_event_type_mask(event_type: proto::BgpEventType) -> u8 {
         proto::BgpEventType::BfdSessionUp
         | proto::BgpEventType::BfdSessionDown
         | proto::BgpEventType::BfdSessionStateChanged => 32,
-        proto::BgpEventType::StreamLagged => 1 | 2 | 8 | 16 | 32,
+        proto::BgpEventType::StreamLagged => 1 | 2 | 4 | 8 | 16 | 32,
     }
 }
 
@@ -1097,7 +1097,7 @@ mod compatibility_tests {
                 30..=33 => 8,
                 40..=42 => 16,
                 50..=52 => 32,
-                100 => 1 | 2 | 8 | 16 | 32,
+                100 => 1 | 2 | 4 | 8 | 16 | 32,
                 0 | 23 => 0,
                 _ => unreachable!("known enum value covered"),
             };

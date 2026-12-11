@@ -2171,15 +2171,16 @@ fn help_and_man_distinguish_bgp_bind_modes_and_supervised_exits() {
     };
     let help = output("--help");
     assert!(help.contains("legacy BGP mode bound neither family; an explicit listen_addresses"));
-    assert!(help.contains("endpoint failed to bind; a configured gRPC or metrics/readiness"));
-    assert!(help.contains("listener failed to start; or unexpected RIB manager, peer manager,"));
+    assert!(help.contains("endpoint failed to bind; a configured gRPC listener failed to"));
+    assert!(help.contains("start or a configured metrics/readiness listener failed to bind;"));
+    assert!(help.contains("or unexpected RIB manager, peer manager,"));
     assert!(help.contains("RPKI subsystem, BGP listener task, BGP accept-forwarding task, or"));
     assert!(help.contains("injection lease expiry task exit)"));
     assert!(!help.contains("metrics/readiness server"));
     assert!(!help.contains("gRPC server"));
     let man = output("--man");
     assert!(man.contains("legacy BGP listen mode could bind\nneither family; explicit\n.B listen_addresses\nmode could not bind every configured endpoint"));
-    assert!(man.contains("a configured gRPC or\nmetrics/readiness listener failed to start; or the RIB manager, peer manager,\nRPKI subsystem, BGP listener task, BGP accept-forwarding task, or injection\nlease expiry task exited unexpectedly"));
+    assert!(man.contains("a configured gRPC listener\nfailed to start or a configured metrics/readiness listener failed to bind; or\nthe RIB manager, peer manager,\nRPKI subsystem, BGP listener task, BGP accept-forwarding task, or injection\nlease expiry task exited unexpectedly"));
     assert!(!man.contains("metrics/readiness\nserver"));
     assert!(!man.contains("gRPC server"));
 }

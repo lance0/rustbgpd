@@ -51,6 +51,13 @@ server in place and keeps restarting it for as long as it takes.
    at startup still fails startup with exit 1. Only a server that started
    once is restarted.
 
+   > **Clarification (2026-12-10):** For the metrics/readiness server, startup
+   > fails with exit 1 only when binding the configured socket fails. Once the
+   > socket is bound, a first-run runtime build, thread spawn, or socket-dup
+   > failure is retried in place on the kept socket (`src/metrics_server.rs`).
+   > For the gRPC server, bind and initial start happen together and both fail
+   > startup with exit 1.
+
 4. **Sockets.** The metrics/readiness supervisor keeps the bound socket and
    each run serves a duplicate, so the port stays bound and the kernel
    backlog holds connections during a restart. If the accept loop itself
