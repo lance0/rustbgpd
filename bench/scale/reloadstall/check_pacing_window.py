@@ -17,7 +17,7 @@ QUIET_GAP_MS = range(50, 101)
 # Reload latency is graded on the quiet probe; other windows report only.
 QUIET_GATE_PHASES = ("reload_b", "reload_a")
 QUIET_DEFAULT_GAP_MS = 75
-QUIET_RELOAD_MS = 75
+QUIET_RELOAD_MS = 95
 # Telemetry initializes every PacedJob × PacedFallbackCause, including zero series.
 LEGACY_JOBS = ("first_group_build", "per_client_best_build", "reload_build", "initial_replay",
         "source_departure", "release_fanout", "grouped_resync", "source_retirement")

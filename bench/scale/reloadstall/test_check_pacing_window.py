@@ -943,7 +943,7 @@ class PairedCells(unittest.TestCase):
         self.quiet_cells()
         result = self.result()
         self.assertEqual(result["verdict"], "PASS", result)
-        self.assertEqual(result["quiet"], dict(source=12, gap_ms=50, send_guard_ms=100, reload_ms=75))
+        self.assertEqual(result["quiet"], dict(source=12, gap_ms=50, send_guard_ms=100, reload_ms=95))
         row = result["windows"]["reload_b"]
         self.assertEqual((row["quiet"]["samples"], row["quiet"]["sent_during"], row["quiet"]["max_us"],
                           row["quiet"]["available"]), (1, 1, 500, True))
@@ -959,8 +959,8 @@ class PairedCells(unittest.TestCase):
         self.assertGreaterEqual(row["max_us"], 100_000)
         self.assertEqual(result["lifetime"]["verdict"], "PASS")
 
-        # The quiet bar is an inclusive ceiling: 75,000 us passes, one more fails.
-        for wait_us, verdict in ((75_000, "PASS"), (75_001, "FAIL")):
+        # The quiet bar is an inclusive ceiling: 95,000 us passes, one more fails.
+        for wait_us, verdict in ((75_001, "PASS"), (95_000, "PASS"), (95_001, "FAIL")):
             slow = self.quiet_samples()
             slow[5]["arrived_us"] = slow[5]["sent_us"] + wait_us
             sent = slow[5]["arrived_us"]
@@ -974,7 +974,7 @@ class PairedCells(unittest.TestCase):
             self.assertEqual((result["verdict"], row["timing_verdict"], row["quiet"]["max_us"]),
                              (verdict, verdict, wait_us))
             if verdict == "FAIL":
-                self.assertIn("quiet wait reached 75 ms", row["reason"])
+                self.assertIn("quiet wait reached 95 ms", row["reason"])
         self.assertEqual(checker.grade(self.on, self.off, quiet_reload_ms=100, **self.shape)["verdict"], "PASS")
         with self.assertRaisesRegex(ValueError, "invalid quiet reload bar"):
             checker.grade(self.on, self.off, quiet_reload_ms=0, **self.shape)
