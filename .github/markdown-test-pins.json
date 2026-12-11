@@ -30,7 +30,7 @@
     "docs/reference/security.md": ["tests/birdwatcher_adapter_smoke.rs"],
     "docs/tutorials/quickstart.md": ["crates/cli/src/main.rs", "tests/quickstart_dynamic_neighbor.rs"],
     "examples/route-server/README.md": ["crates/cli/src/main.rs"],
-    "tools/rs-config-render/README.md": ["tools/rs-config-render/tests/exit_codes.rs"]
+    "tools/rs-config-render/README.md": ["tools/rs-config-render/tests/exit_codes.rs", "tools/rs-config-render/tests/site_local.rs"]
   },
   "not_read": {
     "README.md": ["crates/bmp/src/manager.rs", "crates/cli/src/commands/rib.rs", "crates/mrt/src/codec.rs", "tools/rs-config-render/tests/exit_codes.rs"],
