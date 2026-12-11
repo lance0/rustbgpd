@@ -1,5 +1,4 @@
-# cargo-nextest configuration for the dispatch-only nextest spike and, if the
-# spike adopts it, the core test jobs.
+# cargo-nextest configuration for the core test jobs.
 #
 # The default filter drops the harness=false allocation binary: it ignores
 # `--list`, so nextest cannot enumerate it. Run it with
