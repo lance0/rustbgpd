@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.87.0] — 2026-12-11
+
 ### Security
 
 - Config diagnostics no longer print secret values in more cases. A type
