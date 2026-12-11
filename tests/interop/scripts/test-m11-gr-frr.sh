@@ -253,10 +253,12 @@ test_timer_expiry_sweeps_stale() {
         return 1
     fi
 
-    # Kill FRR bgpd AND stop watchfrr so it doesn't restart
-    log "Killing FRR bgpd and watchfrr to prevent restart..."
-    docker exec "$FRR" killall -9 bgpd 2>/dev/null || true
-    docker exec "$FRR" killall -9 watchfrr 2>/dev/null || true
+    # Killing watchfrr restarts the container and drops eth1. Fast external
+    # failover then purges the stale routes before the GR timer can expire.
+    log "Pausing watchfrr, then killing bgpd with the link still up..."
+    trap 'docker exec "$FRR" killall -CONT watchfrr >/dev/null 2>&1 || true; _cleanup_on_exit' EXIT
+    docker exec "$FRR" killall -STOP watchfrr
+    docker exec "$FRR" killall -9 bgpd
 
     # Wait for rustbgpd to enter GR
     sleep 5
@@ -317,6 +319,9 @@ test_timer_expiry_sweeps_stale() {
     else
         fail "Expected GR complete, bgp_gr_active_peers=$gr_active"
     fi
+
+    docker exec "$FRR" killall -CONT watchfrr
+    trap _cleanup_on_exit EXIT
 }
 
 # Start rustbgpd inside the container (CMD is sleep infinity)
