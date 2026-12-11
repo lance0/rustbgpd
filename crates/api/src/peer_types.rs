@@ -1012,6 +1012,15 @@ pub enum PeerManagerCommand {
         mutation: OwnedCatalogMutation,
         reply: oneshot::Sender<OwnedCatalogMutationOutcome>,
     },
+    /// Apply a peer-group definition whose listener-enforced fields a SIGHUP
+    /// reload already converged on the live listener. The RPC guard that
+    /// refuses `md5_password` / `ttl_security` changes does not apply here;
+    /// the reload owns the listener replacement that precedes this step.
+    SequentialSetPeerGroup {
+        name: String,
+        definition: Box<PeerGroupDefinition>,
+        reply: oneshot::Sender<OwnedCatalogMutationOutcome>,
+    },
     /// Reconfigure an existing static peer by replacing its live session with
     /// a newly resolved configuration.
     ReconfigurePeer {

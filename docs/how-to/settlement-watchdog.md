@@ -554,7 +554,13 @@ detached), with a few semantics of its own:
   reload can apply at all.
 - **Partial convergence depends on the reload route.** On the
   sequential route, a reload that halts at a step failure produces an
-  authoritative *known-partial* receipt. The peer manager's runtime
+  authoritative *known-partial* receipt. A step that fails after the
+  listener's inbound MD5/GTSM inventory was replaced first reconciles
+  the listener with the partial runtime's inventory - the pre-reload
+  set unless an earlier applied step already moved it - through the
+  same owned settlement executor. If the reconciliation's reply is
+  lost, the outcome is unknown, not a proven failure, and the reload
+  fences as `known_divergence`. The peer manager's runtime
   snapshot and the gNMI dial-out targets adopt the partial runtime (the
   steps that applied). The config bridge and persister adopt the full
   candidate as read from disk, so the next gRPC mutation applies to the

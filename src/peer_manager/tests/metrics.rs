@@ -1833,6 +1833,19 @@ fn policy_route_retirement_actor_fences_are_definitive_and_staged() {
     assert!(catalog.contains("OwnedCatalogMutationOutcome::Success"));
     assert_eq!(catalog.matches("reap_retired_policy_routes").count(), 1);
 
+    let sequential_group = arm(
+        "PeerManagerCommand::SequentialSetPeerGroup {",
+        "PeerManagerCommand::OwnedCatalogMutation { mutation, reply } => {",
+    );
+    assert!(sequential_group.contains("OwnedCatalogMutationOutcome::Success"));
+    assert!(sequential_group.contains("installed_policy_routes_reachability"));
+    assert_eq!(
+        sequential_group
+            .matches("reap_retired_policy_routes")
+            .count(),
+        1
+    );
+
     let reconcile = arm(
         // The fields wrap outside select!, but the variant still bounds this arm.
         "PeerManagerCommand::ReconcilePeers {",

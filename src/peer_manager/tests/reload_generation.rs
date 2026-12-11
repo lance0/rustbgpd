@@ -5322,7 +5322,12 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
     // deleted: this synthetic interface cannot resolve through the OS.
     let outcome = harness
         .mgr
-        .apply_peer_reshape_snapshot_classified(vec![replacement], Some(&prior), &mut dataset_prior)
+        .apply_peer_reshape_snapshot_classified(
+            vec![replacement],
+            Some(&prior),
+            &mut dataset_prior,
+            false,
+        )
         .await;
     assert!(
         matches!(

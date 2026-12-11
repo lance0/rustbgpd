@@ -606,6 +606,7 @@ impl PeerManager {
                     resolved.replace,
                     applied.prior_config.as_ref(),
                     &mut applied.dataset_prior,
+                    false,
                 )
                 .await
             {

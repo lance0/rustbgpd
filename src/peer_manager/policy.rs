@@ -7836,13 +7836,30 @@ impl PeerManager {
         event: ConfigEvent,
         affected_peers: Vec<PeerKey>,
     ) -> OwnedCatalogMutationOutcome {
+        self.apply_peer_group_change_owned_with(event, affected_peers, false)
+            .await
+    }
+
+    /// `listener_converged` skips the RPC restart-required guard for
+    /// `md5_password` / `ttl_security`: a SIGHUP reload replaced the listener
+    /// inventory before dispatching this step.
+    pub(super) async fn apply_peer_group_change_owned_with(
+        &mut self,
+        event: ConfigEvent,
+        affected_peers: Vec<PeerKey>,
+        listener_converged: bool,
+    ) -> OwnedCatalogMutationOutcome {
         self.begin_import_retention_scope();
         // The body clones the running configuration onto its own stack frame;
         // boxing it keeps every caller's future under clippy's size ceiling.
         // One import-roster publication for the whole group change.
         let batch = self.peers.begin_batch();
-        let result =
-            Box::pin(self.apply_peer_group_change_owned_inner(event, affected_peers)).await;
+        let result = Box::pin(self.apply_peer_group_change_owned_inner(
+            event,
+            affected_peers,
+            listener_converged,
+        ))
+        .await;
         self.peers.end_batch(batch);
         self.finish_catalog_import_retention(result).await
     }
@@ -7855,6 +7872,7 @@ impl PeerManager {
         &mut self,
         event: ConfigEvent,
         affected_peers: Vec<PeerKey>,
+        listener_converged: bool,
     ) -> OwnedCatalogMutationOutcome {
         if let ConfigEvent::DeletePeerGroup { name, .. } = &event
             && let Err(error) = CatalogKind::Group.check_references(&self.current_config, name)
@@ -7897,7 +7915,8 @@ impl PeerManager {
             _ => None,
         };
 
-        if let ConfigEvent::SetPeerGroup { name, .. } = &event
+        if !listener_converged
+            && let ConfigEvent::SetPeerGroup { name, .. } = &event
             && let Some(old_group) = self.current_config.peer_groups.get(name)
             && let Some(new_group) = next_config.peer_groups.get(name)
             && (old_group.md5_password != new_group.md5_password
@@ -7975,7 +7994,7 @@ impl PeerManager {
             Err(failure) => return failure.into_owned_outcome(),
         };
         let reshaped = match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None)
+            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, listener_converged)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
