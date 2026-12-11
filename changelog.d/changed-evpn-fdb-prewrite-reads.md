@@ -1,5 +1,5 @@
 ### Changed
 
-- Linux EVPN no longer reads the entire host FDB before each remote-MAC
-  or peer-sync update. It still checks the live forwarding entries for the
-  affected MAC before writing, including VLAN copies on unscoped updates.
+- Linux EVPN checks live FDB entries for the affected MAC instead of reading
+  the entire host FDB before each remote-MAC or peer-sync update. On kernels
+  that lack the required FDB or VLAN lookup, it retains the full-dump check.

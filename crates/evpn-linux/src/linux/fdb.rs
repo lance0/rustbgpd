@@ -357,8 +357,8 @@ fn guard_bridge_ports(cache: &LinkCache, bridge_ifindex: u32, write_port: u32) -
 /// omitted `NDA_VLAN` visits the write port's VLANs, but the foreign
 /// guard's historical scope also vetoed rows at any other VID a bridge
 /// port carries for that VNI, so a cached link inventory is not enough.
-/// Both scopes are live; a failed read fails the operation rather than
-/// falling back to a wider scan.
+/// Unsupported scoped requests use a fresh complete FDB dump instead.
+/// Any other read error refuses the operation.
 struct GuardRead {
     root: GuardRoot,
     bridge_ifindex: u32,
@@ -404,15 +404,35 @@ async fn load_guard_dump(
     cache: &LinkCache,
     read: GuardRead,
 ) -> Result<FdbDump, DataplaneError> {
-    let Ok(result) =
-        tokio::time::timeout(DUMP_TIMEOUT, read_guard_rows(fdb_request, cache, read)).await
-    else {
+    let guarded = async {
+        let scoped = read_guard_rows(fdb_request, cache, read).await;
+        guard_or_legacy_dump(scoped, dump_fdb(fdb_request, cache)).await
+    };
+    let Ok(result) = tokio::time::timeout(DUMP_TIMEOUT, guarded).await else {
         fdb_request.retire().await;
         return Err(DataplaneError::Other(format!(
             "FDB guard reads exceeded {DUMP_TIMEOUT:?}"
         )));
     };
     result
+}
+
+/// Pre-4.20 kernels lack per-key bridge FDB reads; pre-5.6 kernels lack
+/// VLAN database reads. Only a kernel rejection of that request form
+/// permits switching to the old complete-dump guard. Discard partial
+/// scoped reads; neither path can authorize a write from missing evidence.
+async fn guard_or_legacy_dump(
+    scoped: Result<FdbDump, DataplaneError>,
+    full: impl Future<Output = Result<FdbDump, DataplaneError>>,
+) -> Result<FdbDump, DataplaneError> {
+    match scoped {
+        Err(DataplaneError::Io(err))
+            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) =>
+        {
+            full.await
+        }
+        result => result,
+    }
 }
 
 async fn read_guard_rows(
@@ -1640,6 +1660,45 @@ mod tests {
 
     fn ipa(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn unsupported_guard_reads_still_veto_foreign_rows_from_the_full_dump() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let mut cache = LinkCache::default();
+        cache.vxlan_ifindex_to_vni.insert(11, vni.as_u32());
+        let mut foreign = build_remote_fdb_message(11, mac, ipa("10.0.0.2"), None, None);
+        foreign.header.flags = NeighbourFlags::Own;
+        foreign
+            .attributes
+            .retain(|attr| !matches!(attr, NeighbourAttribute::Protocol(_)));
+        let nack = |errno| Err(DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
+        for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+            let dump = guard_or_legacy_dump(nack(errno), async {
+                let mut rows = DumpRows::new(&cache);
+                rows.absorb(&foreign);
+                Ok(rows.finish())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                check_foreign(&dump, vni, mac, None),
+                Err(DataplaneError::LocalMacConflict { .. })
+            ));
+        }
+        for errno in [libc::ENOENT, libc::ENODEV, libc::EPERM, libc::EINTR] {
+            let err = guard_or_legacy_dump(nack(errno), async {
+                panic!("unexpected fallback for errno {errno}");
+            })
+            .await
+            .unwrap_err();
+            assert!(matches!(err, DataplaneError::Io(e) if e.raw_os_error() == Some(errno)));
+        }
+        let err = guard_or_legacy_dump(nack(libc::EOPNOTSUPP), async { nack(libc::EIO) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataplaneError::Io(e) if e.raw_os_error() == Some(libc::EIO)));
     }
 
     #[test]

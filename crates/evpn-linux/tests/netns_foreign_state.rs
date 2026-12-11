@@ -2162,7 +2162,7 @@ async fn l2_foreign_guard_reads_live_vlans_and_cross_port_rows() {
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
     let vni = EvpnInstanceId::new(L2_VNI).unwrap();
-    let _ = dp.probe(&instances).await;
+    dp.probe(&instances).await.expect("probe");
     let _ = dp.dump_snapshot().await.expect("pass snapshot");
     let mark = guard_mark(&dp);
 
@@ -2313,7 +2313,7 @@ async fn l2_foreign_self_only_row_vetoes_peer_sync_add() {
         return;
     }
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
-    let _ = dp.probe(&l2_instances()).await;
+    dp.probe(&l2_instances()).await.expect("probe");
     let snapshot = dp.dump_snapshot().await.expect("pass snapshot");
     let mac = guard_mac(0x47);
     let addr = mac_str(mac);
@@ -2355,7 +2355,7 @@ async fn l2_foreign_guard_scoped_vlan_reads_the_exact_bridge_key() {
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = guard_vlan_instance();
     let vni = EvpnInstanceId::new(GUARD_VNI).unwrap();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     assert_eq!(
         probes.get(vni),
         Some(&rustbgpd_evpn_linux::InstanceProbe::Ready),
@@ -2451,7 +2451,7 @@ async fn l2_foreign_guard_scopes_svd_self_leg_by_vni() {
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = guard_svd_instances();
     let vni100 = EvpnInstanceId::new(100).unwrap();
-    let probes = dp.probe(&instances).await;
+    let probes = dp.probe(&instances).await.expect("probe");
     assert_eq!(
         probes.get(vni100),
         Some(&rustbgpd_evpn_linux::InstanceProbe::Ready),
@@ -2536,7 +2536,7 @@ async fn l2_foreign_guard_request_count_stays_flat_for_8_vs_32_ops() {
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
     let instances = l2_instances();
     let vni = EvpnInstanceId::new(L2_VNI).unwrap();
-    let _ = dp.probe(&instances).await;
+    dp.probe(&instances).await.expect("probe");
     let _ = dp.dump_snapshot().await.expect("pass snapshot");
     // One pass, one host-wide FDB dump. Every later read is scoped.
     let pass = dp.fdb_request_counts();
@@ -2575,4 +2575,34 @@ async fn l2_foreign_guard_request_count_stays_flat_for_8_vs_32_ops() {
         },
         "32-op work"
     );
+}
+
+#[tokio::test]
+async fn l2_foreign_guard_refuses_after_a_cached_member_port_disappears() {
+    const TEST: &str = "l2_foreign_guard_refuses_after_a_cached_member_port_disappears";
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("guard-readfail");
+        setup_l2_topology(&ns);
+        ns.exec("ip", &["link", "add", "ce0", "type", "dummy"]);
+        ns.exec("ip", &["link", "set", "ce0", "master", "br100"]);
+        ns.exec("ip", &["link", "set", "ce0", "up"]);
+        run_inner(&ns, TEST);
+        return;
+    }
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let vni = EvpnInstanceId::new(L2_VNI).unwrap();
+    dp.probe(&l2_instances()).await.expect("probe");
+    dp.dump_snapshot().await.expect("pass snapshot");
+    // ENODEV is neither an empty VLAN list nor an unsupported read.
+    run("ip", &["link", "del", "ce0"]);
+    let mac = guard_mac(0x71);
+    let error = dp
+        .apply(&guard_add(vni, mac, None))
+        .await
+        .expect_err("an unreadable guard scope must refuse the write");
+    assert_eq!(error.class(), FailureClass::Transient, "{error}");
+    assert!(rows_for_bridge("br100", &guard_mac_str(mac)).is_empty());
 }

@@ -232,7 +232,7 @@ impl FdbRequest {
     /// unreadable key as absent.
     ///
     /// # Errors
-    /// [`DataplaneError::Io`] when the request was not submitted, or
+    /// [`DataplaneError::Io`] on submission failure or a kernel errno, or
     /// [`DataplaneError::Other`] (transient) when the reply was missing,
     /// late, or unexpected. No mutation is ever outstanding, so this never
     /// returns [`DataplaneError::Unconfirmed`]; the socket is retired when
@@ -266,10 +266,10 @@ impl FdbRequest {
                                 "kernel {label} lookup was acknowledged without a row"
                             ))),
                             Some(code) if code.get() == -libc::ENOENT => Ok(None),
-                            Some(code) => Err(DataplaneError::Other(format!(
-                                "kernel {label} lookup rejected: {}",
-                                code.get()
-                            ))),
+                            Some(code) => Err(std::io::Error::from_raw_os_error(
+                                code.get().saturating_neg(),
+                            )
+                            .into()),
                         };
                     }
                     NetlinkPayload::Done(_) => {
@@ -409,15 +409,6 @@ mod tests {
     use std::pin::Pin;
     use std::task::Poll;
 
-    fn from_handle(handle: Handle) -> FdbRequest {
-        // A placeholder driver never polls the connection the test owns.
-        let driver = tokio::spawn(std::future::pending::<()>());
-        FdbRequest {
-            socket: Some(RequestSocket::from_parts(handle, driver)),
-            counters: RequestCounters::default(),
-        }
-    }
-
     /// Poll `future` once so its request is queued, then leave it pending.
     async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) {
         std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
@@ -432,7 +423,7 @@ mod tests {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let result = tokio::time::timeout(
             WRITE_TIMEOUT * 2,
             request.write_neighbour(FdbWrite::Delete, NeighbourMessage::default()),
@@ -452,7 +443,7 @@ mod tests {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let result = tokio::time::timeout(
             LOOKUP_TIMEOUT * 2,
             request.lookup_neighbour("test", NeighbourMessage::default()),
@@ -477,7 +468,7 @@ mod tests {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let cache = super::super::links::LinkCache::default();
         let result = tokio::time::timeout(
             DUMP_TIMEOUT * 2,
@@ -495,7 +486,7 @@ mod tests {
         let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
             return;
         };
-        let mut request = from_handle(handle);
+        let mut request = FdbRequest::from_handle(handle);
         let mut write =
             Box::pin(request.write_neighbour(FdbWrite::Delete, NeighbourMessage::default()));
         poll_once(write.as_mut()).await;
