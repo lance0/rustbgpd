@@ -798,7 +798,8 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   less than one configured gap or more than two gaps after the prior receipt.
   Time spent waiting **for** that receipt is latency, not a missed send.
   Use `--quiet-reload-ms` to set the inclusive maximum before scoring a run.
-  Its default of 75 ms is provisional, not a measured qualification result.
+  Its default of 95 ms is about 1.3 times the worst quiet wait (72.8 ms) seen
+  on main over five full-size legs of this shape, rounded up to 5 ms.
   Coverage and export-path checks still apply.
 
 - `RELOADSTALL_CHANGED_ROW=S|X` runs one leg of the
