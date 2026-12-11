@@ -754,3 +754,91 @@ async fn add_peer_reload_and_bfd_still_refuse_missing_link_local_interface() {
         "BFD-enabled link-local neighbor with missing interface keeps startup refusal"
     );
 }
+
+/// SIGHUP generation rollback must restore a startup-deferred link-local peer
+/// whose interface is still absent when a later action in the generation fails.
+#[tokio::test]
+async fn sighup_generation_rollback_restores_startup_deferred_link_local_peer() {
+    const MISSING: &str = "rbgp-rollback-missing0";
+    let startup_config: crate::config::Config = toml::from_str(&format!(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nlog_format = \"json\"\n\
+         [[neighbors]]\naddress = \"127.0.0.1\"\nremote_asn = 65002\n\
+         [[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{MISSING}\"\n\
+         remote_asn = 65003\nlink_local_next_hop = true\n"
+    ))
+    .unwrap();
+    let startup_resolved = startup_config
+        .resolved_neighbors_for_startup()
+        .expect("startup resolution must defer missing link-local interface");
+
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, mpsc::channel(1).1, None, None, BgpMetrics::new())
+            .run(),
+    );
+    let mut mgr = test_peer_manager();
+    mgr.rib_tx = rib_tx.clone();
+    mgr.current_config = startup_config.clone();
+
+    let configs: Vec<PeerManagerNeighborConfig> = startup_resolved
+        .into_iter()
+        .map(|resolved| {
+            let tc = resolved.transport_config;
+            let mut cfg = make_config(tc.remote_addr.ip(), tc.peer.remote_asn);
+            cfg.interface = tc.peer_interface;
+            cfg.scope_id = tc.peer_scope_id;
+            cfg.families = tc.peer.families;
+            cfg.link_local_next_hop = tc.peer.link_local_next_hop;
+            cfg
+        })
+        .collect();
+    mgr.add_configured_peers(configs)
+        .await
+        .expect("startup AddConfiguredPeers must defer missing link-local interface");
+
+    // Candidate removes the deferred link-local peer and session-replaces the
+    // numbered peer; injecting a replace failure forces step 5 to fail after
+    // step 4 removes the deferred peer, driving `fail_reload_generation` to
+    // restore it while its interface is still absent.
+    let mut candidate = startup_config.clone();
+    candidate.neighbors.retain(|n| n.interface.is_none());
+    candidate.neighbors[0].hold_time = Some(60);
+    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()));
+    let actions = crate::config::plan_reload_peer_actions(&startup_config, &candidate).unwrap();
+    mgr.inject_reconfigure_failures
+        .insert(key(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
+    let outcome = Box::pin(mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+
+    let restored = mgr.peers.get(&ll_key).map(|m| {
+        (
+            m.transport_config.peer_scope_id,
+            m.transport_config.peer.link_local_next_hop,
+        )
+    });
+    for (_, managed) in mgr.peers.drain() {
+        let (handle, _, _) = managed.into_parts();
+        let _ = handle.shutdown().await;
+    }
+    drop(mgr);
+    drop(rib_tx);
+    rib.await.unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            crate::peer_manager::generation::ReloadGenerationOutcome::FullyCompensated(_)
+        ),
+        "SIGHUP rollback must cleanly compensate a removed deferred peer: {outcome:?}"
+    );
+    assert_eq!(
+        restored,
+        Some((None, true)),
+        "restored deferred peer must stay present with None scope and Cap 77 opt-in"
+    );
+}

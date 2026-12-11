@@ -1543,7 +1543,7 @@ impl Config {
 
     #[allow(
         dead_code,
-        reason = "strict full-roster projection used by library and integration tests; daemon startup uses resolved_neighbors_for_startup"
+        reason = "exported by the library crate for integration tests while the binary target uses resolved_neighbors_for_startup"
     )]
     pub fn resolved_neighbors(&self) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
         self.resolved_neighbors_with_scope(LinkLocalScopeMode::Strict)

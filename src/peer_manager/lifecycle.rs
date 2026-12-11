@@ -1259,12 +1259,21 @@ impl PeerManager {
         enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
+        // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
+        // only by `removed_peer_config`) was already admitted at startup and
+        // may still be awaiting a deferred link-local interface; forward
+        // reload/API additions stay strict.
+        let admission = if config.restore_admin_enabled.is_some() {
+            LinkLocalScopeAdmission::DeferMissing
+        } else {
+            LinkLocalScopeAdmission::Strict
+        };
         self.add_peer_with_scope_admission(
             config,
             sync_config_snapshot,
             enabled,
             emit_presence,
-            LinkLocalScopeAdmission::Strict,
+            admission,
         )
         .await
     }

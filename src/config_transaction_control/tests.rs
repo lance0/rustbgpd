@@ -13397,3 +13397,95 @@ async fn apply_config_transaction_refuses_interface_only_bfd_edit() {
         rib_task.await.unwrap();
     }
 }
+
+/// Config-transaction rollback (`rollback_static_ops` -> `add_static_peer`)
+/// must restore a startup-deferred link-local peer whose interface is still
+/// absent rather than rejecting the rollback re-add with ENODEV.
+#[tokio::test]
+async fn config_transaction_static_rollback_restores_startup_deferred_link_local_peer() {
+    const MISSING: &str = "rbgp-tx-rollback-missing0";
+    let current = Config::load_toml_with_diagnostics(
+        &base_toml(&format!(
+            "[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{MISSING}\"\n\
+             remote_asn = 65003\nlink_local_next_hop = true\n"
+        )),
+        "deferred link-local startup fixture",
+    )
+    .expect("config with deferred link-local neighbor must parse");
+    let startup_peers: Vec<PeerManagerNeighborConfig> = current
+        .resolved_neighbors_for_startup()
+        .expect("startup resolution must defer missing link-local interface")
+        .iter()
+        .map(crate::reload::build_peer_mgr_config)
+        .collect();
+    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()));
+    let deferred = startup_peers
+        .iter()
+        .find(|peer| peer.address == ll_key.address && peer.interface == ll_key.interface)
+        .expect("startup roster must include deferred link-local peer");
+    assert_eq!(deferred.scope_id, None);
+
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    let (_internal_tx, internal_rx) = mpsc::channel(1);
+    let peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    let peer_task = tokio::spawn(peer_manager.run());
+
+    let (add_tx, add_rx) = oneshot::channel();
+    peer_tx
+        .send(PeerManagerCommand::AddConfiguredPeers {
+            configs: startup_peers,
+            reply: add_tx,
+        })
+        .await
+        .unwrap();
+    add_rx
+        .await
+        .unwrap()
+        .expect("startup AddConfiguredPeers must admit deferred link-local peer");
+
+    let removed = delete_static_peer(&peer_tx, ll_key.clone())
+        .await
+        .expect("delete_static_peer must remove the deferred peer");
+    assert_eq!(removed.scope_id, None);
+    assert_eq!(removed.restore_admin_enabled, Some(true));
+
+    let rollback =
+        rollback_static_ops(&peer_tx, vec![AppliedStaticOp::Deleted(Box::new(removed))]).await;
+
+    let (list_tx, list_rx) = oneshot::channel();
+    peer_tx
+        .send(PeerManagerCommand::ListPeers { reply: list_tx })
+        .await
+        .unwrap();
+    let peers = list_rx.await.unwrap();
+
+    peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    peer_task.await.unwrap();
+    drop(rib_tx);
+    rib_task.await.unwrap();
+
+    rollback.expect("config-transaction rollback must restore a deferred peer while absent");
+    assert!(
+        peers
+            .iter()
+            .any(|peer| peer.address == ll_key.address && peer.interface == ll_key.interface),
+        "restored deferred peer must appear in ListPeers: {peers:?}"
+    );
+}

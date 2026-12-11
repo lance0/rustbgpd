@@ -10389,6 +10389,15 @@ mod tests {
         assert!(!peer_registration_loop.contains("fatal_startup_error("));
         assert!(peer_registration_loop.contains("component_failed = true;"));
         assert!(peer_registration_loop.contains("break;"));
+        // Startup resolves the configured roster with missing link-local
+        // interfaces deferred instead of exiting on ENODEV before peers start.
+        assert_eq!(
+            production
+                .matches("config.resolved_neighbors_for_startup()")
+                .count(),
+            1
+        );
+        assert!(!production.contains("config.resolved_neighbors()"));
         // One registration command for the whole configured set, so the
         // import roster is published once at startup.
         assert_eq!(
