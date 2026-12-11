@@ -137,6 +137,7 @@ fn migrate(request: &Request) -> Result<Outcome, MigrationFailure> {
     let link_before = fingerprint_path(&request.config_path, false)?;
     let resolved = fs::canonicalize(&request.config_path)
         .map_err(|_| "cannot resolve CONFIG_PATH".to_string())?;
+    let load_base = load_base_dir(&request.config_path)?;
     let mut source = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -157,7 +158,7 @@ fn migrate(request: &Request) -> Result<Outcome, MigrationFailure> {
         .map_err(|_| "cannot read CONFIG_PATH".to_string())?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| "CONFIG_PATH is not valid UTF-8 TOML".to_string())?;
-    load_captured_config(text, &resolved, "migration source")
+    load_captured_config(text, load_base.as_deref(), "migration source")
         .map_err(|diagnostic| format!("migration source validation failed:\n{diagnostic}"))?;
     let mut document = text
         .parse::<DocumentMut>()
@@ -177,8 +178,9 @@ fn migrate(request: &Request) -> Result<Outcome, MigrationFailure> {
     }
     let mut stage = crate::confirm_journal::stage_atomic(&resolved, candidate.as_bytes())
         .map_err(|_| "cannot stage migrated config".to_string())?;
-    let staged_config = load_captured_config(&candidate, &resolved, "migration candidate")
-        .map_err(|_| "staged config failed current validation".to_string())?;
+    let staged_config =
+        load_captured_config(&candidate, load_base.as_deref(), "migration candidate")
+            .map_err(|_| "staged config failed current validation".to_string())?;
     verify_transform(request.action, &staged_config)?;
     stage
         .preserve_metadata(
@@ -282,15 +284,23 @@ fn set_value(table: &mut dyn TableLike, key: &str, replacement: impl Into<Value>
     }
 }
 
-fn load_captured_config(content: &str, target: &Path, label: &str) -> Result<Config, String> {
-    let original = std::env::current_dir().map_err(|_| "cannot capture working directory")?;
-    let parent = target
+/// The base directory load and validation resolve relative policy and
+/// dataset paths from: the spelled `CONFIG_PATH`'s own directory, as boot
+/// resolves them (`absolute_config_path` is lexical and keeps the symlink).
+/// The write side stays on the canonical target, so publication lands on the
+/// real file and the symlink survives.
+fn load_base_dir(spelled: &Path) -> Result<Option<PathBuf>, MigrationFailure> {
+    Ok(crate::config::absolute_config_path(spelled)?
         .parent()
-        .ok_or("CONFIG_PATH has no parent directory")?;
-    std::env::set_current_dir(parent).map_err(|_| "cannot enter CONFIG_PATH directory")?;
-    let loaded = Config::load_toml_with_diagnostics(content, label);
-    std::env::set_current_dir(original).map_err(|_| "cannot restore working directory")?;
-    loaded
+        .map(Path::to_path_buf))
+}
+
+fn load_captured_config(
+    content: &str,
+    base_dir: Option<&Path>,
+    label: &str,
+) -> Result<Config, String> {
+    Config::load_toml_with_diagnostics_at(content, label, base_dir)
 }
 
 fn verify_transform(action: Action, staged: &Config) -> Result<(), MigrationFailure> {
