@@ -739,16 +739,28 @@ routes, leave the option off in arouteserver and add a
 ```text
 policy site-aspa {
     term reject-aspa-invalid {
-        if route.aspa == invalid && !(route.communities has BLACKHOLE) { reject }
+        if route.aspa == invalid { reject }
     }
 }
 ```
 
 with `import_chain = ["site-aspa"]` in the merge file. arouteserver does not
-verify blackhole requests; if the site configures `communities.blackholing`,
-exempt those values as well. The renderer writes the `[rpki]` caches only when
-origin validation or `use_rpki_roas_as_route_objects` is enabled; without
-either, every route reads `unknown` and the term rejects nothing.
+verify blackhole requests, so a site with an active blackhole policy may exempt
+its blackhole markers: `BLACKHOLE` and every `communities.blackholing` value.
+Exempt them only in the family whose `policy_ipv4` or `policy_ipv6` is set;
+elsewhere a member could tag an ordinary route to skip the check. For IPv4:
+
+```text
+policy site-aspa {
+    term reject-aspa-invalid {
+        if route.aspa == invalid && !(route.family == ipv4-unicast && route.communities has BLACKHOLE) { reject }
+    }
+}
+```
+
+The renderer writes the `[rpki]` caches only when origin validation or
+`use_rpki_roas_as_route_objects` is enabled; without either, every route reads
+`unknown` and the term rejects nothing.
 
 ### Client RTBH community
 
@@ -762,12 +774,14 @@ removes the site's own markers. `action: add` keeps `BLACKHOLE`;
 `65535:666`. Nothing is added for a client with `announce_to_client: False` or
 no community of its own.
 
-A malformed value is refused. So is one in the route server's control range
-(`0:*`, `rs_as:*`, `rs_as:{0,1,101,102,103}:*`) while control communities
-render on: the daemon removes that range after export policy, so the client
-would never receive the community. Configure another value for that client, or
-set its `client_community.peering_db` to `False` if the value came from
-PeeringDB.
+A malformed value is refused. So is `65535:65282` (NO_ADVERTISE), because the
+daemon does not announce a route that export policy gives that community; the
+client would get no blackhole routes. So is one in the route server's control
+range (`0:*`, `rs_as:*`, `rs_as:{0,1,101,102,103}:*`) while control
+communities render on: the daemon removes that range after export policy, so
+the client would never receive the community. In each case configure another
+value for that client, or set its `client_community.peering_db` to `False` if
+the value came from PeeringDB.
 
 The renderer also refuses effective nonzero multihop. An effective
 `rfc8950: true` on an IPv6 session renders the uniform-fleet shape only:

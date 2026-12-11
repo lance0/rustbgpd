@@ -3689,7 +3689,27 @@ fn client_rtbh_community_the_daemon_would_remove_is_refused() {
     for community in in_range {
         with(&base, community).expect("without control communities nothing is scrubbed");
     }
+    // The daemon withholds a route export policy tags NO_ADVERTISE. It
+    // delivers the other well-known values when policy adds them.
+    let well_known = |base: &serde_yaml::Value| {
+        let items = refusals(with(base, "{std: '65535:65282'}"));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(
+            items[0].starts_with("client AS4242_1: blackhole_filtering.client_community.std")
+                && items[0].contains("NO_ADVERTISE"),
+            "{items:?}"
+        );
+        for delivered in [
+            "{std: '65535:65281'}",
+            "{std: '65535:65283'}",
+            "{std: '65535:0'}",
+        ] {
+            with(base, delivered).expect("the daemon delivers it");
+        }
+    };
+    well_known(&base);
     set_control_matrix(&mut base, 65500);
+    well_known(&base);
     for community in in_range {
         let items = refusals(with(&base, community));
         assert_eq!(items.len(), 1, "{items:?}");

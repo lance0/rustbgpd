@@ -388,34 +388,41 @@ fn cli_flag_and_fail_stale_matrix() {
 }
 
 #[test]
-/// The README's replacement for the refused `rpki_aspa_verification` option.
-fn readme_aspa_policy_renders_and_rejects_invalid_paths() {
-    let readme = include_str!("../README.md");
-    let start = readme.find("policy site-aspa {").expect("README policy");
-    let policy = &readme[start..start + readme[start..].find("```").unwrap()];
-    let rendered = render_site_local(
-        &healthy_context(),
-        &opts(),
-        &input(
-            "[policy]\nimport_chain = [\"site-aspa\"]",
-            &[("aspa.rpol", policy)],
-        ),
-    )
-    .expect("the README policy is accepted");
-    let config = &rendered.files["config.toml"];
-    assert!(config.contains("\"rs-hygiene\", \"site-aspa\", \"client-as4242-1\""));
-    assert!(config.contains("[[rpki.cache_servers]]"));
-    let report = rustbgpd_policy::rpol::check_rpol(&format!(
-        "{policy}
-test invalid {{ route {{ prefix 203.0.113.0/24; aspa invalid }} expect site-aspa == reject }}
-test unknown {{ route {{ prefix 203.0.113.0/24; aspa unknown }} expect site-aspa == accept }}
-test blackhole {{ route {{ prefix 203.0.113.1/32; aspa invalid; communities [BLACKHOLE] }} expect site-aspa == accept }}
+/// The README's replacement for the refused `rpki_aspa_verification` option,
+/// and its variant for a site with an active IPv4 blackhole policy.
+fn readme_aspa_policies_render_and_reject_invalid_paths() {
+    let policies: Vec<&str> = include_str!("../README.md")
+        .split("```")
+        .filter_map(|block| block.strip_prefix("text\n"))
+        .filter(|block| block.starts_with("policy site-aspa {"))
+        .collect();
+    for (policy, blackhole_v4) in policies.iter().zip(["reject", "accept"]) {
+        let rendered = render_site_local(
+            &healthy_context(),
+            &opts(),
+            &input(
+                "[policy]\nimport_chain = [\"site-aspa\"]",
+                &[("aspa.rpol", policy)],
+            ),
+        )
+        .expect("the README policy is accepted");
+        let config = &rendered.files["config.toml"];
+        assert!(config.contains("\"rs-hygiene\", \"site-aspa\", \"client-as4242-1\""));
+        assert!(config.contains("[[rpki.cache_servers]]"));
+        let report = rustbgpd_policy::rpol::check_rpol(&format!(
+            "{policy}
+test invalid {{ route {{ family ipv4-unicast; prefix 203.0.113.0/24; aspa invalid }} expect site-aspa == reject }}
+test unknown {{ route {{ family ipv4-unicast; prefix 203.0.113.0/24; aspa unknown }} expect site-aspa == accept }}
+test blackhole-v4 {{ route {{ family ipv4-unicast; prefix 203.0.113.1/32; aspa invalid; communities [BLACKHOLE] }} expect site-aspa == {blackhole_v4} }}
+test blackhole-v6 {{ route {{ family ipv6-unicast; prefix 2001:db8::1/128; aspa invalid; communities [BLACKHOLE] }} expect site-aspa == reject }}
 "
-    ));
-    assert!(
-        report.is_ok(),
-        "{:?} {:?}",
-        report.diagnostics,
-        report.tests
-    );
+        ));
+        assert!(
+            report.is_ok(),
+            "{policy}\n{:?} {:?}",
+            report.diagnostics,
+            report.tests
+        );
+    }
+    assert_eq!(policies.len(), 2, "default and blackhole variant");
 }

@@ -2977,6 +2977,8 @@ fn resolve_blackhole(ctx: &Context, client: &Client, ipv6: bool) -> Option<Resol
 }
 
 /// A client RTBH community renders only if the daemon would deliver it. The
+/// daemon withholds a route that export policy tags NO_ADVERTISE (it delivers
+/// one tagged NO_EXPORT, NO_EXPORT_SUBCONFED or GRACEFUL_SHUTDOWN). The
 /// control-community scrub runs after export policy and would remove one in
 /// the control range; arouteserver adds it after its own scrub.
 fn check_client_community(
@@ -2999,6 +3001,15 @@ fn check_client_community(
             continue;
         }
         let fields: Vec<u64> = value.split(':').filter_map(|v| v.parse().ok()).collect();
+        if *kind == CommunityKind::Standard && fields == [65535, 65282] {
+            refusals.push(format!(
+                "{scope}: blackhole_filtering.client_community.std `{value}` is NO_ADVERTISE, \
+                 so the daemon would not announce the client's blackhole routes at all; use \
+                 another community, or set client_community.peering_db to False if PeeringDB \
+                 supplied it"
+            ));
+            continue;
+        }
         let scrubbed = if *kind == CommunityKind::Standard {
             fields[0] != 65535 && (fields[0] == 0 || fields[0] == rs_as)
         } else {
