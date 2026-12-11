@@ -502,10 +502,10 @@ jobs:
         with:
           toolchain: stable
       - uses: ./.github/actions/install-protobuf
-      # Both shards share one key; shard 2 also builds rustdoc, so it saves.
+      # Both shards share one key; shard 1 also builds rustdoc, so it saves.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 2 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Resolve pinned cargo-nextest checksum
         id: nextest-pin
         shell: bash
@@ -550,20 +550,22 @@ jobs:
         run: cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.shard }}/2
       # The harness=false allocation binary cannot be listed by nextest; the
       # ci profile's default filter excludes it and it runs under cargo test.
+      # The rustdoc builds cost the most and go to the shard that finishes
+      # its partition earlier.
       - run: cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation
-        if: matrix.shard == 2
+        if: matrix.shard == 1
+      - run: cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items
+        if: matrix.shard == 1
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - run: cargo doc --locked -p rustbgpd-wire --lib --no-deps --features tokio-codec
+        if: matrix.shard == 1
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       - run: cargo test --locked --workspace --doc
         if: matrix.shard == 2
       - run: cargo test --locked -p rustbgpd-wire --features tokio-codec
         if: matrix.shard == 2
-      - run: cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items
-        if: matrix.shard == 2
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-      - run: cargo doc --locked -p rustbgpd-wire --lib --no-deps --features tokio-codec
-        if: matrix.shard == 2
-        env:
-          RUSTDOCFLAGS: "-D warnings"
       - name: Upload JUnit XML
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
