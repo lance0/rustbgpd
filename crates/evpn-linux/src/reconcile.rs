@@ -59,7 +59,8 @@ use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
 use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::build_bum_enforcement_status;
 use crate::error::{DataplaneError, FailureClass};
-use crate::l3_adoption::{AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget};
+use crate::l3_adoption::AdoptedL3VxlanFdbTarget;
+use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
     InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo, KernelSnapshot,
     KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, OwnedEntry, OwnedEntryKind,
@@ -88,6 +89,22 @@ enum L3OpKey {
         group_key: crate::group_state::L3NhgKey,
         prefix: EvpnIpPrefixValue,
     },
+}
+
+/// ADR-0079 adopted VRF-route receipt, keyed by its physical slot
+/// `(table_id, prefix)`. The table lives only on the key; the value
+/// retains the VRF whose write programmed the row and the observed
+/// forwarding shape from the census that first saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdoptedL3RouteReceipt {
+    /// IP-VRF whose write programmed the row.
+    vrf_id: IpVrfId,
+    /// Observed output device (the IP-VRF's L3VXLAN ifindex).
+    l3vxlan_ifindex: u32,
+    /// Representative gateway — the first deterministic member.
+    next_hop: IpAddr,
+    /// Full observed gateway set.
+    next_hops: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -933,22 +950,23 @@ struct ActorState {
     /// first successful `dump_l3_adoption_candidates` of this process
     /// lifetime — marker rows (`proto bgp` + onlink in a configured
     /// `table_id`) whose ownership record ([`crate::l3_diff::
-    /// L3OwnedState`]) died with the previous process. The value
-    /// caches the identity the eventual `RemoveRemoteIpRoute` needs.
-    /// Keys drop out when a desired prefix's replace-semantics
-    /// re-install claims the row, or when the deferred reap removes
-    /// it.
-    adopted_l3_routes: BTreeMap<(IpVrfId, EvpnIpPrefixValue), AdoptedL3Route>,
+    /// L3OwnedState`]) died with the previous process. The key is the
+    /// physical route slot `(table_id, prefix)`, so two tables that
+    /// once held the same prefix keep separate receipts. Keys drop out
+    /// when a desired prefix's replace-semantics re-install claims the
+    /// row at the same table, or when the deferred reap removes it.
+    adopted_l3_routes: BTreeMap<(u32, EvpnIpPrefixValue), AdoptedL3RouteReceipt>,
     /// ADR-0079 L3 sweep: adopted crash-leftover L3 neighbor rows,
-    /// `(l3vxlan_ifindex, next_hop) → owning vrf_id` (the value is
-    /// the accounting tag the remove op carries). Same claim / reap
-    /// lifecycle as `adopted_l3_routes`.
-    adopted_l3_neighbors: BTreeMap<(u32, IpAddr), IpVrfId>,
+    /// `(l3vxlan_ifindex, next_hop) → receipt`. The receipt keeps the
+    /// writing VRF and the observed router MAC (`None` when the census
+    /// could not read it). Same claim / reap lifecycle as
+    /// `adopted_l3_routes`.
+    adopted_l3_neighbors: BTreeMap<(u32, IpAddr), L3ResolutionReceipt<Option<MacAddress>>>,
     /// ADR-0079 L3 sweep: adopted crash-leftover L3VXLAN FDB rows.
-    /// The value preserves whether the row was scalar (`NDA_DST`) or
-    /// all-active (`NDA_NH_ID`) so reaping tears down the matching
-    /// kernel shape.
-    adopted_l3_fdb: BTreeMap<(u32, MacAddress), AdoptedL3VxlanFdb>,
+    /// The receipt keeps the source VRF and the observed kernel
+    /// target (`NDA_DST` or `NDA_NH_ID`) so reaping tears down the
+    /// matching kernel shape.
+    adopted_l3_fdb: BTreeMap<(u32, MacAddress), L3ResolutionReceipt<AdoptedL3VxlanFdbTarget>>,
     /// L3 NHIDs the startup/drift adoption pass reserved from the
     /// kernel dump but has not matched to an adopted L3VXLAN FDB-NHG
     /// row. Drained after convergence, using L3 release semantics.
@@ -2122,7 +2140,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         } else if let Some(statuses) = &ip_vrf_status_map
             && (!intent.ip_vrfs.is_empty()
                 || !self.state.l3_owned.is_empty()
-                || !self.state.l3_retained_vrfs.is_empty())
+                || !self.state.l3_retained_vrfs.is_empty()
+                || !self.state.l3_groups.is_empty())
         {
             let ready_l3vxlan_ifindex: std::collections::BTreeMap<IpVrfId, u32> = statuses
                 .iter()
@@ -2174,7 +2193,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .unwrap_or_else(|| intent.ip_vrfs.as_ref());
             let l3_work_requires_census = !intent.ip_vrfs.is_empty()
                 || !self.state.l3_owned.is_empty()
-                || !self.state.l3_retained_vrfs.is_empty();
+                || !self.state.l3_retained_vrfs.is_empty()
+                || !self.state.l3_groups.is_empty();
             let l3_live: Option<crate::l3_adoption::L3AdoptionDump> =
                 if !l3_work_requires_census || l3_scope.is_empty() {
                     None
@@ -2214,12 +2234,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 .installs
                                 .contains_key(&(route.table_id, prefix))
                             {
-                                self.state
-                                    .adopted_l3_routes
-                                    .insert((vrf_id, prefix), route.clone());
+                                self.state.adopted_l3_routes.insert(
+                                    (route.table_id, prefix),
+                                    AdoptedL3RouteReceipt {
+                                        vrf_id,
+                                        l3vxlan_ifindex: route.l3vxlan_ifindex,
+                                        next_hop: route.next_hop,
+                                        next_hops: route.next_hops.clone(),
+                                    },
+                                );
                                 self.state.l3_adoption_since_report.routes_adopted += 1;
                                 tracing::info!(
                                     vrf_id = vrf_id.as_u32(),
+                                    table_id = route.table_id,
                                     %prefix,
                                     next_hop = %route.next_hop,
                                     "adopted proto-bgp onlink VRF route from a previous daemon lifetime"
@@ -2237,9 +2264,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 .kernel_neighbors
                                 .contains_key(&(ifindex, next_hop))
                             {
-                                self.state
-                                    .adopted_l3_neighbors
-                                    .insert((ifindex, next_hop), vrf_id);
+                                self.state.adopted_l3_neighbors.insert(
+                                    (ifindex, next_hop),
+                                    L3ResolutionReceipt {
+                                        vrf_id,
+                                        value: row.router_mac,
+                                    },
+                                );
                                 self.state.l3_adoption_since_report.neighbors_adopted += 1;
                                 tracing::info!(
                                     vrf_id = vrf_id.as_u32(),
@@ -2259,7 +2290,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 .kernel_fdb
                                 .contains_key(&(ifindex, router_mac))
                             {
-                                self.state.adopted_l3_fdb.insert((ifindex, router_mac), row);
+                                self.state.adopted_l3_fdb.insert(
+                                    (ifindex, router_mac),
+                                    L3ResolutionReceipt {
+                                        vrf_id: row.vrf_id,
+                                        value: row.target,
+                                    },
+                                );
                                 if let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = row.target
                                 {
                                     self.adopt_l3_fdb_nhg_group(
@@ -2297,6 +2334,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &ready_l3vxlan_ifindex,
                 intent.ip_vrfs.as_ref(),
             );
+            let mut occupied_fdb = None;
             for drop in &l3_plan.drops {
                 tracing::debug!(?drop, "L3 install drop");
             }
@@ -2390,13 +2428,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                      without a kernel write"
                                 );
                             }
-                            crate::l3_diff::record_l3_success(
-                                &mut self.state.l3_owned,
-                                op,
-                                &ready_l3vxlan_ifindex,
-                                intent.ip_vrfs.as_ref(),
-                                intent.remote_ip_prefixes.as_ref(),
-                            );
+                            crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             if let Some(key) = l3_key.as_ref() {
                                 self.state.l3_permanent_failures.remove(key);
                                 self.state.l3_retry.record_success(*key);
@@ -2438,6 +2470,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         &self.state.l3_groups,
                         &self.state.l3_retained_vrfs,
                         intent.ip_vrfs.as_ref(),
+                        &mut occupied_fdb,
                     ) {
                         Some(L3Withdrawal::Exact) | None => {}
                         Some(L3Withdrawal::Absent | L3Withdrawal::Foreign) => {
@@ -2513,13 +2546,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 "live row under this L3 key is foreign; delete skipped and \
                                  ownership relinquished"
                             );
-                            crate::l3_diff::record_l3_success(
-                                &mut self.state.l3_owned,
-                                op,
-                                &ready_l3vxlan_ifindex,
-                                intent.ip_vrfs.as_ref(),
-                                intent.remote_ip_prefixes.as_ref(),
-                            );
+                            crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             continue;
                         }
                         Some(L3ForeignDisposition::SpareNhgRow) => {
@@ -2643,13 +2670,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 };
                 match res {
                     Ok(()) => {
-                        crate::l3_diff::record_l3_success(
-                            &mut self.state.l3_owned,
-                            op,
-                            &ready_l3vxlan_ifindex,
-                            intent.ip_vrfs.as_ref(),
-                            intent.remote_ip_prefixes.as_ref(),
-                        );
+                        crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                         if let Some(key) = l3_key.as_ref() {
                             self.state.l3_permanent_failures.remove(key);
                             self.state.l3_retry.record_success(*key);
@@ -2661,16 +2682,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         // never be reaped.
                         match op {
                             crate::dataplane::DataplaneOp::AddRemoteIpRoute {
-                                vrf_id,
+                                table_id,
                                 prefix,
                                 ..
                             }
                             | crate::dataplane::DataplaneOp::AddRemoteIpRouteEcmp {
-                                vrf_id,
+                                table_id,
                                 prefix,
                                 ..
                             } => {
-                                self.state.adopted_l3_routes.remove(&(*vrf_id, *prefix));
+                                // Claim only the physical slot this add
+                                // wrote. A receipt left in another
+                                // table is a separate provable row and
+                                // must stay reapable.
+                                self.state.adopted_l3_routes.remove(&(*table_id, *prefix));
                             }
                             crate::dataplane::DataplaneOp::AddL3Neighbor {
                                 l3vxlan_ifindex,
@@ -3531,8 +3556,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
 
         let mut retain: BTreeSet<u32> = BTreeSet::new();
-        for row in self.state.adopted_l3_fdb.values() {
-            let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = row.target else {
+        for receipt in self.state.adopted_l3_fdb.values() {
+            let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = receipt.value else {
                 continue;
             };
             if !self.state.adopted_l3_unreferenced.contains_key(&nh_id) {
@@ -3558,6 +3583,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.collect_unreferenced_nexthops(candidates, true).await
     }
 
+    /// Release only the reconstructed group for this receipt. Raw NHIDs
+    /// stay in the adoption sweep; referenced IDs stay in guarded GC.
+    fn release_adopted_l3_fdb_nhg(&mut self, key: crate::group_state::L3NhgKey, nh_id: u32) {
+        if self
+            .state
+            .l3_groups
+            .group(&key)
+            .is_some_and(|g| g.id == nh_id)
+            && let Some((id, members)) = self.state.l3_groups.drop_unreferenced_group(&key)
+        {
+            cleanup_l3_ref_delta(
+                &mut self.state,
+                crate::group_state::L3RefDelta::GroupShouldDelete { id, members },
+            );
+        }
+    }
+
     /// Reap one adopted L3VXLAN FDB row whose target is `NDA_NH_ID`.
     async fn reap_adopted_l3_fdb_nhg(
         &mut self,
@@ -3580,39 +3622,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .remove_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac)
             .await?;
 
-        let Some((tracked_id, members)) = self.state.l3_groups.drop_unreferenced_group(&key) else {
-            // The group could not be reconstructed during adoption
-            // (partial dump or malformed prior state). Leave the raw
-            // NHIDs in `adopted_l3_unreferenced`; once the caller
-            // removes this FDB row from `adopted_l3_fdb`, the L3
-            // unreferenced cleanup pass deletes the group and any
-            // members no longer retained by another adopted row.
-            if !self.state.adopted_l3_unreferenced.contains_key(&nh_id) {
-                tracing::warn!(
-                    ?key,
-                    nh_id,
-                    "L3 adoption reap removed FDB-NHG row but no tracked or raw NHG ownership was found"
-                );
-            }
-            return Ok(());
-        };
-        if tracked_id != nh_id {
-            tracing::warn!(
-                ?key,
-                expected_nh_id = nh_id,
-                tracked_id,
-                "L3 adoption reap: tracked group ID differs from adopted FDB row NHID"
-            );
-        }
-        self.state.pending_deletes.insert(tracked_id);
-        for ip in members {
-            self.state.progress.checkpoint();
-            if self.state.l3_groups.vtep_nh_is_orphan(&ip)
-                && let Some(id) = self.state.l3_groups.drop_vtep_nh(&ip)
-            {
-                self.state.pending_deletes.insert(id);
-            }
-        }
+        self.release_adopted_l3_fdb_nhg(key, nh_id);
         Ok(())
     }
 
@@ -4822,9 +4832,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 l3_owned,
                 ..
             } = &mut self.state;
-            adopted_l3_routes.retain(|(_, prefix), row| {
-                !l3_owned.installs.contains_key(&(row.table_id, *prefix))
-            });
+            adopted_l3_routes.retain(|slot, _| !l3_owned.installs.contains_key(slot));
             adopted_l3_neighbors.retain(|key, _| !l3_owned.kernel_neighbors.contains_key(key));
             adopted_l3_fdb.retain(|key, _| !l3_owned.kernel_fdb.contains_key(key));
         }
@@ -4837,15 +4845,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if Instant::now() < reap_after {
             return;
         }
-        // An empty `[[evpn_ip_vrfs]]` table can't scope the markers:
-        // the re-dump below would legitimately return `Some(empty)`
-        // and the retains would drop every adopted key without a reap,
-        // losing track of the kernel rows permanently. The tables and
-        // devices also aren't ours to manage without the config — so
-        // keep the adopted sets untouched and let a pass that has the
-        // config back (before this latch's deferral, or via a later
-        // reconcile) decide claim vs reap.
-        if ip_vrfs.is_empty() {
+        // Departed VRFs still scope their adopted rows.
+        let scope_owned = self.l3_scope_with_retained(ip_vrfs);
+        let scope: &IpVrfTable = scope_owned.as_ref().unwrap_or(ip_vrfs);
+        // An empty scope proves nothing about those rows.
+        if scope.is_empty() {
             return;
         }
         // Re-dump before removing anything: a row that vanished, lost
@@ -4855,23 +4859,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // replacement row (same rationale as the slice-2 snapshot
         // re-check). On dump failure, keep everything and retry next
         // pass — never reap off a stale view.
+        // Admit prior tables only for migrated route receipts.
+        let mut prior_tables = BTreeMap::new();
+        for (&(table_id, _), receipt) in &self.state.adopted_l3_routes {
+            if scope
+                .get_by_id(receipt.vrf_id)
+                .is_some_and(|vrf| vrf.table_id != table_id)
+            {
+                prior_tables.entry(table_id).or_insert(receipt.vrf_id);
+            }
+        }
         let Some(fresh) = self
             .dataplane
-            .dump_l3_adoption_candidates(ip_vrfs, &BTreeMap::new())
+            .dump_l3_adoption_candidates(scope, &prior_tables)
             .await
         else {
             return;
         };
-        self.state
-            .adopted_l3_routes
-            .retain(|key, _| fresh.routes.contains_key(key));
-        self.state
-            .adopted_l3_neighbors
-            .retain(|key, _| fresh.neighbors.contains_key(key));
-        self.state
-            .adopted_l3_fdb
-            .retain(|key, _| fresh.l3vxlan_fdb.contains_key(key));
-
         // Desired-exempt: never reap a key the current intent still
         // wants — its claim arrives once the VRF is ready and the
         // apply succeeds. Resolution keys are derived exactly as
@@ -4879,11 +4883,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // `desired_fdb`: per desired prefix with a Ready VRF,
         // `(l3vxlan_ifindex, next_hop)` and `(l3vxlan_ifindex,
         // router_mac)`.
-        let mut desired_route_keys: BTreeSet<(IpVrfId, EvpnIpPrefixValue)> = BTreeSet::new();
+        let mut desired_route_keys: BTreeSet<(u32, EvpnIpPrefixValue)> = BTreeSet::new();
         let mut desired_neighbor_keys: BTreeSet<(u32, IpAddr)> = BTreeSet::new();
         let mut desired_fdb_keys: BTreeSet<(u32, MacAddress)> = BTreeSet::new();
         for ((vrf_id, prefix), entry) in desired.iter() {
-            desired_route_keys.insert((*vrf_id, *prefix));
+            if let Some(vrf) = ip_vrfs.get_by_id(*vrf_id) {
+                desired_route_keys.insert((vrf.table_id, *prefix));
+            }
             if let Some(ifindex) = ready_l3vxlan_ifindex.get(vrf_id) {
                 for next_hop in entry.targets.next_hops() {
                     desired_neighbor_keys.insert((*ifindex, *next_hop));
@@ -4892,42 +4898,48 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // Snapshot the candidates into Vecs so the loop bodies can
-        // mutate the adopted sets; cheaper than cloning the trees.
-        let route_candidates: Vec<((IpVrfId, EvpnIpPrefixValue), AdoptedL3Route)> = self
-            .state
-            .adopted_l3_routes
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-        for ((vrf_id, prefix), route) in route_candidates {
+        // A refused route delete keeps forwarding through its original device.
+        let mut failed_route_ifindexes = BTreeSet::new();
+        let route_candidates: Vec<(u32, EvpnIpPrefixValue)> =
+            self.state.adopted_l3_routes.keys().copied().collect();
+        for (table_id, prefix) in route_candidates {
             self.state.progress.checkpoint();
-            if desired_route_keys.contains(&(vrf_id, prefix)) {
+            let receipt = &self.state.adopted_l3_routes[&(table_id, prefix)];
+            match l3_adopted_route_withdrawal(receipt, table_id, prefix, &fresh, ip_vrfs) {
+                L3Withdrawal::Exact => {}
+                L3Withdrawal::Inconclusive => continue,
+                L3Withdrawal::Absent | L3Withdrawal::Foreign => {
+                    self.state.adopted_l3_routes.remove(&(table_id, prefix));
+                    continue;
+                }
+            }
+            if desired_route_keys.contains(&(table_id, prefix)) {
                 // Desired but not yet applied (VRF NotReady, or a
                 // retry pending). Never reap a desired prefix — the
                 // eventual claim exempts it.
                 continue;
             }
-            let op = if route.next_hops.len() >= 2 {
+            let vrf_id = receipt.vrf_id;
+            let op = if receipt.next_hops.len() >= 2 {
                 DataplaneOp::RemoveRemoteIpRouteEcmp {
                     vrf_id,
                     prefix,
-                    table_id: route.table_id,
-                    l3vxlan_ifindex: route.l3vxlan_ifindex,
-                    next_hops: route.next_hops.clone(),
+                    table_id,
+                    l3vxlan_ifindex: receipt.l3vxlan_ifindex,
+                    next_hops: receipt.next_hops.clone(),
                 }
             } else {
                 DataplaneOp::RemoveRemoteIpRoute {
                     vrf_id,
                     prefix,
-                    table_id: route.table_id,
-                    l3vxlan_ifindex: route.l3vxlan_ifindex,
-                    next_hop: route.next_hop,
+                    table_id,
+                    l3vxlan_ifindex: receipt.l3vxlan_ifindex,
+                    next_hop: receipt.next_hop,
                 }
             };
             match self.dataplane.apply(&op).await {
                 Ok(()) => {
-                    self.state.adopted_l3_routes.remove(&(vrf_id, prefix));
+                    self.state.adopted_l3_routes.remove(&(table_id, prefix));
                     self.state.l3_adoption_since_report.routes_reaped += 1;
                     tracing::info!(
                         vrf_id = vrf_id.as_u32(),
@@ -4936,6 +4948,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
                 Err(e) => {
+                    failed_route_ifindexes.insert(receipt.l3vxlan_ifindex);
                     tracing::warn!(
                         error = %e,
                         vrf_id = vrf_id.as_u32(),
@@ -4946,24 +4959,39 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        let neighbor_candidates: Vec<((u32, IpAddr), IpVrfId)> = self
-            .state
-            .adopted_l3_neighbors
-            .iter()
-            .map(|(k, v)| (*k, *v))
-            .collect();
-        for ((ifindex, next_hop), vrf_id) in neighbor_candidates {
+        // Exact rows carry the owner verified by this census. It may be a
+        // configured successor rather than the VRF recorded at adoption.
+        let awaiting_claim = |owner, ifindex| {
+            ip_vrfs.get_by_id(owner).is_some()
+                && ready_l3vxlan_ifindex.get(&owner) != Some(&ifindex)
+        };
+        let neighbor_candidates: Vec<(u32, IpAddr)> =
+            self.state.adopted_l3_neighbors.keys().copied().collect();
+        for (ifindex, next_hop) in neighbor_candidates {
             self.state.progress.checkpoint();
-            // A VRF absent from the Ready map contributed no entries
-            // to `desired_neighbor_keys` — its desired resolution
-            // keys can't be derived until its L3VXLAN resolves — so
-            // a desired-but-not-ready row would look unclaimed and
-            // get reaped. Skip the whole VRF's rows this pass; once
-            // it turns Ready the claim or the next reap pass decides.
-            if !ready_l3vxlan_ifindex.contains_key(&vrf_id) {
+            if failed_route_ifindexes.contains(&ifindex) {
                 continue;
             }
-            if desired_neighbor_keys.contains(&(ifindex, next_hop)) {
+            let receipt = self.state.adopted_l3_neighbors[&(ifindex, next_hop)];
+            match l3_neighbor_receipt_withdrawal(
+                &receipt,
+                ifindex,
+                next_hop,
+                &fresh,
+                &self.state.l3_retained_vrfs,
+                ip_vrfs,
+            ) {
+                L3Withdrawal::Exact => {}
+                L3Withdrawal::Inconclusive => continue,
+                L3Withdrawal::Absent | L3Withdrawal::Foreign => {
+                    self.state.adopted_l3_neighbors.remove(&(ifindex, next_hop));
+                    continue;
+                }
+            }
+            let vrf_id = receipt.vrf_id;
+            if awaiting_claim(fresh.neighbors[&(ifindex, next_hop)].vrf_id, ifindex)
+                || desired_neighbor_keys.contains(&(ifindex, next_hop))
+            {
                 continue;
             }
             let op = DataplaneOp::RemoveL3Neighbor {
@@ -4993,25 +5021,48 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        let fdb_candidates: Vec<((u32, MacAddress), AdoptedL3VxlanFdb)> = self
-            .state
-            .adopted_l3_fdb
-            .iter()
-            .map(|(k, v)| (*k, *v))
-            .collect();
-        for ((ifindex, router_mac), row) in fdb_candidates {
+        let fdb_candidates: Vec<(u32, MacAddress)> =
+            self.state.adopted_l3_fdb.keys().copied().collect();
+        let mut released_nhg = false;
+        for (ifindex, router_mac) in fdb_candidates {
             self.state.progress.checkpoint();
-            // Same not-ready skip as the neighbor loop above.
-            if !ready_l3vxlan_ifindex.contains_key(&row.vrf_id) {
+            if failed_route_ifindexes.contains(&ifindex) {
                 continue;
             }
-            if desired_fdb_keys.contains(&(ifindex, router_mac)) {
+            let receipt = self.state.adopted_l3_fdb[&(ifindex, router_mac)];
+            let (vrf_id, target) = (receipt.vrf_id, receipt.value);
+            match l3_fdb_receipt_withdrawal(
+                &receipt,
+                ifindex,
+                router_mac,
+                &fresh,
+                &self.state.l3_retained_vrfs,
+                ip_vrfs,
+            ) {
+                L3Withdrawal::Exact => {}
+                L3Withdrawal::Inconclusive => continue,
+                L3Withdrawal::Absent | L3Withdrawal::Foreign => {
+                    // Drop the old group's receipt, never the replacement row.
+                    if let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = target {
+                        self.release_adopted_l3_fdb_nhg(
+                            crate::group_state::L3NhgKey::new(vrf_id, ifindex, router_mac),
+                            nh_id,
+                        );
+                        released_nhg = true;
+                    }
+                    self.state.adopted_l3_fdb.remove(&(ifindex, router_mac));
+                    continue;
+                }
+            }
+            if awaiting_claim(fresh.l3vxlan_fdb[&(ifindex, router_mac)].vrf_id, ifindex)
+                || desired_fdb_keys.contains(&(ifindex, router_mac))
+            {
                 continue;
             }
-            let res = match row.target {
+            let res = match target {
                 AdoptedL3VxlanFdbTarget::SingleDst { .. } => {
                     let op = DataplaneOp::RemoveL3VxlanFdb {
-                        vrf_id: row.vrf_id,
+                        vrf_id,
                         l3vxlan_ifindex: ifindex,
                         router_mac,
                     };
@@ -5019,7 +5070,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } => {
                     self.reap_adopted_l3_fdb_nhg(
-                        crate::group_state::L3NhgKey::new(row.vrf_id, ifindex, router_mac),
+                        crate::group_state::L3NhgKey::new(vrf_id, ifindex, router_mac),
                         ifindex,
                         router_mac,
                         nh_id,
@@ -5030,12 +5081,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             match res {
                 Ok(()) => {
                     self.state.adopted_l3_fdb.remove(&(ifindex, router_mac));
-                    if matches!(row.target, AdoptedL3VxlanFdbTarget::NexthopGroup { .. }) {
-                        let _ = self.cleanup_unreferenced_l3_adoptions().await;
-                    }
+                    released_nhg |= matches!(target, AdoptedL3VxlanFdbTarget::NexthopGroup { .. });
                     self.state.l3_adoption_since_report.l3vxlan_fdb_reaped += 1;
                     tracing::info!(
-                        vrf_id = row.vrf_id.as_u32(),
+                        vrf_id = vrf_id.as_u32(),
                         l3vxlan_ifindex = ifindex,
                         %router_mac,
                         "reaped adopted L3VXLAN FDB row that no Type 5 re-claimed"
@@ -5050,6 +5099,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
             }
+        }
+        if released_nhg && !self.state.adopted_l3_unreferenced.is_empty() {
+            let _ = self.cleanup_unreferenced_l3_adoptions().await;
         }
     }
 
@@ -5579,15 +5631,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let owned_groups: BTreeSet<_> = self
             .state
             .l3_groups
-            .iter_route_refs()
+            .iter_cleanup_refs()
             .map(|(&(_, prefix), group_key)| (*group_key, prefix))
             .collect();
-        let adopted_routes: BTreeSet<_> = self
-            .state
-            .adopted_l3_routes
-            .iter()
-            .map(|((_, prefix), row)| (row.table_id, *prefix))
-            .collect();
+        let adopted_routes: BTreeSet<_> = self.state.adopted_l3_routes.keys().copied().collect();
         let adopted_neighbors: BTreeSet<_> =
             self.state.adopted_l3_neighbors.keys().copied().collect();
         let adopted_fdb: BTreeSet<_> = self.state.adopted_l3_fdb.keys().copied().collect();
@@ -5729,12 +5776,27 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         needed.extend(
             self.state
                 .l3_groups
-                .iter_route_refs()
+                .iter_cleanup_refs()
                 .map(|(_, key)| key.vrf_id),
         );
-        needed.extend(self.state.adopted_l3_routes.keys().map(|(id, _)| *id));
-        needed.extend(self.state.adopted_l3_neighbors.values().copied());
-        needed.extend(self.state.adopted_l3_fdb.values().map(|row| row.vrf_id));
+        needed.extend(
+            self.state
+                .adopted_l3_routes
+                .values()
+                .map(|receipt| receipt.vrf_id),
+        );
+        needed.extend(
+            self.state
+                .adopted_l3_neighbors
+                .values()
+                .map(|receipt| receipt.vrf_id),
+        );
+        needed.extend(
+            self.state
+                .adopted_l3_fdb
+                .values()
+                .map(|receipt| receipt.vrf_id),
+        );
         self.state
             .l3_retained_vrfs
             .retain(|id, _| needed.contains(id));
@@ -5968,7 +6030,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // for both the drain plan and its census.
         let drain_intent = Arc::clone(&self.intent_rx.borrow());
         let l3_ip_vrfs = &drain_intent.ip_vrfs;
-        let l3_intent = &drain_intent.remote_ip_prefixes;
         let l3_drain_plan = if self.state.l3_owned.is_empty() && self.state.l3_groups.is_empty() {
             crate::l3_diff::L3Plan::default()
         } else {
@@ -5981,6 +6042,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 l3_ip_vrfs.as_ref(),
             )
         };
+        let mut occupied_fdb = None;
 
         if self.state.owned.is_empty()
             && self.state.owned.peer_sync.is_empty()
@@ -5994,9 +6056,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         {
             return;
         }
-
-        let ready_l3vxlan_empty: std::collections::BTreeMap<IpVrfId, u32> =
-            std::collections::BTreeMap::new();
 
         // Captured before the async block borrows `self` mutably.
         let drain_timeout = self.config.drain_timeout;
@@ -6422,13 +6481,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                     "L3 owned row is proven absent; retiring shutdown bookkeeping"
                                 );
                             }
-                            crate::l3_diff::record_l3_success(
-                                &mut self.state.l3_owned,
-                                op,
-                                &ready_l3vxlan_empty,
-                                l3_drain_scope,
-                                l3_intent.as_ref(),
-                            );
+                            crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             continue;
                         }
                         L3Withdrawal::Inconclusive => {
@@ -6459,6 +6512,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         &self.state.l3_groups,
                         &self.state.l3_retained_vrfs,
                         l3_ip_vrfs.as_ref(),
+                        &mut occupied_fdb,
                     ) {
                         Some(L3Withdrawal::Exact) | None => {}
                         Some(L3Withdrawal::Absent | L3Withdrawal::Foreign) => {
@@ -6490,13 +6544,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 ?op,
                                 "foreign row under owned L3 key at shutdown; drain skips it"
                             );
-                            crate::l3_diff::record_l3_success(
-                                &mut self.state.l3_owned,
-                                op,
-                                &ready_l3vxlan_empty,
-                                l3_ip_vrfs.as_ref(),
-                                l3_intent.as_ref(),
-                            );
+                            crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             continue;
                         }
                         L3ForeignDisposition::SpareNhgRow => {
@@ -6529,13 +6577,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if let Err(e) = result {
                     tracing::debug!(error = %e, ?op, "L3 drain op failed");
                 } else {
-                    crate::l3_diff::record_l3_success(
-                        &mut self.state.l3_owned,
-                        op,
-                        &ready_l3vxlan_empty,
-                        l3_drain_scope,
-                        l3_intent.as_ref(),
-                    );
+                    crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                 }
             }
             // A withheld delete, or one whose reply was lost, leaves a
@@ -8991,13 +9033,14 @@ async fn apply_remove_l3_fdb_nhg<D>(
 where
     D: crate::dataplane::NexthopOps,
 {
-    let Some(group) = state.l3_groups.group(&group_key).cloned() else {
+    let Some(group) = state.l3_groups.group(&group_key) else {
         state
             .l3_groups
             .record_route_unref_from_group(group_key, route);
         return Ok(());
     };
-    let last_ref = group.ref_routes.len() <= 1 && group.ref_routes.contains(&route);
+    let last_ref = group.displaced == Some(route)
+        || (group.ref_routes.len() == 1 && group.ref_routes.contains(&route));
     if !last_ref {
         state
             .l3_groups
@@ -9013,7 +9056,6 @@ where
             .remove_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac)
             .await?;
     }
-    state.pending_deletes.insert(group.id);
     let delta = state
         .l3_groups
         .record_route_unref_from_group(group_key, route);
@@ -9022,9 +9064,12 @@ where
 }
 
 fn cleanup_l3_ref_delta(state: &mut ActorState, delta: crate::group_state::L3RefDelta) {
-    let crate::group_state::L3RefDelta::GroupShouldDelete { members, .. } = delta else {
+    let crate::group_state::L3RefDelta::GroupShouldDelete { id, members } = delta else {
         return;
     };
+    // A withdrawal (or a retired displaced row) released the group's
+    // last route. GC rechecks kernel FDB references before deleting it.
+    state.pending_deletes.insert(id);
     for ip in members {
         state.progress.checkpoint();
         if state.l3_groups.vtep_nh_is_orphan(&ip)
@@ -9633,6 +9678,92 @@ fn l3_op_vrf_id(op: &DataplaneOp) -> Option<IpVrfId> {
     }
 }
 
+/// Owned and adopted routes use the same fresh device, table and gateway proof.
+fn l3_adopted_route_withdrawal(
+    receipt: &AdoptedL3RouteReceipt,
+    table_id: u32,
+    prefix: EvpnIpPrefixValue,
+    live: &crate::l3_adoption::L3AdoptionDump,
+    current: &IpVrfTable,
+) -> L3Withdrawal {
+    l3_route_withdrawal_for(
+        receipt.vrf_id,
+        prefix,
+        table_id,
+        receipt.l3vxlan_ifindex,
+        &receipt.next_hops,
+        live,
+        current,
+    )
+}
+
+/// An unreadable MAC is not proof of absence or an exact match.
+fn l3_neighbor_receipt_withdrawal(
+    receipt: &L3ResolutionReceipt<Option<MacAddress>>,
+    ifindex: u32,
+    next_hop: IpAddr,
+    live: &crate::l3_adoption::L3AdoptionDump,
+    departed: &BTreeMap<IpVrfId, IpVrf>,
+    current: &IpVrfTable,
+) -> L3Withdrawal {
+    if live.ifindex_absent(ifindex) {
+        return L3Withdrawal::Absent;
+    }
+    let Some(census_vrf) =
+        l3_resolution_census_vrf(receipt.vrf_id, ifindex, live, departed, current)
+    else {
+        return L3Withdrawal::Inconclusive;
+    };
+    let key = (ifindex, next_hop);
+    let foreign = live.foreign_neighbors.contains(&key);
+    match live.neighbors.get(&key) {
+        Some(_) if foreign => L3Withdrawal::Inconclusive,
+        Some(row) if row.vrf_id != census_vrf => L3Withdrawal::Inconclusive,
+        Some(row) => match (row.router_mac, receipt.value) {
+            (Some(observed), Some(adopted)) if observed == adopted => L3Withdrawal::Exact,
+            (Some(_), Some(_)) => L3Withdrawal::Foreign,
+            // An unreadable value on either side is not proof.
+            _ => L3Withdrawal::Inconclusive,
+        },
+        None if foreign => L3Withdrawal::Foreign,
+        None => L3Withdrawal::Absent,
+    }
+}
+
+/// Compare the full target: moving a MAC between single-destination
+/// and group forwarding replaces the original row.
+fn l3_fdb_receipt_withdrawal(
+    receipt: &L3ResolutionReceipt<AdoptedL3VxlanFdbTarget>,
+    ifindex: u32,
+    router_mac: MacAddress,
+    live: &crate::l3_adoption::L3AdoptionDump,
+    departed: &BTreeMap<IpVrfId, IpVrf>,
+    current: &IpVrfTable,
+) -> L3Withdrawal {
+    if live.ifindex_absent(ifindex) {
+        return L3Withdrawal::Absent;
+    }
+    let Some(census_vrf) =
+        l3_resolution_census_vrf(receipt.vrf_id, ifindex, live, departed, current)
+    else {
+        return L3Withdrawal::Inconclusive;
+    };
+    let key = (ifindex, router_mac);
+    let foreign = live.foreign_fdb.contains(&key);
+    match live.l3vxlan_fdb.get(&key) {
+        Some(_) if foreign => L3Withdrawal::Inconclusive,
+        Some(row) if row.vrf_id != census_vrf => L3Withdrawal::Inconclusive,
+        Some(row) => match (row.target, receipt.value) {
+            (AdoptedL3VxlanFdbTarget::SingleDst { dst: None }, _)
+            | (_, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }) => L3Withdrawal::Inconclusive,
+            (observed, expected) if observed == expected => L3Withdrawal::Exact,
+            _ => L3Withdrawal::Foreign,
+        },
+        None if foreign => L3Withdrawal::Foreign,
+        None => L3Withdrawal::Absent,
+    }
+}
+
 /// Add one retained definition unless `IpVrfTable`'s own indexed
 /// uniqueness checks reject it. First definition wins for a given id,
 /// table or name.
@@ -9763,6 +9894,9 @@ fn l3_route_withdrawal_for(
     live: &crate::l3_adoption::L3AdoptionDump,
     current: &IpVrfTable,
 ) -> L3Withdrawal {
+    if live.ifindex_absent(l3vxlan_ifindex) {
+        return L3Withdrawal::Absent;
+    }
     let Some((verified_table, verified_ifindex)) =
         l3_verified_identity(vrf_id, Some(table_id), l3vxlan_ifindex, live)
     else {
@@ -9815,21 +9949,25 @@ fn l3_verified_table_owner(
     .then_some(owner.id)
 }
 
-/// Same successor resolution for a neighbor / scalar-FDB receipt,
-/// whose original table comes from the departed definition rather than
-/// the op itself.
+/// Resolution rows live on the device, not in the route table. A successor
+/// must own the table at departure, even if it changed since the row was written.
 fn l3_resolution_census_vrf(
     vrf_id: IpVrfId,
-    target_ifindex: u32,
+    ifindex: u32,
     live: &crate::l3_adoption::L3AdoptionDump,
     departed: &BTreeMap<IpVrfId, IpVrf>,
     current: &IpVrfTable,
 ) -> Option<IpVrfId> {
-    if l3_verified_identity(vrf_id, None, target_ifindex, live).is_some() {
+    if l3_verified_identity(vrf_id, None, ifindex, live).is_some() {
         return Some(vrf_id);
     }
-    let old = departed.get(&vrf_id)?;
-    l3_verified_table_owner(old.table_id, vrf_id, target_ifindex, live, current)
+    l3_verified_table_owner(
+        departed.get(&vrf_id)?.table_id,
+        vrf_id,
+        ifindex,
+        live,
+        current,
+    )
 }
 
 /// Revalidate one owned L3 withdrawal against the complete census.
@@ -9842,10 +9980,6 @@ fn l3_resolution_census_vrf(
 /// the row absent before identity is considered; an unknown or partial
 /// inventory proves nothing. A delete is authorized only for
 /// [`L3Withdrawal::Exact`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "one place compares each withdrawal family with its owned value"
-)]
 fn l3_withdrawal_revalidation(
     op: &DataplaneOp,
     live: &crate::l3_adoption::L3AdoptionDump,
@@ -9853,28 +9987,6 @@ fn l3_withdrawal_revalidation(
     departed: &BTreeMap<IpVrfId, IpVrf>,
     current: &IpVrfTable,
 ) -> Option<L3Withdrawal> {
-    let receipt_ifindex = match op {
-        DataplaneOp::RemoveRemoteIpRoute {
-            l3vxlan_ifindex, ..
-        }
-        | DataplaneOp::RemoveRemoteIpRouteEcmp {
-            l3vxlan_ifindex, ..
-        }
-        | DataplaneOp::RemoveL3Neighbor {
-            l3vxlan_ifindex, ..
-        }
-        | DataplaneOp::RemoveL3VxlanFdb {
-            l3vxlan_ifindex, ..
-        } => Some(*l3vxlan_ifindex),
-        _ => None,
-    };
-    // A complete link inventory with no device at the receipt's output
-    // ifindex proves the row cannot exist: destroying the device
-    // flushes its routes and neighbor / FDB rows. This outranks identity
-    // verification, which fails closed once the device is gone.
-    if receipt_ifindex.is_some_and(|ifindex| live.ifindex_absent(ifindex)) {
-        return Some(L3Withdrawal::Absent);
-    }
     match op {
         DataplaneOp::RemoveRemoteIpRoute {
             vrf_id,
@@ -9907,44 +10019,32 @@ fn l3_withdrawal_revalidation(
             current,
         )),
         DataplaneOp::RemoveL3Neighbor {
+            l3vxlan_ifindex, ..
+        }
+        | DataplaneOp::RemoveL3VxlanFdb {
+            l3vxlan_ifindex, ..
+        } if live.ifindex_absent(*l3vxlan_ifindex) => Some(L3Withdrawal::Absent),
+        DataplaneOp::RemoveL3Neighbor {
             vrf_id,
             l3vxlan_ifindex,
             next_hop,
             ..
         } => {
-            // The plan carries the receipt's original owner. A verified
-            // original scope names it directly; otherwise only an exact
-            // verified successor of the departed definition's table and
-            // device does. Never resolve the device to whichever VRF
-            // owns that ifindex in the current config.
-            let Some(census_vrf) =
-                l3_resolution_census_vrf(*vrf_id, *l3vxlan_ifindex, live, departed, current)
+            let Some(receipt) = owned
+                .kernel_neighbors
+                .get(&(*l3vxlan_ifindex, *next_hop))
+                .filter(|r| r.vrf_id == *vrf_id)
             else {
                 return Some(L3Withdrawal::Inconclusive);
             };
-            let key = (*l3vxlan_ifindex, *next_hop);
-            let foreign = live.foreign_neighbors.contains(&key);
-            match live.neighbors.get(&key) {
-                Some(_) if foreign => Some(L3Withdrawal::Inconclusive),
-                Some(row) if row.vrf_id != census_vrf => Some(L3Withdrawal::Inconclusive),
-                Some(row) => match (
-                    row.router_mac,
-                    owned
-                        .kernel_neighbors
-                        .get(&key)
-                        .map(|receipt| receipt.value),
-                ) {
-                    (Some(observed), Some(owned_mac)) if observed == owned_mac => {
-                        Some(L3Withdrawal::Exact)
-                    }
-                    (Some(_), Some(_)) => Some(L3Withdrawal::Foreign),
-                    // No owned value to compare against: the row could
-                    // be ours, so this is not foreign evidence.
-                    _ => Some(L3Withdrawal::Inconclusive),
-                },
-                None if foreign => Some(L3Withdrawal::Foreign),
-                None => Some(L3Withdrawal::Absent),
-            }
+            Some(l3_neighbor_receipt_withdrawal(
+                &receipt.map(Some),
+                *l3vxlan_ifindex,
+                *next_hop,
+                live,
+                departed,
+                current,
+            ))
         }
         DataplaneOp::RemoveL3VxlanFdb {
             vrf_id,
@@ -9952,41 +10052,21 @@ fn l3_withdrawal_revalidation(
             router_mac,
             ..
         } => {
-            // Same owner rule as neighbors: an unverified receipt
-            // device never authorizes a delete, and a row attributed to
-            // any owner other than the expected one is inconsistent
-            // evidence, never a delete.
-            let Some(census_vrf) =
-                l3_resolution_census_vrf(*vrf_id, *l3vxlan_ifindex, live, departed, current)
+            let Some(receipt) = owned
+                .kernel_fdb
+                .get(&(*l3vxlan_ifindex, *router_mac))
+                .filter(|r| r.vrf_id == *vrf_id)
             else {
                 return Some(L3Withdrawal::Inconclusive);
             };
-            let key = (*l3vxlan_ifindex, *router_mac);
-            let foreign = live.foreign_fdb.contains(&key);
-            match live.l3vxlan_fdb.get(&key) {
-                Some(_) if foreign => Some(L3Withdrawal::Inconclusive),
-                Some(row) if row.vrf_id != census_vrf => Some(L3Withdrawal::Inconclusive),
-                Some(row) => match (
-                    &row.target,
-                    owned.kernel_fdb.get(&key).map(|receipt| receipt.value),
-                ) {
-                    (
-                        AdoptedL3VxlanFdbTarget::SingleDst {
-                            dst: Some(observed),
-                        },
-                        Some(owned_dst),
-                    ) if *observed == owned_dst => Some(L3Withdrawal::Exact),
-                    (AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(_) }, Some(_))
-                    | (AdoptedL3VxlanFdbTarget::NexthopGroup { .. }, _) => {
-                        Some(L3Withdrawal::Foreign)
-                    }
-                    // Unreadable destination or no owned value: the
-                    // exact row is not proven.
-                    _ => Some(L3Withdrawal::Inconclusive),
-                },
-                None if foreign => Some(L3Withdrawal::Foreign),
-                None => Some(L3Withdrawal::Absent),
-            }
+            Some(l3_fdb_receipt_withdrawal(
+                &receipt.map(|dst| AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) }),
+                *l3vxlan_ifindex,
+                *router_mac,
+                live,
+                departed,
+                current,
+            ))
         }
         _ => None,
     }
@@ -9997,7 +10077,7 @@ fn l3_withdrawal_revalidation(
 /// Returns `None` for every other op. The delete is authorized only
 /// when the census proves the exact owned NHG row under the original
 /// VRF/device identity, the live row names this group's kernel ID, and
-/// no still-installed physical route receipt depends on the group.
+/// no still-installed physical route receipt looks up this row.
 ///
 /// An absent or replaced row keeps the kernel row untouched but still
 /// permits the refcount teardown (`Absent` / `Foreign`); an unproven
@@ -10013,6 +10093,7 @@ fn l3_nhg_row_withdrawal(
     groups: &crate::group_state::L3FdbNhgOwnedMap,
     departed: &BTreeMap<IpVrfId, IpVrf>,
     current: &IpVrfTable,
+    occupied_fdb: &mut Option<BTreeSet<(u32, MacAddress)>>,
 ) -> Option<L3Withdrawal> {
     let DataplaneOp::RemoveL3FdbNhg {
         vrf_id,
@@ -10025,54 +10106,52 @@ fn l3_nhg_row_withdrawal(
     else {
         return None;
     };
-    // The physical receipt is the dependency evidence. Releasing its
-    // group ref while the kernel route is still installed would let a
-    // later last-ref delete remove the row and group that the route
-    // forwards through.
-    if owned
-        .installs
-        .get(&(*table_id, *prefix))
-        .is_some_and(|install| install.route_installed)
-    {
-        return Some(L3Withdrawal::Inconclusive);
-    }
-    // A destroyed device flushes its rows with it: the refcount
-    // teardown may proceed, but no kernel row remains to delete.
-    if live.ifindex_absent(*l3vxlan_ifindex) {
-        return Some(L3Withdrawal::Absent);
-    }
-    let Some(census_vrf) =
-        l3_resolution_census_vrf(*vrf_id, *l3vxlan_ifindex, live, departed, current)
-    else {
-        return Some(L3Withdrawal::Inconclusive);
-    };
-    let Some(expected_id) = groups.group(group_key).map(|group| group.id) else {
+    let Some(group) = groups.group(group_key) else {
         // The group is no longer tracked, so no kernel object of ours
         // is protected here. Keep an unverified row but retire the
         // stale bookkeeping ref.
         return Some(L3Withdrawal::Absent);
     };
-    let key = (*l3vxlan_ifindex, *router_mac);
-    let foreign = live.foreign_fdb.contains(&key);
-    match live.l3vxlan_fdb.get(&key) {
-        Some(_) if foreign => Some(L3Withdrawal::Inconclusive),
-        Some(row) if row.vrf_id != census_vrf => Some(L3Withdrawal::Inconclusive),
-        Some(row) => match row.target {
-            crate::l3_adoption::AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
-                if nh_id == expected_id =>
-            {
-                Some(L3Withdrawal::Exact)
-            }
-            // A different NHG ID or a scalar destination belongs to
-            // another owner of this key; never delete it.
-            crate::l3_adoption::AdoptedL3VxlanFdbTarget::NexthopGroup { .. }
-            | crate::l3_adoption::AdoptedL3VxlanFdbTarget::SingleDst { .. } => {
-                Some(L3Withdrawal::Foreign)
-            }
-        },
-        None if foreign => Some(L3Withdrawal::Foreign),
-        None => Some(L3Withdrawal::Absent),
+    if group.displaced.is_none()
+        && owned
+            .installs
+            .get(&(*table_id, *prefix))
+            .is_some_and(|r| r.route_installed)
+    {
+        return Some(L3Withdrawal::Inconclusive);
     }
+    let withdrawal = l3_fdb_receipt_withdrawal(
+        &L3ResolutionReceipt {
+            vrf_id: *vrf_id,
+            value: AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: group.id },
+        },
+        *l3vxlan_ifindex,
+        *router_mac,
+        live,
+        departed,
+        current,
+    );
+    // A transfer can precede the replacement route ACK. Only the
+    // displaced case needs the physical dependency index, and only
+    // once in the removal phase (before this plan installs any rows).
+    if group.displaced.is_some() && withdrawal == L3Withdrawal::Exact {
+        let occupied = occupied_fdb.get_or_insert_with(|| {
+            let installs = owned
+                .installs
+                .values()
+                .filter(|r| r.route_installed)
+                .map(|r| (r.l3vxlan_ifindex, r.router_mac));
+            let referenced = groups
+                .iter_groups()
+                .filter(|(_, g)| !g.ref_routes.is_empty())
+                .map(|(k, _)| (k.l3vxlan_ifindex, k.router_mac));
+            installs.chain(referenced).collect()
+        });
+        if occupied.contains(&(*l3vxlan_ifindex, *router_mac)) {
+            return Some(L3Withdrawal::Inconclusive);
+        }
+    }
+    Some(withdrawal)
 }
 
 fn managed_op_key(op: &DataplaneOp) -> Option<ManagedNetdevOpKey> {
@@ -12820,6 +12899,156 @@ mod l3_identity_guard_tests {
         assert_eq!(
             l3_withdrawal_revalidation(&op, &live, &owned, &departed, &current),
             Some(L3Withdrawal::Inconclusive)
+        );
+    }
+
+    fn scoped() -> L3AdoptionDump {
+        let mut live = L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(101), (TABLE_ID, IFINDEX));
+        live
+    }
+
+    fn receipt<T>(value: T) -> L3ResolutionReceipt<T> {
+        L3ResolutionReceipt {
+            vrf_id: vrf(101),
+            value,
+        }
+    }
+
+    #[test]
+    fn adopted_route_reap_requires_the_exact_original_shape() {
+        let current = current();
+        let receipt = AdoptedL3RouteReceipt {
+            vrf_id: vrf(101),
+            l3vxlan_ifindex: IFINDEX,
+            next_hop: hop(),
+            next_hops: vec![hop()],
+        };
+        let route = |live: &L3AdoptionDump| {
+            l3_adopted_route_withdrawal(&receipt, TABLE_ID, prefix(), live, &current)
+        };
+        let dump = |row: Option<AdoptedL3Route>| {
+            let mut live = scoped();
+            if let Some(row) = row {
+                live.routes.insert((vrf(101), prefix()), row);
+            }
+            live
+        };
+        let other = "10.0.0.9".parse().unwrap();
+        let replaced = AdoptedL3Route {
+            next_hop: other,
+            next_hops: vec![other],
+            ..prior_row()
+        };
+        let moved = AdoptedL3Route {
+            l3vxlan_ifindex: IFINDEX + 1,
+            ..prior_row()
+        };
+        let cases = [
+            ("exact", Some(prior_row()), L3Withdrawal::Exact),
+            ("gateway replaced", Some(replaced), L3Withdrawal::Foreign),
+            ("device moved", Some(moved), L3Withdrawal::Foreign),
+            ("absent", None, L3Withdrawal::Absent),
+        ];
+        for (name, row, expected) in cases {
+            assert_eq!(route(&dump(row)), expected, "{name}");
+        }
+        let mut unusable = scoped();
+        unusable.unusable_routes.insert((vrf(101), prefix()));
+        let mut ambiguous = dump(Some(prior_row()));
+        ambiguous.foreign_routes.insert((vrf(101), prefix()));
+        for (name, live) in [
+            ("unusable", unusable),
+            ("foreign collision", ambiguous),
+            ("unverified", L3AdoptionDump::default()),
+        ] {
+            assert_eq!(route(&live), L3Withdrawal::Inconclusive, "{name}");
+        }
+    }
+
+    #[test]
+    fn adopted_neighbor_reap_compares_the_original_mac() {
+        let current = current();
+        let departed = BTreeMap::new();
+        let receipt = receipt(Some(router_mac()));
+        let neighbor = |r: &L3ResolutionReceipt<Option<MacAddress>>, live: &L3AdoptionDump| {
+            l3_neighbor_receipt_withdrawal(r, IFINDEX, hop(), live, &departed, &current)
+        };
+        let dump = |mac: Option<MacAddress>| {
+            let mut live = scoped();
+            live.neighbors.insert(
+                (IFINDEX, hop()),
+                AdoptedL3Neighbor {
+                    vrf_id: vrf(101),
+                    router_mac: mac,
+                },
+            );
+            live
+        };
+        let reused = MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]);
+        for (name, live, expected) in [
+            ("exact", dump(Some(router_mac())), L3Withdrawal::Exact),
+            ("address reused", dump(Some(reused)), L3Withdrawal::Foreign),
+            ("unreadable fresh", dump(None), L3Withdrawal::Inconclusive),
+            ("absent", scoped(), L3Withdrawal::Absent),
+        ] {
+            assert_eq!(neighbor(&receipt, &live), expected, "{name}");
+        }
+        let blind = receipt.map(|_| None);
+        assert_eq!(
+            neighbor(&blind, &dump(Some(router_mac()))),
+            L3Withdrawal::Inconclusive,
+            "unreadable adopted MAC"
+        );
+        let mut moved = dump(Some(router_mac()));
+        moved
+            .verified_scopes
+            .insert(vrf(101), (TABLE_ID, IFINDEX + 1));
+        assert_eq!(
+            neighbor(&receipt, &moved),
+            L3Withdrawal::Inconclusive,
+            "device moved"
+        );
+    }
+
+    #[test]
+    fn adopted_fdb_reap_compares_the_original_target() {
+        let current = current();
+        let departed = BTreeMap::new();
+        let nhg = AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: 7 };
+        let receipt = receipt(nhg);
+        let fdb = |r: &L3ResolutionReceipt<AdoptedL3VxlanFdbTarget>, live: &L3AdoptionDump| {
+            l3_fdb_receipt_withdrawal(r, IFINDEX, router_mac(), live, &departed, &current)
+        };
+        let dump = |target: AdoptedL3VxlanFdbTarget| {
+            let mut live = scoped();
+            live.l3vxlan_fdb.insert(
+                (IFINDEX, router_mac()),
+                AdoptedL3VxlanFdb {
+                    vrf_id: vrf(101),
+                    target,
+                },
+            );
+            live
+        };
+        let cases = [
+            ("exact NHG", dump(nhg), L3Withdrawal::Exact),
+            (
+                "rebuilt NHG",
+                dump(AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: 8 }),
+                L3Withdrawal::Foreign,
+            ),
+            ("absent", scoped(), L3Withdrawal::Absent),
+        ];
+        for (name, live, expected) in cases {
+            assert_eq!(fdb(&receipt, &live), expected, "{name}");
+        }
+        let scalar = receipt.map(|_| AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(hop()) });
+        let unreadable = dump(AdoptedL3VxlanFdbTarget::SingleDst { dst: None });
+        assert_eq!(
+            fdb(&scalar, &unreadable),
+            L3Withdrawal::Inconclusive,
+            "unreadable target"
         );
     }
 }
