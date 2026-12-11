@@ -491,11 +491,12 @@ async fn strict_handshake_timeout_after_remote_admin_permit_restores_the_hold() 
 }
 
 #[tokio::test]
-async fn strict_reenable_withholds_until_ack_no_leak_no_deadlock() {
-    // The #2 tight-race fix: a strict re-enable always withholds (never trusts a
-    // possibly-stale Up), so it cannot leak BGP before the fresh state; and the
-    // reconcile ack re-reporting the still-Up session (the coalesced case, where
-    // no fresh edge will come) releases it — so it does not deadlock either.
+async fn strict_reenable_withholds_until_fresh_up_on_new_revision() {
+    // A strict re-enable always withholds (never trusts a possibly-stale Up)
+    // and advances the BFD revision: even a coalesced disable→re-enable
+    // restarts BFD at the new revision (initial Down ack, then a fresh Up
+    // transition), so stale pre-disable events cannot leak BGP and the fresh
+    // Up releases the withhold.
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     let counters = Arc::new(BfdCouplingCounters::default());
     let (mut mgr, desired) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
@@ -505,9 +506,8 @@ async fn strict_reenable_withholds_until_ack_no_leak_no_deadlock() {
     mgr.handle_bfd_state_change(up(peer)).await;
     wait_counter(&counters.start, 1).await;
 
-    // Disable then re-enable: re-enable bumps the revision so a stale ack from
-    // the pre-disable session cannot leak a start, while an ack on the new
-    // revision releases the withhold.
+    // Disable then re-enable: re-enable bumps the revision so the actor
+    // restarts the BFD session at the new revision.
     mgr.peers.get_mut(&key(peer)).unwrap().enabled = false;
     mgr.set_bfd_peer_disabled(peer, true);
     mgr.peers.get_mut(&key(peer)).unwrap().enabled = true;
@@ -528,18 +528,30 @@ async fn strict_reenable_withholds_until_ack_no_leak_no_deadlock() {
     assert!(mgr.bfd_withholding(&peer));
     assert_eq!(counters.start.load(Ordering::SeqCst), 1);
 
-    // The reconcile ack on the new revision releases (no deadlock).
-    let mut fresh_ack = up_ack(peer);
-    fresh_ack.revision = desired
+    let new_revision = desired
         .borrow()
         .sessions
         .iter()
         .find(|session| session.peer == peer)
         .expect("re-enabled session published")
         .revision;
-    assert_ne!(fresh_ack.revision, 0);
-    mgr.handle_bfd_state_change(fresh_ack).await;
+    assert_ne!(new_revision, 0);
+
+    // Reconciling the replacement session emits a Down ack on the new revision,
+    // which keeps the strict withhold without emitting BfdDown.
+    let mut fresh_down_ack = down_ack(peer);
+    fresh_down_ack.revision = new_revision;
+    mgr.handle_bfd_state_change(fresh_down_ack).await;
+    assert!(mgr.bfd_withholding(&peer));
+    assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.start.load(Ordering::SeqCst), 1);
+
+    // Once the restarted BFD session reaches Up on the new revision, BGP starts.
+    let mut fresh_up = up(peer);
+    fresh_up.revision = new_revision;
+    mgr.handle_bfd_state_change(fresh_up).await;
     wait_counter(&counters.start, 2).await;
+    assert!(!mgr.bfd_withholding(&peer));
 }
 
 #[tokio::test]
@@ -2874,4 +2886,121 @@ async fn bfd_reload_reenabling_disabled_peer_bumps_revision_past_stale_admin_dow
         old_revision,
         "re-enabling across a reload must advance the BFD revision"
     );
+}
+
+#[tokio::test]
+async fn bfd_walk_seam_ignores_stale_admin_down_for_peer_reenabled_in_generation() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer(
+        &mut mgr,
+        peer,
+        fake_bfd_peer_handle(counters.clone()),
+        false,
+    );
+    let configured = HashMap::from([(peer, bfd_params(peer, false))]);
+    let (desired_tx, _desired_rx) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+    let (state_tx, state_rx) = crate::bfd_runtime::state_change_channel();
+    let (reload_tx, mut reload_rx) = mpsc::channel::<crate::bfd_runtime::BfdReloadCommand>(1);
+    mgr = mgr
+        .with_bfd_coupling(desired_tx, state_rx, configured)
+        .with_bfd_reload(reload_tx);
+    let old_revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
+
+    // Peer is disabled before the reload; the actor queues its AdminDown drain.
+    mgr.disable_peer(key(peer), None).await.unwrap();
+    wait_counter(&counters.stop, 1).await;
+    let mut stale_drain = local_admin_down(peer);
+    stale_drain.revision = old_revision;
+    state_tx.send(stale_drain);
+
+    // Reload generation starts and re-enables the peer while coupling.disabled
+    // still reflects the pre-generation drained set.
+    let coupling = mgr.bfd_coupling.as_mut().unwrap();
+    coupling.pending = Some(coupling.configured.clone());
+    coupling.reloading = true;
+    mgr.peers.get_mut(&key(peer)).unwrap().enabled = true;
+
+    // A walk seam mid-generation must not serve the pre-generation disable's
+    // AdminDown as a genuine Down against the re-enabled peer.
+    assert_eq!(
+        mgr.serve_bfd_events(16).await,
+        0,
+        "walk seam must ignore stale AdminDown for a pre-generation disabled peer"
+    );
+    assert!(
+        !mgr.bfd_withholding(&peer),
+        "stale AdminDown at a walk seam must not hold a peer re-enabled in the generation"
+    );
+    assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 0);
+    assert!(
+        !mgr.bfd_coupling
+            .as_ref()
+            .unwrap()
+            .prior_held
+            .contains(&peer)
+    );
+
+    // Commit advances the revision; the new revision's Down ack supersedes the
+    // queued AdminDown and leaves the re-enabled non-strict peer unheld.
+    let state_tx_actor = state_tx.clone();
+    let actor = tokio::spawn(async move {
+        let command = reload_rx.recv().await.unwrap();
+        let params = command
+            .desired
+            .sessions
+            .iter()
+            .find(|session| session.peer == peer)
+            .expect("peer present in reload desired set");
+        assert!(params.enabled);
+        let mut ack = down_ack(peer);
+        ack.revision = params.revision;
+        state_tx_actor.send(ack.clone());
+        command.reply.send(vec![ack]).unwrap();
+    });
+    mgr.commit_bfd_reload(None).await.unwrap();
+    actor.await.unwrap();
+
+    // Draining the coupling channel afterwards delivers only the new revision's
+    // Down ack, keeping BGP unheld.
+    assert_eq!(mgr.serve_bfd_events(16).await, 1);
+    assert!(!mgr.bfd_withholding(&peer));
+    assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bfd_abort_reload_bumps_revision_if_previously_disabled_peer_remains_enabled() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, desired) = coupled_mgr(peer, false, fake_bfd_peer_handle(counters.clone()));
+    let old_revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
+
+    mgr.disable_peer(key(peer), None).await.unwrap();
+    wait_counter(&counters.stop, 1).await;
+
+    // Simulate a generation that re-enabled the peer and aborted with the peer
+    // still enabled in the table.
+    let coupling = mgr.bfd_coupling.as_mut().unwrap();
+    coupling.pending = Some(coupling.configured.clone());
+    coupling.reloading = true;
+    mgr.peers.get_mut(&key(peer)).unwrap().enabled = true;
+
+    mgr.abort_bfd_reload();
+
+    let published = desired
+        .borrow()
+        .sessions
+        .iter()
+        .find(|session| session.peer == peer)
+        .cloned()
+        .expect("re-enabled peer published on abort");
+    assert!(published.enabled);
+    assert_ne!(published.revision, old_revision);
+
+    let mut stale_drain = local_admin_down(peer);
+    stale_drain.revision = old_revision;
+    mgr.handle_bfd_state_change(stale_drain).await;
+    assert!(!mgr.bfd_withholding(&peer));
+    assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 0);
 }
