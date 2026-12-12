@@ -1687,7 +1687,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);
         self.state.progress.checkpoint();
 
-        let mut snapshot = match self.dataplane.dump_snapshot().await {
+        // The dump can leave out the row of an unconfirmed write. Reading that
+        // one key is part of the dump: if it fails, the write stays pending.
+        let dumped = match self.dataplane.dump_snapshot().await {
+            Ok(mut s) => self.confirm_pending_fdb_attempt(&mut s).await.map(|()| s),
+            Err(e) => Err(e),
+        };
+        let mut snapshot = match dumped {
             Ok(s) => {
                 self.inventory_ready(InventoryRead::Snapshot);
                 s
@@ -1723,9 +1729,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         if self.state.pending_fdb_attempt.is_some() {
             // This complete dump settles the previous write even if intent
-            // keeps changing. Confirm the attempted key first in case the full
-            // dump omitted it. Only planning new writes needs fresh probes.
-            self.confirm_pending_fdb_attempt(&mut snapshot).await;
+            // keeps changing. Only planning new writes needs fresh probes.
             self.settle_pending_fdb_attempt(&snapshot, intent.remote_macs.as_ref());
             // Collect the group the settlement released before this pass
             // can hold cleanup again with another lost reply.
@@ -6324,10 +6328,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    /// A full dump can leave out the attempted row; read that one key before
-    /// the snapshot settles the write.
-    async fn confirm_pending_fdb_attempt(&mut self, snapshot: &mut KernelSnapshot) {
-        let key = match &self.state.pending_fdb_attempt {
+    /// The key of the unconfirmed write, if `snapshot` shows no row for it or
+    /// only the bridge half: the dump may have left out the rest.
+    fn skipped_pending_fdb_key(&self, snapshot: &KernelSnapshot) -> Option<FdbVlanKey> {
+        let key @ (vni, vlan, mac) = match &self.state.pending_fdb_attempt {
             Some(
                 PendingFdbAttempt::SelfLeg { vni, mac, vlan, .. }
                 | PendingFdbAttempt::Op(
@@ -6338,25 +6342,39 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     | DataplaneOp::RemoveFdbNhg { vni, mac, vlan, .. },
                 ),
             ) => (*vni, *vlan, *mac),
-            _ => return,
+            _ => return None,
         };
-        let (vni, vlan, mac) = key;
-        // A row with a destination or nexthop is not a skipped one.
-        if snapshot
+        snapshot
             .find_fdb_in_vlan(vni, mac, vlan)
-            .is_some_and(|row| !unproven_master_only(row))
-        {
-            return;
-        }
+            .is_none_or(unproven_master_only)
+            .then_some(key)
+    }
+
+    /// Read the key of the unconfirmed write if the dump may have left it out,
+    /// before the snapshot settles the write. An error means the answer is
+    /// still unknown and the write must stay pending.
+    async fn confirm_pending_fdb_attempt(
+        &mut self,
+        snapshot: &mut KernelSnapshot,
+    ) -> Result<(), DataplaneError> {
+        let Some((vni, vlan, mac)) = self.skipped_pending_fdb_key(snapshot) else {
+            return Ok(());
+        };
+        self.state.progress.checkpoint();
         match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
             Ok(Some(row)) => snapshot.insert_fdb(vni, row),
-            Ok(None) => {
+            // Without a VXLAN device for the VNI its row is gone too.
+            Ok(None) | Err(DataplaneError::LinkNotFound { .. }) => {
                 snapshot.remove_fdb_in_vlan(vni, mac, vlan);
             }
-            Err(error) => {
-                tracing::warn!(%error, ?vni, %mac, "lookup of the unconfirmed row failed");
-            }
+            // An ambiguous device, or a kernel without single-row reads:
+            // a retry gets the same answer, so the dump has to decide.
+            Err(DataplaneError::InvalidArgument(_)) => {}
+            Err(DataplaneError::Io(error))
+                if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) => {}
+            Err(error) => return Err(error),
         }
+        Ok(())
     }
 
     /// Settle the attempt against the first complete snapshot since it
@@ -7466,11 +7484,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             };
 
             // Settle a write whose outcome was never confirmed before
-            // the FDB loops below judge any row from it.
-            if let Some(snapshot) = drain_snapshot.as_mut()
+            // the FDB loops below judge any row from it. If that takes a
+            // lookup, it waits until the rows are deleted.
+            if let Some(snapshot) = &drain_snapshot
                 && self.state.pending_fdb_attempt.is_some()
+                && self.skipped_pending_fdb_key(snapshot).is_none()
             {
-                self.confirm_pending_fdb_attempt(snapshot).await;
                 let desired = self.intent_rx.borrow().remote_macs.clone();
                 self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
             }
@@ -7854,6 +7873,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // view. Never claim a clean drain: leave the GC and report
             // the remaining rows for the next startup's adoption sweep.
             if !fdb_drain_stopped && !l3_drain_withheld {
+                // An unsettled write holds back every nexthop delete.
+                if let Some(snapshot) = drain_snapshot.as_mut()
+                    && self.state.pending_fdb_attempt.is_some()
+                    && self.confirm_pending_fdb_attempt(snapshot).await.is_ok()
+                {
+                    let desired = self.intent_rx.borrow().remote_macs.clone();
+                    self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
+                }
                 self.state.last_held_delete_check = None;
                 let _ = self.drain_pending_deletes().await;
             }
