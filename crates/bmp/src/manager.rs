@@ -686,7 +686,9 @@ impl BmpManager {
                 let mut accepted = replay.is_valid()
                     && !active
                     && self.peer_up_cache.contains_key(&peer)
-                    && !collectors.is_empty();
+                    && !collectors.is_empty()
+                    // Last: from here the operator may be told of a reset.
+                    && replay.begin_view_reset();
                 if accepted {
                     let cached = self.peer_up_cache[&peer].1.clone();
                     let mut down_info = peer_info.clone();
