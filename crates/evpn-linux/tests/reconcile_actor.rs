@@ -5611,6 +5611,156 @@ async fn fdb_nhg_failing_census_with_only_held_ids_does_not_repeat_every_pass() 
     h.shutdown().await;
 }
 
+/// Steady-state kernel drift checks that each take wall time (< `periodic_dump`)
+/// must still run once per 60 s interval rather than skipping every second tick
+/// and waiting two minutes to repair a deleted nexthop group.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_drift_check_runs_every_interval_when_checks_take_time() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle
+        .delay_owned_nexthops_dump(Some(Duration::from_millis(200)));
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        1,
+        "startup adoption runs one dump_owned_nexthops"
+    );
+
+    // Let the first 60 s drift check run (taking 200 ms), then delete the
+    // owned nexthop group out of band at t = 70 s; the second 60 s tick
+    // (t = 120 s) must not be skipped and must repair it within one interval.
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+    for _ in 0..70u64 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "first 60 s drift check must have run by t=70s"
+    );
+    let _ = h.handle.force_remove_nexthop_op(group_id);
+
+    let mut repaired_at_secs = None;
+    for sec in 71..=182u64 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+        if repaired_at_secs.is_none() && h.handle.nexthop_ops().contains_key(&group_id) {
+            repaired_at_secs = Some(sec);
+        }
+    }
+
+    assert!(
+        repaired_at_secs.is_some_and(|s| s <= 121),
+        "deleted nexthop group must be repaired on the 120 s tick, repaired at {repaired_at_secs:?}s"
+    );
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        4,
+        "1 startup adoption + 3 drift checks across 3 intervals (no skipped ticks)"
+    );
+
+    h.shutdown().await;
+}
+
+/// A drift check slower than `periodic_dump` must not leave `last_drift_check`
+/// overdue in the past and immediately kick off another drift check on the next
+/// trigger or spin.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_slow_drift_check_does_not_immediately_repeat() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, inst.clone(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), 1);
+
+    // Make the drift check take 75 s (> 60 s periodic_dump).
+    h.handle
+        .delay_owned_nexthops_dump(Some(Duration::from_secs(75)));
+
+    // Advance across t = 60s (check starts) through t = 136s (check finishes at 135s).
+    for _ in 0..136 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "exactly one slow drift check must have run by t=136s"
+    );
+
+    // Unrelated intent changes right after the slow check finishes must NOT
+    // trigger an immediate back-to-back drift check.
+    for gen_idx in 2..=4u64 {
+        h.intent_tx
+            .send(intent(gen_idx, inst.clone(), table.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, gen_idx).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "slow check must not leave last_drift_check overdue and fire again on immediate intent triggers"
+    );
+
+    // Once a full interval elapses after completion (t >= 135 + 60 = 195s),
+    // the next periodic tick (t = 240s) runs the next drift check cleanly.
+    h.handle
+        .delay_owned_nexthops_dump(Some(Duration::from_millis(100)));
+    for _ in 0..95 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        3,
+        "drift check must resume on the next interval after the cooldown"
+    );
+
+    h.shutdown().await;
+}
+
 /// A held pending delete whose foreign reference disappears must be re-checked
 /// and collected within one 60 s interval (never waiting for a second tick
 /// because of timer drift or phase offset).

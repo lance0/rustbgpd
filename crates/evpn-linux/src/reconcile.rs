@@ -1485,6 +1485,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         reason = "one reconciliation pass preserves the plan's ordered safety checks"
     )]
     async fn reconcile_pass(&mut self) {
+        let pass_started = Instant::now();
         self.state.progress.checkpoint();
         self.state.reconcile_generation = self.state.reconcile_generation.saturating_add(1);
 
@@ -2205,8 +2206,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // Seed `last_drift_check` so the gate (elapsed >=
             // periodic_dump) defers the first drift cycle by one
             // interval instead of firing immediately on top of the
-            // startup dump.
-            self.state.last_drift_check = Some(Instant::now());
+            // startup dump. Anchor to `pass_started` (unless the pass
+            // itself took at least one interval) so the first periodic
+            // tick is not skipped by a few milliseconds.
+            self.state.last_drift_check = Some(drift_check_anchor(
+                pass_started,
+                Instant::now(),
+                self.config.periodic_dump,
+            ));
         }
 
         // ADR-0059 slice 3.5 PR 2: steady-state drift recovery.
@@ -2228,7 +2235,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // event) don't push extra netlink dumps onto the actor.
         // `last_drift_check` advances only when the dump succeeds —
         // a transient `dump_owned_nexthops` failure must not
-        // postpone the next attempt by a full interval.
+        // postpone the next attempt by a full interval. Anchor to
+        // `pass_started` so a check that takes time does not push the
+        // next periodic tick under `periodic_dump` and skip it, while
+        // clamping a check slower than `periodic_dump` to completion
+        // time so it does not leave the timer overdue and fire again
+        // immediately.
         if self.state.adoption_done && !adoption_flipped_this_pass && !self.state.drift_disabled {
             let due = self
                 .state
@@ -2243,7 +2255,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     )
                     .await
             {
-                self.state.last_drift_check = Some(Instant::now());
+                self.state.last_drift_check = Some(drift_check_anchor(
+                    pass_started,
+                    Instant::now(),
+                    self.config.periodic_dump,
+                ));
             }
         }
 
@@ -6803,6 +6819,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
 /// Helper — async sleep until an optional `Instant`. If `None`, sleeps
 /// forever (`tokio::select!` with this branch effectively disables it).
+/// Anchor `last_drift_check` to the start of the reconcile pass so a check
+/// that takes time does not push the next `periodic_dump` tick slightly under
+/// the interval and skip it. If the pass itself took at least one full
+/// interval, anchor to completion time instead so the timer does not remain
+/// overdue and immediately re-run on the next trigger.
+fn drift_check_anchor(pass_started: Instant, finished: Instant, interval: Duration) -> Instant {
+    if finished.saturating_duration_since(pass_started) >= interval {
+        finished
+    } else {
+        pass_started
+    }
+}
+
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(when) => sleep_until(when).await,
