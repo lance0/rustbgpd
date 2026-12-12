@@ -1770,9 +1770,23 @@ impl PeerSession {
                 let Some(id) = session_end_id(&update) else {
                     continue;
                 };
+                // An own end behind the own restart end is a purge of the
+                // retained routes. The RIB never saw this session's PeerUp, so
+                // a predecessor may still own them: name it as well.
+                let predecessor = if kept_own_end && id == own_id {
+                    self.established.supersedes()
+                } else {
+                    None
+                };
                 kept_own_end |= id == own_id;
                 self.rib_backlog
                     .push_back((late_session_end(update), OnRibAdmission::Nothing));
+                if let Some(session_id) = predecessor {
+                    self.rib_backlog.push_back((
+                        late_session_end(RibUpdate::PeerDown { peer, session_id }),
+                        OnRibAdmission::Nothing,
+                    ));
+                }
             }
             if !kept_own_end {
                 self.rib_backlog.push_back((

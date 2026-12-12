@@ -1690,3 +1690,120 @@ async fn a_held_peer_up_keeps_another_sessions_end_and_still_ends_itself() {
         }
     );
 }
+
+/// Session 1's routes are retained; session 2 replaces it but its `PeerUp` is
+/// held. After a TCP loss, `command` asks to purge them.
+async fn predecessor_routes_after(
+    command: Option<&str>,
+    foreign_end: bool,
+    superseded: u64,
+) -> usize {
+    let restart = || {
+        vec![Capability::GracefulRestart {
+            restart_state: true,
+            notification: true,
+            restart_time: 120,
+            families: vec![rustbgpd_wire::GracefulRestartFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: true,
+            }],
+        }]
+    };
+    let mut rib = GatedRib::spawn();
+    let (mut s1, s1_commands, _p1) =
+        established_with(rib.relay_tx.clone(), 1, None, None, retention, restart()).await;
+    let peer = s1.rib_peer();
+    negotiate_graceful_restart(&mut s1, true);
+    receive(&mut s1, first());
+    s1.process_read_buffer().await;
+    tcp_fails(&mut s1).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    rib.hold_full();
+    for _ in 0..3 {
+        rib.forward_one().await;
+    }
+    let registration = s1.established.registration().clone();
+    let cell = s1.gr_retained_connection.clone();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    let (mut s2, s2_commands, _p2) = established_with(
+        rib.relay_tx.clone(),
+        2,
+        Some(peer),
+        None,
+        |s| {
+            retention(s);
+            s.gr_retained_connection.inherit(&cell);
+            s.established
+                .registration()
+                .inherit(&registration, superseded);
+        },
+        restart(),
+    )
+    .await;
+    assert_eq!(s2.fsm.state(), SessionState::Established);
+    negotiate_graceful_restart(&mut s2, true);
+    tcp_fails(&mut s2).await;
+    if let Some(command) = command {
+        let (purged, _ack) = oneshot::channel();
+        let command = match command {
+            "reset" => PeerCommand::AdministrativeReset { reason: None },
+            "bfd" => PeerCommand::BfdDown,
+            "stop" => PeerCommand::Stop { reason: None },
+            "purgereset" => PeerCommand::PurgeReset,
+            "replace" => PeerCommand::ShutdownForReplacement {
+                reason: None,
+                hard_reset: false,
+                purged,
+            },
+            _ => unreachable!(),
+        };
+        let _ = s2.handle_command(command).await;
+    }
+    if foreign_end {
+        let _ = s2.send_to_rib(crate::session::inbound::late_session_end(
+            RibUpdate::PeerDown {
+                peer,
+                session_id: 777,
+            },
+        ));
+    }
+    owned(s2, s2_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+    rib.retained_stale(peer).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_purges_its_predecessors_routes_for_every_command() {
+    for command in ["reset", "bfd", "stop", "purgereset", "replace"] {
+        assert_eq!(
+            Box::pin(predecessor_routes_after(Some(command), false, 1)).await,
+            0,
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_tcp_loss_alone_keeps_its_predecessors_routes() {
+    assert_eq!(Box::pin(predecessor_routes_after(None, false, 1)).await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_for_another_session_does_not_purge_the_predecessor() {
+    assert_eq!(Box::pin(predecessor_routes_after(None, true, 1)).await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_predecessor_that_no_longer_owns_the_routes_changes_nothing() {
+    assert_eq!(
+        Box::pin(predecessor_routes_after(Some("reset"), false, 9)).await,
+        1
+    );
+}
