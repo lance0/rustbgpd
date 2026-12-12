@@ -50,7 +50,9 @@ use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 mod l3_census;
-use l3_census::{ReceiptKey, ReceiptSource, withdrawn_l3_rows};
+use l3_census::{
+    L3Confirm, ReceiptKey, ReceiptSource, resolution_of_standing_routes, withdrawn_l3_rows,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -1243,13 +1245,15 @@ struct ActorState {
     /// would spin the biased select branch and starve the
     /// periodic / retry / shutdown work that follows it.
     event_stream_open: bool,
-    /// Keyed lookups of the current pass, for L2 and L3 together.
+    /// Keyed lookups of the current pass. The L3 step starts again from zero:
+    /// L2 lookups that use up every pass must not hold it up.
     lookup_budget: LookupBudget,
-    /// The last pass had no lookup left for some L3 rows.
-    l3_confirm_followup: Option<Instant>,
-    /// Complete reads in a row that left out an L3 row which no lookup can
-    /// settle. Indexed by [`ReceiptSource`].
-    l3_missed_reads: [BTreeMap<crate::l3_adoption::L3RowKey, u8>; 2],
+    /// Open lookups of skipped L3 rows. Indexed by [`ReceiptSource`].
+    l3_confirm: [L3Confirm; 2],
+    /// Routes and neighbors of ours that may be gone: no lookup has settled
+    /// their withdrawal. If one is wanted again, it is written again. Router
+    /// MACs need no entry, because their repair compares them with every read.
+    l3_uncertain: BTreeSet<L3RowKey>,
     /// Follow-up timer for keyed remote-FDB confirmation (either cap/time
     /// continuation after `coalesce_window`, or exponential error backoff).
     confirm_remote_fdb_followup: Option<Instant>,
@@ -1322,8 +1326,8 @@ impl ActorState {
             l3_permanent_failures: BTreeMap::new(),
             event_stream_open: true,
             lookup_budget: LookupBudget::default(),
-            l3_confirm_followup: None,
-            l3_missed_reads: [BTreeMap::new(), BTreeMap::new()],
+            l3_confirm: <[L3Confirm; 2]>::default(),
+            l3_uncertain: BTreeSet::new(),
             confirm_remote_fdb_followup: None,
             confirm_remote_fdb_backoff: None,
             confirm_remote_fdb_cursor: None,
@@ -1442,7 +1446,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .into_iter()
                 .chain(held_delete_due)
                 .chain(self.state.confirm_remote_fdb_followup)
-                .chain(self.state.l3_confirm_followup)
+                .chain(self.state.l3_confirm.iter().filter_map(|it| it.followup))
                 .min();
 
             tokio::select! {
@@ -1752,7 +1756,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn reconcile_once(&mut self, from_periodic_tick: bool) {
         let pass_start_ms = self.state.now_ms();
         self.state.lookup_budget = LookupBudget::default();
-        self.state.l3_confirm_followup = None;
+        for confirm in &mut self.state.l3_confirm {
+            confirm.followup = confirm.followup.filter(|due| *due > Instant::now());
+        }
         self.reconcile_pass(from_periodic_tick).await;
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
@@ -2897,13 +2903,34 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
 
-            let l3_plan = crate::l3_diff::compute_l3_diff(
-                intent.remote_ip_prefixes.as_ref(),
-                &self.state.l3_owned,
-                &self.state.l3_groups,
-                &ready_l3vxlan_ifindex,
-                intent.ip_vrfs.as_ref(),
-            );
+            let diff = |owned: &crate::l3_diff::L3OwnedState| {
+                crate::l3_diff::compute_l3_diff(
+                    intent.remote_ip_prefixes.as_ref(),
+                    owned,
+                    &self.state.l3_groups,
+                    &ready_l3vxlan_ifindex,
+                    intent.ip_vrfs.as_ref(),
+                )
+            };
+            let mut l3_plan = diff(&self.state.l3_owned);
+            let owned = &self.state.l3_owned;
+            self.state.l3_uncertain.retain(|row| match row {
+                L3RowKey::Route(key) => owned.installs.contains_key(key),
+                L3RowKey::Neighbor(key) => owned.kernel_neighbors.contains_key(key),
+                L3RowKey::Fdb(_) => false,
+            });
+            if !self.state.l3_uncertain.is_empty() {
+                let withdrawn = BTreeSet::from_iter(withdrawn_l3_rows(&l3_plan.ops));
+                let mut certain = self.state.l3_owned.clone();
+                for row in self.state.l3_uncertain.difference(&withdrawn) {
+                    match row {
+                        L3RowKey::Route(key) => drop(certain.record_remove(key)),
+                        L3RowKey::Neighbor(key) => drop(certain.kernel_neighbors.remove(key)),
+                        L3RowKey::Fdb(_) => {}
+                    }
+                }
+                l3_plan = diff(&certain);
+            }
             let mut occupied_fdb = None;
             for drop in &l3_plan.drops {
                 tracing::debug!(?drop, "L3 install drop");
@@ -2992,13 +3019,40 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &l3_plan.ops
             };
             if let Some(live) = &mut l3_live {
+                self.state.lookup_budget = LookupBudget::default();
                 let rows = withdrawn_l3_rows(l3_ops_to_apply);
+                for row in &rows {
+                    self.state.l3_uncertain.remove(row);
+                }
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
+                self.state.l3_uncertain.extend(&live.unconfirmed);
             }
+            // While a route stays, so do the rows that resolve its gateways.
+            let mut held_rows = None;
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
+                if let [row @ (L3RowKey::Neighbor(_) | L3RowKey::Fdb(_))] =
+                    withdrawn_l3_rows(std::slice::from_ref(op))[..]
+                    && l3_live
+                        .as_ref()
+                        .is_some_and(|live| live.has_resolution(row))
+                    && held_rows
+                        .get_or_insert_with(|| {
+                            resolution_of_standing_routes(l3_ops_to_apply, &self.state.l3_owned)
+                        })
+                        .contains(&row)
+                {
+                    record_l3_prerequisite_failure(
+                        op,
+                        &mut failed_neighbor_keys,
+                        &mut failed_fdb_keys,
+                        &mut failed_l3_group_keys,
+                    );
+                    l3_pass_had_failures = true;
+                    continue;
+                }
                 // An exact-row delete is authorized only by the complete
                 // census under the original VRF/device identity. Absent
                 // retires the bookkeeping, foreign relinquishes without a
@@ -3412,6 +3466,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     Ok(L3NhgApplyOutcome::Applied) => {
                         crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
+                        if let Some(row) = l3_key.map(L3RowKey::of_op) {
+                            self.state.l3_uncertain.remove(&row);
+                        }
                         if let Some(key) = l3_key.as_ref() {
                             self.state.l3_permanent_failures.remove(key);
                             self.state.l3_retry.record_success(*key);
@@ -6205,7 +6262,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .map(|&key| L3RowKey::Neighbor(key)),
             )
             .chain(state.adopted_l3_fdb.keys().map(|&key| L3RowKey::Fdb(key)))
-            .map(|row| (row, None))
             .collect();
         self.confirm_skipped_l3(&mut fresh, ReceiptSource::Adopted, adopted)
             .await;
@@ -6231,7 +6287,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // A refused route delete keeps forwarding through its original device.
+        // A route that stays keeps forwarding through its original device.
         let mut failed_route_ifindexes = BTreeSet::new();
         let route_candidates: Vec<(u32, EvpnIpPrefixValue)> =
             self.state.adopted_l3_routes.keys().copied().collect();
@@ -6240,7 +6296,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let receipt = &self.state.adopted_l3_routes[&(table_id, prefix)];
             match l3_adopted_route_withdrawal(receipt, table_id, prefix, &fresh, ip_vrfs) {
                 L3Withdrawal::Exact => {}
-                L3Withdrawal::Inconclusive => continue,
+                L3Withdrawal::Inconclusive => {
+                    failed_route_ifindexes.insert(receipt.l3vxlan_ifindex);
+                    continue;
+                }
                 L3Withdrawal::Absent | L3Withdrawal::Foreign => {
                     self.state.adopted_l3_routes.remove(&(table_id, prefix));
                     continue;
@@ -7792,10 +7851,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             };
             if let Some(live) = &mut l3_drain_live {
                 self.state.lookup_budget = LookupBudget::default();
-                let rows = withdrawn_l3_rows(&l3_drain_plan.ops)
-                    .into_iter()
-                    .map(|(row, _)| (row, None))
-                    .collect();
+                self.state.l3_confirm = Default::default();
+                let rows = withdrawn_l3_rows(&l3_drain_plan.ops);
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
             }

@@ -211,6 +211,15 @@ impl L3AdoptionDump {
         }
     }
 
+    /// Whether this read has a marked neighbor or router MAC at `row`.
+    pub(crate) fn has_resolution(&self, row: L3RowKey) -> bool {
+        match row {
+            L3RowKey::Route(_) => false,
+            L3RowKey::Neighbor(key) => self.neighbors.contains_key(&key),
+            L3RowKey::Fdb(key) => self.l3vxlan_fdb.contains_key(&key),
+        }
+    }
+
     /// True only when this census's complete link inventory proves no
     /// device exists at `ifindex`.
     ///

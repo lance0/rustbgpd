@@ -61,7 +61,9 @@ use crate::l3_adoption::{
 };
 
 use super::ip_vrf;
-use super::request::{DUMP_TIMEOUT, FdbRequest, neighbour_dump};
+use super::request::{
+    DUMP_TIMEOUT, FdbRequest, LOOKUP_TIMEOUT, SKIPPED_L3_ROW_TIMEOUT, neighbour_dump,
+};
 use super::routes::{
     IpVrfRoutingResolution, RouteAnswer, extract_output_ifindex, extract_prefix, extract_table_id,
     find_route,
@@ -140,17 +142,20 @@ pub(crate) fn classify_adoption_route(
 /// ADR-0079 route marker: `RTPROT_BGP` and `RTNH_F_ONLINK` together.
 ///
 /// For an IPv6 multipath route the kernel sets `onlink` only on the paths.
+/// For IPv4 it sets the flag of our routes on the route as well; a route with
+/// flags on the paths alone is another program's.
 /// A route via a nexthop object is never ours: our routes name their
 /// gateways. The kernel deletes such an IPv6 route whatever gateway the
 /// request names.
 fn has_route_marker(msg: &RouteMessage) -> bool {
     msg.header.protocol == RouteProtocol::Bgp
         && (msg.header.flags.contains(RouteFlags::Onlink)
-            || msg.attributes.iter().any(|attribute| {
-                matches!(attribute, RouteAttribute::MultiPath(paths) if paths
-                    .iter()
-                    .all(|path| path.flags.contains(RouteNextHopFlags::Onlink)))
-            }))
+            || msg.header.address_family == AddressFamily::Inet6
+                && msg.attributes.iter().any(|attribute| {
+                    matches!(attribute, RouteAttribute::MultiPath(paths) if paths
+                        .iter()
+                        .all(|path| path.flags.contains(RouteNextHopFlags::Onlink)))
+                }))
         && !msg
             .attributes
             .iter()
@@ -427,7 +432,10 @@ pub(crate) async fn lookup_l3_vxlan_fdb(
     router_mac: MacAddress,
 ) -> Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError> {
     let msg = l3_vxlan_fdb_lookup(l3vxlan_ifindex, router_mac);
-    let Some(row) = request.lookup_neighbour("L3VXLAN FDB", msg).await? else {
+    let Some(row) = request
+        .lookup_neighbour("L3VXLAN FDB", msg, Instant::now() + LOOKUP_TIMEOUT)
+        .await?
+    else {
         return Ok(crate::dataplane::L3VxlanFdbLookup::Absent);
     };
     let managed = HashMap::from([(l3vxlan_ifindex, vrf_id)]);
@@ -490,7 +498,8 @@ pub(crate) async fn lookup_l3_row(
         L3RowKey::Fdb((ifindex, router_mac)) => msg = l3_vxlan_fdb_lookup(ifindex, router_mac),
     }
     let (family, ifindex) = (msg.header.family, msg.header.ifindex);
-    if let Some(found) = request.lookup_neighbour("L3 row", msg).await? {
+    let deadline = Instant::now() + SKIPPED_L3_ROW_TIMEOUT;
+    if let Some(found) = request.lookup_neighbour("L3 row", msg, deadline).await? {
         ingest_neighbor(&found, family, &HashMap::from([(ifindex, vrf_id)]), live);
     }
     Ok(true)
@@ -775,6 +784,22 @@ mod tests {
     use rustbgpd_evpn::Ipv4Prefix;
     use std::net::Ipv4Addr;
 
+    #[tokio::test(start_paused = true)]
+    async fn one_silent_row_lookup_takes_a_second() {
+        let neighbor = L3RowKey::Neighbor((42, Ipv4Addr::new(10, 0, 0, 2).into()));
+        let router_mac = L3RowKey::Fdb((42, MacAddress::new([2, 0, 0, 0, 0, 1])));
+        for row in [neighbor, router_mac] {
+            let mut request = super::super::scripted_socket::request(|_| vec![]);
+            let started = Instant::now();
+            let mut live = L3AdoptionDump::default();
+            lookup_l3_row(&mut request, &mut [None; 2], vrf_id(1), row, &mut live)
+                .await
+                .unwrap_err();
+            let took = started.elapsed();
+            assert!(took < std::time::Duration::from_millis(1_100), "{took:?}");
+        }
+    }
+
     fn vrf_id(n: u32) -> IpVrfId {
         IpVrfId::new(n).unwrap()
     }
@@ -1001,6 +1026,9 @@ mod tests {
                 path(9, onlink),
             ]));
             assert_eq!(has_route_marker(&msg), marked);
+            // Our IPv4 routes have the flag in the header.
+            msg.header.address_family = AddressFamily::Inet;
+            assert!(!has_route_marker(&msg));
         }
     }
 

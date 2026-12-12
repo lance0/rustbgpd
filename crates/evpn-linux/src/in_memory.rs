@@ -173,6 +173,8 @@ struct State {
     /// Answer of every `lookup_l3_row` instead of the simulated kernel's.
     /// `Err` holds an errno.
     l3_row_lookup_answer: Option<Result<bool, i32>>,
+    l3_row_lookup_hanging: Option<L3RowKey>,
+    l3_unreachable_default: bool,
     l3_row_lookups: Vec<L3RowKey>,
     l3_fdb_lookup_failing_mac: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
@@ -364,6 +366,8 @@ impl InMemoryDataplane {
                 l3_fdb_lookup_calls: 0,
                 l3_fdb_lookup_failures: 0,
                 l3_row_lookup_answer: None,
+                l3_row_lookup_hanging: None,
+                l3_unreachable_default: false,
                 l3_row_lookups: Vec::new(),
                 l3_fdb_lookup_failing_mac: None,
                 remove_l3_fdb_nhg_row_failures: 0,
@@ -650,7 +654,20 @@ impl Dataplane for InMemoryDataplane {
         row: L3RowKey,
         live: &mut L3AdoptionDump,
     ) -> impl Future<Output = Result<bool, DataplaneError>> + Send {
-        std::future::ready(self.lookup_l3_row_inner(vrf_id, row, live))
+        let hangs = self.state.lock().expect("poisoned").l3_row_lookup_hanging == Some(row);
+        let result = if hangs {
+            Err(DataplaneError::Other(
+                "injected late L3 row lookup".to_owned(),
+            ))
+        } else {
+            self.lookup_l3_row_inner(vrf_id, row, live)
+        };
+        async move {
+            if hangs {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            result
+        }
     }
 
     fn lookup_l3_vxlan_fdb(
@@ -1628,8 +1645,11 @@ impl InMemoryDataplane {
                         live.routes
                             .insert((vrf_id, prefix), adopted_route(table_id, found));
                     } else {
-                        live.foreign_routes.insert((vrf_id, prefix));
+                        // It can hide one of ours with a worse metric.
+                        return Ok(false);
                     }
+                } else if state.l3_unreachable_default {
+                    return Ok(false);
                 }
             }
             L3RowKey::Neighbor(key) => {
@@ -3133,6 +3153,25 @@ impl InMemoryHandle {
     /// Give every `lookup_l3_row` this answer, or an errno, until cleared.
     pub fn set_l3_row_lookup_answer(&self, answer: Option<Result<bool, i32>>) {
         self.state.lock().expect("poisoned").l3_row_lookup_answer = answer;
+    }
+
+    /// Drop every L3 route and neighbor, as the kernel does when the L3VXLAN
+    /// device goes down.
+    pub fn flush_l3_routes_and_neighbors(&self) {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_routes.clear();
+        state.l3_neighbors.clear();
+    }
+
+    /// Give the VRF an `unreachable default` route: no lookup proves that
+    /// another route is gone.
+    pub fn set_l3_unreachable_default(&self) {
+        self.state.lock().expect("poisoned").l3_unreachable_default = true;
+    }
+
+    /// Let every `lookup_l3_row` for `row` fail after one second.
+    pub fn set_l3_row_lookup_hanging(&self, row: Option<L3RowKey>) {
+        self.state.lock().expect("poisoned").l3_row_lookup_hanging = row;
     }
 
     /// Every `lookup_l3_row` so far.

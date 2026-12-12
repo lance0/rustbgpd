@@ -121,25 +121,25 @@ fn is_inner() -> bool {
     std::env::var("RUSTBGPD_NETNS_INNER").is_ok()
 }
 
-async fn spawn_reconcile_actor() -> (
+type SpawnedActor = (
     watch::Sender<Arc<DataplaneIntent>>,
     mpsc::Receiver<rustbgpd_evpn::DataplaneReport>,
     CancellationToken,
     tokio::task::JoinHandle<()>,
-) {
+);
+
+async fn spawn_reconcile_actor() -> SpawnedActor {
+    spawn_reconcile_actor_with(ReconcileActorConfig::for_tests()).await
+}
+
+async fn spawn_reconcile_actor_with(config: ReconcileActorConfig) -> SpawnedActor {
     let dataplane = LinuxDataplane::connect()
         .await
         .expect("netlink connect inside netns");
     let (intent_tx, intent_rx) = watch::channel(Arc::new(DataplaneIntent::empty()));
     let (report_tx, report_rx) = mpsc::channel(16);
     let shutdown = CancellationToken::new();
-    let actor = ReconcileActor::new(
-        ReconcileActorConfig::for_tests(),
-        dataplane,
-        intent_rx,
-        report_tx,
-        shutdown.clone(),
-    );
+    let actor = ReconcileActor::new(config, dataplane, intent_rx, report_tx, shutdown.clone());
     let actor_join = tokio::spawn(actor.run());
     (intent_tx, report_rx, shutdown, actor_join)
 }
@@ -1866,6 +1866,118 @@ async fn l3_similar_foreign_routes_survive_withdrawal() {
         shutdown.cancel();
         actor_join.await.unwrap();
         ip_line("nexthop flush");
+    }
+}
+
+/// Another program's `proto bgp` routes are neither adopted at startup nor
+/// removed at the cleanup deadline.
+#[tokio::test]
+async fn l3_similar_foreign_routes_survive_a_restart() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-restart");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_similar_foreign_routes_survive_a_restart");
+        return;
+    }
+    for (family, prefix, ours, other) in L3_FAMILIES {
+        let local_vtep = l3_family_vtep(family);
+        l3_add_nexthops(ours, other);
+        let show = format!("{family} route show table {L3_TABLE_ID} {prefix}");
+        for route in l3_similar_routes(ours, other) {
+            // Nothing sets these apart from a route of ours.
+            if route.starts_with("via") || (family == "-6" && route.starts_with("nexthop")) {
+                continue;
+            }
+            ip_line(&format!(
+                "{family} route add {prefix} proto bgp table {L3_TABLE_ID} {route}"
+            ));
+            let before = ip_line(&show);
+            let config = ReconcileActorConfig {
+                l3_adoption_reap_deferral: Duration::ZERO,
+                ..ReconcileActorConfig::for_tests()
+            };
+            let (intent_tx, mut report_rx, shutdown, actor_join) =
+                spawn_reconcile_actor_with(config).await;
+            for generation in 1..=3 {
+                let mut intent = (*l3_intent(generation, false)).clone();
+                intent.ip_vrfs = Arc::new(l3_ip_vrfs_at(local_vtep));
+                intent_tx.send(Arc::new(intent)).unwrap();
+                let report = wait_for_report_generation(&mut report_rx, generation).await;
+                let adopted = report.l3_adoption_counters.routes_adopted;
+                assert_eq!(adopted, 0, "{family} {route}");
+            }
+            shutdown.cancel();
+            actor_join.await.unwrap();
+            assert_eq!(ip_line(&show), before, "{family} {route}");
+            ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+        }
+        ip_line("nexthop flush");
+    }
+}
+
+/// With a default route that rejects traffic, the kernel answers the lookup
+/// of a missing route with an error. The withdrawal must still finish, and the
+/// route must come back when it is announced again.
+#[tokio::test]
+async fn l3_route_comes_back_under_a_rejecting_default() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-reject");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_route_comes_back_under_a_rejecting_default");
+        return;
+    }
+    for (family, prefix, ours, _) in L3_FAMILIES {
+        let local_vtep = l3_family_vtep(family);
+        let show = format!("{family} route show table {L3_TABLE_ID} {prefix}");
+        for kind in ["unreachable", "prohibit", "blackhole"] {
+            let case = format!("{family} {kind}");
+            let default = format!("{kind} default metric 4278198272 table {L3_TABLE_ID}");
+            ip_line(&format!("{family} route add {default}"));
+            let (intent_tx, mut report_rx, shutdown, actor_join) = spawn_reconcile_actor().await;
+            let intent = |generation, wanted| {
+                let mut intent = (*l3_intent(generation, false)).clone();
+                intent.ip_vrfs = Arc::new(l3_ip_vrfs_at(local_vtep));
+                let mut routes = RemoteIpPrefixTable::new();
+                if wanted {
+                    let hop = ours.parse().unwrap();
+                    let value = l3_family_prefix(family);
+                    let entry = RemoteIpPrefixEntry::single(value, hop, L3_VNI, l3_router_mac());
+                    routes.insert_resolved(IpVrfId::new(L3_VNI).unwrap(), entry);
+                }
+                intent.remote_ip_prefixes = Arc::new(routes);
+                Arc::new(intent)
+            };
+            // Announced again at once, then after the withdrawal is settled.
+            for (round, pause) in [(0, 0), (1, 5)] {
+                intent_tx.send(intent(3 * round + 1, true)).unwrap();
+                wait_for_report_generation(&mut report_rx, 3 * round + 1).await;
+                assert!(ip_line(&show).contains(ours), "{case} {round}");
+                ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+                intent_tx.send(intent(3 * round + 2, false)).unwrap();
+                wait_for_report_generation(&mut report_rx, 3 * round + 2).await;
+                tokio::time::sleep(Duration::from_secs(pause)).await;
+                if pause > 0 {
+                    // The neighbor stays only while the route is unconfirmed.
+                    let neighbors = ip_line("neigh show dev l3vxlan-test nud permanent");
+                    assert!(!neighbors.contains(ours), "{case}: {neighbors}");
+                }
+                intent_tx.send(intent(3 * round + 3, true)).unwrap();
+                wait_for_report_generation(&mut report_rx, 3 * round + 3).await;
+                assert!(ip_line(&show).contains(ours), "{case} {round}");
+            }
+            shutdown.cancel();
+            actor_join.await.unwrap();
+            assert_eq!(ip_line(&show), "", "{case}");
+            ip_line(&format!("{family} route del {default}"));
+        }
     }
 }
 

@@ -5,5 +5,5 @@
   recognize its own route after the next read: it reported the route as
   replaced by another program, no longer changed or removed it, and did not
   take it over after a restart. IPv4 routes and routes with one path were not
-  affected. Releases v0.51.0 to v0.87.0 have this bug; from v0.41.0 on, only
-  the takeover after a restart was missing.
+  affected. Releases v0.51.0 to v0.87.0 have this bug. In v0.41.0 to v0.50.0,
+  only the takeover after a restart was missing.

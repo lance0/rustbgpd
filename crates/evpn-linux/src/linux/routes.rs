@@ -65,7 +65,7 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
-use super::request::{FdbRequest, ROUTE_LOOKUP_TIMEOUT};
+use super::request::{FdbRequest, SKIPPED_L3_ROW_TIMEOUT};
 use crate::dataplane::RoutePresence;
 use crate::error::DataplaneError;
 
@@ -277,7 +277,8 @@ pub(super) enum RouteAnswer {
     Route(RouteMessage),
     /// The table has only a less specific route, or none.
     Gone,
-    /// Another table answered, or a more specific route hides the prefix.
+    /// Another table answered, a more specific route hides the prefix, or a
+    /// route that rejects traffic covers it.
     Unproven,
 }
 
@@ -300,7 +301,7 @@ pub(super) async fn find_route(
     table_id: u32,
     prefix: EvpnIpPrefixValue,
 ) -> Result<RouteAnswer, DataplaneError> {
-    let deadline = Instant::now() + ROUTE_LOOKUP_TIMEOUT;
+    let deadline = Instant::now() + SKIPPED_L3_ROW_TIMEOUT;
     let (first, last, len) = address_range(prefix);
     for address in [first, last] {
         let Ok(message) = RouteMessageBuilder::<IpAddr>::new()
@@ -314,10 +315,23 @@ pub(super) async fn find_route(
             // Without it, IPv4 replies always name the main table.
             message.header.flags |= RouteFlags::LookupTable;
         }
-        let Some(route) = request.lookup_route(message, deadline).await? else {
+        let answer = match request.lookup_route(message, deadline).await {
+            // An `unreachable`, `prohibit` or `blackhole` route covers the
+            // address. The answer does not say which table has it.
+            Err(DataplaneError::Io(error))
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EHOSTUNREACH | libc::EACCES | libc::EINVAL)
+                ) =>
+            {
+                return Ok(RouteAnswer::Unproven);
+            }
+            other => other?,
+        };
+        let Some(route) = answer else {
             let known = &mut unreachable_means_gone[usize::from(address.is_ipv6())];
             if known.is_none() {
-                *known = Some(l3mdev_rule_comes_first(request, address.is_ipv6(), deadline).await);
+                *known = Some(l3mdev_rule_comes_first(request, address.is_ipv6(), deadline).await?);
             }
             return Ok(if *known == Some(true) {
                 RouteAnswer::Gone
@@ -343,7 +357,11 @@ pub(super) async fn find_route(
 /// Policy rules can give the same answer without a look at that table. The
 /// kernel returns them in the order in which it applies them, and the first
 /// one that [`rule_proves_lookup`] can judge decides.
-async fn l3mdev_rule_comes_first(request: &mut FdbRequest, ipv6: bool, deadline: Instant) -> bool {
+async fn l3mdev_rule_comes_first(
+    request: &mut FdbRequest,
+    ipv6: bool,
+    deadline: Instant,
+) -> Result<bool, DataplaneError> {
     let mut message = RuleMessage::default();
     message.header.family = if ipv6 {
         AddressFamily::Inet6
@@ -351,7 +369,7 @@ async fn l3mdev_rule_comes_first(request: &mut FdbRequest, ipv6: bool, deadline:
         AddressFamily::Inet
     };
     let mut first = None;
-    let read = request
+    request
         .dump(
             "policy rules",
             RouteNetlinkMessage::GetRule(message).into(),
@@ -365,8 +383,8 @@ async fn l3mdev_rule_comes_first(request: &mut FdbRequest, ipv6: bool, deadline:
                 *first = first.or_else(|| rule_proves_lookup(rule));
             },
         )
-        .await;
-    read.is_ok() && first == Some(true)
+        .await?;
+    Ok(first == Some(true))
 }
 
 /// `Some(true)`: this rule sends every lookup through a VRF device to the
@@ -588,7 +606,44 @@ pub(super) fn extract_output_ifindex(msg: &RouteMessage) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netlink_packet_core::{DoneMessage, ErrorMessage, NLM_F_MULTIPART, NetlinkPayload};
     use netlink_packet_route::route::RouteHeader;
+
+    use super::super::scripted_socket;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_rule_read_is_a_failed_lookup() {
+        let refuse = |errno: i32| {
+            let mut refused = ErrorMessage::default();
+            refused.code = std::num::NonZeroI32::new(-errno);
+            vec![(NetlinkPayload::Error(refused), 0)]
+        };
+        let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        for rules_readable in [false, true] {
+            let mut request = scripted_socket::request(move |request| match &request.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetRoute(_)) => {
+                    refuse(libc::ENETUNREACH)
+                }
+                _ if rules_readable => vec![(
+                    NetlinkPayload::Done(DoneMessage::default()),
+                    NLM_F_MULTIPART,
+                )],
+                _ => refuse(libc::EIO),
+            });
+            let mut known = [None; 2];
+            let answer = find_route(&mut request, &mut known, 7, 100, prefix).await;
+            if rules_readable {
+                // No rule sends the lookup to the VRF.
+                assert!(matches!(answer, Ok(RouteAnswer::Unproven)));
+                assert_eq!(known[0], Some(false));
+            } else {
+                answer.err().expect("the rules were not read");
+                assert_eq!(known[0], None);
+                let presence = lookup_route(&mut request, &mut known, 7, 42, 100, prefix).await;
+                assert!(matches!(presence, RoutePresence::Unproven));
+            }
+        }
+    }
 
     #[test]
     fn only_a_vrf_rule_without_a_selector_proves_a_lookup() {
