@@ -1944,6 +1944,7 @@ impl PeerSession {
             PeerCommand::PurgeReset => {
                 self.stop_requested = true;
                 self.reconnect_timer = None;
+                self.local_notification_teardown = false;
                 info!(peer = %self.peer_label, "purge reset requested");
                 let reason = rustbgpd_wire::notification::encode_shutdown_communication(
                     "path-attribute discard configuration changed",
@@ -1979,7 +1980,14 @@ impl PeerSession {
                 let reason = rustbgpd_wire::notification::encode_shutdown_communication(
                     "recovery_provenance_exhausted",
                 );
-                self.administrative_reset(Some(reason)).await;
+                // Automated reset: keep and escalate the NOTIFICATION
+                // reconnect backoff streak (RFC 4271 §8.1.2) rather than
+                // clearing it like an operator bounce.
+                self.local_notification_teardown = true;
+                self.drive_fsm(Event::AdministrativeReset {
+                    reason: Some(reason),
+                })
+                .await;
                 let _ = reply.send(rustbgpd_rib::EvpnRecoveryResetOutcome::Executed);
                 ControlFlow::Continue(())
             }
@@ -1991,11 +1999,11 @@ impl PeerSession {
                 self.hard_reset_teardown = true;
                 let drain_raised_cease = self.drain_outbound_before_close().await;
                 self.hard_reset_teardown = false;
+                // Operator reset always clears any pending local-NOTIFICATION
+                // teardown latch (including a Cease/8 raised before or during
+                // close drain) and resets the backoff streak.
+                self.local_notification_teardown = false;
                 if drain_raised_cease {
-                    // The drain raised a Cease/8 (a Hard Reset under the N
-                    // bit), but this is still the operator's reset: it clears
-                    // the backoff streak.
-                    self.local_notification_teardown = false;
                     self.clear_reconnect_streak();
                     self.finish_drain_teardown().await;
                 } else {

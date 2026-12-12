@@ -954,13 +954,20 @@ impl PeerSession {
                 self.session_telemetry_metric_lease
                     .latch_down_reason(reason);
             }
+            // A local Cease/8, an automated recovery reset, or a peer-side TCP
+            // loss ends in this batch.
+            let latched = down_reason.is_some() && self.take_reconnect_latches();
+            let automated_admin_reset = latched
+                && !self.batch_peer_tcp_loss
+                && matches!(event, Event::AdministrativeReset { .. });
             // Operator-driven teardowns never count toward the NOTIFICATION
-            // reconnect backoff; an administrative reset also clears it.
-            if matches!(event, Event::AdministrativeReset { .. }) {
+            // reconnect backoff; an operator administrative reset also clears
+            // it. An automated recovery reset drives `Event::AdministrativeReset`
+            // with `local_notification_teardown` latched so it keeps and
+            // escalates the streak instead.
+            if matches!(event, Event::AdministrativeReset { .. }) && !automated_admin_reset {
                 self.clear_reconnect_streak();
             }
-            // A local Cease/8 or a peer-side TCP loss ends in this TCP batch.
-            let latched = down_reason.is_some() && self.take_reconnect_latches();
             self.batch_escalates_reconnect = (latched
                 || matches!(
                     down_reason,
@@ -969,10 +976,11 @@ impl PeerSession {
                             | SessionDownReason::LocalNotification
                     )
                 ))
-                && !matches!(
-                    event,
-                    Event::AdministrativeReset { .. } | Event::ManualStop { .. }
-                );
+                && (automated_admin_reset
+                    || !matches!(
+                        event,
+                        Event::AdministrativeReset { .. } | Event::ManualStop { .. }
+                    ));
             let follow_up = self.execute_actions(actions).await;
             pending.extend(follow_up);
         }
