@@ -2878,9 +2878,7 @@ mod tests {
         //    so a genuinely foreign lone master row stays foreign.
         let folded = run_case(master_row(Some(1), true, None));
         assert!(!folded.contains_key(&(vni, Some(1), mac)));
-        let surviving = folded
-            .get(&(vni, None, mac))
-            .expect("native master row kept");
+        let surviving = &folded[&(vni, None, mac)];
         assert!(!surviving.is_owned_remote());
 
         // 2. Foreign static VLAN 1 row (!extern_learn) is NOT folded even when
