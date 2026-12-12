@@ -884,21 +884,38 @@ impl EvpnRuntimeReloadApply {
         )
         .await
         .map(|mut response| {
-            let noop =
-                response.outcome == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32;
-            let validated = response.outcome
-                == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32;
-            if bindings_changed && (noop || validated) {
-                if validate_only {
-                    response.message =
-                        "candidate EVPN runtime model validated: Ethernet Segment bindings \
-                         and core-isolation settings updated; generation not advanced"
-                            .to_string();
+            if let Some(plan) = response.plan.as_mut() {
+                plan.bindings_changed = bindings_changed;
+            }
+            if bindings_changed {
+                let noop =
+                    response.outcome == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32;
+                let validated = response.outcome
+                    == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32;
+                let plan_otherwise_empty = response
+                    .plan
+                    .as_ref()
+                    .is_none_or(plan_summary_has_no_row_changes);
+                let binding_sentence = if validate_only {
+                    "Ethernet Segment bindings and core-isolation settings would be updated"
                 } else {
+                    "Ethernet Segment bindings and core-isolation settings updated"
+                };
+                if validate_only {
+                    response.message = if plan_otherwise_empty {
+                        format!(
+                            "candidate EVPN runtime model validated: {binding_sentence}; \
+                             generation not advanced"
+                        )
+                    } else {
+                        format!("{}; {binding_sentence}", response.message)
+                    };
+                } else if noop || plan_otherwise_empty {
                     response.outcome =
                         proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32;
-                    response.message =
-                        "Ethernet Segment bindings and core-isolation settings updated".to_string();
+                    response.message = binding_sentence.to_string();
+                } else if !validated {
+                    response.message = format!("{}; {binding_sentence}", response.message);
                 }
             }
             response
@@ -920,6 +937,19 @@ impl EvpnRuntimeReloadApply {
         }
         result
     }
+}
+
+/// Whether a plan summary's row changesets and relink flag are all empty.
+fn plan_summary_has_no_row_changes(plan: &proto::EvpnRuntimePlanSummary) -> bool {
+    let empty = |summary: &Option<proto::EvpnRuntimeChangeSummary>| {
+        summary.as_ref().is_none_or(|summary| {
+            summary.added.is_empty() && summary.deleted.is_empty() && summary.redefined.is_empty()
+        })
+    };
+    empty(&plan.evpn_instances)
+        && empty(&plan.evpn_ip_vrfs)
+        && empty(&plan.ethernet_segments)
+        && !plan.ip_vrf_references_changed
 }
 
 fn classify_reload_terminal(

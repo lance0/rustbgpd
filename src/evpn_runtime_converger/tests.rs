@@ -3547,9 +3547,13 @@ async fn binding_only_edit_is_reported_as_applied_and_validated_as_bindings() {
         proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
     );
     assert!(
-        validated.message.contains("bindings"),
+        validated.message.contains("would be updated"),
         "{}",
         validated.message
+    );
+    assert!(
+        validated.plan.as_ref().expect("plan").bindings_changed,
+        "the plan records the binding change"
     );
 
     let applied = apply.apply_request(&request(false), None).await.unwrap();
@@ -3562,6 +3566,157 @@ async fn binding_only_edit_is_reported_as_applied_and_validated_as_bindings() {
         applied.message.contains("bindings") && applied.message.contains("updated"),
         "{}",
         applied.message
+    );
+    assert!(applied.plan.as_ref().expect("plan").bindings_changed);
+}
+
+/// A dry run whose plan has row changes keeps the shape message instead of
+/// replacing it with the binding sentence.
+#[tokio::test]
+async fn binding_change_beside_a_plan_keeps_the_original_shape_message() {
+    let baseline_toml = two_l2vni_one_es_runtime_candidate_toml().replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
+    );
+    // Delete one L2VNI and add another beside the binding change: a mixed
+    // edit that only the step decomposer accepts.
+    let mut candidate_toml =
+        baseline_toml.replace("interface = \"bond0\"", "interface = \"bond1\"");
+    // Redefine the ES-member L2VNI: a mixed redefinition and add is only
+    // accepted through the step decomposer.
+    candidate_toml = candidate_toml.replace(
+        "[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
+         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+        "[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
+         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.2\"\n",
+    );
+    candidate_toml.push_str(
+        "\n[[evpn_instances]]\nvni = 300\nrd = \"65000:300\"\n\
+         route_targets = [\"65000:300\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+    );
+    let baseline = load_runtime_test_config(&baseline_toml, "multi-baseline");
+    let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+
+    let validated = apply
+        .apply_request(
+            &proto::ApplyEvpnRuntimeRequest {
+                candidate_toml: crate::test_support::tier_authorized_uds_test_config(
+                    &candidate_toml,
+                ),
+                validate_only: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        validated.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
+    );
+    assert!(
+        validated
+            .message
+            .contains("validated as a supported primitive shape"),
+        "the original shape verdict survives: {}",
+        validated.message
+    );
+    assert!(validated.message.contains("would be updated"));
+    assert!(validated.plan.as_ref().expect("plan").bindings_changed);
+}
+
+/// A dry run and an apply of an unchanged candidate stay the old no-op, and
+/// the plan does not claim a binding change.
+#[tokio::test]
+async fn unchanged_candidate_keeps_the_noop_message_and_clears_the_binding_flag() {
+    let toml = l2vni_one_es_runtime_candidate_toml().replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
+    );
+    let baseline = load_runtime_test_config(&toml, "unchanged-baseline");
+    let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+    let request = |validate_only| proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: crate::test_support::tier_authorized_uds_test_config(&toml),
+        validate_only,
+    };
+
+    let validated = apply.apply_request(&request(true), None).await.unwrap();
+    assert!(
+        validated
+            .message
+            .contains("no-op: matches the committed generation"),
+        "{}",
+        validated.message
+    );
+    assert!(!validated.plan.as_ref().expect("plan").bindings_changed);
+
+    let applied = apply.apply_request(&request(false), None).await.unwrap();
+    assert_eq!(
+        applied.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32
+    );
+    assert!(
+        applied
+            .message
+            .contains("matches the committed generation; no changes applied"),
+        "{}",
+        applied.message
+    );
+    assert!(!applied.plan.as_ref().expect("plan").bindings_changed);
+}
+
+/// ADR-0140: a core-isolation-only apply reports COMMITTED, records the
+/// binding change, and does not advance the EVPN model generation.
+#[tokio::test]
+async fn core_isolation_only_apply_commits_with_the_plan_flag_and_no_generation_bump() {
+    let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
+    );
+    let candidate_toml =
+        format!("{baseline_toml}\n[evpn_core_isolation]\nenabled = true\nbackstop_seconds = 60\n");
+    let baseline = load_runtime_test_config(&baseline_toml, "core-baseline");
+    let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+
+    let applied = apply
+        .apply_request(
+            &proto::ApplyEvpnRuntimeRequest {
+                candidate_toml: crate::test_support::tier_authorized_uds_test_config(
+                    &candidate_toml,
+                ),
+                validate_only: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        applied.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32
+    );
+    let plan = applied.plan.as_ref().expect("plan");
+    assert!(plan.bindings_changed);
+    assert_eq!(
+        plan.current_generation,
+        applied.runtime.as_ref().expect("runtime").generation,
+        "the EVPN model generation does not advance"
     );
 }
 

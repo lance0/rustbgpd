@@ -209,6 +209,34 @@ fn add_dynamic_range_rejects_listener_enforced_group_auth() {
     }
 }
 
+#[test]
+fn add_dynamic_range_rejects_a_peer_group_that_enables_bfd() {
+    let mut mgr = dynamic_test_manager();
+    mgr.current_config.peer_groups.insert(
+        "bfd-members".to_string(),
+        crate::config::PeerGroupConfig {
+            bfd: Some(crate::config::BfdConfig {
+                profile: "default".to_string(),
+                enabled: true,
+                strict: false,
+                multihop: false,
+            }),
+            ..Default::default()
+        },
+    );
+    let error = mgr
+        .add_dynamic_range("10.9.0.0/24".into(), "bfd-members".into(), 0, None)
+        .expect_err("a range cannot inherit BFD at runtime");
+    assert!(
+        matches!(
+            &error,
+            rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
+                if reason.contains("enables BFD")
+        ),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn runtime_create_peer_rejects_listener_enforced_group_auth() {
     for (name, group) in [
@@ -535,12 +563,26 @@ fn runtime_dynamic_crud_rejects_startup_pinned_tcp_ao_ranges_and_overlaps() {
     let add_err = mgr
         .add_dynamic_range("127.0.1.0/24".into(), "ix-members".into(), 0, None)
         .expect_err("runtime add overlapping protected prefix must fail");
-    assert!(add_err.to_string().contains("startup-pinned TCP-AO"));
+    assert!(
+        matches!(
+            &add_err,
+            rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
+                if reason.contains("startup-pinned TCP-AO")
+        ),
+        "{add_err}"
+    );
 
     let delete_err = mgr
         .delete_dynamic_range("127.0.0.0/8")
         .expect_err("runtime delete of protected prefix must fail");
-    assert!(delete_err.to_string().contains("startup-pinned"));
+    assert!(
+        matches!(
+            &delete_err,
+            rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
+                if reason.contains("startup-pinned")
+        ),
+        "{delete_err}"
+    );
 }
 
 #[test]
