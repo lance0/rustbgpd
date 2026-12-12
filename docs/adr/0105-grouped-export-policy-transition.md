@@ -776,6 +776,17 @@ ends with is the same. An outside receiver gets UPDATEs admitted at
 different seams in separate envelopes, as it would with no transition
 pending.
 
+**Amended:** 2026-12-12 — every export-policy command records its policy for
+the neighbor's live sessions. A session whose registration is deferred, or that
+was displaced by a connection collision, installs the policy in its live-session
+record when it registers later. Only the session's own report used to write that
+record, so the result depended on that report reaching the RIB before the
+registration ran. Each forward or restore command now writes the record where it
+applies: a cohort member at its commit, or where an unregistered member is
+skipped. A command that is skipped because its caller has gone writes nothing.
+Where the neighbor is founding a new update group, the change makes the paced
+first build fall back, counted under the existing cause `group_changed`.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

@@ -83,6 +83,41 @@ fn policy_founder_rechecks_a_dataset_changed_after_a_page() {
     );
 }
 
+/// An export-policy command that names the founder of a running build changes
+/// the policy the build evaluates, as the session's own report does: the build
+/// retires under one `group_changed` cause and the founder installs the new
+/// policy.
+#[test]
+fn policy_founder_rebuilds_for_a_commanded_policy() {
+    let (mut manager, _tx, inventory) = fixture(1200);
+    let bindings = rustbgpd_policy::datasets::DatasetBindings::new();
+    let mut rx = start_policy(
+        &mut manager,
+        rpol_chain("policy p { term t { accept } }", &bindings),
+    );
+    staged_keys(&mut manager, &inventory);
+    let commanded = rpol_chain("policy p { term t { reject } }", &bindings);
+    for _ in 0..2 {
+        let (reply, _response) = tokio::sync::oneshot::channel();
+        manager.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements: vec![crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
+                peer: receiver(1),
+                export_policy: Some(commanded.clone()),
+            }],
+            reply,
+        });
+    }
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("first_group_build", "group_changed", 1.0)],
+    );
+    reach_fallback(&mut manager);
+    finish(&mut manager);
+    assert_eq!(manager.export_chains[&receiver(1)], Some(commanded));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|update| update.announce.is_empty()));
+}
+
 fn route_without_origin_as(prefix: Prefix, local_pref: u32) -> Route {
     let mut no_origin_as = route(prefix, OTHER, local_pref);
     AttrSet::edit(&mut no_origin_as.attributes, |attrs| {

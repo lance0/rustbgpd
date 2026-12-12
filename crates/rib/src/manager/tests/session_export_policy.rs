@@ -1,3 +1,4 @@
+use super::lifecycle::test_routes_received;
 use super::*;
 use crate::PeerId;
 use rustbgpd_policy::{NamedPolicy, Policy, PolicyAction};
@@ -297,5 +298,215 @@ async fn export_roster_entries_always_hold_the_evaluated_instance() {
             .collect::<Vec<_>>(),
         [(Some(peer()), global)],
         "an unaffected peer reads the counted global fallback"
+    );
+}
+
+/// How the session waits for its registration when a command names its peer.
+#[derive(Clone, Copy, Debug)]
+enum Absent {
+    /// Its registration waits behind queued work.
+    Deferred,
+    /// Another session of the peer is registered and about to lose a
+    /// connection collision, so this session registers next.
+    Survivor,
+}
+
+/// Every command that changes or restores a peer's export policy.
+#[derive(Clone, Copy, Debug)]
+enum Command {
+    Replace,
+    ReplaceCohort,
+    ReplaceAuthoritatively,
+    ApplyPaced,
+    RestoreCohort,
+    RestoreAuthoritatively,
+    RestorePaced,
+}
+
+const COMMANDS: [Command; 7] = [
+    Command::Replace,
+    Command::ReplaceCohort,
+    Command::ReplaceAuthoritatively,
+    Command::ApplyPaced,
+    Command::RestoreCohort,
+    Command::RestoreAuthoritatively,
+    Command::RestorePaced,
+];
+
+/// Run `command` with `policy` for [`peer`]. `gone` drops its reply first.
+fn run(manager: &mut RibManager, command: Command, policy: PolicyChain, gone: bool) {
+    fn reply<T: 'static>(gone: bool, held: &mut Vec<Box<dyn std::any::Any>>) -> oneshot::Sender<T> {
+        let (reply, response) = oneshot::channel();
+        if !gone {
+            held.push(Box::new(response));
+        }
+        reply
+    }
+    let held = &mut Vec::new();
+    let replacements = vec![crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
+        peer: peer(),
+        export_policy: Some(policy.clone()),
+    }];
+    manager.handle_update(match command {
+        Command::Replace => RibUpdate::ReplacePeerExportPolicy {
+            peer: peer(),
+            expected_registration: None,
+            export_policy: Some(policy),
+            reply: reply(gone, held),
+        },
+        Command::ReplaceCohort => RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::ReplaceAuthoritatively => RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::ApplyPaced => RibUpdate::ApplyPacedExportPolicies {
+            replacements,
+            cost: None,
+            reply: reply(gone, held),
+        },
+        Command::RestoreCohort => RibUpdate::RestorePeerExportPolicies {
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::RestoreAuthoritatively => RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::RestorePaced => RibUpdate::RestorePacedExportPolicies {
+            replacements,
+            cost: None,
+            reply: reply(gone, held),
+        },
+    });
+}
+
+/// Session 7 waits for its registration as `absent` describes, with
+/// `recorded` as the last policy it reported.
+fn waiting_session(absent: Absent, recorded: PolicyChain) -> RibManager {
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        Some(chain(PolicyAction::Deny)),
+        None,
+        BgpMetrics::new(),
+    );
+    manager.initial_dump_defer_min_routes = 0;
+    let source = PeerId::from_addr(Ipv4Addr::new(10, 0, 0, 9).into());
+    register_test_peer(&mut manager, source, 0);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 9, 0), 24);
+    manager.handle_update(test_routes_received(
+        source,
+        vec![make_route(prefix, Ipv4Addr::new(10, 0, 0, 9))],
+    ));
+    drain_route_chunks(&mut manager);
+
+    if matches!(absent, Absent::Deferred) {
+        tx.try_send(test_routes_received(source, vec![])).unwrap();
+    }
+    register(&mut manager, 7);
+    if matches!(absent, Absent::Survivor) {
+        register(&mut manager, 8);
+    }
+    assert_eq!(
+        manager.pending_initial_registrations.len(),
+        usize::from(matches!(absent, Absent::Deferred))
+    );
+    record(&mut manager, 7, Some(recorded));
+    manager
+}
+
+/// The session last reported `Permit`, and its report of `Deny` is still on
+/// its way when `command` names `Deny` for the peer. The next registration
+/// must install `Deny`, whichever message names it first.
+async fn a_command_reaches_the_next_registration(command: Command, absent: Absent) {
+    let commanded = chain(PolicyAction::Deny);
+    let mut manager = waiting_session(absent, chain(PolicyAction::Permit));
+    run(&mut manager, command, commanded.clone(), false);
+    match absent {
+        Absent::Deferred => {
+            assert!(!manager.outbound_peers.contains_key(&peer()));
+            while manager.drain_ready_updates().await {}
+            manager.advance_pending_initial_registration();
+        }
+        Absent::Survivor => manager.handle_update(RibUpdate::PeerDown {
+            peer: peer(),
+            session_id: 8,
+        }),
+    }
+    assert!(manager.outbound_peers.contains_key(&peer()));
+    let installed = manager.export_chains[&peer()].clone();
+    // The late report changes only the record.
+    record(&mut manager, 7, Some(commanded.clone()));
+    assert_eq!(manager.export_chains[&peer()], installed);
+    assert_eq!(
+        installed,
+        Some(commanded),
+        "{command:?}, {absent:?}: the next registration installs the commanded policy"
+    );
+}
+
+#[tokio::test]
+async fn every_export_policy_command_reaches_a_deferred_registration() {
+    for command in COMMANDS {
+        a_command_reaches_the_next_registration(command, Absent::Deferred).await;
+    }
+}
+
+/// The two cohort commands move a registered member only when they commit:
+/// `clean_transition_records_the_policy_it_commits` covers them.
+#[tokio::test]
+async fn every_export_policy_command_reaches_a_collision_survivor() {
+    for command in COMMANDS {
+        if !matches!(command, Command::ReplaceCohort | Command::RestoreCohort) {
+            a_command_reaches_the_next_registration(command, Absent::Survivor).await;
+        }
+    }
+}
+
+/// Two forward commands are skipped once their caller has gone: the caller's
+/// rollback is already queued. They leave the recorded policy alone; every
+/// other command applies and records without a caller.
+#[tokio::test]
+async fn a_skipped_command_leaves_the_recorded_policy() {
+    for command in COMMANDS {
+        let recorded = chain(PolicyAction::Permit);
+        let commanded = chain(PolicyAction::Deny);
+        let mut manager = waiting_session(Absent::Deferred, recorded.clone());
+        run(&mut manager, command, commanded.clone(), true);
+        let expected = match command {
+            Command::ReplaceAuthoritatively | Command::ApplyPaced => recorded,
+            _ => commanded,
+        };
+        assert_eq!(
+            manager.live_sessions[&peer()][0].export_policy,
+            Some(expected),
+            "{command:?}"
+        );
+    }
+}
+
+/// A retry for one registration does not touch its successor.
+#[tokio::test]
+async fn a_retry_for_another_registration_leaves_the_recorded_policy() {
+    let recorded = chain(PolicyAction::Permit);
+    let mut manager = waiting_session(Absent::Survivor, recorded.clone());
+    let (writer, _rx) = mpsc::channel(1);
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        peer: peer(),
+        expected_registration: Some(crate::update::ExportRegistration::new(peer(), 7, &writer)),
+        export_policy: Some(chain(PolicyAction::Deny)),
+        reply,
+    });
+    assert!(response.await.unwrap().is_err());
+    assert_eq!(
+        manager.live_sessions[&peer()][0].export_policy,
+        Some(recorded)
     );
 }
