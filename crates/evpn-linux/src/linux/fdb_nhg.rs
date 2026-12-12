@@ -816,11 +816,11 @@ mod lost_reply_tests {
         )
         .await
         .expect("the target check waited for its reply without a limit");
-        // Nothing was written, so the result is a plain failure to retry.
-        assert!(
-            matches!(result, Err(DataplaneError::Other(_))),
-            "{result:?}"
-        );
+        // Nothing was written, so the result is `Unanswered` (not `Unconfirmed`),
+        // stopping remaining FDB writes in this pass without recording an unknown write.
+        let err = result.expect_err("silent target check must fail");
+        assert!(matches!(err, DataplaneError::Unanswered(_)), "{err:?}");
+        assert!(err.stops_fdb_pass());
         assert!(started.elapsed() <= DUMP_TIMEOUT + Duration::from_secs(1));
         assert_eq!(wire.lock().unwrap().writes.first(), None);
     }

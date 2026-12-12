@@ -280,17 +280,42 @@ impl FdbRequest {
         .await
     }
 
+    /// One `RTM_GETLINK` lookup for a single `ifindex`.
+    ///
+    /// `Ok(None)` is the kernel's `ENODEV`: the device is provably absent.
+    ///
+    /// # Errors
+    /// See [`Self::lookup`].
+    pub(super) async fn lookup_link(
+        &mut self,
+        ifindex: u32,
+        deadline: Instant,
+    ) -> Result<Option<LinkMessage>, DataplaneError> {
+        let mut msg = LinkMessage::default();
+        msg.header.index = ifindex;
+        self.lookup(
+            "link",
+            RouteNetlinkMessage::GetLink(msg),
+            libc::ENODEV,
+            deadline,
+            |row| match row {
+                RouteNetlinkMessage::NewLink(link) => Some(link),
+                _ => None,
+            },
+        )
+        .await
+    }
+
     /// One single-row read. `Ok(None)` means the kernel answered with the
     /// `absent` errno. Every other failure leaves the kernel view unknown
     /// and is returned as an error — a caller guarding a write must never
     /// read an unreadable key as absent.
     ///
     /// # Errors
-    /// [`DataplaneError::Io`] on submission failure or a kernel errno, or
-    /// [`DataplaneError::Other`] (transient) when the reply was missing,
-    /// late, or unexpected. No mutation is ever outstanding, so this never
-    /// returns [`DataplaneError::Unconfirmed`]; the socket is retired when
-    /// its reply stream can no longer be trusted.
+    /// [`DataplaneError::Io`] on submission failure or a kernel errno,
+    /// [`DataplaneError::Unanswered`] when the reply stream closed or the
+    /// deadline expired (retiring the socket, without claiming an unknown
+    /// mutation), or [`DataplaneError::Other`] on an unexpected reply shape.
     async fn lookup<T>(
         &mut self,
         label: &str,
@@ -346,13 +371,13 @@ impl FdbRequest {
         .await;
         // A read never leaves a mutation outstanding. An unanswered or
         // ended reply still leaves the *socket* misaligned, so retire it —
-        // but report a transient read failure, not `Unconfirmed`: callers
-        // record an attempted write on `Unconfirmed`, and none was sent.
+        // report `Unanswered`, not `Unconfirmed`, so callers stop the pass
+        // without recording an unknown write.
         if let Ok(result) = answer {
             match result {
                 Err(DataplaneError::Unconfirmed(detail)) => {
                     self.retire().await;
-                    Err(DataplaneError::Other(format!(
+                    Err(DataplaneError::Unanswered(format!(
                         "kernel {label} lookup {detail}; no mutation was sent"
                     )))
                 }
@@ -360,7 +385,7 @@ impl FdbRequest {
             }
         } else {
             self.retire().await;
-            Err(DataplaneError::Other(format!(
+            Err(DataplaneError::Unanswered(format!(
                 "kernel {label} lookup exceeded its deadline; no mutation was sent"
             )))
         }
@@ -473,27 +498,16 @@ impl FdbRequest {
     /// Re-read the cached VXLAN target on the request socket before a write.
     ///
     /// # Errors
-    /// [`DataplaneError::Other`] on a stale target or an expired deadline;
-    /// the link read's own error otherwise.
+    /// [`DataplaneError::Unanswered`] when the kernel stops answering before
+    /// the deadline, [`DataplaneError::Other`] on a missing or stale target,
+    /// or the link read's own error otherwise.
     pub(crate) async fn confirm_target(
         &mut self,
         target: super::links::FdbVxlanTarget,
         vni: rustbgpd_evpn::EvpnInstanceId,
     ) -> Result<(), DataplaneError> {
-        let handle = self.current()?;
-        let Ok(result) = tokio::time::timeout(
-            DUMP_TIMEOUT,
-            super::links::confirm_fdb_vxlan_target(&handle, target, vni),
-        )
-        .await
-        else {
-            self.retire().await;
-            return Err(DataplaneError::Other(format!(
-                "VXLAN target verification did not finish within {DUMP_TIMEOUT:?}; \
-                 retrying after the next link dump"
-            )));
-        };
-        result
+        let deadline = Instant::now() + DUMP_TIMEOUT;
+        super::links::confirm_fdb_vxlan_target(self, target, vni, deadline).await
     }
 }
 
@@ -564,9 +578,10 @@ mod tests {
         .expect("lookup exceeded its deadline");
         let error = result.expect_err("unanswered lookup reported success");
         assert!(
-            matches!(error, DataplaneError::Other(_)),
-            "a read must not report an unknown mutation: {error:?}"
+            matches!(error, DataplaneError::Unanswered(_)),
+            "a read must report Unanswered, never an unknown write: {error:?}"
         );
+        assert!(error.stops_fdb_pass());
         assert_eq!(error.class(), crate::FailureClass::Transient);
         assert!(
             request.socket.is_none(),

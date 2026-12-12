@@ -1348,6 +1348,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn reconcile_once_for_test(&mut self) {
+        self.reconcile_once(false).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drain_for_test(&mut self) {
+        self.drain().await;
+    }
+
     /// Run the actor loop until shutdown.
     ///
     /// The future returned does not need to be `Send` itself; the
@@ -2131,6 +2141,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // are excluded from later foreign-takeover counting, and a
         // receipt relinquished here keeps its key out of pair planning
         // so a replacement is never promoted.
+        let mut fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
         let (mut scoped_self, mut suppressed_self) = self
             .reconcile_tracked_self_legs(
                 intent.remote_macs.as_ref(),
@@ -2138,6 +2149,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &snapshot,
                 &probes,
                 &unconfirmed_owned,
+                &mut fdb_pass_stopped,
             )
             .await;
         scoped_self.extend(unconfirmed_owned.iter().copied());
@@ -2438,7 +2450,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             )
         });
         let (applied, failed) = self
-            .apply_plan(&plan, intent.remote_macs.as_ref(), &snapshot)
+            .apply_plan(
+                &plan,
+                intent.remote_macs.as_ref(),
+                &snapshot,
+                &mut fdb_pass_stopped,
+            )
             .await;
         // Runs after apply so a group torn down this pass (intent
         // withdrawal → RemoveFdbNhg) is already gone from owned state
@@ -3561,13 +3578,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         plan: &Plan,
         desired: &RemoteMacTable,
         snapshot: &KernelSnapshot,
+        fdb_pass_stopped: &mut bool,
     ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
         let now_ms = self.state.now_ms();
-        // Every later FDB write in this pass was planned against
-        // pre-attempt ownership, so none may run once it is unknown.
-        let mut fdb_outcome_unknown = self.state.pending_fdb_attempt.is_some();
+        // Every later FDB write in this pass is withheld once an FDB write
+        // outcome is unknown or a pre-write check stopped getting answers.
+        *fdb_pass_stopped |= self.state.pending_fdb_attempt.is_some();
 
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
@@ -3634,10 +3652,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         for op in &plan.ops {
             self.state.progress.checkpoint();
-            if fdb_outcome_unknown && is_fdb_write(op) {
+            if *fdb_pass_stopped && is_fdb_write(op) {
                 tracing::debug!(
                     ?op,
-                    "FDB write withheld until the unconfirmed attempt is settled"
+                    "FDB write withheld after an unanswered or unconfirmed FDB call in this pass"
                 );
                 continue;
             }
@@ -3769,14 +3787,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     applied.push(op_to_applied(op));
                 }
                 Err(err) => {
-                    if matches!(&err, DataplaneError::Unconfirmed(_)) {
+                    if matches!(&err, DataplaneError::Unconfirmed(_)) && is_fdb_write(op) {
                         // Keep the exact attempted op for the next
                         // snapshot to settle.
-                        if is_fdb_write(op) {
-                            self.state.pending_fdb_attempt =
-                                Some(PendingFdbAttempt::Op(op.clone()));
-                        }
-                        fdb_outcome_unknown = true;
+                        self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op.clone()));
+                    }
+                    if err.stops_fdb_pass() {
+                        *fdb_pass_stopped = true;
                     }
                     let class = err.class();
                     self.state.current_failure_sequence =
@@ -4732,12 +4749,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ),
                 // No ownership hangs on this row, so there is nothing to
                 // settle: the next drift pass reads the kernel again.
-                Err(e @ DataplaneError::Unconfirmed(_)) => {
+                Err(e) if e.stops_fdb_pass() => {
                     tracing::warn!(
                         error = %e,
                         ?vni,
                         %mac,
-                        "drift: stale FDB row remove reply lost; leaving the rest for the next check"
+                        "drift: stale FDB row remove unanswered; leaving the rest for the next check"
                     );
                     break;
                 }
@@ -5608,6 +5625,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         probes: &InstanceProbes,
         unconfirmed: &FdbKeySet,
+        fdb_pass_stopped: &mut bool,
     ) -> (FdbKeySet, FdbKeySet) {
         enum Step {
             Apply {
@@ -5742,16 +5760,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     receipt,
                 } => {
                     let (vni, vlan, mac) = key;
-                    // Another attempted write already has an unknown
-                    // outcome; nothing planned from the pre-attempt view
-                    // may run in this pass.
-                    if self.state.pending_fdb_attempt.is_some() {
+                    // Stop once an FDB write outcome is unknown or a
+                    // pre-write check timed out in this pass.
+                    if *fdb_pass_stopped {
                         tracing::debug!(
                             ?vni,
                             %mac,
                             ?vlan,
-                            "tracked VXLAN SELF write withheld until the unconfirmed attempt \
-                             is settled"
+                            "tracked VXLAN SELF write withheld after an unanswered or unconfirmed \
+                             FDB call in this pass"
                         );
                         continue;
                     }
@@ -5772,27 +5789,39 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             self.record_self_receipt(key, receipt, want, desired);
                             self.state.retry.record_success((vni, mac));
                         }
-                        Err(error) if matches!(&error, DataplaneError::Unconfirmed(_)) => {
-                            // The ACK was lost: hold the exact attempt and
-                            // stop every later FDB write this pass.
-                            tracing::warn!(
-                                error = %error,
-                                ?vni,
-                                %mac,
-                                ?vlan,
-                                ?expected,
-                                ?want,
-                                "tracked VXLAN SELF leg reply lost; holding the attempt for \
-                                 the next snapshot"
-                            );
-                            self.state.pending_fdb_attempt = Some(PendingFdbAttempt::SelfLeg {
-                                vni,
-                                mac,
-                                vlan,
-                                expected,
-                                want,
-                                receipt,
-                            });
+                        Err(error) if error.stops_fdb_pass() => {
+                            if matches!(&error, DataplaneError::Unconfirmed(_)) {
+                                tracing::warn!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    ?expected,
+                                    ?want,
+                                    "tracked VXLAN SELF leg reply lost; holding the attempt for \
+                                     the next snapshot"
+                                );
+                                self.state.pending_fdb_attempt = Some(PendingFdbAttempt::SelfLeg {
+                                    vni,
+                                    mac,
+                                    vlan,
+                                    expected,
+                                    want,
+                                    receipt,
+                                });
+                            } else {
+                                let now = self.state.now_ms();
+                                self.state.retry.record_failure((vni, mac), now);
+                                tracing::warn!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    "tracked VXLAN SELF leg check unanswered; stopping FDB writes \
+                                     this pass"
+                                );
+                            }
+                            *fdb_pass_stopped = true;
                             break;
                         }
                         Err(error) => match (error.class(), want.is_none()) {
@@ -5998,14 +6027,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted single-dst FDB row that no EVPN route re-claimed"
                     );
                 }
-                Err(e @ DataplaneError::Unconfirmed(_)) => {
-                    tracing::warn!(error = %e, ?vni, %mac, "reap reply lost; retaining it");
-                    self.state.pending_fdb_attempt =
-                        Some(PendingFdbAttempt::Op(DataplaneOp::RemoveRemoteFdb {
-                            vni,
-                            mac,
-                            vlan,
-                        }));
+                Err(e) if e.stops_fdb_pass() => {
+                    tracing::warn!(error = %e, ?vni, %mac, "reap unanswered; stopping reaps this pass");
+                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                        self.state.pending_fdb_attempt =
+                            Some(PendingFdbAttempt::Op(DataplaneOp::RemoveRemoteFdb {
+                                vni,
+                                mac,
+                                vlan,
+                            }));
+                    }
                     break;
                 }
                 Err(e) => {
@@ -6073,9 +6104,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted flood FDB row that no IMET route re-claimed"
                     );
                 }
-                Err(e @ DataplaneError::Unconfirmed(_)) => {
-                    tracing::warn!(error = %e, ?vni, %dst, "reap reply lost; retaining it");
-                    self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op));
+                Err(e) if e.stops_fdb_pass() => {
+                    tracing::warn!(error = %e, ?vni, %dst, "flood reap unanswered; stopping reaps this pass");
+                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                        self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op));
+                    }
                     break;
                 }
                 Err(e) => {
@@ -7324,10 +7357,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             Ok(()) => {
                 self.state.owned.record_withdrawn(vni, mac);
             }
-            Err(e @ DataplaneError::Unconfirmed(_)) => {
-                // The write may have landed; the remaining refcounts no longer
-                // describe the group.
-                tracing::warn!(error = %e, ?op, "drain reply lost; stopping FDB drain");
+            Err(e) if e.stops_fdb_pass() => {
+                // An unanswered check or lost write reply stops the remaining
+                // FDB drain instead of waiting once per owned MAC.
+                tracing::warn!(error = %e, ?op, "drain unanswered; stopping FDB drain");
                 *fdb_drain_stopped = true;
             }
             // Best-effort: apply rechecks visible foreign rows.
@@ -7572,8 +7605,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             ifindex,
                         };
                         if let Err(error) = self.dataplane.apply(&op).await {
-                            if matches!(&error, DataplaneError::Unconfirmed(_)) {
-                                tracing::warn!(%error, ?op, "drain reply lost; stopping FDB drain");
+                            if error.stops_fdb_pass() {
+                                tracing::warn!(%error, ?op, "drain unanswered; stopping FDB drain");
                                 fdb_drain_stopped = true;
                                 break;
                             }
@@ -7644,13 +7677,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .apply_remote_self(vni, mac, vlan, Some(expected), None)
                     .await
                 {
-                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                    if e.stops_fdb_pass() {
                         tracing::warn!(
                             error = %e,
                             ?vni,
                             %mac,
                             ?vlan,
-                            "repaired SELF drain reply lost; stopping FDB drain"
+                            "repaired SELF drain unanswered; stopping FDB drain"
                         );
                         fdb_drain_stopped = true;
                         break;
@@ -7709,8 +7742,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 let op = DataplaneOp::RemoveFloodFdb { vni, dst };
                 if let Err(e) = self.dataplane.apply(&op).await {
-                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
-                        tracing::warn!(error = %e, ?op, "drain reply lost; stopping FDB drain");
+                    if e.stops_fdb_pass() {
+                        tracing::warn!(error = %e, ?op, "flood drain unanswered; stopping FDB drain");
+                        fdb_drain_stopped = true;
                         break;
                     }
                     tracing::debug!(error = %e, ?op, "drain apply failed");
