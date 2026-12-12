@@ -755,7 +755,7 @@ fn run_import_with_writer(
     stdout: &mut dyn IoWrite,
 ) -> i32 {
     if json && out.is_none() {
-        eprintln!(
+        crate::report_err!(
             "Error: --json prints the import report on stdout; pass --out PATH for the \
              translated config"
         );
@@ -764,7 +764,7 @@ fn run_import_with_writer(
     let contents = match std::fs::read_to_string(source) {
         Ok(contents) => contents,
         Err(e) => {
-            eprintln!("Error: cannot read {source}: {e}");
+            crate::report_err!("Error: cannot read {source}: {e}");
             return 1;
         }
     };
@@ -781,14 +781,14 @@ fn run_import_with_writer(
     let imported = match imported {
         Ok(imported) => imported,
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             return e.exit_code();
         }
     };
     match out {
         Some(path) => {
             if let Err(e) = std::fs::write(path, &imported.config_toml) {
-                eprintln!("Error: cannot write {path}: {e}");
+                crate::report_err!("Error: cannot write {path}: {e}");
                 return 1;
             }
         }
@@ -798,7 +798,7 @@ fn run_import_with_writer(
                 .and_then(|()| stdout.flush())
             {
                 if error.kind() != std::io::ErrorKind::BrokenPipe {
-                    eprintln!("Error: cannot write imported config: {error}");
+                    crate::report_err!("Error: cannot write imported config: {error}");
                 }
                 return 1;
             }
@@ -808,7 +808,7 @@ fn run_import_with_writer(
         let rendered = match serde_json::to_string_pretty(&imported.report) {
             Ok(rendered) => rendered,
             Err(error) => {
-                eprintln!("Error: cannot encode import JSON output: {error}");
+                crate::report_err!("Error: cannot encode import JSON output: {error}");
                 return 1;
             }
         };
@@ -818,12 +818,12 @@ fn run_import_with_writer(
             .and_then(|()| stdout.flush())
         {
             if error.kind() != std::io::ErrorKind::BrokenPipe {
-                eprintln!("Error: cannot write import JSON output: {error}");
+                crate::report_err!("Error: cannot write import JSON output: {error}");
             }
             return 1;
         }
     } else {
-        eprint!("{}", imported.report.render_text());
+        crate::report_stderr!("{}", imported.report.render_text());
     }
     imported.report.exit_code()
 }

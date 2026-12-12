@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::outbound_prefix_limits::{apply, limit_config, prepare};
 use super::selection_deferral_dirty_rtbh::{
-    WAITER, apply_wire, connect, manager_with_dormant_waiter,
+    WAITER, apply_wire, connect, connect_session, inject_host, manager_with_dormant_waiter,
 };
 use super::*;
 use crate::update::OutboundRouteUpdate;
@@ -73,6 +73,14 @@ fn routes(manager: &mut RibManager, announced: Vec<Route>, withdrawn: Vec<(Prefi
         validated_with: None,
     });
     drain_route_chunks(manager);
+}
+
+fn slow(manager: &mut RibManager, slow: bool) {
+    manager.handle_update(RibUpdate::PeerSlowState {
+        peer: observer(),
+        session_id: 92,
+        slow,
+    });
 }
 
 /// A grouped dual-stack receiver with one pre-hold row per family, then an
@@ -281,4 +289,353 @@ fn an_unreconcilable_partial_withdrawal_retires_the_receipt() {
     apply_wire(&mut writer, &mut wire);
     assert!(!wire.contains_key(&(received_v6, 0)));
     assert_eq!(manager.initial_group_admitted_counts(observer()), None);
+}
+
+/// A dual-stack session that registered private inside an IPv4-only hold
+/// joins a group whose capture is refused. A parked resync could not send the
+/// IPv6 body its full writer missed, so the receipt the join stores must not
+/// park it. The IPv6 send then clears that receipt.
+#[test]
+fn refused_group_join_does_not_park_a_family_outside_the_hold() {
+    let mut manager = manager_with_dormant_waiter();
+    let _source = register(&mut manager, SOURCE, 91, vec![]);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY, FAMILY_V6]);
+    slow(&mut manager, true);
+    assert!(manager.grouped_member_of(observer()).is_none());
+    let mut wire = HashMap::new();
+    apply_wire(&mut writer, &mut wire);
+
+    let full = manager.outbound_peers[&observer()].clone();
+    let occupied: Vec<_> = std::iter::from_fn(|| full.clone().try_reserve_owned().ok()).collect();
+    let live = v6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0), 64);
+    routes(&mut manager, vec![received(live, 100)], vec![]);
+    drop(occupied);
+    apply_wire(&mut writer, &mut wire);
+    assert!(wire.is_empty(), "the full writer missed the IPv6 route");
+    manager.pending_group_admitted.set_test_peer_limit(0);
+    slow(&mut manager, false);
+    assert!(manager.grouped_member_of(observer()).is_some());
+    apply_wire(&mut writer, &mut wire);
+    assert!(manager.selection_deferred(FAMILY), "IPv4 is still held");
+    assert!(
+        wire.contains_key(&(live, 0)),
+        "the unheld family must not wait for the IPv4 release"
+    );
+    assert_eq!(stored_receipt(&manager), None);
+}
+
+/// The receipt this writer's session record stores, offered or not.
+fn stored_receipt(manager: &RibManager) -> Option<[usize; 8]> {
+    let record = manager.live_sessions[&observer()].last().unwrap();
+    record
+        .selection_initial_admitted_valid
+        .then_some(record.selection_initial_admitted)
+}
+
+/// A group join takes the private session's receipt while nothing is parked,
+/// so nothing offers it. One waiter's release then sends received rows, and a
+/// second rostered waiter holds the family again. The stored receipt must
+/// never fall behind the wire: the second hold would expose it, and a low
+/// count proves a host the peer already has absent.
+#[test]
+fn a_second_hold_never_reads_a_receipt_the_first_release_outran() {
+    const LATE_WAITER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 84);
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: [WAITER, LATE_WAITER]
+                .map(|waiter| SelectionDeferralWaiterConfig {
+                    peer: peer_v4(waiter).into(),
+                    families: vec![FAMILY],
+                })
+                .to_vec(),
+        });
+    let _source = register(&mut manager, SOURCE, 91, vec![]);
+    let _ended = connect_session(&mut manager, WAITER, 11, 64, true, false, false);
+    let _waiter = connect_session(&mut manager, WAITER, 12, 64, true, false, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let host = |n| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, n), 32);
+    let held = Prefix::V4(host(9));
+    routes(
+        &mut manager,
+        vec![received(held, 100), received(Prefix::V4(host(8)), 100)],
+        vec![],
+    );
+
+    let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY]);
+    slow(&mut manager, true);
+    inject_host(&mut manager, host(1));
+    let mut wire = HashMap::new();
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(wire.len(), 1, "the private session sent the local host");
+    manager.pending_group_admitted.set_test_peer_limit(0);
+    slow(&mut manager, false);
+    assert!(manager.grouped_member_of(observer()).is_some());
+    manager.distribute_resync_request();
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(stored_receipt(&manager), Some([1, 0, 0, 0, 1, 0, 1, 0]));
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(WAITER),
+        session_id: 12,
+    });
+    for _ in 0..64 {
+        manager.advance_unicast_release();
+        if !manager.release_delivery_pending() {
+            manager.resync_dirty_peers_bounded();
+        }
+        apply_wire(&mut writer, &mut wire);
+        assert!(
+            stored_receipt(&manager).is_none_or(|receipt| receipt[0] == wire.len()),
+            "{:?} for {} rows",
+            stored_receipt(&manager),
+            wire.len()
+        );
+    }
+    assert!(!manager.selection_deferred(FAMILY));
+    assert_eq!(wire.len(), 3, "the release sent both received hosts");
+
+    let _late = connect(&mut manager, LATE_WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY), "the hold came back");
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(
+        manager.initial_group_admitted_counts(observer()),
+        Some([3, 0, 0, 0, 3, 0, 3, 0]),
+        "the second hold counts the released rows"
+    );
+    assert_ne!(
+        manager.refusal_unicast_key_admitted(observer(), held, 0),
+        Some(false),
+        "the peer holds this host"
+    );
+    inject_host(&mut manager, host(9));
+    manager.distribute_resync_request();
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(
+        wire[&(held, 0)].peer,
+        peer_v4(SOURCE),
+        "an unproven replacement waits for the release"
+    );
+}
+
+/// A private session sent an exempt host inside the hold. Its new export
+/// policy moves it into a group whose capture is refused, and changes that
+/// host's body or denies it. The peer already holds the host, so the change
+/// goes out inside the hold, whether or not a received row stays frozen.
+#[test]
+fn refused_group_join_still_sends_a_policy_change_to_a_held_host() {
+    let tag = |community| {
+        super::update_groups::community_chain(community).policies[0]
+            .policy
+            .clone()
+    };
+    for (frozen, denied) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = register(&mut manager, SOURCE, 91, vec![]);
+        if frozen {
+            let aggregate = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+            routes(
+                &mut manager,
+                vec![received(Prefix::V4(aggregate), 100)],
+                vec![],
+            );
+        }
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        assert!(manager.selection_deferred(FAMILY));
+        let (tx, mut writer) = mpsc::channel(16);
+        let mut up = super::lifecycle::test_peer_up(observer(), 92, tx);
+        if let RibUpdate::PeerUp {
+            peer_router_id,
+            sendable_families,
+            export_policy,
+            ..
+        } = &mut up
+        {
+            *peer_router_id = OBSERVER;
+            *sendable_families = vec![FAMILY];
+            let private = super::update_groups::peer_context_chain().policies[0]
+                .policy
+                .clone();
+            *export_policy = Some(rustbgpd_policy::PolicyChain::new(vec![
+                private,
+                tag(0x0001_0001),
+            ]));
+        }
+        manager.handle_update(up);
+        assert!(manager.grouped_member_of(observer()).is_none());
+        let host = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+        inject_host(&mut manager, host);
+        let key = (Prefix::V4(host), 0);
+        let mut wire = HashMap::new();
+        apply_wire(&mut writer, &mut wire);
+        assert_eq!(wire[&key].communities(), [0x0001_0001]);
+
+        manager.pending_group_admitted.set_test_peer_limit(0);
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer: observer(),
+            expected_registration: None,
+            export_policy: Some(if denied {
+                deny_prefixes_chain(&[key.0])
+            } else {
+                rustbgpd_policy::PolicyChain::new(vec![tag(0x0002_0002)])
+            }),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        assert!(manager.grouped_member_of(observer()).is_some());
+        manager.distribute_resync_request();
+        apply_wire(&mut writer, &mut wire);
+        assert!(manager.selection_deferred(FAMILY));
+        assert_eq!(
+            wire.get(&key).map(|row| row.communities().to_vec()),
+            (!denied).then(|| vec![0x0002_0002]),
+            "frozen={frozen}, denied={denied}"
+        );
+    }
+}
+
+/// A dual-stack session takes its receipt into a group although IPv6 is
+/// outside the hold. A new IPv4 host still goes out inside the hold, and a
+/// live IPv6 change never leaves the stored receipt behind the wire.
+#[test]
+fn dual_stack_group_join_keeps_an_honest_receipt() {
+    let mut manager = manager_with_dormant_waiter();
+    let _source = register(&mut manager, SOURCE, 91, vec![]);
+    let live = |n| v6(Ipv6Addr::new(0x2001, 0xdb8, n, 0, 0, 0, 0, 0), 64);
+    let aggregate = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    routes(
+        &mut manager,
+        vec![received(live(2), 100), received(Prefix::V4(aggregate), 100)],
+        vec![],
+    );
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY, FAMILY_V6]);
+    slow(&mut manager, true);
+    let mut wire = HashMap::new();
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(wire.len(), 1, "only the IPv6 route is outside the hold");
+    manager.pending_group_admitted.set_test_peer_limit(0);
+    slow(&mut manager, false);
+    assert!(manager.grouped_member_of(observer()).is_some());
+    assert_eq!(stored_receipt(&manager), Some([0, 1, 0, 0, 0, 1, 0, 0]));
+    let host = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+    for step in 0..3 {
+        match step {
+            0 => inject_host(&mut manager, host),
+            1 => routes(&mut manager, vec![received(live(3), 100)], vec![]),
+            _ => routes(&mut manager, vec![], vec![(live(2), 0)]),
+        }
+        manager.distribute_resync_request();
+        apply_wire(&mut writer, &mut wire);
+        let rows = |v6| {
+            wire.keys()
+                .filter(|key| matches!(key.0, Prefix::V6(_)) == v6)
+                .count()
+        };
+        assert_eq!([rows(false), rows(true)], [[1, 1], [1, 2], [1, 1]][step]);
+        assert!(
+            stored_receipt(&manager)
+                .is_none_or(|receipt| receipt[..2] == [rows(false), rows(true)]),
+            "step {step}: {:?}",
+            stored_receipt(&manager)
+        );
+    }
+    assert!(manager.selection_deferred(FAMILY), "IPv4 is still held");
+}
+
+/// A shared cohort transition sends its rows past the per-member commit, so
+/// it clears a stored receipt itself. The moved member joined the source
+/// group with a refused capture, and the new policy adds a local host.
+#[test]
+fn shared_cohort_move_clears_a_receipt_it_cannot_count() {
+    use super::update_groups::batch_replacements;
+    let sibling = Ipv4Addr::new(192, 0, 2, 93);
+    let [sent, denied] = [1, 2].map(|n| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, n), 32));
+    let mut manager = manager_with_dormant_waiter();
+    let _source = register(&mut manager, SOURCE, 91, vec![]);
+    let mut sibling_writer = register(&mut manager, sibling, 93, vec![FAMILY]);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY]);
+    slow(&mut manager, true);
+    for peer in [observer(), peer_v4(sibling)] {
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer,
+            expected_registration: None,
+            export_policy: Some(deny_prefixes_chain(&[Prefix::V4(denied)])),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+    }
+    inject_host(&mut manager, sent);
+    inject_host(&mut manager, denied);
+    let mut wire = HashMap::new();
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(wire.len(), 1);
+    manager.pending_group_admitted.set_test_peer_limit(0);
+    slow(&mut manager, false);
+    apply_wire(&mut writer, &mut wire);
+    while sibling_writer.try_recv().is_ok() {}
+    assert_eq!(stored_receipt(&manager), Some([1, 0, 0, 0, 1, 0, 1, 0]));
+    let cohort = [observer(), peer_v4(sibling)];
+    assert_eq!(
+        manager.grouped_member_of(cohort[0]),
+        manager.grouped_member_of(cohort[1])
+    );
+
+    let open = super::update_groups::community_chain(0x0002_0002);
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&cohort, &open))
+        .unwrap();
+    let transition = manager.authoritative_transition_receipts.last().unwrap();
+    assert_eq!(transition.shared_members, 2, "the shared path moved both");
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(wire.len(), 2);
+    assert!(manager.selection_deferred(FAMILY));
+    assert!(
+        stored_receipt(&manager).is_none_or(|receipt| receipt[0] == 2),
+        "{:?}",
+        stored_receipt(&manager)
+    );
+}
+
+/// The paced shared transition also sends past the per-member commit. No
+/// known schedule brings a stored receipt this far, so the test stores one.
+#[test]
+fn paced_shared_transition_clears_a_stored_receipt() {
+    use crate::update::ExportPolicyCohortOutcome;
+    let mut manager = manager_with_dormant_waiter();
+    let _source = register(&mut manager, SOURCE, 91, vec![]);
+    let sibling = Ipv4Addr::new(192, 0, 2, 93);
+    let mut sibling_writer = register(&mut manager, sibling, 93, vec![FAMILY]);
+    let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY]);
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+    routes(&mut manager, vec![received(prefix, 100)], vec![]);
+    while sibling_writer.try_recv().is_ok() {}
+    let mut wire = HashMap::new();
+    apply_wire(&mut writer, &mut wire);
+    manager.set_initial_group_admitted_counts(observer(), [1, 0, 0, 0, 1, 0, 0, 0]);
+
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: super::update_groups::batch_replacements(
+            &[observer(), peer_v4(sibling)],
+            &super::update_groups::community_chain(0x0002_0002),
+        ),
+        reply,
+    });
+    super::lifecycle::finish_clean_transition(&mut manager);
+    assert_eq!(
+        result.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::Committed
+    );
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(wire[&(prefix, 0)].communities(), [0x0002_0002]);
+    assert_eq!(stored_receipt(&manager), None);
 }

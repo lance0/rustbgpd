@@ -4564,6 +4564,8 @@ fn flowspec_route_to_proto(route: &FlowSpecRoute) -> proto::FlowSpecRouteEntry {
         admission_revision: None,
         rd: route.rd.map_or_else(String::new, format_rd),
         route_targets,
+        stale: route.is_stale,
+        llgr_stale: route.is_llgr_stale,
     }
 }
 
@@ -5173,6 +5175,8 @@ pub(crate) fn evpn_route_to_proto(route: &EvpnRibRoute) -> proto::EvpnRouteEntry
                 _ => None,
             },
         ),
+        stale: route.is_stale,
+        llgr_stale: route.is_llgr_stale,
     }
 }
 
@@ -12597,6 +12601,526 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert_eq!(err.message(), "neighbor_address is not valid for best view");
+    }
+
+    struct AcceptAllExportEncoder;
+    impl rustbgpd_rib::update::ExactExportEncoder for AcceptAllExportEncoder {
+        fn owner_id(&self) -> u64 {
+            1
+        }
+        fn snapshot(&self) -> Arc<dyn rustbgpd_rib::update::ExactExportSnapshot> {
+            Arc::new(Self)
+        }
+    }
+    impl rustbgpd_rib::update::ExactExportSnapshot for AcceptAllExportEncoder {
+        fn owner_id(&self) -> u64 {
+            1
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn probe_announcement(
+            &self,
+            _candidate: rustbgpd_rib::update::ExactExportCandidate<'_>,
+        ) -> Result<rustbgpd_rib::update::ExactExportResult, rustbgpd_rib::update::ExactExportError>
+        {
+            Ok(rustbgpd_rib::update::ExactExportResult {
+                encoded_len: 0,
+                max_len: usize::MAX,
+                generation: 1,
+            })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks all FlowSpec and EVPN best/received/advertised/explain views in one helper"
+    )]
+    async fn assert_stale_flag_views(
+        phase: &'static str,
+        expected: (bool, bool),
+        expected_evpn_adv: (bool, bool),
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        svc: &RibService,
+    ) {
+        let fs_best = svc
+            .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(fs_best.routes.len(), 1, "{phase}: fs best len");
+        assert_eq!(
+            (fs_best.routes[0].stale, fs_best.routes[0].llgr_stale),
+            expected,
+            "{phase}: fs best flags"
+        );
+
+        let fs_recv = svc
+            .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
+                received_peer_address: src_ip.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(fs_recv.received_routes.len(), 1, "{phase}: fs recv len");
+        let nested = fs_recv.received_routes[0].route.as_ref().unwrap();
+        assert_eq!(
+            (nested.stale, nested.llgr_stale),
+            expected,
+            "{phase}: fs recv nested flags"
+        );
+
+        let fs_adv = svc
+            .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
+                advertised_peer_address: dst_ip.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(fs_adv.routes.len(), 1, "{phase}: fs adv len");
+        assert_eq!(
+            (fs_adv.routes[0].stale, fs_adv.routes[0].llgr_stale),
+            expected,
+            "{phase}: fs adv flags"
+        );
+
+        let evpn_best = svc
+            .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
+                route_type_filter: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(evpn_best.routes.len(), 1, "{phase}: evpn best len");
+        assert_eq!(
+            (evpn_best.routes[0].stale, evpn_best.routes[0].llgr_stale),
+            expected,
+            "{phase}: evpn best flags"
+        );
+
+        let evpn_recv = svc
+            .list_received_evpn_routes(Request::new(proto::ListPeerEvpnRoutesRequest {
+                neighbor_address: src_ip.to_string(),
+                route_type_filter: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(evpn_recv.routes.len(), 1, "{phase}: evpn recv len");
+        assert_eq!(
+            (evpn_recv.routes[0].stale, evpn_recv.routes[0].llgr_stale),
+            expected,
+            "{phase}: evpn recv flags"
+        );
+
+        let evpn_adv = svc
+            .list_advertised_evpn_routes(Request::new(proto::ListPeerEvpnRoutesRequest {
+                neighbor_address: dst_ip.to_string(),
+                route_type_filter: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(evpn_adv.routes.len(), 1, "{phase}: evpn adv len");
+        assert_eq!(
+            (evpn_adv.routes[0].stale, evpn_adv.routes[0].llgr_stale),
+            expected_evpn_adv,
+            "{phase}: evpn adv flags"
+        );
+
+        let explained = svc
+            .explain_evpn_route(Request::new(proto::ExplainEvpnRouteRequest {
+                key: Some(proto::EvpnRouteSelector {
+                    rd: "65001:100".into(),
+                    route: Some(proto::evpn_route_selector::Route::MacIp(
+                        proto::EvpnMacIpSelector {
+                            ethernet_tag: 0,
+                            mac: "02:00:00:00:00:01".into(),
+                            ip: "192.0.2.10".into(),
+                        },
+                    )),
+                }),
+                received_from: src_ip.to_string(),
+                advertised_to: dst_ip.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let best = explained.best.as_ref().unwrap();
+        let recv = explained.received.as_ref().unwrap();
+        assert_eq!(
+            (best.stale, best.llgr_stale),
+            expected,
+            "{phase}: explain best flags"
+        );
+        assert_eq!(
+            (recv.stale, recv.llgr_stale),
+            expected,
+            "{phase}: explain received flags"
+        );
+        let export = explained.export.as_ref().unwrap();
+        let staged = export.staged.as_ref().unwrap();
+        let advertised = export.advertised.as_ref().unwrap();
+        assert_eq!(
+            (staged.stale, staged.llgr_stale),
+            expected,
+            "{phase}: explain export staged flags"
+        );
+        assert_eq!(
+            (advertised.stale, advertised.llgr_stale),
+            expected_evpn_adv,
+            "{phase}: explain export advertised flags"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives fresh, GR-stale, LLGR-stale, and refreshed lifecycle phases against one real RIB"
+    )]
+    async fn flowspec_and_evpn_stale_flags_track_gr_llgr_and_refresh() {
+        use rustbgpd_wire::{
+            Afi, EthernetSegmentIdentifier, EthernetTagId, EvpnMacIp, EvpnRoute, FlowSpecComponent,
+            FlowSpecPrefix, FlowSpecRule, LlgrFamily, MacAddress, MplsLabel, RouteDistinguisher,
+            Safi,
+        };
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel(64);
+        let (query_tx, query_rx) = mpsc::channel(16);
+        let manager = rustbgpd_rib::RibManager::new(
+            rx,
+            query_rx,
+            None,
+            Some(Ipv4Addr::new(192, 0, 2, 100)),
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let actor = tokio::spawn(manager.run());
+        let svc = RibService::new(tx.clone());
+
+        let (events_tx, events_rx) = tokio::sync::oneshot::channel();
+        tx.send(RibUpdate::SubscribeEvpnRouteEvents { reply: events_tx })
+            .await
+            .unwrap();
+        let mut evpn_events = events_rx.await.unwrap();
+
+        let src_ip: IpAddr = "198.51.100.1".parse().unwrap();
+        let dst_ip: IpAddr = "198.51.100.2".parse().unwrap();
+        let src_peer = PeerId::from_addr(src_ip);
+        let dst_peer = PeerId::from_addr(dst_ip);
+        let families = vec![(Afi::Ipv4, Safi::FlowSpec), (Afi::L2Vpn, Safi::Evpn)];
+
+        let (src_out_tx, mut src_out_rx) = mpsc::channel::<rustbgpd_rib::OutboundRouteUpdate>(32);
+        let (dst_out_tx, mut dst_out_rx) = mpsc::channel::<rustbgpd_rib::OutboundRouteUpdate>(32);
+        let (dst_seen_tx, mut dst_seen_rx) = tokio::sync::watch::channel((0usize, 0usize));
+        let drain_out = tokio::spawn(async move {
+            let mut fs_seen = 0usize;
+            let mut evpn_seen = 0usize;
+            loop {
+                tokio::select! {
+                    Some(_) = src_out_rx.recv() => {}
+                    Some(update) = dst_out_rx.recv() => {
+                        fs_seen += update.flowspec_announce.len();
+                        evpn_seen += update.evpn_announce.len();
+                        let _ = dst_seen_tx.send((fs_seen, evpn_seen));
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        let peer_up =
+            |peer: PeerId, session_id: u64, router_id: Ipv4Addr, outbound_tx| RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id,
+                peer_asn: 65001,
+                peer_router_id: router_id,
+                outbound_tx,
+                export_policy: None,
+                sendable_families: families.clone(),
+                is_ebgp: false,
+                route_reflector_client: true,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                add_path_send_max: 0,
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: families.clone(),
+            };
+
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer: src_peer,
+            session_id: 1,
+            encoder: Arc::new(AcceptAllExportEncoder),
+        })
+        .await
+        .unwrap();
+        tx.send(peer_up(
+            src_peer,
+            1,
+            Ipv4Addr::new(198, 51, 100, 1),
+            src_out_tx,
+        ))
+        .await
+        .unwrap();
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer: dst_peer,
+            session_id: 1,
+            encoder: Arc::new(AcceptAllExportEncoder),
+        })
+        .await
+        .unwrap();
+        tx.send(peer_up(
+            dst_peer,
+            1,
+            Ipv4Addr::new(198, 51, 100, 2),
+            dst_out_tx,
+        ))
+        .await
+        .unwrap();
+
+        let fs_route = FlowSpecRoute {
+            rule: FlowSpecRule {
+                components: vec![FlowSpecComponent::DestinationPrefix(FlowSpecPrefix::V4(
+                    Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+                ))],
+            },
+            afi: Afi::Ipv4,
+            rd: None,
+            peer: src_peer,
+            attributes: AttrSet::new(vec![
+                PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+                PathAttribute::ExtendedCommunities(vec![
+                    rustbgpd_wire::ExtendedCommunity::from_flowspec_action(
+                        &rustbgpd_wire::flowspec::FlowSpecAction::TrafficRatePackets {
+                            asn: 0,
+                            rate: 0.0,
+                        },
+                    ),
+                ]),
+            ]),
+            received_at: std::time::Instant::now(),
+            origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+            peer_router_id: Ipv4Addr::new(198, 51, 100, 1),
+            is_stale: false,
+            is_llgr_stale: false,
+            path_id: 0,
+        };
+        let rd = RouteDistinguisher::new([0, 0, 0xFD, 0xE9, 0, 0, 0, 100]);
+        let evpn_route = EvpnRibRoute {
+            route: EvpnRoute::MacIp(EvpnMacIp {
+                rd,
+                esi: EthernetSegmentIdentifier::ZERO,
+                ethernet_tag: EthernetTagId(0),
+                mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+                ip: Some("192.0.2.10".parse().unwrap()),
+                label1: MplsLabel::new(100),
+                label2: None,
+            }),
+            next_hop: src_ip,
+            link_local_next_hop: None,
+            peer: src_peer,
+            attributes: AttrSet::new(vec![
+                PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+            ]),
+            received_at: std::time::Instant::now(),
+            origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+            peer_router_id: Ipv4Addr::new(198, 51, 100, 1),
+            is_stale: false,
+            is_llgr_stale: false,
+        };
+
+        tx.send(RibUpdate::RoutesReceived {
+            peer: src_peer,
+            session_id: 1,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![fs_route.clone()],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![evpn_route.clone()],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+
+        // Wait until the initial replay / distribution commits both rows to dst_peer.
+        let ok = tokio::time::timeout(
+            Duration::from_secs(2),
+            dst_seen_rx.wait_for(|&(fs, evpn)| fs >= 1 && evpn >= 1),
+        )
+        .await
+        .is_ok();
+        assert!(
+            ok,
+            "timed out waiting for dst_peer outbound commit; seen={:?}",
+            *dst_seen_rx.borrow()
+        );
+
+        // Phase 1: Fresh routes.
+        assert_stale_flag_views(
+            "fresh",
+            (false, false),
+            (false, false),
+            src_ip,
+            dst_ip,
+            &svc,
+        )
+        .await;
+        let initial_evt = crate::event_service::convert::evpn_event_to_bgp_event(
+            &evpn_events.recv().await.unwrap(),
+        );
+        let Some(proto::bgp_event::Payload::Evpn(evpn_payload)) = initial_evt.payload else {
+            panic!("expected EVPN event payload");
+        };
+        let evt_route = evpn_payload.route.as_ref().unwrap();
+        assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, false));
+
+        // Phase 2: Peer enters Graceful Restart -> GR stale = true, llgr_stale = false.
+        // EVPN advertised row stays as originally sent (wire attributes unchanged during GR,
+        // matching unicast routes_equal_for_target).
+        tx.send(RibUpdate::PeerGracefulRestart {
+            peer: src_peer,
+            session_id: 1,
+            restart_time: 2,
+            stale_routes_time: 30,
+            gr_families: families.clone(),
+            peer_notification_gr: false,
+            peer_llgr_capable: true,
+            peer_llgr_families: vec![
+                LlgrFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::FlowSpec,
+                    forwarding_preserved: true,
+                    stale_time: 300,
+                },
+                LlgrFamily {
+                    afi: Afi::L2Vpn,
+                    safi: Safi::Evpn,
+                    forwarding_preserved: true,
+                    stale_time: 300,
+                },
+            ],
+            llgr_stale_time: 300,
+        })
+        .await
+        .unwrap();
+        assert_stale_flag_views(
+            "gr-stale",
+            (true, false),
+            (false, false),
+            src_ip,
+            dst_ip,
+            &svc,
+        )
+        .await;
+        let gr_evt = crate::event_service::convert::evpn_event_to_bgp_event(
+            &evpn_events.recv().await.unwrap(),
+        );
+        let Some(proto::bgp_event::Payload::Evpn(evpn_payload)) = gr_evt.payload else {
+            panic!("expected EVPN GR stale event");
+        };
+        let evt_route = evpn_payload.route.as_ref().unwrap();
+        assert_eq!((evt_route.stale, evt_route.llgr_stale), (true, false));
+
+        // Phase 3: Advance past restart_time -> LLGR promotion (stale = false, llgr_stale = true).
+        // LLGR_STALE community changes attributes so EVPN re-announces to dst_peer with llgr_stale = true.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        let llgr_evt = crate::event_service::convert::evpn_event_to_bgp_event(
+            &evpn_events.recv().await.unwrap(),
+        );
+        let Some(proto::bgp_event::Payload::Evpn(evpn_payload)) = llgr_evt.payload else {
+            panic!("expected EVPN LLGR stale event");
+        };
+        let evt_route = evpn_payload.route.as_ref().unwrap();
+        assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, true));
+        assert_stale_flag_views(
+            "llgr-stale",
+            (false, true),
+            (false, true),
+            src_ip,
+            dst_ip,
+            &svc,
+        )
+        .await;
+
+        // Phase 4: Peer reconnects, refreshes routes, and sends End-of-RIB -> both false.
+        let (src_out_tx2, _src_out_rx2) = mpsc::channel(32);
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer: src_peer,
+            session_id: 2,
+            encoder: Arc::new(AcceptAllExportEncoder),
+        })
+        .await
+        .unwrap();
+        tx.send(peer_up(
+            src_peer,
+            2,
+            Ipv4Addr::new(198, 51, 100, 1),
+            src_out_tx2,
+        ))
+        .await
+        .unwrap();
+        tx.send(RibUpdate::RoutesReceived {
+            peer: src_peer,
+            session_id: 2,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![fs_route],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![evpn_route],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+        for (afi, safi) in families {
+            tx.send(RibUpdate::EndOfRib {
+                peer: src_peer,
+                session_id: 2,
+                afi,
+                safi,
+            })
+            .await
+            .unwrap();
+        }
+        let refresh_evt = crate::event_service::convert::evpn_event_to_bgp_event(
+            &evpn_events.recv().await.unwrap(),
+        );
+        let Some(proto::bgp_event::Payload::Evpn(evpn_payload)) = refresh_evt.payload else {
+            panic!("expected EVPN refresh event");
+        };
+        let evt_route = evpn_payload.route.as_ref().unwrap();
+        assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, false));
+        assert_stale_flag_views(
+            "refreshed",
+            (false, false),
+            (false, false),
+            src_ip,
+            dst_ip,
+            &svc,
+        )
+        .await;
+
+        drop(query_tx);
+        drop(tx);
+        actor.abort();
+        drain_out.abort();
     }
 }
 

@@ -4632,6 +4632,12 @@ message FlowSpecRouteEntry {
   // VPN scope RTs, also present raw in extended_communities. Re-inject one
   // representation only. Small-ASN four-octet RTs use the asdot+ form.
   repeated string route_targets = 14;
+  // True while this route is retained as stale during a peer graceful
+  // restart (RFC 4724).
+  bool stale = 15;
+  // True while this route is in the RFC 9494 long-lived graceful
+  // restart stale phase.
+  bool llgr_stale = 16;
 }
 
 message AddFlowSpecRequest {
@@ -5130,6 +5136,12 @@ message EvpnRouteEntry {
   PrefixSidView prefix_sid = 17;
   // Present for Type 6 only. RD/tag remain in their existing fields above.
   EvpnSmetView smet = 18;
+  // True while this route is retained as stale during a peer graceful
+  // restart (RFC 4724).
+  bool stale = 19;
+  // True while this route is in the RFC 9494 long-lived graceful
+  // restart stale phase.
+  bool llgr_stale = 20;
 }
 
 // Explicit wildcard or exact host address; never inferred from originator AF.

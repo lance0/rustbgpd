@@ -289,11 +289,12 @@ impl VrpTable {
     /// **not** affect coverage — it only gates the `Valid` decision.
     ///
     /// 1. No covering VRP → `NotFound`.
-    /// 2. A covering VRP with matching `origin_asn` and `route_len <= max_len`
-    ///    → `Valid`.
-    /// 3. Covering VRP(s) exist but none yields `Valid` — wrong `origin_asn`, or
-    ///    the route is more specific than every covering VRP's `max_len`
-    ///    → `Invalid` (NOT `NotFound`).
+    /// 2. A covering VRP with matching non-zero `origin_asn` and
+    ///    `route_len <= max_len` → `Valid` (RFC 6811 §2: no route can be
+    ///    matched by a VRP whose ASN is zero).
+    /// 3. Covering VRP(s) exist but none yields `Valid` — wrong `origin_asn`,
+    ///    `origin_asn == 0`, or the route is more specific than every covering
+    ///    VRP's `max_len` → `Invalid` (NOT `NotFound`).
     ///
     /// Walks ancestor lengths `0..=route_len`, binary-searching one bucket per
     /// length; a bucket hit is itself the containment proof (mask + exact network
@@ -306,11 +307,13 @@ impl VrpTable {
     /// Validate a route prefix with an optional RFC 6811 §2 origin ASN.
     ///
     /// When `origin_asn` is `None` (RFC 6811 §2 origin `NONE`, e.g., a path
-    /// whose final segment is an `AS_SET`), no VRP can authorize the route:
-    /// any covering VRP yields `Invalid`, and the absence of any covering VRP
-    /// yields `NotFound`.
+    /// whose final segment is an `AS_SET`) or `Some(0)` (RFC 6811 §2: no
+    /// route can be matched by a VRP whose ASN is zero), no VRP can authorize
+    /// the route: any covering VRP yields `Invalid`, and the absence of any
+    /// covering VRP yields `NotFound`.
     #[must_use]
     pub fn validate_origin(&self, prefix: &Prefix, origin_asn: Option<u32>) -> RpkiValidation {
+        let authorizing_asn = origin_asn.filter(|&asn| asn != 0);
         let mut has_covering = false;
         match prefix {
             Prefix::V4(v4) => {
@@ -321,7 +324,7 @@ impl VrpTable {
                     let bucket = &self.v4[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        let Some(asn) = origin_asn else {
+                        let Some(asn) = authorizing_asn else {
                             return RpkiValidation::Invalid;
                         };
                         if group_authorizes(&bucket[idx], asn, v4.len) {
@@ -338,7 +341,7 @@ impl VrpTable {
                     let bucket = &self.v6[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        let Some(asn) = origin_asn else {
+                        let Some(asn) = authorizing_asn else {
                             return RpkiValidation::Invalid;
                         };
                         if group_authorizes(&bucket[idx], asn, v6.len) {
@@ -854,10 +857,11 @@ mod tests {
                     let bucket = &table.v4[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        if bucket[idx]
-                            .auths
-                            .iter()
-                            .any(|a| a.origin_asn == origin_asn && v4.len <= a.max_len)
+                        if origin_asn != 0
+                            && bucket[idx]
+                                .auths
+                                .iter()
+                                .any(|a| a.origin_asn == origin_asn && v4.len <= a.max_len)
                         {
                             return RpkiValidation::Valid;
                         }
@@ -871,10 +875,11 @@ mod tests {
                     let bucket = &table.v6[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        if bucket[idx]
-                            .auths
-                            .iter()
-                            .any(|a| a.origin_asn == origin_asn && v6.len <= a.max_len)
+                        if origin_asn != 0
+                            && bucket[idx]
+                                .auths
+                                .iter()
+                                .any(|a| a.origin_asn == origin_asn && v6.len <= a.max_len)
                         {
                             return RpkiValidation::Valid;
                         }
@@ -1315,12 +1320,41 @@ mod tests {
         let as0 = table.covering_vrps(&prefix, 0, 256);
         assert!(as0.rows.iter().any(|row| row.origin_asn == 0));
         assert!(as0.rows.iter().all(|row| !row.authorizes));
-        assert_eq!(table.validate(&prefix, 0), RpkiValidation::Valid);
+        assert_eq!(table.validate(&prefix, 0), RpkiValidation::Invalid);
+        assert_eq!(
+            table.validate_origin(&prefix, Some(0)),
+            RpkiValidation::Invalid
+        );
 
         let ordinary = table.covering_vrps(&prefix, 64496, 256);
         assert_eq!(ordinary.rows[0].origin_asn, 64496);
         assert!(ordinary.rows[0].authorizes);
         assert!(ordinary.rows.iter().any(|row| row.origin_asn == 0));
+    }
+
+    #[test]
+    fn as0_vrp_never_authorizes_origin_zero() {
+        let v4_covered = v4_prefix(Ipv4Addr::new(192, 0, 2, 0), 24);
+        let v4_uncovered = v4_prefix(Ipv4Addr::new(198, 51, 100, 0), 24);
+        let v6_covered = v6_prefix("2001:db8:1::".parse().unwrap(), 48);
+        let v6_uncovered = v6_prefix("2001:db8:2::".parse().unwrap(), 48);
+        let table = VrpTable::new(vec![
+            v4_vrp(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 0),
+            v6_vrp("2001:db8:1::".parse().unwrap(), 48, 48, 0),
+        ]);
+
+        assert_eq!(table.validate(&v4_covered, 0), RpkiValidation::Invalid);
+        assert_eq!(
+            table.validate_origin(&v4_covered, Some(0)),
+            RpkiValidation::Invalid
+        );
+        assert_eq!(table.validate(&v4_uncovered, 0), RpkiValidation::NotFound);
+        assert_eq!(table.validate(&v6_covered, 0), RpkiValidation::Invalid);
+        assert_eq!(
+            table.validate_origin(&v6_covered, Some(0)),
+            RpkiValidation::Invalid
+        );
+        assert_eq!(table.validate(&v6_uncovered, 0), RpkiValidation::NotFound);
     }
 
     #[test]

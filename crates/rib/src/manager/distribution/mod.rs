@@ -4066,6 +4066,7 @@ impl RibManager {
                             pending.source_batch,
                         );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
+                        manager.clear_uncounted_admitted_receipt(member.peer, true);
                         if let Some(permit) = member.permit {
                             permit.send(OutboundRouteUpdate {
                                 exact_export_snapshot: member.snapshot.clone(),
@@ -6837,7 +6838,6 @@ impl RibManager {
         // A held initial join's group may contain rows this receiver has
         // never seen. Plan its actual counts from final batch identities,
         // without walking either the group or the retained proof universe.
-        let mut proofless_receipt_unknown = false;
         let mut initial_admitted_counts = if held_admission_partial {
             // One receipt from the final accepted identities. The writer,
             // ledger, provenance and private bodies have not committed yet,
@@ -6900,19 +6900,16 @@ impl RibManager {
                 && let Some(receipt) = self.initial_group_admitted_counts(peer)
             {
                 // No proof names this writer's keys, so the planner below
-                // cannot move the receipt. Move it from local provenance, or
-                // retire it: a stale receipt would let the witness misjudge
-                // every later key.
-                let planned = self.proofless_admitted_counts(
+                // cannot move the receipt. Move it from local provenance; a
+                // send that cannot be counted clears it at commit.
+                self.proofless_admitted_counts(
                     peer,
                     receipt,
                     &announce,
                     &withdraw,
                     announce_source_exclusion,
                     vpn_announce.is_empty() && vpn_withdraw.is_empty(),
-                );
-                proofless_receipt_unknown = planned.is_none();
-                planned
+                )
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -7349,17 +7346,7 @@ impl RibManager {
             && self.pending_group_admitted.get(&peer).is_none()
             && let Some(rib) = self.adj_ribs_out.get(&peer)
         {
-            let lens = rib.family_lens();
-            initial_admitted_counts = Some([
-                lens.unicast[0],
-                lens.unicast[1],
-                lens.vpn[0],
-                lens.vpn[1],
-                rib.unicast_prefix_count(Afi::Ipv4),
-                rib.unicast_prefix_count(Afi::Ipv6),
-                rib.unicast_host_key_count(Afi::Ipv4),
-                rib.unicast_host_key_count(Afi::Ipv6),
-            ]);
+            initial_admitted_counts = Some(rib.admitted_counts());
         }
 
         let update_baseline = |base: &mut super::update_groups::RegroupBaseline, live| {
@@ -7401,17 +7388,15 @@ impl RibManager {
         }
         if let Some(counts) = initial_admitted_counts {
             self.set_initial_group_admitted_counts(peer, counts);
-        } else if proofless_receipt_unknown
-            || (held_admission_partial && self.initial_group_admitted_counts(peer).is_some())
-            || ((!announce.is_empty() || !vpn_announce.is_empty())
-                && self.grouped_member_of(peer).is_some()
-                && self.fresh_empty_initial_group_admitted(peer))
+        } else if !announce.is_empty()
+            || !withdraw.is_empty()
+            || !vpn_announce.is_empty()
+            || !vpn_withdraw.is_empty()
         {
-            // A successful first send of rows this exact-zero receipt cannot
-            // count (another family, an Add-Path identity or another
-            // unplannable shape) would leave a false baseline. The same is
-            // true if a partial send cannot reconcile a pre-existing receipt.
-            self.invalidate_initial_group_admitted_counts(peer);
+            self.clear_uncounted_admitted_receipt(
+                peer,
+                held_admission_partial || !announce.is_empty() || !vpn_announce.is_empty(),
+            );
         }
         if held_admission_partial {
             // This proofless envelope admitted these rows: their retained
@@ -9728,6 +9713,8 @@ impl RibManager {
                     self.record_held_policy_handoffs(peer, envelopes.iter().map(|(_, u)| u), None);
                 }
                 self.install_held_policy_sources(peer, envelopes.iter().map(|(_, u)| u));
+            } else {
+                self.clear_uncounted_admitted_receipt(peer, true);
             }
             for (permit, update) in envelopes {
                 permit.send(update);
@@ -11565,13 +11552,30 @@ impl RibManager {
         if !self.held_admission_proof_refused(peer) {
             return None;
         }
-        let slot = usize::from(matches!(prefix, Prefix::V6(_)));
-        let rib = self.adj_ribs_out.get(&peer);
         let Some(counts) = self.initial_group_admitted_counts(peer) else {
             // Current-writer provenance proves this key is already admitted.
             // Replacing its body changes no count; absence still needs a receipt.
-            return rib?.local_export_source(&prefix, path_id).map(|_| true);
+            return self
+                .adj_ribs_out
+                .get(&peer)?
+                .local_export_source(&prefix, path_id)
+                .map(|_| true);
         };
+        self.receipt_unicast_key_admitted(peer, counts, prefix, path_id)
+    }
+
+    /// The witness itself: what `counts`, this writer's exact receipt, and
+    /// its local provenance prove about `prefix`/`path_id`. Both move only
+    /// when a send commits.
+    fn receipt_unicast_key_admitted(
+        &self,
+        peer: PeerId,
+        counts: [usize; 8],
+        prefix: Prefix,
+        path_id: u32,
+    ) -> Option<bool> {
+        let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+        let rib = self.adj_ribs_out.get(&peer);
         if self.grouped_member_of(peer).is_none() {
             let rib = rib?;
             if rib.family_lens().unicast[slot] == counts[slot] {
@@ -11689,13 +11693,12 @@ impl RibManager {
     }
 
     /// The receipt after an ordinary send, during selection deferral, to a
-    /// writer whose proof was refused. Withdrawals of keys that all carry
-    /// this writer's local provenance move it through the shared removal
-    /// plan. An announcement, a VPN change or an unproven withdrawal makes it
-    /// `None`: no proof names the key, and the witness cannot judge one
-    /// outside a held resync. A held writer usually takes the proofless
-    /// admission ladder instead, or has a complete private table that the
-    /// commit recounts. Markers, or withdrawals from an exact zero, keep it.
+    /// writer whose proof was refused. It moves only when every changed key
+    /// is settled: each withdrawal carries this writer's local provenance,
+    /// and the receipt's own witness places each announced key on the wire or
+    /// off it. An unsettled key or a VPN change makes it `None`, so the
+    /// witness fails closed until the release. Markers, or withdrawals from
+    /// an exact zero, keep it.
     pub(in crate::manager) fn proofless_admitted_counts(
         &self,
         peer: PeerId,
@@ -11705,25 +11708,33 @@ impl RibManager {
         source_exclusion: Option<PeerId>,
         vpn_unchanged: bool,
     ) -> Option<[usize; 8]> {
-        if !vpn_unchanged
-            || announce
-                .iter()
-                .any(|route| source_exclusion != Some(route.peer))
-        {
+        if !vpn_unchanged {
             return None;
         }
-        if withdraw.is_empty() || receipt == [0; 8] {
+        let mut final_keys = FastSet::default();
+        let mut new_keys = FastSet::default();
+        for route in announce {
+            self.replacement_checkpoint(false);
+            if source_exclusion == Some(route.peer) {
+                continue;
+            }
+            let key = (route.prefix, route.path_id);
+            if !self.receipt_unicast_key_admitted(peer, receipt, key.0, key.1)? {
+                new_keys.insert(key);
+            }
+            final_keys.insert(key);
+        }
+        if final_keys.is_empty() && (withdraw.is_empty() || receipt == [0; 8]) {
             return Some(receipt);
         }
-        let rib = self.adj_ribs_out.get(&peer)?;
+        let rib = self.adj_ribs_out.get(&peer);
         if !withdraw.iter().all(|key| {
             self.replacement_checkpoint(false);
-            rib.local_export_source(&key.0, key.1).is_some()
+            rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
         }) {
             return None;
         }
-        self.held_withdrawal_receipt(peer, withdraw, None, [false; 2])
-            .0
+        self.held_admission_final_counts(peer, &final_keys, withdraw, Some(&new_keys), [false; 2])
     }
 
     /// The receipt after a proofless partial admission, computed once from

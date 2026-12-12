@@ -286,6 +286,7 @@ CLOSED_LABEL_SOURCES = (
 
 METRIC_CONSTRUCTOR = re.compile(
     r"\b(?:Int)?(?:Counter|Gauge)(?:Vec)?::(?:new|with_opts)\s*\("
+    r"|\bPeer(?:Counter|Gauge)Vec::new\s*\("
     r"|\bHistogram(?:Vec)?::(?:new|with_opts)\s*\("
 )
 RAW_EMITTER_HINT = re.compile(
@@ -296,8 +297,13 @@ RAW_EMITTER_HINT = re.compile(
 )
 STATIC_DEFINITION = re.compile(
     r"let\s+(\w+)\s*=\s*"
-    r"((?:Int)?(?:Counter|Gauge)(?:Vec)?|HistogramVec)::new\(\s*"
+    r"((?:Int)?(?:Counter|Gauge)(?:Vec)?|Peer(?:Counter|Gauge)Vec|HistogramVec)::new\(\s*"
     r"(?:(?:Opts|HistogramOpts)::new\(\s*)?__RUST_STRING_(\d+)__",
+    re.DOTALL,
+)
+RAW_VEC_DEFINITION = re.compile(
+    r"let\s+\w+\s*=\s*(IntCounterVec|IntGaugeVec|CounterVec|GaugeVec|HistogramVec)::new\("
+    r"(.*?)\)\s*\.(?:expect|unwrap)\(",
     re.DOTALL,
 )
 CUSTOM_COLLECTOR = re.compile(r"\bimpl\s+Collector\s+for\s+(\w+)")
@@ -363,6 +369,15 @@ def static_metric_definitions(source: str) -> dict[str, tuple[str, str]]:
             "histogram" if constructor == "HistogramVec" else "ordinary",
         )
         names.add(name)
+
+    for rust_kind, body in RAW_VEC_DEFINITION.findall(syntax):
+        tokens = [int(index) for index in RUST_STRING.findall(body)]
+        if "peer" in (strings[index] for index in tokens[2:]):
+            raise ValueError(
+                f"metric {strings[tokens[0]]} declares a peer label on a raw "
+                f"{rust_kind}; use PeerCounterVec or PeerGaugeVec so peer "
+                "deletion removes its series"
+            )
 
     constructor_count = len(METRIC_CONSTRUCTOR.findall(syntax))
     if constructor_count != len(definitions):

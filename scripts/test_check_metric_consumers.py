@@ -149,6 +149,43 @@ mod tests {
                 visibility,
             )
 
+    def test_metric_constructed_without_let_is_rejected(self):
+        sources = dict(self.sources)
+        sources[CHECK.TELEMETRY] = self.before_tests(
+            sources[CHECK.TELEMETRY],
+            """fn hidden_metric() {
+    drop(IntGauge::new("bgp_hidden", "help").unwrap());
+}
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "inventory is not fully static"):
+            CHECK.workspace_metric_inventory(sources, self.lock_text)
+
+    def test_peer_vec_constructors_are_static_definitions(self):
+        source = (
+            'let a = PeerCounterVec::new(Opts::new("bgp_a", "help"), &["peer"]).unwrap();\n'
+            'let b = PeerGaugeVec::new(Opts::new("bgp_b", "help"), &["peer"]).unwrap();\n'
+        )
+        self.assertEqual(
+            CHECK.static_metric_definitions(source),
+            {"a": ("bgp_a", "ordinary"), "b": ("bgp_b", "ordinary")},
+        )
+
+    def test_raw_vec_with_a_peer_label_is_refused(self):
+        raw = 'let g = IntGaugeVec::new(Opts::new("bgp_raw", "help"), &["{}"]).unwrap();\n'
+        with self.assertRaisesRegex(ValueError, "bgp_raw.*PeerGaugeVec"):
+            CHECK.static_metric_definitions(raw.format("peer"))
+        self.assertEqual(
+            CHECK.static_metric_definitions(raw.format("peer_group")),
+            {"g": ("bgp_raw", "ordinary")},
+        )
+        self.assertEqual(
+            CHECK.static_metric_definitions(
+                'let g = PeerGaugeVec::new(Opts::new("bgp_ok", "help"), &["peer"]).unwrap();\n'
+            ),
+            {"g": ("bgp_ok", "ordinary")},
+        )
+
     def test_dynamic_metric_name_is_rejected(self):
         sources = dict(self.sources)
         sources[CHECK.TELEMETRY] = self.before_tests(

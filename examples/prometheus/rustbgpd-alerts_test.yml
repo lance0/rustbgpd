@@ -2437,6 +2437,8 @@ tests:
         values: "3x22"
       - series: 'bmp_source_drops_total{peer="192.0.2.64", reason="state_query_timeout", instance="edge1:9179"}'
         values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'bmp_source_drops_total{peer="192.0.2.65", reason="no_stats_available", instance="edge1:9179"}'
+        values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1"
       - series: 'bgp_outbound_route_drops_total{peer="192.0.2.63", instance="edge1:9179"}'
         values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1"
     alert_rule_test:
@@ -2458,10 +2460,11 @@ tests:
                 increased by 1 in the last 10 minutes (reason=channel_full).
                 A channel_full or channel_closed increment means a
                 source-channel event or report was lost; a state_query_timeout
-                increment means one periodic report was omitted and will be
-                retried on the next tick. Check bmp_stream_diverged for
-                authoritative per-peer divergence, then inspect source-channel
-                pressure and session responsiveness.
+                or no_stats_available increment means one periodic report was
+                omitted and will be retried on the next tick. Check
+                bmp_stream_diverged for authoritative per-peer divergence,
+                then inspect source-channel pressure and session
+                responsiveness.
           - exp_labels:
               severity: warning
               peer: 192.0.2.61
@@ -2474,10 +2477,11 @@ tests:
                 increased by 1 in the last 10 minutes (reason=channel_closed).
                 A channel_full or channel_closed increment means a
                 source-channel event or report was lost; a state_query_timeout
-                increment means one periodic report was omitted and will be
-                retried on the next tick. Check bmp_stream_diverged for
-                authoritative per-peer divergence, then inspect source-channel
-                pressure and session responsiveness.
+                or no_stats_available increment means one periodic report was
+                omitted and will be retried on the next tick. Check
+                bmp_stream_diverged for authoritative per-peer divergence,
+                then inspect source-channel pressure and session
+                responsiveness.
           - exp_labels:
               severity: warning
               peer: 192.0.2.64
@@ -2490,10 +2494,27 @@ tests:
                 increased by 1 in the last 10 minutes
                 (reason=state_query_timeout). A channel_full or channel_closed
                 increment means a source-channel event or report was lost; a
-                state_query_timeout increment means one periodic report was
-                omitted and will be retried on the next tick. Check
-                bmp_stream_diverged for authoritative per-peer divergence,
-                then inspect source-channel pressure and session
+                state_query_timeout or no_stats_available increment means one
+                periodic report was omitted and will be retried on the next
+                tick. Check bmp_stream_diverged for authoritative per-peer
+                divergence, then inspect source-channel pressure and session
+                responsiveness.
+          - exp_labels:
+              severity: warning
+              peer: 192.0.2.65
+              reason: no_stats_available
+              instance: edge1:9179
+            exp_annotations:
+              summary: "BMP source work not delivered for 192.0.2.65 (no_stats_available)"
+              description: >-
+                bmp_source_drops_total for peer 192.0.2.65 on edge1:9179
+                increased by 1 in the last 10 minutes
+                (reason=no_stats_available). A channel_full or channel_closed
+                increment means a source-channel event or report was lost; a
+                state_query_timeout or no_stats_available increment means one
+                periodic report was omitted and will be retried on the next
+                tick. Check bmp_stream_diverged for authoritative per-peer
+                divergence, then inspect source-channel pressure and session
                 responsiveness.
       - eval_time: 21m
         alertname: BmpSourceDrops

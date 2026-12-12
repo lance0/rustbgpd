@@ -1013,14 +1013,24 @@ enum PolicyAction {
         /// 100 (implies --coverage): exit 3 when coverage falls below
         /// PCT (CI gate). Diagnostics (1) and test failures (2) take
         /// precedence
-        #[arg(long, value_name = "PCT", value_parser = parse_coverage_percentage)]
+        #[arg(
+            long,
+            value_name = "PCT",
+            value_parser = parse_coverage_percentage,
+            conflicts_with = "list_deps"
+        )]
         coverage_min: Option<f64>,
         /// Minimum acceptable matched-term percentage, from 0 through
         /// 100 (implies --coverage): exit 3 when fewer source terms
         /// match a test route. Independent of --coverage-min;
         /// diagnostics (1) and test failures (2) take precedence.
         /// Does not guarantee branch coverage or detect every widened guard
-        #[arg(long, value_name = "PCT", value_parser = parse_coverage_percentage)]
+        #[arg(
+            long,
+            value_name = "PCT",
+            value_parser = parse_coverage_percentage,
+            conflicts_with = "list_deps"
+        )]
         coverage_matched_min: Option<f64>,
         /// Fail the check (exit 4) on the named lints, comma-separated:
         /// unused-set, unused-dataset, unused-fn, unreachable-term,
@@ -1036,6 +1046,7 @@ enum PolicyAction {
             num_args = 0..,
             require_equals = true,
             value_delimiter = ',',
+            conflicts_with = "list_deps",
             value_parser = clap::builder::PossibleValuesParser::new(
                 rustbgpd_policy::rpol::LintKind::ALL.map(rustbgpd_policy::rpol::LintKind::label)
             )
@@ -1043,7 +1054,7 @@ enum PolicyAction {
         deny_lints: Option<Vec<String>>,
         /// Exit 2 when the file and its imports define no `test` block,
         /// so an empty suite cannot pass a CI gate
-        #[arg(long)]
+        #[arg(long, conflicts_with = "list_deps")]
         fail_on_empty: bool,
     },
     /// Format `.rpol` files in the one canonical style
@@ -2101,8 +2112,11 @@ enum FlowspecAction {
         /// VPN scope route target; repeat for multiple targets
         #[arg(long = "route-target")]
         route_targets: Vec<String>,
-        /// Match components (e.g., dest=10.0.0.0/24 port==80)
-        #[arg(long = "match", value_delimiter = ' ')]
+        /// Match components; repeat the flag or separate them with spaces
+        ///
+        /// Examples: --match "dest=10.0.0.0/24" --match "port>=1024 & <=65535";
+        /// --match "proto==6 tcp-flags=!0x0004"
+        #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Actions (e.g., drop, rate=1000, redirect=65001:100)
         #[arg(long, value_delimiter = ' ')]
@@ -2116,8 +2130,11 @@ enum FlowspecAction {
         /// Route distinguisher identifying the VPN rule
         #[arg(long)]
         rd: Option<String>,
-        /// Match components identifying the rule
-        #[arg(long = "match", value_delimiter = ' ')]
+        /// Match components identifying the rule; paste a listed match
+        ///
+        /// Examples: --match "dest=10.0.0.0/24" --match "port>=1024 & <=65535";
+        /// --match "proto==6 tcp-flags=!0x0004"
+        #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Succeed and report "not present" when no injected rule matches
         #[arg(long)]
@@ -3336,9 +3353,7 @@ async fn async_main() {
     let error_exit = error_exit_code(&cli.command);
     if let Err(error) = run(cli, binary_name).await {
         if let Some(diagnostic) = main_error_diagnostic(&error) {
-            // Not `eprintln!`: it panics (exit 101) when the terminal has hung up.
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "{diagnostic}");
+            rustbgpctl::report_err!("{diagnostic}");
         }
         std::process::exit(error_exit);
     }
@@ -4594,7 +4609,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
     if cli.json
         && let Some(target) = json_no_effect(&cli.command)
     {
-        eprintln!("warning: --json has no effect on {target}");
+        rustbgpctl::report_err!("warning: --json has no effect on {target}");
     }
 
     // Shell completions don't need a gRPC connection.
@@ -4710,7 +4725,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         let code = match connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls).await {
             Ok(connection) => commands::diff::advertised(connection, &opts).await,
             Err(e) => {
-                eprintln!("Error: {e}");
+                rustbgpctl::report_err!("Error: {e}");
                 commands::diff::EXIT_INCOMPARABLE
             }
         };
@@ -7329,6 +7344,21 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert!(replies.iter().any(|reply| reply == "lan938-prefix"));
     }
 
+    #[test]
+    fn policy_check_list_deps_refuses_analysis_flags() {
+        for flag in [
+            vec!["--deny-lints"],
+            vec!["--coverage-min", "50"],
+            vec!["--coverage-matched-min", "50"],
+            vec!["--fail-on-empty"],
+        ] {
+            let mut args = vec!["rbgp", "policy", "check", "p.rpol", "--list-deps"];
+            args.extend(flag.iter().copied());
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["rbgp", "policy", "check", "p.rpol", "--list-deps"]).is_ok());
+    }
+
     /// `--deny-lints` takes its value only after `=`: Bash offers
     /// `--deny-lints=` without a trailing space, completes lint names
     /// only after the `=` (attached, or split off by COMP_WORDBREAKS),
@@ -7428,7 +7458,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             String::from_utf8(generated).unwrap()
         };
         let zsh = generate(Shell::Zsh);
-        assert_eq!(zsh.matches("'*--deny-lints=-[").count(), 1);
+        assert_eq!(zsh.matches("*--deny-lints=-[").count(), 1);
         assert!(!zsh.contains("--deny-lints=["));
         let fish = generate(Shell::Fish);
         let lines: Vec<_> = fish

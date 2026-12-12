@@ -755,7 +755,7 @@ def rust_metric_inventory(source: str) -> dict[str, str]:
     source = re.split(r"#\[cfg\(test\)\]\s*mod\s+tests\s*\{", source, maxsplit=1)[0]
     constructors: dict[str, tuple[str, str]] = {}
     pattern = re.compile(
-        r"let\s+(\w+)\s*=\s*(IntCounter(?:Vec)?|IntGauge(?:Vec)?|HistogramVec)::new\(\s*"
+        r"let\s+(\w+)\s*=\s*(IntCounter(?:Vec)?|IntGauge(?:Vec)?|Peer(?:Counter|Gauge)Vec|HistogramVec)::new\(\s*"
         r"(?:(?:Opts|HistogramOpts)::new\(\s*)?__RUST_STRING_(\d+)__",
         re.DOTALL,
     )
@@ -801,7 +801,7 @@ def registered_metric_definitions(
     constructors: dict[str, tuple[str, tuple[str, ...]]] = {}
     pattern = re.compile(
         r"let\s+(\w+)\s*=\s*"
-        r"(IntCounter(?:Vec)?|IntGauge(?:Vec)?|HistogramVec)::new\("
+        r"(IntCounter(?:Vec)?|IntGauge(?:Vec)?|Peer(?:Counter|Gauge)Vec|HistogramVec)::new\("
         r"(.*?)\)\s*\.expect\(",
         re.DOTALL,
     )
@@ -811,9 +811,9 @@ def registered_metric_definitions(
             raise ValueError(f"metric constructor {variable} lacks name/help strings")
         name = strings[tokens[0]]
         labels = tuple(strings[index] for index in tokens[2:]) if rust_kind.endswith("Vec") else ()
-        if rust_kind.startswith("IntCounter"):
+        if rust_kind.startswith(("IntCounter", "PeerCounter")):
             kind = "counter"
-        elif rust_kind.startswith("IntGauge"):
+        elif rust_kind.startswith(("IntGauge", "PeerGauge")):
             kind = "gauge"
         else:
             kind = "histogram"

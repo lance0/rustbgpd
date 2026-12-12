@@ -233,6 +233,17 @@ fn tlv_string_wire_len(value: &str) -> usize {
     if value.is_empty() { 0 } else { 4 + value.len() }
 }
 
+fn put_required_tlv_string(buf: &mut BytesMut, tlv_type: u16, value: &str) {
+    let value = truncate_tlv_string(value);
+    buf.put_u16(tlv_type);
+    buf.put_u16(u16::try_from(value.len()).unwrap_or(u16::MAX));
+    buf.put_slice(value.as_bytes());
+}
+
+fn required_tlv_string_wire_len(value: &str) -> usize {
+    4 + truncate_tlv_string(value).len()
+}
+
 fn truncate_tlv_string(value: &str) -> &str {
     if value.len() <= BMP_TLV_STRING_MAX_LEN {
         return value;
@@ -262,15 +273,19 @@ fn put_ipaddr_16(buf: &mut BytesMut, addr: IpAddr) {
 
 /// Encode BMP Initiation message (Type 4, RFC 7854 §4.3).
 /// Already TLV-based in v3 — v4 changes only the version byte.
+///
+/// Always emits both `sysDescr` (type 1) and `sysName` (type 2) TLVs as
+/// required by RFC 7854 §4.3, writing a zero-length TLV if a caller passes an
+/// empty string.
 #[must_use]
 pub fn encode_initiation(sys_name: &str, sys_descr: &str, version: BmpVersion) -> Bytes {
-    let tlv_len = tlv_string_wire_len(sys_name) + tlv_string_wire_len(sys_descr);
+    let tlv_len = required_tlv_string_wire_len(sys_name) + required_tlv_string_wire_len(sys_descr);
     let total = BMP_COMMON_HEADER_LEN + tlv_len;
 
     let mut buf = BytesMut::with_capacity(total);
     buf.put_bytes(0, BMP_COMMON_HEADER_LEN);
-    put_tlv_string(&mut buf, BMP_INIT_TLV_SYS_DESCR, sys_descr);
-    put_tlv_string(&mut buf, BMP_INIT_TLV_SYS_NAME, sys_name);
+    put_required_tlv_string(&mut buf, BMP_INIT_TLV_SYS_DESCR, sys_descr);
+    put_required_tlv_string(&mut buf, BMP_INIT_TLV_SYS_NAME, sys_name);
 
     write_common_header(&mut buf, BMP_MSG_INITIATION, version);
     buf.freeze()
@@ -1114,10 +1129,23 @@ mod tests {
     }
 
     #[test]
-    fn initiation_empty_fields() {
+    fn initiation_empty_fields_still_emit_required_tlvs() {
         let msg = encode_initiation("", "", BmpVersion::V3);
         verify_common_header(&msg, BMP_MSG_INITIATION);
-        assert_eq!(msg.len(), BMP_COMMON_HEADER_LEN);
+        // RFC 7854 §4.3: both sysDescr (type 1) and sysName (type 2) TLVs MUST
+        // be present, even when their string values are empty (zero-length TLV).
+        assert_eq!(msg.len(), BMP_COMMON_HEADER_LEN + 8);
+        let payload = &msg[BMP_COMMON_HEADER_LEN..];
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            BMP_INIT_TLV_SYS_DESCR
+        );
+        assert_eq!(u16::from_be_bytes([payload[2], payload[3]]), 0);
+        assert_eq!(
+            u16::from_be_bytes([payload[4], payload[5]]),
+            BMP_INIT_TLV_SYS_NAME
+        );
+        assert_eq!(u16::from_be_bytes([payload[6], payload[7]]), 0);
     }
 
     #[test]
@@ -1148,9 +1176,22 @@ mod tests {
         verify_common_header(&msg, BMP_MSG_INITIATION);
 
         let payload = &msg[BMP_COMMON_HEADER_LEN..];
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            BMP_INIT_TLV_SYS_DESCR
+        );
         let descr_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
         assert_eq!(descr_len, BMP_TLV_STRING_MAX_LEN - 1);
-        assert_eq!(msg.len(), BMP_COMMON_HEADER_LEN + 4 + descr_len);
+        let name_offset = 4 + descr_len;
+        assert_eq!(
+            u16::from_be_bytes([payload[name_offset], payload[name_offset + 1]]),
+            BMP_INIT_TLV_SYS_NAME
+        );
+        assert_eq!(
+            u16::from_be_bytes([payload[name_offset + 2], payload[name_offset + 3]]),
+            0
+        );
+        assert_eq!(msg.len(), BMP_COMMON_HEADER_LEN + 4 + descr_len + 4);
     }
 
     #[test]

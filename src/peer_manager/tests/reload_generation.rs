@@ -3042,6 +3042,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
         let trace = Arc::new(Mutex::new(SighupReloadTrace {
             dynamic_replacement_pending: true,
             explain_snapshot_pending: true,
+            reject_retention_snapshot_pending: true,
             dynamic_limit_snapshot_pending: finalizer_effects_staged,
             dialout_targets_pending: finalizer_effects_staged,
             planned: [
@@ -3159,6 +3160,10 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
         assert!(applied.contains(&SighupEffect {
             bucket: "policy.explain.sync",
             target: "[policy.explain]".to_string(),
+        }));
+        assert!(applied.contains(&SighupEffect {
+            bucket: "policy.explain.sync",
+            target: "[policy.reject_retention]".to_string(),
         }));
         assert_eq!(
             applied.contains(&SighupEffect {

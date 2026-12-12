@@ -2150,7 +2150,10 @@ impl RibManager {
     /// classification (`peer_is_rr_client`) stay out: GR keeps them for stale
     /// routes and the returning peer; terminal `PeerDown` removes them.
     pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
-        self.clear_outbound_peer_state_inner(peer, None);
+        let mut private = super::private_departure::PrivateTables::default();
+        self.clear_outbound_peer_state_inner(peer, Some(&mut private));
+        // GR retains the source's input; only its output is being retired.
+        self.attach_private_departure(peer, private, false);
     }
 
     #[expect(

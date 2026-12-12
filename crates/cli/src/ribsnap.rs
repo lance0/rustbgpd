@@ -157,7 +157,7 @@ fn from_mrt_with_limit(
             std::io::copy(&mut spool, w).map(drop)
         }),
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             EXIT_REFUSED
         }
     }
@@ -168,7 +168,7 @@ fn emit_mrt_snapshot(result: Result<String, String>, writer: &mut dyn std::io::W
     match result {
         Ok(snapshot) => write_snapshot(writer, snapshot.as_bytes(), "MRT snapshot output"),
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             EXIT_REFUSED
         }
     }
@@ -193,7 +193,7 @@ pub(crate) fn write_streamed(
         Ok(()) => EXIT_OK,
         Err(error) => {
             if error.kind() != std::io::ErrorKind::BrokenPipe {
-                eprintln!("Error: cannot write {context}: {error}");
+                crate::report_err!("Error: cannot write {context}: {error}");
             }
             EXIT_REFUSED
         }
@@ -585,14 +585,18 @@ fn decode_prefix(bytes: &[u8], prefix_len: u8, v6: bool) -> Result<IpAddr, Strin
         }
         let mut octets = [0_u8; 16];
         octets[..bytes.len()].copy_from_slice(bytes);
-        Ok(IpAddr::V6(Ipv6Addr::from(octets)))
+        Ok(IpAddr::V6(
+            rustbgpd_wire::Ipv6Prefix::new(Ipv6Addr::from(octets), prefix_len).addr,
+        ))
     } else {
         if prefix_len > 32 {
             return Err(format!("IPv4 prefix length {prefix_len} exceeds 32"));
         }
         let mut octets = [0_u8; 4];
         octets[..bytes.len()].copy_from_slice(bytes);
-        Ok(IpAddr::V4(Ipv4Addr::from(octets)))
+        Ok(IpAddr::V4(
+            rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::from(octets), prefix_len).addr,
+        ))
     }
 }
 
@@ -1193,5 +1197,47 @@ mod tests {
         let mut bad = opts(dump.path(), "adj-rib-out-capture");
         bad.peer = "not-an-ip";
         assert!(run(&bad).unwrap_err().contains("invalid --neighbor"));
+    }
+
+    /// RFC 6396 §4.3.2: trailing host bits in MRT prefix bytes are irrelevant
+    /// and must be masked to the canonical network address.
+    #[test]
+    fn from_mrt_masks_nonzero_trailing_prefix_bits() {
+        assert_eq!(
+            decode_prefix(&[0x0a, 0x00, 0xff], 17, false).unwrap(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 128, 0))
+        );
+        assert_eq!(
+            decode_prefix(&[0x20, 0x01, 0x0d, 0xb8, 0xff], 33, true).unwrap(),
+            IpAddr::V6("2001:db8:8000::".parse().unwrap())
+        );
+
+        let mut v4_attrs = attr(attr_type::ORIGIN, &[0]);
+        v4_attrs.extend_from_slice(&as_path_attr(&[65001]));
+        v4_attrs.extend_from_slice(&attr(attr_type::NEXT_HOP, &[192, 0, 2, 1]));
+        let mut v6_attrs = attr(attr_type::ORIGIN, &[0]);
+        v6_attrs.extend_from_slice(&as_path_attr(&[65001]));
+        let mut mp = vec![16];
+        mp.extend_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+        v6_attrs.extend_from_slice(&attr(attr_type::MP_REACH_NLRI, &mp));
+
+        let mut dump_bytes = mrt_record(
+            RIB_IPV4_UNICAST,
+            &rib_payload(17, &[0x0a, 0x00, 0xff], &[(None, v4_attrs)]),
+        );
+        dump_bytes.extend_from_slice(&mrt_record(
+            RIB_IPV6_UNICAST,
+            &rib_payload(33, &[0x20, 0x01, 0x0d, 0xb8, 0xff], &[(None, v6_attrs)]),
+        ));
+        let dump = write_dump(&dump_bytes);
+        let rendered = run(&opts(dump.path(), "adj-rib-out-capture")).unwrap();
+        let prefixes: Vec<String> = rendered
+            .lines()
+            .filter_map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                (v["record"] == "route").then(|| v["prefix"].as_str().unwrap().to_string())
+            })
+            .collect();
+        assert_eq!(prefixes, vec!["10.0.128.0/17", "2001:db8:8000::/33"]);
     }
 }

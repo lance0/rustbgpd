@@ -2415,6 +2415,7 @@ mod tcp_ao;
 #[cfg(target_os = "linux")]
 mod tcp_liveness;
 mod tcp_mss;
+mod tcp_nodelay;
 mod update_group_wire_parity;
 mod vpn;
 mod vpn_flowspec;

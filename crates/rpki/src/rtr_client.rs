@@ -1276,11 +1276,14 @@ impl RtrClient {
         };
 
         // An Error Report, where the draft calls for one, is sent
-        // BEFORE the session is dropped (8210bis §5.11, §12) — and
+        // BEFORE the session is dropped (8210bis §5.8, §12) — and
         // never in response to a received Error Report.
-        if let Some((code, pdu, text)) =
-            teardown_report(&result, &parse_buf, self.negotiation_complete)
-        {
+        if let Some((code, pdu, text)) = teardown_report(
+            &result,
+            &parse_buf,
+            self.negotiation_complete,
+            self.negotiated_version,
+        ) {
             self.send_error_report(stream, code, &pdu, text).await;
         }
         Err(result)
@@ -1881,6 +1884,32 @@ impl RtrClient {
                                 "RTR Router Key PDU received (ignored: no BGPsec validation)"
                             );
                         }
+                        // Payload PDUs require an open Cache Response (RFC 8210
+                        // §8.1/§8.2, 8210bis §8.1/§8.2). After an in-transaction
+                        // Cache Reset or serial-regression restart (`restarts > 0`),
+                        // `parse_buf` is intentionally not cleared (clearing it
+                        // mid-response would misalign the TCP stream), so stale
+                        // payload PDUs from the aborted response are dropped on
+                        // PDU boundaries until the replacement Cache Response
+                        // arrives. On a fresh transaction (`restarts == 0`), a
+                        // payload PDU before Cache Response is a protocol
+                        // violation: tear down the session and keep held data
+                        // rather than letting End of Data commit a partial table.
+                        RtrPdu::Ipv4Prefix { .. }
+                        | RtrPdu::Ipv6Prefix { .. }
+                        | RtrPdu::Aspa { .. } => {
+                            if restarts > 0 {
+                                debug!(
+                                    server = %self.config.server_addr,
+                                    ?pdu,
+                                    "stale RTR payload PDU after in-transaction restart (ignored)"
+                                );
+                            } else {
+                                return Err(RtrError::ProtocolViolation(
+                                    "payload PDU before Cache Response",
+                                ));
+                            }
+                        }
                         _ => {
                             debug!(
                                 server = %self.config.server_addr,
@@ -1923,15 +1952,17 @@ impl RtrClient {
 /// semantic errors carry a re-encoded copy of the offending PDU in the
 /// error itself.
 ///
-/// Returns `None` for received Error Reports — §5.11: "An Error Report
+/// Returns `None` for received Error Reports — 8210bis §5.8: "An Error Report
 /// PDU MUST NOT be sent as a response to an Error Report PDU" — and for
-/// events with no draft-assigned code (transport loss, local budgets).
+/// events with no code defined for `version` (transport loss, local budgets,
+/// or code 10 below RTR version 2 per 8210bis §12).
 fn teardown_report(
     error: &RtrError,
     parse_buf: &[u8],
     negotiated: bool,
+    version: u8,
 ) -> Option<(u16, Vec<u8>, &'static str)> {
-    // §5.11/§7: never answer an Error Report — even one that is itself
+    // 8210bis §5.8/§7: never answer an Error Report — even one that is itself
     // erroneous (bad version byte, undecodable) — with an Error Report.
     let offending_is_error_report =
         parse_buf.len() >= 2 && parse_buf[1] == crate::rtr_codec::PDU_ERROR_REPORT;
@@ -1940,8 +1971,14 @@ fn teardown_report(
         RtrError::SessionIdMismatch { pdu, .. } => Some((0, pdu.clone(), "session ID mismatch")),
         // §5.12: invalid ASPA provider list → Error Code 9.
         RtrError::AspaProviderList { pdu } => Some((9, pdu.clone(), "ASPA provider list error")),
-        // §12 code 10: transport-layer stall.
-        RtrError::TransactionTimeout => Some((10, Vec::new(), "transaction stalled")),
+        // 8210bis §9 / §12 code 10 ("Transport Error") is only defined from
+        // RTR version 2 onward; §12 forbids sending error codes undefined
+        // for the session's protocol version.
+        RtrError::TransactionTimeout => (version >= crate::rtr_codec::RTR_VERSION_2).then_some((
+            10,
+            Vec::new(),
+            "transaction stalled",
+        )),
         // §7: a PDU with a Protocol Version different from the
         // negotiated one → code 8 ("Unexpected Protocol Version") for a
         // known-but-wrong version, code 4 ("Unsupported Protocol
@@ -1992,9 +2029,11 @@ fn teardown_report(
 }
 
 /// The offending wire frame at the front of `parse_buf`, capped for
-/// embedding in an Error Report (§5.11 truncation rule).
+/// embedding in an Error Report (8210bis §5.8 truncation rule: at
+/// least the first four octets; embed at least `min(8, buffered)` so a
+/// corrupt length field `< 8` still preserves the 8-octet header).
 fn offending_pdu_bytes(parse_buf: &[u8]) -> Vec<u8> {
-    let frame_len = RtrPdu::peek_length(parse_buf).map_or(8, |len| len as usize);
+    let frame_len = RtrPdu::peek_length(parse_buf).map_or(8, |len| (len as usize).max(8));
     let take = frame_len.min(parse_buf.len()).min(ERROR_PDU_TRUNCATE);
     parse_buf[..take].to_vec()
 }
@@ -2070,8 +2109,7 @@ pub enum RtrError {
     /// that fits replaces it or the data expires.
     #[error("RPKI record limit: {0}")]
     RecordLimit(&'static str),
-    /// The cache repeatedly violated session identity within one
-    /// transaction.
+    /// The cache violated RTR framing or transaction sequence rules.
     #[error("RTR protocol violation: {0}")]
     ProtocolViolation(&'static str),
     /// Cache data expired without a fresh `EndOfData`.
@@ -6722,5 +6760,360 @@ mod tests {
         cache.abort();
         client_handle.abort();
         manager.abort();
+    }
+
+    /// A Prefix PDU arriving before `CacheResponse` is a protocol violation
+    /// (RFC 8210 §8.1/§8.2): the client tears down the session, publishes
+    /// nothing from the broken response, and keeps the previously held table.
+    #[tokio::test]
+    async fn payload_before_cache_response_tears_down_and_retains_held_table() {
+        use rustbgpd_wire::{Ipv4Prefix, Prefix, RpkiValidation};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
+        let (table_tx, mut table_rx) = mpsc::channel(8);
+        let manager = tokio::spawn(crate::VrpManager::new(attachment, table_tx).run());
+        let client_handle = tokio::spawn(zero_retry_client(addr, handle).run());
+
+        let v4_pdu = |ip, asn| RtrPdu::Ipv4Prefix {
+            flags: 1,
+            prefix_len: 24,
+            max_len: 24,
+            prefix: ip,
+            asn,
+        };
+        let v4_pfx = |ip| Prefix::V4(Ipv4Prefix::new(ip, 24));
+        let eod = |serial| RtrPdu::EndOfData {
+            session_id: 7,
+            serial,
+            refresh: 60,
+            retry: 0,
+            expire: 3600,
+        };
+        let p0 = Ipv4Addr::new(203, 0, 113, 0);
+        let p1 = Ipv4Addr::new(198, 51, 100, 0);
+        let p2 = Ipv4Addr::new(192, 0, 2, 0);
+        let p3 = Ipv4Addr::new(198, 18, 0, 0);
+        let cr = RtrPdu::CacheResponse { session_id: 7 };
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(&mut stream, &[cr.clone(), v4_pdu(p0, 65001), eod(100)]).await;
+        let held = timeout(Duration::from_secs(2), table_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .table;
+        assert_eq!(held.validate(&v4_pfx(p0), 65001), RpkiValidation::Valid);
+
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+        // Broken response: Prefix(P1) arrives before CacheResponse, followed
+        // by CacheResponse, Prefix(P2), EndOfData.
+        write_pdus(
+            &mut stream,
+            &[v4_pdu(p1, 65002), cr.clone(), v4_pdu(p2, 65003), eod(101)],
+        )
+        .await;
+
+        let (mut stream2, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("payload PDU before CacheResponse did not tear down the session")
+            .unwrap();
+        assert_eq!(
+            read_pdu(&mut stream2).await,
+            RtrPdu::SerialQuery {
+                session_id: 7,
+                serial: 100,
+            }
+        );
+        let published = table_rx.try_recv();
+        assert!(
+            published.is_err(),
+            "no table should be published from a response with a payload before CacheResponse: {published:?}"
+        );
+
+        // Confirm the previously held table (P0) stays live in VrpManager and
+        // neither P1 nor P2 was applied: a clean delta adding P3 yields {P0, P3}.
+        write_pdus(&mut stream2, &[cr, v4_pdu(p3, 65004), eod(101)]).await;
+        let recovered = timeout(Duration::from_secs(2), table_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .table;
+        assert_eq!(
+            recovered.validate(&v4_pfx(p0), 65001),
+            RpkiValidation::Valid
+        );
+        assert_eq!(
+            recovered.validate(&v4_pfx(p3), 65004),
+            RpkiValidation::Valid
+        );
+        assert_eq!(
+            recovered.validate(&v4_pfx(p1), 65002),
+            RpkiValidation::NotFound
+        );
+        assert_eq!(
+            recovered.validate(&v4_pfx(p2), 65003),
+            RpkiValidation::NotFound
+        );
+
+        client_handle.abort();
+        manager.abort();
+        let _ = client_handle.await;
+        let _ = manager.await;
+    }
+
+    /// An ASPA PDU arriving before `CacheResponse` is also a protocol
+    /// violation that tears down the session and retains the held table.
+    #[tokio::test]
+    async fn aspa_before_cache_response_tears_down_and_retains_held_table() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::Aspa {
+                    flags: 1,
+                    customer_asn: 65010,
+                    provider_asns: vec![65020],
+                },
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(1, 2),
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 101,
+                    refresh: 60,
+                    retry: 0,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+
+        let (mut stream2, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("ASPA PDU before CacheResponse did not tear down the session")
+            .unwrap();
+        assert_eq!(
+            read_pdu(&mut stream2).await,
+            RtrPdu::SerialQuery {
+                session_id: 7,
+                serial: 100,
+            }
+        );
+        let published = vrp_rx.try_recv();
+        assert!(published.is_err(), "published {published:?}");
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// Stale payload PDUs already buffered behind a mid-response `CacheReset`
+    /// are dropped on PDU boundaries (without clearing `parse_buf`) until the
+    /// replacement `CacheResponse` arrives, so the in-session resync completes.
+    #[tokio::test]
+    async fn stale_payload_after_mid_response_cache_reset_is_dropped_and_resyncs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+
+        // Mid-response CacheReset with a trailing stale Prefix PDU packed
+        // into the same TCP write so it sits behind CacheReset in parse_buf.
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(1, 10),
+                RtrPdu::CacheReset,
+                host_prefix(1, 11),
+            ],
+        )
+        .await;
+
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 8 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(192, 0, 2, 0),
+                    asn: 65099,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 8,
+                    serial: 200,
+                    refresh: 60,
+                    retry: 0,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+
+        let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            update,
+            VrpUpdate::FullTable {
+                server: addr,
+                entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 65099)],
+                aspa_records: vec![],
+            }
+        );
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// 8210bis §5.8: Error Reports must include at least the first four octets
+    /// of the erroneous PDU; embed at least `min(8, buffered)` so corrupt
+    /// lengths `< 8` (including `0..=3`) still preserve the full 8-octet header.
+    #[test]
+    fn offending_pdu_bytes_embeds_at_least_eight_buffered_octets() {
+        let len_zero = [crate::rtr_codec::RTR_VERSION_2, 4, 0, 0, 0, 0, 0, 0];
+        assert_eq!(offending_pdu_bytes(&len_zero), len_zero.to_vec());
+
+        let len_three = [
+            crate::rtr_codec::RTR_VERSION_2,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+            0xaa,
+            0xbb,
+        ];
+        assert_eq!(offending_pdu_bytes(&len_three), len_three[..8].to_vec());
+
+        let short_buf = [crate::rtr_codec::RTR_VERSION_2, 4, 0, 0, 0];
+        assert_eq!(offending_pdu_bytes(&short_buf), short_buf.to_vec());
+
+        let normal_frame = [
+            crate::rtr_codec::RTR_VERSION_2,
+            0,
+            0,
+            7,
+            0,
+            0,
+            0,
+            12,
+            0,
+            0,
+            0,
+            1,
+            0xff,
+        ];
+        assert_eq!(
+            offending_pdu_bytes(&normal_frame),
+            normal_frame[..12].to_vec()
+        );
+
+        let mut oversized = vec![0x55; ERROR_PDU_TRUNCATE + 64];
+        oversized[0] = crate::rtr_codec::RTR_VERSION_2;
+        oversized[1] = 4;
+        oversized[4..8].copy_from_slice(&100_000_u32.to_be_bytes());
+        assert_eq!(offending_pdu_bytes(&oversized).len(), ERROR_PDU_TRUNCATE);
+    }
+
+    /// 8210bis §12: Error Code 10 ("Transport Error") is defined from RTR v2
+    /// onward; a v1 session must not emit code 10 when a transaction stalls.
+    #[tokio::test(start_paused = true)]
+    async fn v1_transaction_timeout_omits_code_10_error_report() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, _vrp_rx) = updates(8);
+        let mut client = RtrClient::new(test_config(addr, 60, 5, 3600), vrp_tx);
+        client.transaction_deadline = Duration::from_secs(10);
+        let client_handle = tokio::spawn(client.run());
+
+        // Reject v2 so the client falls back to v1.
+        let (mut stream_v2, _) = listener.accept().await.unwrap();
+        let (version, pdu) = read_pdu_with_version(&mut stream_v2).await;
+        assert_eq!(version, crate::rtr_codec::RTR_VERSION_2);
+        assert_eq!(pdu, RtrPdu::ResetQuery);
+        write_pdu_version(
+            &mut stream_v2,
+            RtrPdu::ErrorReport {
+                code: 4,
+                pdu: vec![],
+                text: "Unsupported Protocol Version".to_string(),
+            },
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+        drop(stream_v2);
+
+        // On the v1 session, stall after reading ResetQuery until deadline.
+        let (mut stream_v1, _) = listener.accept().await.unwrap();
+        let (version, pdu) = read_pdu_with_version(&mut stream_v1).await;
+        assert_eq!(version, crate::rtr_codec::RTR_VERSION);
+        assert_eq!(pdu, RtrPdu::ResetQuery);
+
+        advance(Duration::from_secs(11)).await;
+
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(2), stream_v1.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            n,
+            0,
+            "v1 session must not emit Error Report code 10 on TransactionTimeout, got {:?}",
+            &buf[..n]
+        );
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// Version boundary for `TransactionTimeout` Error Report emission:
+    /// versions 0 and 1 emit no report; version 2 emits Error Code 10.
+    #[test]
+    fn teardown_report_gates_code_10_on_version_2() {
+        assert_eq!(
+            teardown_report(&RtrError::TransactionTimeout, &[], true, 0),
+            None
+        );
+        assert_eq!(
+            teardown_report(
+                &RtrError::TransactionTimeout,
+                &[],
+                true,
+                crate::rtr_codec::RTR_VERSION
+            ),
+            None
+        );
+        assert_eq!(
+            teardown_report(
+                &RtrError::TransactionTimeout,
+                &[],
+                true,
+                crate::rtr_codec::RTR_VERSION_2
+            ),
+            Some((10, Vec::new(), "transaction stalled"))
+        );
     }
 }

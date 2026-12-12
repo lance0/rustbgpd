@@ -88,7 +88,7 @@ ensure_tcpdump() {
 
     log "Installing tcpdump in $LEFT for MP_REACH wire-shape observation..."
     docker exec "$LEFT" sh -lc \
-        'apk add --no-cache tcpdump >/tmp/m53-apk-tcpdump.log 2>&1 || { cat /tmp/m53-apk-tcpdump.log >&2; exit 1; }'
+        'timeout 180 apk add --no-cache --timeout 60 tcpdump >/tmp/m53-apk-tcpdump.log 2>&1 || { cat /tmp/m53-apk-tcpdump.log >&2; exit 1; }'
 }
 
 start_bgp_capture() {

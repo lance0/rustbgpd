@@ -546,7 +546,10 @@ impl Serialize for JsonEvpnRouteEntry<'_> {
         // pre-#515 serde_json::Value (BTreeMap) byte output. Locked by
         // `direct_bgp_event_json_matches_legacy_value` — keep sorted.
         let mut map = serializer.serialize_map(Some(
-            17 + usize::from(route.prefix_sid.is_some()) + usize::from(route.smet.is_some()),
+            17 + usize::from(route.prefix_sid.is_some())
+                + usize::from(route.smet.is_some())
+                + usize::from(route.stale)
+                + usize::from(route.llgr_stale),
         ))?;
         map.serialize_entry("as_path", &route.as_path)?;
         map.serialize_entry("communities", &route.communities)?;
@@ -560,6 +563,9 @@ impl Serialize for JsonEvpnRouteEntry<'_> {
         map.serialize_entry("ip", &route.ip)?;
         map.serialize_entry("label", &route.label)?;
         map.serialize_entry("label2", &route.label2)?;
+        if route.llgr_stale {
+            map.serialize_entry("llgr_stale", &true)?;
+        }
         map.serialize_entry("mac", &route.mac)?;
         map.serialize_entry("next_hop", &route.next_hop)?;
         map.serialize_entry("peer_address", &route.peer_address)?;
@@ -572,6 +578,9 @@ impl Serialize for JsonEvpnRouteEntry<'_> {
         map.serialize_entry("route_type_name", evpn_route_type_label(route.route_type))?;
         if let Some(view) = &route.smet {
             map.serialize_entry("smet", &super::evpn::smet_json(view))?;
+        }
+        if route.stale {
+            map.serialize_entry("stale", &true)?;
         }
         map.serialize_entry("tunnel_type", &route.tunnel_type)?;
         map.end()
@@ -781,6 +790,13 @@ fn format_bgp_event_line(event: &BgpEvent) -> String {
             }
             if let Some(view) = route.as_ref().and_then(|route| route.smet.as_ref()) {
                 line.push_str(&format!(" {label}: {}", super::evpn::smet_summary(view)));
+            }
+            if let Some(entry) = route.as_ref() {
+                if entry.llgr_stale {
+                    line.push_str(&format!(" {label}: llgr-stale"));
+                } else if entry.stale {
+                    line.push_str(&format!(" {label}: stale"));
+                }
             }
         }
     }
@@ -1269,7 +1285,7 @@ pub async fn session_history(
 
     if let Some(note) = eviction_note(response.evicted_total, response.oldest_retained_unix_ms) {
         // stderr: stdout stays one parseable event per line.
-        eprintln!("{note}");
+        rustbgpctl::report_err!("{note}");
     }
     if response.events.is_empty() {
         print_empty_history(json, "session")?;
@@ -1814,6 +1830,48 @@ mod tests {
         let text = format_bgp_event_line(&event);
         assert!(text.contains("current: prefix-sid flags=0xe0"));
         assert!(text.contains("previous: prefix-sid flags=0xe0"));
+    }
+
+    #[test]
+    fn evpn_event_stale_flags_render_in_json_and_human_lines() {
+        let stale_route = EvpnRouteEntry {
+            route_type: 2,
+            rd: "65000:100".into(),
+            mac: "02:00:00:00:00:01".into(),
+            stale: true,
+            ..Default::default()
+        };
+        let llgr_route = EvpnRouteEntry {
+            route_type: 2,
+            rd: "65000:100".into(),
+            mac: "02:00:00:00:00:01".into(),
+            llgr_stale: true,
+            ..Default::default()
+        };
+        let event = BgpEvent {
+            payload: Some(crate::proto::bgp_event::Payload::Evpn(
+                crate::proto::EvpnRouteEvent {
+                    route_type: 2,
+                    rd: "65000:100".into(),
+                    route: Some(llgr_route),
+                    previous_route: Some(stale_route),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let raw_json = serde_json::to_string(&super::JsonBgpEvent(&event)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(value["route"]["llgr_stale"], true);
+        assert!(value["route"].get("stale").is_none());
+        assert_eq!(value["previous_route"]["stale"], true);
+        assert!(value["previous_route"].get("llgr_stale").is_none());
+        // Direct serializer preserves alphabetical key ordering.
+        assert_eq!(raw_json, serde_json::to_string(&value).unwrap());
+
+        let line = format_bgp_event_line(&event);
+        assert!(line.contains("current: llgr-stale"), "{line}");
+        assert!(line.contains("previous: stale"), "{line}");
     }
 
     #[test]

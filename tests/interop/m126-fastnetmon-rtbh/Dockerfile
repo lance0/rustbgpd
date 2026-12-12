@@ -20,8 +20,8 @@ ARG FNM_URL=https://storage.googleapis.com/community_packages/1.2.9/debian/12/fa
 ARG FNM_SHA256=108585308b91b8478a06741dbae179164467cc5ca5e0e45143ac5ed70c032448
 
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl libnsl2 tcpreplay; \
+    timeout -k 10 300 apt-get update; \
+    timeout -k 10 300 apt-get install -y --no-install-recommends ca-certificates curl libnsl2 tcpreplay; \
     curl --fail --location --silent --show-error --connect-timeout 10 \
         --max-time 600 -o /tmp/fastnetmon.deb "${FNM_URL}"; \
     echo "${FNM_SHA256}  /tmp/fastnetmon.deb" | sha256sum -c -; \

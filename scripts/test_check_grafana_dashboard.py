@@ -77,6 +77,21 @@ registry.register(Box::new(ready.clone())).unwrap();
                     CHECK.registered_metric_definitions(source), {"bgp_ready": ("gauge", ())}
                 )
 
+    def test_per_peer_vec_constructors_resolve_with_kind_and_labels(self):
+        rust = (
+            'let a = PeerCounterVec::new(Opts::new("bgp_a_total", "help"), &["peer", "family"]).expect("m");\n'
+            'let b = PeerGaugeVec::new(Opts::new("bgp_b", "help"), &["peer"]).expect("m");\n'
+            "registry.register(Box::new(a.clone())).unwrap();\n"
+            "registry.register(Box::new(b.clone())).unwrap();\n"
+        )
+        self.assertEqual(
+            CHECK.registered_metric_definitions(rust),
+            {"bgp_a_total": ("counter", ("peer", "family")), "bgp_b": ("gauge", ("peer",))},
+        )
+        self.assertEqual(
+            CHECK.rust_metric_inventory(rust), {"bgp_a_total": "ordinary", "bgp_b": "ordinary"}
+        )
+
     def test_registered_metric_resolves(self):
         CHECK.check_metric_linkage(self.refs(), CHECK.rust_metric_inventory(self.rust()))
 

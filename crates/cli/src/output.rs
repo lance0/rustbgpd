@@ -1265,6 +1265,19 @@ fn render_route_table(routes: &[proto::Route]) -> String {
     })
 }
 
+/// Render a single-character Graceful Restart / LLGR stale flag (`"L"` for
+/// RFC 9494 LLGR stale, `"S"` for RFC 4724 GR stale, or `" "` when fresh),
+/// colored red on TTY stdout to match the unicast route table.
+pub fn format_stale_marker(stale: bool, llgr_stale: bool) -> String {
+    if llgr_stale {
+        format!("{}", "L".if_supports_color(Stdout, |s| s.red()))
+    } else if stale {
+        format!("{}", "S".if_supports_color(Stdout, |s| s.red()))
+    } else {
+        " ".to_string()
+    }
+}
+
 fn render_route_table_at(
     routes: &[proto::Route],
     show_age: bool,
@@ -1302,21 +1315,7 @@ fn render_route_table_at(
             let mut marker_plain_len = 2;
             if any_stale {
                 marker_plain_len = 3;
-                if r.llgr_stale {
-                    let _ = write!(
-                        marker_colored,
-                        "{}",
-                        "L".if_supports_color(Stdout, |s| s.red())
-                    );
-                } else if r.stale {
-                    let _ = write!(
-                        marker_colored,
-                        "{}",
-                        "S".if_supports_color(Stdout, |s| s.red())
-                    );
-                } else {
-                    marker_colored.push(' ');
-                }
+                marker_colored.push_str(&format_stale_marker(r.stale, r.llgr_stale));
             }
             marker_colored.push_str(&colored_best_marker(r.best));
             Row {
@@ -1512,7 +1511,7 @@ pub fn next_step(json: bool, text: &str) -> Option<String> {
 /// pipeable stdout. No-op under `--json`.
 pub fn print_next_step(json: bool, text: &str) {
     if let Some(line) = next_step(json, text) {
-        eprintln!("{line}");
+        rustbgpctl::report_err!("{line}");
     }
 }
 
@@ -1546,7 +1545,7 @@ pub(crate) fn write_bytes<W: Write + ?Sized>(writer: &mut W, bytes: &[u8]) -> Re
 /// output failure actionable.
 pub(crate) fn report_write_error(context: &str, error: &CliError) {
     if let Some(message) = write_error_message(context, error) {
-        eprintln!("Error: {message}");
+        rustbgpctl::report_err!("Error: {message}");
     }
 }
 

@@ -934,7 +934,11 @@ impl RibManager {
             || self
                 .pending_group_admitted
                 .get(&peer)
-                .is_some_and(|proof| proof.len() >= threshold);
+                .is_some_and(|proof| proof.len() >= threshold)
+            || self
+                .pending_regroup_baseline
+                .get(&peer)
+                .is_some_and(|old| old.unicast.len().saturating_add(old.vpn.len()) >= threshold);
         // A running reconcile can rewind even after its admitted set shrinks.
         if reference
             || (!live && !large_table)

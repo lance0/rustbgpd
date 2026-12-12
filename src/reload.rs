@@ -423,6 +423,7 @@ pub(crate) struct SighupReloadTrace {
     pub(crate) dynamic_limit_snapshot_pending: bool,
     pub(crate) dialout_targets_pending: bool,
     pub(crate) explain_snapshot_pending: bool,
+    pub(crate) reject_retention_snapshot_pending: bool,
     /// Schema paths observed on this attempt, without values or row indices.
     pub(crate) pending_restart_required_fields: BTreeSet<String>,
     pub(crate) planned: BTreeSet<SighupEffect>,
@@ -550,6 +551,19 @@ struct SighupMutationProgress<'a> {
         config::ListenerInboundInventory,
         config::ListenerInboundInventory,
     )>,
+}
+
+/// The failure target for the one policy-session snapshot dispatch, naming
+/// exactly the sections this reload changed.
+pub(crate) fn policy_snapshot_sync_target(
+    explain_changed: bool,
+    reject_retention_changed: bool,
+) -> String {
+    match (explain_changed, reject_retention_changed) {
+        (false, true) => "[policy.reject_retention]".to_string(),
+        (true, true) => "[policy.explain], [policy.reject_retention]".to_string(),
+        _ => "[policy.explain]".to_string(),
+    }
 }
 
 impl<'a> SighupMutationProgress<'a> {
@@ -2162,6 +2176,9 @@ pub(crate) async fn finalize_sighup_authority(
         if trace.explain_snapshot_pending {
             trace.applied("policy.explain.sync", "[policy.explain]");
         }
+        if trace.reject_retention_snapshot_pending {
+            trace.applied("policy.explain.sync", "[policy.reject_retention]");
+        }
     }
     let (adopted, adopted_rx) = oneshot::channel();
     if bridge_replace_tx
@@ -2902,16 +2919,25 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     let peer_groups_unchanged = peer_group_diff.added.is_empty()
         && peer_group_diff.removed.is_empty()
         && peer_group_diff.changed.is_empty();
-    // ADR-0073: `[policy.explain]` (enabled / cache_size) is read when a
+    // ADR-0073: `[policy.explain]` (enabled / cache_size) and
+    // `[policy.reject_retention]` (enabled / capacity) are read when a
     // session is constructed (`build_transport_config`), so a reload of
-    // those fields is restart-required per peer — the new snapshot is
+    // either section is restart-required per peer — the new snapshot is
     // adopted (new sessions honour it) but live sessions keep their
     // current behaviour until they re-establish. The diff machinery
-    // tracks neighbors / policy chains / peer-groups, not this
-    // diagnostic-retention knob, so detect it explicitly rather than
-    // letting an explain-only reload report "no changes detected".
-    let explain_changed = current.policy.explain != new_config.policy.explain
-        || current.policy.reject_retention != new_config.policy.reject_retention;
+    // tracks neighbors / policy chains / peer-groups, not these
+    // per-session knobs, so detect them explicitly rather than letting a
+    // section-only reload report "no changes detected".
+    let explain_changed = current.policy.explain != new_config.policy.explain;
+    let reject_retention_changed =
+        current.policy.reject_retention != new_config.policy.reject_retention;
+    let policy_snapshot_changed = explain_changed || reject_retention_changed;
+    if explain_changed {
+        progress.pending_restart("[policy.explain]");
+    }
+    if reject_retention_changed {
+        progress.pending_restart("[policy.reject_retention]");
+    }
     let fib_tables_changed = new_config.fib_tables != current.fib_tables;
     if fib_tables_changed && fib_cmd_tx.is_none() {
         progress.pending_restart("[[fib_tables]]");
@@ -3119,6 +3145,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 }
                 if explain_changed {
                     trace.plan("policy.explain.sync", "[policy.explain]");
+                }
+                if reject_retention_changed {
+                    trace.plan("policy.explain.sync", "[policy.reject_retention]");
                 }
                 if policy_diff.rpol_changed {
                     trace.plan("policy.rpol.sync", "[policy] rpol_files");
@@ -3615,18 +3644,17 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             trace.dynamic_limit_snapshot_pending = dynamic_neighbor_limit_changed;
             trace.dialout_targets_pending = current.gnmi_dialout != new_config.gnmi_dialout;
         }
-        if explain_changed {
+        if policy_snapshot_changed {
             if let Some(trace) = &progress.trace {
-                trace
-                    .lock()
-                    .expect("SIGHUP trace poisoned")
-                    .explain_snapshot_pending = true;
+                let mut trace = trace.lock().expect("SIGHUP trace poisoned");
+                trace.explain_snapshot_pending = explain_changed;
+                trace.reject_retention_snapshot_pending = reject_retention_changed;
             }
+            let sections = policy_snapshot_sync_target(explain_changed, reject_retention_changed);
             warn!(
-                "config reloaded — only [policy.explain] changed; the new \
-                 enabled/cache_size apply to sessions established after this reload \
-                 (restart-required per peer). Existing sessions keep their current \
-                 import-explain behaviour until they re-establish."
+                "config reloaded — only {sections} changed; the new values apply to sessions \
+                 established after this reload (restart-required per peer). Existing sessions \
+                 keep their current behavior until they re-establish."
             );
         } else if dynamic_neighbor_limit_changed {
             info!(
@@ -3645,11 +3673,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
     }
 
-    if explain_changed {
+    if policy_snapshot_changed {
+        let sections = policy_snapshot_sync_target(explain_changed, reject_retention_changed);
         warn!(
-            "[policy.explain] changed — the new enabled/cache_size apply to sessions \
-             established after this reload (restart-required per peer); existing \
-             sessions are unaffected until they re-establish."
+            "{sections} changed — the new values apply to sessions established after this \
+             reload (restart-required per peer); existing sessions are unaffected until they \
+             re-establish."
         );
     }
 
@@ -3804,8 +3833,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // and must see the new values). Copy the new explain block in
     // explicitly. Safe: no ConfigEvent mutates `policy.explain`, and the
     // explain-only reload already returns `new_config` directly above.
-    if explain_changed {
-        // Push the new explain snapshot to the peer manager *before* any
+    if policy_snapshot_changed {
+        // Push the new policy-session snapshot to the peer manager *before* any
         // reconcile step below constructs a session. `build_transport_config`
         // reads `[policy.explain]` from the peer manager's `current_config`,
         // which is otherwise replaced only after this whole reload completes.
@@ -3827,7 +3856,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         .await;
         match outcome {
             ReloadDispatch::Replied(()) => {
-                progress.record_applied("policy.explain.sync", "[policy.explain]");
+                if explain_changed {
+                    progress.record_applied("policy.explain.sync", "[policy.explain]");
+                }
+                if reject_retention_changed {
+                    progress.record_applied("policy.explain.sync", "[policy.reject_retention]");
+                }
                 working_config.policy.explain = new_config.policy.explain.clone();
                 working_config.policy.reject_retention = new_config.policy.reject_retention.clone();
             }
@@ -3838,7 +3872,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     &desired_snapshot,
                     ReloadStepFailure {
                         bucket: "policy.explain.sync",
-                        target: "[policy.explain]".to_string(),
+                        target: policy_snapshot_sync_target(
+                            explain_changed,
+                            reject_retention_changed,
+                        ),
                         error: ReloadStepError::NotAccepted(error),
                     },
                 )
@@ -3851,7 +3888,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     &desired_snapshot,
                     ReloadStepFailure {
                         bucket: "policy.explain.sync",
-                        target: "[policy.explain]".to_string(),
+                        target: policy_snapshot_sync_target(
+                            explain_changed,
+                            reject_retention_changed,
+                        ),
                         error: ReloadStepError::AcknowledgementLost,
                     },
                 )
@@ -11608,16 +11648,35 @@ import_policy_chain = ["origin-guard"]
         drive_reloads_traced_with_running(initial_toml, new_toml, reloads, trace, None).await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the driver loop mirrors the production reload sequence and options"
-    )]
     async fn drive_reloads_traced_with_running(
         initial_toml: &str,
         new_toml: &str,
         reloads: usize,
         trace: Option<SighupReloadTraceHandle>,
         running_cluster_id: Option<std::net::Ipv4Addr>,
+    ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
+        drive_reloads_with_policy_sync(
+            initial_toml,
+            new_toml,
+            reloads,
+            trace,
+            running_cluster_id,
+            false,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the driver loop mirrors the production reload sequence and options"
+    )]
+    async fn drive_reloads_with_policy_sync(
+        initial_toml: &str,
+        new_toml: &str,
+        reloads: usize,
+        trace: Option<SighupReloadTraceHandle>,
+        running_cluster_id: Option<std::net::Ipv4Addr>,
+        fail_policy_sync: bool,
     ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
         let path = unique_temp_path("reload-driver");
         write_tier_test_config(&path, initial_toml);
@@ -11673,9 +11732,15 @@ import_policy_chain = ["origin-guard"]
                             ..PeerReconcileOutcome::default()
                         });
                     }
-                    PeerManagerCommand::SetFibTablesSnapshot { reply, .. }
-                    | PeerManagerCommand::SyncExplainConfig { reply, .. } => {
+                    PeerManagerCommand::SetFibTablesSnapshot { reply, .. } => {
                         let _ = reply.send(());
+                    }
+                    PeerManagerCommand::SyncExplainConfig { reply, .. } => {
+                        if fail_policy_sync {
+                            drop(reply);
+                        } else {
+                            let _ = reply.send(());
+                        }
                     }
                     PeerManagerCommand::SequentialHonor {
                         setting: SequentialHonor::GracefulShutdown(_),
@@ -15750,6 +15815,273 @@ peer_group = "secure"
         let reloaded = returned.expect("reload must succeed");
         assert!(!reloaded.policy.explain.enabled);
         assert_eq!(reloaded.policy.explain.cache_size, 512);
+    }
+
+    /// An explain-only reload plans only `[policy.explain]` and lists it as
+    /// restart-required; the finalizer records its applied target.
+    #[tokio::test]
+    async fn reload_explain_only_names_only_its_section() {
+        let new_toml = format!(
+            "{}\n[policy.explain]\nenabled = false\ncache_size = 512\n",
+            baseline_toml()
+        );
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(baseline_toml(), &new_toml, 1, Some(Arc::clone(&trace))).await;
+        let reloaded = outcomes.pop().unwrap().expect("reload must succeed");
+        assert!(!reloaded.policy.explain.enabled);
+        assert_eq!(reloaded.policy.explain.cache_size, 512);
+        let trace = trace.lock().unwrap();
+        assert!(trace.planned.contains(&SighupEffect {
+            bucket: "policy.explain.sync",
+            target: "[policy.explain]".to_string(),
+        }));
+        assert!(
+            !trace
+                .planned
+                .iter()
+                .any(|effect| effect.bucket == "policy.explain.sync"
+                    && effect.target == "[policy.reject_retention]")
+        );
+        assert!(
+            trace
+                .pending_restart_required_fields
+                .contains("[policy.explain]")
+        );
+        assert!(
+            !trace
+                .pending_restart_required_fields
+                .contains("[policy.reject_retention]")
+        );
+    }
+
+    /// A retention-only reload names `[policy.reject_retention]`, not
+    /// `[policy.explain]`, and lists it as restart-required.
+    #[tokio::test]
+    async fn reload_reject_retention_only_names_its_section() {
+        let new_toml = format!(
+            "{}\n[policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml()
+        );
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(baseline_toml(), &new_toml, 1, Some(Arc::clone(&trace))).await;
+        let reloaded = outcomes.pop().unwrap().expect("reload must succeed");
+        assert!(!reloaded.policy.reject_retention.enabled);
+        assert_eq!(reloaded.policy.reject_retention.capacity, 512);
+        let trace = trace.lock().unwrap();
+        assert!(trace.planned.contains(&SighupEffect {
+            bucket: "policy.explain.sync",
+            target: "[policy.reject_retention]".to_string(),
+        }));
+        assert!(
+            !trace
+                .planned
+                .iter()
+                .any(|effect| effect.bucket == "policy.explain.sync"
+                    && effect.target == "[policy.explain]")
+        );
+        assert!(
+            trace
+                .pending_restart_required_fields
+                .contains("[policy.reject_retention]")
+        );
+        assert!(
+            !trace
+                .pending_restart_required_fields
+                .contains("[policy.explain]")
+        );
+    }
+
+    /// A reload that changes both policy-session sections plans each once.
+    #[tokio::test]
+    async fn reload_explain_and_reject_retention_name_both_sections() {
+        let new_toml = format!(
+            "{}\n[policy.explain]\nenabled = false\ncache_size = 512\n\
+             [policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml()
+        );
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(baseline_toml(), &new_toml, 1, Some(Arc::clone(&trace))).await;
+        outcomes.pop().unwrap().expect("reload must succeed");
+        let trace = trace.lock().unwrap();
+        for target in ["[policy.explain]", "[policy.reject_retention]"] {
+            assert_eq!(
+                trace
+                    .planned
+                    .iter()
+                    .filter(
+                        |effect| effect.bucket == "policy.explain.sync" && effect.target == target
+                    )
+                    .count(),
+                1,
+                "{target} must appear once in the plan"
+            );
+            assert!(trace.pending_restart_required_fields.contains(target));
+        }
+    }
+
+    /// Reloading the same file again lists neither policy section: the
+    /// first reload adopted the new values for sessions established later.
+    #[tokio::test]
+    async fn reload_same_policy_sections_second_time_lists_nothing() {
+        let new_toml = format!(
+            "{}\n[policy.explain]\nenabled = false\ncache_size = 512\n\
+             [policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml()
+        );
+        let first_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) = drive_reloads_traced(
+            baseline_toml(),
+            &new_toml,
+            1,
+            Some(Arc::clone(&first_trace)),
+        )
+        .await;
+        let first = outcomes.pop().unwrap().expect("first reload must succeed");
+        {
+            let trace = first_trace.lock().unwrap();
+            assert!(
+                trace
+                    .pending_restart_required_fields
+                    .contains("[policy.explain]")
+            );
+            assert!(
+                trace
+                    .pending_restart_required_fields
+                    .contains("[policy.reject_retention]")
+            );
+        }
+        let rebuilt = toml::to_string_pretty(&first.runtime).unwrap();
+        let second_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(&rebuilt, &new_toml, 1, Some(Arc::clone(&second_trace))).await;
+        outcomes.pop().unwrap().expect("second reload must succeed");
+        let fields = second_trace
+            .lock()
+            .unwrap()
+            .pending_restart_required_fields
+            .clone();
+        assert!(!fields.contains("[policy.explain]"), "{fields:?}");
+        assert!(!fields.contains("[policy.reject_retention]"), "{fields:?}");
+    }
+
+    /// On a mixed reload (a policy edit alongside the section change) the
+    /// applied target is recorded for the section that changed, and not for
+    /// the other one.
+    #[tokio::test]
+    async fn reload_mixed_retention_change_records_only_retention() {
+        let new_toml = format!(
+            "{}\n[policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml().replace(
+                "listen_port = 179",
+                "listen_port = 179\nhonor_graceful_shutdown = true"
+            )
+        );
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(baseline_toml(), &new_toml, 1, Some(Arc::clone(&trace))).await;
+        outcomes.pop().unwrap().expect("reload must succeed");
+        let trace = trace.lock().unwrap();
+        assert!(trace.applied.contains(&SighupEffect {
+            bucket: "policy.explain.sync",
+            target: "[policy.reject_retention]".to_string(),
+        }));
+        assert!(
+            !trace
+                .applied
+                .iter()
+                .any(|effect| effect.bucket == "policy.explain.sync"
+                    && effect.target == "[policy.explain]")
+        );
+        assert!(
+            trace
+                .pending_restart_required_fields
+                .contains("[policy.reject_retention]")
+        );
+        assert!(
+            !trace
+                .pending_restart_required_fields
+                .contains("[policy.explain]")
+        );
+    }
+
+    /// A mixed reload that changes both sections records each applied target
+    /// exactly once.
+    #[tokio::test]
+    async fn reload_mixed_both_policy_sections_record_each_once() {
+        let new_toml = format!(
+            "{}\n[policy.explain]\nenabled = false\ncache_size = 512\n\
+             [policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml().replace(
+                "listen_port = 179",
+                "listen_port = 179\nhonor_graceful_shutdown = true"
+            )
+        );
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(baseline_toml(), &new_toml, 1, Some(Arc::clone(&trace))).await;
+        outcomes.pop().unwrap().expect("reload must succeed");
+        let trace = trace.lock().unwrap();
+        for target in ["[policy.explain]", "[policy.reject_retention]"] {
+            assert_eq!(
+                trace
+                    .applied
+                    .iter()
+                    .filter(
+                        |effect| effect.bucket == "policy.explain.sync" && effect.target == target
+                    )
+                    .count(),
+                1,
+                "{target} must appear once in the applied set"
+            );
+        }
+    }
+
+    /// A failed policy-session snapshot sync names the section the reload
+    /// actually changed.
+    #[tokio::test]
+    async fn reload_failed_policy_sync_names_the_changed_section() {
+        let new_toml = format!(
+            "{}\n[policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml().replace(
+                "listen_port = 179",
+                "listen_port = 179\nhonor_graceful_shutdown = true"
+            )
+        );
+        let (mut outcomes, _tags) =
+            drive_reloads_with_policy_sync(baseline_toml(), &new_toml, 1, None, None, true).await;
+        // A failed first mutation reports a clean rejection; a failure after
+        // an earlier applied step reports a known-partial authority. Both
+        // carry the same bucket/target.
+        let failures: Vec<ReloadStepFailure> = match outcomes.pop().unwrap() {
+            SighupReloadOutcome::Acknowledged(authority) => match authority.completion {
+                SighupCompletion::KnownPartial { failures } => failures,
+                SighupCompletion::Complete => panic!("the failed sync must not report complete"),
+            },
+            SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure))
+            | SighupReloadOutcome::RecoveryFenced {
+                error: SighupReloadError::Failed(failure),
+                ..
+            } => vec![failure],
+            other => panic!("unexpected outcome for a failed sync step: {other:?}"),
+        };
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.bucket == "policy.explain.sync"
+                    && failure.target == "[policy.reject_retention]"),
+            "{failures:?}"
+        );
+        assert!(
+            !failures
+                .iter()
+                .any(|failure| failure.target == "[policy.explain]"),
+            "{failures:?}"
+        );
     }
 
     /// ADR-0073 (mixed reload): when `[policy.explain]` changes alongside
