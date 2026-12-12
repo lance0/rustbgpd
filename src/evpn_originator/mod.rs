@@ -26,8 +26,9 @@
 //! (added by Gate 7c) and uses Type 2 best-path changes as wakeups for a
 //! full `QueryEvpnRoutes` projection. The first change after an idle
 //! interval triggers an immediate query. Later changes invalidate the
-//! cached view at once but share the next refresh, at most one event
-//! query per 50 ms. The 5 s `poll_tick` is retained as a backstop for two
+//! cached view at once but share the next refresh. Event refreshes leave
+//! a 50 ms gap after completion, including failure. The 5 s `poll_tick`
+//! is retained as a backstop for two
 //! narrow cases:
 //!   1. The broadcast subscriber lagged (capacity 4096 dropped events);
 //!      a full repoll re-establishes the cache.
@@ -912,10 +913,6 @@ async fn originator_loop(
             // The authoritative read also covers events queued behind a
             // timer tick. Never drain events that arrive during the read.
             let dirty = consume_evpn_events(None, &mut evpn_event_rx);
-            if event_pending || dirty {
-                next_event_poll = tokio::time::Instant::now() + EVENT_POLL_INTERVAL;
-                event_pending = false;
-            }
             collect_ready_observations(&mut local_mac_rx, &mut observations);
             if let Err(e) = repoll_rib(
                 &runtime.instances,
@@ -928,6 +925,11 @@ async fn originator_loop(
             .await
             {
                 warn!(error = %e, "EVPN originator: RIB poll failed");
+            }
+            if event_pending || dirty {
+                // Even a slow or failed read must leave room for other RIB work.
+                next_event_poll = tokio::time::Instant::now() + EVENT_POLL_INTERVAL;
+                event_pending = false;
             }
         }
         observation::process_observation_batch(&mut observations, &mut state, &runtime).await;

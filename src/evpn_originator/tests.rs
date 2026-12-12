@@ -2503,6 +2503,74 @@ async fn handle_evpn_event_repolls_and_populates_remote_view() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn slow_event_refresh_leaves_a_gap_after_success_and_failure() {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+    let (_local_tx, local_rx) = mpsc::channel(16);
+    let (events, _) = broadcast::channel(64);
+    let handle = spawn(
+        OriginatorConfig::default(),
+        &instance_table(100),
+        rib_tx,
+        Some(local_rx),
+        BgpMetrics::new(),
+        OriginatedLocalMacCounts::default(),
+        CancellationToken::new(),
+        Arc::new(BTreeMap::new()),
+    )
+    .unwrap();
+    let Some(RibUpdate::SubscribeEvpnRouteEvents { reply }) = rib_rx.recv().await else {
+        panic!("expected subscription")
+    };
+    reply.send(events.subscribe()).unwrap();
+    let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await else {
+        panic!("expected startup poll")
+    };
+    reply.send(vec![]).unwrap();
+    let event = Arc::new(evpn_event_macip(
+        100,
+        0xBB,
+        "10.0.0.2",
+        Some(1),
+        false,
+        rustbgpd_rib::RouteEventType::BestChanged,
+        None,
+    ));
+    events.send(event.clone()).unwrap();
+    let Some(RibUpdate::QueryEvpnRoutes { mut reply, .. }) = rib_rx.recv().await else {
+        panic!("expected first event query")
+    };
+    for succeeds in [true, false] {
+        // Drive changes throughout the 200 ms read, then stop: the queued
+        // changes alone must wake the next read after the cooldown.
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            events.send(event.clone()).unwrap();
+        }
+        let finished = tokio::time::Instant::now();
+        if succeeds {
+            reply.send(vec![]).unwrap();
+        } else {
+            drop(reply);
+        }
+        let Some(RibUpdate::QueryEvpnRoutes { reply: next, .. }) =
+            tokio::time::timeout(Duration::from_millis(100), rib_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected trailing refresh")
+        };
+        assert!(
+            finished.elapsed() >= Duration::from_millis(50),
+            "gap: {:?}",
+            finished.elapsed()
+        );
+        reply = next;
+    }
+    reply.send(vec![]).unwrap();
+    handle.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn spaced_mac_events_share_a_refresh_and_gate_local_activation() {
     assert_mac_event_refresh(true, 64, &[1, 32]).await;
 }
