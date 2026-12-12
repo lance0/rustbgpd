@@ -1571,21 +1571,6 @@ pub enum PeerManagerCommand {
         /// Reply channel acknowledging the snapshot update.
         reply: oneshot::Sender<()>,
     },
-    /// LAN-305: one or more external dataset snapshots swapped content
-    /// during a reload. Refresh exactly the peers whose chains
-    /// reference a swapped dataset — Route Refresh inbound for import
-    /// chains, batched export-policy re-evaluation for export chains — and
-    /// count failed refreshes (prior snapshot retained) in metrics.
-    /// Chains themselves are untouched: they share the swapped
-    /// handles and pin the new generation at their next walk.
-    RefreshDatasetDependents {
-        /// Dataset names whose content swapped (generation bumped).
-        swapped: Vec<String>,
-        /// `(name, reason)` for datasets whose refresh failed.
-        failed: Vec<(String, String)>,
-        /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), String>>,
-    },
     /// List all named policy definitions.
     ListPolicies {
         /// Reply channel returning all named policies.

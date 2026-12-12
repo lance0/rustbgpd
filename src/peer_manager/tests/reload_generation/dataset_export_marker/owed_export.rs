@@ -145,64 +145,6 @@ fn trio() -> Vec<Member> {
         .to_vec()
 }
 
-/// The swap is live and the client's session answers the state query late.
-/// Its routes still follow the new contents, and nothing blocks the next
-/// dataset change.
-#[tokio::test(start_paused = true)]
-async fn a_late_state_answer_neither_delays_exports_nor_blocks_the_next_change() {
-    let mut rig = RealRib::start_with(vec![
-        member(OWING, MOVED, false, true),
-        member(SLOW, KEPT, false, true),
-        member(EXPORT_RISES, KEPT, false, false),
-    ])
-    .await;
-    let (_, prepared) = rig.candidate(10);
-    let _ = prepared.publish();
-    // Neither answers in time. The second one is down.
-    for late in [OWING, EXPORT_RISES] {
-        rig.harness.counters[&addr(late)]
-            .late_state_queries
-            .lock()
-            .unwrap()
-            .insert(1);
-    }
-    let outcome = rig
-        .harness
-        .mgr
-        .refresh_dataset_dependents(&["members".to_string()], &[])
-        .await;
-    rig.read_clients().await;
-    assert_eq!(rig.clients[&addr(OWING)].routes, routes(10), "{outcome:?}");
-    assert_eq!(rig.clients[&addr(SLOW)].routes, routes(5));
-    assert_eq!(outcome, Ok(()), "no export work is left");
-    assert!(!rig.marker(OWING) && !rig.marker(EXPORT_RISES));
-
-    std::fs::write(rig.fixture.dir.path().join("members.list"), "64500\n").unwrap();
-    let mut candidate = Config::load_with_diagnostics_and_staged_datasets(
-        rig.fixture.config_path.to_str().unwrap(),
-        &rig.prior.policy.dataset_bindings,
-    )
-    .unwrap();
-    let prepared = candidate
-        .prepare_staged_datasets(&rig.prior.policy.dataset_bindings)
-        .prepare_generation(&rig.prior, &candidate)
-        .unwrap();
-    assert_eq!(prepared.changed_names(), ["members"], "FIXTURE");
-    let outcome = Box::pin(rig.harness.mgr.apply_reload_generation(
-        candidate,
-        Vec::new(),
-        prepared,
-    ))
-    .await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "{outcome:?}"
-    );
-    let wrong = rig.differences_from_old("next change", |_| false).await;
-    assert_no_differences("next change", &wrong);
-    rig.shutdown().await;
-}
-
 /// The owed commands go out one by one before the contents change. The
 /// clients then move to the candidate in one shared command.
 #[tokio::test(start_paused = true)]

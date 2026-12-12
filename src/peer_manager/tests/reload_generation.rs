@@ -4769,6 +4769,15 @@ async fn dataset_generation_sends_published_swaps_to_export_reevaluation() {
     assert!(Arc::ptr_eq(&swap.handle, &live));
     assert!(Arc::ptr_eq(&swap.prior, &before));
     assert_eq!(live.pin().generation, before.generation + 1);
+    assert!(
+        super::policy::policy_metric_value(
+            &harness.mgr.metrics,
+            "bgp_policy_dataset_loaded_timestamp_seconds",
+            Some("members"),
+        )
+        .is_some(),
+        "an applied swap stamps the dataset's loaded time"
+    );
     harness.shutdown().await;
     relay.await.unwrap();
 }
@@ -7573,42 +7582,6 @@ async fn generation_reapplies_a_peer_whose_import_chain_is_unknown() {
     let counters = &harness.counters[&addr];
     assert_eq!(counters.import_installs.load(Ordering::SeqCst), 2);
     assert_eq!(*counters.installed_import.lock().unwrap(), recorded);
-    harness.shutdown().await;
-}
-
-/// A dataset swap refreshes a peer whose installed import chain is unknown,
-/// even when the recorded chain does not reference the dataset: the session
-/// may hold one that does.
-#[tokio::test(start_paused = true)]
-async fn dataset_swap_refreshes_a_peer_whose_import_chain_is_unknown() {
-    let prior = export_knob_group_config(1);
-    let mut harness = GenerationHarness::new(&prior);
-    let addr: IpAddr = "10.0.1.1".parse().unwrap();
-    let late = super::wait_sites::dataset_policy_chain();
-    assert!(late.references_dataset("customers"));
-    assert!(
-        !harness.mgr.peers[&key(addr)]
-            .import_policy
-            .as_ref()
-            .is_some_and(|chain| chain.references_dataset("customers"))
-    );
-    late_install_import(&mut harness, addr, late).await;
-    let refreshes = harness.counters[&addr]
-        .route_refreshes
-        .load(Ordering::SeqCst);
-
-    harness
-        .mgr
-        .refresh_dataset_dependents(&["customers".to_string()], &[])
-        .await
-        .unwrap();
-    assert!(
-        harness.counters[&addr]
-            .route_refreshes
-            .load(Ordering::SeqCst)
-            > refreshes,
-        "the swap refreshes the peer"
-    );
     harness.shutdown().await;
 }
 
