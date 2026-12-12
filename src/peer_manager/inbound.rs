@@ -45,9 +45,10 @@ fn graceful_restart_negotiated(state: &PeerSessionState) -> bool {
 /// How a claimed candidate's primary ends before the candidate replaces it.
 #[derive(Clone, Copy)]
 enum PrimaryRetirement {
-    /// The primary has no connection past TCP: shut it down quietly.
-    Shutdown,
-    /// The primary lost a collision: Cease/7 (RFC 4271 §6.8).
+    /// The primary lost to the promoted inbound connection: Cease/7
+    /// (RFC 4271 §6.8) if it reached `OpenSent`/`OpenConfirm` (including if
+    /// its outbound dial connected during candidate sync/claim), silent if it
+    /// has no connection (`Idle`/`Connect`/`Active`), and never Cease/2.
     CollisionDump,
     /// The peer restarted: close the Graceful Restart session as a
     /// transport failure (RFC 4724 §4.2).
@@ -1180,9 +1181,12 @@ impl PeerManager {
                             "collision: no primary connection, promoting inbound"
                         );
                     }
-                    // No Cease 6/7: the primary has no established TCP
-                    // connection to send it on. Its shutdown aborts any
-                    // outbound connect attempt and reconnect timer.
+                    // The primary had no connection when queried, but its
+                    // outbound dial can still connect during candidate sync
+                    // and claim. Retiring it with `PrimaryRetirement::CollisionDump`
+                    // stays silent if it is still in Idle/Connect/Active and
+                    // sends Cease 6/7 (never Administrative Shutdown 6/2) if it
+                    // reached OpenSent/OpenConfirm in between.
                     self.promote_pending_inbound_unless_backoff(peer_key, primary.as_ref())
                         .await;
                 } else {
@@ -1291,7 +1295,7 @@ impl PeerManager {
                         pending.session_id,
                         pending.handle,
                         "notification-backoff pending inbound",
-                        false,
+                        true,
                     )
                     .await;
             }
@@ -1454,11 +1458,6 @@ impl PeerManager {
             return false;
         };
         let retired = match retirement {
-            PrimaryRetirement::Shutdown => {
-                handle
-                    .shutdown_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                    .await
-            }
             PrimaryRetirement::CollisionDump => {
                 handle
                     .collision_dump_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
@@ -1566,7 +1565,7 @@ impl PeerManager {
         primary_notification_failures: u32,
     ) -> bool {
         let Some(promoted) = self
-            .claim_pending_inbound(peer_key, PrimaryRetirement::Shutdown)
+            .claim_pending_inbound(peer_key, PrimaryRetirement::CollisionDump)
             .await
         else {
             return false;
@@ -1736,14 +1735,16 @@ impl PeerManager {
         // Capture through shutdown: its final SessionDown may change retention.
         let retained_connection = old_handle.retained_connection_state();
         let registration = old_handle.rib_registration_state();
-        // Shut down the old session
+        // Retire the old primary as a collision loser so if its outbound dial
+        // connected before teardown it receives Cease/7 rather than Cease/2,
+        // while staying silent if it never left Idle/Connect/Active.
         let _ = self
             .quiesce_retiring_session(
                 &peer_key,
                 old_session_id,
                 old_handle,
                 "replace with inbound old primary",
-                false,
+                true,
             )
             .await;
 
