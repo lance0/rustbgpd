@@ -3495,6 +3495,8 @@ async fn oversized_notification_without_extended_message_drops_data() {
     let (client, mut server) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_with_extended(&mut session, false).await;
+    let (event_tx, mut event_rx) = mpsc::channel(2);
+    session.session_event_tx = Some(event_tx);
     let before = session.config.neighbor_counters.notifications_sent();
 
     let mut data = vec![0x80, 14, 0x13, 0x88, 0, 1];
@@ -3524,6 +3526,13 @@ async fn oversized_notification_without_extended_message_drops_data() {
         session.config.neighbor_counters.notifications_sent(),
         before + 1,
         "one NOTIFICATION is recorded sent"
+    );
+    let event = event_rx.try_recv().expect("one sent-notification event");
+    assert_eq!(event.direction, SessionNotificationDirection::Sent);
+    assert_eq!(event.code, NotificationCode::UpdateMessage.as_u8());
+    assert_eq!(
+        event.subcode,
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
     );
 }
 
