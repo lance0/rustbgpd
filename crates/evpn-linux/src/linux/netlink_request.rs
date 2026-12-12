@@ -272,6 +272,10 @@ pub fn request_dump_message(
 /// Run one dump, staging the rows `is_row` accepts through `ingest`, until a
 /// clean `NLMSG_DONE`. A stream that ends first is incomplete, never success.
 ///
+/// The kernel's interrupted flag makes the dump incomplete too. With
+/// `interrupted`, the dump goes on and the flag is reported there, so the
+/// caller has to judge the rows itself.
+///
 /// # Errors
 /// [`DumpError::NotSent`] when the request could not be submitted, and
 /// [`DumpError::Incomplete`] or [`DumpError::Kernel`] when no clean terminal
@@ -281,13 +285,20 @@ pub async fn collect_dump_message<T>(
     label: &str,
     message: NetlinkMessage<RouteNetlinkMessage>,
     is_row: impl Fn(&RouteNetlinkMessage) -> bool,
+    mut interrupted: Option<&mut bool>,
     out: &mut T,
     mut ingest: impl FnMut(&RouteNetlinkMessage, &mut T),
 ) -> Result<(), DumpError> {
-    use rtnetlink::packet_core::NetlinkPayload;
+    use rtnetlink::packet_core::{NLM_F_DUMP_INTR, NetlinkPayload};
 
     let mut responses = request_dump_message(handle, label, message)?;
-    while let Some(response) = responses.next().await {
+    while let Some(mut response) = responses.next().await {
+        if let Some(interrupted) = interrupted.as_deref_mut()
+            && response.header.flags & NLM_F_DUMP_INTR != 0
+        {
+            *interrupted = true;
+            response.header.flags &= !NLM_F_DUMP_INTR;
+        }
         match dump_terminal_rows(&response, label, &is_row) {
             Some(Ok(())) => return Ok(()),
             Some(Err(error)) => return Err(error),

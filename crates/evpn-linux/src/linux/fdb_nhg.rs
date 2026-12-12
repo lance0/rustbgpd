@@ -501,23 +501,18 @@ mod tests {
 /// arrives.
 #[cfg(test)]
 mod lost_reply_tests {
-    use std::collections::VecDeque;
-    use std::io;
     use std::num::NonZeroI32;
     use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use netlink_packet_core::{
-        ErrorMessage, NLM_F_CREATE, NLM_F_REPLACE, NetlinkMessage, NetlinkPayload,
-    };
+    use netlink_packet_core::{ErrorMessage, NLM_F_CREATE, NLM_F_REPLACE, NetlinkPayload};
     use netlink_packet_route::RouteNetlinkMessage;
     use netlink_packet_route::link::{
         InfoData, InfoKind, InfoVxlan, LinkAttribute, LinkInfo, LinkMessage,
     };
-    use rtnetlink::sys::{AsyncSocket, Socket, SocketAddr, protocols::NETLINK_ROUTE};
 
     use super::super::request::{DUMP_TIMEOUT, WRITE_TIMEOUT};
+    use super::super::scripted_socket::{self, Message};
     use super::*;
     use crate::linux::links::BridgeLink;
     use crate::snapshot::KernelVxlanInfo;
@@ -525,32 +520,17 @@ mod lost_reply_tests {
     const BRIDGE: u32 = 10;
     const VXLAN: u32 = 11;
 
-    #[derive(Default)]
-    struct Wire {
-        replies: VecDeque<Vec<u8>>,
-        writes: Vec<NetlinkMessage<RouteNetlinkMessage>>,
-        reader: Option<Waker>,
-        ignore_link_reads: bool,
-    }
-
-    /// A socket that answers link and FDB reads and records FDB writes
-    /// without replying.
-    struct SilentWrites {
-        unused: Socket,
-        wire: Arc<Mutex<Wire>>,
-    }
-
-    impl SilentWrites {
-        fn accept(&self, bytes: &[u8]) {
-            let request = NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes).unwrap();
-            let mut wire = self.wire.lock().unwrap();
+    /// A kernel that answers FDB reads and, unless `ignore_links`, link
+    /// reads. It records writes without replying.
+    fn silent_writes(ignore_links: bool) -> (FdbRequest, Arc<Mutex<Vec<Message>>>) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&writes);
+        let request = scripted_socket::request(move |request| {
             let payload = match &request.payload {
-                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_))
-                    if wire.ignore_link_reads =>
-                {
-                    return;
-                }
                 NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                    if ignore_links {
+                        return vec![];
+                    }
                     let mut link = LinkMessage::default();
                     link.header.index = VXLAN;
                     link.attributes = vec![
@@ -571,82 +551,13 @@ mod lost_reply_tests {
                     NetlinkPayload::Error(absent)
                 }
                 _ => {
-                    wire.writes.push(request);
-                    return;
+                    recorded.lock().unwrap().push(request.clone());
+                    return vec![];
                 }
             };
-            let mut reply = NetlinkMessage::new(request.header, payload);
-            reply.header.flags = 0;
-            reply.finalize();
-            let mut bytes = vec![0; reply.buffer_len()];
-            reply.serialize(&mut bytes);
-            wire.replies.push_back(bytes);
-            if let Some(reader) = wire.reader.take() {
-                reader.wake();
-            }
-        }
-    }
-
-    impl AsyncSocket for SilentWrites {
-        fn socket_ref(&self) -> &Socket {
-            &self.unused
-        }
-        fn socket_mut(&mut self) -> &mut Socket {
-            &mut self.unused
-        }
-        fn new(_protocol: isize) -> io::Result<Self> {
-            unreachable!("the test builds the socket")
-        }
-        fn poll_send(&self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            self.accept(buf);
-            Poll::Ready(Ok(buf.len()))
-        }
-        fn poll_send_to(
-            &self,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-            _addr: &SocketAddr,
-        ) -> Poll<io::Result<usize>> {
-            self.poll_send(cx, buf)
-        }
-        fn poll_recv<B: bytes::BufMut>(
-            &self,
-            cx: &mut Context<'_>,
-            buf: &mut B,
-        ) -> Poll<io::Result<()>> {
-            let mut wire = self.wire.lock().unwrap();
-            if let Some(reply) = wire.replies.pop_front() {
-                buf.put_slice(&reply);
-                return Poll::Ready(Ok(()));
-            }
-            wire.reader = Some(cx.waker().clone());
-            Poll::Pending
-        }
-        fn poll_recv_from<B: bytes::BufMut>(
-            &self,
-            cx: &mut Context<'_>,
-            buf: &mut B,
-        ) -> Poll<io::Result<SocketAddr>> {
-            self.poll_recv(cx, buf).map_ok(|()| SocketAddr::new(0, 0))
-        }
-        fn poll_recv_from_full(
-            &self,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<(Vec<u8>, SocketAddr)>> {
-            unreachable!("netlink-proto reads with poll_recv_from")
-        }
-    }
-
-    fn silent_writes() -> (FdbRequest, Arc<Mutex<Wire>>) {
-        let wire = Arc::new(Mutex::new(Wire::default()));
-        let (mut connection, handle, _messages) = rtnetlink::from_socket(SilentWrites {
-            unused: Socket::new(NETLINK_ROUTE).unwrap(),
-            wire: Arc::clone(&wire),
+            vec![(payload, 0)]
         });
-        connection.set_forward_ack(true);
-        connection.set_forward_done(true);
-        tokio::spawn(connection);
-        (FdbRequest::from_handle(handle), wire)
+        (request, writes)
     }
 
     fn cache() -> LinkCache {
@@ -675,7 +586,7 @@ mod lost_reply_tests {
 
     #[tokio::test(start_paused = true)]
     async fn install_without_a_reply_ends_unconfirmed_at_the_write_deadline() {
-        let (mut request, wire) = silent_writes();
+        let (mut request, writes) = silent_writes(false);
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(600),
@@ -695,9 +606,9 @@ mod lost_reply_tests {
             "{result:?}"
         );
         assert!(started.elapsed() <= WRITE_TIMEOUT + Duration::from_secs(1));
-        let wire = wire.lock().unwrap();
-        let [write] = wire.writes.as_slice() else {
-            panic!("expected one write: {:?}", wire.writes);
+        let writes = writes.lock().unwrap();
+        let [write] = writes.as_slice() else {
+            panic!("expected one write: {writes:?}");
         };
         assert!(matches!(
             write.payload,
@@ -711,7 +622,7 @@ mod lost_reply_tests {
 
     #[tokio::test(start_paused = true)]
     async fn delete_without_a_reply_ends_unconfirmed_at_the_write_deadline() {
-        let (mut request, wire) = silent_writes();
+        let (mut request, writes) = silent_writes(false);
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(600),
@@ -730,9 +641,9 @@ mod lost_reply_tests {
             "{result:?}"
         );
         assert!(started.elapsed() <= WRITE_TIMEOUT + Duration::from_secs(1));
-        let wire = wire.lock().unwrap();
-        let [write] = wire.writes.as_slice() else {
-            panic!("expected one write: {:?}", wire.writes);
+        let writes = writes.lock().unwrap();
+        let [write] = writes.as_slice() else {
+            panic!("expected one write: {writes:?}");
         };
         assert!(matches!(
             write.payload,
@@ -742,8 +653,7 @@ mod lost_reply_tests {
 
     #[tokio::test(start_paused = true)]
     async fn target_check_without_a_reply_ends_before_any_write() {
-        let (mut request, wire) = silent_writes();
-        wire.lock().unwrap().ignore_link_reads = true;
+        let (mut request, writes) = silent_writes(true);
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(600),
@@ -763,6 +673,6 @@ mod lost_reply_tests {
             "{result:?}"
         );
         assert!(started.elapsed() <= DUMP_TIMEOUT + Duration::from_secs(1));
-        assert_eq!(wire.lock().unwrap().writes.first(), None);
+        assert_eq!(writes.lock().unwrap().first(), None);
     }
 }

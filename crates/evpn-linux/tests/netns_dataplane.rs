@@ -670,6 +670,9 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove() {
     let ns = NetnsFixture::create("vlan-fdb");
     let local_ip = "10.255.0.10";
     setup_vlan_aware_vxlan_topology(&ns, local_ip);
+    // A port without VLANs must not read as a gap in the VLAN list.
+    ns.exec("ip", &["link", "add", "bare0", "type", "dummy"]);
+    ns.exec("ip", &["link", "set", "bare0", "master", "brvlan"]);
 
     let exe = std::env::current_exe().expect("self-exe");
     let test_name = "linux_dataplane_programs_vlan_scoped_remote_mac_add_remove";
@@ -743,6 +746,32 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
     .await
     .expect("RemoveRemoteFdb vlan 20");
     assert_vlan_remote_fdb_absent("vxlan200", shared_mac, 20);
+
+    // A port or bridge that really has no VLANs is a verdict, not an
+    // unreadable list.
+    let vni = EvpnInstanceId::new(100).unwrap();
+    let del = |vid, dev: &[&str]| {
+        run(
+            "bridge",
+            &[&["vlan", "del", "vid", vid, "dev"], dev].concat(),
+        );
+    };
+    for (bridge_too, want) in [
+        (false, "has no VLAN inventory"),
+        (true, "does not carry VLAN 10"),
+    ] {
+        if bridge_too {
+            del("10", &["brvlan", "self"]);
+            del("20", &["brvlan", "self"]);
+        } else {
+            del("10", &["vxlan100"]);
+        }
+        let probes = dp.probe(&table).await.expect("probe without VLANs");
+        match probes.get(vni) {
+            Some(InstanceProbe::NotReady { reason }) if reason.contains(want) => {}
+            other => panic!("want {want:?}, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
