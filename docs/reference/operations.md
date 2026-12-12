@@ -3352,6 +3352,12 @@ of choice and apply retention outside the daemon:
 - Export logs to remote storage when `operator_only` actions, role denials, or
   authentication failures need tamper-resistant evidence.
 
+`handler_cancelled` means the handler returned `CANCELLED` or the server
+dropped the call before it received a response, for example after a client
+disconnect or deadline. The audit includes the principal and any redacted
+summary available at that point. A config transaction can still commit
+after the call ends. Check transaction status and history before retrying.
+
 Useful local queries follow. `operator_only` decisions log at WARN and most
 others at INFO, but a successful `read`-tier call (`CheckLiveness`) logs at
 DEBUG, so these queries omit such calls unless debug logging is enabled;
