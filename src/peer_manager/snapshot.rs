@@ -1279,6 +1279,33 @@ impl PeerManager {
                     })
                     .unwrap_or_default()
             });
+            // RFC 7854 §4.8: "if an SR message is transmitted, at least one
+            // statistic MUST be carried in it." When the RIB stats query misses
+            // its deadline, a peer without session-side unicast counts (e.g.
+            // EVPN-only, or Add-Path-receive without rejected-route retention)
+            // has nothing to report this tick — omit it and record the drop.
+            let has_any_stat = adj_rib_in_routes.is_some()
+                || rfc9972_adj_rib_in_pre
+                    .as_ref()
+                    .is_some_and(|counts| !counts.is_empty())
+                || rfc9972_adj_rib_in_post.is_some()
+                || rfc9972_policy_rejects
+                    .as_ref()
+                    .is_some_and(|counts| !counts.is_empty())
+                || rfc9972_rpki_adj_rib_in_post
+                    .as_ref()
+                    .is_some_and(|counts| !counts.is_empty())
+                || adj_rib_out_post.is_some();
+            if !has_any_stat {
+                let peer_label = self.peer_metric_label(peer);
+                self.metrics
+                    .record_bmp_source_drop(&peer_label, "no_stats_available");
+                warn!(
+                    peer = %peer_addr,
+                    "no BMP statistics available for peer this tick, omitting empty periodic stats report"
+                );
+                continue;
+            }
             let event = BmpEvent::StatsReport {
                 peer_info: Self::bmp_peer_info(
                     peer_addr,
