@@ -848,6 +848,34 @@ pub trait Dataplane: Send {
         // trait extension non-breaking for downstream impls.
         None
     }
+
+    /// Confirm one L3VXLAN Router-MAC FDB row with a keyed kernel lookup
+    /// (`bridge fdb get <router_mac> dev <l3vxlan> self`).
+    ///
+    /// Full `AF_BRIDGE` FDB dumps can silently omit a live row when another
+    /// row is deleted during the dump, finishing with a clean `NLMSG_DONE`
+    /// and no `NLM_F_DUMP_INTR`. Drift recovery calls this before repairing
+    /// or reporting a row that looked missing or mismatched in the dump.
+    fn lookup_l3_vxlan_fdb(
+        &mut self,
+        vrf_id: IpVrfId,
+        l3vxlan_ifindex: u32,
+        router_mac: MacAddress,
+    ) -> impl Future<Output = Result<L3VxlanFdbLookup, DataplaneError>> + Send;
+}
+
+/// Result of one keyed `RTM_GETNEIGH` lookup on an L3VXLAN device for
+/// `(l3vxlan_ifindex, router_mac)`, confirming whether a Router-MAC FDB row
+/// that looked absent or drifted in a full dump is genuinely absent or
+/// mismatched in the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L3VxlanFdbLookup {
+    /// Kernel returned `ENOENT` — the row is genuinely absent.
+    Absent,
+    /// Kernel returned a row carrying our L3 ownership markers.
+    Owned(crate::l3_adoption::AdoptedL3VxlanFdbTarget),
+    /// Kernel returned a row without our ownership markers (foreign).
+    Foreign,
 }
 
 /// Sibling trait providing the ADR-0059 FDB nexthop group surface.
