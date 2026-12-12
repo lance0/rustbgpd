@@ -5,6 +5,16 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- **Breaking (wire behavior):** Fix RFC 5291 §4 Address-Prefix ORF common
+  header Action bit values in both the encoder and decoder (and in
+  `constants::orf::ACTION_REMOVE` / `ACTION_REMOVE_ALL`). `OrfAction::Remove`
+  now encodes and decodes as `0x40` (was `0x80`), `OrfAction::RemoveAll` now
+  encodes and decodes as `0x80` (was `0xC0`), and the unassigned `0xC0`
+  pattern (`Action = 3`) now decodes to `OrfEntries::Malformed` instead of
+  `RemoveAll`. Downstream callers that consume `OrfEntries::Malformed` by
+  emitting a `RemoveAll` reset (RFC 5291 §6) keep interoperating with FRR
+  releases up to 10.7.1, which send `0xC0` for `REMOVE-ALL` and never send
+  single-entry `0x80` `REMOVE`. No Rust type or function signature changed.
 - Update decoding makes 18.7% fewer heap allocations on the 2026-09-30 RIS
   rrc03 updates file (114,609 UPDATEs): a counting allocator measured 9.583
   allocations per UPDATE before and 7.796 after. Non-Add-Path IPv4 NLRI is

@@ -232,7 +232,7 @@ async fn export_policy_is_acked_at_once_while_its_report_waits_for_a_contended_m
     ));
 }
 
-async fn answer_export_update(
+pub(super) async fn answer_export_update(
     session: &mut PeerSession,
     policy: Option<PolicyChain>,
 ) -> Result<(), PeerCommandError> {

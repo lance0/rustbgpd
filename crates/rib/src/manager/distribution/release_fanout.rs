@@ -233,11 +233,8 @@ impl RibManager {
                 let mut last = after;
                 for &peer in &peers {
                     let gid = self.grouped_member_of(peer);
-                    let missing_proof = !pass.prefixes.is_empty()
-                        && gid.is_some()
-                        && self.retain_initial_group_admitted(peer)
-                        && !self.pending_group_admitted.contains_key(&peer)
-                        && !self.dirty_peers.contains(&peer);
+                    let missing_proof =
+                        !pass.prefixes.is_empty() && self.lacks_initial_group_proof(peer);
                     if let Some(departure) = &pass.departure {
                         // A settled carry probes the smaller side of each intersection.
                         // Isolate a missing-proof recovery from other row walks.
@@ -275,21 +272,7 @@ impl RibManager {
                         self.note_release_helper_stale_change(peer, &pass.prefixes);
                     }
                     if missing_proof {
-                        // The held initial dump omitted rows and its proof was
-                        // refused. Only corrective replay can certify this member.
-                        if !self.outbound_channel_gone(peer) {
-                            self.set_group_recovery_fallback(
-                                peer,
-                                super::super::update_groups::RecoveryFallbackCause::MissingProof,
-                            );
-                        }
-                        if self.mark_outbound_dirty_inner(peer, false) {
-                            self.note_paced_fallback(
-                                pass.paced_job(),
-                                PacedFallbackCause::MissingProof,
-                                peer,
-                            );
-                        }
+                        self.recover_missing_initial_proof(peer, pass.paced_job());
                     }
                     self.collect_owed_floors(peer, &mut pass.floors);
                     pass.groups.entry(gid).or_default().push(peer);
@@ -722,9 +705,33 @@ impl RibManager {
         }
     }
 
+    /// A clean member whose held initial dump omitted rows and whose proof
+    /// was refused. Nothing names the rows it lacks.
+    fn lacks_initial_group_proof(&self, peer: PeerId) -> bool {
+        self.grouped_member_of(peer).is_some()
+            && self.retain_initial_group_admitted(peer)
+            && !self.pending_group_admitted.contains_key(&peer)
+            && !self.dirty_peers.contains(&peer)
+    }
+
+    /// Only corrective replay can certify a member that
+    /// [`Self::lacks_initial_group_proof`].
+    fn recover_missing_initial_proof(&mut self, peer: PeerId, job: PacedJob) {
+        if !self.outbound_channel_gone(peer) {
+            self.set_group_recovery_fallback(
+                peer,
+                super::super::update_groups::RecoveryFallbackCause::MissingProof,
+            );
+        }
+        if self.mark_outbound_dirty_inner(peer, false) {
+            self.note_paced_fallback(job, PacedFallbackCause::MissingProof, peer);
+        }
+    }
+
     /// A frozen winner can produce no group delta while a session that
     /// joined during the hold still lacks it. Its admitted proof, updated
-    /// by the ordinary delta above, identifies only the missing rows.
+    /// by the ordinary delta above, identifies only the missing rows. If that
+    /// delta lost the proof, no later page may come to notice it.
     fn admit_missing_release_rows(&mut self, peer: PeerId, prefixes: &HashSet<Prefix>) {
         if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
             return;
@@ -732,6 +739,10 @@ impl RibManager {
         let Some(gid) = self.grouped_member_of(peer) else {
             return;
         };
+        if self.lacks_initial_group_proof(peer) {
+            self.recover_missing_initial_proof(peer, PacedJob::ReleaseFanout);
+            return;
+        }
         let Some(proof) = self.initial_group_admitted(peer) else {
             return;
         };

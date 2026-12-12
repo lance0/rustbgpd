@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod prefix_filters;
+
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::PeerManagerOperatorQuery;
 use crate::peer_manager::generation::ReloadGenerationOutcome;
