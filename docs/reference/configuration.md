@@ -3258,8 +3258,9 @@ including entries accumulated across `DEFER` updates. Replacing an existing
 sequence does not consume another entry. If any `ADD` would exceed the cap,
 the entire Address-Prefix ORF group is rejected and its previously installed
 filter stays unchanged, including any removals or replacements earlier in
-that group. The session stays up; the rejected update follows the ordinary
-route-refresh path using the retained filter. A subsequent `REMOVE-ALL` or
+that group. The session stays up. A message whose every group is rejected
+sends nothing, so a family still waiting for its first ROUTE-REFRESH keeps
+waiting. A subsequent `REMOVE-ALL` or
 `REMOVE` can free capacity. Overflow emits a warning and increments
 `bgp_orf_capacity_rejections_total{peer,family}` (`ipv4_unicast` or
 `ipv6_unicast`). This capacity rule is separate from malformed-entry handling,

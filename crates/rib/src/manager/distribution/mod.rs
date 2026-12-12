@@ -10895,6 +10895,7 @@ impl RibManager {
                     !record.outbound_tx.is_closed() && record.negotiated_orf_recv.contains(&family)
                 })
         {
+            debug!(%peer, ?family, "discarding an ORF update: the peer has no live outbound sender");
             let _ = reply.send(Err(format!(
                 "peer {peer} not registered for outbound updates"
             )));

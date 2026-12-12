@@ -1855,33 +1855,22 @@ struct CapturedOrfUpdate {
     when: WhenToRefresh,
     groups: Vec<Vec<AddressPrefixOrf>>,
 }
-async fn drive_inbound_orf_with_reply(
+fn drive_inbound_orf(
     session: &mut PeerSession,
     rib_rx: &mut mpsc::Receiver<RibUpdate>,
     rr: &RouteRefreshMessage,
-    reply_result: Result<(), String>,
 ) -> (bool, CapturedOrfUpdate) {
-    let process = session.process_inbound_orf(Afi::Ipv4, Safi::Unicast, rr);
-    tokio::pin!(process);
-    let msg = tokio::select! {
-        msg = rib_rx.recv() => msg.expect("PeerOrfUpdate should be emitted"),
-        handled = &mut process => panic!("process_inbound_orf returned before RIB reply: {handled}"),
-    };
-    let RibUpdate::PeerOrfUpdate {
+    let handled = session.process_inbound_orf(Afi::Ipv4, Safi::Unicast, rr);
+    let Ok(RibUpdate::PeerOrfUpdate {
         afi,
         safi,
         when,
         groups,
-        reply,
         ..
-    } = msg
+    }) = rib_rx.try_recv()
     else {
         panic!("expected RibUpdate::PeerOrfUpdate");
     };
-    reply
-        .send(reply_result)
-        .expect("process_inbound_orf should still be awaiting RIB reply");
-    let handled = process.await;
     (
         handled,
         CapturedOrfUpdate {
@@ -1891,6 +1880,29 @@ async fn drive_inbound_orf_with_reply(
             groups,
         },
     )
+}
+/// Established, with route refresh and inbound IPv4 unicast ORF negotiated.
+fn establish_with_orf(session: &mut PeerSession) {
+    let mut neg = negotiated_session(65002, false);
+    neg.peer_route_refresh = true;
+    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
+    install_test_negotiated_session(session, neg);
+    enter_test_fsm_established(session);
+}
+/// One encoded ROUTE-REFRESH adding a permit entry with `sequence`.
+fn orf_pdu(when: WhenToRefresh, sequence: u32) -> Vec<u8> {
+    let OrfEntries::AddressPrefix(mut entries) = one_permit_entry() else {
+        unreachable!("one_permit_entry is an Address-Prefix list");
+    };
+    entries[0].sequence = sequence;
+    let rr = orf_rr_with_when(
+        when,
+        OrfType::AddressPrefix,
+        OrfEntries::AddressPrefix(entries),
+    );
+    rustbgpd_wire::encode_message(&Message::RouteRefresh(rr))
+        .unwrap()
+        .to_vec()
 }
 // ---------------------------------------------------------------------------
 // ADR-0078: inbound transport→RIB backpressure — block, never drop

@@ -205,7 +205,8 @@ waits.
 These waits remain inside their handlers, as existing exceptions to the
 servicing above; the whole session waits on channel admission:
 
-- an ORF update, which awaits admission and then its RIB reply;
+- an ORF update, which awaits admission and then its RIB reply (superseded by
+  the 2026-12-12 amendment on ORF updates);
 - an export-policy update, which reserves a slot before acknowledging the
   peer manager (superseded by the 2026-12-12 amendment);
 - the runtime-config IPv6 unicast unlock, which reserves a slot before its
@@ -508,3 +509,24 @@ the collector's view of the neighbor before it waits for a slot of its own.
 A session held only for the fleet-wide bound applies every change, as the
 2026-11-28 amendment says; its export-policy update is now acknowledged at
 once in every case.
+
+### 2026-12-12 — An ORF update spends the ingest budget, and the session does not wait
+
+An ORF update was the one kind of peer input that waited inside its handler:
+up to 500 ms for the RIB's reply, once per message, while the session answered
+no command. Several in one read, with the RIB busy, outlasted both an import
+edit and its undo, and the daemon exited. The reply only fed a warning, but the
+wait was also all that limited how many ORF updates a peer could queue: they
+carry no routes, so the ingest budget did not count them, and each IMMEDIATE
+one re-evaluates the peer's whole table.
+
+The wait is gone. An ORF update is charged the session's whole ingest budget
+instead and carries the permit to the RIB. The session processes no further
+input until the RIB has finished or discarded the update, so one is unfinished
+at a time, as before, while commands, outbound, KEEPALIVEs and timers keep
+running. Hold expiries follow the 2026-11-18 rules for a spent budget. An ORF
+update takes no entries from the fleet-wide bound, and one held for a full
+channel counts as `cause="channel_full"`.
+
+A peer whose ORF update the RIB holds for longer than 500 ms now has its input
+unread until the update is done; before, the session read on after the timeout.
