@@ -1869,6 +1869,166 @@ async fn l3_similar_foreign_routes_survive_withdrawal() {
     }
 }
 
+/// The lookup of one row adds what a full read would have shown.
+#[tokio::test]
+async fn l3_row_lookup_agrees_with_the_read() {
+    use rustbgpd_evpn_linux::{Dataplane, L3AdoptionDump, L3RowKey};
+
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-lookup");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_row_lookup_agrees_with_the_read");
+        return;
+    }
+
+    /// Read everything, then look up each key with a read that shows nothing.
+    async fn check(
+        dp: &mut LinuxDataplane,
+        vrfs: &IpVrfTable,
+        rows: &[L3RowKey],
+        case: &str,
+    ) -> L3AdoptionDump {
+        let mut read = dp
+            .dump_l3_adoption_candidates(vrfs, &std::collections::BTreeMap::new())
+            .await
+            .unwrap();
+        // The kernel's own multicast neighbors.
+        read.foreign_neighbors
+            .retain(|&key| rows.contains(&L3RowKey::Neighbor(key)));
+        let mut live = read.clone();
+        live.routes.clear();
+        live.neighbors.clear();
+        live.l3vxlan_fdb.clear();
+        live.foreign_routes.clear();
+        live.foreign_neighbors.clear();
+        live.foreign_fdb.clear();
+        for &row in rows {
+            let settled = dp
+                .lookup_l3_row(IpVrfId::new(L3_VNI).unwrap(), row, &mut live)
+                .await
+                .unwrap();
+            // Another program's route can hide one of ours with a worse
+            // metric, so its answer settles nothing.
+            let foreign = matches!(row, L3RowKey::Route((_, prefix))
+                if read.foreign_routes.contains(&(IpVrfId::new(L3_VNI).unwrap(), prefix)));
+            assert_eq!(settled, !foreign, "{case}: {row:?}");
+        }
+        live.foreign_routes.clone_from(&read.foreign_routes);
+        assert_eq!(live, read, "{case}");
+        read
+    }
+
+    let mut dp = LinuxDataplane::connect().await.unwrap();
+    let vrf_id = IpVrfId::new(L3_VNI).unwrap();
+    let mac = l3_router_mac();
+    for (family, prefix, ours, other) in L3_FAMILIES {
+        let value = l3_family_prefix(family);
+        let vrfs = l3_ip_vrfs_at(l3_family_vtep(family));
+        let ifindex = ip_line("-o link show dev l3vxlan-test");
+        let ifindex: u32 = ifindex.split(':').next().unwrap().parse().unwrap();
+        let (hop, second) = (ours.parse().unwrap(), other.parse().unwrap());
+        let rows = [
+            L3RowKey::Route((L3_TABLE_ID, value)),
+            L3RowKey::Neighbor((ifindex, hop)),
+            L3RowKey::Fdb((ifindex, mac)),
+        ];
+        let empty = check(&mut dp, &vrfs, &rows, "no rows").await;
+        assert!(empty.routes.is_empty() && empty.l3vxlan_fdb.is_empty());
+
+        let add_neighbor = DataplaneOp::AddL3Neighbor {
+            vrf_id,
+            l3vxlan_ifindex: ifindex,
+            next_hop: hop,
+            router_mac: mac,
+        };
+        let add_fdb = DataplaneOp::AddL3VxlanFdb {
+            vrf_id,
+            l3vxlan_ifindex: ifindex,
+            router_mac: mac,
+            next_hop: hop,
+        };
+        let add_route = DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix: value,
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: ifindex,
+            next_hop: hop,
+            router_mac: mac,
+        };
+        for op in [&add_neighbor, &add_fdb, &add_route] {
+            dp.apply(op).await.unwrap();
+        }
+        let single = check(&mut dp, &vrfs, &rows, "single path").await;
+        assert_eq!(single.routes[&(vrf_id, value)].next_hops, [hop]);
+        assert_eq!((single.neighbors.len(), single.l3vxlan_fdb.len()), (1, 1));
+        dp.apply(&DataplaneOp::AddRemoteIpRouteEcmp {
+            vrf_id,
+            prefix: value,
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: ifindex,
+            next_hops: vec![hop, second],
+            router_mac: mac,
+        })
+        .await
+        .unwrap();
+        let ecmp = check(&mut dp, &vrfs, &rows, "two paths").await;
+        assert_eq!(
+            ecmp.routes
+                .get(&(vrf_id, value))
+                .map(|row| row.next_hops.clone()),
+            Some(vec![hop, second]),
+            "{family} {ecmp:?} {}",
+            ip_line(&format!(
+                "{family} -d route show table {L3_TABLE_ID} {prefix}"
+            ))
+        );
+
+        ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+        l3_add_nexthops(ours, other);
+        for route in l3_similar_routes(ours, other) {
+            ip_line(&format!(
+                "{family} route add {prefix} proto bgp table {L3_TABLE_ID} {route}"
+            ));
+            let read = check(&mut dp, &vrfs, &rows, &route).await;
+            let ours = read.routes.get(&(vrf_id, value));
+            assert!(ours.is_none_or(|row| row.next_hops != [hop]), "{route}");
+            ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+        }
+        ip_line("nexthop flush");
+        ip_line(&format!(
+            "neigh replace {ours} lladdr de:ad:be:ef:00:01 dev l3vxlan-test nud permanent"
+        ));
+        shell(
+            "bridge",
+            &[
+                "fdb",
+                "replace",
+                &mac_str(mac),
+                "dev",
+                "l3vxlan-test",
+                "self",
+                "static",
+                "dst",
+                other,
+            ],
+        );
+        let foreign = check(&mut dp, &vrfs, &rows, "foreign resolution rows").await;
+        assert_eq!(
+            (foreign.foreign_neighbors.len(), foreign.foreign_fdb.len()),
+            (1, 1)
+        );
+        ip_line(&format!("neigh del {ours} dev l3vxlan-test"));
+        shell(
+            "bridge",
+            &["fdb", "del", &mac_str(mac), "dev", "l3vxlan-test", "self"],
+        );
+    }
+}
+
 /// LAN-283 L3: foreign rows that replace the owned route / neighbor /
 /// L3VXLAN-FDB triple under the same keys block repair, survive
 /// withdrawal, and survive the shutdown drain.

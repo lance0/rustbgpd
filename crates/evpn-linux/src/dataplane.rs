@@ -889,6 +889,17 @@ pub trait Dataplane: Send {
         vlan: Option<u16>,
     ) -> impl Future<Output = Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError>> + Send;
 
+    /// Ask the kernel for one row that
+    /// [`Self::dump_l3_adoption_candidates`] left out, and add it to `live`
+    /// if it exists. `vrf_id` is the VRF whose verified scope has the row's
+    /// table or device. `Ok(false)` means that the answer settles nothing.
+    fn lookup_l3_row(
+        &mut self,
+        vrf_id: rustbgpd_evpn::ip_vrf::IpVrfId,
+        row: crate::l3_adoption::L3RowKey,
+        live: &mut crate::l3_adoption::L3AdoptionDump,
+    ) -> impl Future<Output = Result<bool, DataplaneError>> + Send;
+
     /// Confirm one L3VXLAN Router-MAC FDB row with a keyed kernel lookup
     /// (`bridge fdb get <router_mac> dev <l3vxlan> self`).
     ///

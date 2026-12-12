@@ -129,7 +129,7 @@ pub use error::{DataplaneError, FailureClass, ProbeError};
 pub use in_memory::{InMemoryDataplane, InMemoryHandle};
 pub use l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    PriorTableRoute,
+    L3RowKey, PriorTableRoute,
 };
 pub use reconcile::{ReconcileActor, ReconcileActorConfig};
 pub use snapshot::{

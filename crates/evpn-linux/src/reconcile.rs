@@ -50,7 +50,7 @@ use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 mod l3_census;
-use l3_census::{ReceiptKey, ReceiptSource};
+use l3_census::{ReceiptKey, ReceiptSource, withdrawn_l3_rows};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -63,7 +63,7 @@ use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence};
 use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::build_bum_enforcement_status;
 use crate::error::{DataplaneError, FailureClass, ProbeError};
-use crate::l3_adoption::AdoptedL3VxlanFdbTarget;
+use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey};
 use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
     InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo, KernelSnapshot,
@@ -511,6 +511,29 @@ const MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS: usize = 1_000;
 /// Maximum wall time spent on keyed remote-FDB confirmation lookups in one
 /// normal reconcile pass so slow kernels cannot stall reconciliation.
 const MAX_REMOTE_FDB_CONFIRM_DURATION_PER_PASS: Duration = Duration::from_secs(1);
+
+/// What the keyed lookups of one pass have used of its limits.
+#[derive(Debug, Default)]
+struct LookupBudget {
+    lookups: usize,
+    spent: Duration,
+}
+
+impl LookupBudget {
+    fn exhausted(&self) -> bool {
+        self.lookups >= MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS
+            || self.spent >= MAX_REMOTE_FDB_CONFIRM_DURATION_PER_PASS
+    }
+
+    async fn spend<T>(&mut self, lookup: impl Future<Output = T>) -> T {
+        let started = Instant::now();
+        let answer = lookup.await;
+        self.lookups += 1;
+        self.spent += started.elapsed();
+        answer
+    }
+}
+
 /// Initial backoff after a real kernel/socket lookup error during remote-FDB
 /// confirmation (doubles up to [`REMOTE_FDB_CONFIRM_BACKOFF_MAX`]).
 const REMOTE_FDB_CONFIRM_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -1220,6 +1243,13 @@ struct ActorState {
     /// would spin the biased select branch and starve the
     /// periodic / retry / shutdown work that follows it.
     event_stream_open: bool,
+    /// Keyed lookups of the current pass, for L2 and L3 together.
+    lookup_budget: LookupBudget,
+    /// The last pass had no lookup left for some L3 rows.
+    l3_confirm_followup: Option<Instant>,
+    /// Complete reads in a row that left out an L3 row which no lookup can
+    /// settle. Indexed by [`ReceiptSource`].
+    l3_missed_reads: [BTreeMap<crate::l3_adoption::L3RowKey, u8>; 2],
     /// Follow-up timer for keyed remote-FDB confirmation (either cap/time
     /// continuation after `coalesce_window`, or exponential error backoff).
     confirm_remote_fdb_followup: Option<Instant>,
@@ -1291,6 +1321,9 @@ impl ActorState {
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
             event_stream_open: true,
+            lookup_budget: LookupBudget::default(),
+            l3_confirm_followup: None,
+            l3_missed_reads: [BTreeMap::new(), BTreeMap::new()],
             confirm_remote_fdb_followup: None,
             confirm_remote_fdb_backoff: None,
             confirm_remote_fdb_cursor: None,
@@ -1409,6 +1442,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .into_iter()
                 .chain(held_delete_due)
                 .chain(self.state.confirm_remote_fdb_followup)
+                .chain(self.state.l3_confirm_followup)
                 .min();
 
             tokio::select! {
@@ -1717,6 +1751,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// One reconcile pass: probe → dump → diff → apply → emit report.
     async fn reconcile_once(&mut self, from_periodic_tick: bool) {
         let pass_start_ms = self.state.now_ms();
+        self.state.lookup_budget = LookupBudget::default();
+        self.state.l3_confirm_followup = None;
         self.reconcile_pass(from_periodic_tick).await;
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
@@ -2732,7 +2768,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // Current config scopes discovery and new writes. Receipts extend
             // the census to departed devices and prior tables.
             let scope = self.state.l3_census.tables(&intent.ip_vrfs);
-            let l3_live = self
+            let mut l3_live = self
                 .state
                 .l3_census
                 .observe(&mut self.dataplane, &scope, ReceiptSource::Written)
@@ -2955,6 +2991,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             } else {
                 &l3_plan.ops
             };
+            if let Some(live) = &mut l3_live {
+                let rows = withdrawn_l3_rows(l3_ops_to_apply);
+                self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
+                    .await;
+            }
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
@@ -5474,8 +5515,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut unconfirmed: BTreeSet<FdbVlanKey> =
             sorted[..start].iter().map(|&(_, key)| key).collect();
         let mut missing_target_vnis: BTreeSet<EvpnInstanceId> = BTreeSet::new();
-        let started = Instant::now();
-        let mut lookups = 0usize;
         let mut stopped_early = false;
 
         for (idx, &sort_key @ (_, key @ (vni, vlan, mac))) in sorted.iter().enumerate().skip(start)
@@ -5485,9 +5524,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 unconfirmed.insert(key);
                 continue;
             }
-            if lookups >= MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS
-                || (lookups > 0 && started.elapsed() >= MAX_REMOTE_FDB_CONFIRM_DURATION_PER_PASS)
-            {
+            if self.state.lookup_budget.exhausted() {
                 for &(_, rem_key) in &sorted[idx..] {
                     unconfirmed.insert(rem_key);
                 }
@@ -5497,8 +5534,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 stopped_early = true;
                 break;
             }
-            lookups += 1;
-            match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
+            let lookup = self.dataplane.lookup_remote_fdb(vni, mac, vlan);
+            match self.state.lookup_budget.spend(lookup).await {
                 Ok(Some(entry)) => {
                     snapshot.insert_fdb(vni, entry);
                     self.state.confirm_remote_fdb_failed.remove(&key);
@@ -6148,7 +6185,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // replacement row (same rationale as the slice-2 snapshot
         // re-check). On dump failure, keep everything and retry next
         // pass — never reap off a stale view.
-        let Some(fresh) = self
+        let Some(mut fresh) = self
             .state
             .l3_census
             .observe(&mut self.dataplane, scope, ReceiptSource::Adopted)
@@ -6156,6 +6193,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         else {
             return;
         };
+        let state = &self.state;
+        let adopted = state
+            .adopted_l3_routes
+            .keys()
+            .map(|&key| L3RowKey::Route(key))
+            .chain(
+                state
+                    .adopted_l3_neighbors
+                    .keys()
+                    .map(|&key| L3RowKey::Neighbor(key)),
+            )
+            .chain(state.adopted_l3_fdb.keys().map(|&key| L3RowKey::Fdb(key)))
+            .map(|row| (row, None))
+            .collect();
+        self.confirm_skipped_l3(&mut fresh, ReceiptSource::Adopted, adopted)
+            .await;
         // Desired-exempt: never reap a key the current intent still
         // wants — its claim arrives once the VRF is ready and the
         // apply succeeds. Resolution keys are derived exactly as
@@ -7728,7 +7781,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // the whole L3 drain is skipped (fail closed — durable markers
             // let the next startup adopt it). With no scope at all the
             // drain is withheld, never run through a fallback identity.
-            let l3_drain_live = if l3_drain_plan.ops.is_empty() {
+            let mut l3_drain_live = if l3_drain_plan.ops.is_empty() {
                 None
             } else {
                 let scope = self.state.l3_census.tables(l3_ip_vrfs);
@@ -7737,6 +7790,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .observe(&mut self.dataplane, &scope, ReceiptSource::Written)
                     .await
             };
+            if let Some(live) = &mut l3_drain_live {
+                self.state.lookup_budget = LookupBudget::default();
+                let rows = withdrawn_l3_rows(&l3_drain_plan.ops)
+                    .into_iter()
+                    .map(|(row, _)| (row, None))
+                    .collect();
+                self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
+                    .await;
+            }
             let mut l3_drain_withheld = !l3_drain_plan.ops.is_empty() && l3_drain_live.is_none();
             if l3_drain_withheld {
                 tracing::warn!(
@@ -11373,6 +11435,7 @@ fn l3_neighbor_receipt_withdrawal(
             _ => L3Withdrawal::Inconclusive,
         },
         None if foreign => L3Withdrawal::Foreign,
+        None if live.unconfirmed.contains(&L3RowKey::Neighbor(key)) => L3Withdrawal::Inconclusive,
         None => L3Withdrawal::Absent,
     }
 }
@@ -11407,6 +11470,7 @@ fn l3_fdb_receipt_withdrawal(
             _ => L3Withdrawal::Foreign,
         },
         None if foreign => L3Withdrawal::Foreign,
+        None if live.unconfirmed.contains(&L3RowKey::Fdb(key)) => L3Withdrawal::Inconclusive,
         None => L3Withdrawal::Absent,
     }
 }
@@ -11491,6 +11555,12 @@ fn l3_route_withdrawal(
             }
         }
         None if foreign => L3Withdrawal::Foreign,
+        None if live
+            .unconfirmed
+            .contains(&L3RowKey::Route((table_id, key.1))) =>
+        {
+            L3Withdrawal::Inconclusive
+        }
         None => L3Withdrawal::Absent,
     }
 }
@@ -11520,6 +11590,12 @@ fn l3_prior_route_withdrawal(
         }
         Some(crate::l3_adoption::PriorTableRoute::Unusable) => L3Withdrawal::Inconclusive,
         Some(crate::l3_adoption::PriorTableRoute::Foreign) => L3Withdrawal::Foreign,
+        None if live
+            .unconfirmed
+            .contains(&L3RowKey::Route((table_id, prefix))) =>
+        {
+            L3Withdrawal::Inconclusive
+        }
         None => L3Withdrawal::Absent,
     }
 }

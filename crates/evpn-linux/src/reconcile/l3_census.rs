@@ -1,14 +1,19 @@
 //! Extra census inputs needed when physical receipts outlive their configuration.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rustbgpd_evpn::ip_vrf::{IpVrf, IpVrfTable};
 use rustbgpd_evpn::{EvpnIpPrefixValue, IpVrfId, MacAddress};
 
-use super::{ActorState, L3OpKey, insert_l3_scope};
+use super::{
+    ActorState, L3OpKey, MAX_MISSED_READS, REMOTE_FDB_CONFIRM_BACKOFF_INITIAL, ReconcileActor,
+    insert_l3_scope, l3_op_key,
+};
+use crate::dataplane::{Dataplane, DataplaneOp};
 use crate::group_state::{L3NhgKey, L3RouteKey};
+use crate::l3_adoption::{L3AdoptionDump, L3RowKey};
 use crate::l3_diff::{L3OwnedState, L3ResolutionReceipt};
 
 #[derive(Clone, Copy)]
@@ -161,6 +166,131 @@ impl L3OwnedState {
             &self.kernel_fdb,
             |r| (r.vrf_id, r.l3vxlan_ifindex),
         )
+    }
+}
+
+/// The row each withdrawal in `ops` removes, with the key of its retry.
+pub(super) fn withdrawn_l3_rows(ops: &[DataplaneOp]) -> Vec<(L3RowKey, Option<L3OpKey>)> {
+    ops.iter()
+        .filter_map(|op| {
+            let row = match *op {
+                DataplaneOp::RemoveRemoteIpRoute {
+                    table_id, prefix, ..
+                }
+                | DataplaneOp::RemoveRemoteIpRouteEcmp {
+                    table_id, prefix, ..
+                } => L3RowKey::Route((table_id, prefix)),
+                DataplaneOp::RemoveL3Neighbor {
+                    l3vxlan_ifindex,
+                    next_hop,
+                    ..
+                } => L3RowKey::Neighbor((l3vxlan_ifindex, next_hop)),
+                DataplaneOp::RemoveL3VxlanFdb {
+                    l3vxlan_ifindex,
+                    router_mac,
+                    ..
+                }
+                | DataplaneOp::RemoveL3FdbNhg {
+                    l3vxlan_ifindex,
+                    router_mac,
+                    ..
+                } => L3RowKey::Fdb((l3vxlan_ifindex, router_mac)),
+                _ => return None,
+            };
+            Some((row, l3_op_key(op)))
+        })
+        .collect()
+}
+
+impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
+    /// Look up each of `rows` that the full read `live` left out, before the
+    /// caller takes it for gone.
+    ///
+    /// A row that exists is added to `live`. One without a settled answer
+    /// goes to `live.unconfirmed`, so its record stays. If the kernel cannot
+    /// settle it at all, [`MAX_MISSED_READS`] reads in a row must miss it.
+    pub(super) async fn confirm_skipped_l3(
+        &mut self,
+        live: &mut L3AdoptionDump,
+        source: ReceiptSource,
+        rows: Vec<(L3RowKey, Option<L3OpKey>)>,
+    ) {
+        let now_ms = self.state.now_ms();
+        let before = std::mem::take(&mut self.state.l3_missed_reads[source as usize]);
+        let (mut table_owners, mut device_owners) = (BTreeMap::new(), BTreeMap::new());
+        for (&vrf_id, &(table, device)) in &live.verified_scopes {
+            table_owners.insert(table, vrf_id);
+            device_owners.insert(device, vrf_id);
+        }
+        let mut asked = BTreeSet::new();
+        let mut failures = 0;
+        for (row, retry) in rows {
+            let owner = match row {
+                L3RowKey::Route((table, _)) => table_owners.get(&table),
+                L3RowKey::Neighbor((device, _)) | L3RowKey::Fdb((device, _)) => {
+                    device_owners.get(&device)
+                }
+            };
+            let skipped = match (owner, row) {
+                (Some(&vrf_id), _) => !live.saw(vrf_id, row),
+                // A table without a VRF device, which no lookup reaches.
+                (None, L3RowKey::Route(key)) => {
+                    live.verified_prior_tables.contains_key(&key.0)
+                        && !live.prior_table_routes.contains_key(&key)
+                }
+                (None, _) => false,
+            };
+            if !skipped || !asked.insert(row) {
+                continue;
+            }
+            self.state.progress.checkpoint();
+            let mut missed = before.get(&row).copied().unwrap_or(0);
+            let waiting = retry
+                .and_then(|key| self.state.l3_retry.next_due_for(key))
+                .is_some_and(|due| due > now_ms);
+            if waiting {
+                // Its last lookup settled nothing.
+            } else if self.state.lookup_budget.exhausted() {
+                let delay = if failures == 0 {
+                    self.config.coalesce_window
+                } else {
+                    REMOTE_FDB_CONFIRM_BACKOFF_INITIAL
+                };
+                self.state.l3_confirm_followup = Some(tokio::time::Instant::now() + delay);
+            } else {
+                let answer = if let Some(&vrf_id) = owner {
+                    let lookup = self.dataplane.lookup_l3_row(vrf_id, row, live);
+                    self.state.lookup_budget.spend(lookup).await
+                } else {
+                    Ok(false)
+                };
+                match answer {
+                    Ok(true) => continue,
+                    // Every retry gets the same answer, so the read has to
+                    // decide.
+                    Err(error) if error.is_unsupported_read() => continue,
+                    Ok(false) if missed + 1 >= MAX_MISSED_READS => continue,
+                    Ok(false) => missed += 1,
+                    Err(error) => {
+                        failures += 1;
+                        if failures == 1 {
+                            tracing::warn!(
+                                %error,
+                                ?row,
+                                "L3 row lookup failed; keeping the records until one succeeds"
+                            );
+                        }
+                    }
+                }
+                if let Some(key) = retry {
+                    let _ = self.state.l3_retry.record_failure(key, now_ms);
+                }
+            }
+            if missed > 0 {
+                self.state.l3_missed_reads[source as usize].insert(row, missed);
+            }
+            live.unconfirmed.insert(row);
+        }
     }
 }
 

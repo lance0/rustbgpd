@@ -241,6 +241,46 @@ pub(crate) async fn dump_routes(
     Ok(out)
 }
 
+/// Ask for one route that [`dump_routes`] left out; see [`find_route`].
+pub(super) async fn lookup_route(
+    request: &mut FdbRequest,
+    unreachable_means_gone: &mut [Option<bool>; 2],
+    vrf_ifindex: u32,
+    l3vxlan_ifindex: u32,
+    table_id: u32,
+    prefix: EvpnIpPrefixValue,
+) -> RoutePresence {
+    let answer = find_route(
+        request,
+        unreachable_means_gone,
+        vrf_ifindex,
+        table_id,
+        prefix,
+    );
+    match answer.await {
+        // A route the read filters out is no reason to keep this one.
+        // But it can have a better metric and hide a route that counts.
+        Ok(RouteAnswer::Route(route)) => {
+            match classify_message(&route, prefix, Some(l3vxlan_ifindex)) {
+                Classification::Keep(_) => RoutePresence::Present,
+                Classification::Drop(_) => RoutePresence::Unproven,
+            }
+        }
+        Ok(RouteAnswer::Gone) => RoutePresence::Gone,
+        Ok(RouteAnswer::Unproven) | Err(_) => RoutePresence::Unproven,
+    }
+}
+
+/// What [`find_route`] learned about one prefix.
+pub(super) enum RouteAnswer {
+    /// The table's best route for exactly this prefix.
+    Route(RouteMessage),
+    /// The table has only a less specific route, or none.
+    Gone,
+    /// Another table answered, or a more specific route hides the prefix.
+    Unproven,
+}
+
 /// Ask which route of the VRF covers `prefix`, after a read left it out.
 ///
 /// The request names the VRF device and asks for the matching table entry.
@@ -253,21 +293,20 @@ pub(crate) async fn dump_routes(
 /// All requests of one call share one deadline. `unreachable_means_gone`
 /// keeps the answer of [`l3mdev_rule_comes_first`] for IPv4 and IPv6; the
 /// caller clears it before each read.
-pub(super) async fn lookup_route(
+pub(super) async fn find_route(
     request: &mut FdbRequest,
     unreachable_means_gone: &mut [Option<bool>; 2],
     vrf_ifindex: u32,
-    l3vxlan_ifindex: u32,
     table_id: u32,
     prefix: EvpnIpPrefixValue,
-) -> RoutePresence {
+) -> Result<RouteAnswer, DataplaneError> {
     let deadline = Instant::now() + ROUTE_LOOKUP_TIMEOUT;
     let (first, last, len) = address_range(prefix);
     for address in [first, last] {
         let Ok(message) = RouteMessageBuilder::<IpAddr>::new()
             .destination_prefix(address, if address.is_ipv4() { 32 } else { 128 })
         else {
-            return RoutePresence::Unproven;
+            return Ok(RouteAnswer::Unproven);
         };
         let mut message = message.output_interface(vrf_ifindex).build();
         message.header.flags = RouteFlags::FibMatch;
@@ -275,38 +314,28 @@ pub(super) async fn lookup_route(
             // Without it, IPv4 replies always name the main table.
             message.header.flags |= RouteFlags::LookupTable;
         }
-        let route = match request.lookup_route(message, deadline).await {
-            Ok(Some(route)) => route,
-            Ok(None) => {
-                let known = &mut unreachable_means_gone[usize::from(address.is_ipv6())];
-                if known.is_none() {
-                    *known =
-                        Some(l3mdev_rule_comes_first(request, address.is_ipv6(), deadline).await);
-                }
-                return if *known == Some(true) {
-                    RoutePresence::Gone
-                } else {
-                    RoutePresence::Unproven
-                };
+        let Some(route) = request.lookup_route(message, deadline).await? else {
+            let known = &mut unreachable_means_gone[usize::from(address.is_ipv6())];
+            if known.is_none() {
+                *known = Some(l3mdev_rule_comes_first(request, address.is_ipv6(), deadline).await);
             }
-            Err(_) => return RoutePresence::Unproven,
+            return Ok(if *known == Some(true) {
+                RouteAnswer::Gone
+            } else {
+                RouteAnswer::Unproven
+            });
         };
         if extract_table_id(&route) != table_id {
-            return RoutePresence::Unproven;
+            return Ok(RouteAnswer::Unproven);
         }
         if extract_prefix(&route) == Some(prefix) {
-            // A route the read filters out is no reason to keep this one.
-            // But it can have a better metric and hide a route that counts.
-            return match classify_message(&route, prefix, Some(l3vxlan_ifindex)) {
-                Classification::Keep(_) => RoutePresence::Present,
-                Classification::Drop(_) => RoutePresence::Unproven,
-            };
+            return Ok(RouteAnswer::Route(route));
         }
         if route.header.destination_prefix_length < len {
-            return RoutePresence::Gone;
+            return Ok(RouteAnswer::Gone);
         }
     }
-    RoutePresence::Unproven
+    Ok(RouteAnswer::Unproven)
 }
 
 /// Whether `ENETUNREACH` proves that the VRF's own table has no route.

@@ -57,13 +57,14 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    PriorTableRoute,
+    L3RowKey, PriorTableRoute,
 };
 
 use super::ip_vrf;
 use super::request::{DUMP_TIMEOUT, FdbRequest, neighbour_dump};
 use super::routes::{
-    IpVrfRoutingResolution, extract_output_ifindex, extract_prefix, extract_table_id,
+    IpVrfRoutingResolution, RouteAnswer, extract_output_ifindex, extract_prefix, extract_table_id,
+    find_route,
 };
 
 /// `NUD_PERMANENT` — non-aging neighbor entry. Mirrors the private
@@ -425,13 +426,7 @@ pub(crate) async fn lookup_l3_vxlan_fdb(
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
 ) -> Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError> {
-    let mut msg = NeighbourMessage::default();
-    msg.header.family = AddressFamily::Bridge;
-    msg.header.ifindex = l3vxlan_ifindex;
-    msg.header.flags = NeighbourFlags::Own;
-    msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
-        router_mac.octets().to_vec(),
-    ));
+    let msg = l3_vxlan_fdb_lookup(l3vxlan_ifindex, router_mac);
     let Some(row) = request.lookup_neighbour("L3VXLAN FDB", msg).await? else {
         return Ok(crate::dataplane::L3VxlanFdbLookup::Absent);
     };
@@ -441,6 +436,75 @@ pub(crate) async fn lookup_l3_vxlan_fdb(
     } else {
         Ok(crate::dataplane::L3VxlanFdbLookup::Foreign)
     }
+}
+
+/// Ask the kernel for one row that a full read left out. A row it finds is
+/// added to `live` as the read would have added it.
+///
+/// `Ok(false)`: the kernel's answer settles nothing. Another route hides
+/// this one, or no VRF device reaches its table.
+pub(crate) async fn lookup_l3_row(
+    request: &mut FdbRequest,
+    unreachable_means_gone: &mut [Option<bool>; 2],
+    vrf_id: IpVrfId,
+    row: L3RowKey,
+    live: &mut L3AdoptionDump,
+) -> Result<bool, DataplaneError> {
+    let mut msg = NeighbourMessage::default();
+    match row {
+        L3RowKey::Route((table_id, prefix)) => {
+            let Some(&vrf_ifindex) = live.vrf_ifindexes.get(&table_id) else {
+                return Ok(false);
+            };
+            let answer = find_route(
+                request,
+                unreachable_means_gone,
+                vrf_ifindex,
+                table_id,
+                prefix,
+            )
+            .await?;
+            return Ok(match answer {
+                // Ours can stand behind another program's route with a
+                // better metric.
+                RouteAnswer::Route(route) => {
+                    has_route_marker(&route) && {
+                        ingest_route(&route, &HashMap::from([(table_id, vrf_id)]), live);
+                        true
+                    }
+                }
+                RouteAnswer::Gone => true,
+                RouteAnswer::Unproven => false,
+            });
+        }
+        L3RowKey::Neighbor((ifindex, next_hop)) => {
+            msg.header.ifindex = ifindex;
+            let (family, address) = match next_hop {
+                IpAddr::V4(v4) => (AddressFamily::Inet, NeighbourAddress::Inet(v4)),
+                IpAddr::V6(v6) => (AddressFamily::Inet6, NeighbourAddress::Inet6(v6)),
+            };
+            msg.header.family = family;
+            msg.attributes
+                .push(NeighbourAttribute::Destination(address));
+        }
+        L3RowKey::Fdb((ifindex, router_mac)) => msg = l3_vxlan_fdb_lookup(ifindex, router_mac),
+    }
+    let (family, ifindex) = (msg.header.family, msg.header.ifindex);
+    if let Some(found) = request.lookup_neighbour("L3 row", msg).await? {
+        ingest_neighbor(&found, family, &HashMap::from([(ifindex, vrf_id)]), live);
+    }
+    Ok(true)
+}
+
+fn l3_vxlan_fdb_lookup(l3vxlan_ifindex: u32, router_mac: MacAddress) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = AddressFamily::Bridge;
+    msg.header.ifindex = l3vxlan_ifindex;
+    msg.header.flags = NeighbourFlags::Own;
+    msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
+        router_mac.octets().to_vec(),
+    ));
+    msg
 }
 
 /// Walk all three kernel surfaces and collect marker-matching rows.
@@ -501,6 +565,9 @@ pub(crate) async fn dump_l3_adoption_candidates(
         let scope = observations.snapshot_for(&vrf.vrf_device, &vrf.l3vxlan_device);
         if let Some(identity) = crate::l3_adoption::cleanup_scope(vrf, &scope) {
             out.verified_scopes.insert(vrf.id, identity);
+            if let Some(device) = scope.vrf {
+                out.vrf_ifindexes.insert(device.table_id, device.ifindex);
+            }
         }
     }
     // Same-VRF table migration: a prior table is read only when no

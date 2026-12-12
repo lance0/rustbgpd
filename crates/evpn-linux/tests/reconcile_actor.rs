@@ -13261,3 +13261,6 @@ mod nhg_lost_reply;
 
 #[path = "reconcile_actor/skipped_routes.rs"]
 mod skipped_routes;
+
+#[path = "reconcile_actor/skipped_rows.rs"]
+mod skipped_rows;

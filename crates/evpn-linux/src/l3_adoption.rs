@@ -98,6 +98,17 @@ pub enum PriorTableRoute {
     Foreign,
 }
 
+/// The key of one L3 row of any of the three kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum L3RowKey {
+    /// `(table_id, prefix)`.
+    Route((u32, EvpnIpPrefixValue)),
+    /// `(l3vxlan_ifindex, next_hop)`.
+    Neighbor((u32, IpAddr)),
+    /// `(l3vxlan_ifindex, router_mac)`.
+    Fdb((u32, MacAddress)),
+}
+
 /// Marker-matching kernel L3 state surfaced by one
 /// [`crate::Dataplane::dump_l3_adoption_candidates`] call.
 ///
@@ -166,6 +177,11 @@ pub struct L3AdoptionDump {
     /// L3VXLANs run `nolearning`, so every row was programmed by
     /// someone).
     pub foreign_fdb: BTreeSet<(u32, MacAddress)>,
+    /// `table_id` → ifindex of the VRF device, for each verified scope.
+    pub vrf_ifindexes: BTreeMap<u32, u32>,
+    /// Rows that this read left out and whose state the kernel has not
+    /// confirmed. Their absence proves nothing.
+    pub unconfirmed: BTreeSet<L3RowKey>,
 }
 
 impl L3AdoptionDump {
@@ -175,6 +191,24 @@ impl L3AdoptionDump {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty() && self.neighbors.is_empty() && self.l3vxlan_fdb.is_empty()
+    }
+
+    /// Whether this read has a row of `vrf_id` at `row`, ours or foreign.
+    pub(crate) fn saw(&self, vrf_id: IpVrfId, row: L3RowKey) -> bool {
+        match row {
+            L3RowKey::Route((_, prefix)) => {
+                let key = (vrf_id, prefix);
+                self.routes.contains_key(&key)
+                    || self.unusable_routes.contains(&key)
+                    || self.foreign_routes.contains(&key)
+            }
+            L3RowKey::Neighbor(key) => {
+                self.neighbors.contains_key(&key) || self.foreign_neighbors.contains(&key)
+            }
+            L3RowKey::Fdb(key) => {
+                self.l3vxlan_fdb.contains_key(&key) || self.foreign_fdb.contains(&key)
+            }
+        }
     }
 
     /// True only when this census's complete link inventory proves no
