@@ -2412,7 +2412,7 @@
           "minimum": 0
         },
         "max_prefixes_out_ipv4_unicast": {
-          "description": "Maximum distinct IPv4-unicast prefixes advertised TO this peer\n(ADR-0113). Excess net-new prefixes are withheld while the session\nstays established; nothing already advertised is withdrawn. Unset =\nunlimited.",
+          "description": "Maximum distinct IPv4-unicast prefixes advertised TO this peer\n(ADR-0113). Excess prefixes are withheld without resetting the\nsession. During recovery without a record of sent routes, a\nblocked replacement withdraws the old route. Unset = unlimited.",
           "type": [
             "integer",
             "null"
