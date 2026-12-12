@@ -5073,9 +5073,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // `reserve()` warnings for IDs we already reserved here)
         // AND defer the actual delete by up to another
         // `periodic_dump` interval. The retention set is built
-        // from the current snapshot; any FDB row drift's step (3)
-        // removed earlier this pass is still listed there (the
-        // snapshot was taken before our removes), so the orphan
+        // from the current snapshot, which still lists the FDB rows
+        // that step (3) collected (`remove_leftover_fdb` removes
+        // them later in this pass), so the orphan
         // NHID may retain this pass and clean up cleanly on the
         // next drift cycle when the snapshot is fresh.
         //
