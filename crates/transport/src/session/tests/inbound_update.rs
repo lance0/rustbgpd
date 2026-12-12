@@ -428,10 +428,23 @@ async fn configured_route_server_attribute_discards_normalize_before_rib_and_cou
     );
 }
 
+fn explain_chain(source: &str) -> PolicyChain {
+    let file = rustbgpd_policy::rpol::RpolFile::parse(source).unwrap();
+    let mut store = rustbgpd_policy::sets::SetStore::new();
+    let compiled = file.compile_policy("inbound", &[], &mut store).unwrap();
+    PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+        "inbound".to_owned(),
+        Arc::new(compiled),
+    )])
+}
+
+const SCRUB: &str = "policy inbound { term scrub { remove community *; accept } }";
+
 #[tokio::test]
 async fn import_explain_shares_one_context_per_update() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
     session.import_explain_enabled = true;
+    session.install_import_policy(Some(explain_chain(SCRUB)));
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
     let entries: Vec<_> = (0..64)
         .map(|n| Ipv4NlriEntry {
@@ -465,8 +478,12 @@ async fn import_explain_shares_one_context_per_update() {
         .collect::<Vec<_>>();
     assert_eq!(decisions.len(), 64);
     let mut buffers = HashMap::new();
+    let mut removals = HashMap::new();
     for d in &decisions {
         let communities = &d.policy_context.communities;
+        let removed = &d.modifications.communities_remove;
+        assert_eq!(removed, communities);
+        removals.insert(removed.as_ptr(), removed.capacity() * size_of::<u32>());
         assert_eq!(communities.len(), 1000);
         buffers.insert(
             communities.as_ptr(),
@@ -478,12 +495,126 @@ async fn import_explain_shares_one_context_per_update() {
         buffers.values().sum::<usize>(),
         buffers.len()
     );
+    eprintln!(
+        "retained removal capacity: {} bytes in {} buffers",
+        removals.values().sum::<usize>(),
+        removals.len()
+    );
+    assert_eq!(removals.len(), 1);
     assert_eq!(buffers.len(), 1);
     assert!(
         decisions
             .iter()
             .all(|d| Arc::ptr_eq(&d.policy_context, &decisions[0].policy_context))
     );
+}
+
+#[tokio::test]
+async fn import_explain_shares_mp_context_and_removals() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.import_explain_enabled = true;
+    session.install_import_policy(Some(explain_chain(SCRUB)));
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+    install_test_negotiated_session(&mut session, negotiated);
+    let attrs = [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::Communities(vec![65002 << 16]),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            next_hop: "2001:db8::1".parse().unwrap(),
+            link_local_next_hop: None,
+            announced: ["2001:db8:1::", "2001:db8:2::"]
+                .map(|ip| NlriEntry {
+                    path_id: 0,
+                    prefix: Prefix::V6(Ipv6Prefix::new(ip.parse().unwrap(), 64)),
+                })
+                .into(),
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        })),
+    ];
+    session
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &attrs,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    let decisions = session
+        .import_decision_cache
+        .decisions()
+        .collect::<Vec<_>>();
+    let [first, second] = decisions.as_slice() else {
+        panic!("expected two MP decisions")
+    };
+    assert!(Arc::ptr_eq(&first.policy_context, &second.policy_context));
+    assert_eq!(first.modifications.communities_remove, [65002 << 16]);
+    assert!(Arc::ptr_eq(&first.modifications, &second.modifications));
+}
+
+#[tokio::test]
+async fn import_explain_alternating_prefixes_keep_their_own_modifications() {
+    use super::import_decision_cache::{ImportDecisionKey, LookupResult};
+
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.import_explain_enabled = true;
+    session.install_import_policy(Some(explain_chain(
+        "prefix-set odd { 10.1.1.0/24, 10.1.3.0/24 }
+         policy inbound {
+             term selected { if route.prefix in odd { set local-pref 200; accept } }
+             term rest { set local-pref 300; accept }
+         }",
+    )));
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let entries = [1, 2, 3, 4].map(|n| Ipv4NlriEntry {
+        path_id: 0,
+        prefix: Ipv4Prefix::new(Ipv4Addr::new(10, 1, n, 0), 24),
+    });
+    let attrs = [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ];
+    session
+        .process_update(UpdateMessage::build(
+            &entries,
+            &[],
+            &attrs,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    for (entry, expected) in entries.iter().zip([200, 300, 200, 300]) {
+        let key = ImportDecisionKey {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            prefix: Prefix::V4(entry.prefix),
+            path_id: 0,
+        };
+        let LookupResult::Hit(decision) = session
+            .import_decision_cache
+            .lookup(&key, session.import_policy_generation)
+        else {
+            panic!("missing decision for {key:?}");
+        };
+        assert_eq!(decision.modifications.set_local_pref, Some(expected));
+    }
 }
 
 #[tokio::test]

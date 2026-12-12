@@ -4378,14 +4378,33 @@ is one number applied to every session. "Enable it, but not on the hot
 full-table peers" is not a posture this knob offers — it is the whole
 daemon, or nothing.
 
-**Sizing the choice.** `cache_size` limits decisions, not bytes. For each
-session, budget for the LRU index and one decision per retained key, plus
-one copy of the communities and AS path per UPDATE with at least one live
-decision. Next hops and policy modifications are per decision. With 64
-prefixes in one UPDATE, 1,000 standard communities take 4,000 bytes of
-payload once. With one prefix per UPDATE, the same communities can take
-256,000 bytes across those 64 entries. Separate UPDATEs do not share a
-snapshot, even when their attributes match.
+**Sizing the choice.** `cache_size` limits decisions, not bytes. At the
+default 4,096 entries, the [allocation probe](../../crates/transport/tools/rejected_route_store_allocation.rs)
+measured 1,515,792 bytes per session (about 370 B per entry, including
+the LRU index) on 64-bit Linux. It used one IPv4 prefix per UPDATE, four
+ASNs, four standard communities and no policy edits. These are live heap
+bytes requested, not process RSS or an upper bound.
+
+Decisions from one UPDATE share its communities and AS path. Consecutive
+decisions with identical policy edits also share those edits. For example,
+64 /24s and 1,000 standard communities in one **Extended Message** retain
+4,000 bytes of community values once. If policy removes all 1,000 values,
+the shared removal list adds another 4,000 bytes. Alternating policy
+results can retain separate lists for every prefix.
+
+With **one prefix per UPDATE**, even identical attributes occupy separate
+snapshots. At 4,096 live entries, near-full messages can cost the following
+**per session** for standard community values alone:
+
+| UPDATE size | Communities per UPDATE | Retained values |
+|---|---:|---:|
+| 4,096 bytes | 1,010 | 16.5 MB |
+| 65,535 bytes | 16,370 | 268 MB |
+
+rustbgpd advertises Extended Message support and accepts the larger size
+from any established peer, even if that peer did not advertise it. Budget
+separately for the index, decisions, AS paths and policy edits. A removal
+list for every community can roughly double the figures in the table.
 
 Each session also remembers every key the cap evicts, so an evicted prefix
 answers `evicted` rather than `not_seen`. That memory grows only after

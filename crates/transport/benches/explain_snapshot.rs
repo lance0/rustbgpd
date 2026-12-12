@@ -68,7 +68,7 @@ fn decision(context: &Arc<CachedPolicyContext>, matched_policy: &Arc<str>) -> Ca
         aspa: AspaValidation::Unknown,
         policy_context: Arc::clone(context),
         next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-        modifications: modifications(),
+        modifications: Arc::new(modifications()),
         evaluated_at: SystemTime::now(),
         policy_generation: 1,
     }

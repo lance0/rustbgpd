@@ -1,4 +1,6 @@
-use super::import_decision_cache::{CachedDecision, CachedPolicyContext, ImportDecisionKey};
+use super::import_decision_cache::{
+    CachedDecision, CachedPolicyContext, EMPTY_MODIFICATIONS, ImportDecisionKey,
+};
 use super::rejected_routes::{RejectedRouteEntry, policy_reject_detail};
 use super::validation_retention::{
     RetainedKey, RetainedReach, ValidationRetention, reject_depends_on_validation,
@@ -3343,6 +3345,21 @@ impl PeerSession {
             PolicyAttrSummary::from_route_attrs(&route_attrs, self.import_needs_as_path_string);
         let cached_policy_context =
             explain_enabled.then(|| Arc::new(policy_summary.to_cached_context()));
+        // A scrub can remove every received community. Keep just the last
+        // result across body and MP decisions, never across UPDATEs.
+        let mut previous: Option<Arc<RouteModifications>> = None;
+        let mut cached_modifications = |mods: &RouteModifications| {
+            if mods.is_empty() {
+                previous = None;
+                return Arc::clone(&EMPTY_MODIFICATIONS);
+            }
+            if let Some(last) = &previous
+                && last.same_as(mods)
+            {
+                return Arc::clone(last);
+            }
+            Arc::clone(previous.insert(Arc::new(mods.clone())))
+        };
         let PolicyAttrSummary {
             extended_communities: update_ecs,
             communities: update_communities,
@@ -3432,10 +3449,8 @@ impl PeerSession {
         // here and drain into `self.import_decision_cache` (a `&mut`
         // borrow) after the `.collect()` completes.
         //
-        // `explain_enabled` gates the whole snapshot: when explain is
-        // disabled this stays a single boolean check per NLRI and the
-        // per-route context / modification clone never happens
-        // (ADR-0073 write-path cost control).
+        // A disabled cache skips both the UPDATE snapshot and the
+        // per-decision modification lookup.
         let mut import_decisions: Vec<(ImportDecisionKey, CachedDecision)> = Vec::new();
         // LAN-472: policy denies retained for the looking-glass reject
         // surface, accumulated here (body-NLRI closure borrows `self`
@@ -3516,14 +3531,7 @@ impl PeerSession {
                         &mut import_policy_routes_permitted,
                         &mut import_policy_routes_denied,
                     );
-                    // ADR-0073: record the decision before the
-                    // permit gate so denies — the load-bearing
-                    // explain case — are captured too. Gated on
-                    // `explain_enabled` so a disabled deployment
-                    // never pays the context / modification clone.
-                    // `modifications` is cloned here because the
-                    // permit path consumes it via
-                    // `apply_modifications` just below.
+                    // Record before the permit gate so explain includes denies.
                     if let Some(policy_context) = cached_policy_context.as_ref() {
                         import_decisions.push((
                             ImportDecisionKey {
@@ -3539,7 +3547,7 @@ impl PeerSession {
                                 aspa: body_aspa_state,
                                 policy_context: Arc::clone(policy_context),
                                 next_hop: Some(body_next_hop),
-                                modifications: result.modifications.clone(),
+                                modifications: cached_modifications(&result.modifications),
                                 evaluated_at: SystemTime::now(),
                                 policy_generation: self.import_policy_generation,
                             },
@@ -4169,12 +4177,8 @@ impl PeerSession {
                             &mut import_policy_routes_permitted,
                             &mut import_policy_routes_denied,
                         );
-                        // ADR-0073 (IPv6 / MP_REACH unicast): record the
-                        // decision before the permit gate, gated on
-                        // explain_enabled so the clone is skipped when
-                        // disabled. Keyed by the MP family (afi from
-                        // mp.afi, safi == Unicast here — FlowSpec / EVPN
-                        // `continue` above and never reach this loop).
+                        // MP unicast shares the UPDATE snapshot with the
+                        // body but records its own family and next hop.
                         if let Some(policy_context) = cached_policy_context.as_ref() {
                             self.import_decision_cache.insert(
                                 ImportDecisionKey {
@@ -4190,7 +4194,7 @@ impl PeerSession {
                                     aspa: mp_aspa_state,
                                     policy_context: Arc::clone(policy_context),
                                     next_hop: Some(mp.next_hop),
-                                    modifications: result.modifications.clone(),
+                                    modifications: cached_modifications(&result.modifications),
                                     evaluated_at: SystemTime::now(),
                                     policy_generation: self.import_policy_generation,
                                 },

@@ -144,6 +144,10 @@ pub struct CachedPolicyContext {
     pub med: Option<u32>,
 }
 
+/// Shared by unmodified decisions and tombstones, across all sessions.
+pub(super) static EMPTY_MODIFICATIONS: std::sync::LazyLock<Arc<RouteModifications>> =
+    std::sync::LazyLock::new(Arc::default);
+
 /// A single cached decision. Carries everything required to render an
 /// `ExplainImportPolicyResponse` without consulting any other subsystem.
 #[derive(Debug, Clone)]
@@ -170,7 +174,8 @@ pub struct CachedDecision {
     /// for both permit and deny entries — for a deny they describe what
     /// *would* have happened if the chain had reached its inline-deny
     /// terminator (typically empty on a hard deny).
-    pub modifications: RouteModifications,
+    /// Consecutive equal results in one UPDATE share the same allocation.
+    pub modifications: Arc<RouteModifications>,
     /// Wall-clock time of the evaluation. The cache itself doesn't read
     /// this; it's solely for the explain response.
     pub evaluated_at: SystemTime,
@@ -498,7 +503,7 @@ impl ImportDecisionCache {
                 std::sync::LazyLock::new(Arc::default);
             decision.outcome = CachedOutcome::Withdrawn;
             decision.policy_context = Arc::clone(&EMPTY);
-            decision.modifications = RouteModifications::default();
+            decision.modifications = Arc::clone(&EMPTY_MODIFICATIONS);
         }
     }
 
@@ -648,7 +653,7 @@ mod tests {
             aspa: AspaValidation::Unknown,
             policy_context: Arc::default(),
             next_hop: None,
-            modifications: RouteModifications::default(),
+            modifications: Arc::clone(&EMPTY_MODIFICATIONS),
             evaluated_at: SystemTime::UNIX_EPOCH,
             policy_generation: generation,
         }
@@ -662,7 +667,7 @@ mod tests {
             aspa: AspaValidation::Unknown,
             policy_context: Arc::default(),
             next_hop: None,
-            modifications: RouteModifications::default(),
+            modifications: Arc::clone(&EMPTY_MODIFICATIONS),
             evaluated_at: SystemTime::UNIX_EPOCH,
             policy_generation: generation,
         }
@@ -739,10 +744,11 @@ mod tests {
             ..CachedPolicyContext::default()
         });
         let live = Arc::downgrade(&decision.policy_context);
-        decision.modifications = RouteModifications {
+        decision.modifications = Arc::new(RouteModifications {
             set_local_pref: Some(150),
             ..RouteModifications::default()
-        };
+        });
+        let modifications = Arc::downgrade(&decision.modifications);
         cache.insert(key(3, 0), decision);
         cache.mark_withdrawn(&key(3, 0));
         match cache.lookup(&key(3, 0), 0) {
@@ -754,10 +760,8 @@ mod tests {
                     "policy context dropped on withdraw"
                 );
                 assert!(live.upgrade().is_none());
-                assert!(
-                    d.modifications.set_local_pref.is_none(),
-                    "modifications dropped on withdraw"
-                );
+                assert!(modifications.upgrade().is_none());
+                assert!(Arc::ptr_eq(&d.modifications, &EMPTY_MODIFICATIONS));
                 // The lightweight fields survive for the explain answer.
                 assert_eq!(d.matched_policy.as_deref(), Some("test-permit"));
             }

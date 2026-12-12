@@ -32,7 +32,7 @@ async fn explain_command_rejects_oversized_all_path_answer() {
         aspa: rustbgpd_wire::AspaValidation::Unknown,
         policy_context: Arc::default(),
         next_hop: None,
-        modifications: RouteModifications::default(),
+        modifications: Arc::default(),
         evaluated_at: std::time::SystemTime::UNIX_EPOCH,
         policy_generation: 0,
     };

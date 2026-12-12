@@ -3002,10 +3002,13 @@ pub struct PolicyExplainConfig {
     /// this toward their expected retained-prefix count for the peer
     /// and own the memory cost.
     ///
-    /// This limits decisions, not bytes. Budget for the growing index,
-    /// one decision per retained key, one shared community and AS-path
-    /// snapshot per UPDATE with live decisions, and evicted-key memory
-    /// after eviction. Values above 2,097,152 are rejected;
+    /// This limits decisions, not bytes. One UPDATE shares a community
+    /// and AS-path snapshot and consecutive identical policy edits. At
+    /// 4,096 entries with one prefix per UPDATE, four ASNs, four communities
+    /// and no edits measured about 370 B per entry including the index.
+    /// Community values alone can reach about 16.5 MB per session with
+    /// 4,096-byte messages or 268 MB with Extended Messages. Budget separately
+    /// for policy edits and evicted keys. Values above 2,097,152 are rejected;
     /// zero is clamped to one by the session cache.
     #[serde(default = "default_explain_cache_size")]
     #[schemars(range(min = 0, max = 2_097_152))]

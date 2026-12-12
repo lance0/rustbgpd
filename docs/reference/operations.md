@@ -4666,9 +4666,13 @@ there is no per-peer or per-group override.
 - `cache_size` (default `4096`) — capacity **per session**, a fabric /
   partial-table size. For reliable full-table explain, raise it toward
   the peer's expected retained-prefix count and budget the memory: the
-  number applies to every session. Count one decision per retained key,
-  plus one shared community and AS-path snapshot per UPDATE still represented
-  by a live decision. Eviction memory is about 19 B per evicted key (27–34 B with a nonzero
+  number applies to every session. The default cache measured about 370 B
+  per entry including the index with four ASNs, four communities, one prefix
+  per UPDATE and no policy edits. At the same capacity, community values
+  alone can reach about 16.5 MB per session with 4,096-byte messages or
+  268 MB with Extended Messages. One UPDATE shares a community and AS-path
+  snapshot; only consecutive identical edits share a modification list.
+  Eviction memory is about 19 B per evicted key (27–34 B with a nonzero
   Add-Path identifier), capped at 2,097,152 keys per session (about 38 MB,
   or up to about 72 MB for nonzero Add-Path identifiers). The index grows
   with entries. `cache_size` limits decisions, not bytes. It is capped
