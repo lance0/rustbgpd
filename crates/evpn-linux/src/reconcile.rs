@@ -1024,9 +1024,12 @@ struct ActorState {
     /// kernel row occupies the exact key (route / neighbor / L3VXLAN
     /// FDB). Same warn-once discipline as `warned_foreign_fdb`.
     warned_foreign_l3: BTreeSet<L3OpKey>,
-    /// Per VRF, the error of the last repair of a lost row, if it failed. The
-    /// same error again is not logged.
-    l3_repair_errors: BTreeMap<IpVrfId, String>,
+    /// Errors already logged for repairs of lost rows. Cleared once no row is
+    /// lost.
+    l3_repair_errors: BTreeSet<(IpVrfId, String)>,
+    /// When each lost neighbor was last tried. One pass looks up only some, so
+    /// the most recent ones go last.
+    l3_neighbors_tried: BTreeMap<L3RowKey, u64>,
     /// L3VXLAN Router-MAC FDB keys that already logged a drift-repair warning
     /// and must stay at `debug!` until one full census observes the expected
     /// kernel row intact.
@@ -1312,7 +1315,8 @@ impl ActorState {
             warned_ipv6_fallback: BTreeSet::new(),
             warned_foreign_fdb: BTreeSet::new(),
             warned_foreign_l3: BTreeSet::new(),
-            l3_repair_errors: BTreeMap::new(),
+            l3_repair_errors: BTreeSet::new(),
+            l3_neighbors_tried: BTreeMap::new(),
             warned_l3_fdb_drift: BTreeSet::new(),
             foreign_nhids: BTreeSet::new(),
             foreign_since_report: ForeignStateCounters::default(),
@@ -2938,13 +2942,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
 
-            let l3_plan = crate::l3_diff::compute_l3_diff(
+            let mut l3_plan = crate::l3_diff::compute_l3_diff(
                 intent.remote_ip_prefixes.as_ref(),
                 &self.state.l3_owned,
                 &self.state.l3_groups,
                 &ready_l3vxlan_ifindex,
                 intent.ip_vrfs.as_ref(),
             );
+            let tried = &mut self.state.l3_neighbors_tried;
+            tried.retain(|row, _| l3_plan.restores.contains(row));
+            if !tried.is_empty() {
+                let is_neighbor =
+                    |op: &DataplaneOp| matches!(op, DataplaneOp::AddL3Neighbor { .. });
+                for ops in l3_plan
+                    .ops
+                    .chunk_by_mut(|a, b| is_neighbor(a) && is_neighbor(b))
+                {
+                    ops.sort_by_key(|op| tried.get(&L3RowKey::of_op(l3_op_key(op)?)));
+                }
+            }
             let mut occupied_fdb = None;
             for drop in &l3_plan.drops {
                 tracing::debug!(?drop, "L3 install drop");
@@ -3042,7 +3058,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut held_rows = None;
             let mut restored: BTreeMap<IpVrfId, RestoredL3> = BTreeMap::new();
             let mut neighbor_lookups = LookupBudget::default();
-            let mut repairs_waiting = false;
+            let mut neighbors_waiting = false;
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
@@ -3323,23 +3339,28 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     l3_pass_had_failures = true;
                     continue;
                 }
-                // Neighbors beyond this pass's lookups wait for the next pass.
-                // One timer is enough for all of them.
-                if let Some((L3RowKey::Neighbor(_), _)) = restore
-                    && neighbor_lookups.exhausted()
+                if let Some((row @ L3RowKey::Neighbor(_), _)) = restore
+                    && let Some(key) = l3_key
                 {
-                    if !repairs_waiting && let Some(key) = l3_key {
-                        self.state.l3_retry.record_failure(key, l3_now_ms);
+                    if neighbor_lookups.exhausted() {
+                        // The next pass comes soon if it can get further than
+                        // this one. One timer is enough for all that wait.
+                        if !std::mem::replace(&mut neighbors_waiting, true)
+                            && (!self.state.l3_neighbors_tried.contains_key(&row)
+                                || restored.values().any(|count| count.neighbors > 0))
+                        {
+                            self.state.l3_retry.record_failure(key, l3_now_ms);
+                        }
+                        record_l3_prerequisite_failure(
+                            op,
+                            &mut failed_neighbor_keys,
+                            &mut failed_fdb_keys,
+                            &mut failed_l3_group_keys,
+                        );
+                        l3_pass_had_failures = true;
+                        continue;
                     }
-                    repairs_waiting = true;
-                    record_l3_prerequisite_failure(
-                        op,
-                        &mut failed_neighbor_keys,
-                        &mut failed_fdb_keys,
-                        &mut failed_l3_group_keys,
-                    );
-                    l3_pass_had_failures = true;
-                    continue;
+                    self.state.l3_neighbors_tried.insert(row, l3_now_ms);
                 }
                 if let crate::dataplane::DataplaneOp::AddRemoteIpRoute {
                     l3vxlan_ifindex,
@@ -3601,7 +3622,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                     // fingerprint suppression takes
                                     // over until the op shape changes.
                                     self.state.l3_retry.record_success(key);
-                                    self.state.l3_permanent_failures.insert(key, op.clone());
+                                    // A lost row was written before, so the
+                                    // kernel can take it again, for example
+                                    // once IPv6 is back on.
+                                    if restore.is_none() {
+                                        self.state.l3_permanent_failures.insert(key, op.clone());
+                                    }
                                 }
                                 if restore.is_none() {
                                     tracing::warn!(
@@ -3617,21 +3643,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
 
-            // The kernel took a lost row before and can take it again, for
-            // example once IPv6 is back on. So the next pass tries refused
-            // repairs again, but not before each lost row had its turn.
-            if !repairs_waiting {
-                self.state
-                    .l3_permanent_failures
-                    .retain(|key, _| !l3_plan.restores.contains(&L3RowKey::of_op(*key)));
+            if l3_plan.restores.is_empty() {
+                self.state.l3_repair_errors.clear();
             }
             for (vrf_id, count) in restored {
                 let errors = &mut self.state.l3_repair_errors;
-                let last = match &count.first_error {
-                    Some(error) => errors.insert(vrf_id, error.clone()),
-                    None => errors.remove(&vrf_id),
-                };
-                let news = count.first_error.is_some() && count.first_error != last;
+                let error = count.first_error.clone();
+                let news = error.is_some_and(|error| errors.insert((vrf_id, error)));
                 if count.routes + count.neighbors == 0 && !news {
                     continue;
                 }
@@ -3689,6 +3707,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.l3_permanent_failures.clear();
             self.state.warned_foreign_l3.clear();
             self.state.l3_repair_errors.clear();
+            self.state.l3_neighbors_tried.clear();
             self.state.warned_l3_fdb_drift.clear();
             // No L3 intent — clear any leftover retry entries so a
             // removed VRF's stale deadlines cannot keep waking the
@@ -10797,14 +10816,9 @@ async fn restore_l3_row<D: Dataplane>(
 ) -> Result<L3NhgApplyOutcome, DataplaneError> {
     if let L3RowKey::Neighbor(_) = row {
         let mut found = crate::l3_adoption::L3AdoptionDump::default();
-        match lookups
+        lookups
             .spend(dataplane.lookup_l3_row(vrf_id, row, &mut found))
-            .await
-        {
-            // A kernel without this read has only the full one.
-            Err(error) if !error.is_unsupported_read() => return Err(error),
-            _ => {}
-        }
+            .await?;
         if found.has_resolution(row) {
             return Ok(L3NhgApplyOutcome::AlreadyThere);
         }
