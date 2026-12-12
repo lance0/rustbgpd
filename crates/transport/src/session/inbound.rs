@@ -128,6 +128,25 @@ fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
     })
 }
 
+/// First ASN of the two-octet `AS_PATH` as received, before `AS4_PATH` is
+/// merged in. `None` if it is empty or does not start with an `AS_SEQUENCE`
+/// that has members.
+fn raw_as_path_first_as_2byte(raw_attrs: &[u8]) -> Option<u32> {
+    use rustbgpd_wire::constants::{as_path_segment, attr_flags, attr_type};
+    let attr = raw_path_attribute(raw_attrs, attr_type::AS_PATH)?;
+    let header = if attr[0] & attr_flags::EXTENDED_LENGTH != 0 {
+        4
+    } else {
+        3
+    };
+    match &attr[header..] {
+        [as_path_segment::AS_SEQUENCE, 1..=u8::MAX, high, low, ..] => {
+            Some(u32::from(u16::from_be_bytes([*high, *low])))
+        }
+        _ => None,
+    }
+}
+
 fn malformed_subcode_reason(subcode: u8) -> MalformedUpdateReason {
     use rustbgpd_wire::notification::update_subcode;
     match subcode {
@@ -2127,12 +2146,20 @@ impl PeerSession {
             .flatten()
     }
     pub(super) fn aspa_validation_context(&self) -> AspaValidationContext {
-        rustbgpd_rpki::aspa_verify::validation_context(
+        let mut context = rustbgpd_rpki::aspa_verify::validation_context(
             self.negotiated
                 .as_ref()
                 .map_or(self.config.peer.remote_asn, |n| n.peer_asn),
             self.config.peer.local_role,
-        )
+        );
+        // AS_TRANS in the OPEN of a peer without the 4-octet AS capability
+        // stands for an ASN we never learn.
+        if self.negotiated.as_ref().is_some_and(|n| {
+            !n.four_octet_as && n.peer_asn == u32::from(rustbgpd_wire::constants::AS_TRANS)
+        }) {
+            context.neighbor_asn = None;
+        }
+        context
     }
     /// The interned id of [`Self::aspa_validation_context`] plus the
     /// configured interface of a scoped neighbor, which the id records as
@@ -2155,13 +2182,19 @@ impl PeerSession {
         self.aspa_context_id.1
     }
     /// Return the received and negotiated ASNs when an IPv4/IPv6-unicast
-    /// UPDATE from an eBGP peer fails the ASPA first-AS precondition. A
-    /// session on which this speaker is the RS client remains exempt.
+    /// UPDATE from an eBGP peer fails the first-AS check. A session on which
+    /// this speaker is the RS client remains exempt.
+    ///
+    /// The check reads the effective path, after `AS4_PATH` is merged in. Only
+    /// a peer known as `AS_TRANS` cannot match there: its received `AS_PATH`
+    /// must start with `AS_TRANS` instead. A local replay (`raw_attrs` is
+    /// `None`) has passed that check already.
     pub(super) fn aspa_first_as_mismatch(
         &self,
         is_ebgp: bool,
         has_unicast_announcements: bool,
         attrs: &[PathAttribute],
+        raw_attrs: Option<&[u8]>,
     ) -> Option<(Option<u32>, u32)> {
         if !is_ebgp || !has_unicast_announcements {
             return None;
@@ -2170,7 +2203,11 @@ impl PeerSession {
         if context.first_as_check_exempt {
             return None;
         }
-        let neighbor_asn = context.neighbor_asn?;
+        let Some(neighbor_asn) = context.neighbor_asn else {
+            let as_trans = u32::from(rustbgpd_wire::constants::AS_TRANS);
+            let received_first_as = raw_as_path_first_as_2byte(raw_attrs?);
+            return (received_first_as != Some(as_trans)).then_some((received_first_as, as_trans));
+        };
         let path = attrs.iter().find_map(|attr| match attr {
             PathAttribute::AsPath(path) => Some(path),
             _ => None,
@@ -3032,7 +3069,8 @@ impl PeerSession {
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a
         // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606). For
         // an RFC 6793 OLD peer, `parse_revised` has already reconstructed the
-        // effective path before this check. Section 6.2 scopes ASPA
+        // effective path before this check; only a peer known as AS_TRANS is
+        // compared with the received AS_PATH. Section 6.2 scopes ASPA
         // verification to IPv4/IPv6 unicast. Apply this before policy/ASPA
         // state so the disposition cannot depend on an operator policy or
         // cache snapshot.
@@ -3047,9 +3085,12 @@ impl PeerSession {
                             && !mp.announced.is_empty()
                 )
             });
-        if let Some((received_first_as, neighbor_asn)) =
-            self.aspa_first_as_mismatch(is_ebgp, has_unicast_announcements, &parsed.attributes)
-        {
+        if let Some((received_first_as, neighbor_asn)) = self.aspa_first_as_mismatch(
+            is_ebgp,
+            has_unicast_announcements,
+            &parsed.attributes,
+            update.map(|u| u.path_attributes.as_ref()),
+        ) {
             let (warn, malformed_updates) = self.log_malformed_update(
                 ErrorDisposition::TreatAsWithdraw,
                 &deferred,
@@ -3554,9 +3595,10 @@ impl PeerSession {
         //
         // draft v27 §5.4 step 2 also requires the most-recent AS in `AS_PATH`
         // to equal the negotiated neighbor ASN, with a transparent-route-
-        // server-client exception. The context always carries the neighbor
-        // ASN; a configured role selects verification direction, not whether
-        // the first-AS precondition applies.
+        // server-client exception. The context carries the neighbor ASN
+        // unless the peer is known only as AS_TRANS; a configured role selects
+        // verification direction, not whether the first-AS precondition
+        // applies.
         let aspa_context = self.aspa_validation_context();
         let aspa_context_id = self.aspa_context_id();
         let route_received_at = rustbgpd_rib::route::ReceivedAt::from_instant(now);
