@@ -13036,6 +13036,97 @@ async fn adopted_reap_confirm_honors_lookup_error_cap_and_drops_foreign_row() {
     }
 }
 
+/// A MAC whose lookup failed once must not wait behind one that always fails.
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_failed_keys_take_turns() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut macs = RemoteMacTable::builder();
+    for i in 1..=3 {
+        macs.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+            .unwrap();
+        h.handle
+            .omit_remote_self_persistent(vni(100), None, numbered_mac(i));
+    }
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), macs.build()))
+        .unwrap();
+    // MACs 1 and 2 fail once each, then only MAC 1 keeps failing.
+    let _ = wait_for_generation(&mut h, 1).await;
+    h.handle.set_remote_fdb_lookup_failures(2);
+    for generation in 2..=3 {
+        h.intent_tx
+            .send(intent(
+                generation,
+                skipped_row_instances(),
+                RemoteMacTable::new(),
+            ))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, generation).await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+    }
+    h.handle
+        .set_remote_fdb_lookup_failing_mac(Some(numbered_mac(1)));
+    let end = tokio::time::Instant::now() + Duration::from_secs(600);
+    while let Ok(Some(_)) = tokio::time::timeout_at(end, h.report_rx.recv()).await {}
+    assert!(h.handle.kernel_has_fdb(vni(100), numbered_mac(1)));
+    for i in 2..=3 {
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), numbered_mac(i)),
+            "MAC {i} must get its turn next to a MAC that always fails"
+        );
+    }
+    h.shutdown().await;
+}
+
+/// More lasting suspects than one pass looks up, and a last key that always
+/// fails: the passes must slow down instead of starting over every second.
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_backoff_grows_across_capped_passes() {
+    const TOTAL: u32 = 1_100;
+    let cfg = ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(600),
+        ..ReconcileActorConfig::for_tests()
+    };
+    let mut h = Harness::spawn(cfg);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut macs = RemoteMacTable::builder();
+    for i in 1..=TOTAL {
+        macs.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+            .unwrap();
+    }
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    // The VXLAN rows are really gone and the VNI is not ready, so no pass
+    // can repair them.
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "down".into(),
+        },
+    );
+    for i in 1..=TOTAL {
+        h.handle
+            .pre_load_fdb(vni(100), master_only_row(numbered_mac(i)));
+    }
+    h.handle
+        .set_remote_fdb_lookup_failing_mac(Some(numbered_mac(TOTAL)));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), table))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(300);
+    let mut passes = 0;
+    while let Ok(Some(_)) = tokio::time::timeout_at(end, h.report_rx.recv()).await {
+        passes += 1;
+    }
+    assert!(passes <= 25, "{passes} passes in 300 s");
+    h.shutdown().await;
+}
+
 #[path = "reconcile_actor/edited_vrf.rs"]
 mod edited_vrf;
 #[path = "reconcile_actor/rekey_vrf.rs"]

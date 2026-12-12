@@ -1206,13 +1206,14 @@ struct ActorState {
     /// Active exponential backoff for real kernel/socket lookup errors in
     /// `confirm_skipped_remote_fdb` (`None` outside error backoff).
     confirm_remote_fdb_backoff: Option<Duration>,
-    /// Resume position `(previously_failed, key)` when a pass stops at the
+    /// Resume position `(last_failed, key)` when a pass stops at the
     /// per-pass lookup count or time cap, so the next pass finishes the round
     /// and stops instead of hot-looping over the first 1,000 keys.
-    confirm_remote_fdb_cursor: Option<(bool, FdbVlanKey)>,
-    /// Keys whose keyed remote-FDB lookup hit a real error on a prior pass;
-    /// sorted after untried keys on subsequent passes.
-    confirm_remote_fdb_failed: BTreeSet<FdbVlanKey>,
+    confirm_remote_fdb_cursor: Option<(Option<Instant>, FdbVlanKey)>,
+    /// Keys whose keyed remote-FDB lookup hit a real error, with the time of
+    /// the last error. They run after untried keys, longest wait first, so
+    /// one key that always fails cannot starve another.
+    confirm_remote_fdb_failed: BTreeMap<FdbVlanKey, Instant>,
 }
 
 impl ActorState {
@@ -1269,7 +1270,7 @@ impl ActorState {
             confirm_remote_fdb_followup: None,
             confirm_remote_fdb_backoff: None,
             confirm_remote_fdb_cursor: None,
-            confirm_remote_fdb_failed: BTreeSet::new(),
+            confirm_remote_fdb_failed: BTreeMap::new(),
             nh_id_alloc: crate::nh_id_alloc::NhIdAllocator::new(),
             groups: crate::group_state::GroupOwnedMap::new(),
             l3_groups: crate::group_state::L3FdbNhgOwnedMap::new(),
@@ -5219,28 +5220,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    /// Scoped VXLAN SELF-leg reconciliation for tracked scalar MACs.
-    ///
-    /// A full-pair write installs both the VXLAN SELF (encapsulation)
-    /// leg and the bridge-master leg. If the SELF leg disappears, the
-    /// surviving masters carry only `extern_learn` — mainline kernels
-    /// do not round-trip `NDA_PROTOCOL` — so the pair no longer proves
-    /// ownership and normal planning fails closed; rewriting the pair
-    /// would claim those masters. This pass maintains only our SELF leg
-    /// through [`Dataplane::apply_remote_self`] and records a self-only
-    /// receipt in [`ActorState::repaired_self`]. A receipt is always
-    /// backed by an [`OwnedEntry`]; the marker is never a tombstone.
-    ///
-    /// For updates and withdrawals, `expected` is always the destination
-    /// this actor recorded (the missing-SELF create passes `None` per
-    /// the trait contract), so a repair-shaped replacement is not ours:
-    /// the receipt is relinquished instead of being promoted back to
-    /// full-pair ownership. A missing whole row is left to normal
-    /// planning, which installs a full pair on the now-unoccupied slot.
-    ///
-    /// Returns the keys this pass took responsibility for and the keys
-    /// whose plan must be suppressed because their receipt was
-    /// relinquished.
     /// Confirm owned and eligible adopted remote MACs whose full-dump entry in
     /// `snapshot` would cause ownership retirement or a foreign-takeover
     /// relinquish.
@@ -5322,7 +5301,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         self.state
             .confirm_remote_fdb_failed
-            .retain(|key| suspects.contains(key));
+            .retain(|key, _| suspects.contains(key));
 
         // Honor active error backoff across intent/event passes: keep every
         // suspect unconfirmed without issuing lookups until the timer fires.
@@ -5337,10 +5316,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         // Untried keys run before previously failing keys so one bad MAC
         // cannot delay healthy keys behind it.
-        let mut sorted: Vec<(bool, FdbVlanKey)> = suspects
+        let mut sorted: Vec<(Option<Instant>, FdbVlanKey)> = suspects
             .iter()
             .copied()
-            .map(|key| (self.state.confirm_remote_fdb_failed.contains(&key), key))
+            .map(|key| {
+                let last_failed = self.state.confirm_remote_fdb_failed.get(&key).copied();
+                (last_failed, key)
+            })
             .collect();
         sorted.sort_unstable();
 
@@ -5374,7 +5356,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     unconfirmed.insert(rem_key);
                 }
                 self.state.confirm_remote_fdb_cursor = Some(sort_key);
-                self.state.confirm_remote_fdb_backoff = None;
                 self.state.confirm_remote_fdb_followup =
                     Some(Instant::now() + self.config.coalesce_window);
                 stopped_early = true;
@@ -5411,7 +5392,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
                 Err(error) => {
-                    self.state.confirm_remote_fdb_failed.insert(key);
+                    self.state
+                        .confirm_remote_fdb_failed
+                        .insert(key, Instant::now());
                     for &(_, rem_key) in &sorted[idx..] {
                         unconfirmed.insert(rem_key);
                     }
@@ -5448,6 +5431,28 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         unconfirmed
     }
 
+    /// Scoped VXLAN SELF-leg reconciliation for tracked scalar MACs.
+    ///
+    /// A full-pair write installs both the VXLAN SELF (encapsulation)
+    /// leg and the bridge-master leg. If the SELF leg disappears, the
+    /// surviving masters carry only `extern_learn` — mainline kernels
+    /// do not round-trip `NDA_PROTOCOL` — so the pair no longer proves
+    /// ownership and normal planning fails closed; rewriting the pair
+    /// would claim those masters. This pass maintains only our SELF leg
+    /// through [`Dataplane::apply_remote_self`] and records a self-only
+    /// receipt in [`ActorState::repaired_self`]. A receipt is always
+    /// backed by an [`OwnedEntry`]; the marker is never a tombstone.
+    ///
+    /// For updates and withdrawals, `expected` is always the destination
+    /// this actor recorded (the missing-SELF create passes `None` per
+    /// the trait contract), so a repair-shaped replacement is not ours:
+    /// the receipt is relinquished instead of being promoted back to
+    /// full-pair ownership. A missing whole row is left to normal
+    /// planning, which installs a full pair on the now-unoccupied slot.
+    ///
+    /// Returns the keys this pass took responsibility for and the keys
+    /// whose plan must be suppressed because their receipt was
+    /// relinquished.
     #[expect(
         clippy::too_many_lines,
         reason = "one receipt ledger keeps repair, withdrawal and retirement policy together"
@@ -7079,13 +7084,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .retain(|key| current.contains(key));
     }
 
-    /// Shutdown drain (ADR-0054 §7). Restore every BUM-suppressed CE
-    /// port to `allow_all` and withdraw every owned remote FDB entry
-    /// within `drain_timeout`; if the timeout fires, exit without
-    /// finishing — the next startup's reconcile cleans up stale FDB
-    /// entries. BUM restoration is best-effort because leaving a CE
-    /// port suppressed after the daemon exits is more operator-hostile
-    /// than a redundant allow-all write.
     /// Revalidate and delete one owned non-repaired remote FDB row during
     /// shutdown drain, updating `owned` / `deletes_skipped` or setting
     /// `fdb_drain_stopped` on a lost reply.
@@ -7179,6 +7177,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Shutdown drain (ADR-0054 §7). Restore every BUM-suppressed CE
+    /// port to `allow_all` and withdraw every owned remote FDB entry
+    /// within `drain_timeout`; if the timeout fires, exit without
+    /// finishing — the next startup's reconcile cleans up stale FDB
+    /// entries. BUM restoration is best-effort because leaving a CE
+    /// port suppressed after the daemon exits is more operator-hostile
+    /// than a redundant allow-all write.
     #[expect(
         clippy::too_many_lines,
         reason = "drain coordinates ordered withdrawal across all managed object classes"

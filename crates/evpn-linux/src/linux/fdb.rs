@@ -2882,5 +2882,17 @@ mod tests {
             },
         });
         assert!(other_dst.contains_key(&(vni, Some(1), mac)));
+
+        // 5. A VLAN 1 row without our main row is NOT folded, even when it
+        //    looks exactly like a kernel copy.
+        let mut rows: UnicastRows = HashMap::new();
+        let mut legacy = LegacyMasterCopies::new(&cache);
+        let lone = master_row(Some(1), true, None);
+        assert!(legacy.is_candidate(vxlan_ifindex, &lone));
+        legacy
+            .copies
+            .push((vxlan_ifindex, ((vni, Some(1), mac), lone)));
+        legacy.finish(&mut rows);
+        assert!(rows.contains_key(&(vni, Some(1), mac)));
     }
 }
