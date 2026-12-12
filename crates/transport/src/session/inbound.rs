@@ -128,6 +128,57 @@ fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
     })
 }
 
+/// Result of inspecting a raw two-octet `AS_PATH` before `AS4_PATH` merge.
+enum RawFirstAs {
+    /// `AS_PATH` is absent, truncated, or contains an `AS_SET`/`AS_CONFED_SET`.
+    Skip,
+    /// `AS_PATH` is present with no `AS_SEQUENCE` entries.
+    Empty,
+    /// Leftmost ASN in the first `AS_SEQUENCE` segment.
+    First(u32),
+}
+
+/// First ASN from the raw two-octet `AS_PATH` attribute as received on an
+/// RFC 6793 OLD session, before `AS4_PATH` reconstruction.
+fn raw_as_path_first_as_2byte(raw_attrs: &[u8]) -> RawFirstAs {
+    use rustbgpd_wire::constants::{attr_flags, attr_type};
+    let Some(attr) = raw_path_attribute(raw_attrs, attr_type::AS_PATH) else {
+        return RawFirstAs::Skip;
+    };
+    let header = if attr[0] & attr_flags::EXTENDED_LENGTH != 0 {
+        4
+    } else {
+        3
+    };
+    let mut value = &attr[header..];
+    let mut first_as = None;
+    while !value.is_empty() {
+        if value.len() < 2 {
+            return RawFirstAs::Skip;
+        }
+        let seg_type = value[0];
+        let count = usize::from(value[1]);
+        let Some(seg_bytes) = count.checked_mul(2) else {
+            return RawFirstAs::Skip;
+        };
+        let Some(seg_data) = value.get(2..2 + seg_bytes) else {
+            return RawFirstAs::Skip;
+        };
+        match seg_type {
+            // AS_SET (1) / AS_CONFED_SET (4): skip first-AS check (RFC 9774
+            // already treats sets as withdraw earlier in decode).
+            1 | 4 => return RawFirstAs::Skip,
+            // AS_SEQUENCE (2): record the leftmost ASN.
+            2 if first_as.is_none() && count > 0 => {
+                first_as = Some(u32::from(u16::from_be_bytes([seg_data[0], seg_data[1]])));
+            }
+            _ => {}
+        }
+        value = &value[2 + seg_bytes..];
+    }
+    first_as.map_or(RawFirstAs::Empty, RawFirstAs::First)
+}
+
 fn malformed_subcode_reason(subcode: u8) -> MalformedUpdateReason {
     use rustbgpd_wire::notification::update_subcode;
     match subcode {
@@ -2126,13 +2177,29 @@ impl PeerSession {
             .then(|| self.link_local_next_hop_scope.clone().map(Box::new))
             .flatten()
     }
+    /// True when the peer did not negotiate the RFC 6793 4-octet AS capability
+    /// and sent placeholder `AS_TRANS` (23456) in OPEN, leaving its real
+    /// 4-octet ASN unknown to this speaker.
+    fn peer_asn_is_unidentified_as_trans(&self) -> bool {
+        self.negotiated.as_ref().is_some_and(|n| {
+            !n.four_octet_as && n.peer_asn == u32::from(rustbgpd_wire::constants::AS_TRANS)
+        })
+    }
+
     pub(super) fn aspa_validation_context(&self) -> AspaValidationContext {
-        rustbgpd_rpki::aspa_verify::validation_context(
+        let mut context = rustbgpd_rpki::aspa_verify::validation_context(
             self.negotiated
                 .as_ref()
                 .map_or(self.config.peer.remote_asn, |n| n.peer_asn),
             self.config.peer.local_role,
-        )
+        );
+        if self.peer_asn_is_unidentified_as_trans() {
+            // The neighbor's real 4-octet ASN is unknown when it only sent
+            // AS_TRANS without capability 65; do not verify the reconstructed
+            // AS_PATH against placeholder 23456.
+            context.neighbor_asn = None;
+        }
+        context
     }
     /// The interned id of [`Self::aspa_validation_context`] plus the
     /// configured interface of a scoped neighbor, which the id records as
@@ -2157,11 +2224,31 @@ impl PeerSession {
     /// Return the received and negotiated ASNs when an IPv4/IPv6-unicast
     /// UPDATE from an eBGP peer fails the ASPA first-AS precondition. A
     /// session on which this speaker is the RS client remains exempt.
+    #[cfg(test)]
     pub(super) fn aspa_first_as_mismatch(
         &self,
         is_ebgp: bool,
         has_unicast_announcements: bool,
         attrs: &[PathAttribute],
+    ) -> Option<(Option<u32>, u32)> {
+        self.aspa_first_as_mismatch_for_update(is_ebgp, has_unicast_announcements, attrs, None)
+    }
+
+    /// Return the received and negotiated ASNs when an IPv4/IPv6-unicast
+    /// UPDATE from an eBGP peer fails the first-AS check.
+    ///
+    /// For an RFC 6793 OLD session (`!four_octet_as`), the check compares
+    /// against the two-octet `AS_PATH` as received on the wire before
+    /// `AS4_PATH` reconstruction (matching BIRD): a 4-byte-ASN peer that turned
+    /// off capability 65 and negotiated `AS_TRANS` (23456) must still send
+    /// `23456` as its leftmost two-octet AS, while a mismatched path is still
+    /// refused.
+    fn aspa_first_as_mismatch_for_update(
+        &self,
+        is_ebgp: bool,
+        has_unicast_announcements: bool,
+        attrs: &[PathAttribute],
+        raw_wire_attrs: Option<&[u8]>,
     ) -> Option<(Option<u32>, u32)> {
         if !is_ebgp || !has_unicast_announcements {
             return None;
@@ -2170,7 +2257,28 @@ impl PeerSession {
         if context.first_as_check_exempt {
             return None;
         }
-        let neighbor_asn = context.neighbor_asn?;
+        let neighbor_asn = self
+            .negotiated
+            .as_ref()
+            .map_or(self.config.peer.remote_asn, |n| n.peer_asn);
+        let four_octet_as = self.negotiated.as_ref().is_none_or(|n| n.four_octet_as);
+        if !four_octet_as {
+            if let Some(raw_attrs) = raw_wire_attrs {
+                let received_first_as = match raw_as_path_first_as_2byte(raw_attrs) {
+                    RawFirstAs::Skip => return None,
+                    RawFirstAs::Empty => None,
+                    RawFirstAs::First(asn) => Some(asn),
+                };
+                return (received_first_as != Some(neighbor_asn))
+                    .then_some((received_first_as, neighbor_asn));
+            }
+            // Local replay (RFC 9324) carries only the post-reconstruction
+            // 4-octet AS_PATH; a route from an AS_TRANS peer already passed
+            // the wire first-AS check at ingress.
+            if self.peer_asn_is_unidentified_as_trans() {
+                return None;
+            }
+        }
         let path = attrs.iter().find_map(|attr| match attr {
             PathAttribute::AsPath(path) => Some(path),
             _ => None,
@@ -3030,12 +3138,15 @@ impl PeerSession {
         self.normalize_scoped_link_local_next_hops(&mut parsed);
         // draft-ietf-sidrops-aspa-verification-31 §5.1: rustbgpd applies the
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a
-        // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606). For
-        // an RFC 6793 OLD peer, `parse_revised` has already reconstructed the
-        // effective path before this check. Section 6.2 scopes ASPA
-        // verification to IPv4/IPv6 unicast. Apply this before policy/ASPA
-        // state so the disposition cannot depend on an operator policy or
-        // cache snapshot.
+        // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606).
+        // For an RFC 6793 OLD peer, the first-AS check compares against the
+        // two-octet `AS_PATH` as received before `AS4_PATH` reconstruction, so
+        // a 4-byte-ASN peer that turned off capability 65 and negotiated
+        // `AS_TRANS` (23456) is checked against `23456` on the wire while ASPA
+        // verifies the reconstructed path with `neighbor_asn = None`. Section
+        // 6.2 scopes ASPA verification to IPv4/IPv6 unicast. Apply this before
+        // policy/ASPA state so the disposition cannot depend on an operator
+        // policy or cache snapshot.
         let has_unicast_announcements = (self.ipv4_body_eligible() && !parsed.announced.is_empty())
             || parsed.attributes.iter().any(|attr| {
                 matches!(
@@ -3047,9 +3158,12 @@ impl PeerSession {
                             && !mp.announced.is_empty()
                 )
             });
-        if let Some((received_first_as, neighbor_asn)) =
-            self.aspa_first_as_mismatch(is_ebgp, has_unicast_announcements, &parsed.attributes)
-        {
+        if let Some((received_first_as, neighbor_asn)) = self.aspa_first_as_mismatch_for_update(
+            is_ebgp,
+            has_unicast_announcements,
+            &parsed.attributes,
+            update.map(|u| u.path_attributes.as_ref()),
+        ) {
             let (warn, malformed_updates) = self.log_malformed_update(
                 ErrorDisposition::TreatAsWithdraw,
                 &deferred,
