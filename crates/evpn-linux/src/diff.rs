@@ -322,6 +322,7 @@ pub fn compute_diff(
                     snapshot,
                     &foreign,
                     last_applied,
+                    groups,
                     &mut creates,
                     &mut updates,
                     &mut conversions,
@@ -354,6 +355,7 @@ pub fn compute_diff(
                     snapshot,
                     &foreign,
                     last_applied,
+                    groups,
                     &mut creates,
                     &mut updates,
                     &mut conversions,
@@ -748,6 +750,7 @@ fn emit_single_dst_pass(
     snapshot: &KernelSnapshot,
     foreign: &ForeignFdbEntries,
     last_applied: &OwnedSet,
+    groups: &GroupOwnedMap,
     creates: &mut Vec<DataplaneOp>,
     updates: &mut Vec<DataplaneOp>,
     conversions: &mut Vec<DataplaneOp>,
@@ -816,6 +819,15 @@ fn emit_single_dst_pass(
             vlan,
             group_key,
         });
+        // That delete spares a row on any other nexthop, which the kernel
+        // won't convert in place either. Clear it like an untracked one.
+        let tracked = groups.group(&group_key).map(|group| group.id);
+        if snapshot
+            .find_fdb_in_vlan(vni, mac, vlan)
+            .is_some_and(|row| row.nh_id.is_some() && row.nh_id != tracked)
+        {
+            conversions.push(DataplaneOp::RemoveRemoteFdb { vni, mac, vlan });
+        }
         conversions.push(DataplaneOp::AddRemoteFdb {
             vni,
             mac,
@@ -1002,7 +1014,7 @@ fn emit_fdb_nhg_pass(
                 group_key: linux_key,
                 members: canonical,
                 standby,
-                convert_from_dst: false,
+                convert_from_dst: kernel_dst_row,
             });
         }
         Some(OwnedEntryKind::FdbNhg { .. }) => {
@@ -1038,14 +1050,15 @@ fn emit_fdb_nhg_pass(
             //     `bridge fdb replace`, partial-failure carryover,
             //     or stale state — we'd silently forward via the
             //     wrong group otherwise),
+            //   - the bridge-master leg is missing, as on the
+            //     single-dst path,
             //   - or we don't track the group locally
             //     (startup-adoption mismatch).
             // `InstallFdbNhg` is idempotent under `NLM_F_REPLACE` so
             // re-emitting when the row is already correct is safe.
-            let kernel_row_correct = snapshot
-                .find_fdb_in_vlan(vni, mac, vlan)
-                .and_then(|k| k.nh_id)
-                .is_some_and(|kernel_id| tracked_group_id == Some(kernel_id));
+            let kernel_row_correct = snapshot.find_fdb_in_vlan(vni, mac, vlan).is_some_and(|k| {
+                k.nh_id.is_some() && k.nh_id == tracked_group_id && k.flags.master
+            });
             if !kernel_row_correct {
                 creates.push(DataplaneOp::InstallFdbNhg {
                     vni,

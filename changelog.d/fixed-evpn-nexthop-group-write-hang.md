@@ -6,3 +6,7 @@
   reply forever and programmed no further EVPN changes until it was restarted.
   These writes now have a two-second limit, and after a lost reply the daemon
   reads the forwarding table to see what the write did before it continues.
+- EVPN no longer deletes another controller's nexthop-group forwarding entry
+  for a remote MAC that it stops using itself. The daemon now checks the entry's
+  nexthop before the delete. It also restores a group entry whose bridge half is
+  missing.

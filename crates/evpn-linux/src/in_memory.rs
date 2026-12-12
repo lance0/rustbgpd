@@ -1760,6 +1760,7 @@ impl NexthopOps for InMemoryDataplane {
         vni: EvpnInstanceId,
         mac: MacAddress,
         vlan: Option<u16>,
+        nh_id: Option<u32>,
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         if let Some(e) = take_universal_failure(&mut state) {
@@ -1770,6 +1771,13 @@ impl NexthopOps for InMemoryDataplane {
                 if (*v, *m, *l) == (vni, mac, vlan))
         });
         if !lands {
+            return reply;
+        }
+        if state
+            .kernel
+            .find_fdb_in_vlan(vni, mac, vlan)
+            .is_some_and(|row| row.differs_from_nexthop(nh_id))
+        {
             return reply;
         }
         // Idempotent — slice 3b coordinator may issue this on

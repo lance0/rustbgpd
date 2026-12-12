@@ -380,3 +380,144 @@ async fn plain_row_kept_by_a_lost_conversion_is_removed_on_withdrawal() {
     );
     h.shutdown().await;
 }
+
+/// A withdrawal deletes our group row, not one that another controller
+/// put at the same key.
+#[tokio::test(start_paused = true)]
+async fn withdrawal_spares_a_row_on_another_nexthop() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    publish(&mut h, 2, grouped(&[])).await;
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "{:?}",
+        h.handle.nexthop_ops()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_repair_spares_the_replacement_on_withdrawal() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    h.handle.inject_lost_reply(install(1, false), false);
+    let report = publish(&mut h, 2, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    publish(&mut h, 3, grouped(&[])).await;
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "{:?}",
+        h.handle.nexthop_ops()
+    );
+    h.shutdown().await;
+}
+
+/// The claim a lost install leaves on an unseen key must not delete the
+/// row that another controller has there.
+#[tokio::test(start_paused = true)]
+async fn lost_install_spares_an_unseen_foreign_group_row() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[2])).await;
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    h.handle.inject_lost_reply(install(1, false), false);
+    let report = publish(&mut h, 2, grouped(&[1, 2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    publish_with_skipped_row(&mut h, 3, grouped(&[2]), 1).await;
+    publish(&mut h, 4, grouped(&[2])).await;
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_lost_conversions_collect_their_groups() {
+    let mut h = spawn();
+    let mut plain = RemoteMacTable::builder();
+    plain
+        .insert(vni(100), mac(1), entry(VTEPS[0], None))
+        .unwrap();
+    publish(&mut h, 1, plain.build()).await;
+    for generation in 2..12 {
+        h.handle.inject_lost_reply(remove(1), false);
+        let report = publish(&mut h, generation, grouped(&[1])).await;
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    }
+    assert_eq!(h.handle.nexthop_ops().len(), 3, "two members, one group");
+    let report = publish(&mut h, 12, grouped(&[1])).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(h.handle.nexthop_ops().len(), 3);
+    assert!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)).is_some());
+    h.shutdown().await;
+}
+
+/// Our group row without its bridge half.
+fn vxlan_half(h: &Harness, id: u8) -> KernelFdbEntry {
+    let mut row = other_group_row(id);
+    row.nh_id = h.handle.kernel_fdb_nh_id(vni(100), mac(id));
+    row.flags.master = false;
+    row.flags.self_flag = true;
+    row
+}
+
+fn has_bridge_half(h: &Harness, id: u8) -> bool {
+    h.handle
+        .kernel_snapshot()
+        .iter_fdb()
+        .any(|((_, row_mac), row)| row_mac == mac(id) && row.flags.master)
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_row_without_its_bridge_half_is_repaired() {
+    // With a confirmed install, and with one whose reply was lost.
+    for lost in [false, true] {
+        let mut h = if lost {
+            lost_install(true).await
+        } else {
+            spawn()
+        };
+        if !lost {
+            publish(&mut h, 2, grouped(&[1, 2])).await;
+        }
+        let half = vxlan_half(&h, 1);
+        h.handle.pre_load_fdb(vni(100), half);
+        publish(&mut h, 3, grouped(&[1, 2])).await;
+        publish(&mut h, 4, grouped(&[1, 2])).await;
+        assert!(has_bridge_half(&h, 1), "lost reply: {lost}");
+        publish(&mut h, 5, grouped(&[])).await;
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(h.handle.nexthop_ops().is_empty());
+        h.shutdown().await;
+    }
+}
+
+/// A group MAC that turns plain must not end in an add the kernel
+/// rejects because another controller's group row is in the way.
+#[tokio::test(start_paused = true)]
+async fn conversion_to_plain_clears_a_row_on_another_nexthop() {
+    use rustbgpd_evpn::DataplaneOpKind;
+
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    let mut plain = RemoteMacTable::builder();
+    plain
+        .insert(vni(100), mac(1), entry(VTEPS[0], None))
+        .unwrap();
+    let report = publish(&mut h, 2, plain.build()).await;
+    let kinds: Vec<_> = report.applied.iter().map(|op| &op.kind).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                DataplaneOpKind::RemoveFdbNhg { .. },
+                DataplaneOpKind::RemoveRemoteFdb { .. },
+                DataplaneOpKind::AddRemoteFdb { .. },
+            ]
+        ),
+        "{kinds:?}"
+    );
+    h.shutdown().await;
+}

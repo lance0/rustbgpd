@@ -683,6 +683,13 @@ impl KernelFdbEntry {
             && (self.dst.is_some() || self.nh_id.is_some() || self.protocol == Some(RTPROT_BGP))
     }
 
+    /// `true` when this row forwards through something other than
+    /// `nh_id` (`None` is a plain row). A lone bridge-master leg names
+    /// nothing and never differs.
+    pub(crate) fn differs_from_nexthop(&self, nh_id: Option<u32>) -> bool {
+        self.nh_id != nh_id && (self.nh_id.is_some() || self.dst.is_some())
+    }
+
     /// `true` when the observed SELF leg is the repair-only shape (see
     /// [`KernelFdbFlags::self_repair`]).
     ///
