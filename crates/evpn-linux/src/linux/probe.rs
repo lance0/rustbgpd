@@ -85,25 +85,24 @@ pub(crate) fn check_vlan_evidence(
             reason: reason.clone(),
         }),
         None => match instances.iter().find_map(|inst| older_row(inst, cache)) {
-            Some(ifindex) => Err(crate::ProbeError::VlanInventory {
-                reason: format!("the VLAN row for ifindex {ifindex} is out of date"),
-            }),
+            Some(reason) => Err(crate::ProbeError::VlanInventory { reason }),
             None => Ok(true),
         },
     }
 }
 
-/// Link whose older VLAN row may be the only reason why a VLAN-aware
-/// instance is not ready.
-fn older_row(inst: &EvpnInstance, cache: &LinkCache) -> Option<u32> {
-    let vlan = inst.bridge_vlan?.as_u16();
-    let bridge = cache.bridges.get(inst.bridge.as_deref()?)?;
-    let older = |ifindex: &u32| cache.older_vlan_rows.contains(ifindex);
-    let mut vxlans = bridge.port_vlan_inventory.iter().filter(|p| p.is_vxlan);
-    Some(bridge.ifindex)
-        .filter(|ifindex| older(ifindex) && !vlan_rows_contain(&bridge.vlans, vlan))
-        .or_else(|| vxlans.find_map(|port| Some(port.ifindex).filter(older)))
-        .filter(|_| matches!(probe_one(inst, cache), InstanceProbe::NotReady { .. }))
+/// The older VLAN row that alone makes a VLAN-aware instance not ready. A
+/// bridge that is down, or no usable VXLAN port, decides without it.
+fn older_row(inst: &EvpnInstance, cache: &LinkCache) -> Option<String> {
+    let name = inst.bridge.as_deref()?;
+    let bridge = cache.bridges.get(name).filter(|bridge| bridge.up)?;
+    let fixed = bridge.vxlan_ports.iter();
+    let svd = bridge.svd_vxlan_ports.iter();
+    fixed
+        .map(|port| probe_vxlan_attrs(inst, name, port))
+        .chain(svd.map(|port| probe_svd_vxlan_attrs(inst, name, port)))
+        .find(|verdict| matches!(verdict, InstanceProbe::Ready))?;
+    cache.older_row_hiding(bridge, inst.bridge_vlan?.as_u16(), inst.id.as_u32())
 }
 
 fn probe_one(inst: &EvpnInstance, cache: &LinkCache) -> InstanceProbe {

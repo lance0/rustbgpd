@@ -579,6 +579,12 @@ impl Dataplane for LinuxDataplane {
         let cache = {
             let mut guard = self.link_cache.lock().await;
             cache.inherit_local_mac_vlan_attribution_from(&guard);
+            // The same rule as in the probe, whose inventory was another read.
+            if let Some(reason) = cache.older_row_hiding_a_binding() {
+                return Err(DataplaneError::Other(format!(
+                    "bridge VLAN inventory is incomplete: {reason}"
+                )));
+            }
             let cache = Arc::new(cache);
             *guard = Arc::clone(&cache);
             cache
