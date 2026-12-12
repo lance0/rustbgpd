@@ -9150,3 +9150,50 @@ remote_asn = 65010
     harness.mgr.adopt_sighup_catalog(working, vec![deleted]);
     harness.shutdown().await;
 }
+
+/// A dataset-only reload re-observes the conditions that read the swapped
+/// dataset. With the RIB's queue full for longer than `RIB_REPLY_TIMEOUT`
+/// at that step, the request waits for room: the reload applies instead of
+/// ending as `CompensationAmbiguous`.
+#[tokio::test(start_paused = true)]
+async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
+    let fixture = RsFixture::new();
+    write_condition_dataset_fixture(&fixture, "198.51.100.0/24\n", 65009);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    inject_condition_route(&harness).await;
+    // A one-slot queue that already holds a command, released after 6 s.
+    let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+    let (reply, _dropped) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
+        .unwrap();
+    let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
+    let interposer = tokio::spawn(async move {
+        tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+        while let Some(command) = rx.recv().await {
+            if relay_tx.send(command).await.is_err() {
+                break;
+            }
+        }
+    });
+    write_condition_dataset_fixture(&fixture, "203.0.113.0/24\n", 65009);
+    let (candidate, actions, prepared) = prepare_condition_dataset_candidate(&fixture, &prior);
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        conditional_log(&log).contains(&"reobserve".to_string()),
+        "the re-observation reached the RIB: {:?}",
+        conditional_log(&log)
+    );
+    interposer.abort();
+    relay.abort();
+}

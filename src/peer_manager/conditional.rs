@@ -34,21 +34,24 @@ pub(super) struct ConditionalAdvertisementPrior {
 /// and the RIB's reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ConditionalReplyWait {
-    /// Mailbox admission bounded by `RIB_REPLY_TIMEOUT` (so an install that
-    /// cannot enter a full queue is cleanly refused with no effect); reply
-    /// unbounded until the RIB answers. The RIB cannot cancel a dequeued
+    /// Mailbox admission bounded by `RIB_REPLY_TIMEOUT`, for a request whose
+    /// refusal before dispatch is a clean no-effect outcome the caller can
+    /// report (an install that cannot enter a full queue changes nothing);
+    /// reply unbounded until the RIB answers. The RIB cannot cancel a dequeued
     /// request, so a reply timer could only misreport a slow but healthy
     /// completion as ambiguous; the owning operation's settlement budget
     /// bounds a RIB that never answers.
     Owned,
-    /// Neither mailbox admission nor reply has a timer of its own, for
-    /// [`PeerManager::restore_conditional_advertisements`]: an undo must wait
-    /// for a busy RIB queue to drain rather than fencing the daemon at 5 s.
-    /// Readiness and operator reads stay served during the wait, a closed RIB
-    /// channel still fails at once (`NotDispatched`), a dropped reply stays
-    /// `Unacknowledged`, and the owning operation's settlement budget bounds a
-    /// queue that never drains.
-    Restore,
+    /// Neither mailbox admission nor reply has a timer of its own, for a
+    /// request that cannot be refused cleanly: the undo in
+    /// [`PeerManager::restore_conditional_advertisements`], and the
+    /// re-observation after a dataset swap, whose failure is ambiguous. Both
+    /// must wait for a busy RIB queue to drain rather than fencing the daemon
+    /// at 5 s. Readiness and operator reads stay served during the wait, a
+    /// closed RIB channel still fails at once (`NotDispatched`), a dropped
+    /// reply stays `Unacknowledged`, and the owning operation's settlement
+    /// budget bounds a queue that never drains.
+    UntilAdmitted,
     /// At most `RIB_REPLY_TIMEOUT` from the request, for a caller outside any
     /// settlement owner that retries: nothing else would bound the wait, and
     /// readiness is served during it.
@@ -80,7 +83,7 @@ impl PeerManager {
     /// [`ConditionalReplyWait::Owned`] and [`ConditionalReplyWait::Retrying`],
     /// mailbox admission has a `RIB_REPLY_TIMEOUT` deadline so expiry is
     /// [`ConditionalRequestError::NotDispatched`] and leaves the install's
-    /// certainty as it was. For [`ConditionalReplyWait::Restore`], mailbox
+    /// certainty as it was. For [`ConditionalReplyWait::UntilAdmitted`], mailbox
     /// admission has no timer of its own (a closed RIB channel still fails at
     /// once with `NotDispatched`). `wait` also bounds the reply. A dropped or,
     /// for [`ConditionalReplyWait::Retrying`], late reply leaves the RIB
@@ -105,7 +108,7 @@ impl PeerManager {
         let round_trip = async move {
             let send = rib_tx.send(request);
             match wait {
-                ConditionalReplyWait::Restore => Ok(send.await),
+                ConditionalReplyWait::UntilAdmitted => Ok(send.await),
                 ConditionalReplyWait::Owned | ConditionalReplyWait::Retrying => {
                     tokio::time::timeout_at(deadline, send).await
                 }
@@ -119,7 +122,9 @@ impl PeerManager {
                 NotDispatched("RIB unavailable for conditional-advertisement request".into())
             })?;
             let reply = match wait {
-                ConditionalReplyWait::Owned | ConditionalReplyWait::Restore => Ok(response.await),
+                ConditionalReplyWait::Owned | ConditionalReplyWait::UntilAdmitted => {
+                    Ok(response.await)
+                }
                 ConditionalReplyWait::Retrying => tokio::time::timeout_at(deadline, response).await,
             };
             reply
@@ -178,7 +183,7 @@ impl PeerManager {
         &mut self,
         prior: ConditionalAdvertisementPrior,
     ) -> Result<(), ConditionalRequestError> {
-        self.conditional_rib_request(ConditionalReplyWait::Restore, |reply| {
+        self.conditional_rib_request(ConditionalReplyWait::UntilAdmitted, |reply| {
             RibUpdate::RestoreConditionalAdvertisements {
                 capture: prior.capture,
                 reply,
@@ -346,7 +351,7 @@ impl PeerManager {
         }
         let datasets = datasets.to_vec();
         let capture = self
-            .conditional_rib_request(ConditionalReplyWait::Owned, |reply| {
+            .conditional_rib_request(ConditionalReplyWait::UntilAdmitted, |reply| {
                 RibUpdate::ReobserveConditionalAdvertisements {
                     datasets,
                     changed,
