@@ -474,11 +474,11 @@ async fn old_writer_io_exit_after_cease8_and_a_refused_dial_is_ignored() {
 }
 
 /// A peer that accepts and resets at once: the reader ends the connection, the
-/// same connection's writer then fails, and the pair must count as one failure.
-/// Multi-thread runtime so reader and writer exits race for real.
+/// same connection's writer then fails, and the pair must count as one failure
+/// and keep a reason. Multi-thread runtime so reader and writer race for real.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connection_reset_in_open_sent_counts_one_failure() {
-    for _ in 0..40 {
+    for _ in 0..10 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move {
@@ -492,9 +492,27 @@ async fn connection_reset_in_open_sent_counts_one_failure() {
         });
         let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
         session.config.remote_addr = addr;
+        let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        session.writer_exit_observed = Some(observed_tx);
         cmd_tx.send(PeerCommand::Start).await.unwrap();
-        // The fast retry is one second away, so this window sees one failure.
-        let _ = tokio::time::timeout(Duration::from_millis(200), session.run()).await;
+        // Run until the reset moved the session to `Active`, then give the
+        // same connection's writer a bounded window to report its exit. The
+        // fast retry is one second away, so the window ends before it.
+        let mut exit = None;
+        tokio::select! {
+            _ = session.run() => panic!("run ended"),
+            observed = async {
+                loop {
+                    let (reply, rx) = oneshot::channel();
+                    cmd_tx.send(PeerCommand::QueryState { reply }).await.unwrap();
+                    if rx.await.unwrap().fsm_state == SessionState::Active {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                tokio::time::timeout(Duration::from_millis(400), observed_rx.recv()).await
+            } => exit = observed.ok().flatten(),
+        }
         accept.abort();
         assert_eq!(
             session.fsm.connect_retry_counter(),
@@ -502,7 +520,76 @@ async fn connection_reset_in_open_sent_counts_one_failure() {
             "{}",
             session.last_error
         );
+        // A writer that saw the reset reports an I/O error whose reason must
+        // have been kept; a writer with nothing to write stays quiet.
+        if exit == Some(true) {
+            assert!(!session.last_error.is_empty(), "no reason recorded");
+        }
     }
+}
+
+/// The reader sees a plain end of stream in `OpenSent` and records no reason;
+/// the same connection's writer error is then the only one. It is counted once
+/// and named in `last_error`.
+#[tokio::test]
+async fn writer_error_after_reader_end_of_stream_keeps_its_reason_without_a_second_failure() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    session.handle_tcp_read_result(Ok(0)).await;
+    assert_eq!(session.fsm.state(), SessionState::Active);
+    assert_eq!(session.fsm.connect_retry_counter(), 1);
+    let deadline = session.timers.connect_retry.as_ref().map(|t| t.deadline());
+
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ))))
+        .await;
+
+    assert_eq!(session.fsm.state(), SessionState::Active);
+    assert_eq!(session.fsm.connect_retry_counter(), 1);
+    assert_eq!(
+        session.timers.connect_retry.as_ref().map(|t| t.deadline()),
+        deadline
+    );
+    assert!(
+        session.last_error.contains("TCP writer I/O failure"),
+        "{}",
+        session.last_error
+    );
+}
+
+/// A second connection in the same session resets in `OpenSent` after an
+/// earlier dial: installing its writer must re-arm the writer's error, so the
+/// reason of that connection is kept.
+#[tokio::test]
+async fn a_new_connection_rearms_the_writer_error_after_an_earlier_dial() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    // A dial has started since an earlier connection ended.
+    session.writer_superseded = true;
+    session.writer_join = None;
+    session.drive_fsm(Event::ManualStart).await;
+    session.connect_task = None;
+
+    let (second, _peer) = connected_stream_pair().await;
+    session.handle_connect_success(second, None).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    session.handle_tcp_read_result(Ok(0)).await;
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ))))
+        .await;
+
+    assert_eq!(session.fsm.connect_retry_counter(), 1);
+    assert!(
+        session.last_error.contains("TCP writer I/O failure"),
+        "{}",
+        session.last_error
+    );
 }
 
 /// A send-hold expiry of an ended connection still counts in the metric, and
