@@ -109,7 +109,7 @@ pub(crate) async fn apply_install_fdb_nhg_row(
 /// stamp. Mainline `AF_BRIDGE` parses FDB adds with a NULL attribute
 /// policy and silently drops the stamp — a forward-compatible no-op
 /// that becomes effective once kernel FDB support lands.
-fn build_fdb_nhg_message(
+pub(super) fn build_fdb_nhg_message(
     vxlan_ifindex: u32,
     mac: MacAddress,
     vlan: Option<u16>,
@@ -203,7 +203,7 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
 /// upstream readiness probe is the primary check; this function is
 /// belt-and-suspenders for the case where link state changes between
 /// the probe pass and the apply pass.
-fn check_cve_guard_and_get_target(
+pub(super) fn check_cve_guard_and_get_target(
     cache: &LinkCache,
     vni: EvpnInstanceId,
 ) -> Result<FdbVxlanTarget, DataplaneError> {
@@ -315,6 +315,29 @@ mod tests {
         let target = check_cve_guard_and_get_target(&cache, vni).unwrap();
         assert_eq!(target.ifindex, 11);
         assert_eq!(target.source_vni, None);
+    }
+
+    /// The guard also covers the path that writes only the VXLAN row. It must
+    /// refuse before anything is sent.
+    #[tokio::test]
+    async fn cve_guard_covers_a_self_only_group_row() {
+        let mut request =
+            super::super::scripted_socket::request(|request| panic!("sent {request:?}"));
+        let error = super::super::fdb::apply_remote_self(
+            &mut request,
+            &make_cache(100, Some(false)),
+            EvpnInstanceId::new(100).unwrap(),
+            MacAddress::new([2, 0, 0, 0, 0, 1]),
+            None,
+            None,
+            Some(crate::dataplane::SelfTarget::Group(7)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, DataplaneError::InvalidArgument(_)),
+            "{error}"
+        );
     }
 
     #[test]
