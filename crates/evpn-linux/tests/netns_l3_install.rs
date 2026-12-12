@@ -2370,9 +2370,10 @@ async fn route_dump_skip_decision() {
         expect(Gone, "policy rule removed").await;
 
         // An `unreachable` rule gives the same error as a table without a
-        // match. It counts only after the rule that selects the VRF's table.
+        // match, and so does a `goto` past the rule that selects the VRF's
+        // table. An `unreachable` rule after that one is harmless.
         table("add", &format!("{route} dev d0"));
-        for action in ["unreachable", "prohibit", "blackhole"] {
+        for action in ["unreachable", "prohibit", "blackhole", "goto 32766"] {
             ip(&format!(
                 "{family} rule add priority 100 to {route} {action}"
             ));

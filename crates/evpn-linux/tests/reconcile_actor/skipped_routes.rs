@@ -168,23 +168,50 @@ async fn a_route_found_by_a_lookup_is_read_again_soon() {
     h.shutdown().await;
 }
 
-/// Every read skips a route that every lookup finds. It stays, and the
-/// extra reads back off.
+/// Every read skips routes that every lookup finds. They stay, and the
+/// extra reads back off, also with more routes than one pass asks about.
 #[tokio::test(start_paused = true)]
-async fn a_route_that_no_read_shows_does_not_loop() {
-    let mut h = harness_with(&prefixes(1)).await;
-    h.handle.set_route_lookup_answer(Present, Duration::ZERO);
+async fn routes_that_no_read_shows_do_not_loop() {
+    for count in [1, 10_001] {
+        let mut h = harness_with(&prefixes(count)).await;
+        h.handle.set_route_lookup_answer(Present, Duration::ZERO);
+        kernel_has(&h, &[]);
+        let all = Some(count as usize);
+        assert_eq!(read(&mut h, 2).await, all);
+        let reads = h.handle.route_observation_reads();
+        let _ = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                assert_eq!(reported(&h.report_rx.recv().await.unwrap()), all);
+            }
+        })
+        .await;
+        let reads = h.handle.route_observation_reads() - reads;
+        assert!(
+            (10..40).contains(&reads),
+            "{count} routes: {reads} reads in one minute"
+        );
+        h.shutdown().await;
+    }
+}
+
+/// One route is found again and again, so the reads have backed off. That
+/// must not delay the withdrawal of another route.
+#[tokio::test(start_paused = true)]
+async fn a_found_route_does_not_delay_a_withdrawal() {
+    let all = prefixes(2);
+    let mut h = harness_with(&all).await;
+    h.handle.set_found_route(all[0]);
+    h.handle.set_route_lookup_answer(Unproven, Duration::ZERO);
+    kernel_has(&h, &all[1..]);
+    assert_eq!(read(&mut h, 2).await, Some(2));
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    while h.report_rx.try_recv().is_ok() {}
     kernel_has(&h, &[]);
-    assert_eq!(read(&mut h, 2).await, Some(1));
-    let reads = h.handle.route_observation_reads();
-    let _ = tokio::time::timeout(Duration::from_mins(1), async {
-        loop {
-            assert_eq!(reported(&h.report_rx.recv().await.unwrap()), Some(1));
-        }
-    })
-    .await;
-    let reads = h.handle.route_observation_reads() - reads;
-    assert!((10..40).contains(&reads), "{reads} reads in one minute");
+    assert_eq!(read(&mut h, 3).await, Some(2));
+    let start = Instant::now();
+    while reported(&h.report_rx.recv().await.unwrap()) != Some(1) {}
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     h.shutdown().await;
 }
 

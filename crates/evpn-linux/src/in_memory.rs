@@ -85,6 +85,8 @@ struct State {
     route_observation_reads: usize,
     /// Answer to every route lookup and how long it takes.
     route_lookup_answer: (RoutePresence, Duration),
+    /// Prefixes that every lookup finds, whatever the answer above.
+    found_routes: BTreeSet<EvpnIpPrefixValue>,
     /// Prefixes looked up, in order.
     route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -297,6 +299,7 @@ impl InMemoryDataplane {
                 ip_vrf_routes: IpVrfRouteDump::default(),
                 route_observation_reads: 0,
                 route_lookup_answer: (RoutePresence::Unproven, Duration::ZERO),
+                found_routes: BTreeSet::new(),
                 route_lookups: Vec::new(),
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
@@ -503,7 +506,12 @@ impl Dataplane for InMemoryDataplane {
         let (presence, delay) = {
             let mut state = self.state.lock().expect("poisoned");
             state.route_lookups.push(prefix);
-            state.route_lookup_answer
+            let (presence, delay) = state.route_lookup_answer;
+            if state.found_routes.contains(&prefix) {
+                (RoutePresence::Present, delay)
+            } else {
+                (presence, delay)
+            }
         };
         // Even a zero sleep takes a timer tick.
         if !delay.is_zero() {
@@ -2210,6 +2218,15 @@ impl InMemoryHandle {
     /// Set the answer to every later route lookup and how long it takes.
     pub fn set_route_lookup_answer(&self, presence: RoutePresence, delay: Duration) {
         self.state.lock().expect("poisoned").route_lookup_answer = (presence, delay);
+    }
+
+    /// Let every later lookup find `prefix`.
+    pub fn set_found_route(&self, prefix: EvpnIpPrefixValue) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .found_routes
+            .insert(prefix);
     }
 
     /// Prefixes looked up so far, in order.
