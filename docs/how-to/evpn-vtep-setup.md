@@ -315,12 +315,6 @@ Set `advertise_svi_mac = true` on the instance to originate a Type 2 for
 the bridge's own MAC (RFC 9135 §6.1). This requires `bridge` to be set;
 rustbgpd reads the bridge MAC from the probe — no extra netdev step.
 
-Do not pin the bridge's own MAC as a `master static` FDB entry on an access
-port (for example with `bridge fdb replace <bridge-mac> dev <port> master
-static`) while `advertise_svi_mac = true`: both the SVI and local-MAC
-originators would claim the same Type 2 route, and withdrawing the last
-advertiser would remove the route even though the other still tracks it.
-
 ### VLAN-aware bundle members
 
 To carry several broadcast domains in one EVI under distinct Ethernet Tags
