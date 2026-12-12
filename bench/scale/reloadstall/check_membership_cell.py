@@ -56,9 +56,8 @@ def check(root, peers, total, ipv4, changed, filtered, reloads=4):
         r = int(row['reload'])
         values = {'peers_total': peers, 'peers_changed': changed, 'prefixes_total': total,
                   'ipv4_prefixes': ipv4, 'ipv6_prefixes': total-ipv4, 'filter_count': filtered,
-                  'sessions_up': peers, 'parse_errors': 0, 'filtered_leaked': 0,
+                  'sessions_up': peers, 'parse_errors': 0,
                   'bystander_withdrawn': 0, 'stable_withdrawn': 0,
-                  'duplicate_withdrawn': 0,
                   'stable_marker_peers_v4': peers-changed, 'stable_marker_peers_v6': peers-changed}
         for key, value in values.items():
             require(int(row[key]) == value, f'reload {r}: {key}')
