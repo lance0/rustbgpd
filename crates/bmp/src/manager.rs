@@ -688,6 +688,7 @@ impl BmpManager {
                     && self.peer_up_cache.contains_key(&peer)
                     && !collectors.is_empty();
                 if accepted {
+                    replay.mark_view_reset();
                     let cached = self.peer_up_cache[&peer].1.clone();
                     let mut down_info = peer_info.clone();
                     down_info.is_rib_out = false;

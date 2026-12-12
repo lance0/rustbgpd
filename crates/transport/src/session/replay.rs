@@ -16,29 +16,19 @@ use crate::PeerCommandError;
 /// Same bounded operation window as the daemon's RIB scheduling request.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Reject a reserved RIB slot whose manager closed before the send.
-pub(super) fn ensure_rib_open(
-    sender: &tokio::sync::mpsc::Sender<RibUpdate>,
-) -> Result<(), PeerCommandError> {
-    if sender.is_closed() {
-        Err(PeerCommandError::ReplayUnavailable(
-            "RIB manager is unavailable".into(),
-        ))
-    } else {
-        Ok(())
+/// Name the collector consequence when BMP already cleared a view for `replay`.
+/// Both arms keep the gRPC status the bare error maps to.
+fn explain_view_reset(replay: &BmpReplay, error: PeerCommandError) -> PeerCommandError {
+    if !replay.view_reset() {
+        return error;
     }
-}
-
-/// Append the collector consequence to a failure after BMP Begin reset it.
-pub(super) fn after_collector_reset(error: PeerCommandError) -> PeerCommandError {
+    let message = format!(
+        "{error}; the collector's view of this neighbor is empty until a replay succeeds \
+         or a new session starts; repeat the replay"
+    );
     match error {
-        PeerCommandError::ReplayUnavailable(message) => {
-            PeerCommandError::ReplayUnavailable(format!(
-                "{message}; the collector's view of this neighbor is empty until a replay \
-                 succeeds or a new session starts; repeat the replay"
-            ))
-        }
-        other => other,
+        PeerCommandError::ReplayUnavailable(_) => PeerCommandError::ReplayUnavailable(message),
+        _ => PeerCommandError::CommandFailed(message),
     }
 }
 
@@ -49,8 +39,6 @@ pub(super) struct PendingReplay {
     pub(super) peer_info: BmpPeerInfo,
     pub(super) end_of_rib: Vec<Bytes>,
     pub(super) handed_off: bool,
-    /// Begin reached BMP, so its collector view may already be reset.
-    pub(super) collector_reset: bool,
     pub(super) scheduling: Option<oneshot::Receiver<Result<(), rustbgpd_rib::RibCommandError>>>,
     pub(super) reply: Option<oneshot::Sender<Result<(), PeerCommandError>>>,
 }
@@ -58,8 +46,9 @@ pub(super) struct PendingReplay {
 impl Drop for PendingReplay {
     fn drop(&mut self) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
-                "replay scheduling canceled".into(),
+            let _ = reply.send(Err(explain_view_reset(
+                &self.replay,
+                PeerCommandError::ReplayUnavailable("replay scheduling canceled".into()),
             )));
         }
         if !self.handed_off {
@@ -94,11 +83,6 @@ pub(super) async fn poll_completion(
                 () = reply.closed() => Err(PeerCommandError::ReplayUnavailable("replay caller canceled before acknowledgement".into())),
             }
         }).await.unwrap_or(Err(PeerCommandError::TimedOut { operation: "replay_outbound", deadline: REPLAY_TIMEOUT }));
-        let result = if pending.collector_reset {
-            result.map_err(after_collector_reset)
-        } else {
-            result
-        };
         return ReplayProgress::Scheduled(result);
     }
     let Some(completed) = completed else {
@@ -244,7 +228,6 @@ impl PeerSession {
             peer_info: peer_info.clone(),
             end_of_rib: Vec::new(),
             handed_off: false,
-            collector_reset: false,
             scheduling: None,
             reply: None,
         });
@@ -276,9 +259,6 @@ impl PeerSession {
             // even if enrollment later fails or the caller cancels. Ordinary
             // BMP EoRs must not certify that abandoned capture.
             self.replay_eor_suppressed = true;
-            if let Some(pending) = self.pending_replay.as_mut() {
-                pending.collector_reset = true;
-            }
             if !self
                 .await_replay_admission(enrolled, &mut response, deadline)
                 .await?
@@ -293,11 +273,13 @@ impl PeerSession {
                     "replay scheduling canceled".into(),
                 ));
             }
-            let sender = permit.release();
-            ensure_rib_open(&sender)?;
-            let permit = sender.reserve_owned().await.map_err(|_| {
-                PeerCommandError::ReplayUnavailable("RIB manager is unavailable".into())
-            })?;
+            // A permit outlives its receiver: sending into a closed queue
+            // succeeds and would leave the caller waiting for the deadline.
+            if self.rib_tx.is_closed() {
+                return Err(PeerCommandError::ReplayUnavailable(
+                    "RIB manager is unavailable".into(),
+                ));
+            }
             permit.send(RibUpdate::ReplayPeerOutbound {
                 peer: self.rib_peer(),
                 session_id: self.session_identity.id,
@@ -316,16 +298,7 @@ impl PeerSession {
                 }
             }
             Err(error) => {
-                let error = if self
-                    .pending_replay
-                    .as_ref()
-                    .is_some_and(|pending| pending.collector_reset)
-                {
-                    after_collector_reset(error)
-                } else {
-                    error
-                };
-                let _ = response.send(Err(error));
+                let _ = response.send(Err(explain_view_reset(&replay, error)));
                 self.cancel_outbound_replay();
             }
         }
@@ -401,11 +374,14 @@ impl PeerSession {
         let completed = match progress {
             ReplayProgress::Scheduled(mut result) => {
                 if let Some(pending) = &mut self.pending_replay {
-                    if !pending.replay.is_valid() {
+                    // The RIB cancels the token when it refuses, so keep an
+                    // error that already names the cause.
+                    if result.is_ok() && !pending.replay.is_valid() {
                         result = Err(PeerCommandError::ReplayUnavailable(
                             "replay expired or was canceled before acknowledgement".into(),
                         ));
                     }
+                    result = result.map_err(|error| explain_view_reset(&pending.replay, error));
                     pending.scheduling = None;
                     let failed = result.is_err();
                     let delivered = pending

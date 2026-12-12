@@ -24,6 +24,7 @@ pub struct BmpRpkiValidationCounts {
 pub struct BmpReplay {
     deadline: std::time::Instant,
     canceled: std::sync::atomic::AtomicBool,
+    view_reset: std::sync::atomic::AtomicBool,
     enrollment: std::sync::Mutex<Option<oneshot::Sender<bool>>>,
 }
 
@@ -36,6 +37,7 @@ impl BmpReplay {
             std::sync::Arc::new(Self {
                 deadline: std::time::Instant::now() + timeout,
                 canceled: std::sync::atomic::AtomicBool::new(false),
+                view_reset: std::sync::atomic::AtomicBool::new(false),
                 enrollment: std::sync::Mutex::new(Some(reply)),
             }),
             enrolled,
@@ -53,6 +55,18 @@ impl BmpReplay {
     pub fn is_valid(&self) -> bool {
         !self.canceled.load(std::sync::atomic::Ordering::SeqCst)
             && std::time::Instant::now() < self.deadline
+    }
+
+    /// Whether the manager started clearing a collector's view for this
+    /// replay. Survives cancellation: a failed replay does not restore it.
+    #[must_use]
+    pub fn view_reset(&self) -> bool {
+        self.view_reset.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_view_reset(&self) {
+        self.view_reset
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn acknowledge(&self, accepted: bool) {
