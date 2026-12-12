@@ -1420,6 +1420,10 @@ mod tests {
     /// the displaced earlier task's withdraw also arrives (receiving `NotFound`),
     /// the per-VNI count returns cleanly to 0 and API ownership is unblocked.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single end-to-end test covering both last-writer-withdraws-first orders with real tasks and API"
+    )]
     async fn shared_route_last_writer_withdraws_first_both_orders_clear_count_and_unblock_api() {
         for svi_second in [true, false] {
             let instances = instance_table(true);

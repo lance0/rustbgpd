@@ -5018,6 +5018,10 @@ fn evpn_local_ownership_transition_table() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single matrix test covering all four SVI/originator orders with API interleaving"
+)]
 fn evpn_local_ownership_svi_and_originator_all_four_orders_and_api() {
     use crate::update::{LocalEvpnOrigin, RibCommandError};
 
