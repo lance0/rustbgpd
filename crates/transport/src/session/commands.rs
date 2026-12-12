@@ -1768,11 +1768,6 @@ impl PeerSession {
     )]
     pub(super) async fn handle_remaining_command(&mut self, cmd: PeerCommand) -> ControlFlow<()> {
         if !self.rib_backlog.is_empty() {
-            let refused = || {
-                PeerCommandError::CommandFailed(
-                    "session has pending RIB admission; retry the command".into(),
-                )
-            };
             // A conditional retirement that keeps the session changes
             // nothing, so it is answered below as usual.
             let state = self.fsm.state();
@@ -1798,7 +1793,7 @@ impl PeerSession {
                 | PeerCommand::UpdateGracefulShutdown { reply, .. }
                     if !fleet_paced =>
                 {
-                    let _ = reply.send(Err(refused()));
+                    let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::ApplyTcpAoAddOnly { reply, .. }
@@ -1809,11 +1804,11 @@ impl PeerSession {
                 | PeerCommand::CommitTcpAoSelection { reply, .. }
                 | PeerCommand::PreflightTcpAoDelete { reply, .. }
                 | PeerCommand::ApplyTcpAoDelete { reply, .. } => {
-                    let _ = reply.send(Err(refused()));
+                    let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::UpdateRuntimeConfig { reply, .. } if !fleet_paced => {
-                    let _ = reply.send(Err(refused()));
+                    let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::ReplayOutbound { reply } => {
@@ -1831,7 +1826,7 @@ impl PeerSession {
                     // A refusal keeps the live actor owned by its caller;
                     // dropping the reply would falsely report retirement.
                     if ticket.claim() {
-                        let _ = reply.send(Err(refused()));
+                        let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
                     }
                     return ControlFlow::Continue(());
                 }

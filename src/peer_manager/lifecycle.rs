@@ -2084,7 +2084,8 @@ impl PeerManager {
             .await
         {
             Ok(()) => OwnedHotUpdatePeerOutcome::Success,
-            // Raised only by a refused policy step, before any effect.
+            // Raised only by a refusal of the update's first step, before
+            // any effect.
             Err(error @ PeerLifecycleError::Precondition(_)) => {
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(error)
             }
@@ -2106,8 +2107,9 @@ impl PeerManager {
     )]
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
-    /// prior (compensation), which no session refuses. `window` is the
-    /// retry allowance the owning operation shares across its peers.
+    /// prior (compensation), which is never refused for missing Route Refresh.
+    /// `window` is the retry allowance the owning operation shares across its
+    /// peers.
     pub(super) async fn hot_update_peer_in_place(
         &mut self,
         config: PeerManagerNeighborConfig,
@@ -2222,9 +2224,18 @@ impl PeerManager {
                 )
                 .await
                 .map_err(|error| {
-                    PeerLifecycleError::Internal(format!(
-                        "failed to hot-apply runtime knobs to {peer}: {error}"
-                    ))
+                    let refused = matches!(
+                        error,
+                        rustbgpd_transport::PeerCommandError::PendingRibAdmission
+                    );
+                    let message = format!("failed to hot-apply runtime knobs to {peer}: {error}");
+                    // With no policy step before it, a refused knob change is
+                    // the update's first step, and it had no effect.
+                    if refused && !policies_changed {
+                        PeerLifecycleError::Precondition(message)
+                    } else {
+                        PeerLifecycleError::Internal(message)
+                    }
                 })?;
         }
 
@@ -2320,7 +2331,7 @@ impl PeerManager {
             }
             // Earlier steps may already have taken effect, so an enable
             // refusal here is not a no-effect `Precondition`: that class is
-            // reserved for the refused policy step above.
+            // reserved for a refusal of the first step above.
             Some(true) if !enabled && self.hold_against_config_enable(&peer, &config).is_none() => {
                 self.start_enabled_peer(peer.clone(), false).await.map_err(
                     |error| match error {

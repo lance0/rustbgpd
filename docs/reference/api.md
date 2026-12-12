@@ -5307,8 +5307,10 @@ pending-delete count, and whether periodic drift recovery latched off
 after a permanent dump failure. `orphan_nexthops_count` and
 `pending_delete_count` cover L2 FDB-NHG nexthops;
 `l3_orphan_nexthops_count` and `l3_pending_delete_count` report the same
-state for L3 (all-active Type 5) FDB nexthops, which share the retry
-queue.
+state for L3 (all-active Type 5) FDB nexthops, which share the cleanup
+queue (newly retired IDs awaiting a reference check, IDs held by a live
+kernel FDB or group reference and checked again every 60 seconds, and
+transient kernel delete retries).
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

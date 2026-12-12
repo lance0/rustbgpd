@@ -1379,6 +1379,8 @@ struct BgpMetricsInner {
     evpn_fdb_nhg_drift_groups_replaced: IntCounter,
     evpn_fdb_nhg_orphans_cleaned: IntCounter,
     evpn_fdb_nhg_drift_disabled: IntCounter,
+    evpn_fdb_nhg_census_deferred: IntCounter,
+    evpn_fdb_nhg_pending_deletes: IntGaugeVec,
     evpn_fdb_single_dst_adopted: IntCounter,
     evpn_fdb_single_dst_reaped: IntCounter,
     evpn_l3_route_adopted: IntCounter,
@@ -2697,11 +2699,10 @@ impl BgpMetrics {
 
         let update_group_residue_entries = IntGauge::new(
             "bgp_update_group_residue_entries",
-            "Withdrawal residue currently held for dirty update-group members: \
-             group tombstones (unicast + VPN) plus per-member pending extra \
-             withdraws. Bounded in practice by the resync timer; a sustained \
-             climb means a wedged member is accumulating residue its resync \
-             never clears.",
+            "Shared unicast and VPN withdrawal entries plus pending extra \
+             withdrawals per update-group member. Shared entries can grow \
+             while any member is behind and clear when none are behind. \
+             A member's own entries clear when it catches up or its session ends.",
         )
         .expect("valid metric definition");
 
@@ -3665,6 +3666,21 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let evpn_fdb_nhg_census_deferred = IntCounter::new(
+            "evpn_fdb_nhg_census_deferred_total",
+            "Nexthop reference checks that failed or timed out; cleanup was put off.",
+        )
+        .expect("valid metric definition");
+
+        let evpn_fdb_nhg_pending_deletes = IntGaugeVec::new(
+            Opts::new(
+                "evpn_fdb_nhg_pending_deletes",
+                "Retired FDB nexthop IDs waiting for garbage collection, by layer (l2, l3) and reason (held_by_reference, delete_failed, pending).",
+            ),
+            &["layer", "reason"],
+        )
+        .expect("valid metric definition");
+
         let evpn_fdb_single_dst_adopted = IntCounter::new(
             "evpn_fdb_single_dst_adopted_total",
             "Single-dst extern_learn FDB rows adopted at startup from a previous daemon lifetime (ADR-0079).",
@@ -4567,6 +4583,12 @@ impl BgpMetrics {
             .register(Box::new(evpn_fdb_nhg_drift_disabled.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(evpn_fdb_nhg_census_deferred.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(evpn_fdb_nhg_pending_deletes.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(evpn_fdb_single_dst_adopted.clone()))
             .expect("metric not already registered");
         registry
@@ -4895,6 +4917,8 @@ impl BgpMetrics {
             evpn_fdb_nhg_drift_groups_replaced,
             evpn_fdb_nhg_orphans_cleaned,
             evpn_fdb_nhg_drift_disabled,
+            evpn_fdb_nhg_census_deferred,
+            evpn_fdb_nhg_pending_deletes,
             evpn_fdb_single_dst_adopted,
             evpn_fdb_single_dst_reaped,
             evpn_l3_route_adopted,
@@ -8351,6 +8375,23 @@ impl BgpMetrics {
         self.0.evpn_fdb_nhg_drift_disabled.inc_by(delta);
     }
 
+    /// Increment nexthop garbage-collection census-deferred counter.
+    pub fn add_evpn_fdb_nhg_census_deferred(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.0.evpn_fdb_nhg_census_deferred.inc_by(delta);
+    }
+
+    /// Set the current count of retired FDB nexthop IDs waiting for garbage
+    /// collection for `(layer, reason)`.
+    pub fn set_evpn_fdb_nhg_pending_deletes(&self, layer: &str, reason: &str, value: i64) {
+        self.0
+            .evpn_fdb_nhg_pending_deletes
+            .with_label_values(&[layer, reason])
+            .set(value);
+    }
+
     /// Increment the ADR-0079 single-dst FDB adoption counter.
     pub fn add_evpn_fdb_single_dst_adopted(&self, delta: u64) {
         if delta == 0 {
@@ -11467,13 +11508,18 @@ mod tests {
         m.add_evpn_fdb_nhg_drift_groups_replaced(3);
         m.add_evpn_fdb_nhg_orphans_cleaned(4);
         m.add_evpn_fdb_nhg_drift_disabled(1);
+        m.add_evpn_fdb_nhg_census_deferred(7);
         m.add_evpn_fdb_single_dst_adopted(5);
         m.add_evpn_fdb_single_dst_reaped(6);
+        m.set_evpn_fdb_nhg_pending_deletes("l2", "held_by_reference", 3);
+        m.set_evpn_fdb_nhg_pending_deletes("l2", "delete_failed", 1);
+        m.set_evpn_fdb_nhg_pending_deletes("l3", "held_by_reference", 2);
 
         assert_eq!(m.0.evpn_fdb_nhg_drift_members_repaired.get(), 2);
         assert_eq!(m.0.evpn_fdb_nhg_drift_groups_replaced.get(), 3);
         assert_eq!(m.0.evpn_fdb_nhg_orphans_cleaned.get(), 4);
         assert_eq!(m.0.evpn_fdb_nhg_drift_disabled.get(), 1);
+        assert_eq!(m.0.evpn_fdb_nhg_census_deferred.get(), 7);
         assert_eq!(m.0.evpn_fdb_single_dst_adopted.get(), 5);
         assert_eq!(m.0.evpn_fdb_single_dst_reaped.get(), 6);
 
@@ -11481,9 +11527,23 @@ mod tests {
         assert!(text.contains("evpn_fdb_nhg_drift_members_repaired_total 2"));
         assert!(text.contains("evpn_fdb_nhg_drift_groups_replaced_total 3"));
         assert!(text.contains("evpn_fdb_nhg_orphans_cleaned_total 4"));
+        assert!(text.contains("evpn_fdb_nhg_census_deferred_total 7"));
         assert!(text.contains("evpn_fdb_single_dst_adopted_total 5"));
         assert!(text.contains("evpn_fdb_single_dst_reaped_total 6"));
         assert!(text.contains("evpn_fdb_nhg_drift_disabled_total 1"));
+        assert!(
+            text.contains(
+                "evpn_fdb_nhg_pending_deletes{layer=\"l2\",reason=\"held_by_reference\"} 3"
+            )
+        );
+        assert!(
+            text.contains("evpn_fdb_nhg_pending_deletes{layer=\"l2\",reason=\"delete_failed\"} 1")
+        );
+        assert!(
+            text.contains(
+                "evpn_fdb_nhg_pending_deletes{layer=\"l3\",reason=\"held_by_reference\"} 2"
+            )
+        );
     }
 
     #[test]

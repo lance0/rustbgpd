@@ -37,6 +37,12 @@ struct GenerationSessionCounters {
     /// Runs once, with the chain of the first export-policy update this
     /// session installs, before that update is acknowledged.
     on_export_install: Mutex<Option<ExportInstallHook>>,
+    /// Once this many export updates are installed (0: never), refuse the
+    /// rest before any change, as a session does that holds a message for a
+    /// full RIB mailbox.
+    refuse_exports_after: AtomicU32,
+    /// Refuse this many runtime-config updates the same way.
+    refuse_runtime_updates: AtomicU32,
     runtime_config_updates: AtomicU32,
     runtime_knobs: Mutex<Vec<rustbgpd_transport::PeerRuntimeConfigUpdate>>,
     drop_runtime_reply: AtomicBool,
@@ -103,6 +109,15 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                             )));
                         continue;
                     }
+                    let refuse_after = in_task.refuse_exports_after.load(Ordering::SeqCst);
+                    if refuse_after != 0
+                        && in_task.export_installs.load(Ordering::SeqCst) >= refuse_after
+                    {
+                        let _ = reply.send(Err(
+                            rustbgpd_transport::PeerCommandError::PendingRibAdmission,
+                        ));
+                        continue;
+                    }
                     if let Some(owners) = policy.as_deref().and_then(PolicyOwners::observe) {
                         in_task.export_owners.lock().unwrap().push(owners);
                     }
@@ -118,6 +133,15 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     answer_policy_update(&in_task.late_export_acks, reply);
                 }
                 PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                    if in_task.refuse_runtime_updates.load(Ordering::SeqCst) > 0 {
+                        in_task
+                            .refuse_runtime_updates
+                            .fetch_sub(1, Ordering::SeqCst);
+                        let _ = reply.send(Err(
+                            rustbgpd_transport::PeerCommandError::PendingRibAdmission,
+                        ));
+                        continue;
+                    }
                     *in_task.runtime_remove_private_as.lock().unwrap() =
                         Some(config.remove_private_as);
                     let updates = in_task
@@ -2574,6 +2598,89 @@ async fn hot_update_failure_fences_after_policy_effects() {
     assert_eq!(harness.mgr.current_config, candidate);
     assert_eq!(harness.export_med("10.0.0.2"), Some(20));
     harness.shutdown().await;
+}
+
+/// A generation has published a dataset and moved one peer's policy when
+/// another peer's session, waiting on a full RIB mailbox, refuses its limit
+/// change. That refusal had no effect, so the unwind decides the outcome: it
+/// is exact if the moved peer takes its prior policy back, and fences if that
+/// session refuses too, since it still runs the candidate.
+#[tokio::test]
+async fn refused_limit_after_policy_effects_unwinds_or_fences() {
+    let moved: IpAddr = "10.0.0.9".parse().unwrap();
+    let refusing: IpAddr = "10.0.0.2".parse().unwrap();
+    for restore_refused in [false, true] {
+        let fixture = dataset_generation_fixture();
+        std::fs::write(
+            fixture.dir.path().join("members.rpol"),
+            format!("{DATASET_RPOL}\npolicy other-out {{ term all {{ set med 20; accept }} }}"),
+        )
+        .unwrap();
+        let prior = fixture.load();
+        let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
+        let mut harness = GenerationHarness::new(&prior);
+        let prior_export = harness.mgr.peers[&key(moved)].export_policy.clone();
+        harness.counters[&refusing]
+            .refuse_runtime_updates
+            .store(1, Ordering::SeqCst);
+        if restore_refused {
+            harness.counters[&moved]
+                .refuse_exports_after
+                .store(1, Ordering::SeqCst);
+        }
+        // Only the bystander's chain and the group's limit move.
+        let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+        let edited = toml
+            .replace("max_prefixes = 1000", "max_prefixes = 2000")
+            .replace(
+                "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
+                "hold_time = 180\nexport_policy_chain = [\"other-out\"]",
+            );
+        std::fs::write(&fixture.config_path, edited).unwrap();
+        let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+        let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+
+        let outcome = Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, actions, prepared),
+        )
+        .await;
+
+        assert_eq!(live.pin().generation, 3, "published, then restored");
+        assert_eq!(live.pin().data.records(), 1, "the prior contents");
+        assert_eq!(harness.mgr.current_config, prior);
+        let limited = &harness.mgr.peers[&key(refusing)];
+        assert_eq!(limited.transport_config.max_prefixes, Some(1000));
+        assert_eq!(harness.runtime_config_updates("10.0.0.2"), 0);
+        let peer = &harness.mgr.peers[&key(moved)];
+        let installed = harness.counters[&moved]
+            .installed_export
+            .lock()
+            .unwrap()
+            .clone();
+        if restore_refused {
+            let ReloadGenerationOutcome::CompensationAmbiguous(error) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(
+                error.contains("restoring the prior generation failed"),
+                "{error}"
+            );
+            assert_ne!(installed, prior_export, "the session runs the candidate");
+            assert!(peer.export_install_unknown);
+        } else {
+            let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(error.contains("pending RIB admission"), "{error}");
+            assert!(error.contains("prior generation restored"), "{error}");
+            assert_eq!(harness.export_installs("10.0.0.9"), 2, "there and back");
+            assert_eq!(installed, prior_export);
+            assert!(peer.policy_settled(None, prior_export.as_ref()));
+        }
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
