@@ -1,5 +1,5 @@
-//! `SoftResetIn` status: drive the real `SoftResetTarget::send` against a
-//! controlled session and map its failure exactly as the command arm does.
+//! `SoftResetIn` status: send the real command through the manager's dispatch
+//! against a controlled session and assert the status its caller receives.
 
 use super::*;
 use rustbgpd_api::peer_types::PeerLifecycleError;
