@@ -3784,6 +3784,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ),
             };
             if permanently_suppressed {
+                // Nothing runs this op, so nothing would clear an entry that
+                // an earlier failed SELF repair of the same MAC left behind.
+                let key = (fdb_op_vni(op), fdb_op_mac(op));
+                if is_fdb_write(op) && !self_legs.contains(&key) {
+                    self.state.retry.record_success(key);
+                }
                 continue;
             }
 
@@ -6054,6 +6060,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             self.state.retry.record_success((vni, mac));
                         }
                         Err(error) if error.stops_fdb_pass() => {
+                            let now = self.state.now_ms();
+                            self.state.retry.record_failure((vni, mac), now);
                             if matches!(&error, DataplaneError::Unconfirmed(_)) {
                                 tracing::warn!(
                                     error = %error,
@@ -6074,8 +6082,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                     receipt,
                                 });
                             } else {
-                                let now = self.state.now_ms();
-                                self.state.retry.record_failure((vni, mac), now);
                                 tracing::warn!(
                                     error = %error,
                                     ?vni,
@@ -6747,15 +6753,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             PendingFdbAttempt::Op(op) => op,
         };
-        // The snapshot, not the failure backoff, decides this pass.
+        // The snapshot, not the failure backoff, decides this pass. The entry
+        // stays, so that a write that never gets an answer runs last.
+        let now_ms = self.state.now_ms();
         match &op {
             DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
-                self.state.flood_retry.record_success((*vni, *dst));
+                self.state.flood_retry.make_due((*vni, *dst), now_ms);
             }
             _ => self
                 .state
                 .retry
-                .record_success((fdb_op_vni(&op), fdb_op_mac(&op))),
+                .make_due((fdb_op_vni(&op), fdb_op_mac(&op)), now_ms),
         }
         match fdb_attempt_outcome(&op, snapshot, &self.state) {
             FdbSettlement::Applied => {
@@ -6906,8 +6914,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         receipt: SelfReceiptAction,
     ) {
         use FdbSettlement::{Applied, Replaced, Retry};
-        // The snapshot, not the failure backoff, decides this pass.
-        self.state.retry.record_success((vni, mac));
+        // The snapshot, not the failure backoff, decides this pass. The entry
+        // stays, so that a write that never gets an answer runs last.
+        let now_ms = self.state.now_ms();
+        self.state.retry.make_due((vni, mac), now_ms);
         let row = snapshot.find_fdb_in_vlan(vni, mac, vlan);
         // Only the exact repair-shaped SELF leg proves this path's
         // write; a full-pair, stamped, permanent, or foreign row at the
@@ -8248,6 +8258,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             ?vni,
                             %mac,
                             ?vlan,
+                            remaining = self.state.owned.len(),
                             "shutdown remote FDB lookup failed; stopping remaining suspect drain"
                         );
                         break;

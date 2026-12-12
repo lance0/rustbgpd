@@ -3654,6 +3654,20 @@ mod tests {
         assert_eq!(one_mac.await, Some(2), "silent MAC");
     }
 
+    /// The checks on the first device are answered, but its writes never are.
+    /// That must not stop every pass ahead of the other device either.
+    #[tokio::test(start_paused = true)]
+    async fn healthy_macs_wait_once_for_a_device_with_unanswered_writes() {
+        let waits = waits_until_installed(
+            |request, _| {
+                matches!(request, RouteNetlinkMessage::NewNeighbour(row)
+                if row.header.ifindex == 11)
+            },
+            |vni, _| vni == 200,
+        );
+        assert_eq!(waits.await, Some(2));
+    }
+
     /// Both devices are silent once, then only the first one stays silent. It
     /// must not run ahead of the recovered one in every later pass.
     #[tokio::test(start_paused = true)]

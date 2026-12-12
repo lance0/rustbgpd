@@ -10484,6 +10484,72 @@ mod fdb_request_recovery {
         }
     }
 
+    /// The reply to the repair of MAC 1 is lost. The next pass settles that
+    /// write, but MAC 1 still counts as failed, so MAC 2 gets its turn first.
+    #[tokio::test(start_paused = true)]
+    async fn lost_self_reply_lets_another_mac_go_first() {
+        let (mut h, instances) = tracked_self("10.0.0.2").await;
+        let both = desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]);
+        h.intent_tx
+            .send(intent(3, instances.clone(), both.clone()))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        for (id, dst) in [(1, "10.0.0.2"), (2, "10.0.0.3")] {
+            let mut master = extern_learn_row(mac(id), dst);
+            master.dst = None;
+            h.handle.pre_load_fdb(vni(100), master);
+        }
+        h.handle.inject_self_lost_reply(false);
+        h.intent_tx
+            .send(intent(4, instances.clone(), both.clone()))
+            .unwrap();
+        wait_for_generation(&mut h, 4).await;
+        // If MAC 1 ran first again, its check would end the SELF work here.
+        h.handle.set_self_unanswered_mac(Some(mac(1)));
+        h.intent_tx.send(intent(5, instances, both)).unwrap();
+        wait_for_generation(&mut h, 5).await;
+        let row = h.handle.kernel_snapshot();
+        let row = row.find_fdb(vni(100), mac(2)).unwrap();
+        assert_eq!(row.dst, Some(ipa("10.0.0.3")));
+        h.shutdown().await;
+    }
+
+    /// The kernel refuses an update for good, then a SELF repair of the same MAC
+    /// gets no answer, then the pair is back. The refused update is planned
+    /// again but never runs, so it must not keep the repair's retry entry.
+    #[tokio::test(start_paused = true)]
+    async fn refused_update_drops_the_retry_entry_of_a_failed_self_check() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        let handle = h.handle.clone();
+        handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        for (generation, dst) in [
+            (1, "10.0.0.2"),
+            (2, "10.0.0.9"),
+            (3, "10.0.0.9"),
+            (4, "10.0.0.9"),
+        ] {
+            let mut row = extern_learn_row(mac(1), "10.0.0.2");
+            match generation {
+                2 => handle.inject_failure_permission_denied(None),
+                3 => {
+                    row.dst = None;
+                    handle.pre_load_fdb(vni(100), row);
+                    handle.set_self_unanswered_mac(Some(mac(1)));
+                }
+                4 => handle.pre_load_fdb(vni(100), row),
+                _ => {}
+            }
+            h.intent_tx
+                .send(intent(generation, instances.clone(), desired(&[(1, dst)])))
+                .unwrap();
+            wait_for_generation(&mut h, generation).await;
+        }
+        let reads = idle_reads(&mut h).await;
+        assert!(reads <= 2, "{reads} full reads while idle");
+        h.shutdown().await;
+    }
+
     /// Another program replaced the row of repaired MAC 2, and the SELF check
     /// of MAC 1 gets no answer in the same pass. The receipt for MAC 2 must
     /// still be dropped before the plan, or the plan deletes or overwrites the
