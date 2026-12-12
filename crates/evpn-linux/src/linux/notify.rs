@@ -444,25 +444,7 @@ fn classify_ip_neighbour_with_cached_mac(
     // upper device (`br0.10`) that the link cache has already tied to
     // exactly one configured `bridge_vlan` instance.
     let ifindex = msg.header.ifindex;
-    let Some(vni_raw) = cache
-        .ip_neighbour_vlan_upper_to_vni
-        .get(&ifindex)
-        .copied()
-        .or_else(|| {
-            cache.bridges.values().find_map(|b| {
-                if b.ifindex != ifindex {
-                    return None;
-                }
-                if b.vlan_filtering {
-                    // VLAN-aware bridge-neighbour notifications remain
-                    // fail-closed unless they arrive on a validated VLAN
-                    // upper device.
-                    return None;
-                }
-                b.vxlan.as_ref().map(|v| v.vni)
-            })
-        })
-    else {
+    let Some(vni_raw) = cache.ip_neighbour_vni(ifindex) else {
         debug!(
             ifindex,
             "RTNLGRP_NEIGH AF_INET[6] classifier: ifindex not a known EVPN bridge or VLAN upper; \
@@ -555,6 +537,62 @@ fn is_ip_neighbour_valid(state: NeighbourState) -> bool {
             (bits & NUD_VALID_MASK) != 0 && (bits & NUD_INVALID_MASK) == 0
         }
         _ => false,
+    }
+}
+
+fn is_ip_neighbour_revalidating(state: NeighbourState) -> bool {
+    match state {
+        NeighbourState::Delay | NeighbourState::Probe => true,
+        NeighbourState::Other(bits) => {
+            (bits & (NUD_DELAY | NUD_PROBE)) != 0 && (bits & (NUD_FAILED | NUD_INCOMPLETE)) == 0
+        }
+        _ => false,
+    }
+}
+
+/// What one dumped or looked-up `AF_INET`/`AF_INET6` neighbour row says about
+/// a local host IP binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IpRow {
+    Live {
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        ip: IpAddr,
+    },
+    Revalidating {
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        ip: IpAddr,
+    },
+    Gone,
+    Unproven,
+}
+
+/// Classify one dumped or looked-up `AF_INET`/`AF_INET6` neighbour row by the
+/// same attribution, advertisability, and state rules as live events.
+pub(super) fn ip_row(msg: &NeighbourMessage, cache: &LinkCache) -> IpRow {
+    let valid_family = matches!(
+        msg.header.family,
+        AddressFamily::Inet | AddressFamily::Inet6
+    );
+    if !valid_family || msg.header.flags.contains(NeighbourFlags::ExtLearned) {
+        return IpRow::Unproven;
+    }
+    let Some(vni) = cache
+        .ip_neighbour_vni(msg.header.ifindex)
+        .and_then(|raw| EvpnInstanceId::new(raw).ok())
+    else {
+        return IpRow::Unproven;
+    };
+    let Some(ip) = extract_ip(msg).filter(|&ip| is_advertisable_ip(ip)) else {
+        return IpRow::Unproven;
+    };
+    match extract_mac(msg) {
+        Some(mac) if is_ip_neighbour_valid(msg.header.state) => IpRow::Live { vni, mac, ip },
+        Some(mac) if is_ip_neighbour_revalidating(msg.header.state) => {
+            IpRow::Revalidating { vni, mac, ip }
+        }
+        _ => IpRow::Gone,
     }
 }
 

@@ -151,6 +151,47 @@ pub(super) fn host_lookup(ifindex: u32, mac: MacAddress, vlan: Option<u16>) -> N
     bridge_lookup_message(GuardRoot::Bridge(ifindex), mac, vlan)
 }
 
+/// Dump every `AF_INET` or `AF_INET6` neighbour row within `deadline`.
+pub(super) async fn dump_ip_rows<T>(
+    fdb_request: &mut FdbRequest,
+    family: AddressFamily,
+    deadline: tokio::time::Instant,
+    out: &mut T,
+    mut ingest: impl FnMut(&NeighbourMessage, &mut T),
+) -> Result<(), DataplaneError> {
+    fdb_request
+        .dump(
+            "neighbour",
+            request::neighbour_dump(family),
+            |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
+            deadline,
+            out,
+            |message, out| {
+                if let RouteNetlinkMessage::NewNeighbour(msg) = message {
+                    ingest(msg, out);
+                }
+            },
+        )
+        .await
+        .map_err(|err| DataplaneError::Other(format!("neighbour dump: {err}")))
+}
+
+/// Exact single-entry `RTM_GETNEIGH` lookup body for `(ifindex, ip)` (Linux >= 5.0).
+pub(super) fn ip_neighbour_lookup(ifindex: u32, ip: IpAddr) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = match ip {
+        IpAddr::V4(_) => AddressFamily::Inet,
+        IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    msg.header.ifindex = ifindex;
+    msg.attributes
+        .push(NeighbourAttribute::Destination(match ip {
+            IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+            IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+        }));
+    msg
+}
+
 /// Accumulated rows for one bridge FDB dump.
 ///
 /// The legacy-copy pass can only classify a row after the whole dump, so

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress};
-use rustbgpd_evpn_linux::{LocalHostChanges, LocalHostReader, LocalHosts};
+use rustbgpd_evpn_linux::{LocalHostChanges, LocalHostIps, LocalHostReader, LocalHosts};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -131,7 +131,7 @@ impl LocalHostResync {
         // Set the next due time before the read: a loss signaled while it
         // runs moves `due` forward again and causes another read.
         self.due = now + RESYNC_INTERVAL;
-        self.reply = reader.request(Arc::clone(instances), held.clone());
+        self.reply = reader.request(Arc::clone(instances), held.clone(), LocalHostIps::new());
         if self.reply.is_none() {
             debug!("EVPN originator: local host reader is busy or stopped");
             self.due = now + MIN_READ_GAP;

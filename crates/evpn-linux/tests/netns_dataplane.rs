@@ -39,8 +39,8 @@ use rustbgpd_evpn::{
     RouteDistinguisher, RouteTarget,
 };
 use rustbgpd_evpn_linux::{
-    Dataplane, DataplaneOp, InstanceProbe, KernelEvent, LinuxDataplane, LocalHostReader,
-    LocalHosts, ReapOutcome,
+    Dataplane, DataplaneOp, InstanceProbe, KernelEvent, LinuxDataplane, LocalHostIps,
+    LocalHostReader, LocalHosts, ReapOutcome,
 };
 
 fn netns_gate() -> bool {
@@ -2019,9 +2019,9 @@ fn send_ethernet_frames_batch(dev: &str, start: u32, count: u32) {
     run("python3", &["-c", &script]);
 }
 
-/// Local hosts a test holds in the originator's place.
+/// Local hosts and IPs a test holds in the originator's place.
 #[derive(Default)]
-struct HeldHosts(LocalHosts);
+struct HeldHosts(LocalHosts, LocalHostIps);
 
 impl HeldHosts {
     fn apply(&mut self, observation: &LocalMacObservation) {
@@ -2032,8 +2032,28 @@ impl HeldHosts {
             LocalMacObservation::Aged { vni, mac }
             | LocalMacObservation::ObservedOnVxlanPort { vni, mac } => {
                 self.0.entry(vni).or_default().remove(&mac);
+                if let Some(vni_ips) = self.1.get_mut(&vni) {
+                    vni_ips.remove(&mac);
+                }
             }
-            LocalMacObservation::IpAdded { .. } | LocalMacObservation::IpRemoved { .. } => {}
+            LocalMacObservation::IpAdded { vni, mac, ip } => {
+                self.1
+                    .entry(vni)
+                    .or_default()
+                    .entry(mac)
+                    .or_default()
+                    .insert(ip);
+            }
+            LocalMacObservation::IpRemoved { vni, mac, ip } => {
+                if let Some(vni_ips) = self.1.get_mut(&vni)
+                    && let Some(set) = vni_ips.get_mut(&mac)
+                {
+                    set.remove(&ip);
+                    if set.is_empty() {
+                        vni_ips.remove(&mac);
+                    }
+                }
+            }
         }
     }
 
@@ -2053,7 +2073,7 @@ impl HeldHosts {
         instances: &Arc<EvpnInstanceTable>,
     ) -> Vec<LocalMacObservation> {
         let changes = reader
-            .request(Arc::clone(instances), self.0.clone())
+            .request(Arc::clone(instances), self.0.clone(), self.1.clone())
             .expect("reader is idle")
             .await
             .expect("reader replies")
@@ -2529,4 +2549,360 @@ async fn linux_dataplane_recovers_hosts_after_burst_overflow_inner() {
     eprintln!("burst overflow: {lost} hosts recovered after {reasons:?}");
     assert_eq!(changes.len(), lost);
     assert!(held.0[&vni100].is_empty(), "{:?}", held.0);
+}
+
+/// Real-kernel Case 1 reproducer: IPv4 and IPv6 neighbor entries already
+/// present on a VLAN-unaware bridge (`br100`) and a VLAN-aware bridge upper
+/// (`brvlan.10`) before `LinuxDataplane::connect()` must be surfaced by the
+/// local-host comparison alongside the pre-learned MACs.
+#[tokio::test]
+async fn linux_dataplane_finds_prelearned_host_ips_before_startup() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("prelearned-host-ips") {
+        linux_dataplane_finds_prelearned_host_ips_before_startup_inner().await;
+        return;
+    }
+
+    let ns = NetnsFixture::create("prelearned-host-ips");
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "linux_dataplane_finds_prelearned_host_ips_before_startup",
+        ])
+        .env("RUSTBGPD_NETNS_INNER", "prelearned-host-ips")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "inner prelearned-host-ips test failed");
+}
+
+async fn linux_dataplane_finds_prelearned_host_ips_before_startup_inner() {
+    let local_ip = "10.255.0.10";
+
+    // VLAN-unaware bridge (VNI 100) + access veth0/host0.
+    run("ip", &["link", "add", "br100", "type", "bridge"]);
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan100",
+            "type",
+            "vxlan",
+            "id",
+            "100",
+            "local",
+            local_ip,
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan100", "master", "br100"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "veth0", "type", "veth", "peer", "name", "host0",
+        ],
+    );
+    run("ip", &["link", "set", "veth0", "master", "br100"]);
+    run("ip", &["link", "set", "br100", "up"]);
+    run("ip", &["link", "set", "vxlan100", "up"]);
+    run("ip", &["link", "set", "veth0", "up"]);
+    run("ip", &["link", "set", "host0", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host0", "up"]);
+
+    // VLAN-aware bridge (VNI 200, VLAN 10) + VLAN upper brvlan.10 + access veth1/host1.
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "brvlan",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "1",
+        ],
+    );
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "10", "dev", "brvlan", "self"],
+    );
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "link",
+            "brvlan",
+            "name",
+            "brvlan.10",
+            "type",
+            "vlan",
+            "id",
+            "10",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan200",
+            "type",
+            "vxlan",
+            "id",
+            "200",
+            "local",
+            local_ip,
+            "dstport",
+            "4790",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan200", "master", "brvlan"]);
+    run(
+        "bridge",
+        &[
+            "vlan", "add", "vid", "10", "dev", "vxlan200", "pvid", "untagged",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "link", "add", "veth1", "type", "veth", "peer", "name", "host1",
+        ],
+    );
+    run("ip", &["link", "set", "veth1", "master", "brvlan"]);
+    run(
+        "bridge",
+        &[
+            "vlan", "add", "vid", "10", "dev", "veth1", "pvid", "untagged",
+        ],
+    );
+    run("ip", &["link", "set", "brvlan", "up"]);
+    run("ip", &["link", "set", "brvlan.10", "up"]);
+    run("ip", &["link", "set", "vxlan200", "up"]);
+    run("ip", &["link", "set", "veth1", "up"]);
+    run("ip", &["link", "set", "host1", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host1", "up"]);
+
+    // Pre-populate MACs and IPv4/IPv6 neighbor entries BEFORE connecting.
+    let mac0 = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x01]);
+    let mac1 = MacAddress::new([0x02, 0xff, 0x00, 0x00, 0x00, 0x01]);
+    send_ethernet_frame("host0", "02:ee:00:00:00:01");
+    send_ethernet_frame("host1", "02:ff:00:00:00:01");
+    run(
+        "ip",
+        &[
+            "neigh",
+            "replace",
+            "192.0.2.10",
+            "lladdr",
+            "02:ee:00:00:00:01",
+            "nud",
+            "reachable",
+            "dev",
+            "br100",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "-6",
+            "neigh",
+            "replace",
+            "2001:db8::10",
+            "lladdr",
+            "02:ee:00:00:00:01",
+            "nud",
+            "reachable",
+            "dev",
+            "br100",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "neigh",
+            "replace",
+            "198.51.100.10",
+            "lladdr",
+            "02:ff:00:00:00:01",
+            "nud",
+            "reachable",
+            "dev",
+            "brvlan.10",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "-6",
+            "neigh",
+            "replace",
+            "2001:db8:200::10",
+            "lladdr",
+            "02:ff:00:00:00:01",
+            "nud",
+            "reachable",
+            "dev",
+            "brvlan.10",
+        ],
+    );
+
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("LinuxDataplane::connect");
+    let reader = dp.take_local_host_reader().expect("local host reader");
+
+    let mut table = EvpnInstanceTable::new();
+    let vni100 = EvpnInstanceId::new(100).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni100,
+                rd_for(vni100),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 100,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("br100".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 100"),
+        )
+        .unwrap();
+    let vni200 = EvpnInstanceId::new(200).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni200,
+                rd_for(vni200),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 200,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("brvlan".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 200")
+            .with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())),
+        )
+        .unwrap();
+
+    let probes = dp.probe(&table).await.expect("initial probe");
+    assert_eq!(probes.get(vni100), Some(&InstanceProbe::Ready));
+    assert_eq!(probes.get(vni200), Some(&InstanceProbe::Ready));
+
+    let table = Arc::new(table);
+    let mut held = HeldHosts::default();
+    let changes = held.compare(&reader, &table).await;
+    for expected in [
+        LocalMacObservation::IpAdded {
+            vni: vni100,
+            mac: mac0,
+            ip: "192.0.2.10".parse().unwrap(),
+        },
+        LocalMacObservation::IpAdded {
+            vni: vni100,
+            mac: mac0,
+            ip: "2001:db8::10".parse().unwrap(),
+        },
+        LocalMacObservation::IpAdded {
+            vni: vni200,
+            mac: mac1,
+            ip: "198.51.100.10".parse().unwrap(),
+        },
+        LocalMacObservation::IpAdded {
+            vni: vni200,
+            mac: mac1,
+            ip: "2001:db8:200::10".parse().unwrap(),
+        },
+    ] {
+        assert!(
+            changes.contains(&expected),
+            "pre-learned IP missing from startup comparison: expected {expected:?}, got {changes:?}"
+        );
+    }
+
+    // Second comparison in steady state must be silent.
+    let steady = held.compare(&reader, &table).await;
+    assert!(steady.is_empty(), "steady-state read emitted {steady:?}");
+
+    // Lost IP removals (without delivering live events to `held`): real-kernel
+    // single-entry RTM_GETNEIGH returns ENOENT on both VLAN-unaware and VLAN-aware.
+    run("ip", &["neigh", "del", "192.0.2.10", "dev", "br100"]);
+    run("ip", &["neigh", "del", "198.51.100.10", "dev", "brvlan.10"]);
+    let removed = held.compare(&reader, &table).await;
+    assert_eq!(
+        removed,
+        vec![
+            LocalMacObservation::IpRemoved {
+                vni: vni100,
+                mac: mac0,
+                ip: "192.0.2.10".parse().unwrap(),
+            },
+            LocalMacObservation::IpRemoved {
+                vni: vni200,
+                mac: mac1,
+                ip: "198.51.100.10".parse().unwrap(),
+            },
+        ]
+    );
+
+    // Moved IP: learn a second MAC on br100 and rebind 2001:db8::10 in place
+    // without feeding live events. Comparison confirms via RTM_GETNEIGH and
+    // emits IpRemoved(mac0) before IpAdded(mac2).
+    let mac2 = MacAddress::new([0x02, 0xaa, 0x00, 0x00, 0x00, 0x02]);
+    send_ethernet_frame("host0", "02:aa:00:00:00:02");
+    run(
+        "ip",
+        &[
+            "-6",
+            "neigh",
+            "replace",
+            "2001:db8::10",
+            "lladdr",
+            "02:aa:00:00:00:02",
+            "nud",
+            "reachable",
+            "dev",
+            "br100",
+        ],
+    );
+    let moved = held.compare(&reader, &table).await;
+    let rm_pos = moved
+        .iter()
+        .position(|o| {
+            *o == LocalMacObservation::IpRemoved {
+                vni: vni100,
+                mac: mac0,
+                ip: "2001:db8::10".parse().unwrap(),
+            }
+        })
+        .unwrap_or_else(|| panic!("expected IpRemoved for old MAC, got {moved:?}"));
+    let add_pos = moved
+        .iter()
+        .position(|o| {
+            *o == LocalMacObservation::IpAdded {
+                vni: vni100,
+                mac: mac2,
+                ip: "2001:db8::10".parse().unwrap(),
+            }
+        })
+        .unwrap_or_else(|| panic!("expected IpAdded for new MAC, got {moved:?}"));
+    assert!(
+        rm_pos < add_pos,
+        "IpRemoved must precede IpAdded on moved IP: {moved:?}"
+    );
 }
