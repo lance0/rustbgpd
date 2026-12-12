@@ -31,8 +31,7 @@ pub mod import_decision_cache;
 pub mod rejected_routes;
 
 use import_decision_cache::{
-    CachedDecision, CachedOutcome, CachedPolicyContext, ImportDecisionCache, ImportDecisionKey,
-    LookupResult,
+    CachedDecision, CachedOutcome, ImportDecisionCache, ImportDecisionKey, LookupResult,
 };
 use rejected_routes::{DEFAULT_REJECT_RETENTION_CAPACITY, RejectedRouteEntry, RejectedRouteStore};
 
@@ -263,9 +262,9 @@ fn decision() -> CachedDecision {
         matched_policy: None,
         rpki: RpkiValidation::NotFound,
         aspa: AspaValidation::Unknown,
-        policy_context: CachedPolicyContext::default(),
+        policy_context: std::sync::Arc::default(),
         next_hop: None,
-        modifications: Default::default(),
+        modifications: std::sync::Arc::clone(&import_decision_cache::EMPTY_MODIFICATIONS),
         evaluated_at: SystemTime::UNIX_EPOCH,
         policy_generation: 0,
     }
@@ -300,6 +299,37 @@ fn explain_first_insert_grows_index_lazily() {
         );
         assert!(eager_bytes > lazy_bytes + capacity * 16);
     }
+}
+
+/// One prefix per UPDATE, four ASNs and four standard communities, no
+/// modifications. Include every live LRU node and the grown lookup index.
+fn explain_default_capacity() {
+    use rustbgpd_wire::{AsPath, AsPathSegment};
+    use std::sync::Arc;
+
+    let capacity = import_decision_cache::DEFAULT_EXPLAIN_CACHE_SIZE;
+    let (cache, bytes) = requested_live(|| {
+        let mut cache = ImportDecisionCache::with_capacity(capacity);
+        for n in 0..u32::try_from(capacity).unwrap() {
+            let key = ImportDecisionKey {
+                prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + n), 32)),
+                ..key(0)
+            };
+            let mut entry = decision();
+            let context = Arc::get_mut(&mut entry.policy_context).unwrap();
+            context.communities = vec![0xfde8_0001, 0xfde8_0002, 0xfde8_0003, 0xfde8_0004];
+            context.as_path = Some(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65001, 65002, 65003, 65004])],
+            });
+            context.as_path_len = 4;
+            context.origin_asn = Some(65004);
+            cache.insert(key, entry);
+        }
+        cache
+    });
+    assert_eq!(cache.evictions_since_reset(), 0);
+    println!("explain {capacity} ordinary entries including index: {bytes} requested bytes");
+    black_box(cache);
 }
 
 fn saturated_candidate(capacity: usize) -> RejectedRouteStore {
@@ -394,4 +424,5 @@ fn main() {
     lazy_store_matches_bounded_lru_semantics();
     lazy_store_releases_default_reservation_without_saturated_allocations();
     explain_first_insert_grows_index_lazily();
+    explain_default_capacity();
 }

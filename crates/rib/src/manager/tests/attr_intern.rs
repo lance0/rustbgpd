@@ -865,6 +865,21 @@ fn diverse_injected_fixture(metrics: BgpMetrics) -> (RibManager, mpsc::Sender<Ri
 }
 
 #[tokio::test(start_paused = true)]
+async fn identical_unicast_reannouncements_do_not_schedule_attr_gc() {
+    let (mut manager, _tx, peer) = diverse_unicast_fixture(BgpMetrics::new());
+    let repeats = (0..64)
+        .map(|i| diverse_unicast_route(i, u32::try_from(i).unwrap()))
+        .collect();
+    manager.process_announce_chunk(peer, repeats, None);
+    assert_eq!(manager.attr_intern_gc_displaced, 0);
+    assert!(manager.attr_intern_gc_deadline.is_none());
+
+    manager.process_announce_chunk(peer, vec![diverse_unicast_route(0, 100_000)], None);
+    assert_eq!(manager.attr_intern_gc_displaced, 1);
+    assert!(manager.attr_intern_gc_deadline.is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn injected_attr_gc_bounds_replacements_without_delaying_visibility() {
     let (mut manager, _tx) = diverse_injected_fixture(BgpMetrics::new());
     let live_sets = ATTR_INTERN_GC_DISPLACED_LIMIT + 1;

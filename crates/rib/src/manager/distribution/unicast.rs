@@ -1916,7 +1916,7 @@ impl RibManager {
             matches!(aspa, Revalidation::With(Some(_))).then(crate::route::AspaContextId::snapshot);
         let mut affected = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
-        let mut replaced = 0;
+        let mut displaced = 0;
 
         let (rib_len, flowspec_len) = {
             let rib = self
@@ -1948,7 +1948,7 @@ impl RibManager {
                 let prefix = route.prefix;
                 let path_id = route.path_id;
                 self.attr_intern.intern(&mut route.attributes);
-                replaced += usize::from(rib.insert(route));
+                displaced += usize::from(rib.insert(route));
                 let family = prefix_family(&prefix);
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_routes.get_mut(&peer)
@@ -1994,7 +1994,7 @@ impl RibManager {
             let changed = self.recompute_best_after_announce(peer, &affected);
             self.pending_distribute_changed.extend(changed);
             self.pending_distribute_affected.extend(affected);
-            self.defer_attr_gc(replaced);
+            self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
         }
     }
@@ -2105,7 +2105,7 @@ impl RibManager {
             log_started();
             return Ok((outcome, generation));
         }
-        let replaced = rib.insert(route);
+        let displaced = rib.insert(route);
         debug!(%prefix, ?outcome, "injected local route");
         let rib_len = rib.unicast_lens();
         self.stamp_received_write(LOCAL_PEER);
@@ -2121,7 +2121,7 @@ impl RibManager {
         affected.insert(prefix);
         let changed = self.recompute_best(&affected);
         self.distribute_changes(&changed, &affected);
-        self.defer_attr_gc(usize::from(replaced));
+        self.defer_attr_gc(usize::from(displaced));
         self.sync_attr_intern_gauge();
         log_started();
         Ok((outcome, generation))
