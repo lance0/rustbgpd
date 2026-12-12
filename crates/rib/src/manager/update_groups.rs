@@ -4173,7 +4173,7 @@ impl RibManager {
             record.selection_initial_admitted_valid = false;
         }
         if was_retained && !self.retain_initial_group_admitted(peer) {
-            self.publish_adj_out_after_retained(peer);
+            self.publish_adj_out_counts(peer);
         }
     }
 
@@ -4230,9 +4230,11 @@ impl RibManager {
         }
     }
 
-    /// Publish the counts once the last initial-selection hold clears. This
-    /// is the common seam for every caller that completes the hold.
-    fn publish_adj_out_after_retained(&mut self, peer: PeerId) {
+    /// Publish the unicast and VPN advertised counts of `peer` from its
+    /// current tables, then queue a recovery for a blocked family with
+    /// headroom. Runs when the last initial-selection hold clears and after
+    /// a completed resync. Scans no table.
+    fn publish_adj_out_counts(&mut self, peer: PeerId) {
         let private = self.adj_ribs_out.get(&peer).map(AdjRibOut::family_lens);
         let unicast = self
             .grouped_advertised_unicast_lens(peer)
@@ -5062,7 +5064,6 @@ impl RibManager {
         if !self.finish_evpn_recovery(peer) {
             return;
         }
-        let was_retained = self.retain_initial_group_admitted(peer);
         self.complete_initial_selection_replay(peer);
         if self.grouped_member_of(peer).is_none() {
             self.carry_outbound_admitted_across_regroup(peer, false);
@@ -5104,10 +5105,11 @@ impl RibManager {
             });
         }
         self.refresh_group_residue_gauge();
-        // Republish after the member counters are exact again; the hold seam
-        // above may have published before this resync recomputed them.
-        if was_retained && !self.retain_initial_group_admitted(peer) {
-            self.publish_adj_out_after_retained(peer);
+        // The member counters are exact only now. This resync's own commit,
+        // or the hold seam above, published an RT-Constrain member's VPN
+        // counts before the recompute.
+        if !self.retain_initial_group_admitted(peer) {
+            self.publish_adj_out_counts(peer);
         }
     }
 
