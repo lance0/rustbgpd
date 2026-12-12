@@ -248,12 +248,6 @@ fn decode_attributes(afi: Afi, prefix: Prefix, raw: &[Vec<u8>]) -> Result<Attrib
                     let AsPathSegment::AsSequence(asns) = segment else {
                         return Err(unsupported("AS_PATH may hold only AS_SEQUENCE segments"));
                     };
-                    // RFC 4271 malformed AS_PATH, as the wire crate's UPDATE
-                    // validation treats it; the attribute decoder accepts it.
-                    // An AS_PATH with no segments stays valid.
-                    if asns.is_empty() {
-                        return Err(invalid("AS_PATH has an empty AS_SEQUENCE segment"));
-                    }
                     out.as_path.extend_from_slice(asns);
                 }
             }

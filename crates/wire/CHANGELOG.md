@@ -15,6 +15,15 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   emitting a `RemoveAll` reset (RFC 5291 §6) keep interoperating with FRR
   releases up to 10.7.1, which send `0xC0` for `REMOVE-ALL` and never send
   single-entry `0x80` `REMOVE`. No Rust type or function signature changed.
+- **Breaking (wire behavior):** Every UPDATE and path-attribute decoder now
+  rejects an `AS_PATH` with a zero-length segment (RFC 7606 §7.2). Revised
+  decoding records it as treat-as-withdraw and omits the attribute; the other
+  decoders return `DecodeError`. Until now the path was decoded with an empty
+  segment that only `validate_update_attributes` refused, and on a two-octet
+  session `AS4_PATH` reconstruction could remove that segment first, hiding an
+  `AS_SET` behind it. An `AS_PATH` without segments stays valid, and a
+  zero-length `AS4_PATH` segment still discards only that attribute. No Rust
+  type or function signature changed.
 - Update decoding makes 18.7% fewer heap allocations on the 2026-09-30 RIS
   rrc03 updates file (114,609 UPDATEs): a counting allocator measured 9.583
   allocations per UPDATE before and 7.796 after. Non-Add-Path IPv4 NLRI is

@@ -3047,6 +3047,14 @@ fn decode_as_path(mut buf: &[u8], four_octet_as: bool) -> Result<Vec<AsPathSegme
         let seg_type = buf[0];
         let seg_count = buf[1] as usize;
         buf = &buf[2..];
+        // RFC 7606 §7.2. Refuse here, not only in validation: AS4_PATH
+        // reconstruction drops empty segments.
+        if seg_count == 0 {
+            return Err(DecodeError::MalformedField {
+                message_type: "UPDATE",
+                detail: "zero-length AS_PATH segment".to_string(),
+            });
+        }
         let needed = seg_count * as_size;
         if buf.len() < needed {
             return Err(DecodeError::MalformedField {
@@ -3073,7 +3081,7 @@ fn decode_as_path(mut buf: &[u8], four_octet_as: bool) -> Result<Vec<AsPathSegme
         match seg_type {
             as_path_segment::AS_SET => segments.push(AsPathSegment::AsSet(asns)),
             as_path_segment::AS_SEQUENCE => segments.push(AsPathSegment::AsSequence(asns)),
-            4 if seg_count != 0 && !asns.contains(&0) => {
+            4 if !asns.contains(&0) => {
                 prohibited_confed_set = true;
             }
             _ => {
@@ -9220,6 +9228,88 @@ mod tests {
             }
         }
     }
+    /// RFC 7606 §7.2: a zero-length segment makes `AS_PATH` malformed wherever
+    /// it stands, also when an `AS_SET` follows it or an `AS4_PATH` covers it.
+    /// An `AS_PATH` without segments stays valid.
+    #[test]
+    fn zero_length_as_path_segment_is_malformed() {
+        let as4_path: &[u8] = &[0xC0, 17, 6, 2, 1, 0, 0, 0xFD, 0xEB];
+        let two_octet: [(&str, &[u8]); 6] = [
+            ("first", &[0x40, 2, 6, 2, 0, 2, 1, 0xFD, 0xEB]),
+            (
+                "middle",
+                &[0x40, 2, 10, 2, 1, 0xFD, 0xEA, 2, 0, 2, 1, 0xFD, 0xEB],
+            ),
+            ("last", &[0x40, 2, 6, 2, 1, 0xFD, 0xEB, 2, 0]),
+            ("only", &[0x40, 2, 2, 2, 0]),
+            ("empty AS_SET", &[0x40, 2, 6, 2, 1, 0xFD, 0xEB, 1, 0]),
+            (
+                "before AS_SET",
+                &[
+                    0x40, 2, 14, 2, 1, 0xFE, 0x4B, 2, 0, 1, 1, 0xFE, 1, 2, 1, 0xFD, 0xEB,
+                ],
+            ),
+        ];
+        let four_octet: [(&str, &[u8]); 6] = [
+            ("first", &[0x40, 2, 8, 2, 0, 2, 1, 0, 0, 0xFD, 0xEB]),
+            (
+                "middle",
+                &[
+                    0x40, 2, 14, 2, 1, 0, 0, 0xFD, 0xEA, 2, 0, 2, 1, 0, 0, 0xFD, 0xEB,
+                ],
+            ),
+            ("last", &[0x40, 2, 8, 2, 1, 0, 0, 0xFD, 0xEB, 2, 0]),
+            ("only", &[0x40, 2, 2, 2, 0]),
+            ("empty AS_SET", &[0x40, 2, 8, 2, 1, 0, 0, 0xFD, 0xEB, 1, 0]),
+            (
+                "before AS_SET",
+                &[
+                    0x40, 2, 20, 2, 1, 0, 0, 0xFE, 0x4B, 2, 0, 1, 1, 0, 0, 0xFE, 1, 2, 1, 0, 0,
+                    0xFD, 0xEB,
+                ],
+            ),
+        ];
+        for (four_octet_as, cases) in [(false, two_octet), (true, four_octet)] {
+            for (name, as_path) in cases {
+                for bytes in [as_path.to_vec(), [as_path, as4_path].concat()] {
+                    let context = format!("{name}, four_octet_as={four_octet_as}: {bytes:02x?}");
+                    let revised =
+                        decode_path_attributes_revised(&bytes, four_octet_as, false, &[]).unwrap();
+                    let causes: Vec<_> = revised
+                        .malformed
+                        .iter()
+                        .filter(|cause| cause.type_code == attr_type::AS_PATH)
+                        .collect();
+                    assert_eq!(causes.len(), 1, "{context}");
+                    assert_eq!(
+                        causes[0].disposition,
+                        ErrorDisposition::TreatAsWithdraw,
+                        "{context}"
+                    );
+                    assert!(
+                        !revised
+                            .attributes
+                            .iter()
+                            .any(|attr| matches!(attr, PathAttribute::AsPath(_))),
+                        "{context}"
+                    );
+                    let error = decode_path_attributes(&bytes, four_octet_as, &[]).unwrap_err();
+                    assert!(
+                        error.to_string().contains("zero-length AS_PATH segment"),
+                        "{context}: {error}"
+                    );
+                }
+            }
+            let empty = [0x40, 2, 0];
+            let revised =
+                decode_path_attributes_revised(&empty, four_octet_as, false, &[]).unwrap();
+            assert_eq!(revised.malformed, vec![]);
+            assert_eq!(
+                revised.attributes,
+                vec![PathAttribute::AsPath(AsPath { segments: vec![] })]
+            );
+        }
+    }
     /// Load-bearing strict-parser matrix: weakening any minimum/even/framing/
     /// count/type check makes the corresponding malformed `AS4_PATH` vanish
     /// instead of producing `AttributeDiscard`; discarding the complete
@@ -9236,6 +9326,16 @@ mod tests {
             (
                 "zero count",
                 &[2, 0, 0, 0, 0, 0][..],
+                "zero-length AS4_PATH segment",
+            ),
+            (
+                "zero count last",
+                &[2, 1, 0, 0, 0xFD, 0xE8, 2, 0][..],
+                "zero-length AS4_PATH segment",
+            ),
+            (
+                "zero count before AS_SET",
+                &[2, 0, 1, 1, 0, 0, 0xFE, 1][..],
                 "zero-length AS4_PATH segment",
             ),
             (

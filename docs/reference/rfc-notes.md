@@ -920,7 +920,8 @@ Interpretation decisions:
   - (3,3) Missing Well-known Attribute — ORIGIN, AS_PATH, NEXT_HOP (eBGP)
   - (3,4) Attribute Flags Error — well-known with wrong Optional/Transitive
   - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address
-  - (3,11) Malformed AS_PATH — empty segment
+  - (3,11) Malformed AS_PATH — empty segment, refused before an AS4_PATH is
+    merged in
 - Validation is separate from decode (ADR-0012). Withdrawal-only UPDATEs
   (zero attributes) pass decode fine and skip validation.
 
