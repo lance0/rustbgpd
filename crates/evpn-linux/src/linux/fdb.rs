@@ -426,11 +426,7 @@ async fn guard_or_legacy_dump(
     full: impl Future<Output = Result<FdbDump, DataplaneError>>,
 ) -> Result<FdbDump, DataplaneError> {
     match scoped {
-        Err(DataplaneError::Io(err))
-            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) =>
-        {
-            full.await
-        }
+        Err(error) if error.is_unsupported_read() => full.await,
         result => result,
     }
 }
@@ -489,6 +485,31 @@ async fn read_guard_rows(
         rows.absorb(&row);
     }
     Ok(rows.finish())
+}
+
+/// Confirm one L2 remote FDB entry `(vni, vlan, mac)` via two keyed
+/// `RTM_GETNEIGH` lookups (`bridge` master leg + VXLAN `self` leg) folded
+/// through the same [`DumpRows`] parser as a full dump. Does not fall back
+/// to a full dump, because a full dump can omit the live row being confirmed.
+pub(crate) async fn lookup_remote_fdb(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
+    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    let read = GuardRead::pair(&target, vni, mac, GuardScope::Exact(vlan));
+    let Ok(result) =
+        tokio::time::timeout(DUMP_TIMEOUT, read_guard_rows(fdb_request, cache, read)).await
+    else {
+        fdb_request.retire().await;
+        return Err(DataplaneError::Other(format!(
+            "remote FDB keyed lookup exceeded {DUMP_TIMEOUT:?}"
+        )));
+    };
+    let mut dump = result?;
+    Ok(dump.unicast.remove(&(vni, vlan, mac)))
 }
 
 /// Recheck every foreign row in the mutation's scope before writing.
@@ -624,22 +645,17 @@ fn fixed_self_vlan(cache: &LinkCache, port: u32) -> Option<(u32, Option<u16>)> {
 
 /// An unscoped MASTER write also installs a master row for each bridge-port
 /// VLAN membership. On a VLAN-unaware fixed-VNI bridge these are copies of
-/// the native master, not independent remote MACs. Identify them only after
-/// observing the complete native pair; the dump has no guaranteed leg order.
+/// the native master, not independent remote MACs. Fold them whenever the
+/// unscoped externally learned master leg was seen, even if a full dump
+/// skipped the VXLAN `self` leg.
 #[derive(Default)]
 struct LegacyMasterCopies<'a> {
     port_vlans: HashMap<u32, &'a [crate::snapshot::KernelBridgeVlanInfo]>,
     /// Live VLAN membership read at guard time, for a port whose cached
     /// inventory is stale. `None` falls back to [`Self::port_vlans`].
     live_vlans: HashMap<u32, BTreeSet<u16>>,
-    native: HashMap<(u32, MacAddress), NativeLegs>,
+    native_masters: BTreeSet<(u32, MacAddress)>,
     copies: Vec<(u32, FdbSnapshotRow)>,
-}
-
-#[derive(Default)]
-struct NativeLegs {
-    master: bool,
-    encap: bool,
 }
 
 impl<'a> LegacyMasterCopies<'a> {
@@ -721,22 +737,15 @@ impl<'a> LegacyMasterCopies<'a> {
         if let Some(vlan) = row.vlan {
             return master && self.port_has_vlan(ifindex, vlan);
         }
-        let legs = self.native.entry((ifindex, row.mac)).or_default();
-        legs.master |= master;
-        legs.encap |= row.flags.self_flag && (row.dst.is_some() || row.nh_id.is_some());
+        if master {
+            self.native_masters.insert((ifindex, row.mac));
+        }
         false
     }
 
     fn finish(self, rows: &mut UnicastRows) {
         for (ifindex, (key, row)) in self.copies {
-            if self
-                .native
-                .get(&(ifindex, row.mac))
-                .is_some_and(|legs| legs.master && legs.encap)
-                && rows
-                    .get(&(key.0, None, row.mac))
-                    .is_some_and(KernelFdbEntry::is_owned_remote)
-            {
+            if self.native_masters.contains(&(ifindex, row.mac)) {
                 continue;
             }
             insert_fdb_row(rows, (key, row));
@@ -2761,5 +2770,125 @@ mod tests {
     fn guard_scope_reads_port_vlans_only_for_an_unscoped_write() {
         assert!(matches!(guard_scope(Some(10)), GuardScope::Exact(Some(10))));
         assert!(matches!(guard_scope(None), GuardScope::PortVlans));
+    }
+
+    #[test]
+    fn legacy_master_copy_folds_without_encap_leg_and_preserves_foreign_vlan1_rows() {
+        use crate::linux::links::BridgeLink;
+        use crate::snapshot::{
+            ForeignFdbEntries, KernelBridgePortVlanInfo, KernelFdbFlags, KernelVxlanInfo,
+        };
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x11]);
+        let vxlan_ifindex = 20u32;
+
+        let mut cache = LinkCache::default();
+        cache.bridges.insert(
+            "br100".to_string(),
+            BridgeLink {
+                ifindex: 10,
+                vlan_filtering: false,
+                vxlan: Some(KernelVxlanInfo {
+                    ifindex: vxlan_ifindex,
+                    vni: 100,
+                    up: true,
+                    local_ip: "10.0.0.1".parse().unwrap(),
+                    learning_disabled: Some(true),
+                }),
+                port_vlan_inventory: vec![KernelBridgePortVlanInfo {
+                    ifindex: vxlan_ifindex,
+                    name: Some("vxlan100".to_string()),
+                    is_vxlan: true,
+                    vlans: vec![vlan_row(1)],
+                    vlan_tunnels: vec![],
+                }],
+                ..BridgeLink::default()
+            },
+        );
+
+        let master_row =
+            |vlan: Option<u16>, extern_learn: bool, protocol: Option<u8>| KernelFdbEntry {
+                mac,
+                vlan,
+                dst: None,
+                nh_id: None,
+                protocol,
+                flags: KernelFdbFlags {
+                    extern_learn,
+                    master: true,
+                    noarp: true,
+                    ..Default::default()
+                },
+            };
+
+        let run_case = |vlan1_row: KernelFdbEntry| {
+            let mut rows: UnicastRows = HashMap::new();
+            let mut legacy = LegacyMasterCopies::new(&cache);
+            let native = master_row(None, true, None);
+            assert!(!legacy.is_candidate(vxlan_ifindex, &native));
+            insert_fdb_row(&mut rows, ((vni, None, mac), native));
+            if legacy.is_candidate(vxlan_ifindex, &vlan1_row) {
+                legacy
+                    .copies
+                    .push((vxlan_ifindex, ((vni, vlan1_row.vlan, mac), vlan1_row)));
+            } else {
+                insert_fdb_row(&mut rows, ((vni, vlan1_row.vlan, mac), vlan1_row));
+            }
+            legacy.finish(&mut rows);
+            rows
+        };
+
+        // 1. Skipped VXLAN SELF leg: kernel VLAN 1 mirror of our unscoped
+        //    extern_learn master row folds away instead of creating a foreign
+        //    Some(1) entry. The surviving None row still has !is_owned_remote()
+        //    so a genuinely foreign lone master row stays foreign.
+        let folded = run_case(master_row(Some(1), true, None));
+        assert!(!folded.contains_key(&(vni, Some(1), mac)));
+        let surviving = folded
+            .get(&(vni, None, mac))
+            .expect("native master row kept");
+        assert!(!surviving.is_owned_remote());
+
+        // 2. Foreign static VLAN 1 row (!extern_learn) is NOT folded even when
+        //    our native extern_learn master row exists.
+        let static_v1 = run_case(master_row(Some(1), false, None));
+        assert!(static_v1.contains_key(&(vni, Some(1), mac)));
+        let foreign =
+            ForeignFdbEntries::new(static_v1.iter().map(|(&(v, _, m), row)| ((v, m), row)));
+        assert!(foreign.contains(vni, mac, None));
+
+        // 3. Foreign other-controller VLAN 1 row (protocol != RTPROT_BGP) is
+        //    NOT folded.
+        let other_proto = run_case(master_row(Some(1), true, Some(11)));
+        assert!(other_proto.contains_key(&(vni, Some(1), mac)));
+
+        // 4. Foreign other-destination VLAN 1 row (self_flag + dst) is NOT
+        //    folded.
+        let other_dst = run_case(KernelFdbEntry {
+            mac,
+            vlan: Some(1),
+            dst: Some("10.9.9.9".parse().unwrap()),
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                self_flag: true,
+                ..Default::default()
+            },
+        });
+        assert!(other_dst.contains_key(&(vni, Some(1), mac)));
+
+        // 5. A VLAN 1 row without our main row is NOT folded, even when it
+        //    looks exactly like a kernel copy.
+        let mut rows: UnicastRows = HashMap::new();
+        let mut legacy = LegacyMasterCopies::new(&cache);
+        let lone = master_row(Some(1), true, None);
+        assert!(legacy.is_candidate(vxlan_ifindex, &lone));
+        legacy
+            .copies
+            .push((vxlan_ifindex, ((vni, Some(1), mac), lone)));
+        legacy.finish(&mut rows);
+        assert!(rows.contains_key(&(vni, Some(1), mac)));
     }
 }
