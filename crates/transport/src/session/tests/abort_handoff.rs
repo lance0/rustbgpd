@@ -1756,7 +1756,7 @@ async fn predecessor_routes_after(
                 .registration()
                 .inherit(&registration, superseded);
         },
-        restart(),
+        if retain { restart() } else { Vec::new() },
     )
     .await;
     assert_eq!(s2.fsm.state(), SessionState::Established);
@@ -1966,6 +1966,17 @@ async fn a_predecessor_that_no_longer_owns_the_routes_changes_nothing() {
             false,
             false,
             false
+        ))
+        .await,
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_the_hand_off_adds_names_no_predecessor() {
+    assert_eq!(
+        Box::pin(predecessor_routes_after(
+            None, false, 1, true, true, false, false
         ))
         .await,
         1

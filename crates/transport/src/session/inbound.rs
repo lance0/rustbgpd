@@ -4943,7 +4943,7 @@ pub(super) enum OnRibAdmission {
     EndRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
 }
 
-/// The session id an end update names, looking through the late wrapper.
+/// Whether an update is a plain peer-down end, looking through the late wrapper.
 fn is_peer_down_end(update: &RibUpdate) -> bool {
     match update {
         RibUpdate::PeerDown { .. } => true,
@@ -4952,6 +4952,7 @@ fn is_peer_down_end(update: &RibUpdate) -> bool {
     }
 }
 
+/// The session id an end update names, looking through the late wrapper.
 pub(crate) fn session_end_id(update: &RibUpdate) -> Option<u64> {
     match update {
         RibUpdate::PeerDown { session_id, .. }
