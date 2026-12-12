@@ -3596,3 +3596,57 @@ async fn oversized_notification_with_extended_message_keeps_data() {
         rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
     );
 }
+
+/// RFC 8654 §4: our advertised Extended Message capability applies while the
+/// peer is still in OpenConfirm. A legal 5000-octet Cease must be decoded,
+/// not answered with 1/2 Bad Message Length.
+#[tokio::test]
+async fn open_confirm_accepts_a_large_cease_after_our_open() {
+    let mut session = make_test_session(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities: vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::FourOctetAs { asn: 65002 },
+                Capability::ExtendedMessage,
+            ],
+        }))
+        .await;
+    assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
+    let sent_before = session.config.neighbor_counters.notifications_sent();
+
+    let mut data = vec![0xAA; 5000 - 21];
+    let notification = NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::from(data.split_off(0)),
+    );
+    let pdu = rustbgpd_wire::encode_message_with_limit(
+        &Message::Notification(notification),
+        rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN,
+    )
+    .unwrap();
+    assert_eq!(pdu.len(), 5000);
+    session.read_buf.buf.extend_from_slice(&pdu);
+    session.process_read_buffer().await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert_eq!(
+        session.last_error,
+        "received NOTIFICATION 6/4 (Administrative Reset)"
+    );
+    assert_eq!(
+        session.config.neighbor_counters.notifications_sent(),
+        sent_before,
+        "must not answer a legal large Cease with 1/2"
+    );
+}

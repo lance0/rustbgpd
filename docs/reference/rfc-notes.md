@@ -675,9 +675,9 @@ RFC 4271 §4.1 defines a 4096-byte maximum unless Extended Messages
   advertised capability code 6 (RFC 8654 §4). Otherwise encode fails and
   the message is not sent.
 - **Negotiation behavior:** Sessions start at 4096-byte framing. Our
-  advertised capability raises the inbound receive limit to 65535 for the
-  session; the outbound limit follows the peer's capability. On session-down
-  both reset to 4096.
+  advertised capability raises the inbound receive limit to 65535 when our
+  OPEN is sent, before Established; the outbound limit follows the peer's
+  capability. On session-down both reset to 4096.
 
 ### Hold Time Floor
 

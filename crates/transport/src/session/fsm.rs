@@ -1053,6 +1053,13 @@ impl PeerSession {
                             return follow_up;
                         }
                     };
+                    // RFC 8654 §4: our OPEN advertises Extended Message
+                    // unconditionally, so accept up to 65535 octets from the
+                    // moment the OPEN is on the wire - including a large
+                    // Cease while the peer is still in OpenConfirm. The
+                    // buffer still grows only as bytes arrive.
+                    self.read_buf
+                        .set_max_message_len(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
                     // Cache raw OPEN PDU for BMP Peer Up
                     if self.bmp_tx.is_some() {
                         self.local_open_pdu = Some(encoded.clone());
@@ -1490,15 +1497,6 @@ impl PeerSession {
                             ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
                         ));
                     }
-                    // RFC 8654 §4: OUR advertised Extended Message capability
-                    // governs what we accept INBOUND; the peer's capability
-                    // (neg.peer_extended_message) only governs what we may
-                    // SEND (see outbound_max_message_len). FsmConfig::
-                    // capabilities() always advertises Extended Message, so
-                    // raise the framing limit to 65535 unconditionally.
-                    self.read_buf
-                        .set_max_message_len(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
-
                     // The families for which we may send Add-Path, each with
                     // its exact limit. They travel in `PeerUp`, so the first
                     // table already uses them, and a family the session
