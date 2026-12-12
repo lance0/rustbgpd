@@ -332,7 +332,7 @@ async fn an_import_only_dependent_keeps_its_owed_export_out_of_the_change() {
         .expect("the export work does not concern the dataset");
     assert_eq!(dependents.len(), 1);
     assert!(rig.marker(RISES));
-    assert!(rig.policy_commands().is_empty());
+    assert!(rig.policy_commands().is_empty(), "nothing is sent");
     rig.shutdown().await;
 }
 
