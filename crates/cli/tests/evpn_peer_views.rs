@@ -54,6 +54,80 @@ async fn peer_evpn_output_and_rpc_errors() {
             "Next page token: opaque-next-page\n",
         )
     );
+    // When any EVPN route is GR-stale or LLGR-stale, prepend the aligned S/L
+    // marker column and emit conditional JSON keys.
+    *server.state.list_peer_evpn_response.lock().await = proto::ListPeerEvpnRoutesResponse {
+        routes: vec![
+            proto::EvpnRouteEntry {
+                route_type: 2,
+                rd: "65000:100".into(),
+                mac: "02:00:00:00:00:01".into(),
+                next_hop: "192.0.2.1".into(),
+                peer_address: "192.0.2.1".into(),
+                ..Default::default()
+            },
+            proto::EvpnRouteEntry {
+                route_type: 2,
+                rd: "65000:100".into(),
+                mac: "02:00:00:00:00:02".into(),
+                next_hop: "192.0.2.1".into(),
+                peer_address: "192.0.2.1".into(),
+                stale: true,
+                ..Default::default()
+            },
+            proto::EvpnRouteEntry {
+                route_type: 2,
+                rd: "65000:100".into(),
+                mac: "02:00:00:00:00:03".into(),
+                next_hop: "192.0.2.1".into(),
+                peer_address: "192.0.2.1".into(),
+                llgr_stale: true,
+                ..Default::default()
+            },
+        ],
+        total_count: 3,
+        ..Default::default()
+    };
+    let output = run(&server.addr, &["evpn", "received", "192.0.2.1"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(
+            "  [mac-ip] rd=65000:100 mac=02:00:00:00:00:01 via 192.0.2.1 from 192.0.2.1\n"
+        ) && text.contains(
+            "S [mac-ip] rd=65000:100 mac=02:00:00:00:00:02 via 192.0.2.1 from 192.0.2.1\n"
+        ) && text.contains(
+            "L [mac-ip] rd=65000:100 mac=02:00:00:00:00:03 via 192.0.2.1 from 192.0.2.1\n"
+        ),
+        "{text}"
+    );
+    let output = run(&server.addr, &["--json", "evpn", "received", "192.0.2.1"]);
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value["routes"][0].get("stale").is_none());
+    assert!(value["routes"][0].get("llgr_stale").is_none());
+    assert_eq!(value["routes"][1]["stale"], true);
+    assert!(value["routes"][1].get("llgr_stale").is_none());
+    assert!(value["routes"][2].get("stale").is_none());
+    assert_eq!(value["routes"][2]["llgr_stale"], true);
+
+    *server.state.list_peer_evpn_response.lock().await = proto::ListPeerEvpnRoutesResponse {
+        routes: vec![proto::EvpnRouteEntry {
+            route_type: 3,
+            rd: "65000:100".into(),
+            next_hop: "192.0.2.1".into(),
+            peer_address: "192.0.2.1".into(),
+            communities: vec![(65000 << 16) | 100, rustbgpd_wire::COMMUNITY_NO_EXPORT],
+            extended_communities: vec![0x0002_fde8_0000_0064, u64::MAX],
+            ..Default::default()
+        }],
+        next_page_token: "opaque-next-page".into(),
+        total_count: 2,
+        page_version: Some(proto::RoutePageVersion {
+            epoch: 1,
+            generation: 2,
+        }),
+    };
     server.state.list_peer_evpn_response.lock().await.routes[0].peer_address = "fe80::2".into();
     for (view, neighbor, source) in [
         ("received", "fe80::2%eth0", "fe80::2%eth0"),

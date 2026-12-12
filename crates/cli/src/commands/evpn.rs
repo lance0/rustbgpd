@@ -144,6 +144,12 @@ fn routes_to_json(routes: &[crate::proto::EvpnRouteEntry]) -> Vec<serde_json::Va
             if let Some(view) = &r.smet {
                 row["smet"] = smet_json(view);
             }
+            if r.stale {
+                row["stale"] = serde_json::json!(true);
+            }
+            if r.llgr_stale {
+                row["llgr_stale"] = serde_json::json!(true);
+            }
             row
         })
         .collect()
@@ -163,6 +169,10 @@ fn print_routes(routes: &[crate::proto::EvpnRouteEntry], json: bool) -> Result<(
         // don't both render via something named `tag` in the same
         // function — the operator-facing column header `tag=N`
         // matches FRR / Cisco convention and stays untouched.
+        // GR/LLGR stale marker ("S" = RFC 4724 GR stale, "L" = RFC 9494 LLGR
+        // stale), prepended only when at least one route carries a flag so the
+        // everyday output stays unchanged.
+        let any_stale = routes.iter().any(|r| r.stale || r.llgr_stale);
         for r in routes {
             let route_label = route_type_label(r.route_type);
             let mut detail = Vec::new();
@@ -199,8 +209,13 @@ fn print_routes(routes: &[crate::proto::EvpnRouteEntry], json: bool) -> Result<(
             } else if r.tunnel_type != 0 {
                 detail.push(format!("encap-type={}", r.tunnel_type));
             }
+            let stale_prefix = if any_stale {
+                format!("{} ", output::format_stale_marker(r.stale, r.llgr_stale))
+            } else {
+                String::new()
+            };
             outln!(
-                "[{route_label}] {} via {} from {}",
+                "{stale_prefix}[{route_label}] {} via {} from {}",
                 detail.join(" "),
                 r.next_hop,
                 r.peer_address,
@@ -2878,6 +2893,8 @@ mod tests {
                 tunnel_type: 8,
                 prefix_sid: Some(Box::new(prefix_sid.clone())),
                 smet: None,
+                stale: true,
+                llgr_stale: true,
             },
             crate::proto::EvpnRouteEntry::default(),
         ];
@@ -2910,11 +2927,15 @@ mod tests {
                 "tunnel_type": 8,
                 // Nested fields are pinned by the shared output projection test.
                 "prefix_sid": crate::output::prefix_sid_json(&prefix_sid),
+                "stale": true,
+                "llgr_stale": true,
             })
         );
         assert_eq!(rows[1]["communities"], serde_json::json!([]));
         assert_eq!(rows[1]["extended_communities"], serde_json::json!([]));
         assert!(rows[1].get("prefix_sid").is_none());
+        assert!(rows[1].get("stale").is_none());
+        assert!(rows[1].get("llgr_stale").is_none());
         for (route, row) in routes.iter().zip(rows) {
             assert_eq!(super::explain_route_to_json(route), row);
         }
