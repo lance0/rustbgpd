@@ -3099,8 +3099,7 @@ counter: `warning_updates` shows them only to power-of-two resolution, and
 `rbgp rib received <peer> --rejected` lists retained next-hop rejections.
 
 Ignored ROUTE-REFRESH messages use the same schedule, with an independent
-per-connection count for each "ignoring …" class: a peer without the Route
-Refresh capability, an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
+per-connection count for each "ignoring …" class: an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
 from a peer without Enhanced Route Refresh, BoRR before End-of-RIB from a
 Graceful Restart peer, an unknown or unsupported subtype (one shared class),
 and ORF entries for a family where ORF was not negotiated. Each class logs at
