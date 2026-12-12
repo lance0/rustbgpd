@@ -680,7 +680,7 @@
           "type": "string"
         },
         "remote_asn": {
-          "description": "Expected remote ASN. 0 = accept any ASN from OPEN message.",
+          "description": "Expected remote ASN. With 0, eBGP-only groups exclude the local ASN; other groups accept any valid ASN.",
           "type": "integer",
           "format": "uint32",
           "default": 0,

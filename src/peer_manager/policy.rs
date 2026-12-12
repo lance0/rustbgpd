@@ -8606,6 +8606,14 @@ impl PeerManager {
                 )
                 .map_err(catalog_config_error)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
+            // A hot edit cannot change the OPEN check of a session accepted
+            // before the group required eBGP. Leave stripping off for iBGP
+            // and for a wildcard that could still negotiate iBGP.
+            if managed.remote_asn == self.local_asn
+                || (managed.remote_asn == 0 && !prior.remote_asn_external)
+            {
+                next.remove_private_as = rustbgpd_transport::RemovePrivateAs::Disabled;
+            }
             // The synthetic dynamic neighbor carries no interface; key the
             // apply on the live peer.
             next.interface.clone_from(&peer_key.interface);

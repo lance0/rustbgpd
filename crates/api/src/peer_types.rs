@@ -1694,7 +1694,7 @@ pub enum PeerManagerCommand {
         prefix: String,
         /// Peer group whose config dynamic peers inherit.
         peer_group: String,
-        /// Expected remote ASN (0 = accept any ASN from OPEN).
+        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
         remote_asn: u32,
         /// Optional description applied to dynamic peers from this range.
         description: Option<String>,
@@ -1724,7 +1724,7 @@ pub enum OwnedNeighborMutation {
         prefix: String,
         /// Inherited peer group.
         peer_group: String,
-        /// Expected remote ASN (`0` accepts any ASN).
+        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
         remote_asn: u32,
         /// Optional range description.
         description: Option<String>,
@@ -2702,7 +2702,7 @@ pub enum ConfigEvent {
         prefix: String,
         /// Peer group whose config dynamic peers inherit.
         peer_group: String,
-        /// Expected remote ASN (0 = accept any ASN from OPEN).
+        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
         remote_asn: u32,
         /// Optional description.
         description: Option<String>,
