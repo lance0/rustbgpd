@@ -1001,6 +1001,21 @@ fn administrative_notifications_keep_directional_maintenance_semantics() {
         session.record_notification_cause(SessionNotificationDirection::Sent, &notification, None);
         assert_eq!(session.last_error, "previous actionable failure");
     }
+    for inner in [
+        cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+        cease_subcode::ADMINISTRATIVE_RESET,
+    ] {
+        let notification = NotificationMessage::new(
+            NotificationCode::Cease,
+            cease_subcode::HARD_RESET,
+            Bytes::from(vec![NotificationCode::Cease.as_u8(), inner]),
+        );
+        session.record_notification_cause(SessionNotificationDirection::Sent, &notification, None);
+        assert_eq!(
+            session.last_error, "previous actionable failure",
+            "an administrative Hard Reset must not replace the prior cause"
+        );
+    }
     let reset = NotificationMessage::new(
         NotificationCode::Cease,
         cease_subcode::ADMINISTRATIVE_RESET,
@@ -1010,6 +1025,29 @@ fn administrative_notifications_keep_directional_maintenance_semantics() {
     assert_eq!(
         session.last_error,
         "received NOTIFICATION 6/4 (Administrative Reset)"
+    );
+    let received_hard_reset = NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::HARD_RESET,
+        Bytes::from(vec![
+            NotificationCode::Cease.as_u8(),
+            cease_subcode::ADMINISTRATIVE_RESET,
+        ]),
+    );
+    session.record_notification_cause(
+        SessionNotificationDirection::Received,
+        &received_hard_reset,
+        None,
+    );
+    assert_eq!(
+        session.last_error, "received NOTIFICATION 6/9 (Hard Reset: Administrative Reset)",
+        "a received administrative Hard Reset keeps its own received reason"
+    );
+    let reason = session.last_error.clone();
+    session.record_transport_cause("late io".to_string());
+    assert_eq!(
+        session.last_error, reason,
+        "late io replaced the received reason"
     );
 }
 
@@ -3279,7 +3317,7 @@ async fn start_in_idle_during_the_backoff_hold_connects_now() {
 /// Every reachable ignored refresh shape is driven through the real decoder.
 /// The two unknown-subtype paths deliberately share one warning class.
 fn ignored_refresh_frame(session: &mut PeerSession, case: usize) -> (Bytes, &'static str) {
-    install_enhanced_refresh_session(session, vec![(Afi::Ipv4, Safi::Unicast)], case == 5);
+    install_enhanced_refresh_session(session, vec![(Afi::Ipv4, Safi::Unicast)], case == 4);
     let mut frame = rustbgpd_wire::encode_message(&Message::RouteRefresh(
         RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast),
     ))
@@ -3288,37 +3326,33 @@ fn ignored_refresh_frame(session: &mut PeerSession, case: usize) -> (Bytes, &'st
     let negotiated = Arc::make_mut(session.negotiated.as_mut().unwrap());
     let message = match case {
         0 => {
-            negotiated.peer_route_refresh = false;
-            "ignoring ROUTE-REFRESH from peer without capability"
-        }
-        1 => {
             frame[19..21].copy_from_slice(&u16::MAX.to_be_bytes());
             "ignoring ROUTE-REFRESH for unknown AFI/SAFI"
         }
-        2 => {
+        1 => {
             frame[19..21].copy_from_slice(&2_u16.to_be_bytes());
             "ignoring ROUTE-REFRESH for unnegotiated family"
         }
-        3 => {
+        2 => {
             negotiated.peer_enhanced_route_refresh = false;
             frame[21] = 1;
             "ignoring BoRR from peer without Enhanced Route Refresh"
         }
-        4 => {
+        3 => {
             negotiated.peer_enhanced_route_refresh = false;
             frame[21] = 2;
             "ignoring EoRR from peer without Enhanced Route Refresh"
         }
-        5 => {
+        4 => {
             frame[21] = 1;
             "ignoring BoRR before End-of-RIB from Graceful Restart peer"
         }
-        6 | 7 => {
-            negotiated.peer_enhanced_route_refresh = case == 6;
+        5 | 6 => {
+            negotiated.peer_enhanced_route_refresh = case == 5;
             frame[21] = 3;
             "ignoring ROUTE-REFRESH with unknown subtype"
         }
-        8 => {
+        7 => {
             frame = rustbgpd_wire::encode_message(&Message::RouteRefresh(orf_rr(
                 OrfType::AddressPrefix,
                 one_permit_entry(),
@@ -3352,7 +3386,6 @@ fn ignored_refresh_events(
 fn ignored_refresh_warnings_follow_schedule_and_reconnect_reset() {
     use super::super::inbound::InboundWarningClass as Class;
     let classes = [
-        Class::RefreshNotNegotiated,
         Class::RefreshUnknownFamily,
         Class::RefreshUnnegotiatedFamily,
         Class::BorrNotNegotiated,
@@ -3595,4 +3628,127 @@ async fn oversized_notification_with_extended_message_keeps_data() {
         raw[20],
         rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
     );
+}
+
+/// RFC 8654 §4: our advertised Extended Message capability applies while the
+/// peer is still in `OpenConfirm`. A legal 5000-octet Cease must be read over
+/// the real TCP path, including when it arrives in two pieces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_confirm_accepts_a_large_cease_after_our_open() {
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, mut peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities: vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::FourOctetAs { asn: 65002 },
+                Capability::ExtendedMessage,
+            ],
+        }))
+        .await;
+    assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
+    let sent_before = session.config.neighbor_counters.notifications_sent();
+    let run = tokio::spawn(async move { session.run().await });
+
+    let mut data = vec![0xAA; 5000 - 21];
+    let notification = NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::from(data.split_off(0)),
+    );
+    let pdu = rustbgpd_wire::encode_message_with_limit(
+        &Message::Notification(notification),
+        rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN,
+    )
+    .unwrap();
+    assert_eq!(pdu.len(), 5000);
+    let mid = pdu.len() / 2;
+    peer.write_all(&pdu[..mid]).await.unwrap();
+    peer.flush().await.unwrap();
+    tokio::task::yield_now().await;
+    peer.write_all(&pdu[mid..]).await.unwrap();
+
+    let state = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (reply, rx) = oneshot::channel();
+            cmd_tx
+                .send(PeerCommand::QueryState { reply })
+                .await
+                .unwrap();
+            let state = rx.await.unwrap();
+            if state.fsm_state == SessionState::Idle {
+                break state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session never reached Idle"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+    assert_eq!(
+        state.last_error,
+        "received NOTIFICATION 6/4 (Administrative Reset)"
+    );
+    assert_eq!(
+        state.notifications_sent, sent_before,
+        "must not answer a legal large Cease with 1/2"
+    );
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
+}
+
+/// RFC 8654 §4 also applies before the peer OPEN: a large Cease in `OpenSent`
+/// must be read, not rejected as 1/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_sent_accepts_a_large_cease_after_our_open() {
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, mut peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    let sent_before = session.config.neighbor_counters.notifications_sent();
+    let run = tokio::spawn(async move { session.run().await });
+    let notification = NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::from(vec![0xAA; 5000 - 21]),
+    );
+    let pdu = rustbgpd_wire::encode_message_with_limit(
+        &Message::Notification(notification),
+        rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN,
+    )
+    .unwrap();
+    peer.write_all(&pdu).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let state = loop {
+        let (reply, rx) = oneshot::channel();
+        cmd_tx
+            .send(PeerCommand::QueryState { reply })
+            .await
+            .unwrap();
+        let state = rx.await.unwrap();
+        if state.fsm_state == SessionState::Idle {
+            break state;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never Idle");
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(
+        state.last_error,
+        "received NOTIFICATION 6/4 (Administrative Reset)"
+    );
+    assert_eq!(state.notifications_sent, sent_before);
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
 }

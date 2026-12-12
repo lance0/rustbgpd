@@ -1677,6 +1677,50 @@ async fn wrapped_session_end_keeps_its_credit_and_precedes_the_next_primary_read
     assert_eq!(observed_group.try_recv().unwrap(), "");
 }
 
+/// The peer manager reads a peer's chain on the primary lane to learn that the
+/// RIB has handled that peer's earlier family unlock. While a build holds the
+/// unlock, only that read waits: other peers' input and the API's read pass.
+#[tokio::test]
+async fn primary_chain_read_follows_its_peers_held_family_unlock() {
+    let ipv6 = (Afi::Ipv6, Safi::Unicast);
+    let (mut manager, primary, _receivers) = cold_build_with_policy_members(2048, 2);
+    let (peer, other) = (receiver(1), receiver(2));
+    let chain = |peer| {
+        let (reply, response) = oneshot::channel();
+        (
+            RibUpdate::QueryInstalledExportChain { peer, reply },
+            response,
+        )
+    };
+    manager.reserve_first_group_writer(RibUpdate::PeerFamilySendable {
+        peer,
+        session_id: 1,
+        family: ipv6,
+        add_path_send_limit: None,
+    });
+    let (read, mut after_unlock) = chain(peer);
+    primary.try_send(read).unwrap();
+    let (read, mut others) = chain(other);
+    primary.try_send(read).unwrap();
+    let (marker, update) = other_marker();
+    primary.try_send(update).unwrap();
+    assert_eq!(build_turns_until_installed(&mut manager, marker).await, 0);
+    assert!(others.try_recv().is_ok(), "another peer's read waited");
+    let (read, mut api) = chain(peer);
+    manager.serve_general_query(read);
+    assert!(api.try_recv().is_ok(), "the API's read waited");
+    assert!(matches!(
+        after_unlock.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    commit_claimed_writer(&mut manager);
+    assert!(manager.peer_sendable_families[&peer].contains(&ipv6));
+    let read = manager.take_first_group_deferred_intent().unwrap();
+    manager.handle_update(read);
+    assert!(after_unlock.try_recv().is_ok());
+}
+
 type Answered = Box<dyn FnMut(&RibManager) -> bool>;
 
 // `message` reaches the primary FIFO behind a retained session end. It holds
@@ -1815,9 +1859,8 @@ async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() 
             },
             None,
         ),
-        command(|reply| RibUpdate::ConfirmPeerOutbound {
+        command(|reply| RibUpdate::RefreshPeerOutbound {
             peer: peer_v4(OTHER),
-            session_id: 0,
             reply,
         }),
         (
@@ -2471,7 +2514,8 @@ enum Parked {
 
 #[derive(Debug, Default)]
 struct Waiting {
-    /// Owner turn on which the live waiting command ran and replied.
+    /// Handoff to the waiting command, distinct from its own build and reply.
+    reload_turn: Option<usize>,
     replied_turn: Option<usize>,
     end_applied_turn: Option<usize>,
     founder_grouped_turn: Option<usize>,
@@ -2485,9 +2529,28 @@ struct Waiting {
     ownerless_sealed_turns: usize,
     /// Founder builds retired before they published.
     discards: usize,
+    reload_discards: usize,
+    reload_sealed_turns: usize,
     max_behind_turns: u16,
     /// The largest count from the second turn after the abandonment.
     max_behind_turns_once_abandoned: u16,
+}
+
+impl Waiting {
+    // The founder must still give up the slot within its original budget,
+    // without sealing input. The dual-stack reload then gets one attempt
+    // of its own. Endless input forces its sealed fallback, not a restart.
+    fn assert_handoff(&self, start: usize) -> usize {
+        let admitted = self.reload_turn.expect("the live command got the slot");
+        assert!(admitted <= start + 8 * SEAL_BUDGET, "{self:?}");
+        assert_eq!((self.discards, self.sealed_turns), (1, 0), "{self:?}");
+        let replied = self.replied_turn.expect("the live command replies");
+        assert!(replied <= admitted + 8 * SEAL_BUDGET, "{self:?}");
+        assert_eq!(self.reload_discards, 1, "{self:?}");
+        assert!(self.reload_sealed_turns > 0, "{self:?}");
+        assert_eq!(self.ownerless_sealed_turns, 0, "{self:?}");
+        replied
+    }
 }
 
 type PolicyReply = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;
@@ -2593,7 +2656,11 @@ async fn waiting_destination(
             || manager.optional_destination_retirement_active();
         let sealed = manager.first_group_commit_remaining == Some(0)
             && manager.first_group_pending_writer().is_some();
-        seen.sealed_turns += usize::from(sealed);
+        if manager.accepted_reload_build() {
+            seen.reload_sealed_turns += usize::from(sealed);
+        } else {
+            seen.sealed_turns += usize::from(sealed);
+        }
         seen.ownerless_sealed_turns +=
             usize::from(manager.first_group_commit_remaining == Some(0) && !owned);
         owner_turn(&mut manager, sealed, &mut primary_due, &mut search).await;
@@ -2604,7 +2671,12 @@ async fn waiting_destination(
                 seen.max_behind_turns_once_abandoned.max(behind_turns);
         }
         let now_retiring = manager.first_group_retiring_slots().is_some();
-        seen.discards += usize::from(now_retiring && !retiring);
+        if manager.accepted_reload_build() {
+            seen.reload_turn.get_or_insert(turn);
+            seen.reload_discards += usize::from(now_retiring && !retiring);
+        } else {
+            seen.discards += usize::from(now_retiring && !retiring);
+        }
         retiring = now_retiring;
         if abandon_turn.is_some_and(|at| turn >= at)
             && seen.live_reserved_turn.is_none()
@@ -2650,7 +2722,8 @@ async fn waiting_destination(
 // founder's repair log more than half full would keep both waiting for as
 // long as it lasts. Once it has done so on 64 build turns the founder gives
 // the slot up, as it did when such input overflowed the log, and the command
-// runs before the founder's retry can take the slot back. No input is held.
+// runs before the founder's retry can take the slot back. Only the reload's
+// own lag fallback holds input.
 #[tokio::test]
 async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() {
     for rows in [2048, 4096, 16378] {
@@ -2658,18 +2731,7 @@ async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() 
             let seen =
                 waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
             eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
-            let replied = seen.replied_turn.unwrap_or_else(|| {
-                panic!("x{rows} {session_end}: the command waited for the feed: {seen:?}")
-            });
-            // Four owner turns per budgeted turn, as for the seal. The
-            // pages staged by then are retired one per build turn, which
-            // takes at most as long again.
-            assert!(replied <= 8 * SEAL_BUDGET, "x{rows}: {seen:?}");
-            assert_eq!(
-                (seen.discards, seen.sealed_turns),
-                (1, 0),
-                "x{rows} {session_end}: {seen:?}"
-            );
+            let replied = seen.assert_handoff(0);
             assert_eq!(usize::from(seen.max_behind_turns), SEAL_BUDGET);
             if session_end {
                 assert!(
@@ -2773,17 +2835,7 @@ async fn a_live_command_behind_an_abandoned_one_still_gets_the_slot() {
             .is_some_and(|turn| turn <= ABANDONED + 16),
         "{seen:?}"
     );
-    let replied = seen.replied_turn.expect("the live command replies");
-    assert!(replied <= ABANDONED + 8 * SEAL_BUDGET, "{seen:?}");
-    assert_eq!(
-        (
-            seen.discards,
-            seen.sealed_turns,
-            seen.ownerless_sealed_turns
-        ),
-        (1, 0, 0),
-        "{seen:?}"
-    );
+    seen.assert_handoff(ABANDONED);
     assert!(seen.restarted_turn.is_some(), "{seen:?}");
 }
 

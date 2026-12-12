@@ -675,9 +675,9 @@ RFC 4271 §4.1 defines a 4096-byte maximum unless Extended Messages
   advertised capability code 6 (RFC 8654 §4). Otherwise encode fails and
   the message is not sent.
 - **Negotiation behavior:** Sessions start at 4096-byte framing. Our
-  advertised capability raises the inbound receive limit to 65535 for the
-  session; the outbound limit follows the peer's capability. On session-down
-  both reset to 4096.
+  advertised capability raises the inbound receive limit to 65535 when our
+  OPEN is sent, before Established; the outbound limit follows the peer's
+  capability. On session-down both reset to 4096.
 
 ### Hold Time Floor
 
@@ -1619,7 +1619,9 @@ separate from control-plane-only families advertising F=1.
 
 - Capability code 2, unconditionally advertised.
 - Inbound: on receiving ROUTE-REFRESH, re-advertise the requested family
-  from Adj-RIB-Out.
+  from Adj-RIB-Out. Authorization comes from OUR advertisement, not the
+  peer's (RFC 2918 §4): a peer that does not advertise capability 2 may still
+  request a refresh.
 - Operator inbound refresh: `SoftResetIn` sends ROUTE-REFRESH to the peer.
 - Operator outbound refresh: `RefreshOutbound` re-emits rustbgpd's current
   exportable outbound inventory to one peer; it does not send ROUTE-REFRESH.
@@ -1630,9 +1632,18 @@ separate from control-plane-only families advertising F=1.
 ## RFC 5291 / RFC 5292 — Outbound Route Filtering, Address-Prefix ORF
 
 - Capability code 3, Address-Prefix ORF-Type 64.
+- Entry header Action bits follow RFC 5291 §4 (`0x00` = `ADD`, `0x40` =
+  `REMOVE`, `0x80` = `REMOVE-ALL`); the unassigned `0xC0` pattern (`Action = 3`)
+  decodes as malformed and resets the installed list for that type per RFC 5291
+  §6 while preserving `When-to-refresh` (`DEFER` or `IMMEDIATE`). Released FRR
+  versions up to 10.7.1 use `0xC0` for `REMOVE-ALL` and never send single-entry
+  `REMOVE` (`0x80`), so their `DEFER` + `0xC0` followed by `IMMEDIATE` + `ADD`
+  edits and `IMMEDIATE` + `0xC0` removals keep working unchanged.
 - rustbgpd implements the receive side: per-neighbor / peer-group
   `prefix_orf_receive = true` advertises willingness to receive Address-Prefix
-  ORF entries and applies the peer-pushed filter before export policy.
+  ORF entries and applies the peer-pushed filter before export policy. An ORF
+  speaker need not advertise Route Refresh (RFC 5291 §6); its immediate refresh
+  is accepted because rustbgpd advertises capability 2.
 - ORF filters use prefix-list semantics: sequence order, first match wins,
   implicit deny on a non-empty list, permit-all when empty.
 - The initial advertisement for an ORF-negotiated family is gated until the
@@ -1674,6 +1685,10 @@ separate from control-plane-only families advertising F=1.
 ## RFC 7313 — Enhanced Route Refresh
 
 - Capability code 70, unconditionally advertised.
+- A peer that advertises only capability 70 (without capability 2) may still
+  send BoRR/EoRR; RECEIVING those markers does not depend on the legacy Route
+  Refresh capability. Requiring the peer to wait for our requested refresh
+  still follows capability 2.
 - BoRR/EoRR markers demarcate the refresh window.
 - Inbound BoRR marks existing routes as refresh-stale; EoRR sweeps
   unreplaced routes. 5-minute timeout on the refresh window.
@@ -1745,7 +1760,8 @@ separate from control-plane-only families advertising F=1.
 - Advertising it commits us to receive messages up to 65535 octets even if
   the peer did not advertise it (RFC 8654 §3–§4). Sending above 4096 still
   requires the peer's capability. Both limits reset to 4096 on session-down.
-- `ReadBuffer.set_max_message_len()` dynamically resizes on negotiation.
+- `ReadBuffer.set_max_message_len()` raises the inbound limit when our OPEN
+  is sent; outbound sizing follows the peer's capability.
 - See ADR-0032.
 
 ---

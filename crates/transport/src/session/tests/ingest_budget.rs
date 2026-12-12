@@ -6,6 +6,8 @@
 //!
 //! Tests that drive `run()` use real time for the reasons given in
 //! `rib_park.rs`; every wait in them is a handshake on observable state.
+mod orf;
+
 use super::rib_park::counter;
 use super::*;
 use rustbgpd_rib::ingest_budget::{INGEST_BUDGET_ROUTES, INGEST_RESUME_ROUTES, IngestBudget};
