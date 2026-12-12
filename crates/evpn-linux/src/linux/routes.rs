@@ -50,11 +50,12 @@
 //! both paths must work.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use netlink_packet_route::route::{
-    RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteType,
+    RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteType,
 };
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
 use tokio::time::Instant;
@@ -64,7 +65,8 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
-use super::request::FdbRequest;
+use super::request::{FdbRequest, ROUTE_LOOKUP_TIMEOUT};
+use crate::dataplane::RoutePresence;
 use crate::error::DataplaneError;
 
 /// What the classifier returns for one route.
@@ -239,6 +241,148 @@ pub(crate) async fn dump_routes(
     Ok(out)
 }
 
+/// Ask which route of the VRF covers `prefix`, after a read left it out.
+///
+/// The request names the VRF device and asks for the matching table entry.
+/// A more specific route can hide the prefix at its first address, so that
+/// answer is followed by one lookup of the last address.
+///
+/// The lookup finds no route with a TOS or an IPv6 source prefix. If a read
+/// skips such a route, it counts as gone until the next read shows it.
+///
+/// All requests of one call share one deadline. `unreachable_means_gone`
+/// keeps the answer of [`l3mdev_rule_comes_first`] for IPv4 and IPv6; the
+/// caller clears it before each read.
+pub(super) async fn lookup_route(
+    request: &mut FdbRequest,
+    unreachable_means_gone: &mut [Option<bool>; 2],
+    vrf_ifindex: u32,
+    l3vxlan_ifindex: u32,
+    table_id: u32,
+    prefix: EvpnIpPrefixValue,
+) -> RoutePresence {
+    let deadline = Instant::now() + ROUTE_LOOKUP_TIMEOUT;
+    let (first, last, len) = address_range(prefix);
+    for address in [first, last] {
+        let Ok(message) = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(address, if address.is_ipv4() { 32 } else { 128 })
+        else {
+            return RoutePresence::Unproven;
+        };
+        let mut message = message.output_interface(vrf_ifindex).build();
+        message.header.flags = RouteFlags::FibMatch;
+        if address.is_ipv4() {
+            // Without it, IPv4 replies always name the main table.
+            message.header.flags |= RouteFlags::LookupTable;
+        }
+        let route = match request.lookup_route(message, deadline).await {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                let known = &mut unreachable_means_gone[usize::from(address.is_ipv6())];
+                if known.is_none() {
+                    *known =
+                        Some(l3mdev_rule_comes_first(request, address.is_ipv6(), deadline).await);
+                }
+                return if *known == Some(true) {
+                    RoutePresence::Gone
+                } else {
+                    RoutePresence::Unproven
+                };
+            }
+            Err(_) => return RoutePresence::Unproven,
+        };
+        if extract_table_id(&route) != table_id {
+            return RoutePresence::Unproven;
+        }
+        if extract_prefix(&route) == Some(prefix) {
+            // A route the read filters out is no reason to keep this one.
+            // But it can have a better metric and hide a route that counts.
+            return match classify_message(&route, prefix, Some(l3vxlan_ifindex)) {
+                Classification::Keep(_) => RoutePresence::Present,
+                Classification::Drop(_) => RoutePresence::Unproven,
+            };
+        }
+        if route.header.destination_prefix_length < len {
+            return RoutePresence::Gone;
+        }
+    }
+    RoutePresence::Unproven
+}
+
+/// Whether `ENETUNREACH` proves that the VRF's own table has no route.
+///
+/// Policy rules can give the same answer without a look at that table. The
+/// kernel returns them in the order in which it applies them, and the first
+/// one that [`rule_proves_lookup`] can judge decides.
+async fn l3mdev_rule_comes_first(request: &mut FdbRequest, ipv6: bool, deadline: Instant) -> bool {
+    let mut message = RuleMessage::default();
+    message.header.family = if ipv6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    };
+    let mut first = None;
+    let read = request
+        .dump(
+            "policy rules",
+            RouteNetlinkMessage::GetRule(message).into(),
+            |row| matches!(row, RouteNetlinkMessage::NewRule(_)),
+            deadline,
+            &mut first,
+            |row, first| {
+                let RouteNetlinkMessage::NewRule(rule) = row else {
+                    return;
+                };
+                *first = first.or_else(|| rule_proves_lookup(rule));
+            },
+        )
+        .await;
+    read.is_ok() && first == Some(true)
+}
+
+/// `Some(true)`: this rule sends every lookup through a VRF device to the
+/// VRF's table. `None`: a plain table rule, which lets the lookup go on to
+/// the next rule if its table has no match. `Some(false)`: anything else,
+/// such as `unreachable`, `goto` or a VRF rule with a selector.
+fn rule_proves_lookup(rule: &RuleMessage) -> Option<bool> {
+    let header = &rule.header;
+    let l3mdev = rule.attributes.contains(&RuleAttribute::L3MDev(true));
+    if header.action != RuleAction::ToTable {
+        return Some(false);
+    }
+    if !l3mdev {
+        return None;
+    }
+    // The kernel sends these attributes for a rule without a selector too.
+    let selects_all = rule.attributes.iter().all(|attribute| {
+        matches!(
+            attribute,
+            RuleAttribute::L3MDev(_)
+                | RuleAttribute::Table(_)
+                | RuleAttribute::Priority(_)
+                | RuleAttribute::Protocol(_)
+                | RuleAttribute::SuppressPrefixLen(u32::MAX)
+        )
+    });
+    Some(selects_all && header.tos == 0 && !header.flags.contains(RuleFlags::Invert))
+}
+
+/// First address, last address and length of `prefix`.
+fn address_range(prefix: EvpnIpPrefixValue) -> (IpAddr, IpAddr, u8) {
+    match prefix {
+        EvpnIpPrefixValue::V4(p) => {
+            let host_bits = u32::MAX.checked_shr(p.len.into()).unwrap_or(0);
+            let last = Ipv4Addr::from(u32::from(p.addr) | host_bits);
+            (p.addr.into(), last.into(), p.len)
+        }
+        EvpnIpPrefixValue::V6(p) => {
+            let host_bits = u128::MAX.checked_shr(p.len.into()).unwrap_or(0);
+            let last = Ipv6Addr::from(u128::from(p.addr) | host_bits);
+            (p.addr.into(), last.into(), p.len)
+        }
+    }
+}
+
 /// One bounded address-family route dump, staging the rows the caller
 /// accepts. Shared with the L3 adoption census, which owns its own
 /// deadline and accumulator.
@@ -295,15 +439,8 @@ pub(crate) fn ingest_route_message(
         return;
     };
 
-    let classified = ClassifiedRoute {
-        protocol: msg.header.protocol,
-        route_type: msg.header.kind,
-        prefix,
-        output_ifindex: extract_output_ifindex(msg),
-        l3vxlan_ifindex: resolution.l3vxlan_ifindexes.get(&vrf_id).copied(),
-    };
-
-    match classify(classified) {
+    let l3vxlan_ifindex = resolution.l3vxlan_ifindexes.get(&vrf_id).copied();
+    match classify_message(msg, prefix, l3vxlan_ifindex) {
         Classification::Keep(source) => {
             note_observation(
                 out,
@@ -317,6 +454,20 @@ pub(crate) fn ingest_route_message(
         }
         Classification::Drop(reason) => note_filter(out, vrf_id, reason),
     }
+}
+
+fn classify_message(
+    msg: &RouteMessage,
+    prefix: EvpnIpPrefixValue,
+    l3vxlan_ifindex: Option<u32>,
+) -> Classification {
+    classify(ClassifiedRoute {
+        protocol: msg.header.protocol,
+        route_type: msg.header.kind,
+        prefix,
+        output_ifindex: extract_output_ifindex(msg),
+        l3vxlan_ifindex,
+    })
 }
 
 /// Via (`RTA_GATEWAY`) from the first `RouteAttribute::Gateway`, when
@@ -408,8 +559,58 @@ pub(super) fn extract_output_ifindex(msg: &RouteMessage) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netlink_packet_route::route::{RouteFlags, RouteHeader};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use netlink_packet_route::route::RouteHeader;
+
+    #[test]
+    fn only_a_vrf_rule_without_a_selector_proves_a_lookup() {
+        let rule = |action, attributes: &[RuleAttribute]| {
+            let mut rule = RuleMessage::default();
+            rule.header.action = action;
+            rule.attributes = attributes.to_vec();
+            rule
+        };
+        // As the kernel sends its own rule.
+        let plain = [
+            RuleAttribute::Table(0),
+            RuleAttribute::SuppressPrefixLen(u32::MAX),
+            RuleAttribute::Protocol(RouteProtocol::Kernel),
+            RuleAttribute::Priority(1000),
+            RuleAttribute::L3MDev(true),
+        ];
+        let vrf = rule(RuleAction::ToTable, &plain);
+        assert_eq!(rule_proves_lookup(&vrf), Some(true));
+        assert_eq!(
+            rule_proves_lookup(&rule(RuleAction::ToTable, &plain[..4])),
+            None
+        );
+        for action in [
+            RuleAction::Goto,
+            RuleAction::Nop,
+            RuleAction::Unreachable,
+            RuleAction::Other(99),
+        ] {
+            assert_eq!(rule_proves_lookup(&rule(action, &plain)), Some(false));
+            assert_eq!(rule_proves_lookup(&rule(action, &plain[..4])), Some(false));
+        }
+        for selector in [
+            RuleAttribute::Source(Ipv4Addr::LOCALHOST.into()),
+            RuleAttribute::Destination(Ipv4Addr::LOCALHOST.into()),
+            RuleAttribute::Iifname("d0".into()),
+            RuleAttribute::Oifname("d0".into()),
+            RuleAttribute::FwMark(1),
+            RuleAttribute::SuppressPrefixLen(0),
+        ] {
+            let mut vrf = vrf.clone();
+            vrf.attributes.push(selector);
+            assert_eq!(rule_proves_lookup(&vrf), Some(false), "{vrf:?}");
+        }
+        let mut inverted = vrf.clone();
+        inverted.header.flags = RuleFlags::Invert;
+        assert_eq!(rule_proves_lookup(&inverted), Some(false));
+        let mut tos = vrf;
+        tos.header.tos = 0x10;
+        assert_eq!(rule_proves_lookup(&tos), Some(false));
+    }
 
     fn v4(addr: [u8; 4], len: u8) -> EvpnIpPrefixValue {
         EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::from(addr), len))
