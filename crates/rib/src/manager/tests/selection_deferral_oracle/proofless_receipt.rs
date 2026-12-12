@@ -173,9 +173,9 @@ fn private_successor_takes_its_sent_rows_into_the_group_receipt() {
 }
 
 /// Both directions of the proofless receipt on a grouped successor: a
-/// withdrawal of a counted local host, and a new local row announced on a
-/// nonzero receipt. Each must leave the receipt equal to the current
-/// session's wire or unknown.
+/// withdrawal of a counted local host, and new local rows announced on a
+/// nonzero receipt. The receipt settles each key, so it must stay equal to
+/// the current session's wire.
 #[test]
 fn proofless_sends_keep_the_successor_receipt_honest() {
     let setup = [received(1)];
@@ -190,30 +190,58 @@ fn proofless_sends_keep_the_successor_receipt_honest() {
     ];
     let withdrawn = [&start[..], &[Op::Delete { prefix: 0, path: 1 }, Op::Drain]].concat();
     let host = [&start[..], &[injected(1, false), Op::Drain]].concat();
+    let replaced = [&start[..], &[inject_path(0, 1), Op::Drain]].concat();
     let aggregate = [&start[..], &[injected(2, true), Op::Drain]].concat();
     let stale: Vec<_> = [
         ("withdrawal", withdrawn),
         ("host announcement", host),
+        ("host replacement", replaced),
         ("BLACKHOLE aggregate announcement", aggregate),
     ]
     .into_iter()
     .filter_map(|(name, hold)| {
         let (receipt, rows, hosts) = receipt_after(&setup, &hold);
-        receipt
-            .filter(|receipt| (receipt[0], receipt[6]) != (rows, hosts))
-            .map(|receipt| format!("{name}: receipt {receipt:?}, wire {rows} rows, {hosts} hosts"))
+        (receipt != Some([rows, 0, 0, 0, rows, 0, hosts, 0]))
+            .then(|| format!("{name}: receipt {receipt:?}, wire {rows} rows, {hosts} hosts"))
     })
     .collect();
     assert!(stale.is_empty(), "stale proofless receipts: {stale:?}");
 }
 
-/// Only a withdrawal the writer's local provenance proves moves the
+/// An ordinary send between the refusal and a missed one must not cost the
+/// receipt: every row on this session's wire is local, so the blackhole its
+/// full writer missed is provably absent once the writer drains.
+#[test]
+fn proofless_announcement_lets_a_missed_blackhole_through_the_hold() {
+    for (first, missed) in [
+        (injected(1, false), injected(2, true)),
+        (injected(2, true), injected(1, false)),
+    ] {
+        let hold = [
+            Op::RefuseProof {
+                required: false,
+                cause: RefusalCause::PeerLimit,
+            },
+            inject_path(0, 1),
+            reconnect(true),
+            first,
+            Op::Backpressure(true),
+            missed.clone(),
+            Op::Backpressure(false),
+            Op::Drain,
+        ];
+        run(refusal_config(false, false), &[received(3)], &hold)
+            .unwrap_or_else(|reason| panic!("missed {missed:?}: {reason}"));
+    }
+}
+
+/// Only a key the writer's receipt and local provenance settle moves the
 /// receipt. The successor carries one counted local host; the ended
 /// session's received host is GR-stale at the helper and was never on this
 /// session's receipt. No ordinary send withdraws such a key through this
 /// branch today, so the plan is pinned directly.
 #[test]
-fn proofless_withdrawal_needs_local_provenance() {
+fn proofless_receipt_needs_local_provenance() {
     let mut harness = Harness::new(refusal_config(false, false));
     let rt = Rc::clone(&harness.rt);
     let _clock = rt.enter();
@@ -251,6 +279,23 @@ fn proofless_withdrawal_needs_local_provenance() {
     assert_eq!(plan(&[stale]), None, "an unproven withdrawal");
     assert_eq!(plan(&[local, stale]), None, "one unproven key in the page");
     assert_eq!(plan(&[]), Some(receipt), "a marker moves nothing");
+
+    // A counted host without provenance could be the announced key.
+    let mut unproven = receipt;
+    for slot in [0, 4, 6] {
+        unproven[slot] += 1;
+    }
+    let Prefix::V4(target) = prefix(1) else {
+        unreachable!()
+    };
+    let announce = [make_route_with_lp(target, SOURCE, 100)];
+    let announced = |receipt| {
+        harness
+            .manager
+            .proofless_admitted_counts(observer, receipt, &announce, &[], None, true)
+    };
+    assert_eq!(announced(receipt), Some(unproven), "provably new");
+    assert_eq!(announced(unproven), None, "an unproven announcement");
 }
 
 fn drain_successor(

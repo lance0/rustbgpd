@@ -11555,13 +11555,30 @@ impl RibManager {
         if !self.held_admission_proof_refused(peer) {
             return None;
         }
-        let slot = usize::from(matches!(prefix, Prefix::V6(_)));
-        let rib = self.adj_ribs_out.get(&peer);
         let Some(counts) = self.initial_group_admitted_counts(peer) else {
             // Current-writer provenance proves this key is already admitted.
             // Replacing its body changes no count; absence still needs a receipt.
-            return rib?.local_export_source(&prefix, path_id).map(|_| true);
+            return self
+                .adj_ribs_out
+                .get(&peer)?
+                .local_export_source(&prefix, path_id)
+                .map(|_| true);
         };
+        self.receipt_unicast_key_admitted(peer, counts, prefix, path_id)
+    }
+
+    /// The witness itself: what `counts`, this writer's exact receipt, and
+    /// its local provenance prove about `prefix`/`path_id`. Both move only
+    /// when a send commits.
+    fn receipt_unicast_key_admitted(
+        &self,
+        peer: PeerId,
+        counts: [usize; 8],
+        prefix: Prefix,
+        path_id: u32,
+    ) -> Option<bool> {
+        let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+        let rib = self.adj_ribs_out.get(&peer);
         if self.grouped_member_of(peer).is_none() {
             let rib = rib?;
             if rib.family_lens().unicast[slot] == counts[slot] {
@@ -11679,13 +11696,12 @@ impl RibManager {
     }
 
     /// The receipt after an ordinary send, during selection deferral, to a
-    /// writer whose proof was refused. Withdrawals of keys that all carry
-    /// this writer's local provenance move it through the shared removal
-    /// plan. An announcement, a VPN change or an unproven withdrawal makes it
-    /// `None`: no proof names the key, and the witness cannot judge one
-    /// outside a held resync. A held writer usually takes the proofless
-    /// admission ladder instead, or has a complete private table that the
-    /// commit recounts. Markers, or withdrawals from an exact zero, keep it.
+    /// writer whose proof was refused. It moves only when every changed key
+    /// is settled: each withdrawal carries this writer's local provenance,
+    /// and the receipt's own witness places each announced key on the wire or
+    /// off it. An unsettled key or a VPN change makes it `None`, so the
+    /// witness fails closed until the release. Markers, or withdrawals from
+    /// an exact zero, keep it.
     pub(in crate::manager) fn proofless_admitted_counts(
         &self,
         peer: PeerId,
@@ -11695,25 +11711,33 @@ impl RibManager {
         source_exclusion: Option<PeerId>,
         vpn_unchanged: bool,
     ) -> Option<[usize; 8]> {
-        if !vpn_unchanged
-            || announce
-                .iter()
-                .any(|route| source_exclusion != Some(route.peer))
-        {
+        if !vpn_unchanged {
             return None;
         }
-        if withdraw.is_empty() || receipt == [0; 8] {
+        let mut final_keys = FastSet::default();
+        let mut new_keys = FastSet::default();
+        for route in announce {
+            self.replacement_checkpoint(false);
+            if source_exclusion == Some(route.peer) {
+                continue;
+            }
+            let key = (route.prefix, route.path_id);
+            if !self.receipt_unicast_key_admitted(peer, receipt, key.0, key.1)? {
+                new_keys.insert(key);
+            }
+            final_keys.insert(key);
+        }
+        if final_keys.is_empty() && (withdraw.is_empty() || receipt == [0; 8]) {
             return Some(receipt);
         }
-        let rib = self.adj_ribs_out.get(&peer)?;
+        let rib = self.adj_ribs_out.get(&peer);
         if !withdraw.iter().all(|key| {
             self.replacement_checkpoint(false);
-            rib.local_export_source(&key.0, key.1).is_some()
+            rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
         }) {
             return None;
         }
-        self.held_withdrawal_receipt(peer, withdraw, None, [false; 2])
-            .0
+        self.held_admission_final_counts(peer, &final_keys, withdraw, Some(&new_keys), [false; 2])
     }
 
     /// The receipt after a proofless partial admission, computed once from
