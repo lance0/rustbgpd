@@ -112,12 +112,12 @@ pub mod orf {
 
     /// Common ORF entry header — Action field mask (top 2 bits, RFC 5291 §4).
     pub const ACTION_MASK: u8 = 0xC0;
-    /// Common ORF entry Action: ADD.
+    /// Common ORF entry Action: ADD (value 0 in bits 7..=6).
     pub const ACTION_ADD: u8 = 0x00;
-    /// Common ORF entry Action: REMOVE.
-    pub const ACTION_REMOVE: u8 = 0x80;
-    /// Common ORF entry Action: REMOVE-ALL (entry carries only the header byte).
-    pub const ACTION_REMOVE_ALL: u8 = 0xC0;
+    /// Common ORF entry Action: REMOVE (value 1 in bits 7..=6).
+    pub const ACTION_REMOVE: u8 = 0x40;
+    /// Common ORF entry Action: REMOVE-ALL (value 2 in bits 7..=6; entry carries only the header byte).
+    pub const ACTION_REMOVE_ALL: u8 = 0x80;
     /// Common ORF entry header — Match field mask (bit 5, RFC 5291 §4).
     pub const MATCH_MASK: u8 = 0x20;
     /// Common ORF entry Match: DENY (PERMIT is the mask cleared).

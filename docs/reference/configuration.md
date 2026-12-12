@@ -3266,7 +3266,13 @@ route-refresh path using the retained filter. A subsequent `REMOVE-ALL` or
 which still resets the list under RFC 5291 §6.
 
 rustbgpd implements the receive side only: it does not send ORF entries to its
-own upstreams. The knob is static TOML state, inherited through peer groups, and
+own upstreams. Entry Action codes follow RFC 5291 §4 (`0x00` `ADD`, `0x40`
+`REMOVE`, `0x80` `REMOVE-ALL`; `0xC0` is unassigned and triggers an RFC 5291 §6
+reset). Released FRR versions up to 10.7.1 send only `ADD` (`0x00`/`0x20`) and
+a one-byte `0xC0` `REMOVE-ALL` (never single-entry `0x80` `REMOVE`), so they
+keep working unchanged: `DEFER` + `0xC0` followed by `IMMEDIATE` + `ADD`
+replaces the filter in one resync, and `IMMEDIATE` + `0xC0` clears it to
+permit-all. The knob is static TOML state, inherited through peer groups, and
 is off by default.
 
 ### BGP Roles and Only-to-Customer (RFC 9234)
