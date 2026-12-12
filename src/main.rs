@@ -254,7 +254,6 @@ fn update_evpn_ip_vrf_route_metrics(
     let definitions = &report.ip_vrf_definitions;
     let live: BTreeSet<&str> = definitions.iter().map(|vrf| vrf.name.as_str()).collect();
     if let Some(dump) = report.ip_vrf_routes.as_ref() {
-        let mut current = BTreeSet::new();
         // Only a VRF the dump covers gets an observed value; a configured
         // VRF whose readiness was never read keeps its last value.
         for (vrf_id, rows) in &dump.observations {
@@ -263,7 +262,7 @@ fn update_evpn_ip_vrf_route_metrics(
                     &vrf.name,
                     i64::try_from(rows.len()).unwrap_or(i64::MAX),
                 );
-                current.insert(vrf.name.clone());
+                previous.observed.insert(vrf.name.clone());
             }
         }
         for ((vrf_id, reason), delta) in &dump.filter_counts {
@@ -271,19 +270,15 @@ fn update_evpn_ip_vrf_route_metrics(
                 metrics.add_evpn_ip_vrf_observed_routes_filtered(&vrf.name, reason.label(), *delta);
             }
         }
-        let mut next = current.clone();
-        for stale in previous.observed.difference(&current) {
-            if live.contains(stale.as_str()) {
-                // Configured but not covered by this dump: keep its last
-                // observed value.
-                next.insert(stale.clone());
-            } else {
-                metrics.remove_evpn_ip_vrf_observed_routes(stale);
-            }
-        }
-        previous.observed = next;
     }
-    let mut current = BTreeSet::new();
+    // Prune on every pass, even when the dump failed or was skipped, so a
+    // deleted VRF does not keep its observed gauge.
+    previous.observed.retain(|name| {
+        live.contains(name.as_str()) || {
+            metrics.remove_evpn_ip_vrf_observed_routes(name);
+            false
+        }
+    });
     for vrf in definitions.iter() {
         let count = report
             .ip_vrf_installed_routes
@@ -291,13 +286,16 @@ fn update_evpn_ip_vrf_route_metrics(
             .copied()
             .unwrap_or(0);
         metrics.set_evpn_ip_vrf_installed_routes(&vrf.name, i64::from(count));
-        current.insert(vrf.name.clone());
+        previous.installed.insert(vrf.name.clone());
     }
-    for stale in previous.installed.difference(&current) {
-        metrics.remove_evpn_ip_vrf_installed_routes(stale);
-    }
-    previous.installed = current;
+    previous.installed.retain(|name| {
+        live.contains(name.as_str()) || {
+            metrics.remove_evpn_ip_vrf_installed_routes(name);
+            false
+        }
+    });
 }
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrRestartMarker {
@@ -10250,6 +10248,42 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ip_vrf_gauges_are_pruned_when_the_route_dump_is_unavailable() {
+        let metrics = BgpMetrics::new();
+        let mut previous = IpVrfMetricLabels::default();
+        let blue = rustbgpd_evpn::IpVrfId::new(5000).unwrap();
+        let green = rustbgpd_evpn::IpVrfId::new(5001).unwrap();
+        let observed =
+            |name| ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", name, None, false);
+        let installed =
+            |name| ip_vrf_metric(&metrics, "evpn_ip_vrf_installed_routes", name, None, false);
+
+        let first = ip_vrf_report(
+            Vec::new(),
+            &[(blue, "blue"), (green, "green")],
+            &[(blue, 2), (green, 1)],
+            &[(blue, 3), (green, 1)],
+            &[],
+        );
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &first);
+        assert_eq!(observed("blue"), Some(2.0));
+        assert_eq!(installed("blue"), Some(3.0));
+
+        // The dump failed and blue was deleted; green is still configured.
+        let mut outage = ip_vrf_report(Vec::new(), &[(green, "green")], &[], &[(green, 1)], &[]);
+        outage.ip_vrf_routes = None;
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &outage);
+        assert_eq!(observed("blue"), None);
+        assert_eq!(installed("blue"), None);
+        assert_eq!(
+            observed("green"),
+            Some(1.0),
+            "a configured VRF keeps its value"
+        );
+        assert_eq!(installed("green"), Some(1.0));
     }
 
     #[test]
