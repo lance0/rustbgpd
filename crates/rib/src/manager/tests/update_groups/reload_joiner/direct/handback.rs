@@ -2,6 +2,8 @@
 use super::*;
 use crate::manager::tests::grouped_move_work::measured;
 
+mod destinations;
+
 const N: u32 = 1536;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,24 +20,43 @@ fn receivers(
     healthy: usize,
     miss: Miss,
 ) -> (RibManager, Vec<Feed>) {
+    grouped_receivers(table, affected, healthy, miss, |_| 0)
+}
+
+fn grouped_receivers(
+    table: &Table,
+    affected: usize,
+    healthy: usize,
+    miss: Miss,
+    shape: impl Fn(usize) -> usize,
+) -> (RibManager, Vec<Feed>) {
     let (mut m, mut feeds) = fleet(&Table::one_row(0), 0, None);
     m.first_group_build_min_routes = N as usize;
     m.initial_member_replays.min_routes = Some(N as usize);
     let encoder = MockExactExportEncoder::accepting(1);
-    for i in 0..affected + healthy {
+    // Cohorts run by source group ID, assigned in registration order.
+    let mut order: Vec<_> = (0..affected + healthy).collect();
+    order.sort_by_key(|&i| shape(i));
+    for i in order {
         let (messages, feed) = session(joiner(i), 0, &table.policies[0], None);
         for mut msg in messages {
-            if miss == Miss::RejectPcb
-                && let RibUpdate::PeerUp {
-                    per_client_best,
-                    is_ebgp,
-                    route_reflector_client,
-                    ..
-                } = &mut msg
+            if let RibUpdate::PeerUp {
+                per_client_best,
+                is_ebgp,
+                route_reflector_client,
+                interpret_rfc1997,
+                sendable_families,
+                ..
+            } = &mut msg
             {
-                *per_client_best = true;
-                *is_ebgp = true;
-                *route_reflector_client = false;
+                let group = shape(i);
+                *per_client_best = miss == Miss::RejectPcb;
+                *is_ebgp = *per_client_best || group & 1 != 0;
+                *route_reflector_client = !*is_ebgp;
+                *interpret_rfc1997 = group & 2 == 0;
+                if group & 4 != 0 {
+                    *sendable_families = dual_stack_sendable();
+                }
             }
             if i < affected
                 && let RibUpdate::SetPeerExportEncoder {
@@ -48,6 +69,7 @@ fn receivers(
         }
         feeds.push(feed);
     }
+    feeds.sort_by_key(|f| f.peer);
     m.advance_pending_initial_registration();
     for page in (0..table.rows).step_by(512) {
         let rows = (page..table.rows.min(page + 512))
@@ -141,6 +163,32 @@ fn retry(m: &mut RibManager, peer: PeerId, policy: &PolicyChain, restore: bool) 
     assert_eq!(receipt.pending, Vec::<PeerId>::new());
 }
 
+fn submit(m: &mut RibManager, peers: &[PeerId], policy: &PolicyChain, restore: bool) -> Reply {
+    for &peer in peers {
+        m.handle_update(RibUpdate::SetPeerSessionExportPolicy {
+            peer,
+            session_id: 0,
+            export_policy: Some(policy.clone()),
+        });
+    }
+    let replacements = batch_replacements(peers, policy);
+    if restore {
+        let (reply, rx) = oneshot::channel();
+        m.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        });
+        Reply::Restore(rx)
+    } else {
+        let (reply, rx) = oneshot::channel();
+        m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        });
+        Reply::Batch(rx)
+    }
+}
+
 fn exercise(d: usize, miss: Miss, healthy: usize, restore: bool) {
     let table = Table::one_row(N + 1);
     let target = &table.policies[1];
@@ -148,23 +196,7 @@ fn exercise(d: usize, miss: Miss, healthy: usize, restore: bool) {
     let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
     let old = m.grouped_member_of(peers[0]).unwrap();
     let before: BTreeSet<_> = m.group_ribs.keys().copied().collect();
-    let reply = if restore {
-        for &peer in &peers {
-            m.handle_update(RibUpdate::SetPeerSessionExportPolicy {
-                peer,
-                session_id: 0,
-                export_policy: Some(target.clone()),
-            });
-        }
-        let (reply, rx) = oneshot::channel();
-        m.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-            replacements: batch_replacements(&peers, target),
-            reply,
-        });
-        Reply::Restore(rx)
-    } else {
-        Reply::Batch(accept(&mut m, &feeds, target).0)
-    };
+    let reply = submit(&mut m, &peers, target, restore);
     assert!(m.accepted_reload_build());
     m.advance_first_group_build();
     miss_during_build(&mut m, &mut feeds, d, miss);
@@ -238,21 +270,27 @@ fn exercise(d: usize, miss: Miss, healthy: usize, restore: bool) {
 #[tokio::test(start_paused = true)]
 async fn behind_before_reservation() {
     for d in [8, 32] {
-        exercise(d, Miss::Behind, 2, false);
+        for restore in [false, true] {
+            exercise(d, Miss::Behind, 2, restore);
+        }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn exact_refusal_during_reservation() {
     for d in [8, 32] {
-        exercise(d, Miss::Reject, 2, true);
+        for restore in [false, true] {
+            exercise(d, Miss::Reject, 2, restore);
+        }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn full_writer_gets_one_attempt_then_normal_recovery() {
     for d in [8, 32] {
-        exercise(d, Miss::Full, 2, false);
+        for restore in [false, true] {
+            exercise(d, Miss::Full, 2, restore);
+        }
     }
 }
 

@@ -262,6 +262,9 @@ impl OptionalGroupRetirement {
             if !self.group.retire_first_pcb_page(&mut pcb.commit, budget) {
                 return false;
             }
+            debug_assert!(
+                self.group.source_counts.is_empty() && self.group.source_attrs.is_empty()
+            );
             // Unlike a single-best denial, one denied prefix can have
             // many paths. Charge those against the same page as winners.
             let PolicyRows::Sharded(map) = &mut self.group.policy_filtered else {

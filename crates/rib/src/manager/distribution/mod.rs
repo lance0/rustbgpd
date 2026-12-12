@@ -8841,6 +8841,7 @@ impl RibManager {
         let mut retry_peers = Vec::new();
         let mut n_shared_members = 0_usize;
         let mut n_destination_groups = 0_usize;
+        let mut unused = Vec::new();
         for (source, destination, mut members) in cohorts {
             self.replacement_checkpoint(false);
             // A paced command budgets every member and applies them in caller
@@ -8888,7 +8889,7 @@ impl RibManager {
                 source,
                 destination,
                 &mut members,
-                defer_retries.then_some(&mut residual),
+                defer_retries.then_some((&mut residual, &mut unused)),
                 receipt,
             ) {
                 n_shared_members += members.len();
@@ -8897,6 +8898,11 @@ impl RibManager {
             } else {
                 residual.extend(members);
             }
+        }
+        // A later cohort may adopt the same table, or need the slot for
+        // an unrelated destination. Only now do we know which tables lost.
+        if !unused.is_empty() {
+            self.retire_unused_batch_destinations(unused);
         }
 
         #[cfg(test)]
@@ -9250,7 +9256,7 @@ impl RibManager {
         source: usize,
         destination: usize,
         members: &mut Vec<PeerId>,
-        handback: Option<&mut Vec<PeerId>>,
+        handback: Option<(&mut Vec<PeerId>, &mut Vec<usize>)>,
         receipt: &mut AuthoritativeTransitionReceipt,
     ) -> bool {
         self.replacement_checkpoint(false);
@@ -9343,14 +9349,13 @@ impl RibManager {
         // name only movers; incumbent counters and withdrawal residue stay
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
-        let mut page_source = false;
+        let mut paged_build = false;
         if !destination_owned {
             if speculative {
                 self.paced_policy_destination = Some(destination);
             }
             if let Some(table) = self.take_authoritative_destination(destination) {
-                // Only a completed single-cohort build hands its slot to its emptied source.
-                page_source = self.group_ribs[&source].members.len() == members.len();
+                paged_build = true;
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
@@ -9610,7 +9615,7 @@ impl RibManager {
                 }
             }
         }
-        if let Some(residual) = handback
+        if let Some((residual, unused)) = handback
             && prepared.len() != members.len()
         {
             // Only the reserved members commit. Failed members still own
@@ -9624,11 +9629,15 @@ impl RibManager {
                     false
                 }
             });
-            if members.is_empty() && !destination_owned {
-                // The cold ensure checked slot availability before publishing.
-                self.retire_cancelled_optional_destination(destination, None);
+            if members.is_empty() && !destination_existed {
+                self.paced_policy_destination
+                    .take_if(|gid| *gid == destination);
+                unused.push(destination);
             }
         }
+        // Only a completed single-cohort build can hand its slot to an
+        // emptied source. A member handed back still owns the source.
+        let page_source = paged_build && self.group_ribs[&source].members.len() == members.len();
         receipt.member_emit_state_us = receipt
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));

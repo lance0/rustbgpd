@@ -2371,8 +2371,10 @@ counted.
 
 For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each
-batch refuses the move, the counter rises by seven, not one or 700. A shared
-move that succeeds adds zero. `ineligible_shape` covers mixed destinations
+batch refuses the move, the counter rises by seven, not one or 700. Members
+that take the shared update add zero. The counter can still rise for clients
+handed back individually, even when their siblings move together.
+`ineligible_shape` covers mixed destinations
 within a source group, incompatible group keys, an occupied destination with
 a dataset-dependent policy, a per-client-best source that cannot use a
 speculative destination, or an empty cohort. When no member is ready for a

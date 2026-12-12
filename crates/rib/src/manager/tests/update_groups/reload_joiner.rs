@@ -1413,11 +1413,20 @@ async fn a_fallback_commit_hands_the_joiner_back() {
         .into_iter()
         .map(|o| {
             let canceled = o.pages > 0 && o.counted("source_changed/reload_build");
+            // The old writer has already closed. Its replacement takes the
+            // new table and one End-of-RIB (both checked by run), not the
+            // delta prepared against that writer's old table.
+            let mut back = vec![o.others[0]];
+            back.extend(&o.joined);
             let rules = vec![
                 ("canceled", canceled),
                 ("landed", o.landed),
                 ("same result", same),
-                ("split", o.split(&o.joined)),
+                (
+                    "closed",
+                    o.counted("writer_unavailable/authoritative_cohort"),
+                ),
+                ("split", o.split(&back)),
             ];
             (o, rules)
         })
