@@ -1334,7 +1334,7 @@ fn command_kind(command: &PeerCommand) -> &'static str {
     }
 }
 
-pub(super) fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: bool) {
+fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: bool) {
     let failed = || {
         Err(rustbgpd_transport::PeerCommandError::CommandFailed(
             "test: injected failure".to_string(),
