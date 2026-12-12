@@ -3,6 +3,7 @@ use super::*;
 use crate::manager::tests::grouped_move_work::measured;
 
 mod destinations;
+mod dual_stack;
 
 const N: u32 = 1536;
 
