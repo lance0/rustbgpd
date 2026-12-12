@@ -4016,6 +4016,7 @@ impl PeerManager {
             )),
             delivery_began: false,
             acknowledgement_lost: false,
+            refused: false,
             session: super::lifecycle::SoftResetSession::Live,
         })
     }

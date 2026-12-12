@@ -3330,7 +3330,10 @@ impl PeerManager {
                 families,
                 reply,
             } => {
-                let result = self.soft_reset_in(peer, families).await;
+                let result = self
+                    .soft_reset_in_reporting_delivery(peer, families)
+                    .await
+                    .map_err(lifecycle::soft_reset_in_status_error);
                 let _ = reply.send(result);
             }
             PeerManagerCommand::RefreshOutbound { peer, reply } => {
