@@ -431,11 +431,25 @@ async fn ip_device(
         return Ok(IpDevice::Present(cached_ifindex));
     }
     // The inventory has no device for this VNI. That proves nothing, so ask
-    // the kernel about the last one, unless it belongs to another VNI now.
+    // the kernel about the last one, unless it belongs to another VNI now or
+    // is listed on another bridge or VLAN. A link never changes either, so
+    // the VNI moved. A bridge or VLAN that is not known proves nothing.
     if let Some(ifindex) = last {
+        let vlan = instance.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16);
+        let bridge = instance.bridge.as_ref();
+        let bridge = bridge.and_then(|name| cache.bridges.get(name));
+        let other_bridge = |listed| bridge.is_some_and(|bridge| bridge.ifindex != listed);
         let moved = cache
             .ip_neighbour_vni(ifindex)
-            .is_some_and(|vni| vni != instance.id.as_u32());
+            .is_some_and(|vni| vni != instance.id.as_u32())
+            || cache.vlan_upper_link_infos.values().any(|upper| {
+                upper.ifindex == ifindex
+                    && (upper.vlan.is_some_and(|listed| vlan != Some(listed))
+                        || upper.lower_ifindex.is_some_and(other_bridge))
+            })
+            || cache.bridges.values().any(|listed| {
+                listed.ifindex == ifindex && (vlan.is_some() || other_bridge(ifindex))
+            });
         return Ok(if moved {
             IpDevice::Deleted
         } else {
@@ -2107,5 +2121,77 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(changes, Vec::new());
+    }
+
+    /// A reload moves VNI 100 to a VLAN or bridge without a VLAN interface.
+    /// No VNI uses the old place now, and its device stays.
+    #[tokio::test]
+    async fn ips_on_the_device_of_the_previous_place_end() {
+        const BRIDGE_200: u32 = 200;
+        // Device, its listed VLAN and bridge, the configured VLAN and bridge.
+        for (device, vlan, lower, new_vlan, new_bridge, ends) in [
+            (VLAN_UPPER, Some(10), Some(BRIDGE), Some(20), "br100", true),
+            (VLAN_UPPER, Some(10), Some(BRIDGE), Some(10), "br200", true),
+            (BRIDGE, Some(10), Some(BRIDGE), Some(20), "br100", true),
+            (BRIDGE, Some(10), Some(BRIDGE), None, "br200", true),
+            // The old place, or one that is not known, proves nothing.
+            (VLAN_UPPER, Some(10), Some(BRIDGE), Some(10), "br100", false),
+            (BRIDGE, Some(10), Some(BRIDGE), None, "br100", false),
+            (VLAN_UPPER, None, Some(BRIDGE), Some(20), "br100", false),
+            (VLAN_UPPER, Some(10), None, Some(10), "br200", false),
+            (VLAN_UPPER, Some(10), Some(BRIDGE), Some(10), "none", false),
+        ] {
+            let first = if device == BRIDGE {
+                cache()
+            } else {
+                vlan_aware_cache_and_table(true).0
+            };
+            let shared = Arc::new(Mutex::new(Arc::new(first)));
+            let (places, observation) = after_event(&shared, ip_live(device, v4(1), 1)).await;
+            assert_eq!(observation, ip_added(1, v4(1)));
+
+            let mac_vlan = new_vlan.unwrap_or(1);
+            let (mut second, _) = vlan_aware_cache_and_table(false);
+            second.bridge_port_vlan_to_vni = HashMap::from([((PORT, mac_vlan), 100)]);
+            let mut other = second.bridges["br100"].clone();
+            other.ifindex = BRIDGE_200;
+            second.bridges.insert("br200".to_owned(), other);
+            second.vlan_upper_link_infos.insert(
+                "br100.10".to_owned(),
+                crate::snapshot::KernelVlanUpperLinkInfo {
+                    ifindex: VLAN_UPPER,
+                    name: "br100.10".to_owned(),
+                    altnames: vec![],
+                    up: true,
+                    bridge: None,
+                    lower_ifindex: lower,
+                    vlan,
+                },
+            );
+            *shared.lock().await = Arc::new(second);
+            let mut moved = instance(100)
+                .with_bridge_vlan(new_vlan.map(|vlan| BridgeVlan::new(vlan.into()).unwrap()));
+            moved.bridge = Some(new_bridge.to_owned());
+            let mut table = EvpnInstanceTable::new();
+            table.insert(moved).unwrap();
+
+            // The host uses the same MAC in both places.
+            let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), mac_vlan)]);
+            kernel.ip_rows = vec![ip_live(device, v4(1), 1)];
+            let needed = Arc::new(Notify::new());
+            let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+            tokio::spawn(serve(kernel, shared, queries, needed, places));
+            let macs = LocalHosts::from([(vni(), BTreeMap::from([(mac(1), PORT)]))]);
+            let ips = BTreeMap::from([(mac(1), BTreeSet::from([v4(1)]))]);
+            let ips = LocalHostIps::from([(vni(), ips)]);
+            let found = request_with_ips(&reader, Arc::new(table), &macs, &ips).await;
+            let expected = if ends {
+                vec![ip_removed(1, v4(1))]
+            } else {
+                vec![]
+            };
+            let case = (device, vlan, lower, new_vlan, new_bridge);
+            assert_eq!(found.unwrap(), expected, "{case:?}");
+        }
     }
 }
