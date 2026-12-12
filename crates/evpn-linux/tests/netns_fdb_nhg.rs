@@ -192,7 +192,8 @@ async fn assert_partial_pair_is_preserved(
         ],
     );
     assert!(matches!(
-        dp.remove_fdb_nhg_row(vni, test_mac, None).await,
+        dp.remove_fdb_nhg_row(vni, test_mac, None, nhid.parse().ok())
+            .await,
         Err(rustbgpd_evpn_linux::DataplaneError::LocalMacConflict { .. })
     ));
     let partial = bridge_fdb_show();
@@ -318,8 +319,16 @@ async fn round_trip_install_and_remove_fdb_nhg() {
     let group_entry = dumped.iter().find(|n| n.id == group_id).unwrap();
     assert!(matches!(group_entry.kind, KernelNexthopKind::Group { .. }));
 
+    // A delete for another nexthop, or for a plain row, leaves this one.
+    for other in [Some(group_id + 1), None] {
+        dp.remove_fdb_nhg_row(vni, test_mac, None, other)
+            .await
+            .expect("skipped delete");
+        assert_eq!(bridge_fdb_show(), fdb, "{other:?}");
+    }
+
     // Remove the FDB row, then group, then member (ADR §5 invariant 2 order).
-    dp.remove_fdb_nhg_row(vni, test_mac, None)
+    dp.remove_fdb_nhg_row(vni, test_mac, None, Some(group_id))
         .await
         .expect("remove_fdb_nhg_row");
     assert!(
@@ -352,7 +361,7 @@ async fn round_trip_install_and_remove_fdb_nhg() {
 
     // Idempotent del — re-issuing del returns Ok (slice 3a's
     // classify_remove_apply_error fix).
-    dp.remove_fdb_nhg_row(vni, test_mac, None)
+    dp.remove_fdb_nhg_row(vni, test_mac, None, Some(group_id))
         .await
         .expect("re-remove_fdb_nhg_row idempotent");
     dp.del_nexthop(group_id).await.expect("re-del group");

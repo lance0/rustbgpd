@@ -509,7 +509,8 @@ async fn read_guard_rows(
 ///
 /// The bridge key is shared across ports, so the exact lookup returns a
 /// foreign master or dynamic row even when it lives on another port; the
-/// self-leg lookup covers the VXLAN encap leg for this VNI.
+/// self-leg lookup covers the VXLAN encap leg for this VNI. Returns the
+/// rows it read.
 pub(crate) async fn guard_foreign_fdb(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
@@ -517,14 +518,15 @@ pub(crate) async fn guard_foreign_fdb(
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
-) -> Result<(), DataplaneError> {
+) -> Result<FdbDump, DataplaneError> {
     let dump = load_guard_dump(
         fdb_request,
         cache,
         GuardRead::pair(target, vni, mac, guard_scope(vlan)),
     )
     .await?;
-    check_foreign(&dump, vni, mac, vlan)
+    check_foreign(&dump, vni, mac, vlan)?;
+    Ok(dump)
 }
 
 fn check_foreign(

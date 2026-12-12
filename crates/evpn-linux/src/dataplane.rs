@@ -911,12 +911,16 @@ pub trait NexthopOps: Send {
         nh_id: u32,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
 
-    /// Remove the bridge FDB row for `(vni, mac)`. Idempotent.
+    /// Remove the bridge FDB row for `(vni, mac)` if it uses `nh_id`
+    /// (`None`: a plain row). Idempotent: a missing row, or one that uses
+    /// another nexthop and therefore isn't the caller's, is left as it is
+    /// and reported as `Ok`.
     fn remove_fdb_nhg_row(
         &mut self,
         vni: EvpnInstanceId,
         mac: MacAddress,
         vlan: Option<u16>,
+        nh_id: Option<u32>,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
 
     /// Install an L3VXLAN FDB row for `router_mac` that points at an

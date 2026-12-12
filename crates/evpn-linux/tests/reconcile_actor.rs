@@ -10785,3 +10785,6 @@ mod census_work_count;
 
 #[path = "reconcile_actor/held_delete_wakeup.rs"]
 mod held_delete_wakeup;
+
+#[path = "reconcile_actor/nhg_lost_reply.rs"]
+mod nhg_lost_reply;
