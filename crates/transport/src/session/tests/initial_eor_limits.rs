@@ -672,7 +672,9 @@ async fn seeded_rib(name: &str, metrics: &BgpMetrics) -> mpsc::Sender<RibUpdate>
     tx
 }
 
-async fn barrier(rib: &mpsc::Sender<RibUpdate>) -> usize {
+/// Wait until the RIB has handled everything sent to it so far; the answer is
+/// its Loc-RIB size.
+pub(super) async fn barrier(rib: &mpsc::Sender<RibUpdate>) -> usize {
     let (reply, count) = oneshot::channel();
     rib.send(RibUpdate::QueryLocRibCount { reply })
         .await

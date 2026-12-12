@@ -103,13 +103,16 @@ impl OrfHarness {
         }
     }
 
-    /// Feed a literal ROUTE-REFRESH frame through the session reader and wait
-    /// for the synchronous RIB reply, returning how many outbound envelopes
-    /// were enqueued for this message.
+    /// Feed a literal ROUTE-REFRESH frame through the session reader, wait
+    /// until the RIB has handled it, and return how many outbound envelopes
+    /// were enqueued for this message. The session does not wait for the RIB,
+    /// so this sends a query behind the ORF update: the RIB enqueues the
+    /// resync while it handles the update, before it answers the query.
     async fn send_raw_orf(&mut self, when: u8, entries: &[u8]) -> usize {
         let frame = raw_ipv4_orf_frame(when, entries);
         self.session.read_buf.buf.extend_from_slice(&frame);
         self.session.process_read_buffer().await;
+        initial_eor_limits::barrier(&self.session.rib_tx).await;
 
         let mut envelopes = 0;
         while let Ok(update) = self.session.outbound_rx.try_recv() {
