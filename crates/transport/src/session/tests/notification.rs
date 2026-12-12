@@ -1039,9 +1039,9 @@ fn administrative_notifications_keep_directional_maintenance_semantics() {
         &received_hard_reset,
         None,
     );
-    assert_ne!(
-        session.last_error, "previous actionable failure",
-        "a received administrative Hard Reset must not count as local maintenance"
+    assert_eq!(
+        session.last_error, "received NOTIFICATION 6/9 (Hard Reset: Administrative Reset)",
+        "a received administrative Hard Reset keeps its own received reason"
     );
     let reason = session.last_error.clone();
     session.record_transport_cause("late io".to_string());
