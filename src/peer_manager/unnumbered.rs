@@ -754,11 +754,11 @@ impl PeerManager {
                 self.port_mut(name).established = true;
                 false
             }
-            Err(rustbgpd_transport::PeerCommandError::CommandFailed(reason)) => {
+            Err(rustbgpd_transport::PeerCommandError::PendingRibAdmission) => {
                 // The session answered: it would retire, but holds messages
                 // for a full RIB mailbox and stays owned until they are
                 // admitted. Nothing is wrong with it; ask again.
-                debug!(interface = %name, peer = %key, %reason, "unnumbered: bound session is waiting on the RIB mailbox; retrying its retirement");
+                debug!(interface = %name, peer = %key, "unnumbered: bound session is waiting on the RIB mailbox; retrying its retirement");
                 self.arm_unnumbered_retry();
                 false
             }

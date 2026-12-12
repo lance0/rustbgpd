@@ -12,6 +12,7 @@ mod down_import_settle;
 mod established_import_claim;
 mod import_probe;
 mod limit_rollback;
+mod refused_policy;
 mod restart_reconnect;
 mod staged_commit;
 
