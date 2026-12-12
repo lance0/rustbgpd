@@ -1740,6 +1740,223 @@ fn l3_add_nexthops(ours: &str, other: &str) {
     ip_line("nexthop add id 3 group 1/2");
 }
 
+/// Wait until the VRF's routes and the L3VXLAN's neighbors read as `want`.
+async fn l3_wait_for(family: &str, want: &(String, String), case: &str) {
+    let mut seen = l3_rows(family);
+    for _ in 0..100 {
+        if seen == *want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        seen = l3_rows(family);
+    }
+    panic!("{case}: {seen:?} instead of {want:?}");
+}
+
+/// Our routes in the VRF and our neighbors on the L3VXLAN device.
+fn l3_rows(family: &str) -> (String, String) {
+    let sorted = |text: String, only: &str| {
+        let mut lines: Vec<_> = text.lines().map(str::trim).collect();
+        lines.retain(|line| line.contains(only));
+        lines.sort_unstable();
+        lines.join("\n")
+    };
+    let routes = format!("{family} -o route show table {L3_TABLE_ID} proto bgp");
+    let neighbors = format!("{family} neigh show dev l3vxlan-test");
+    (
+        sorted(ip_line(&routes), "").replace(" linkdown", ""),
+        sorted(ip_line(&neighbors), "extern_learn"),
+    )
+}
+
+/// The kernel drops our routes and neighbors, or an operator does. They come
+/// back, and another program's route in their place stays.
+#[tokio::test]
+async fn l3_lost_routes_and_neighbors_come_back() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-lost");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_lost_routes_and_neighbors_come_back");
+        return;
+    }
+    for (family, prefix, ours, other) in L3_FAMILIES {
+        let local_vtep = l3_family_vtep(family);
+        let single = if family == "-4" {
+            rustbgpd_evpn::EvpnIpPrefixValue::V4(Ipv4Prefix::new([192, 0, 2, 0].into(), 24))
+        } else {
+            let address = "2001:db8:200::".parse().unwrap();
+            rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(address, 64))
+        };
+        // One route with two paths and one with a single path.
+        let mut routes = RemoteIpPrefixTable::new();
+        let vrf_id = IpVrfId::new(L3_VNI).unwrap();
+        let (hop, other_hop): (IpAddr, IpAddr) = (ours.parse().unwrap(), other.parse().unwrap());
+        let mac = l3_router_mac();
+        let paths = vec![hop, other_hop];
+        let multipath =
+            RemoteIpPrefixEntry::all_active(l3_family_prefix(family), paths, L3_VNI, mac);
+        routes.insert_resolved(vrf_id, multipath.unwrap());
+        let single_mac = MacAddress::new([2, 0, 0, 0, 0, 0xe1]);
+        let third = if family == "-4" {
+            "10.0.0.3"
+        } else {
+            "fd00::3"
+        };
+        routes.insert_resolved(
+            vrf_id,
+            RemoteIpPrefixEntry::single(single, third.parse().unwrap(), L3_VNI, single_mac),
+        );
+        let intent = |generation, routes: &RemoteIpPrefixTable| {
+            let mut intent = (*l3_intent(generation, false)).clone();
+            intent.ip_vrfs = Arc::new(l3_ip_vrfs_at(local_vtep));
+            intent.remote_ip_prefixes = Arc::new(routes.clone());
+            Arc::new(intent)
+        };
+
+        let (intent_tx, mut report_rx, shutdown, actor_join) =
+            spawn_reconcile_actor_with(ReconcileActorConfig {
+                periodic_dump: std::time::Duration::from_millis(500),
+                ..ReconcileActorConfig::for_tests()
+            })
+            .await;
+        // The periodic passes must not wait for this test to take a report.
+        let (wanted_tx, mut wanted_rx) = mpsc::unbounded_channel();
+        let reports = tokio::spawn(async move {
+            while let Some(report) = report_rx.recv().await {
+                let _ = wanted_tx.send(report);
+            }
+        });
+        intent_tx.send(intent(1, &routes)).unwrap();
+        let report = loop {
+            let report = wanted_rx.recv().await.unwrap();
+            if report.intent_generation == 1 {
+                break report;
+            }
+        };
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let before = l3_rows(family);
+        assert!(before.0.contains(prefix), "{before:?}");
+        assert_eq!(before.1.lines().count(), 3, "{before:?}");
+
+        let flush = format!("{family} route flush table {L3_TABLE_ID} proto bgp");
+        let delete = format!("{family} route del {prefix} table {L3_TABLE_ID}");
+        let neighbor = format!("{family} neigh del {ours} dev l3vxlan-test");
+        let mut cases = vec![
+            vec![flush.as_str()],
+            vec![&delete],
+            vec![&neighbor],
+            vec!["link set l3vxlan-test down", "link set l3vxlan-test up"],
+        ];
+        // Leaving the VRF takes an IPv6 address away, but not ours on `lo`.
+        cases.push(vec![
+            "link set l3vxlan-test nomaster",
+            "link set l3vxlan-test master vrf-test",
+        ]);
+        cases.push(vec!["link set vrf-test down", "link set vrf-test up"]);
+        for case in cases {
+            for line in &case {
+                ip_line(line);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            l3_wait_for(family, &before, &format!("{family} {case:?}")).await;
+        }
+
+        // Another program takes our prefix over.
+        while wanted_rx.try_recv().is_ok() {}
+        ip_line(&format!(
+            "{family} route replace table {L3_TABLE_ID} {prefix} via {other} dev l3vxlan-test \
+             onlink proto static"
+        ));
+        let show = format!("{family} route show table {L3_TABLE_ID} {prefix}");
+        let theirs = ip_line(&show);
+        assert!(theirs.contains("proto static"), "{theirs}");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(ip_line(&show), theirs);
+        intent_tx
+            .send(intent(2, &RemoteIpPrefixTable::new()))
+            .unwrap();
+        shutdown.cancel();
+        actor_join.await.unwrap();
+        assert_eq!(ip_line(&show), theirs);
+        assert_eq!(l3_rows(family), (String::new(), String::new()), "{family}");
+        reports.abort();
+        ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+    }
+}
+
+/// An exclusive route create leaves whatever holds the key, ours or not.
+#[tokio::test]
+async fn l3_missing_route_write_replaces_nothing() {
+    use rustbgpd_evpn_linux::Dataplane;
+
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-exclusive");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_missing_route_write_replaces_nothing");
+        return;
+    }
+    let mut dp = LinuxDataplane::connect().await.unwrap();
+    for (family, prefix, ours, other) in L3_FAMILIES {
+        l3_family_vtep(family);
+        let index = std::fs::read_to_string("/sys/class/net/l3vxlan-test/ifindex").unwrap();
+        let l3vxlan_ifindex = index.trim().parse().unwrap();
+        let vrf_id = IpVrfId::new(L3_VNI).unwrap();
+        let (hop, other_hop): (IpAddr, IpAddr) = (ours.parse().unwrap(), other.parse().unwrap());
+        let single = DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix: l3_family_prefix(family),
+            next_hop: hop,
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex,
+            router_mac: l3_router_mac(),
+        };
+        let multipath = DataplaneOp::AddRemoteIpRouteEcmp {
+            vrf_id,
+            prefix: l3_family_prefix(family),
+            next_hops: vec![hop, other_hop],
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex,
+            router_mac: l3_router_mac(),
+        };
+        let show = format!("{family} route show table {L3_TABLE_ID} {prefix}");
+        let delete = format!("{family} route flush table {L3_TABLE_ID} {prefix}");
+        for op in [&single, &multipath] {
+            for foreign in [
+                format!("via {other} dev l3vxlan-test onlink proto static"),
+                format!("via {other} dev l3vxlan-test onlink proto bgp"),
+                "unreachable".to_owned(),
+            ] {
+                let (kind, rest) = match foreign.as_str() {
+                    "unreachable" => ("unreachable ", ""),
+                    rest => ("", rest),
+                };
+                ip_line(&format!(
+                    "{family} route add {kind}{prefix} table {L3_TABLE_ID} {rest}"
+                ));
+                let before = ip_line(&show);
+                let case = format!("{family} {foreign} {op:?}");
+                assert!(!dp.add_missing_ip_route(op).await.unwrap(), "{case}");
+                assert_eq!(ip_line(&show), before, "{case}");
+                ip_line(&delete);
+            }
+            assert!(dp.add_missing_ip_route(op).await.unwrap());
+            let ours_now = ip_line(&show);
+            assert!(ours_now.contains(ours), "{ours_now}");
+            assert!(!dp.add_missing_ip_route(op).await.unwrap());
+            assert_eq!(ip_line(&show), ours_now);
+            ip_line(&delete);
+        }
+    }
+}
+
 /// Our own route with two paths stays ours in the next read, is adopted after
 /// a restart and is removed when it is no longer wanted.
 #[tokio::test]

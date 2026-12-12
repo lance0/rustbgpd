@@ -13264,3 +13264,6 @@ mod skipped_routes;
 
 #[path = "reconcile_actor/skipped_rows.rs"]
 mod skipped_rows;
+
+#[path = "reconcile_actor/lost_rows.rs"]
+mod lost_rows;

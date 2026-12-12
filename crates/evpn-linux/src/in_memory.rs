@@ -656,6 +656,31 @@ impl Dataplane for InMemoryDataplane {
         }
     }
 
+    fn add_missing_ip_route(
+        &mut self,
+        op: &DataplaneOp,
+    ) -> impl Future<Output = Result<bool, DataplaneError>> + Send {
+        let exists = match op {
+            DataplaneOp::AddRemoteIpRoute {
+                table_id, prefix, ..
+            }
+            | DataplaneOp::AddRemoteIpRouteEcmp {
+                table_id, prefix, ..
+            } => self
+                .state
+                .lock()
+                .expect("poisoned")
+                .l3_routes
+                .contains_key(&(*table_id, *prefix)),
+            _ => false,
+        };
+        std::future::ready(if exists {
+            Ok(false)
+        } else {
+            self.apply_inner(op).map(|()| true)
+        })
+    }
+
     fn lookup_l3_row(
         &mut self,
         vrf_id: IpVrfId,
@@ -3174,6 +3199,18 @@ impl InMemoryHandle {
         let mut state = self.state.lock().expect("poisoned");
         state.l3_routes.clear();
         state.l3_neighbors.clear();
+    }
+
+    /// Drop one L3 route.
+    pub fn force_remove_l3_route(&self, table_id: u32, prefix: EvpnIpPrefixValue) {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_routes.remove(&(table_id, prefix));
+    }
+
+    /// Drop one L3 neighbor.
+    pub fn force_remove_l3_neighbor(&self, l3vxlan_ifindex: u32, next_hop: IpAddr) {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_neighbors.remove(&(l3vxlan_ifindex, next_hop));
     }
 
     /// Give the VRF an `unreachable default` route: no lookup proves that

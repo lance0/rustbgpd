@@ -510,3 +510,25 @@ async fn one_pass_looks_up_at_most_a_thousand_rows() {
     assert!(h.handle.l3_routes().is_empty());
     h.shutdown().await;
 }
+
+/// The second lookup fails. What the first one found still holds.
+#[tokio::test(start_paused = true)]
+async fn a_failed_lookup_does_not_forget_a_foreign_route() {
+    let mut h = spawn_l3();
+    let vrfs = l3_ip_vrfs();
+    publish_l3(&mut h, 1, &vrfs, l3_desired_prefixes(&vrfs)).await;
+    let other = ipa("10.0.0.9");
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, other, false);
+    for _ in 0..4 {
+        h.handle
+            .edit_next_l3_dump(|dump| dump.foreign_routes.clear());
+    }
+    let paths = l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")]);
+    publish_l3(&mut h, 2, &vrfs, paths).await;
+    h.handle.set_l3_row_lookup_answer(Some(Err(5)));
+    run_for(&mut h, Duration::from_millis(1_500)).await;
+    let route = &h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())];
+    assert_eq!((route.next_hop, route.marked), (other, false));
+    h.shutdown().await;
+}

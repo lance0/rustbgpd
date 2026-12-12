@@ -889,6 +889,14 @@ pub trait Dataplane: Send {
         vlan: Option<u16>,
     ) -> impl Future<Output = Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError>> + Send;
 
+    /// Install the route of `op`, a [`DataplaneOp::AddRemoteIpRoute`] or
+    /// [`DataplaneOp::AddRemoteIpRouteEcmp`], unless a route already holds
+    /// its key. `Ok(false)`: there is one, and it stays as it is.
+    fn add_missing_ip_route(
+        &mut self,
+        op: &DataplaneOp,
+    ) -> impl Future<Output = Result<bool, DataplaneError>> + Send;
+
     /// Ask the kernel for one row that
     /// [`Self::dump_l3_adoption_candidates`] left out, and add it to `live`
     /// if it exists. `vrf_id` is the VRF whose verified scope has the row's

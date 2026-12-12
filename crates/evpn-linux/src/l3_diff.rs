@@ -102,6 +102,7 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, IpVrfId, MacAddress};
 
 use crate::dataplane::DataplaneOp;
 use crate::group_state::{L3FdbNhgOwnedMap, L3NhgKey};
+use crate::l3_adoption::L3RowKey;
 
 /// State the L3 diff loop owns. Updated only on successful kernel
 /// apply by the reconcile actor; a failed op leaves the in-memory
@@ -144,6 +145,11 @@ pub struct L3OwnedState {
     /// L3VXLAN FDB row. Same lifecycle as `kernel_neighbors`; the dst
     /// drives replacement on VTEP drift.
     pub kernel_fdb: BTreeMap<(u32, MacAddress), L3ResolutionReceipt<IpAddr>>,
+    /// Recorded routes and neighbors that the last complete read did not
+    /// show. Their records stay, so that a withdrawal still names the
+    /// right row. A read can skip a live row, so this is no proof. Each
+    /// complete read renews the set; a route also leaves it when written.
+    pub missing: BTreeSet<L3RowKey>,
 }
 
 /// Exact receipt for one programmed L3 resolution row: the
@@ -249,6 +255,7 @@ impl L3OwnedState {
     /// site in this crate that previously did `installs.insert(...)`
     /// must route through here.
     pub(crate) fn record_install(&mut self, key: (u32, EvpnIpPrefixValue), install: InstallState) {
+        self.missing.remove(&L3RowKey::Route(key));
         let owner = install.route_installed.then_some(install.vrf_id);
         let previous = self
             .installs
@@ -269,6 +276,7 @@ impl L3OwnedState {
     /// removed `InstallState` if one was present (parity with
     /// `BTreeMap::remove`).
     pub(crate) fn record_remove(&mut self, key: &(u32, EvpnIpPrefixValue)) -> Option<InstallState> {
+        self.missing.remove(&L3RowKey::Route(*key));
         let removed = self.installs.remove(key);
         if let Some(row) = removed.as_ref().filter(|row| row.route_installed) {
             self.decrement_count(row.vrf_id);
@@ -389,6 +397,9 @@ pub struct L3Plan {
     /// Drops captured this pass, for per-`(vrf, reason)` Prometheus
     /// counters.
     pub drops: Vec<L3Drop>,
+    /// Rows that `ops` adds only because they are in
+    /// [`L3OwnedState::missing`]. Their records already match.
+    pub restores: BTreeSet<L3RowKey>,
 }
 
 /// Resolved install target derived from one `(vrf, prefix)` in
@@ -560,7 +571,13 @@ pub fn compute_l3_diff(
     // Add, so a failed write re-emits next pass.
     for ((idx, nh), (vrf_id, desired_router_mac)) in &desired_neighbors {
         let installed = owned.kernel_neighbors.get(&(*idx, *nh));
-        if installed.is_none_or(|r| r.vrf_id != *vrf_id || r.value != *desired_router_mac) {
+        let changed =
+            installed.is_none_or(|r| r.vrf_id != *vrf_id || r.value != *desired_router_mac);
+        let row = L3RowKey::Neighbor((*idx, *nh));
+        if changed || owned.missing.contains(&row) {
+            if !changed {
+                plan.restores.insert(row);
+            }
             plan.ops.push(DataplaneOp::AddL3Neighbor {
                 vrf_id: *vrf_id,
                 l3vxlan_ifindex: *idx,
@@ -622,8 +639,8 @@ pub fn compute_l3_diff(
     // ── Phase C: route adds ────────────────────────────────────
     //
     // For each `want` entry whose owned install is missing, has a
-    // shape mismatch, or has `route_installed=false`, emit
-    // `AddRemoteIpRoute`. The shape-mismatch case is covered by
+    // shape mismatch, has `route_installed=false`, or was not in the
+    // last read, emit `AddRemoteIpRoute`. The shape-mismatch case is covered by
     // Phase A's RemoveRemoteIpRoute earlier in the same plan — the
     // apply path executes them in order, so the kernel sees
     // remove then add for shape transitions.
@@ -631,7 +648,11 @@ pub fn compute_l3_diff(
         let needs_route = match owned.installs.get(&(target.table_id, *prefix)) {
             None => true,
             Some(install) if install.vrf_id != *vrf_id || !target.shape_matches(install) => true,
-            Some(install) => !install.route_installed,
+            Some(install) if !install.route_installed => true,
+            Some(_) => {
+                let row = L3RowKey::Route((target.table_id, *prefix));
+                owned.missing.contains(&row) && plan.restores.insert(row)
+            }
         };
         if needs_route {
             match &target.targets {
