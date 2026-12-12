@@ -2305,7 +2305,7 @@ _arguments "${_arguments_options[@]}" : \
 '--family=[Address family (ipv4_flowspec, ipv6_flowspec, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec)]:FAMILY:_default' \
 '--rd=[Route distinguisher (required for VPN families), e.g. 65000\:100]:RD:_default' \
 '*--route-target=[VPN scope route target; repeat for multiple targets]:ROUTE_TARGETS:_default' \
-'*--match=[Match components (e.g., dest=10.0.0.0/24 port==80)]:COMPONENTS:_default' \
+'*--match=[Match components; repeat the flag or separate them with spaces]:COMPONENTS:_default' \
 '*--action=[Actions (e.g., drop, rate=1000, redirect=65001\:100)]:ACTION:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -2327,7 +2327,7 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[Address family (ipv4_flowspec, ipv6_flowspec, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec)]:FAMILY:_default' \
 '--family=[Address family (ipv4_flowspec, ipv6_flowspec, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec)]:FAMILY:_default' \
 '--rd=[Route distinguisher identifying the VPN rule]:RD:_default' \
-'*--match=[Match components identifying the rule]:COMPONENTS:_default' \
+'*--match=[Match components identifying the rule; paste a listed match]:COMPONENTS:_default' \
 '(--override-owner)--owner=[Lease owner the injected rule belongs to; without it only an unowned rule is deleted]:NAME:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \

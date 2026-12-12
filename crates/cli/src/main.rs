@@ -2101,8 +2101,11 @@ enum FlowspecAction {
         /// VPN scope route target; repeat for multiple targets
         #[arg(long = "route-target")]
         route_targets: Vec<String>,
-        /// Match components (e.g., dest=10.0.0.0/24 port==80)
-        #[arg(long = "match", value_delimiter = ' ')]
+        /// Match components; repeat the flag or separate them with spaces
+        ///
+        /// Examples: --match "dest=10.0.0.0/24" --match "port>=1024 & <=65535";
+        /// --match "proto==6 tcp-flags=!0x0004"
+        #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Actions (e.g., drop, rate=1000, redirect=65001:100)
         #[arg(long, value_delimiter = ' ')]
@@ -2116,8 +2119,11 @@ enum FlowspecAction {
         /// Route distinguisher identifying the VPN rule
         #[arg(long)]
         rd: Option<String>,
-        /// Match components identifying the rule
-        #[arg(long = "match", value_delimiter = ' ')]
+        /// Match components identifying the rule; paste a listed match
+        ///
+        /// Examples: --match "dest=10.0.0.0/24" --match "port>=1024 & <=65535";
+        /// --match "proto==6 tcp-flags=!0x0004"
+        #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Succeed and report "not present" when no injected rule matches
         #[arg(long)]
