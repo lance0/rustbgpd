@@ -3237,6 +3237,14 @@ mod pass_inventory_tests {
             fault(cache.bridges.get_mut("br0").unwrap());
             assert_not_ready(&cache, why);
         }
+        // An older row of the instance's own port still holds the pass.
+        let (fault, _) = faults[3];
+        let mut cache = pass_ok(older_vxlan_row(VLAN)).await;
+        let bridge = cache.bridges.get_mut("br0").unwrap();
+        fault(bridge);
+        bridge.port_vlan_inventory.pop();
+        cache.older_vlan_rows = HashSet::from([13]);
+        assert_out_of_date(&cache, 13);
         // The older row has the VLAN, the newest bridge row doesn't.
         let mut cache = pass_ok(older_vxlan_row(VLAN)).await;
         assert_ready(&cache);
@@ -3484,8 +3492,8 @@ mod list_read_tests {
 
     use netlink_packet_core::{ErrorMessage, NetlinkPayload};
 
-    use super::super::request::DUMP_TIMEOUT;
-    use super::super::scripted_socket::{self, List, lists};
+    use super::super::request::{DUMP_TIMEOUT, FdbRequest};
+    use super::super::scripted_socket::{self, List, dump, lists};
     use super::*;
 
     fn link(ifindex: u32, name: &str) -> RouteNetlinkMessage {
@@ -3593,6 +3601,21 @@ mod list_read_tests {
             .expect("the link read waited without a limit");
         assert!(result.is_err());
         assert!(started.elapsed() <= DUMP_TIMEOUT + std::time::Duration::from_secs(1));
+    }
+
+    /// All reads share one limit: the kernel answers each in time, but
+    /// interrupts every one of them.
+    #[tokio::test(start_paused = true)]
+    async fn slow_interrupted_reads_share_one_deadline() {
+        let slow = || scripted_socket::slow(DUMP_TIMEOUT * 2 / 5, |_| dump((vec![], true)));
+        let started = tokio::time::Instant::now();
+        assert!(read_links(&slow()).await.is_err());
+        assert_eq!(started.elapsed().as_secs(), DUMP_TIMEOUT.as_secs());
+        assert!(read_addresses(&slow()).await.is_err());
+        let started = tokio::time::Instant::now();
+        let mut request = FdbRequest::from_handle(slow());
+        assert!(dump_pass_links(&mut request).await.is_err());
+        assert_eq!(started.elapsed().as_secs(), DUMP_TIMEOUT.as_secs());
     }
 
     /// The inventory behind the startup cache and the read before a managed

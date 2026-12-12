@@ -6,6 +6,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use netlink_packet_route::RouteNetlinkMessage;
 use rtnetlink::Handle;
@@ -61,13 +62,22 @@ pub(super) fn dump((rows, interrupted): List) -> Vec<Reply> {
 /// A connection whose kernel is `answer`. An empty answer stays silent.
 /// Needs a running Tokio runtime.
 pub(super) fn handle(answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'static) -> Handle {
+    slow(Duration::ZERO, answer)
+}
+
+/// Like [`handle`], but each answer takes `delay`.
+pub(super) fn slow(
+    delay: Duration,
+    answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'static,
+) -> Handle {
     let (mut connection, handle, _messages) = rtnetlink::from_socket(ScriptedSocket {
         unused: Socket::new(NETLINK_ROUTE).unwrap(),
-        wire: Mutex::new(Wire {
+        delay,
+        wire: Arc::new(Mutex::new(Wire {
             answer: Box::new(answer),
             replies: VecDeque::new(),
             reader: None,
-        }),
+        })),
     });
     connection.set_forward_ack(true);
     connection.set_forward_done(true);
@@ -83,9 +93,19 @@ struct Wire {
     reader: Option<Waker>,
 }
 
+impl Wire {
+    fn deliver(&mut self, replies: Vec<Vec<u8>>) {
+        self.replies.extend(replies);
+        if let Some(reader) = self.reader.take() {
+            reader.wake();
+        }
+    }
+}
+
 struct ScriptedSocket {
     unused: Socket,
-    wire: Mutex<Wire>,
+    delay: Duration,
+    wire: Arc<Mutex<Wire>>,
 }
 
 impl AsyncSocket for ScriptedSocket {
@@ -101,16 +121,23 @@ impl AsyncSocket for ScriptedSocket {
     fn poll_send(&self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let request = Message::deserialize(buf).unwrap();
         let mut wire = self.wire.lock().unwrap();
+        let mut replies = Vec::new();
         for (payload, flags) in (wire.answer)(&request) {
             let mut reply = NetlinkMessage::new(request.header, payload);
             reply.header.flags = flags;
             reply.finalize();
             let mut bytes = vec![0; reply.buffer_len()];
             reply.serialize(&mut bytes);
-            wire.replies.push_back(bytes);
+            replies.push(bytes);
         }
-        if let Some(reader) = wire.reader.take() {
-            reader.wake();
+        if self.delay.is_zero() {
+            wire.deliver(replies);
+        } else {
+            let (wire, delay) = (Arc::clone(&self.wire), self.delay);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                wire.lock().unwrap().deliver(replies);
+            });
         }
         Poll::Ready(Ok(buf.len()))
     }
