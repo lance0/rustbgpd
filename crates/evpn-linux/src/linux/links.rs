@@ -750,18 +750,21 @@ const PASS_LINK_READS: usize = 3;
 /// raise the flag when nothing was lost. It never flags it for the bridge
 /// VLAN dump. So an interrupted or incomplete pair is read again at once.
 /// If no read is clean, older reads fill the gaps of the newest. A link
-/// counts as gone only if it is missing from all of them and from the newest
-/// bridge VLAN list. Waiting for a clean read instead would stall every
+/// counts as gone only if it is missing from all of them and from one of the
+/// bridge VLAN lists. Waiting for a clean read instead would stall every
 /// update while links keep changing.
 ///
 /// A VLAN list that is still incomplete, or that the kernel refused, is
-/// reported as `vlan_inventory_error`, as in [`dump_links`].
+/// reported as `vlan_inventory_error`, as in [`dump_links`]. A link that
+/// appeared during the last read is not a gap: the VLAN list is read first.
 pub(super) async fn dump_pass_links(
     request: &mut super::request::FdbRequest,
 ) -> Result<LinkCache, DataplaneError> {
     let deadline = tokio::time::Instant::now() + super::request::DUMP_TIMEOUT;
     let mut older_vlans = BridgeVlanInventory::default();
     let mut older_links: Vec<LinkMessage> = Vec::new();
+    // Links that every VLAN list so far names.
+    let mut always_listed: Option<HashSet<u32>> = None;
     let mut reads = 1;
     loop {
         let mut query = LinkMessage::default();
@@ -775,12 +778,15 @@ pub(super) async fn dump_pass_links(
             .await
             .err();
         let mut vlans = BridgeVlanInventory::default();
-        let mut listed = Vec::new();
         if refused.is_none() {
             for row in &rows {
                 record_bridge_vlan_rows(row, &mut vlans);
             }
-            listed.extend(vlans.keys().copied());
+            let listed: HashSet<u32> = vlans.keys().copied().collect();
+            always_listed = Some(match always_listed {
+                Some(before) => &before & &listed,
+                None => listed,
+            });
             for (ifindex, row) in older_vlans {
                 vlans.entry(ifindex).or_insert(row);
             }
@@ -797,6 +803,8 @@ pub(super) async fn dump_pass_links(
             )
             .await
             .map_err(|error| DataplaneError::Other(error.to_string()))?;
+        let last = reads == PASS_LINK_READS;
+        let known: HashSet<u32> = older_links.iter().map(|link| link.header.index).collect();
         if interrupted {
             fill_missing_links(&mut links, older_links);
         }
@@ -807,10 +815,10 @@ pub(super) async fn dump_pass_links(
         }
         let vlan_gap = match &refused {
             Some(error) => Some(error.to_string()),
-            None => missing_vlan_row(&state, &vlans),
+            None => missing_vlan_row(&state, &vlans, |ifindex| !last || known.contains(&ifindex)),
         };
         let complete = !interrupted && (refused.is_some() || vlan_gap.is_none());
-        if complete || reads == PASS_LINK_READS {
+        if complete || last {
             if interrupted || vlan_gap.is_some() {
                 tracing::debug!(
                     reads,
@@ -819,10 +827,11 @@ pub(super) async fn dump_pass_links(
                     "kernel link lists kept changing"
                 );
             }
-            // The newest VLAN list still names it, so it was lost, not removed.
+            // Every VLAN list names it, so it was lost, not removed.
             if interrupted
-                && let Some(lost) = listed
+                && let Some(lost) = always_listed
                     .iter()
+                    .flatten()
                     .find(|&ifindex| !state.link_ifindex_to_name.contains_key(ifindex))
             {
                 return Err(DataplaneError::Other(format!(
@@ -859,7 +868,11 @@ fn fill_missing_links(newest: &mut Vec<LinkMessage>, older: Vec<LinkMessage>) {
 /// The kernel sends a row for each of them, with or without VLANs, but can
 /// leave one out when another link goes away during the dump, and doesn't
 /// flag that. Reading the gap as "no VLANs" would withdraw live MACs.
-fn missing_vlan_row(state: &LinkDumpState, vlans: &BridgeVlanInventory) -> Option<String> {
+fn missing_vlan_row(
+    state: &LinkDumpState,
+    vlans: &BridgeVlanInventory,
+    counts: impl Fn(u32) -> bool,
+) -> Option<String> {
     let filtering: HashSet<u32> = state
         .bridges
         .values()
@@ -875,7 +888,7 @@ fn missing_vlan_row(state: &LinkDumpState, vlans: &BridgeVlanInventory) -> Optio
         .iter()
         .copied()
         .chain(ports)
-        .find(|ifindex| !vlans.contains_key(ifindex))
+        .find(|&ifindex| !vlans.contains_key(&ifindex) && counts(ifindex))
         .map(|ifindex| format!("the bridge VLAN dump has no row for ifindex {ifindex}"))
 }
 
@@ -2984,7 +2997,7 @@ mod pass_inventory_tests {
     }
 
     /// The kernel interrupts every read and always loses the same live
-    /// port. Its VLAN row shows that it is there, so nothing is decided.
+    /// port. Its VLAN rows show that it is there, so nothing is decided.
     #[tokio::test]
     async fn live_port_lost_by_every_interrupted_read_is_unknown() {
         let (cache, reads) = pass(vec![interrupted_without_vxlan()]).await;
@@ -2999,6 +3012,30 @@ mod pass_inventory_tests {
         gone.vlan_rows.as_mut().unwrap().pop();
         let cache = pass_ok(vec![gone]).await;
         assert_not_ready(&cache, "has 0 VXLAN ports");
+    }
+
+    /// Access ports that come and go between the two lists of each read
+    /// say nothing about the ports that stay.
+    #[tokio::test]
+    async fn short_lived_ports_do_not_hold_the_pass() {
+        let removed = |ifindex| {
+            let mut lists = healthy();
+            lists.interrupted = true;
+            lists
+                .vlan_rows
+                .as_mut()
+                .unwrap()
+                .push(vlan_row(ifindex, &[VLAN]));
+            lists
+        };
+        assert_ready(&pass_ok(vec![removed(20), removed(21), removed(22)]).await);
+        let created = |ifindex| {
+            let mut lists = healthy();
+            lists.interrupted = true;
+            lists.links.push(port(ifindex, "swp1", BRIDGE));
+            lists
+        };
+        assert_ready(&pass_ok(vec![created(20), created(21), created(22)]).await);
     }
 
     #[tokio::test]
