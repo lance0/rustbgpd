@@ -203,6 +203,7 @@ struct State {
     /// applies it before reporting `Unconfirmed`, `false` leaves the
     /// pre-write row in place.
     self_lost_replies: VecDeque<bool>,
+    self_unanswered_mac: Option<MacAddress>,
     /// Successful L3 `apply` calls in arrival order. The ADR-0079
     /// reap-order test asserts route → neighbor → FDB teardown
     /// sequencing, which no end-state map can capture.
@@ -285,6 +286,7 @@ struct InjectedFailure {
 enum ErrorTemplate {
     Io,
     Other(String),
+    Unanswered(String),
     LostReply { applied: bool },
     KernelTooOld,
 }
@@ -294,6 +296,7 @@ impl ErrorTemplate {
         match self {
             Self::Io => DataplaneError::Io(std::io::Error::other("injected I/O failure")),
             Self::Other(s) => DataplaneError::Other(s.clone()),
+            Self::Unanswered(s) => DataplaneError::Unanswered(s.clone()),
             Self::LostReply { .. } => DataplaneError::Unconfirmed("injected lost reply".into()),
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
@@ -366,6 +369,7 @@ impl InMemoryDataplane {
                 fdb_nexthop_references_delay: None,
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
+                self_unanswered_mac: None,
                 l3_op_log: Vec::new(),
             })),
             events_rx,
@@ -711,6 +715,11 @@ impl InMemoryDataplane {
         state.apply_count += 1;
         if let Some(error) = take_universal_failure(&mut state) {
             return Err(error);
+        }
+        if state.self_unanswered_mac == Some(mac) {
+            return Err(DataplaneError::Unanswered(format!(
+                "injected unanswered SELF check for {mac}"
+            )));
         }
         let observed = state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned();
         let action = plan_self_leg(vni, mac, observed.as_ref(), expected, desired)?;
@@ -1851,14 +1860,16 @@ fn take_universal_failure(state: &mut State) -> Option<DataplaneError> {
 
 /// Whether a nexthop-group FDB row write reaches the kernel, and the
 /// reply its caller sees. Those trait methods carry no op, so `is_target`
-/// compares the key with an injected lost reply.
+/// compares the key with an injected lost reply or unanswered check.
 fn take_row_reply(
     state: &mut State,
     is_target: impl Fn(&DataplaneOp) -> bool,
 ) -> (bool, Result<(), DataplaneError>) {
     let lost = state.failures.iter().position(|f| {
-        matches!(f.error, ErrorTemplate::LostReply { .. })
-            && f.target.as_ref().is_some_and(&is_target)
+        matches!(
+            f.error,
+            ErrorTemplate::LostReply { .. } | ErrorTemplate::Unanswered(_)
+        ) && f.target.as_ref().is_some_and(&is_target)
     });
     let Some(failure) = lost.and_then(|idx| state.failures.remove(idx)) else {
         return (true, Ok(()));
@@ -2381,6 +2392,18 @@ impl InMemoryHandle {
             });
     }
 
+    /// Inject an `Unanswered` pre-write check timeout/closed-stream failure.
+    pub fn inject_failure_unanswered(&self, target: Option<DataplaneOp>, msg: &str) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target,
+                error: ErrorTemplate::Unanswered(msg.to_owned()),
+            });
+    }
+
     /// Lose the reply to the next matching mutation, with or without changing the kernel.
     pub fn inject_lost_reply(&self, op: DataplaneOp, applied: bool) {
         self.state
@@ -2402,6 +2425,11 @@ impl InMemoryHandle {
             .expect("poisoned")
             .self_lost_replies
             .push_back(applied);
+    }
+
+    /// Make every tracked SELF check for `mac` return `DataplaneError::Unanswered`.
+    pub fn set_self_unanswered_mac(&self, mac: Option<MacAddress>) {
+        self.state.lock().expect("poisoned").self_unanswered_mac = mac;
     }
 
     /// Inject a `KernelTooOld` failure (permanent, unretryable).

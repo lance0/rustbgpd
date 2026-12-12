@@ -114,6 +114,13 @@ pub(super) const NUD_NOARP_PERMANENT: u16 = NUD_NOARP | NUD_PERMANENT;
 /// `(VNI, VLAN, MAC)` map, which would collapse them into one row.
 /// The accumulator is local, so a dump that never reaches a clean
 /// `NLMSG_DONE` cannot escape as a partial or empty snapshot.
+/// Dump `AF_BRIDGE` FDB entries via the reconciler's `FdbRequest` socket.
+///
+/// An incomplete dump (timeout, closed reply stream, or `NLM_F_DUMP_INTR` /
+/// `NLMSG_OVERRUN`, surfaced as `DumpError::Incomplete`) returns
+/// [`DataplaneError::Unanswered`] so FDB guard callers pause the pass instead
+/// of repeating full dumps against a silent or churning table; a kernel NACK
+/// stays [`DataplaneError::Other`].
 pub(crate) async fn dump_fdb(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
@@ -3490,5 +3497,168 @@ mod tests {
             "{timeout_err:?}"
         );
         assert!(timeout_err.stops_fdb_pass());
+    }
+
+    /// One VNI or MAC whose check never answers must not starve healthy VNIs
+    /// or MACs across passes: previously failed FDB writes move to the end of
+    /// the plan on later passes so healthy entries install promptly.
+    #[tokio::test(start_paused = true)]
+    async fn one_hanging_vni_or_mac_does_not_starve_other_vnis_or_macs() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{mpsc, watch};
+
+        for hang_vni in [false, true] {
+            let inner = crate::InMemoryDataplane::new();
+            let handle = inner.handle();
+            for v in [100, 200] {
+                handle.set_probe(EvpnInstanceId::new(v).unwrap(), crate::InstanceProbe::Ready);
+            }
+            let first = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
+            let dp = ScriptedFdbDataplane {
+                inner,
+                cache: test_link_cache_for_vnis(&[(100, 10, 11), (200, 20, 21)]),
+                answer: Arc::new(move |msg| match &msg.payload {
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetLink(link),
+                    ) => {
+                        if link.header.index == 11 {
+                            if hang_vni {
+                                return Vec::new();
+                            }
+                            vec![vxlan_link_reply(11, 10, 100)]
+                        } else {
+                            vec![vxlan_link_reply(21, 20, 200)]
+                        }
+                    }
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetNeighbour(neigh),
+                    ) => {
+                        if neigh.attributes.iter().any(|attr| {
+                            matches!(
+                                attr,
+                                NeighbourAttribute::LinkLayerAddress(mac)
+                                    if mac[..] == first.octets()
+                            )
+                        }) {
+                            Vec::new()
+                        } else {
+                            vec![netlink_errno_reply(libc::ENOENT)]
+                        }
+                    }
+                    _ => vec![netlink_ack_reply()],
+                }),
+                record_in_inner: Arc::new(AtomicBool::new(true)),
+            };
+            let intent = Arc::new(test_intent(&[100, 200], 3));
+            let (_tx, rx) = watch::channel(intent);
+            let (report_tx, mut report_rx) = mpsc::channel(16);
+            let reports = tokio::spawn(async move { while report_rx.recv().await.is_some() {} });
+            let stop = tokio_util::sync::CancellationToken::new();
+            let config = crate::ReconcileActorConfig {
+                periodic_dump: std::time::Duration::from_secs(60),
+                ..crate::ReconcileActorConfig::for_tests()
+            };
+            let actor = crate::ReconcileActor::new(config, dp, rx, report_tx, stop.clone());
+            let task = tokio::spawn(actor.run());
+
+            let expected_healthy = if hang_vni { 3 } else { 5 };
+            let t0 = tokio::time::Instant::now();
+            let mut settled_at = None;
+            while t0.elapsed() < std::time::Duration::from_secs(180) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if handle.kernel_snapshot().iter_fdb().count() >= expected_healthy {
+                    settled_at = Some(t0.elapsed());
+                    break;
+                }
+            }
+            stop.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(120), task).await;
+            let _ = reports.await;
+
+            assert!(
+                settled_at.is_some(),
+                "hang_vni={hang_vni}: healthy MACs never installed within 180 s (installed={})",
+                handle.kernel_snapshot().iter_fdb().count()
+            );
+            let vni200_installed = (1..=3u8)
+                .filter(|b| {
+                    handle
+                        .kernel_snapshot()
+                        .find_fdb_in_vlan(
+                            EvpnInstanceId::new(200).unwrap(),
+                            MacAddress::new([0x02, 200, 0, 0, 0, *b]),
+                            Some(10),
+                        )
+                        .is_some()
+                })
+                .count();
+            assert_eq!(
+                vni200_installed, 3,
+                "hang_vni={hang_vni}: all 3 healthy VNI 200 MACs must install"
+            );
+        }
+    }
+
+    /// Guard dump (`load_guard_dump`) and keyed lookup (`lookup_remote_fdb`)
+    /// timeouts return `Unanswered` (and stop the pass), while a kernel NACK
+    /// on `dump_fdb` remains `Other` (the kernel did answer).
+    #[tokio::test(start_paused = true)]
+    async fn guard_dump_and_keyed_lookup_timeouts_return_unanswered_while_kernel_nack_stays_other()
+    {
+        let cache = test_link_cache_for_vnis(&[(100, 10, 11)]);
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
+
+        // 1. Keyed lookup timeout (`lookup_remote_fdb`) -> Unanswered.
+        let mut silent_lookup = crate::linux::scripted_socket::request(|_| Vec::new());
+        let lookup_err = lookup_remote_fdb(&mut silent_lookup, &cache, vni, mac, Some(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(lookup_err, DataplaneError::Unanswered(_)),
+            "silent keyed lookup: {lookup_err:?}"
+        );
+        assert!(lookup_err.stops_fdb_pass());
+
+        // 2. Fallback guard dump timeout (`load_guard_dump` after EOPNOTSUPP
+        //    on the single-row lookup) -> Unanswered.
+        let mut silent_dump = crate::linux::scripted_socket::request(|msg| match &msg.payload {
+            netlink_packet_core::NetlinkPayload::InnerMessage(
+                RouteNetlinkMessage::GetNeighbour(_),
+            ) if msg.header.flags & netlink_packet_core::NLM_F_DUMP == 0 => {
+                vec![netlink_errno_reply(libc::EOPNOTSUPP)]
+            }
+            _ => Vec::new(),
+        });
+        let target = crate::linux::links::FdbVxlanTarget {
+            ifindex: 11,
+            bridge_ifindex: 10,
+            source_vni: None,
+            learning_disabled: Some(true),
+            svd_binding: None,
+        };
+        let guard_err = load_guard_dump(
+            &mut silent_dump,
+            &cache,
+            GuardRead::pair(&target, vni, mac, GuardScope::Exact(Some(10))),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(guard_err, DataplaneError::Unanswered(_)),
+            "silent guard dump fallback: {guard_err:?}"
+        );
+        assert!(guard_err.stops_fdb_pass());
+
+        // 3. Kernel NACK on `dump_fdb` -> Other (the kernel answered; not Unanswered).
+        let mut nack_dump =
+            crate::linux::scripted_socket::request(|_| vec![netlink_errno_reply(libc::EPERM)]);
+        let nack_err = dump_fdb(&mut nack_dump, &cache).await.unwrap_err();
+        assert!(
+            matches!(nack_err, DataplaneError::Other(_)),
+            "kernel NACK on dump_fdb should stay Other: {nack_err:?}"
+        );
+        assert!(!nack_err.stops_fdb_pass());
     }
 }

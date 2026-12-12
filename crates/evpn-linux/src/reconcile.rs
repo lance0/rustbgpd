@@ -2454,6 +2454,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &plan,
                 intent.remote_macs.as_ref(),
                 &snapshot,
+                &scoped_self,
                 &mut fdb_pass_stopped,
             )
             .await;
@@ -3578,6 +3579,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         plan: &Plan,
         desired: &RemoteMacTable,
         snapshot: &KernelSnapshot,
+        scoped_self: &FdbKeySet,
         fdb_pass_stopped: &mut bool,
     ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
         let mut applied = Vec::with_capacity(plan.len());
@@ -3637,7 +3639,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
-        self.state.retry.retain(|key| planned_fdb.contains(key));
+        self.state
+            .retry
+            .retain(|key| planned_fdb.contains(key) || scoped_self.contains(key));
         self.state
             .flood_retry
             .retain(|key| planned_flood.contains(key));
@@ -3650,7 +3654,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .managed_retry
             .retain(|key| planned_managed.contains(key));
 
-        for op in &plan.ops {
+        // One op whose check never gets an answer must not stop the pass ahead
+        // of the rest every time: FDB writes that failed before run last.
+        let mut ops: Vec<&DataplaneOp> = plan.ops.iter().collect();
+        ops.sort_by_key(|op| match op {
+            DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
+                self.state.flood_retry.next_due_for((*vni, *dst)).is_some()
+            }
+            op => {
+                is_fdb_write(op)
+                    && self
+                        .state
+                        .retry
+                        .next_due_for((fdb_op_vni(op), fdb_op_mac(op)))
+                        .is_some()
+            }
+        });
+        for op in ops {
             self.state.progress.checkpoint();
             if *fdb_pass_stopped && is_fdb_write(op) {
                 tracing::debug!(
@@ -5733,6 +5753,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
+        // A SELF leg whose check keeps timing out must not stop healthy SELF
+        // legs ahead of it on every pass: previously failed ones run last.
+        steps.sort_by_key(|step| match step {
+            Step::Apply {
+                key: (vni, _, mac), ..
+            } => self.state.retry.next_due_for((*vni, *mac)).is_some(),
+            Step::Retire { .. } => false,
+        });
         let mut suppressed = BTreeSet::new();
         for step in steps {
             match step {
@@ -5817,11 +5845,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                     ?vni,
                                     %mac,
                                     ?vlan,
-                                    "tracked VXLAN SELF leg check unanswered; stopping FDB writes \
-                                     this pass"
+                                    "tracked VXLAN SELF leg check unanswered; stopping tracked SELF \
+                                     writes this pass"
                                 );
                             }
-                            *fdb_pass_stopped = true;
+                            *fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
                             break;
                         }
                         Err(error) => match (error.class(), want.is_none()) {
@@ -7979,6 +8007,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if !fdb_drain_stopped && !l3_drain_withheld {
                 self.state.last_held_delete_check = None;
                 let _ = self.drain_pending_deletes().await;
+            }
+            if fdb_drain_stopped {
+                tracing::warn!(
+                    remaining = self.state.owned.len(),
+                    peer_sync_remaining = self.state.owned.peer_sync.len(),
+                    repaired_self_remaining = self.state.repaired_self.len(),
+                    flood_remaining = self.state.owned.iter_flood().count(),
+                    "shutdown stopped FDB cleanup after an unanswered or unconfirmed FDB call; \
+                     remaining owned entries left for next startup"
+                );
             }
             if l3_drain_withheld || !self.state.l3_owned.is_empty() {
                 tracing::warn!(

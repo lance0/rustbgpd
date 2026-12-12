@@ -89,6 +89,10 @@ pub enum DataplaneError {
     /// deadline or its reply stream closed. No mutation was sent, so no
     /// write outcome is pending settlement, but the pass stops further FDB
     /// writes instead of waiting out the deadline for every remaining MAC.
+    /// An interrupted or overrun FDB guard dump (`NLM_F_DUMP_INTR` /
+    /// `NLMSG_OVERRUN`, reported as `DumpError::Incomplete`) also maps here
+    /// so the reconciler pauses the pass instead of repeating full dumps
+    /// against a busy table.
     #[error("kernel check unanswered: {0}")]
     Unanswered(String),
 

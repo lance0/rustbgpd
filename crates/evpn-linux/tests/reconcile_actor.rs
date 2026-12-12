@@ -13261,3 +13261,276 @@ mod nhg_lost_reply;
 
 #[path = "reconcile_actor/skipped_routes.rs"]
 mod skipped_routes;
+
+/// An unanswered check on a tracked SELF leg stops only the SELF loop for that
+/// pass: it does not record a pending write attempt, and ordinary FDB writes
+/// in the same pass still execute immediately instead of waiting for the next
+/// 60 s periodic read. A lost SELF *write* (`Unconfirmed`), by contrast, holds
+/// the attempt and stops plan FDB writes too.
+#[tokio::test(start_paused = true)]
+async fn unanswered_self_check_stops_self_loop_without_delaying_plan() {
+    let mut master = extern_learn_row(mac(1), "10.0.0.2");
+    master.dst = None;
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let table = |list: &[(u8, &str)]| {
+        let mut builder = RemoteMacTable::builder();
+        for (m, ip) in list {
+            builder.insert(v, mac(*m), entry(ip, None)).unwrap();
+        }
+        builder.build()
+    };
+    h.intent_tx
+        .send(intent(
+            1,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (3, "10.0.0.3")]),
+        ))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+
+    // Force a tracked SELF repair for mac(1), and make its pre-write check
+    // return Unanswered while adding mac(2) in the same generation.
+    h.handle.pre_load_fdb(v, master);
+    h.handle
+        .inject_failure_unanswered(None, "unanswered SELF check");
+    let start = tokio::time::Instant::now();
+    h.intent_tx
+        .send(intent(
+            2,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3"), (3, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        report.applied.len(),
+        1,
+        "mac(2) must install in the same pass"
+    );
+    assert!(
+        h.handle.kernel_has_fdb(v, mac(2)),
+        "unanswered SELF check must not withhold plan FDB writes"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "mac(2) must settle immediately, not after 60 s ({:?})",
+        start.elapsed()
+    );
+
+    // Confirm no pending SELF attempt was recorded: after retry backoff,
+    // mac(1)'s SELF leg repairs cleanly without waiting for a settlement dump.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    h.intent_tx
+        .send(intent(
+            3,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3"), (3, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(1))
+            .and_then(|row| row.dst),
+        Some("10.0.0.2".parse().unwrap()),
+        "mac(1) SELF leg must repair cleanly on retry when no pending write was recorded"
+    );
+
+    // Conversely, an Unconfirmed SELF *write* DOES hold pending_fdb_attempt
+    // and withholds plan FDB writes in the same pass until settled.
+    let mut master2 = extern_learn_row(mac(2), "10.0.0.3");
+    master2.dst = None;
+    h.handle.pre_load_fdb(v, master2);
+    h.handle.inject_self_lost_reply(false);
+    h.intent_tx
+        .send(intent(
+            4,
+            instances.clone(),
+            table(&[
+                (1, "10.0.0.2"),
+                (2, "10.0.0.3"),
+                (3, "10.0.0.3"),
+                (4, "10.0.0.4"),
+            ]),
+        ))
+        .unwrap();
+    let report4 = wait_for_generation(&mut h, 4).await;
+    assert_eq!(
+        report4.applied.len(),
+        0,
+        "lost SELF write (Unconfirmed) must withhold plan FDB writes in the same pass"
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(v, mac(4)),
+        "mac(4) must wait until the unconfirmed SELF write is settled"
+    );
+    h.shutdown().await;
+}
+
+/// When two tracked SELF legs need repair and the first leg's check returns
+/// `Unanswered`, the SELF loop stops after the first leg (one wait, not two)
+/// and on the next pass moves that failed leg behind the healthy second leg so
+/// the healthy SELF leg completes.
+#[tokio::test(start_paused = true)]
+async fn unanswered_self_leg_stops_loop_and_runs_after_healthy_self_leg_next_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let table = |list: &[(u8, &str)]| {
+        let mut builder = RemoteMacTable::builder();
+        for (m, ip) in list {
+            builder.insert(v, mac(*m), entry(ip, None)).unwrap();
+        }
+        builder.build()
+    };
+    h.intent_tx
+        .send(intent(
+            1,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+        ))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+
+    // Strip dst on both mac(1) and mac(2) so both require tracked SELF repair.
+    let mut m1 = extern_learn_row(mac(1), "10.0.0.2");
+    m1.dst = None;
+    let mut m2 = extern_learn_row(mac(2), "10.0.0.3");
+    m2.dst = None;
+    h.handle.pre_load_fdb(v, m1);
+    h.handle.pre_load_fdb(v, m2);
+    // Keep mac(1)'s SELF check permanently unanswered across passes.
+    // Pass 1: mac(1) runs first, returns Unanswered -> SELF loop stops
+    // immediately so mac(2) is NOT attempted in pass 1.
+    h.handle.set_self_unanswered_mac(Some(mac(1)));
+    let before_calls = h.handle.apply_count();
+    h.intent_tx
+        .send(intent(
+            2,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle.apply_count() - before_calls,
+        1,
+        "SELF loop must stop after the first Unanswered check instead of trying mac(2)"
+    );
+    assert!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(2))
+            .is_some_and(|row| row.dst.is_none()),
+        "mac(2) was skipped in pass 1"
+    );
+
+    // Pass 2 (after retry backoff, while mac(1) STILL hangs): mac(2) must
+    // now sort ahead of previously failed mac(1) and repair cleanly!
+    tokio::time::advance(Duration::from_secs(2)).await;
+    h.intent_tx
+        .send(intent(
+            3,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(2))
+            .and_then(|row| row.dst),
+        Some("10.0.0.3".parse().unwrap()),
+        "healthy SELF leg mac(2) must run ahead of previously failed mac(1)"
+    );
+    assert!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(1))
+            .is_some_and(|row| row.dst.is_none()),
+        "hanging mac(1) stays unrepaired"
+    );
+    h.shutdown().await;
+}
+
+/// An `Unanswered` pre-write check on `InstallFdbNhg` must NOT record a
+/// `pending_fdb_attempt` or leak a nexthop-group MAC refcount (which would
+/// otherwise cause the next snapshot with no FDB row to falsely mark the
+/// unsent `InstallFdbNhg` as applied).
+#[tokio::test(start_paused = true)]
+async fn unanswered_install_fdb_nhg_never_records_pending_attempt_or_false_apply() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut builder = RemoteMacTable::builder();
+    builder
+        .insert(v, mac(1), entry_multi_homed("10.0.0.2", &["10.0.0.3"], 1))
+        .unwrap();
+    let desired = builder.build();
+
+    // Inject Unanswered directly on the InstallFdbNhg row write (simulating a
+    // silent confirm_target / guard check before the netlink write is sent).
+    let group_key = rustbgpd_evpn_linux::group_state::AliasGroupKey::new(
+        v,
+        EthernetSegmentIdentifier::new([1; 10]),
+        EthernetTagId(0),
+    );
+    h.handle.inject_failure_unanswered(
+        Some(DataplaneOp::InstallFdbNhg {
+            vni: v,
+            mac: mac(1),
+            vlan: None,
+            group_key,
+            members: vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            standby: None,
+            convert_from_dst: false,
+        }),
+        "silent check before InstallFdbNhg",
+    );
+    h.intent_tx
+        .send(intent(1, instances.clone(), desired.clone()))
+        .unwrap();
+    let report1 = wait_for_generation(&mut h, 1).await;
+    assert!(
+        !report1.failed.is_empty(),
+        "first pass must report the unanswered InstallFdbNhg"
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(v, mac(1)),
+        "no FDB row was written on Unanswered"
+    );
+
+    // On the next pass (after backoff), the actor must retry and actually
+    // install the FDB-NHG row rather than treating the empty snapshot as
+    // settled/applied.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut settled = false;
+    for _ in 0..20 {
+        if h.handle.kernel_has_fdb(v, mac(1)) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        settled,
+        "InstallFdbNhg must retry and install after Unanswered rather than settling as applied"
+    );
+    h.shutdown().await;
+}

@@ -240,6 +240,8 @@ impl FdbRequest {
         label: &str,
         message: NeighbourMessage,
     ) -> Result<Option<NeighbourMessage>, DataplaneError> {
+        #[cfg(debug_assertions)]
+        RequestCounters::bump(&self.counters.lookups);
         let request = RouteNetlinkMessage::GetNeighbour(message);
         self.lookup(
             label,
@@ -266,6 +268,8 @@ impl FdbRequest {
         message: RouteMessage,
         deadline: Instant,
     ) -> Result<Option<RouteMessage>, DataplaneError> {
+        #[cfg(debug_assertions)]
+        RequestCounters::bump(&self.counters.lookups);
         let request = RouteNetlinkMessage::GetRoute(message);
         self.lookup(
             "route",
@@ -325,8 +329,6 @@ impl FdbRequest {
         row: impl Fn(RouteNetlinkMessage) -> Option<T>,
     ) -> Result<Option<T>, DataplaneError> {
         let mut handle = self.current()?;
-        #[cfg(debug_assertions)]
-        RequestCounters::bump(&self.counters.lookups);
         let mut message = NetlinkMessage::from(request);
         message.header.flags = NLM_F_REQUEST;
         let mut responses = handle.request(message).map_err(|error| {
@@ -513,9 +515,8 @@ impl FdbRequest {
 
 fn dump_error(error: DumpError) -> DataplaneError {
     match error {
-        DumpError::Incomplete(detail) | DumpError::Kernel(detail) => {
-            DataplaneError::Unconfirmed(detail)
-        }
+        DumpError::Incomplete(detail) => DataplaneError::Unconfirmed(detail),
+        DumpError::Kernel(detail) => DataplaneError::Other(detail),
         DumpError::NotSent(detail) => DataplaneError::Io(std::io::Error::other(detail)),
     }
 }
@@ -623,6 +624,39 @@ mod tests {
             matches!(error, DataplaneError::Unconfirmed(_)),
             "closed reply stream: {error:?}"
         );
+        assert!(request.socket.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_reply_stream_on_lookup_is_unanswered_and_retires() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let mut lookup = Box::pin(request.lookup_neighbour("FDB", NeighbourMessage::default()));
+        poll_once(lookup.as_mut()).await;
+        drop(connection);
+        let error = lookup.await.unwrap_err();
+        assert!(
+            matches!(error, DataplaneError::Unanswered(_)),
+            "closed reply stream on lookup_neighbour: {error:?}"
+        );
+        assert!(error.stops_fdb_pass());
+        assert!(request.socket.is_none());
+
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let mut link = Box::pin(request.lookup_link(11, Instant::now() + LOOKUP_TIMEOUT));
+        poll_once(link.as_mut()).await;
+        drop(connection);
+        let error = link.await.unwrap_err();
+        assert!(
+            matches!(error, DataplaneError::Unanswered(_)),
+            "closed reply stream on lookup_link: {error:?}"
+        );
+        assert!(error.stops_fdb_pass());
         assert!(request.socket.is_none());
     }
 
