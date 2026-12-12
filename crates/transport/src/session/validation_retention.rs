@@ -144,6 +144,12 @@ impl ValidationRetention {
         self.routes.get(key).map(|route| route.accepted)
     }
 
+    /// The attributes kept for a retained identity.
+    #[cfg(test)]
+    pub(super) fn retained_attrs(&self, key: &RetainedKey) -> Option<&Arc<AttrSet>> {
+        self.routes.get(key).map(|route| &route.attrs)
+    }
+
     #[cfg(test)]
     pub(super) fn set_reject_limit(&mut self, limit: usize) {
         self.reject_limit = limit;
