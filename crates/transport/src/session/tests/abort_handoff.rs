@@ -1527,6 +1527,15 @@ async fn down_command_cannot_confirm_a_crashed_primary_or_its_retained_rows() {
     ));
 }
 
+/// Session ends queued from the held restart end onward, that end included.
+fn ends_from_restart<'a, T: 'a>(backlog: impl IntoIterator<Item = &'a (RibUpdate, T)>) -> usize {
+    backlog
+        .into_iter()
+        .skip_while(|(u, _)| !matches!(u, RibUpdate::PeerGracefulRestart { .. }))
+        .filter(|(u, _)| crate::session::inbound::session_end_id(u).is_some())
+        .count()
+}
+
 /// A session keeps its id across the reconnect, so when its `PeerUp` is held
 /// and its TCP fails again, the queued `PeerGracefulRestart` is the end that
 /// must be delivered: a plain `PeerDown` would drop the routes GR retains.
@@ -1587,13 +1596,10 @@ async fn held_peer_up_retention(purge: bool) {
         "the restart end queues behind the held PeerUp"
     );
     if purge {
-        let retained = s1.gr_retained_connection.get().expect("retained owner");
-        let _ = s1.send_to_rib(crate::session::inbound::late_session_end(
-            RibUpdate::PeerDown {
-                peer: s1.rib_peer(),
-                session_id: retained.session_id,
-            },
-        ));
+        let reset = PeerCommand::AdministrativeReset { reason: None };
+        let _ = s1.handle_command(reset).await;
+        let ends = ends_from_restart(&s1.rib_backlog);
+        assert_eq!(ends, 2, "the reset queues its purge behind the restart");
     }
     let mark = rib.forwarded.len();
     owned(s1, s1_commands)
