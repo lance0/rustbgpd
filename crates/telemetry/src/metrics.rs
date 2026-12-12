@@ -1230,6 +1230,7 @@ struct BgpMetricsInner {
     rib_outbound_owed_drain_step_seconds: HistogramVec,
     rib_outbound_dirty_peers: IntGauge,
     rib_outbound_credit_rows: IntGauge,
+    rib_outbound_credit_units: IntGauge,
     rib_outbound_operations_live: IntGauge,
     rib_outbound_dirty_oldest_seconds: IntGauge,
     rib_outbound_registration_pending_peers: IntGauge,
@@ -2465,9 +2466,15 @@ impl BgpMetrics {
         .expect("valid metric definition");
         let rib_outbound_credit_rows = IntGauge::new(
             "bgp_rib_outbound_credit_rows",
-            "Private-family rows held by ordinary outbound envelopes queued for or \
-             being sent by sessions, all peers: the row credit in use. Sampled once \
-             per RIB manager loop iteration.",
+            "Unweighted private-family rows held by ordinary outbound envelopes queued for \
+             or being sent by sessions, all peers. Sampled once per RIB manager loop iteration.",
+        )
+        .expect("valid metric definition");
+        let rib_outbound_credit_units = IntGauge::new(
+            "bgp_rib_outbound_credit_units",
+            "Credit in use by ordinary outbound envelopes, all peers. Each private row \
+             costs one unit except large FlowSpec rules, which cost multiple units. \
+             Sampled once per RIB manager loop iteration.",
         )
         .expect("valid metric definition");
         let rib_outbound_operations_live = IntGauge::new(
@@ -4212,6 +4219,9 @@ impl BgpMetrics {
             .register(Box::new(rib_outbound_credit_rows.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(rib_outbound_credit_units.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(rib_outbound_operations_live.clone()))
             .expect("metric not already registered");
         registry
@@ -4803,6 +4813,7 @@ impl BgpMetrics {
             rib_outbound_owed_drain_step_seconds,
             rib_outbound_dirty_peers,
             rib_outbound_credit_rows,
+            rib_outbound_credit_units,
             rib_outbound_operations_live,
             rib_outbound_dirty_oldest_seconds,
             rib_outbound_registration_pending_peers,
@@ -7036,9 +7047,10 @@ impl BgpMetrics {
         self.0.rib_stalled.set(i64::from(stalled));
     }
 
-    /// Set the sampled row credit in use and live whole-table operations.
-    pub fn set_rib_outbound_credit(&self, rows: i64, operations: i64) {
+    /// Set sampled raw rows, weighted credit units and live whole-table operations.
+    pub fn set_rib_outbound_credit(&self, rows: i64, units: i64, operations: i64) {
         self.0.rib_outbound_credit_rows.set(rows);
+        self.0.rib_outbound_credit_units.set(units);
         self.0.rib_outbound_operations_live.set(operations);
     }
 
@@ -13153,11 +13165,15 @@ mod tests {
         assert_eq!(m.peer_outbound_writer_bytes("10.0.0.1"), 2);
         assert_eq!(m.peer_outbound_writer_bytes("10.0.0.2"), 7);
         assert_eq!(m.outbound_writer_bytes(), 9);
-        m.set_rib_outbound_credit(11, 2);
+        m.set_rib_outbound_credit(11, 16, 2);
         assert_eq!(m.rib_outbound_credit_rows(), 11);
         assert_eq!(m.rib_outbound_operations_live(), 2);
         m.initialize_outbound_commit_refusal_series("10.0.0.1");
         let text = gather_text(&m);
+        assert!(
+            text.lines()
+                .any(|line| line == "bgp_rib_outbound_credit_units 16")
+        );
         for reason in crate::reason_labels::OutboundCommitRefusal::ALL {
             let series = format!(
                 "bgp_outbound_commit_refusals_total{{peer=\"10.0.0.1\",reason=\"{}\"}} 0",

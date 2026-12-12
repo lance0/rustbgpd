@@ -1152,6 +1152,130 @@ fn refresh_answer_absorbs_owed_withdrawal_first() {
     assert_eq!(wire.unicast.len(), 1);
 }
 
+fn credit_rule(safi: Safi, index: u8, terms: usize) -> FlowSpecRoute {
+    use rustbgpd_wire::{FlowSpecComponent, FlowSpecPrefix, NumericMatch};
+
+    let mut rule = make_flowspec_route(SOURCE);
+    if safi == Safi::FlowSpecVpn {
+        rule.rd = Some(RouteDistinguisher([0, 0, 0xfb, 0xf4, 0, 0, 0, 40]));
+    }
+    rule.rule.components = vec![FlowSpecComponent::DestinationPrefix(FlowSpecPrefix::V4(
+        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, index), 32),
+    ))];
+    if terms != 0 {
+        rule.rule
+            .components
+            .push(FlowSpecComponent::DestinationPort(
+                (0..terms)
+                    .map(|i| NumericMatch {
+                        end_of_list: i + 1 == terms,
+                        and_bit: false,
+                        lt: false,
+                        gt: false,
+                        eq: true,
+                        value: 1000 + u64::try_from(i).unwrap(),
+                    })
+                    .collect(),
+            ));
+    }
+    rule
+}
+
+#[test]
+fn flowspec_credit_owes_at_the_rule_weight_and_resumes_on_partial_refund() {
+    for safi in [Safi::FlowSpec, Safi::FlowSpecVpn] {
+        for (terms, admitted) in [(32, 2), (0, 12), (256, 1), (1024, 1)] {
+            let family = (Afi::Ipv4, safi);
+            let mut manager = manager(12);
+            let _source = up(&mut manager, peer_v4(SOURCE), vec![family]);
+            let peer = peer_v4(Ipv4Addr::new(10, 0, 12, 2));
+            let mut rx = up(&mut manager, peer, vec![family]);
+            send_all(&mut rx);
+            let rules: Vec<_> = (0..=admitted)
+                .map(|i| credit_rule(safi, i, terms))
+                .collect();
+            for withdraw in [false, true] {
+                for rule in &rules {
+                    receive_discard_rule(&mut manager, rule, withdraw);
+                }
+                let mut queued = held(&mut rx);
+                assert_eq!(
+                    queued.len(),
+                    usize::from(admitted),
+                    "{safi:?} {terms} terms, withdraw={withdraw}"
+                );
+                assert!(manager.owes(peer, family));
+                assert!(!manager.dirty_peers.contains(&peer));
+                let key = rules.last().unwrap().selection_key();
+                assert_eq!(
+                    manager.adj_ribs_out[&peer].get_flowspec(&key).is_some(),
+                    withdraw
+                );
+
+                manager.resync_dirty_peers_bounded();
+                assert!(rx.is_empty(), "no recovery while the charge is held");
+                drop(queued.remove(0));
+                manager.resync_dirty_peers_bounded();
+                let recovered = send_all(&mut rx);
+                if withdraw {
+                    assert!(recovered.iter().any(|u| u.flowspec_withdraw.contains(&key)));
+                } else {
+                    assert!(
+                        recovered
+                            .iter()
+                            .flat_map(|u| &u.flowspec_announce)
+                            .any(|r| r.selection_key() == key)
+                    );
+                }
+                assert!(!manager.owes(peer, family));
+                drop(queued);
+                assert_eq!(manager.outbound_credit_rows(peer), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn flowspec_credit_follows_each_envelope_through_consumption_and_cancellation() {
+    use super::super::distribution::enqueue_charged_outbound_update;
+
+    for capacity in [1, 2] {
+        let mut manager = manager(12);
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 12, 3));
+        let credit = manager.outbound_credit_handle(peer);
+        let (tx, mut rx) = mpsc::channel(capacity);
+        let update = OutboundRouteUpdate {
+            flowspec_withdraw: vec![
+                credit_rule(Safi::FlowSpecVpn, 1, 32).selection_key();
+                CHUNK_ROWS
+            ],
+            flowspec_announce: vec![
+                credit_rule(Safi::FlowSpec, 2, 0),
+                credit_rule(Safi::FlowSpec, 3, 256),
+                credit_rule(Safi::FlowSpec, 4, 1024),
+            ],
+            ..OutboundRouteUpdate::default()
+        };
+        enqueue_charged_outbound_update(
+            &tx,
+            tx.try_reserve().unwrap(),
+            update,
+            &credit,
+            manager.private_families(peer),
+        );
+        assert_eq!(rx.len(), capacity);
+        assert_eq!(credit.rows(), CHUNK_ROWS + 3);
+        assert_eq!(credit.units(), CHUNK_ROWS * 6 + 1 + 34 + 130);
+        let mut first = rx.try_recv().unwrap();
+        first.flowspec_withdraw.clear();
+        first.flowspec_announce.clear();
+        drop(first);
+        assert_eq!(credit.units(), if capacity == 1 { 0 } else { 165 });
+        drop(rx);
+        assert_eq!((credit.rows(), credit.units()), (0, 0));
+    }
+}
+
 #[test]
 fn vpn_flowspec_refresh_absorbs_only_its_own_owed_withdrawals() {
     const GLOBAL: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);

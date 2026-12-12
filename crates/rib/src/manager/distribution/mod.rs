@@ -520,7 +520,7 @@ pub(in crate::manager) fn enqueue_charged_outbound_update(
     let charge = |mut update: OutboundRouteUpdate| {
         let rows = private.rows(&update);
         if rows != 0 {
-            update.credit = Some(OutboundCharge::new(credit, rows));
+            update.credit = Some(OutboundCharge::for_update(credit, rows, &update));
         }
         update
     };
