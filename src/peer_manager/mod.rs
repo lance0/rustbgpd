@@ -826,19 +826,12 @@ struct ManagedPeerState {
     /// `AdjRibIn` — accepted under the prior policy — keep flowing
     /// until the operator reissues a `SetPolicy`.
     pending_refresh: bool,
-    /// Symmetric counterpart for the export side. Set when
-    /// `update_export_policy_timeout` failed for an export-changing
-    /// edit, OR when the function bailed before completing the
-    /// export-side pipeline with `needs_export_apply` true (the
-    /// cross-side carry case). Drained by the next
-    /// `update_runtime_policies` call and folded into
-    /// `needs_export_apply` alongside `export_changed`. Without
-    /// this, a transient session-side export-policy update failure
-    /// would leave the peer announcing under the prior policy while
-    /// the daemon's config snapshot has already advanced —
-    /// permit→deny export edits would silently keep leaking routes,
-    /// and the symmetry with the import side guarantees both halves
-    /// of a `SetPolicy` carry the same all-or-nothing semantics.
+    /// An export policy command this peer still owes: its session or the RIB
+    /// did not confirm the peer's export policy, so the peer may still
+    /// announce under the prior one. The next policy update sends the
+    /// command again even if the policy is unchanged, and so does a reload
+    /// that changes a dataset the peer exports by, before anything else. A
+    /// dataset re-evaluation sets it only until the RIB answers.
     pending_export_apply: bool,
     /// The session's installed import (export) chain is unknown: a policy
     /// update to it failed without an acknowledgement, and the session may
@@ -1129,10 +1122,13 @@ pub struct PeerManager {
     /// retries these; the actor drops an entry once its claim is gone or a
     /// newer retention supersedes it.
     outstanding_import_retention: BTreeSet<PeerKey>,
-    /// True inside an explicit outer import-retention scope. Inner applies
-    /// never open one; honor fan-outs consult it so they cannot drain a
-    /// transaction they run inside.
-    import_retention_scope_open: bool,
+    /// The explicit outer import-retention scope, while one is open. Inner
+    /// applies never open one; honor fan-outs consult it so they cannot drain
+    /// a transaction they run inside.
+    import_retention_scope: Option<policy::ImportRetentionScope>,
+    /// How often an edit waited for room in the RIB's queue.
+    #[cfg(test)]
+    rib_room_checks: usize,
     /// Resolved dynamic neighbor ranges for prefix-based auto-accept.
     dynamic_ranges: Vec<DynamicRange>,
     /// Current number of active dynamic peers (for limit enforcement).
@@ -2354,7 +2350,9 @@ impl PeerManager {
             staged_policy_routes_prior: None,
             pending_import_retention: BTreeSet::new(),
             outstanding_import_retention: BTreeSet::new(),
-            import_retention_scope_open: false,
+            import_retention_scope: None,
+            #[cfg(test)]
+            rib_room_checks: 0,
             dynamic_ranges: Self::parse_dynamic_ranges(&current_config),
             dynamic_peer_count: 0,
             neighbor_counters: BTreeMap::new(),
@@ -3459,14 +3457,6 @@ impl PeerManager {
                 self.current_config.policy.reject_retention.enabled = reject_retention_enabled;
                 self.current_config.policy.reject_retention.capacity = reject_retention_capacity;
                 let _ = reply.send(());
-            }
-            PeerManagerCommand::RefreshDatasetDependents {
-                swapped,
-                failed,
-                reply,
-            } => {
-                let result = boxed(|| self.refresh_dataset_dependents(&swapped, &failed)).await;
-                let _ = reply.send(result);
             }
             PeerManagerCommand::ListPolicies { reply } => {
                 let _ = reply.send(named_policies_from_config(&self.current_config));

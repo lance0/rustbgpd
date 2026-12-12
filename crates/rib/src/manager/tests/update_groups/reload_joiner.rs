@@ -1473,14 +1473,25 @@ async fn a_departing_exemplar_preserves_the_other_members_pages() {
 
 #[tokio::test(start_paused = true)]
 async fn replacing_a_ready_member_or_repairing_a_burst_hands_the_joiner_back() {
-    let mut cases = Vec::new();
-    let o = run(case(8, &[4], ReadyReplaced)).await;
-    let rules = vec![
-        ("paged", o.paged()),
-        ("landed", o.landed),
-        ("split", o.split(&[o.others[0], o.joined[0]])),
-    ];
-    cases.push((o, rules));
+    let all_ready = run(case(8, &[], ReadyReplaced)).await;
+    let joined = run(case(8, &[4], ReadyReplaced)).await;
+    let same = joined.built == all_ready.built && joined.reload == all_ready.reload;
+    let mut cases: Vec<_> = [all_ready, joined]
+        .into_iter()
+        .map(|o| {
+            // The replacement takes the new table and one End-of-RIB
+            // (checked by run), not the delta against the old writer.
+            let mut back = vec![o.others[0]];
+            back.extend(&o.joined);
+            let rules = vec![
+                ("paged", o.paged()),
+                ("landed", o.landed),
+                ("same result", same),
+                ("split", o.split(&back)),
+            ];
+            (o, rules)
+        })
+        .collect();
     let o = run(case(8, &[4], Burst)).await;
     let rules = vec![
         ("paged", o.paged()),

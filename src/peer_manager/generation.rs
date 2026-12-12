@@ -13,7 +13,7 @@
 //! operation-owned dataset pins are then released, including after ambiguity.
 //! Concurrent evaluators keep their independently acquired snapshot pins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rustbgpd_api::peer_types::{
@@ -61,7 +61,8 @@ pub(crate) enum ReloadGenerationOutcome {
     /// Every action landed; the candidate is the manager's snapshot.
     Applied(ReloadGenerationReceipt),
     /// Rejected before any candidate effect. Preflight may already have
-    /// requested refreshes owed under the installed import policy.
+    /// finished work owed under the installed policies: a requested Route
+    /// Refresh, or an export policy the RIB had not confirmed.
     RejectedNoEffect(String),
     /// A step failed and every earlier effect was restored from retained priors.
     FullyCompensated(String),
@@ -390,6 +391,19 @@ impl PeerManager {
             .map(|definition| Arc::clone(&definition.name))
             .collect();
 
+        // The conditional install below is the generation's first effect, so
+        // the room its policy chains need in the RIB's queue is checked ahead
+        // of it.
+        if let Err(failure) = self
+            .require_rib_room_for(&resolved.policy_targets, OperatorReadAdmission::Served)
+            .await
+        {
+            return ReloadGenerationOutcome::RejectedNoEffect(format!(
+                "policy snapshot: {}",
+                failure.message
+            ));
+        }
+
         // 0. ADR-0137: conditional advertisements, before the candidate
         //    chains can export and before any session this generation adds
         //    or replaces can register, so no export runs under a mix of
@@ -522,12 +536,24 @@ impl PeerManager {
             }
         }
 
-        // 3. Hot updates in place: knobs only, policies already match.
+        // 3. Hot updates in place: knobs only, policies already match. The
+        //    policy snapshot's priors name the sessions that took a step of
+        //    this generation before their limits.
+        let after_policy_step: BTreeSet<_> = applied
+            .policy_priors
+            .iter()
+            .flatten()
+            .map(|prior| PeerKey::new(prior.address, prior.interface.clone()))
+            .collect();
         for (next, prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
             let latch = self.max_prefix_latches.get(&peer).cloned();
             match self
-                .hot_update_peer_in_place_owned_inner(next, &mut applied.hot_window)
+                .hot_update_peer_in_place_owned_inner(
+                    next,
+                    after_policy_step.contains(&peer),
+                    &mut applied.hot_window,
+                )
                 .await
             {
                 OwnedHotUpdatePeerOutcome::Success => applied.hot_priors.push((prior, latch)),
@@ -679,7 +705,7 @@ impl PeerManager {
             self.metrics.record_policy_dataset_loaded(name);
         }
         // Binding changes: an added dataset gets a loaded timestamp, a
-        // removed one has its series reaped, as the sequential path does.
+        // removed one has its series reaped, as an `.rpol` sync does.
         for handle in self.current_config.policy.dataset_bindings.handles() {
             if prior_config
                 .policy
@@ -973,6 +999,7 @@ impl PeerManager {
                 .hot_update_peer_in_place(
                     prior,
                     rustbgpd_transport::ImportPolicyInstall::Restore,
+                    false,
                     &mut applied.hot_window,
                 )
                 .await

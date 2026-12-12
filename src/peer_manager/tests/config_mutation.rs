@@ -520,7 +520,7 @@ async fn hot_update_peer_forwards_and_records_family_max_prefix_limits() {
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
             match command {
-                PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     let _ = seen_tx.send(config.max_prefixes_family);
                     let _ = reply.send(Ok(false));
                 }
@@ -760,14 +760,16 @@ async fn adding_restart_duration_does_not_arm_indefinite_latch() {
     assert!(!mgr.peers[&key(addr)].enabled);
 }
 
-/// A session that reports every runtime-config update as an IPv6 unlock it
-/// re-emitted itself, so the hot update must confirm it with the RIB.
-fn ipv6_unlocking_handle() -> PeerHandle {
+/// A session whose runtime-config apply fails (e.g. closed RIB channel during
+/// an IPv6 unlock), exercising post-precheck failure handling in `hot_update_peer`.
+fn failing_runtime_config_handle() -> PeerHandle {
     let (commands, mut command_rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
             if let PeerCommand::UpdateRuntimeConfig { reply, .. } = command {
-                let _ = reply.send(Ok(true));
+                let _ = reply.send(Err(rustbgpd_transport::PeerCommandError::CommandFailed(
+                    "RIB channel closed while unlocking IPv6 unicast".to_string(),
+                )));
             }
         }
         Ok(())
@@ -776,13 +778,12 @@ fn ipv6_unlocking_handle() -> PeerHandle {
 }
 
 /// Load-bearing rejected-replacement proof: moving countdown invalidation
-/// ahead of the fallible RIB unlock confirmation cancels the armed timer even
-/// though the export-knob replacement returns `Err`, making both identity
-/// assertions red.
+/// ahead of the fallible runtime-config apply cancels the armed timer even
+/// though the hot update returns `Err`, making both identity assertions red.
 #[tokio::test(start_paused = true)]
 async fn rejected_hot_update_preserves_old_restart_countdown() {
     let (_tx, rx) = mpsc::channel(16);
-    let (rib_tx, rib_rx) = mpsc::channel(1);
+    let (rib_tx, _rib_rx) = mpsc::channel(1);
     let mut mgr = PeerManager::new(
         rx,
         65001,
@@ -794,14 +795,13 @@ async fn rejected_hot_update_preserves_old_restart_countdown() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77));
-    insert_test_managed_peer(&mut mgr, addr, ipv6_unlocking_handle(), false);
+    insert_test_managed_peer(&mut mgr, addr, failing_runtime_config_handle(), false);
     let managed = mgr.peers.get_mut(&key(addr)).unwrap();
     managed.enabled = false;
     managed.max_prefix_restart_seconds = Some(30);
     mgr.install_max_prefix_latch(key(addr), 1, "original".to_string(), Some(30));
     let original_generation = mgr.max_prefix_latches[&key(addr)].generation;
     let original_deadline = mgr.max_prefix_latches[&key(addr)].deadline;
-    drop(rib_rx);
 
     let mut rejected = make_config(addr, 65002);
     rejected.max_prefix_restart_seconds = Some(60);
@@ -829,13 +829,10 @@ async fn owned_hot_update_classifies_precheck_and_post_effect_failure() {
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::NotFound(_))
     ));
 
-    // The session unlocks IPv6 with the new next hop; with the RIB gone the
-    // unlock cannot be confirmed after the session already applied it.
+    // A non-refusal runtime-config failure (e.g. closed RIB channel during an
+    // IPv6 unlock) is classified as KnownDivergence rather than RejectedNoEffect.
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 89));
-    let (rib_tx, rib_rx) = mpsc::channel(1);
-    mgr.rib_tx = rib_tx;
-    insert_test_managed_peer(&mut mgr, addr, ipv6_unlocking_handle(), false);
-    drop(rib_rx);
+    insert_test_managed_peer(&mut mgr, addr, failing_runtime_config_handle(), false);
     let mut update = make_config(addr, 65002);
     update.local_ipv6_nexthop = Some("2001:db8::89".parse().unwrap());
     assert!(matches!(
@@ -964,11 +961,10 @@ async fn hot_update_queues_outbound_refresh_only_after_the_knob_ack() {
 
 #[tokio::test]
 async fn ipv6_unlock_queues_one_table_walk_unless_other_export_knobs_change() {
-    for (already_sendable, unlocked, remove_private_as, deferred, expected) in [
-        (false, true, false, false, [1, 0]),
-        (true, false, false, false, [0, 1]),
-        (false, true, true, false, [1, 1]),
-        (false, true, false, true, [1, 0]),
+    for (already_sendable, unlocked, remove_private_as, expected) in [
+        (false, true, false, [1, 0]),
+        (true, false, false, [0, 1]),
+        (false, true, true, [1, 1]),
     ] {
         let mut mgr = test_peer_manager();
         let (rib_tx, mut rib_rx) = mpsc::channel(8);
@@ -983,16 +979,6 @@ async fn ipv6_unlock_queues_one_table_walk_unless_other_export_knobs_change() {
                     RibUpdate::RefreshPeerOutbound { reply, .. } => {
                         events_tx.send("refresh").await.unwrap();
                         let _ = reply.send(Ok(()));
-                    }
-                    RibUpdate::ConfirmPeerOutbound { reply, .. } => {
-                        events_tx.send("confirm").await.unwrap();
-                        let _ = reply.send(if deferred {
-                            Err(rustbgpd_rib::RibCommandError::not_found(
-                                "peer not yet registered for outbound updates",
-                            ))
-                        } else {
-                            Ok(())
-                        });
                     }
                     _ => {}
                 }
@@ -1041,203 +1027,21 @@ async fn ipv6_unlock_queues_one_table_walk_unless_other_export_knobs_change() {
         }
         mgr.hot_update_peer(updated).await.unwrap();
         let mut counts = [0, 0];
-        let mut seen = Vec::new();
-        let confirmations = usize::from(unlocked && !remove_private_as);
         // A forced refresh comes from the refresher, after the apply returned.
         let next = Duration::from_secs(5);
-        for _ in 0..expected.iter().sum::<usize>() + confirmations {
+        for _ in 0..expected.iter().sum::<usize>() {
             let event = tokio::time::timeout(next, events_rx.recv()).await.unwrap();
             let event = event.expect("RIB work request");
-            seen.push(event);
             match event {
                 "unlock" => counts[0] += 1,
                 "refresh" => counts[1] += 1,
-                "confirm" => {}
                 other => panic!("unexpected RIB work request: {other}"),
             }
         }
         assert_eq!(counts, expected);
-        if confirmations == 1 {
-            assert_eq!(seen, ["unlock", "confirm"]);
-        }
         let quiet = tokio::time::timeout(Duration::from_millis(50), events_rx.recv()).await;
         assert!(quiet.is_err(), "unexpected second table walk");
     }
-}
-
-#[tokio::test]
-async fn ipv6_unlock_waits_for_rib_confirmation_before_bookkeeping() {
-    let mut mgr = test_peer_manager();
-    let (rib_tx, mut rib_rx) = mpsc::channel(8);
-    mgr.rib_tx = rib_tx.clone();
-    let (commands, mut command_rx) = mpsc::channel(8);
-    let addr: IpAddr = "10.0.0.91".parse().unwrap();
-    let peer = PeerId::from_addr(addr);
-    let task = tokio::spawn(async move {
-        while let Some(command) = command_rx.recv().await {
-            if let PeerCommand::UpdateRuntimeConfig { reply, .. } = command {
-                rib_tx
-                    .send(RibUpdate::PeerFamilySendable {
-                        peer,
-                        session_id: 1,
-                        family: (Afi::Ipv6, Safi::Unicast),
-                        add_path_send_limit: None,
-                    })
-                    .await
-                    .unwrap();
-                let _ = reply.send(Ok(true));
-            }
-        }
-        Ok(())
-    });
-    insert_test_managed_peer(
-        &mut mgr,
-        addr,
-        PeerHandle::from_parts(commands, task),
-        false,
-    );
-    let mut updated = make_config(addr, 65002);
-    updated.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
-    let apply = tokio::spawn(async move {
-        let result = mgr.hot_update_peer(updated).await;
-        (result, mgr)
-    });
-    assert!(matches!(
-        rib_rx.recv().await,
-        Some(RibUpdate::PeerFamilySendable { .. })
-    ));
-    let Some(RibUpdate::ConfirmPeerOutbound { reply, .. }) = rib_rx.recv().await else {
-        panic!("unlock must await the ordered RIB confirmation");
-    };
-    tokio::task::yield_now().await;
-    assert!(
-        !apply.is_finished(),
-        "bookkeeping preceded RIB confirmation"
-    );
-    drop(reply);
-    let (result, mgr) = apply.await.unwrap();
-    assert!(result.is_err(), "dropped confirmation must fail the apply");
-    assert_eq!(
-        mgr.peers[&key(addr)].transport_config.local_ipv6_nexthop,
-        None,
-        "metadata must retain the old value on ambiguous RIB completion"
-    );
-}
-
-/// An owned hot update whose session queued an IPv6 unlock, with the RIB's
-/// mailbox full behind that unlock. Returns the manager's readiness lane.
-fn owned_unlock_fixture(
-    rib_capacity: usize,
-) -> (
-    PeerManager,
-    mpsc::Receiver<RibUpdate>,
-    mpsc::Sender<PeerManagerReadinessQuery>,
-    PeerManagerNeighborConfig,
-) {
-    let (readiness_tx, readiness_rx) = mpsc::channel(4);
-    let mut mgr = test_peer_manager().with_readiness_queries(readiness_rx);
-    let (rib_tx, rib_rx) = mpsc::channel(rib_capacity);
-    mgr.rib_tx = rib_tx.clone();
-    let (commands, mut command_rx) = mpsc::channel(8);
-    let addr: IpAddr = "10.0.0.93".parse().unwrap();
-    let peer = PeerId::from_addr(addr);
-    let task = tokio::spawn(async move {
-        while let Some(command) = command_rx.recv().await {
-            if let PeerCommand::UpdateRuntimeConfig { reply, .. } = command {
-                rib_tx
-                    .send(RibUpdate::PeerFamilySendable {
-                        peer,
-                        session_id: 1,
-                        family: (Afi::Ipv6, Safi::Unicast),
-                        add_path_send_limit: None,
-                    })
-                    .await
-                    .unwrap();
-                let _ = reply.send(Ok(true));
-            }
-        }
-        Ok(())
-    });
-    insert_test_managed_peer(
-        &mut mgr,
-        addr,
-        PeerHandle::from_parts(commands, task),
-        false,
-    );
-    let mut updated = make_config(addr, 65002);
-    updated.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
-    (mgr, rib_rx, readiness_tx, updated)
-}
-
-/// Every production caller of the unlock confirmation is settlement-owned
-/// and a miss fences, so a RIB that answers after `RIB_REPLY_TIMEOUT`
-/// still completes the hot update instead of reporting divergence.
-#[tokio::test(start_paused = true)]
-async fn owned_ipv6_unlock_confirmation_waits_past_rib_reply_timeout() {
-    use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
-
-    let (mut mgr, mut rib_rx, _readiness, updated) = owned_unlock_fixture(8);
-    let (outcome, ()) = tokio::join!(mgr.hot_update_peer_owned(updated), async {
-        assert!(matches!(
-            rib_rx.recv().await,
-            Some(RibUpdate::PeerFamilySendable { .. })
-        ));
-        let Some(RibUpdate::ConfirmPeerOutbound { reply, .. }) = rib_rx.recv().await else {
-            panic!("unlock must await the ordered RIB confirmation");
-        };
-        tokio::time::sleep(crate::peer_manager::RIB_REPLY_TIMEOUT + Duration::from_millis(1)).await;
-        let _ = reply.send(Ok(()));
-    });
-    assert!(
-        matches!(outcome, OwnedHotUpdatePeerOutcome::Success),
-        "{outcome:?}"
-    );
-    assert_eq!(
-        mgr.peers[&key("10.0.0.93".parse().unwrap())]
-            .transport_config
-            .local_ipv6_nexthop,
-        Some("2001:db8::1".parse().unwrap())
-    );
-}
-
-/// The owned unlock confirmation waits for mailbox space without a
-/// deadline of its own, and readiness is served throughout that wait.
-#[tokio::test(start_paused = true)]
-async fn owned_ipv6_unlock_confirmation_serves_readiness_on_a_full_rib_mailbox() {
-    use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
-
-    // The session's unlock takes the only slot, so the confirmation parks
-    // on admission.
-    let (mut mgr, mut rib_rx, readiness, updated) = owned_unlock_fixture(1);
-    let driver = async {
-        tokio::time::sleep(crate::peer_manager::RIB_REPLY_TIMEOUT + Duration::from_millis(1)).await;
-        let (reply, pong) = oneshot::channel();
-        readiness
-            .send(PeerManagerReadinessQuery::Ping { reply })
-            .await
-            .unwrap();
-        pong.await
-            .expect("readiness is served while the confirmation waits for mailbox space");
-        assert!(matches!(
-            rib_rx.recv().await,
-            Some(RibUpdate::PeerFamilySendable { .. })
-        ));
-        let Some(RibUpdate::ConfirmPeerOutbound { reply, .. }) = rib_rx.recv().await else {
-            panic!("the confirmation is admitted once the mailbox drains");
-        };
-        reply.send(Ok(())).unwrap();
-    };
-    // An early outcome leaves the driver's handshake unanswered; the outer
-    // bound turns that into a failure instead of a hang.
-    let (outcome, ()) = tokio::time::timeout(Duration::from_mins(1), async {
-        tokio::join!(mgr.hot_update_peer_owned(updated), driver)
-    })
-    .await
-    .expect("the confirmation waits for mailbox space and readiness is served meanwhile");
-    assert!(
-        matches!(outcome, OwnedHotUpdatePeerOutcome::Success),
-        "{outcome:?}"
-    );
 }
 
 #[tokio::test]

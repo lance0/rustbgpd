@@ -19,7 +19,7 @@ use super::fdb;
 use super::link_cache_snapshot;
 use super::links::LinkCache;
 use super::notify::{self, HostRow, IpRow};
-use super::request::FdbRequest;
+use super::request::{FdbRequest, LOOKUP_TIMEOUT};
 use crate::error::DataplaneError;
 use crate::local_hosts::{LocalHostChanges, LocalHostIps, LocalHostQuery, LocalHosts};
 use crate::snapshot::vlan_rows_contain;
@@ -82,7 +82,8 @@ impl HostSource for FdbRequest {
         (bridge, vlan): HostKey,
         mac: MacAddress,
     ) -> Result<Option<NeighbourMessage>, DataplaneError> {
-        self.lookup_neighbour("bridge FDB", fdb::host_lookup(bridge, mac, vlan))
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        self.lookup_neighbour("bridge FDB", fdb::host_lookup(bridge, mac, vlan), deadline)
             .await
     }
 
@@ -91,7 +92,9 @@ impl HostSource for FdbRequest {
         ifindex: u32,
         ip: IpAddr,
     ) -> Result<Option<NeighbourMessage>, DataplaneError> {
-        self.lookup_neighbour("IP neighbour", fdb::ip_neighbour_lookup(ifindex, ip))
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let lookup = fdb::ip_neighbour_lookup(ifindex, ip);
+        self.lookup_neighbour("IP neighbour", lookup, deadline)
             .await
     }
 

@@ -5840,18 +5840,18 @@ impl RibManager {
         // Authority can detach a refused table while this command still has
         // preclassified destinations. Only now can an unused registry payload
         // move to that table's physical retirement owner.
-        if let Some(retiring) = self
-            .optional_destination_retirement
-            .as_mut()
-            .and_then(|owner| owner.detached.as_mut())
-            && retiring.interned_policy.is_none()
-            && let Some(id) = self
-                .update_groups
-                .group_key(retiring.gid)
-                .and_then(|key| key.chain)
-            && !chains.contains(&id)
-        {
-            retiring.interned_policy = self.update_groups.chains[id].take();
+        if let Some(owner) = &mut self.optional_destination_retirement {
+            for retiring in &mut owner.detached {
+                if retiring.interned_policy.is_none()
+                    && let Some(id) = self
+                        .update_groups
+                        .group_key(retiring.gid)
+                        .and_then(|key| key.chain)
+                    && !chains.contains(&id)
+                {
+                    retiring.interned_policy = self.update_groups.chains[id].take();
+                }
+            }
         }
         #[cfg(test)]
         super::grouped_move_work::count("reclaim group capacity freed", groups.capacity());

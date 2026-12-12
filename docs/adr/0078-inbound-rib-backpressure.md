@@ -207,9 +207,9 @@ servicing above; the whole session waits on channel admission:
 
 - an ORF update, which awaits admission and then its RIB reply;
 - an export-policy update, which reserves a slot before acknowledging the
-  peer manager;
-- the runtime-config IPv6 unicast unlock, which is acknowledged the same
-  way;
+  peer manager (superseded by the 2026-12-12 amendment);
+- the runtime-config IPv6 unicast unlock, which reserves a slot before its
+  acknowledgement (superseded by the 2026-12-12 amendment);
 - an operator replay's `ReplayPeerOutbound`, which runs only with nothing
   held, waits under the replay deadline and answers state snapshots
   meanwhile.
@@ -466,3 +466,65 @@ two rules of a full channel do not apply to it:
   replay returns `ReplayUnavailable` more often during a burst.
 
 When the channel is also full, the full-channel rules apply unchanged.
+
+### 2026-12-12 — An export change is refused before it starts, and no undo waits
+
+A session that holds peer input for a full channel refused every policy and
+runtime-limit update, and an export-policy update was acknowledged only once
+the RIB had admitted the session's report of it. Both rules also applied to
+the commands that undo a failed edit. A full channel could therefore stop an
+undo, which left the outcome unknown and made the daemon exit. Three rules
+replace them.
+
+- **Room is checked first.** An edit that changes an export policy waits up to
+  500 ms for one free slot in the RIB channel before its first effect,
+  conditional advertisements included, and is refused without effect if none
+  comes. An unconfirmed earlier install and an owed export command count as a
+  change. A command, a group edit or a reload generation waits once, however
+  many neighbors it has; a sequential reload waits once per step. The slot is
+  not kept: if the channel fills again later, the RIB commands wait for room
+  within their own budgets, as before. Import-policy and limit edits make no
+  such check, and neither do `honor_graceful_shutdown` and `honor_blackhole`,
+  whose neighbors share one RIB budget and are reported in a partial result.
+- **Only a change of import policy or limits is refused.** A session that
+  holds peer input still refuses a new import policy, a graceful-shutdown
+  change and a new limit with no effect. It takes a restore, and it takes a
+  limit that follows a policy step it accepted in the same edit, since refusing
+  either would leave the edit half applied. It takes every export policy for the
+  same reason: the export step can follow an accepted import step, and it
+  changes nothing about the held input.
+- **The export reply does not wait.** The session installs an export policy
+  and answers at once. Its report to the RIB waits for room like any other
+  message and takes a newer policy in place, as does a `PeerUp` still held. The
+  peer manager's own RIB command also records the policy for a session that has
+  yet to register, so the report's position no longer matters. If the RIB has
+  exited, the session restores its previous policy and the update fails.
+
+The IPv6 unicast unlock follows the same rule: the session answers at once,
+the unlock waits for room in order, and the peer manager no longer asks the RIB
+to confirm it. The family's table follows when the RIB takes the unlock.
+
+That confirmation also kept a peer-group edit from queuing every member's IPv6
+table at once, ahead of all other sessions' routes. A group edit or a reload
+generation therefore still waits for the RIB to handle one neighbor's unlock
+before it gives the next neighbor its first IPv6 next hop. The RIB may send
+part of a large table after that. The wait cannot fail the edit. All waits of
+one edit share two minutes of wall time, the budget of the other policy walks
+over many neighbors; after that the remaining tables queue at once, so a stuck
+RIB holds the edit once and not once per neighbor. The wait is best effort
+while the RIB's queue is full: if a session's unlock waits behind peer input
+it holds, the next neighbor may queue its own before the RIB has handled that
+one. A neighbor that waited takes its limits even if it has come to hold peer
+input meanwhile. Not paced are edits of single neighbors, and neighbors whose
+IPv4 routes use Extended Next Hop: their sessions report only that a full
+refresh is due.
+
+A session that holds only its own export-policy report or IPv6 unlock holds no
+peer input, so it refuses no change. New peer input stays unread meanwhile, as
+with anything held. An operator replay is still refused until both are in: it
+restarts the collector's view of the neighbor before it waits for a slot of its
+own.
+
+A session held only for the fleet-wide bound applies every change, as the
+2026-11-28 amendment says; its export-policy update is now acknowledged at
+once in every case.

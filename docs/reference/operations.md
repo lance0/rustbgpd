@@ -2316,7 +2316,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 | `clean_transition` | A fenced policy cohort handed back for authoritative application |
-| `authoritative_cohort` | A cohort that an authoritative export-policy change or rollback could not move together, counted once per batch command |
+| `authoritative_cohort` | An export-policy change or rollback could not move a cohort together, or had to retry an individual member separately |
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
 | `owed_rows` | A receiver's owed-row drain or gated stream handed to resync |
@@ -2391,13 +2391,15 @@ members receive withdrawals for routes the old session supplied.
 
 For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each
-batch refuses the move, the counter rises by seven, not one or 700. A shared
-move that succeeds adds zero. `ineligible_shape` covers mixed destinations
+batch refuses the move, the counter rises by seven, not one or 700. Members
+that take the shared update add zero. The counter can still rise for clients
+handed back individually, even when their siblings move together.
+`ineligible_shape` covers mixed destinations
 within a source group, incompatible group keys, an occupied destination with
 a dataset-dependent policy, a per-client-best source that cannot use a
 speculative destination, or an empty cohort. When no member is ready for a
 shared move, the batch counts `ineligible_shape` only if it did not already
-count an admission-proof refusal for that cohort.
+count a member refusal for that cohort.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'
@@ -2412,6 +2414,18 @@ refused takes the paced per-member policy change instead. Each such handback
 counts once under `peer_limit`, `daemon_limit` or `allocation_failure`, even
 when other members move together. These decisions are separate from an earlier
 `clean_transition` handoff, if there was one.
+
+With at least 10,000 routes in the local RIB, a grouped unicast client
+that needs its own retry stays on its previous export policy until its
+turn. If a precheck or inventory failure rules out the shared update for
+the whole group, the counter rises once. Individual refusals count once
+per client, even if every client is refused: `already_dirty` for missed
+updates or outstanding withdrawals, `writer_unavailable` for a full or
+closed writer, or `exact_export` for an export check that failed. Other
+eligible clients receive the shared update. The paced walk moves at most
+one client per retry command, including during rollback. One retry can
+still read the whole table. If the writer remains full, ordinary recovery
+takes over rather than holding up the policy change.
 
 #### Upgrading policy-transition dashboards
 
@@ -3085,8 +3099,7 @@ counter: `warning_updates` shows them only to power-of-two resolution, and
 `rbgp rib received <peer> --rejected` lists retained next-hop rejections.
 
 Ignored ROUTE-REFRESH messages use the same schedule, with an independent
-per-connection count for each "ignoring …" class: a peer without the Route
-Refresh capability, an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
+per-connection count for each "ignoring …" class: an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
 from a peer without Enhanced Route Refresh, BoRR before End-of-RIB from a
 Graceful Restart peer, an unknown or unsupported subtype (one shared class),
 and ORF entries for a family where ORF was not negotiated. Each class logs at

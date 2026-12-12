@@ -2075,7 +2075,12 @@ async fn a_stalled_session_is_refreshed_within_the_shared_allowance() {
             let mut config = make_config(ImportProbeWalk::addr(1), 65002);
             config.import_policy = Some(deny_policy_chain());
             walk.mgr
-                .hot_update_peer_in_place(config, install, &mut CleanStateQueryWindow::default())
+                .hot_update_peer_in_place(
+                    config,
+                    install,
+                    false,
+                    &mut CleanStateQueryWindow::default(),
+                )
                 .await
                 .unwrap_or_else(|error| panic!("{stall:?} {install:?}: {error}"));
             assert!(walk.requests(1) > 0, "{stall:?} {install:?}");

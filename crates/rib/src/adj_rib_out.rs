@@ -1222,12 +1222,12 @@ impl AdjRibOut {
         self.routes.iter()
     }
 
-    /// Advertised routes in (prefix, path ID) order for the sorted recovery universe.
-    pub(crate) fn iter_unicast_in_key_order(&self) -> impl Iterator<Item = &Route> {
+    /// Slab handles and routes in (prefix, path ID) order for the sorted recovery universe.
+    pub(crate) fn iter_unicast_in_key_order(&self) -> impl Iterator<Item = (u32, &Route)> {
         self.prefix_path_ids
             .iter_from(None)
             .flat_map(|(_, cell)| self.handles(*cell))
-            .filter_map(|handle| self.routes.get(handle))
+            .filter_map(|handle| self.routes.get(handle).map(|route| (handle, route)))
     }
 
     /// Unicast slab slots (occupied + vacant). Handles are stable while a
@@ -2416,7 +2416,7 @@ mod tests {
             );
             assert!(
                 rib.iter_unicast_in_key_order()
-                    .map(|route| route.path_id)
+                    .map(|(_, route)| route.path_id)
                     .eq(expected.keys().copied())
             );
             for (path_id, next_hop) in expected {

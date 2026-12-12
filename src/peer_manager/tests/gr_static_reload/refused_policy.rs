@@ -1,9 +1,12 @@
-//! A session whose message waits for a full RIB mailbox refuses a policy or
-//! limit update before it changes anything. That refusal proves the prior
-//! state, so it must settle as a rejection; only a reply that proves nothing,
-//! or a refused restore of a session already changed, may fence the daemon.
+//! A session whose message waits for a full RIB mailbox refuses an import
+//! policy or limit update before it changes anything. That refusal proves the
+//! prior state, so it must settle as a rejection; only a reply that proves
+//! nothing, or a failed restore of a session already changed, may fence the
+//! daemon. An export policy update is never refused.
 
 use super::*;
+
+mod full_mailbox;
 
 use std::collections::VecDeque;
 
@@ -50,7 +53,11 @@ fn announce(first: [u8; 4], count: u8) -> Message {
 }
 
 fn holds(mgr: &PeerManager, cause: &str) -> f64 {
-    mgr.metrics
+    holds_in(&mgr.metrics, cause)
+}
+
+fn holds_in(metrics: &BgpMetrics, cause: &str) -> f64 {
+    metrics
         .registry()
         .gather()
         .iter()
@@ -87,6 +94,12 @@ async fn live_source(
 ) -> (Retained, TcpStream) {
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::RouteRefresh);
+    if config.families.contains(&(Afi::Ipv6, Safi::Unicast)) {
+        open.capabilities.push(Capability::MultiProtocol {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        });
+    }
     let (mut f, mut source) =
         Box::pin(established_source_on(mgr, rib.clone(), task, config, open)).await;
     send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
@@ -133,6 +146,14 @@ fn class_of<T: std::fmt::Debug>(result: &Result<T, PolicySnapshotApplyError>) ->
         Err(PolicySnapshotApplyError::NoEffect(_)) => Class::NoEffect,
         Err(PolicySnapshotApplyError::FullyCompensated(_)) => Class::Compensated,
         Err(PolicySnapshotApplyError::CompensationAmbiguous(_)) => Class::Fences,
+    }
+}
+
+fn hot_class(outcome: &OwnedHotUpdatePeerOutcome) -> Class {
+    match outcome {
+        OwnedHotUpdatePeerOutcome::Success => Class::Applied,
+        OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
+        OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
     }
 }
 
@@ -216,12 +237,7 @@ async fn edit(mgr: &mut PeerManager, edit: Edit) -> (Class, String) {
                 Box::pin(mgr.dispatch_command(PeerManagerCommand::HotUpdatePeer { config, reply }))
                     .await;
             let outcome = result.await.unwrap();
-            let class = match &outcome {
-                OwnedHotUpdatePeerOutcome::Success => Class::Applied,
-                OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
-                OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
-            };
-            (class, format!("{outcome:?}"))
+            (hot_class(&outcome), format!("{outcome:?}"))
         }
     }
 }
@@ -254,7 +270,13 @@ async fn a_held_session_rejects(change: Edit) {
         Class::NoEffect,
         "{change:?}: a refusal that changed nothing must not fence: {reply}"
     );
-    assert!(reply.contains("pending RIB admission"), "{reply}");
+    // An export change is refused before it reaches the session.
+    let cause = if matches!(change, Edit::Export | Edit::CohortImport) {
+        "queue had no room"
+    } else {
+        "pending RIB admission"
+    };
+    assert!(reply.contains(cause), "{reply}");
     assert_eq!(holds(&f.mgr, "channel_full"), 1.0, "still the same hold");
     for peer in [SOURCE, MEMBER] {
         let Some(managed) = f.mgr.peers.get(&key(peer)) else {
@@ -349,6 +371,7 @@ async fn a_session_held_only_by_fleet_pacing_takes_the_change() {
 enum Answer {
     Accept,
     /// Refused before any change: a message waits for the full RIB mailbox.
+    /// Only an import or limit change gets this answer.
     Refuse,
     /// Installed, but the reply is lost.
     Lose,
@@ -397,9 +420,16 @@ fn scripted(
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     settle("export", exports.pop_front().unwrap_or(Accept), reply);
                 }
-                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                PeerCommand::UpdateRuntimeConfig {
+                    refusable, reply, ..
+                } => {
                     let (result, limit) = oneshot::channel();
-                    settle("limit", exports.pop_front().unwrap_or(Accept), result);
+                    let leg = if refusable {
+                        "limit"
+                    } else {
+                        "completing limit"
+                    };
+                    settle(leg, exports.pop_front().unwrap_or(Accept), result);
                     if let Ok(result) = limit.await {
                         let _ = reply.send(result.map(|()| false));
                     }
@@ -426,15 +456,20 @@ fn export_unknown(mgr: &PeerManager, peer: IpAddr) -> bool {
 }
 
 /// A backlog that clears right after the refusal changes nothing: the old
-/// chain is still installed, so there is no second update to send.
+/// chain is still installed, so there is no second update to send, and the
+/// export step never starts.
 #[tokio::test]
-async fn a_refused_export_change_is_not_followed_by_a_restore() {
+async fn a_refused_import_change_is_not_followed_by_a_restore() {
     let (mut mgr, _rib, rib_task) = manager_with_rib();
-    let updates = scripted(&mut mgr, FIRST, &[], &[Refuse, Accept]);
-    let change = vec![policy(FIRST, None, Some(deny_policy_chain()))];
+    let updates = scripted(&mut mgr, FIRST, &[Refuse, Accept], &[]);
+    let change = vec![policy(
+        FIRST,
+        Some(deny_policy_chain()),
+        Some(deny_policy_chain()),
+    )];
     let (class, reply) = apply_snapshot(&mut mgr, change).await;
     assert_eq!(class, Class::NoEffect, "{reply}");
-    assert_eq!(*updates.lock().unwrap(), [("export", Refuse)]);
+    assert_eq!(*updates.lock().unwrap(), [("import", Refuse)]);
     assert!(mgr.peers[&key(FIRST)].policy_settled(None, None));
     rib_task.abort();
 }
@@ -442,14 +477,14 @@ async fn a_refused_export_change_is_not_followed_by_a_restore() {
 /// The first of several members to refuse ends the change with no effect: the
 /// members after it were never sent anything.
 #[tokio::test]
-async fn the_first_members_refused_export_change_had_no_effect() {
+async fn the_first_members_refused_import_change_had_no_effect() {
     for cohort in [true, false] {
         let (mut mgr, _rib, rib_task) = manager_with_rib();
-        let first = scripted(&mut mgr, FIRST, &[], &[Refuse]);
+        let first = scripted(&mut mgr, FIRST, &[Refuse], &[]);
         let second = scripted(&mut mgr, SECOND, &[], &[]);
-        let (class, reply) = Box::pin(apply_snapshot(&mut mgr, two_members(cohort, false))).await;
+        let (class, reply) = Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
         assert_eq!(class, Class::NoEffect, "cohort={cohort}: {reply}");
-        assert_eq!(*first.lock().unwrap(), [("export", Refuse)]);
+        assert_eq!(*first.lock().unwrap(), [("import", Refuse)]);
         assert!(second.lock().unwrap().is_empty(), "cohort={cohort}");
         for peer in [FIRST, SECOND] {
             assert!(mgr.peers[&key(peer)].policy_settled(None, None));
@@ -462,7 +497,7 @@ async fn the_first_members_refused_export_change_had_no_effect() {
 /// is not acknowledged either, the session may run the new one: fence.
 #[tokio::test(start_paused = true)]
 async fn an_export_reply_that_proves_nothing_still_fences() {
-    for exports in [[Lose, Lose], [Lose, Refuse], [Stall, Refuse]] {
+    for exports in [[Lose, Lose], [Stall, Lose]] {
         let (mut mgr, _rib, rib_task) = manager_with_rib();
         let updates = scripted(&mut mgr, FIRST, &[], &exports);
         let change = vec![policy(FIRST, None, Some(deny_policy_chain()))];
@@ -483,11 +518,11 @@ async fn an_export_reply_that_proves_nothing_still_fences() {
 #[tokio::test]
 async fn a_refusal_keeps_an_earlier_unknown_install() {
     let (mut mgr, _rib, rib_task) = manager_with_rib();
-    let _ = scripted(&mut mgr, FIRST, &[], &[Refuse]);
+    let _ = scripted(&mut mgr, FIRST, &[Refuse], &[]);
     let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
     managed.export_install_unknown = true;
     managed.pending_export_apply = true;
-    let change = vec![policy(FIRST, None, Some(deny_policy_chain()))];
+    let change = vec![policy(FIRST, Some(deny_policy_chain()), None)];
     let (class, reply) = apply_snapshot(&mut mgr, change).await;
     assert_eq!(class, Class::NoEffect, "{reply}");
     assert!(export_unknown(&mgr, FIRST));
@@ -510,26 +545,45 @@ fn two_members(cohort: bool, import: bool) -> Vec<ResolvedPeerPolicy> {
     ]
 }
 
-/// A later member's refusal, of either chain, restores the members already
-/// changed and leaves the refusing one alone. If a member that runs the new
-/// chain refuses to take the old one back, the daemon must still fence.
+/// How a member fails its step: it refuses the import chain, or never answers
+/// for the export chain and then takes the old one back.
+fn failing_member(mgr: &mut PeerManager, address: IpAddr, import: bool) -> Updates {
+    if import {
+        scripted(mgr, address, &[Refuse], &[])
+    } else {
+        scripted(mgr, address, &[], &[Lose, Accept])
+    }
+}
+
+/// What [`failing_member`] must have been sent. A refusal proves its old
+/// chains, so nothing follows one.
+fn failing_member_updates(import: bool) -> &'static [(&'static str, Answer)] {
+    if import {
+        &[("import", Refuse)]
+    } else {
+        &[("export", Lose), ("export", Accept)]
+    }
+}
+
+/// A later member's failure, of either chain, restores the members already
+/// changed. If a member that runs the new chain does not answer for the old
+/// one, the daemon must still fence.
 #[tokio::test]
-async fn a_later_members_refusal_is_compensated_unless_a_restore_is_refused() {
+async fn a_later_members_failure_is_compensated_unless_a_restore_is_lost() {
     for cohort in [true, false] {
         for import in [false, true] {
-            for restore in [Accept, Refuse] {
+            for restore in [Accept, Lose] {
                 let shape = format!("cohort={cohort} import={import} restore={restore:?}");
                 let (mut mgr, _rib, rib_task) = manager_with_rib();
                 let first = scripted(&mut mgr, FIRST, &[], &[Accept, restore]);
-                let second = if import {
-                    scripted(&mut mgr, SECOND, &[Refuse], &[])
-                } else {
-                    scripted(&mut mgr, SECOND, &[], &[Refuse])
-                };
+                let second = failing_member(&mut mgr, SECOND, import);
                 let (class, reply) =
                     Box::pin(apply_snapshot(&mut mgr, two_members(cohort, import))).await;
-                let leg = if import { "import" } else { "export" };
-                assert_eq!(*second.lock().unwrap(), [(leg, Refuse)], "{shape}");
+                assert_eq!(
+                    *second.lock().unwrap(),
+                    failing_member_updates(import),
+                    "{shape}"
+                );
                 let exports: Vec<_> = first
                     .lock()
                     .unwrap()
@@ -557,21 +611,26 @@ async fn a_later_members_refusal_is_compensated_unless_a_restore_is_refused() {
     }
 }
 
-/// A session can take the import chain and then refuse the export chain. The
-/// import chain is restored; only a refusal of that restore may fence.
+/// A session can take the import chain and then not answer for the export
+/// chain. Both old chains are offered back; only a lost restore may fence.
 #[tokio::test]
-async fn an_accepted_import_is_restored_after_a_refused_export() {
+async fn an_accepted_import_is_restored_after_a_lost_export() {
     for cohort in [true, false] {
-        for restore in [Accept, Refuse] {
+        for restore in [Accept, Lose] {
             let shape = format!("cohort={cohort} restore={restore:?}");
             let (mut mgr, _rib, rib_task) = manager_with_rib();
-            let first = scripted(&mut mgr, FIRST, &[Accept, restore], &[Refuse]);
+            let first = scripted(&mut mgr, FIRST, &[Accept, restore], &[Lose]);
             let _ = scripted(&mut mgr, SECOND, &[], &[]);
             let (class, reply) =
                 Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
             assert_eq!(
                 *first.lock().unwrap(),
-                [("import", Accept), ("export", Refuse), ("import", restore)],
+                [
+                    ("import", Accept),
+                    ("export", Lose),
+                    ("import", restore),
+                    ("export", Accept)
+                ],
                 "{shape}"
             );
             assert!(!export_unknown(&mgr, FIRST), "{shape}");
@@ -589,17 +648,17 @@ async fn an_accepted_import_is_restored_after_a_refused_export() {
 }
 
 /// A transaction rollback finds the candidate chains live. A session that
-/// refuses to give them up leaves them live, so the rollback must fence.
+/// never answers may keep them live, so the rollback must fence.
 #[tokio::test]
-async fn a_refused_rollback_of_a_live_candidate_still_fences() {
+async fn a_lost_rollback_of_a_live_candidate_still_fences() {
     for cohort in [true, false] {
         for import in [false, true] {
             let shape = format!("cohort={cohort} import={import}");
             let (mut mgr, _rib, rib_task) = manager_with_rib();
             let (imports, exports) = if import {
-                ([Accept, Refuse], [Accept, Accept])
+                ([Accept, Lose], [Accept, Accept])
             } else {
-                ([Accept, Accept], [Accept, Refuse])
+                ([Accept, Accept], [Accept, Lose])
             };
             let _ = scripted(&mut mgr, FIRST, &imports, &exports);
             let _ = scripted(&mut mgr, SECOND, &[], &[]);
@@ -623,7 +682,9 @@ async fn a_refused_rollback_of_a_live_candidate_still_fences() {
 }
 
 /// One neighbor edit that changes policy and a limit: once the policy step
-/// has taken effect, a refused limit leaves the update half applied.
+/// has taken effect, a refused limit would leave the update half applied, so
+/// the manager tells the session not to refuse it. If it fails all the same,
+/// the outcome stays unknown.
 #[tokio::test]
 async fn a_limit_refused_after_the_policy_step_still_fences() {
     for (policy_changes, class) in [(true, Class::Fences), (false, Class::NoEffect)] {
@@ -633,29 +694,30 @@ async fn a_limit_refused_after_the_policy_step_still_fences() {
         } else {
             &[Refuse]
         };
-        let _ = scripted(&mut mgr, FIRST, &[], exports);
+        let updates = scripted(&mut mgr, FIRST, &[], exports);
         let mut config = make_config(FIRST, 65002);
         config.export_policy = policy_changes.then(deny_policy_chain);
         config.max_prefixes = Some(5_000);
         let outcome = mgr.hot_update_peer_owned(config).await;
-        let got = match &outcome {
-            OwnedHotUpdatePeerOutcome::Success => Class::Applied,
-            OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
-            OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
+        assert_eq!(hot_class(&outcome), class, "{outcome:?}");
+        let expected: &[_] = if policy_changes {
+            &[("export", Accept), ("completing limit", Refuse)]
+        } else {
+            &[("limit", Refuse)]
         };
-        assert_eq!(got, class, "{outcome:?}");
+        assert_eq!(*updates.lock().unwrap(), expected);
         rib_task.abort();
     }
 }
 
 /// The same for a peer-group edit: a later member's refusal puts the earlier
-/// members back, unless one that took the edit refuses to give it up.
+/// members back, unless one that took the edit never answers for that.
 #[tokio::test]
-async fn a_refused_group_member_is_compensated_unless_a_restore_is_refused() {
+async fn a_refused_group_member_is_compensated_unless_a_restore_is_lost() {
     // The `edge` members of the test config.
     let second = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
     for limit in [false, true] {
-        for restore in [Accept, Refuse] {
+        for restore in [Accept, Lose] {
             let shape = format!("limit={limit} restore={restore:?}");
             let (mgr, _rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
             let mut mgr = mgr;
@@ -681,46 +743,41 @@ async fn a_refused_group_member_is_compensated_unless_a_restore_is_refused() {
     }
 }
 
-/// A hot update compensates nothing, so an import chain taken before the
-/// export chain is refused fences, and an older unknown export stays unknown.
+/// A hot update compensates nothing, so an import chain taken before an
+/// export update that is never answered fences.
 #[tokio::test]
 async fn a_hot_update_that_took_only_the_import_chain_still_fences() {
-    for unknown in [false, true] {
-        let (mut mgr, _rib, rib_task) = manager_with_rib();
-        let updates = scripted(&mut mgr, FIRST, &[Accept], &[Refuse]);
-        mgr.peers
-            .get_mut(&key(FIRST))
-            .unwrap()
-            .export_install_unknown = unknown;
-        let mut config = make_config(FIRST, 65002);
-        config.import_policy = Some(deny_policy_chain());
-        config.export_policy = Some(deny_policy_chain());
-        let outcome = mgr.hot_update_peer_owned(config).await;
-        assert!(
-            matches!(outcome, OwnedHotUpdatePeerOutcome::KnownDivergence(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            *updates.lock().unwrap(),
-            [("import", Accept), ("export", Refuse)]
-        );
-        assert_eq!(export_unknown(&mgr, FIRST), unknown);
-        rib_task.abort();
-    }
+    let (mut mgr, _rib, rib_task) = manager_with_rib();
+    let updates = scripted(&mut mgr, FIRST, &[Accept], &[Lose]);
+    let mut config = make_config(FIRST, 65002);
+    config.import_policy = Some(deny_policy_chain());
+    config.export_policy = Some(deny_policy_chain());
+    let outcome = mgr.hot_update_peer_owned(config).await;
+    assert!(
+        matches!(outcome, OwnedHotUpdatePeerOutcome::KnownDivergence(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *updates.lock().unwrap(),
+        [("import", Accept), ("export", Lose)]
+    );
+    assert!(export_unknown(&mgr, FIRST));
+    rib_task.abort();
 }
 
-/// A cohort and a per-peer walk report a later member's refusal, of either
-/// chain, with the same failure code.
+/// A cohort and a per-peer walk report a later member's failure, of either
+/// chain, with the same code.
 #[tokio::test]
-async fn a_compensated_refusal_has_one_code_on_every_path() {
+async fn a_compensated_failure_has_one_code_on_every_path() {
     for cohort in [true, false] {
         for import in [false, true] {
             let (mut mgr, _rib, rib_task) = manager_with_rib();
             let _ = scripted(&mut mgr, FIRST, &[], &[]);
-            let _ = if import {
-                scripted(&mut mgr, SECOND, &[Refuse], &[])
+            let _ = failing_member(&mut mgr, SECOND, import);
+            let code = if import {
+                RuntimeConfigPolicyFailureCode::PreflightRejected
             } else {
-                scripted(&mut mgr, SECOND, &[], &[Refuse])
+                RuntimeConfigPolicyFailureCode::SessionApplyRejected
             };
             let targets = two_members(cohort, import);
             let failure = Box::pin(mgr.apply_resolved_policy_snapshot_classified(targets, true))
@@ -728,10 +785,7 @@ async fn a_compensated_refusal_has_one_code_on_every_path() {
                 .unwrap_err();
             assert_eq!(
                 (failure.kind, failure.code),
-                (
-                    PolicySnapshotFailureKind::FullyCompensated,
-                    RuntimeConfigPolicyFailureCode::PreflightRejected
-                ),
+                (PolicySnapshotFailureKind::FullyCompensated, code),
                 "cohort={cohort} import={import}: {failure:?}"
             );
             rib_task.abort();
@@ -739,21 +793,17 @@ async fn a_compensated_refusal_has_one_code_on_every_path() {
     }
 }
 
-/// A cohort commits, then the one-peer remainder refuses first thing.
+/// A cohort commits, then the one-peer remainder fails its first step.
 #[tokio::test]
-async fn a_remainder_refusal_restores_the_committed_cohort() {
+async fn a_remainder_failure_restores_the_committed_cohort() {
     let third = IpAddr::V4(Ipv4Addr::new(10, 46, 0, 3));
     for import in [false, true] {
-        for restore in [Accept, Refuse] {
+        for restore in [Accept, Lose] {
             let shape = format!("import={import} restore={restore:?}");
             let (mut mgr, _rib, rib_task) = manager_with_rib();
             let first = scripted(&mut mgr, FIRST, &[], &[Accept, restore]);
             let second = scripted(&mut mgr, SECOND, &[], &[]);
-            let refusing = if import {
-                scripted(&mut mgr, third, &[Refuse], &[])
-            } else {
-                scripted(&mut mgr, third, &[], &[Refuse])
-            };
+            let failing = failing_member(&mut mgr, third, import);
             let mut targets = two_members(true, false);
             targets.push(policy(
                 third,
@@ -761,7 +811,11 @@ async fn a_remainder_refusal_restores_the_committed_cohort() {
                 Some(distinct_deny_policy_chain(2)),
             ));
             let (class, reply) = Box::pin(apply_snapshot(&mut mgr, targets)).await;
-            assert_eq!(refusing.lock().unwrap().len(), 1, "{shape}");
+            assert_eq!(
+                *failing.lock().unwrap(),
+                failing_member_updates(import),
+                "{shape}"
+            );
             assert_eq!(first.lock().unwrap().len(), 2, "{shape}: there and back");
             assert_eq!(second.lock().unwrap().len(), 2, "{shape}: there and back");
             let expected = if restore == Accept {
@@ -771,8 +825,8 @@ async fn a_remainder_refusal_restores_the_committed_cohort() {
             };
             assert_eq!(class, expected, "{shape}: {reply}");
             assert!(mgr.peers[&key(third)].policy_settled(None, None), "{shape}");
-            assert_eq!(export_unknown(&mgr, FIRST), restore == Refuse, "{shape}");
-            // Every restored member is back on its old policies; a refused
+            assert_eq!(export_unknown(&mgr, FIRST), restore == Lose, "{shape}");
+            // Every restored member is back on its old policies; a lost
             // restore leaves that member unsettled and no other.
             assert!(
                 mgr.peers[&key(SECOND)].policy_settled(None, None),
@@ -791,30 +845,20 @@ async fn a_remainder_refusal_restores_the_committed_cohort() {
 /// A refused change keeps every older debt on the peer, for either chain.
 #[tokio::test]
 async fn a_refusal_keeps_older_debts_for_either_chain() {
-    for import in [false, true] {
-        let (mut mgr, _rib, rib_task) = manager_with_rib();
-        let _ = if import {
-            scripted(&mut mgr, FIRST, &[Refuse], &[])
-        } else {
-            scripted(&mut mgr, FIRST, &[], &[Refuse])
-        };
-        let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
-        managed.pending_refresh = true;
-        managed.pending_export_apply = true;
-        let mut config = make_config(FIRST, 65002);
-        if import {
-            config.import_policy = Some(deny_policy_chain());
-        } else {
-            config.export_policy = Some(deny_policy_chain());
-        }
-        let outcome = mgr.hot_update_peer_owned(config).await;
-        assert!(
-            matches!(outcome, OwnedHotUpdatePeerOutcome::RejectedNoEffect(_)),
-            "import={import}: {outcome:?}"
-        );
-        let managed = &mgr.peers[&key(FIRST)];
-        assert!(managed.pending_refresh, "import={import}");
-        assert!(managed.pending_export_apply, "import={import}");
-        rib_task.abort();
-    }
+    let (mut mgr, _rib, rib_task) = manager_with_rib();
+    let _ = scripted(&mut mgr, FIRST, &[Refuse], &[]);
+    let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
+    managed.pending_refresh = true;
+    managed.pending_export_apply = true;
+    let mut config = make_config(FIRST, 65002);
+    config.import_policy = Some(deny_policy_chain());
+    let outcome = mgr.hot_update_peer_owned(config).await;
+    assert!(
+        matches!(outcome, OwnedHotUpdatePeerOutcome::RejectedNoEffect(_)),
+        "{outcome:?}"
+    );
+    let managed = &mgr.peers[&key(FIRST)];
+    assert!(managed.pending_refresh);
+    assert!(managed.pending_export_apply);
+    rib_task.abort();
 }

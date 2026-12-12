@@ -1767,7 +1767,7 @@ impl PeerSession {
         reason = "command dispatch centralizes all external peer-session control paths"
     )]
     pub(super) async fn handle_remaining_command(&mut self, cmd: PeerCommand) -> ControlFlow<()> {
-        if !self.rib_backlog.is_empty() {
+        if self.holds_for_rib() {
             // A conditional retirement that keeps the session changes
             // nothing, so it is answered below as usual.
             let state = self.fsm.state();
@@ -1784,12 +1784,21 @@ impl PeerSession {
             // Input held only for the fleet-wide ingest bound is ordinary
             // pacing while many peers send at once, not an overloaded RIB:
             // a reload's policy and runtime-config changes still apply. Any
-            // RIB message they produce queues behind the held input, and an
-            // export-policy change is acknowledged once the RIB admits it.
+            // RIB message they produce queues behind the held input.
+            //
+            // An export policy is never refused: it changes nothing about the
+            // held input, and its report waits behind that input. Of the
+            // rest, only a change can be refused. An import restore, or a
+            // runtime-config step that completes an edit whose policy step
+            // this session already took, has no prior state to leave in
+            // place. All apply and answer without waiting for room in the RIB.
             let fleet_paced = self.held_for_fleet_only();
             match cmd {
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. }
+                PeerCommand::UpdateImportPolicy {
+                    install: ImportPolicyInstall::Change,
+                    reply,
+                    ..
+                }
                 | PeerCommand::UpdateGracefulShutdown { reply, .. }
                     if !fleet_paced =>
                 {
@@ -1807,14 +1816,12 @@ impl PeerSession {
                     let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
                     return ControlFlow::Continue(());
                 }
-                PeerCommand::UpdateRuntimeConfig { reply, .. } if !fleet_paced => {
+                PeerCommand::UpdateRuntimeConfig {
+                    refusable: true,
+                    reply,
+                    ..
+                } if !fleet_paced => {
                     let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
-                    return ControlFlow::Continue(());
-                }
-                PeerCommand::ReplayOutbound { reply } => {
-                    let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
-                        "outbound replay requires pending RIB admission to finish".into(),
-                    )));
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
@@ -2082,6 +2089,14 @@ impl PeerSession {
                 let _ = reply.send(state);
                 ControlFlow::Continue(())
             }
+            // The replay waits for a RIB slot of its own and does not advance
+            // what is held, which may already have reserved the next one.
+            PeerCommand::ReplayOutbound { reply } if !self.rib_backlog.is_empty() => {
+                let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
+                    "outbound replay requires pending RIB admission to finish; retry".into(),
+                )));
+                ControlFlow::Continue(())
+            }
             PeerCommand::ReplayOutbound { reply } => {
                 self.start_outbound_replay(reply).await;
                 ControlFlow::Continue(())
@@ -2166,23 +2181,24 @@ impl PeerSession {
                 ControlFlow::Continue(())
             }
             PeerCommand::UpdateExportPolicy { policy, reply } => {
-                // The reply follows RIB admission of the accepting session's
-                // replay state; the peer manager still owns the outbound
-                // commit. A full mailbox holds the message like peer input,
-                // so the run loop keeps reading commands meanwhile. A RIB
-                // that is gone first restores the previous policy and fails.
+                // Answered at once, with or without room in the RIB: the
+                // peer manager owns the outbound commit, and its own command
+                // also records the policy for a session that has still to
+                // register. A RIB that is gone restores the previous policy
+                // and fails the update.
                 let previous = std::mem::replace(&mut self.export_policy, policy.map(|p| *p));
-                let _ = self.send_to_rib_ahead_of_held_routes(
-                    RibUpdate::SetPeerSessionExportPolicy {
-                        peer: self.rib_peer(),
-                        session_id: self.session_identity.id,
-                        export_policy: self.export_policy.clone(),
-                    },
-                    super::inbound::OnRibAdmission::ExportPolicy { previous, reply },
-                );
+                let reported = self.report_export_policy();
+                if reported.is_err() {
+                    self.export_policy = previous;
+                }
+                let _ = reply.send(reported.map_err(|()| {
+                    PeerCommandError::CommandFailed(
+                        "RIB channel closed while updating export policy".to_string(),
+                    )
+                }));
                 ControlFlow::Continue(())
             }
-            PeerCommand::UpdateRuntimeConfig { config, reply } => {
+            PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                 let crate::handle::PeerRuntimeConfigUpdate {
                     max_prefixes,
                     max_prefixes_ipv4,
@@ -2247,57 +2263,75 @@ impl PeerSession {
                 }
                 self.config.gr_stale_routes_time = gr_stale_routes_time;
                 self.config.gr_peer_restart_time_max = gr_peer_restart_time_max;
+                let previous_local_ipv6_nexthop = self.config.local_ipv6_nexthop;
+                let previous_remove_private_as = self.config.remove_private_as;
                 self.config.local_ipv6_nexthop = local_ipv6_nexthop;
                 self.config.remove_private_as = remove_private_as;
-                self.publish_export_profile();
                 // An eBGP session that withheld IPv6 unicast at establishment
                 // for lack of a next hop exports it as soon as one is
-                // configured, before the reply lets the peer manager's
-                // outbound refresh follow. The reverse change keeps the
-                // family; its routes are then refused one at a time.
+                // configured. Answered at once, with or without room in the
+                // RIB: the unlock waits in this session's ordered backlog and
+                // no peer-manager confirmation can overtake it. The reverse
+                // change keeps the family; its routes are then refused one at
+                // a time.
                 if let Some(neg) = self.negotiated.clone()
                     && self.ipv6_unicast_withheld
                     && !self.withholds_ipv6_unicast_export(&neg)
                 {
-                    // IPv4 under Extended Next Hop is already exporting: in
-                    // the body with the local IPv4 next hop, or on a scoped
-                    // session with the socket's link-local address. The new
-                    // IPv6 next hop changes that existing family too.
-                    let ipv4_next_hop_changes = neg
-                        .negotiated_families
-                        .contains(&(Afi::Ipv4, Safi::Unicast))
-                        && neg
-                            .extended_nexthop_families
-                            .get(&(Afi::Ipv4, Safi::Unicast))
-                            == Some(&Afi::Ipv6);
-                    self.ipv6_unicast_withheld = false;
-                    let family = (Afi::Ipv6, Safi::Unicast);
-                    info!(
-                        peer = %self.peer_label,
-                        family = "ipv6_unicast",
-                        "local_ipv6_nexthop now provides an IPv6 next hop: exporting IPv6 unicast"
-                    );
-                    // The reply follows RIB admission, so the peer manager's
-                    // refresh cannot overtake the unlock; a full mailbox
-                    // holds it while the run loop keeps reading commands.
-                    let ipv6_unlock_only = !ipv4_next_hop_changes;
-                    info!(peer = %self.peer_label, "hot-applied runtime config knobs");
-                    let _ = self.send_to_rib_ahead_of_held_routes(
-                        RibUpdate::PeerFamilySendable {
-                            peer: self.rib_peer(),
-                            session_id: self.session_identity.id,
-                            family,
-                            add_path_send_limit: neg
-                                .effective_add_path_send_limits
-                                .get(&family)
-                                .copied()
-                                .filter(|_| self.config.peer.add_path_send),
-                        },
-                        super::inbound::OnRibAdmission::Acknowledge(Box::new(move || {
+                    if self.rib_tx.is_closed() {
+                        self.config.local_ipv6_nexthop = previous_local_ipv6_nexthop;
+                        self.config.remove_private_as = previous_remove_private_as;
+                        let _ = reply.send(Err(PeerCommandError::CommandFailed(
+                            "RIB channel closed while unlocking IPv6 unicast".to_string(),
+                        )));
+                    } else {
+                        // Publish before queuing so an immediate admission sees
+                        // the new next hop on the RIB's first encode.
+                        self.publish_export_profile();
+                        // IPv4 under Extended Next Hop is already exporting: in
+                        // the body with the local IPv4 next hop, or on a scoped
+                        // session with the socket's link-local address. The new
+                        // IPv6 next hop changes that existing family too.
+                        let ipv4_next_hop_changes = neg
+                            .negotiated_families
+                            .contains(&(Afi::Ipv4, Safi::Unicast))
+                            && neg
+                                .extended_nexthop_families
+                                .get(&(Afi::Ipv4, Safi::Unicast))
+                                == Some(&Afi::Ipv6);
+                        let family = (Afi::Ipv6, Safi::Unicast);
+                        let queued =
+                            self.send_to_rib_ahead_of_held_routes(RibUpdate::PeerFamilySendable {
+                                peer: self.rib_peer(),
+                                session_id: self.session_identity.id,
+                                family,
+                                add_path_send_limit: neg
+                                    .effective_add_path_send_limits
+                                    .get(&family)
+                                    .copied()
+                                    .filter(|_| self.config.peer.add_path_send),
+                            });
+                        if queued.is_ok() {
+                            self.ipv6_unicast_withheld = false;
+                            info!(
+                                peer = %self.peer_label,
+                                family = "ipv6_unicast",
+                                "local_ipv6_nexthop now provides an IPv6 next hop: exporting IPv6 unicast"
+                            );
+                            let ipv6_unlock_only = !ipv4_next_hop_changes;
+                            info!(peer = %self.peer_label, "hot-applied runtime config knobs");
                             let _ = reply.send(Ok(ipv6_unlock_only));
-                        })),
-                    );
+                        } else {
+                            self.config.local_ipv6_nexthop = previous_local_ipv6_nexthop;
+                            self.config.remove_private_as = previous_remove_private_as;
+                            self.publish_export_profile();
+                            let _ = reply.send(Err(PeerCommandError::CommandFailed(
+                                "RIB channel closed while unlocking IPv6 unicast".to_string(),
+                            )));
+                        }
+                    }
                 } else {
+                    self.publish_export_profile();
                     info!(peer = %self.peer_label, "hot-applied runtime config knobs");
                     let _ = reply.send(Ok(false));
                 }

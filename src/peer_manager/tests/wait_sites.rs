@@ -131,19 +131,21 @@ enum Drive {
     ValidationRefresh,
     /// RFC 9324 local re-evaluation fan-out (`[rpki] local_revalidation`).
     LocalRevalidation,
-    DatasetRefresh,
     DatasetImportProof,
     DatasetGeneration {
         compensate: bool,
     },
     RetainedStaleCapacity,
+    /// An edit that changes an export policy checks the queue for room.
+    ExportRoomCheck,
     ExportReplacementCapacity,
     DatasetExportCapacity {
         failed_restore: bool,
     },
     MaxPrefixRestart,
     OutboundRefresh,
-    HotExportKnobs,
+    /// A group edit gives its second member a first IPv6 next hop.
+    Ipv6UnlockPacing,
     GracefulShutdown,
     OutboundReplay,
     /// Reload settlement publishes the configured-owner catalogue to the RIB.
@@ -285,8 +287,8 @@ fn is_outbound_refresh(update: &RibUpdate) -> bool {
     matches!(update, RibUpdate::RefreshPeerOutbound { .. })
 }
 
-fn is_outbound_confirm(update: &RibUpdate) -> bool {
-    matches!(update, RibUpdate::ConfirmPeerOutbound { .. })
+fn is_installed_export_chain(update: &RibUpdate) -> bool {
+    matches!(update, RibUpdate::QueryInstalledExportChain { .. })
 }
 
 fn is_prestage(update: &RibUpdate) -> bool {
@@ -742,17 +744,6 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::refresh_dataset_dependents",
-        awaits: "PeerCommand::QueryState of each dataset-dependent peer",
-        drive: Drive::DatasetRefresh,
-        rib: RibHold::None,
-        session: hold_first_state,
-        additional_entry: None,
-        window: HALF_QUERY,
-        contract: Contract::Served,
-        completion: Completion::Finished,
-    },
-    WaitSite {
         site: "policy.rs::reevaluate_dataset_exports",
         awaits: "RibUpdate::ReevaluatePeerExportPolicies reply",
         drive: Drive::DatasetGeneration { compensate: false },
@@ -778,17 +769,6 @@ const WAIT_SITES: &[WaitSite] = &[
                      otherwise show a disabled peer whose restart is already committed",
         },
         completion: Completion::PeerEnabled,
-    },
-    WaitSite {
-        site: "policy.rs::reevaluate_dataset_exports",
-        awaits: "legacy dataset ReevaluatePeerExportPolicies reply",
-        drive: Drive::DatasetRefresh,
-        rib: RibHold::Reply(is_reevaluate),
-        session: answer_all,
-        additional_entry: Some("legacy refresh_dataset_dependents export reevaluation"),
-        window: HELD_FOREVER,
-        contract: Contract::Served,
-        completion: Completion::Finished,
     },
     WaitSite {
         site: "policy.rs::apply_runtime_policies_for_peer_key",
@@ -859,6 +839,17 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
+        site: "policy.rs::require_rib_room",
+        awaits: "room in the RIB channel before an export edit's first effect",
+        drive: Drive::ExportRoomCheck,
+        rib: RibHold::Capacity,
+        session: answer_all,
+        additional_entry: None,
+        window: Duration::from_millis(200),
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
+    WaitSite {
         site: "policy.rs::replace_peer_export_policy_in_rib",
         awaits: "full RIB channel capacity before dispatch",
         drive: Drive::ExportReplacementCapacity,
@@ -896,17 +887,14 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "lifecycle.rs::refresh_peer_outbound_in_rib",
-        awaits: "RibUpdate::ConfirmPeerOutbound after the session acknowledged an IPv6 unlock",
-        drive: Drive::HotExportKnobs,
-        rib: RibHold::Reply(is_outbound_confirm),
+        site: "lifecycle.rs::pace_ipv6_unlock",
+        awaits: "the RIB's turn with the IPv6 table of the edit's last unlocked neighbor",
+        drive: Drive::Ipv6UnlockPacing,
+        rib: RibHold::Reply(is_installed_export_chain),
         session: answer_all,
-        additional_entry: Some("hot_update_peer_in_place"),
+        additional_entry: None,
         window: HELD_FOREVER,
-        contract: Contract::Fenced {
-            reason: "the session has candidate knobs while manager metadata retains prior \
-                     values until the RIB confirms the unlock; reads would mix the two",
-        },
+        contract: Contract::Served,
         completion: Completion::Finished,
     },
     WaitSite {
@@ -1155,6 +1143,9 @@ fn answer_rib(
     capture: Option<&ConditionalAdvertisementCapture>,
 ) {
     match update {
+        RibUpdate::QueryInstalledExportChain { reply, .. } => {
+            let _ = reply.send(None);
+        }
         RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
             let _ = reply.send(Ok(()));
         }
@@ -1195,7 +1186,6 @@ fn answer_rib(
         }
         RibUpdate::ReplacePeerExportPolicy { reply, .. }
         | RibUpdate::RefreshPeerOutbound { reply, .. }
-        | RibUpdate::ConfirmPeerOutbound { reply, .. }
         | RibUpdate::ReevaluatePeerExportPolicies { reply, .. } => {
             let _ = reply.send(Ok(()));
         }
@@ -1370,7 +1360,7 @@ fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: b
         | PeerCommand::SendRouteRefresh { reply, .. } => {
             let _ = reply.send(if fail { failed() } else { Ok(()) });
         }
-        PeerCommand::UpdateRuntimeConfig { config, reply } => {
+        PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
             // A newly configured IPv6 next hop unlocks the withheld family,
             // which the session itself re-emits.
             let _ = reply.send(if fail {
@@ -1623,14 +1613,14 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::CompensatingReplay
         | Drive::ValidationRefresh
         | Drive::LocalRevalidation
-        | Drive::DatasetRefresh
         | Drive::DatasetImportProof
         | Drive::DatasetGeneration { .. }
         | Drive::RetainedStaleCapacity
+        | Drive::ExportRoomCheck
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
-        | Drive::HotExportKnobs
+        | Drive::Ipv6UnlockPacing
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
         | Drive::MaxPrefixRestart
@@ -1751,11 +1741,6 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             assert!(manager.peers[&key(peers[0])].pending_refresh);
             Ok(())
         }
-        Drive::DatasetRefresh => {
-            manager
-                .refresh_dataset_dependents(&["customers".to_string()], &[])
-                .await
-        }
         Drive::DatasetGeneration { compensate } => {
             let dir = std::path::Path::new(&manager.current_config.policy.rpol_files[0])
                 .parent()
@@ -1789,6 +1774,12 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         }
         Drive::RetainedStaleCapacity => manager.query_peer_retained_stale(
             &key(peers[0]), None, OperatorReadAdmission::Served).await.map(drop).map_err(|e| e.to_string()),
+        Drive::ExportRoomCheck => {
+            manager.begin_import_retention_scope();
+            let room = manager.require_rib_room(OperatorReadAdmission::Served).await;
+            manager.end_import_retention_scope(false).await.unwrap();
+            room.map_err(|failure| failure.message)
+        }
         Drive::ExportReplacementCapacity => manager.replace_peer_export_policy_in_rib(
             manager.rib_peer_of(&key(peers[0])), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
         Drive::DatasetExportCapacity { failed_restore } => manager.reevaluate_dataset_exports(
@@ -1803,12 +1794,19 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .refresh_outbound(key(peers[0]))
             .await
             .map_err(|error| error.to_string()),
-        Drive::HotExportKnobs => {
+        Drive::Ipv6UnlockPacing => {
             let peer = key(peers[0]);
             let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
             config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+            let mut window = super::super::policy::CleanStateQueryWindow::default();
+            window.ipv6_unlocked = Some(PeerId::from_addr(peers[1]));
             manager
-                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change, &mut super::super::policy::CleanStateQueryWindow::default())
+                .hot_update_peer_in_place(
+                    config,
+                    rustbgpd_transport::ImportPolicyInstall::Change,
+                    false,
+                    &mut window,
+                )
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -2152,13 +2150,6 @@ async fn run(row: &WaitSite) {
             dependent.import_policy = Some(dataset_policy_chain());
             dependent.pending_refresh = true;
         }
-        Drive::DatasetRefresh => {
-            for peer in [first, second] {
-                let dependent = manager.peers.get_mut(&key(peer)).unwrap();
-                dependent.import_policy = Some(dataset_policy_chain());
-                dependent.export_policy = Some(dataset_policy_chain());
-            }
-        }
         Drive::MaxPrefixRestart => {
             let session_id = manager.peers[&key(first)].session_id();
             let latched = manager.peers.get_mut(&key(first)).unwrap();
@@ -2192,10 +2183,11 @@ async fn run(row: &WaitSite) {
         | Drive::CompensatingReplay
         | Drive::DatasetGeneration { .. }
         | Drive::RetainedStaleCapacity
+        | Drive::ExportRoomCheck
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
-        | Drive::HotExportKnobs
+        | Drive::Ipv6UnlockPacing
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
         | Drive::ConfiguredOwnerPublication
@@ -3365,84 +3357,6 @@ async fn honor_graceful_shutdown_fanout_serves_reads_between_acknowledged_peers(
 #[tokio::test(start_paused = true)]
 async fn honor_blackhole_fanout_serves_reads_between_acknowledged_peers() {
     serial_policy_walk_serves_reads(Drive::HonorBlackhole, false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn legacy_dataset_refresh_bounds_capacity_and_reports_every_export_failure() {
-    for full_channel in [true, false] {
-        let (mut manager, _) = rfc8212_status_manager();
-        let (rib_tx, rib_rx) = mpsc::channel(1);
-        let mut receiver = Some(rib_rx);
-        let peers = [
-            "10.39.2.1".parse::<IpAddr>().unwrap(),
-            "10.39.2.2".parse().unwrap(),
-        ];
-        if full_channel {
-            let (reply, _response) = oneshot::channel();
-            rib_tx
-                .try_send(RibUpdate::QueryPeerRetainedStale {
-                    peer: PeerId::from_addr(peers[0]),
-                    reply,
-                })
-                .unwrap();
-        }
-        manager.rib_tx = rib_tx;
-        for peer in peers {
-            let (handle, _) = spawn_session(peer, true, Gate::new(), answer_all, false);
-            insert_test_managed_peer(&mut manager, peer, handle, false);
-            manager.peers.get_mut(&key(peer)).unwrap().export_policy = Some(dataset_policy_chain());
-        }
-        let rib = (!full_channel).then(|| {
-            let mut receiver = receiver.take().unwrap();
-            tokio::spawn(async move {
-                let RibUpdate::ReevaluatePeerExportPolicies { peers, reply, .. } =
-                    receiver.recv().await.unwrap()
-                else {
-                    panic!("legacy refresh must use the shared dataset reevaluation command")
-                };
-                assert_eq!(peers.len(), 2);
-                reply
-                    .send(Err(rustbgpd_rib::RibCommandError::internal(
-                        "test: accepted reevaluation failed",
-                    )))
-                    .unwrap();
-            })
-        });
-        let started = tokio::time::Instant::now();
-        let failure = manager
-            .refresh_dataset_dependents(&["customers".into()], &[])
-            .await
-            .unwrap_err();
-        assert!(failure.contains("2 of 2"), "{failure}");
-        for peer in peers {
-            assert!(failure.contains(&format!("{peer} (export)")), "{failure}");
-        }
-        if full_channel {
-            assert_eq!(started.elapsed(), RIB_REPLY_TIMEOUT);
-            assert!(
-                failure.contains("capacity deadline before dispatch"),
-                "{failure}"
-            );
-            let receiver = receiver.as_mut().unwrap();
-            assert!(matches!(
-                receiver.try_recv(),
-                Ok(RibUpdate::QueryPeerRetainedStale { .. })
-            ));
-            assert!(matches!(
-                receiver.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ));
-        } else {
-            assert!(
-                failure.contains("accepted reevaluation failed"),
-                "{failure}"
-            );
-            rib.unwrap().await.unwrap();
-        }
-        for (_, managed) in manager.peers.drain() {
-            managed.into_parts().0.shutdown().await.unwrap().unwrap();
-        }
-    }
 }
 
 /// The session never answers a state query, so an admitted neighbor
