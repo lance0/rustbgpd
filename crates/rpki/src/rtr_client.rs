@@ -1881,6 +1881,32 @@ impl RtrClient {
                                 "RTR Router Key PDU received (ignored: no BGPsec validation)"
                             );
                         }
+                        // Payload PDUs require an open Cache Response (RFC 8210
+                        // §8.1/§8.2, 8210bis §8.1/§8.2). After an in-transaction
+                        // Cache Reset or serial-regression restart (`restarts > 0`),
+                        // `parse_buf` is intentionally not cleared (clearing it
+                        // mid-response would misalign the TCP stream), so stale
+                        // payload PDUs from the aborted response are dropped on
+                        // PDU boundaries until the replacement Cache Response
+                        // arrives. On a fresh transaction (`restarts == 0`), a
+                        // payload PDU before Cache Response is a protocol
+                        // violation: tear down the session and keep held data
+                        // rather than letting End of Data commit a partial table.
+                        RtrPdu::Ipv4Prefix { .. }
+                        | RtrPdu::Ipv6Prefix { .. }
+                        | RtrPdu::Aspa { .. } => {
+                            if restarts > 0 {
+                                debug!(
+                                    server = %self.config.server_addr,
+                                    ?pdu,
+                                    "stale RTR payload PDU after in-transaction restart (ignored)"
+                                );
+                            } else {
+                                return Err(RtrError::ProtocolViolation(
+                                    "payload PDU before Cache Response",
+                                ));
+                            }
+                        }
                         _ => {
                             debug!(
                                 server = %self.config.server_addr,
@@ -2070,8 +2096,7 @@ pub enum RtrError {
     /// that fits replaces it or the data expires.
     #[error("RPKI record limit: {0}")]
     RecordLimit(&'static str),
-    /// The cache repeatedly violated session identity within one
-    /// transaction.
+    /// The cache violated RTR framing or transaction sequence rules.
     #[error("RTR protocol violation: {0}")]
     ProtocolViolation(&'static str),
     /// Cache data expired without a fresh `EndOfData`.
@@ -6722,5 +6747,289 @@ mod tests {
         cache.abort();
         client_handle.abort();
         manager.abort();
+    }
+
+    /// A Prefix PDU arriving before `CacheResponse` is a protocol violation
+    /// (RFC 8210 §8.1/§8.2): the client tears down the session, publishes
+    /// nothing from the broken response, and keeps the previously held table.
+    #[tokio::test]
+    async fn payload_before_cache_response_tears_down_and_retains_held_table() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
+        let (table_tx, mut table_rx) = mpsc::channel(8);
+        let manager = tokio::spawn(crate::VrpManager::new(attachment, table_tx).run());
+        let client = zero_retry_client(addr, handle);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(203, 0, 113, 0),
+                    asn: 65001,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 100,
+                    refresh: 60,
+                    retry: 0,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+        let held = timeout(Duration::from_secs(2), table_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .table;
+        let p0 = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(203, 0, 113, 0),
+            24,
+        ));
+        assert_eq!(
+            held.validate(&p0, 65001),
+            rustbgpd_wire::RpkiValidation::Valid
+        );
+
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+        // Broken response: Prefix(P1) arrives before CacheResponse, followed
+        // by CacheResponse, Prefix(P2), EndOfData.
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(198, 51, 100, 0),
+                    asn: 65002,
+                },
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(192, 0, 2, 0),
+                    asn: 65003,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 101,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+
+        let (mut stream2, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("payload PDU before CacheResponse did not tear down the session")
+            .unwrap();
+        assert_eq!(
+            read_pdu(&mut stream2).await,
+            RtrPdu::SerialQuery {
+                session_id: 7,
+                serial: 100,
+            }
+        );
+        let published = table_rx.try_recv();
+        assert!(
+            published.is_err(),
+            "no table should be published from a response with a payload before CacheResponse: {published:?}"
+        );
+
+        // Confirm the previously held table (P0) is still live inside VrpManager
+        // and neither P1 nor P2 was applied: a clean incremental update adding
+        // P3 yields {P0, P3} only.
+        write_pdus(
+            &mut stream2,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(198, 18, 0, 0),
+                    asn: 65004,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 101,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+        let recovered = timeout(Duration::from_secs(2), table_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .table;
+        let p1 = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        let p2 = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(192, 0, 2, 0),
+            24,
+        ));
+        let p3 = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(198, 18, 0, 0),
+            24,
+        ));
+        assert_eq!(
+            recovered.validate(&p0, 65001),
+            rustbgpd_wire::RpkiValidation::Valid
+        );
+        assert_eq!(
+            recovered.validate(&p3, 65004),
+            rustbgpd_wire::RpkiValidation::Valid
+        );
+        assert_eq!(
+            recovered.validate(&p1, 65002),
+            rustbgpd_wire::RpkiValidation::NotFound
+        );
+        assert_eq!(
+            recovered.validate(&p2, 65003),
+            rustbgpd_wire::RpkiValidation::NotFound
+        );
+
+        client_handle.abort();
+        manager.abort();
+        let _ = client_handle.await;
+        let _ = manager.await;
+    }
+
+    /// An ASPA PDU arriving before `CacheResponse` is also a protocol
+    /// violation that tears down the session and retains the held table.
+    #[tokio::test]
+    async fn aspa_before_cache_response_tears_down_and_retains_held_table() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::Aspa {
+                    flags: 1,
+                    customer_asn: 65010,
+                    provider_asns: vec![65020],
+                },
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(1, 2),
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 101,
+                    refresh: 60,
+                    retry: 0,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+
+        let (mut stream2, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("ASPA PDU before CacheResponse did not tear down the session")
+            .unwrap();
+        assert_eq!(
+            read_pdu(&mut stream2).await,
+            RtrPdu::SerialQuery {
+                session_id: 7,
+                serial: 100,
+            }
+        );
+        let published = vrp_rx.try_recv();
+        assert!(published.is_err(), "published {published:?}");
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// Stale payload PDUs already buffered behind a mid-response `CacheReset`
+    /// are dropped on PDU boundaries (without clearing `parse_buf`) until the
+    /// replacement `CacheResponse` arrives, so the in-session resync completes.
+    #[tokio::test]
+    async fn stale_payload_after_mid_response_cache_reset_is_dropped_and_resyncs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+
+        // Mid-response CacheReset with a trailing stale Prefix PDU packed
+        // into the same TCP write so it sits behind CacheReset in parse_buf.
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                host_prefix(1, 10),
+                RtrPdu::CacheReset,
+                host_prefix(1, 11),
+            ],
+        )
+        .await;
+
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 8 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(192, 0, 2, 0),
+                    asn: 65099,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 8,
+                    serial: 200,
+                    refresh: 60,
+                    retry: 0,
+                    expire: 3600,
+                },
+            ],
+        )
+        .await;
+
+        let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            update,
+            VrpUpdate::FullTable {
+                server: addr,
+                entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 65099)],
+                aspa_records: vec![],
+            }
+        );
+
+        client_handle.abort();
+        let _ = client_handle.await;
     }
 }
