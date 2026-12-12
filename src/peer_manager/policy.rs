@@ -2505,7 +2505,11 @@ impl PeerManager {
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        // A restored peer still owes the refresh its session never accepted.
+        // The caller fails the walk with that cause
+        // (`PolicySnapshotContext::fail_unrefreshed_restores`).
         let convergence_debt = require_clean_convergence
+            && context.unrefreshed_restores.is_empty()
             && captured.iter().any(|captured| {
                 let peer_key =
                     PeerKey::new(captured.policy.address, captured.policy.interface.clone());
