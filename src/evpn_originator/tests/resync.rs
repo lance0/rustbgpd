@@ -774,6 +774,14 @@ async fn live_ip_and_aged_events_overtake_comparison_ip_diffs() {
     })
     .await;
     r.live(aged(2)).await;
+    // - mac(1) gets ip3 again, while the comparison saw it gone.
+    let ip3 = ipa("192.0.2.3");
+    r.live(LocalMacObservation::IpAdded {
+        vni,
+        mac: mac(1),
+        ip: ip3,
+    })
+    .await;
 
     query
         .reply
@@ -788,14 +796,23 @@ async fn live_ip_and_aged_events_overtake_comparison_ip_diffs() {
                 mac: mac(2),
                 ip: ip2,
             },
+            LocalMacObservation::IpRemoved {
+                vni,
+                mac: Some(mac(1)),
+                ip: ip3,
+            },
         ]))
         .unwrap();
     settle().await;
+    let expected = macip_key_with(100, 1, Some("192.0.2.3"));
     assert_eq!(
         r.h.advertised(),
-        vec![key(1)],
-        "live IP removal and MAC age must beat stale comparison IP diffs"
+        vec![expected.clone()],
+        "live IP and MAC events must beat stale comparison IP diffs"
     );
+    // The old ip2 must not wait for mac(2) either.
+    r.live(learned(2, 22)).await;
+    assert_eq!(r.h.advertised(), vec![expected, key(2)]);
     r.h.originator.shutdown().await;
 }
 
@@ -981,4 +998,104 @@ async fn queued_ip_rebind_cancels_superseded_queued_activation() {
         "aged MAC 3 must not advertise the IP"
     );
     r.h.originator.shutdown().await;
+}
+
+/// The kernel's event for a failed neighbor names no MAC. It must also cancel
+/// an IP that still waits for the RIB snapshot and so has no owner yet.
+#[tokio::test(start_paused = true)]
+async fn failed_without_mac_cancels_a_waiting_ip() {
+    let mut r = ManualReader::spawn_with_events(&instance_table(100), false);
+    let (vni, ip) = (vni(100), ipa("192.0.2.20"));
+    r.start_with(&[(1, 22)]).await;
+    // The snapshot is too old now.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for event in [
+        LocalMacObservation::IpAdded {
+            vni,
+            mac: mac(1),
+            ip,
+        },
+        LocalMacObservation::IpRemoved { vni, mac: None, ip },
+    ] {
+        r.live.send(event).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(r.h.advertised(), vec![key(1)]);
+    r.h.originator.shutdown().await;
+}
+
+/// The owner of each IP in the live and waiting caches.
+fn cached_ip_owners(state: &OriginatorState) -> BTreeMap<(EvpnInstanceId, IpAddr), MacAddress> {
+    let live = state
+        .live_mac_ip
+        .iter()
+        .flat_map(|(&vni, macs)| macs.iter().map(move |(&mac, ips)| (vni, mac, ips)));
+    let waiting = state
+        .pending_ip_bindings
+        .iter()
+        .map(|(&(vni, mac), ips)| (vni, mac, ips));
+    let mut owners = BTreeMap::new();
+    for (vni, mac, ips) in live.chain(waiting) {
+        for &ip in ips {
+            let other = owners.insert((vni, ip), mac);
+            assert!(other.is_none_or(|other| other == mac), "{ip} has two MACs");
+        }
+    }
+    owners
+}
+
+/// Whatever events come, also on a drained segment, the index of IP owners
+/// matches the caches.
+#[tokio::test]
+async fn ip_owner_index_matches_the_caches() {
+    let instances = instance_table_many(&[100, 200]);
+    let to_esi = drain_test_vni_to_esi();
+    let none = BTreeSet::new();
+    let drained = BTreeSet::from([drain_test_esi()]);
+    let metrics = BgpMetrics::new();
+    for seed in 1..=300u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) % n
+        };
+        let (rib_tx, mut rib_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                if let RibUpdate::InjectEvpn { reply, .. } | RibUpdate::WithdrawEvpn { reply, .. } =
+                    update
+                {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        });
+        let mut state = originator_state(&instances);
+        state.remote_snapshot_ready = true;
+        let counts = OriginatedLocalMacCounts::default();
+        for _ in 0..200 {
+            let vni = vni(if next(4) == 0 { 200 } else { 100 });
+            let mac = mac(u8::try_from(next(4)).unwrap() + 1);
+            let ip = ipa(&format!("192.0.2.{}", next(20) + 1));
+            let ifindex = 22;
+            let event = match next(12) {
+                0 | 1 => LocalMacObservation::Learned { vni, mac, ifindex },
+                2 => LocalMacObservation::Aged { vni, mac },
+                3 => LocalMacObservation::ObservedOnVxlanPort { vni, mac },
+                4..=6 => {
+                    let mac = (next(3) == 0).then_some(mac);
+                    LocalMacObservation::IpRemoved { vni, mac, ip }
+                }
+                _ => LocalMacObservation::IpAdded { vni, mac, ip },
+            };
+            let esis = if next(5) == 0 { &drained } else { &none };
+            handle_observation(
+                &event, &mut state, &instances, &rib_tx, &metrics, &counts, &to_esi, esis,
+            )
+            .await;
+            let want = cached_ip_owners(&state);
+            assert_eq!(state.ip_owners, want, "seed {seed}, after {event:?}");
+        }
+    }
 }

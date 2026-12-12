@@ -107,10 +107,9 @@ pub(super) async fn serve(
     link_cache: SharedLinkCache,
     mut queries: mpsc::Receiver<LocalHostQuery>,
     resync_needed: Arc<Notify>,
-    vlans: HostVlans,
+    places: SharedHostPlaces,
 ) {
     let mut resume = None;
-    let mut ip_ifindices = BTreeMap::new();
     let mut warned_no_ip_lookup = false;
     while let Some(query) = queries.recv().await {
         if query.reply.is_closed() {
@@ -122,8 +121,7 @@ pub(super) async fn serve(
             &cache,
             &query,
             &mut resume,
-            &vlans,
-            &mut ip_ifindices,
+            &places,
             &mut warned_no_ip_lookup,
         )
         .await;
@@ -144,22 +142,32 @@ pub(super) async fn serve(
     }
 }
 
-/// VLANs whose keys have held a host row, per VNI, in an event or a dump.
-/// A static row outlives its VLAN on the port, so the port's VLANs alone do
-/// not name every key, and a dump can leave the row out.
-pub(super) type HostVlans = Arc<std::sync::Mutex<BTreeMap<EvpnInstanceId, BTreeSet<u16>>>>;
-
-pub(super) fn remember_vlan(vlans: &HostVlans, vni: EvpnInstanceId, row: &NeighbourMessage) {
-    if let Some(vlan) = notify::extract_vlan(row) {
-        let mut vlans = vlans.lock().unwrap_or_else(PoisonError::into_inner);
-        vlans.entry(vni).or_default().insert(vlan);
-    }
+/// Where an event or a dump has shown host rows, per VNI.
+#[derive(Debug, Default)]
+pub(super) struct HostPlaces {
+    /// A static row outlives its VLAN on the port, so the port's VLANs alone
+    /// do not name every key, and a dump can leave the row out.
+    vlans: BTreeMap<EvpnInstanceId, BTreeSet<u16>>,
+    /// Device of the last IP row. An interrupted link dump can leave a live
+    /// VLAN interface out, so only the kernel's answer for this device proves
+    /// that it or an entry is gone.
+    ip_devices: BTreeMap<EvpnInstanceId, u32>,
 }
 
-/// Last known IP-neighbour device ifindex per VNI so lookups can still
-/// prove an entry gone (including via `ENODEV`) after a VLAN upper leaves
-/// the link inventory.
-type HostIpIfindices = BTreeMap<EvpnInstanceId, u32>;
+pub(super) type SharedHostPlaces = Arc<std::sync::Mutex<HostPlaces>>;
+
+pub(super) fn remember_place(
+    places: &SharedHostPlaces,
+    vni: EvpnInstanceId,
+    row: &NeighbourMessage,
+) {
+    let mut places = places.lock().unwrap_or_else(PoisonError::into_inner);
+    if row.header.family != AddressFamily::Bridge {
+        places.ip_devices.insert(vni, row.header.ifindex);
+    } else if let Some(vlan) = notify::extract_vlan(row) {
+        places.vlans.entry(vni).or_default().insert(vlan);
+    }
+}
 
 /// Compare once. `resume` is the host or IP to look up first; it is set when
 /// the time ran out before every entry was checked.
@@ -176,8 +184,7 @@ async fn read(
     cache: &LinkCache,
     query: &LocalHostQuery,
     resume: &mut Option<ResumeCursor>,
-    vlans: &HostVlans,
-    ip_ifindices: &mut HostIpIfindices,
+    places: &SharedHostPlaces,
     warned_no_ip_lookup: &mut bool,
 ) -> LocalHostChanges {
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -186,7 +193,7 @@ async fn read(
         .dump(|row| match notify::host_row(row, cache) {
             HostRow::Live { vni, mac, ifindex } if query.instances.get(vni).is_some() => {
                 hosts.live((vni, mac), ifindex, notify::forwards_by(row, cache));
-                remember_vlan(vlans, vni, row);
+                remember_place(places, vni, row);
             }
             _ => {}
         })
@@ -197,11 +204,11 @@ async fn read(
             .dump_ips(family, deadline, |row| match notify::ip_row(row, cache) {
                 IpRow::Live { vni, mac, ip } if query.instances.get(vni).is_some() => {
                     ips.live(vni, mac, ip);
-                    ip_ifindices.insert(vni, row.header.ifindex);
+                    remember_place(places, vni, row);
                 }
                 IpRow::Revalidating { vni, mac, ip } if query.instances.get(vni).is_some() => {
                     ips.revalidating(vni, mac, ip);
-                    ip_ifindices.insert(vni, row.header.ifindex);
+                    remember_place(places, vni, row);
                 }
                 _ => {}
             })
@@ -230,8 +237,8 @@ async fn read(
         };
         if let Entry::Vacant(slot) = keys.entry(vni) {
             let seen = {
-                let vlans = vlans.lock().unwrap_or_else(PoisonError::into_inner);
-                vlans.get(&vni).cloned().unwrap_or_default()
+                let places = places.lock().unwrap_or_else(PoisonError::into_inner);
+                places.vlans.get(&vni).cloned().unwrap_or_default()
             };
             slot.insert(host_keys(source, cache, instance, &seen).await?);
         }
@@ -323,7 +330,11 @@ async fn read(
                 continue;
             };
             if let Entry::Vacant(slot) = ip_devices.entry(vni) {
-                slot.insert(ip_device(source, cache, instance, ip_ifindices).await?);
+                let last = {
+                    let places = places.lock().unwrap_or_else(PoisonError::into_inner);
+                    places.ip_devices.get(&vni).copied()
+                };
+                slot.insert(ip_device(source, cache, instance, last).await?);
             }
             let ifindex = match ip_devices[&vni] {
                 IpDevice::Unknown => continue,
@@ -390,15 +401,18 @@ enum ResumeCursor {
 #[derive(Debug, Clone, Copy)]
 enum IpDevice {
     Unknown,
+    /// The VNI has no device any more.
     Deleted,
     Present(u32),
 }
 
+/// Device that holds the IP entries of `instance`. `last` is the one where
+/// they were seen last.
 async fn ip_device(
     source: &mut impl HostSource,
     cache: &LinkCache,
     instance: &EvpnInstance,
-    last_ifindices: &mut HostIpIfindices,
+    last: Option<u32>,
 ) -> Result<IpDevice, DataplaneError> {
     if let Some((bridge_name, cached_ifindex)) = cache.ip_neighbour_device(instance) {
         if let Some(name) = bridge_name {
@@ -412,31 +426,19 @@ async fn ip_device(
                 Some(_) => {}
             }
         }
-        last_ifindices.insert(instance.id, cached_ifindex);
         return Ok(IpDevice::Present(cached_ifindex));
     }
-    // The interface left the current link inventory (for example a removed
-    // VLAN upper). Probe its last remembered ifindex so ENODEV or ENOENT
-    // proves the held IPs gone instead of keeping them indefinitely.
-    if let Some(&ifindex) = last_ifindices.get(&instance.id) {
-        return Ok(IpDevice::Present(ifindex));
-    }
-    // On the first read after a VLAN upper disappears (no remembered ifindex
-    // yet), a clean link inventory whose configured bridge has no VLAN upper
-    // entry for this VLAN (neither present nor duplicate) proves no attributed
-    // IP neighbours can exist for the instance.
-    if let Some(vlan) = instance.bridge_vlan
-        && cache.vlan_inventory_error.is_none()
-        && let Some(bridge) = instance
-            .bridge
-            .as_deref()
-            .and_then(|name| cache.bridges.get(name))
-            .filter(|bridge| bridge.vlan_filtering)
-        && !cache
-            .vlan_upper_links
-            .contains_key(&(bridge.ifindex, vlan.as_u16()))
-    {
-        return Ok(IpDevice::Deleted);
+    // The inventory has no device for this VNI. That proves nothing, so ask
+    // the kernel about the last one, unless it belongs to another VNI now.
+    if let Some(ifindex) = last {
+        let moved = cache
+            .ip_neighbour_vni(ifindex)
+            .is_some_and(|vni| vni != instance.id.as_u32());
+        return Ok(if moved {
+            IpDevice::Deleted
+        } else {
+            IpDevice::Present(ifindex)
+        });
     }
     if let Some(name) = instance.bridge.as_deref()
         && source.bridge_ifindex(name).await?.is_none()
@@ -1283,16 +1285,15 @@ mod tests {
         }
     }
 
-    /// A host can be known from an event only, under a VLAN that its port
-    /// lost before the first dump, and that dump can leave its row out.
-    #[tokio::test]
-    async fn host_known_from_an_event_under_a_removed_vlan_is_kept() {
-        let host = with_vlan(row(PORT, 1), 5);
-        let shared = Arc::new(Mutex::new(Arc::new(cache())));
-        let vlans = HostVlans::default();
+    /// Handle one live event, and return what it left behind.
+    async fn after_event(
+        shared: &SharedLinkCache,
+        row: NeighbourMessage,
+    ) -> (SharedHostPlaces, LocalMacObservation) {
+        let places = SharedHostPlaces::default();
         let (events, rx) = futures::channel::mpsc::unbounded();
         let event = netlink_packet_core::NetlinkMessage::from(
-            netlink_packet_route::RouteNetlinkMessage::NewNeighbour(host.clone()),
+            netlink_packet_route::RouteNetlinkMessage::NewNeighbour(row),
         );
         events
             .unbounded_send((event, netlink_sys::SocketAddr::new(0, 0)))
@@ -1301,21 +1302,32 @@ mod tests {
         let (tx, mut observations) = mpsc::channel(1);
         super::super::notify_loop(
             rx,
-            Arc::clone(&shared),
+            Arc::clone(shared),
             tx,
             mpsc::channel(1).0,
             Arc::new(|_| {}),
             Arc::default(),
-            Arc::clone(&vlans),
+            Arc::clone(&places),
         )
         .await;
-        assert_eq!(observations.recv().await, Some(learned(1, PORT)));
+        let observation = observations.recv().await.expect("an observation");
+        (places, observation)
+    }
+
+    /// A host can be known from an event only, under a VLAN that its port
+    /// lost before the first dump, and that dump can leave its row out.
+    #[tokio::test]
+    async fn host_known_from_an_event_under_a_removed_vlan_is_kept() {
+        let host = with_vlan(row(PORT, 1), 5);
+        let shared = Arc::new(Mutex::new(Arc::new(cache())));
+        let (places, observation) = after_event(&shared, host.clone()).await;
+        assert_eq!(observation, learned(1, PORT));
 
         let mut kernel = FakeKernel::new(vec![host]);
         kernel.omitted = vec![(mac(1), PORT)];
         let needed = Arc::new(Notify::new());
         let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
-        tokio::spawn(serve(kernel, shared, queries, needed, vlans));
+        tokio::spawn(serve(kernel, shared, queries, needed, places));
         let held = LocalHosts::from([(vni(), BTreeMap::from([(mac(1), PORT)]))]);
         let changes = request(&reader, instances(), &held).await.unwrap();
         assert_eq!(changes, Vec::new());
@@ -1929,26 +1941,11 @@ mod tests {
         (aware, Arc::new(table))
     }
 
-    /// Removing a VLAN upper ends its held IPs both on a first read (clean
-    /// inventory shows no upper for that VLAN) and across reads (remembered
-    /// ifindex returns `ENODEV`), while duplicate uppers still fail closed.
+    /// Removing a VLAN upper ends its held IPs (the remembered ifindex returns
+    /// `ENODEV`), while duplicate uppers still fail closed.
     #[tokio::test]
     async fn removed_vlan_upper_ends_its_held_ips_and_duplicate_upper_fails_closed() {
-        // Case 1: upper already absent from the inventory on the first read.
-        let (aware, table) = vlan_aware_cache_and_table(false);
-        let kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
-        let changes = compare_with_ips_in(
-            Arc::new(Mutex::new(Arc::new(aware))),
-            Arc::clone(&table),
-            kernel,
-            &[(1, PORT)],
-            &[(1, v4(1))],
-        )
-        .await
-        .unwrap();
-        assert_eq!(changes, vec![ip_removed(1, v4(1))]);
-
-        // Case 2: read 1 sees the upper (remembering its ifindex); read 2 sees
+        // Case 1: read 1 sees the upper (remembering its ifindex); read 2 sees
         // the upper gone from the inventory and the kernel answers ENODEV.
         let (aware_with_upper, table) = vlan_aware_cache_and_table(true);
         let (aware_without_upper, _) = vlan_aware_cache_and_table(false);
@@ -1985,7 +1982,7 @@ mod tests {
         assert_eq!(ip_lookups.load(Ordering::Relaxed), 1);
         assert_eq!(changes, vec![ip_removed(1, v4(1))]);
 
-        // Case 3: duplicate VLAN uppers (ambiguous) must keep held IPs.
+        // Case 2: duplicate VLAN uppers (ambiguous) must keep held IPs.
         let (mut dup_aware, table) = vlan_aware_cache_and_table(false);
         dup_aware.vlan_upper_links.insert((BRIDGE, 10), None);
         let kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
@@ -1999,6 +1996,71 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(changes, Vec::new());
+    }
+
+    /// An interrupted link dump can leave a live VLAN interface out. The IP is
+    /// known from an event only, so no read has seen its device before.
+    #[tokio::test]
+    async fn vlan_upper_missing_from_the_inventory_is_asked_for_its_ips() {
+        let ip = ip_live(VLAN_UPPER, v4(1), 1);
+        for (rows, error, changes) in [
+            (vec![ip.clone()], None, vec![]),
+            (vec![], None, vec![ip_removed(1, v4(1))]),
+            (vec![], Some(libc::ENODEV), vec![ip_removed(1, v4(1))]),
+        ] {
+            let (listed, table) = vlan_aware_cache_and_table(true);
+            let shared = Arc::new(Mutex::new(Arc::new(listed)));
+            let (places, observation) = after_event(&shared, ip.clone()).await;
+            assert_eq!(observation, ip_added(1, v4(1)));
+            *shared.lock().await = Arc::new(vlan_aware_cache_and_table(false).0);
+
+            let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
+            kernel.ip_rows = rows;
+            kernel.ip_lookup_error = error;
+            let needed = Arc::new(Notify::new());
+            let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+            tokio::spawn(serve(kernel, shared, queries, needed, places));
+            let macs = LocalHosts::from([(vni(), BTreeMap::from([(mac(1), PORT)]))]);
+            let ips = BTreeMap::from([(mac(1), BTreeSet::from([v4(1)]))]);
+            let ips = LocalHostIps::from([(vni(), ips)]);
+            let found = request_with_ips(&reader, table, &macs, &ips).await;
+            assert_eq!(found.unwrap(), changes, "{error:?}");
+        }
+    }
+
+    /// A reload gives VLAN 10 to VNI 200, and VNI 100 has no VLAN interface
+    /// now. Entries on the old one belong to VNI 200, whichever MAC they name.
+    #[tokio::test]
+    async fn ips_on_a_device_of_another_vni_end() {
+        for host in [1, 2] {
+            let (first, _) = vlan_aware_cache_and_table(true);
+            let shared = Arc::new(Mutex::new(Arc::new(first)));
+            let (places, _) = after_event(&shared, ip_live(VLAN_UPPER, v4(1), 1)).await;
+            let (mut second, _) = vlan_aware_cache_and_table(true);
+            second.bridge_port_vlan_to_vni = HashMap::from([((PORT, 10), 200), ((PORT, 20), 100)]);
+            second.ip_neighbour_vlan_upper_to_vni = HashMap::from([(VLAN_UPPER, 200)]);
+            *shared.lock().await = Arc::new(second);
+            let mut table = EvpnInstanceTable::new();
+            for (vni, vlan) in [(100, 20), (200, 10)] {
+                let vlan = BridgeVlan::new(vlan).unwrap();
+                table
+                    .insert(instance(vni).with_bridge_vlan(Some(vlan)))
+                    .unwrap();
+            }
+
+            let hosts = [1, 2].map(|last| with_vlan(row(PORT, last), 20));
+            let mut kernel = FakeKernel::new(hosts.to_vec());
+            kernel.ip_rows = vec![ip_live(VLAN_UPPER, v4(1), host)];
+            let needed = Arc::new(Notify::new());
+            let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+            tokio::spawn(serve(kernel, shared, queries, needed, places));
+            let macs = BTreeMap::from([(mac(1), PORT), (mac(2), PORT)]);
+            let macs = LocalHosts::from([(vni(), macs)]);
+            let ips = BTreeMap::from([(mac(1), BTreeSet::from([v4(1)]))]);
+            let ips = LocalHostIps::from([(vni(), ips)]);
+            let found = request_with_ips(&reader, Arc::new(table), &macs, &ips).await;
+            assert_eq!(found.unwrap(), vec![ip_removed(1, v4(1))], "{host}");
+        }
     }
 
     /// While the link inventory still lists a removed VLAN upper, the kernel

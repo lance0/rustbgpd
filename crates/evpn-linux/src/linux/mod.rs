@@ -318,7 +318,7 @@ impl LinuxDataplane {
         let cache_for_notify = Arc::clone(&link_cache);
         let on_observation_drop: ObservationDropHook = Arc::new(on_observation_drop);
         let resync_needed = Arc::new(Notify::new());
-        let host_vlans = local_hosts::HostVlans::default();
+        let host_places = local_hosts::SharedHostPlaces::default();
         tokio::spawn(notify_loop(
             messages,
             cache_for_notify,
@@ -326,7 +326,7 @@ impl LinuxDataplane {
             kernel_event_tx,
             on_observation_drop,
             Arc::clone(&resync_needed),
-            Arc::clone(&host_vlans),
+            Arc::clone(&host_places),
         ));
         let (local_host_reader, queries) = LocalHostReader::channel(Arc::clone(&resync_needed));
         tokio::spawn(local_hosts::serve(
@@ -334,7 +334,7 @@ impl LinuxDataplane {
             Arc::clone(&link_cache),
             queries,
             Arc::clone(&resync_needed),
-            host_vlans,
+            host_places,
         ));
 
         // ADR-0059 slice 3b: open the dedicated NETLINK_ROUTE socket
@@ -405,7 +405,7 @@ async fn notify_loop(
     kernel_event_tx: mpsc::Sender<KernelEvent>,
     on_observation_drop: ObservationDropHook,
     resync_needed: Arc<Notify>,
-    host_vlans: local_hosts::HostVlans,
+    host_places: local_hosts::SharedHostPlaces,
 ) {
     // A lost observation leaves the originator's host list wrong until it
     // is compared with the kernel again.
@@ -433,8 +433,10 @@ async fn notify_loop(
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::New, &neigh, &cache)
                 {
-                    if let LocalMacObservation::Learned { vni, .. } = obs {
-                        local_hosts::remember_vlan(&host_vlans, vni, &neigh);
+                    if let LocalMacObservation::Learned { vni, .. }
+                    | LocalMacObservation::IpAdded { vni, .. } = obs
+                    {
+                        local_hosts::remember_place(&host_places, vni, &neigh);
                     }
                     forward_observation_or_record_drop(&local_mac_tx, obs, &on_observation_drop);
                 }
