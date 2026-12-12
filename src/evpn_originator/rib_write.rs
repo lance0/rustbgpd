@@ -214,7 +214,12 @@ async fn attempt_action(
                 RibAckOutcome::Acked => {
                     pending.confirm(*key, generation);
                     metrics.record_evpn_local_origination(ACTION_INJECT);
-                    originated_local_mac_counts.record_inject(inst.id, *mac, *key);
+                    originated_local_mac_counts.record_inject(
+                        inst.id,
+                        *mac,
+                        rustbgpd_rib::LocalEvpnOrigin::Native,
+                        *key,
+                    );
                     debug!(?key, ?mobility_seq, "originated Type 2");
                 }
                 RibAckOutcome::Rejected(e) => {
@@ -241,7 +246,12 @@ async fn attempt_action(
                 RibAckOutcome::Acked => {
                     pending.confirm(*key, generation);
                     metrics.record_evpn_local_origination(ACTION_WITHDRAW);
-                    originated_local_mac_counts.record_withdraw(vni, *mac, *key);
+                    originated_local_mac_counts.record_withdraw(
+                        vni,
+                        *mac,
+                        rustbgpd_rib::LocalEvpnOrigin::Native,
+                        *key,
+                    );
                     debug!(?key, "withdrew Type 2");
                 }
                 // NotFound means the route is already absent — e.g.
@@ -252,7 +262,12 @@ async fn attempt_action(
                 RibAckOutcome::Rejected(e) if not_found => {
                     pending.confirm(*key, generation);
                     metrics.record_evpn_local_origination_error(ACTION_WITHDRAW);
-                    originated_local_mac_counts.record_withdraw(vni, *mac, *key);
+                    originated_local_mac_counts.record_withdraw(
+                        vni,
+                        *mac,
+                        rustbgpd_rib::LocalEvpnOrigin::Native,
+                        *key,
+                    );
                     debug!(?key, error = %e, "RIB withdraw target absent — treating as complete");
                 }
                 RibAckOutcome::Rejected(e) => {

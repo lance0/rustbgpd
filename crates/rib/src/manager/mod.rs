@@ -725,6 +725,25 @@ impl DirtyEpisode {
     }
 }
 
+/// Who owns one local EVPN route. The last daemon role to advertise owns the
+/// key, and the API cannot replace or delete its route.
+struct LocalEvpnOwner {
+    origin: crate::update::LocalEvpnOrigin,
+    /// The other daemon role and its route, if it advertised this key earlier
+    /// and has not withdrawn it. The owner's withdraw restores it. API routes
+    /// are never saved. Boxed because it is rare.
+    displaced: Option<Box<(crate::update::LocalEvpnOrigin, crate::route::EvpnRibRoute)>>,
+}
+
+impl LocalEvpnOwner {
+    const fn sole(origin: crate::update::LocalEvpnOrigin) -> Self {
+        Self {
+            origin,
+            displaced: None,
+        }
+    }
+}
+
 /// Central RIB manager that owns all Adj-RIB-In, Loc-RIB, and Adj-RIB-Out state.
 ///
 /// Runs as a single tokio task, receiving updates via an mpsc channel.
@@ -1447,9 +1466,10 @@ pub struct RibManager {
     /// Owner label values already used on the lease-expiry counter; at most
     /// [`crate::injection_lease::MAX_LIVE_OWNERS`], then `_other`.
     lease_metric_owners: HashSet<Arc<str>>,
-    /// Local EVPN keys in `ribs[LOCAL_PEER]` that were injected through
-    /// `InjectionService::AddEvpnRoute` rather than a native daemon originator.
-    api_owned_evpn: HashSet<rustbgpd_wire::EvpnRouteKey>,
+    /// Ownership of local EVPN routes in `ribs[LOCAL_PEER]`. A local route
+    /// without an entry is `Native` with nothing displaced, so ordinary
+    /// local MACs cost nothing here.
+    local_evpn_owners: HashMap<rustbgpd_wire::EvpnRouteKey, LocalEvpnOwner>,
     /// Test-only fail-stop probe. Captured once at construction so a live
     /// process cannot change supervision behavior by mutating its environment.
     test_panic_on_peer_up: Option<()>,
@@ -3675,7 +3695,7 @@ impl RibManager {
             lease_metric_owners: HashSet::new(),
             injected_owners: HashMap::new(),
             owner_keys: HashMap::new(),
-            api_owned_evpn: HashSet::new(),
+            local_evpn_owners: HashMap::new(),
             test_panic_on_peer_up: test_panic_on_peer_up.then_some(()),
         }
     }
