@@ -883,7 +883,11 @@ async fn replacement_aborted_while_it_waits_leaves_nothing_staged() {
             rib.retained_stale(peer).await,
         ),
         (
-            s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec(),
+            {
+                let mut tail = s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec();
+                tail.push(("PeerDown", 2));
+                tail
+            },
             rustbgpd_rib::update::ImportRollbackTeardown::RowsRemain {
                 peer,
                 requested_session_id: 1,
@@ -1141,9 +1145,10 @@ async fn pending_hand_off_ends_when_the_rib_is_gone() {
 
 /// The session established while the RIB mailbox was full, so its `PeerUp`
 /// was never admitted, and a successor registered before the task was
-/// aborted. Nothing of the unseen epoch is delivered, neither the context
-/// staged ahead of the `PeerUp` nor the epoch's end: a late `PeerUp` would
-/// replace the successor's registration and reset the route it installed.
+/// aborted. The held `PeerUp` and the context staged ahead of it are dropped
+/// (a late `PeerUp` would replace the successor's registration and reset the
+/// route it installed); the unseen epoch still sends a late session end so
+/// the context already admitted for it is discarded.
 /// Mutation-red: delivering the whole backlog replaces the successor's
 /// registration, and the `PeerDown` behind it then fails over.
 #[tokio::test(start_paused = true)]
@@ -1183,8 +1188,8 @@ async fn held_peer_up_is_dropped_with_everything_behind_it() {
                 &peer.label(),
             ),
         ),
-        (0, 1, 0.0, 0.0),
-        "(messages from S1 delivered, routes installed, failovers, replaced registrations)"
+        (1, 1, 0.0, 0.0),
+        "(messages from S1 delivered — its staged context ends with a session end, routes installed, failovers, replaced registrations)"
     );
 }
 
@@ -1212,8 +1217,117 @@ async fn end_of_an_earlier_epoch_ahead_of_a_held_peer_up_is_delivered() {
         .await;
     rib.release().await;
 
-    assert_eq!(rib.forwarded_since(mark), [("PeerDown", 1)]);
+    assert_eq!(
+        rib.forwarded_since(mark),
+        [("PeerDown", 1), ("PeerDown", 1)],
+        "the earlier epoch's end, then the dropped epoch's own end"
+    );
     assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// The late end for a held `PeerUp` lands after every message still held for
+/// the session, including a route that did not fit in the full queue.
+/// Mutation-red: pushing the end at the front delivers it before that route.
+#[tokio::test(start_paused = true)]
+async fn held_registration_end_follows_messages_ahead_of_the_peer_up() {
+    let mut rib = GatedRib::spawn();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    receive(&mut s1, first());
+    s1.process_read_buffer().await;
+    rib.release().await;
+
+    rib.hold_full();
+    receive(&mut s1, second());
+    s1.process_read_buffer().await;
+    tcp_fails(&mut s1).await;
+    let (client, _peer_again) = connected_stream_pair().await;
+    s1.test_install_stream(client);
+    establish_test_session(&mut s1, 65002).await;
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+
+    let forwarded = rib.forwarded_since(mark);
+    assert_eq!(
+        forwarded.first().map(|(kind, _)| *kind),
+        Some("RoutesReceived"),
+        "the held route stays ahead of the session end: {forwarded:?}"
+    );
+    assert_eq!(
+        forwarded.last().map(|(kind, _)| *kind),
+        Some("PeerDown"),
+        "the dropped epoch's end is last: {forwarded:?}"
+    );
+}
+
+/// A replacement that inherits a retired registering session's tail waits
+/// only for that tail: with room the registration goes straight through, and
+/// with a full queue it completes once the queue drains, after the old end.
+async fn replacement_after_a_held_registration_tail(queue_room: bool) {
+    let mut rib = GatedRib::spawn();
+    rib.hold_full();
+    let (s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    let registration = s1.established.registration().clone();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    if queue_room {
+        rib.release().await;
+    }
+    let mark = rib.forwarded.len();
+    let (_replacement, _remote) =
+        replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
+    rib.release().await;
+    let registered = rib
+        .forwarded_since(mark)
+        .iter()
+        .any(|(kind, id)| *kind == "PeerUp" && *id == 2);
+    assert!(registered, "the replacement registered after the tail");
+    if !queue_room {
+        let forwarded = rib.forwarded_since(mark);
+        let end = forwarded
+            .iter()
+            .position(|(kind, id)| *kind == "PeerDown" && *id == 1)
+            .expect("the old session end");
+        let peer_up = forwarded
+            .iter()
+            .position(|(kind, id)| *kind == "PeerUp" && *id == 2)
+            .expect("the replacement registration");
+        assert!(end < peer_up, "{forwarded:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_registers_after_a_held_tail_with_room() {
+    replacement_after_a_held_registration_tail(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_registers_after_a_held_tail_when_the_queue_drains() {
+    replacement_after_a_held_registration_tail(false).await;
+}
+
+/// A replacement whose inherited tail can never be delivered because the RIB
+/// is gone still shuts down instead of hanging.
+#[tokio::test(start_paused = true)]
+async fn replacement_does_not_hang_when_the_rib_is_gone_behind_the_tail() {
+    let rib = GatedRib::spawn();
+    rib.hold_full();
+    let (s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    let registration = s1.established.registration().clone();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    let (replacement, _remote) =
+        replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
+    drop(rib);
+    let _ = tokio::time::timeout(Duration::from_secs(1), replacement.shutdown())
+        .await
+        .expect("the replacement must not wait forever for a vanished RIB");
 }
 
 /// A BMP channel that never drains does not hold the teardown: the TCP fails
@@ -1411,4 +1525,174 @@ async fn down_command_cannot_confirm_a_crashed_primary_or_its_retained_rows() {
             ..
         })
     ));
+}
+
+/// Session ends queued from the held restart end onward, that end included.
+fn ends_from_restart<'a, T: 'a>(backlog: impl IntoIterator<Item = &'a (RibUpdate, T)>) -> usize {
+    backlog
+        .into_iter()
+        .skip_while(|(u, _)| !matches!(u, RibUpdate::PeerGracefulRestart { .. }))
+        .filter(|(u, _)| crate::session::inbound::session_end_id(u).is_some())
+        .count()
+}
+
+/// A session keeps its id across the reconnect, so when its `PeerUp` is held
+/// and its TCP fails again, the queued `PeerGracefulRestart` is the end that
+/// must be delivered: a plain `PeerDown` would drop the routes GR retains.
+async fn held_peer_up_retention(purge: bool) {
+    let mut rib = GatedRib::spawn();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    negotiate_graceful_restart(&mut s1, true);
+    let mut negotiated = (*s1.negotiated.clone().unwrap()).clone();
+    negotiated.peer_restart_time = 120;
+    s1.negotiated = Some(Arc::new(negotiated));
+    receive(&mut s1, first());
+    s1.process_read_buffer().await;
+    tcp_fails(&mut s1).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    rib.hold_full();
+    for _ in 0..3 {
+        rib.forward_one().await;
+    }
+    let (client, _again) = connected_stream_pair().await;
+    s1.test_install_stream(client);
+    s1.config.peer.graceful_restart = true;
+    s1.drive_fsm(Event::ManualStart).await;
+    s1.drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 65002 },
+            Capability::GracefulRestart {
+                restart_state: true,
+                notification: true,
+                restart_time: 120,
+                families: vec![rustbgpd_wire::GracefulRestartFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: true,
+                }],
+            },
+        ],
+    }))
+    .await;
+    s1.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(s1.fsm.state(), SessionState::Established);
+    negotiate_graceful_restart(&mut s1, true);
+    tcp_fails(&mut s1).await;
+    assert!(
+        s1.rib_backlog
+            .iter()
+            .any(|(update, _)| matches!(update, RibUpdate::PeerGracefulRestart { .. })),
+        "the restart end queues behind the held PeerUp"
+    );
+    if purge {
+        let reset = PeerCommand::AdministrativeReset { reason: None };
+        let _ = s1.handle_command(reset).await;
+        let ends = ends_from_restart(&s1.rib_backlog);
+        assert_eq!(ends, 2, "the reset queues its purge behind the restart");
+    }
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+
+    let forwarded = rib.forwarded_since(mark);
+    assert!(
+        forwarded
+            .iter()
+            .any(|(kind, id)| *kind == "PeerGracefulRestart" && *id == 1),
+        "{forwarded:?}"
+    );
+    if purge {
+        assert!(
+            forwarded
+                .iter()
+                .any(|(kind, id)| *kind == "PeerDown" && *id == 1),
+            "the owner purge is kept: {forwarded:?}"
+        );
+        assert_eq!(
+            rib.retained_stale(peer).await,
+            0,
+            "the purge removes the route"
+        );
+    } else {
+        assert!(
+            !forwarded
+                .iter()
+                .any(|(kind, id)| *kind == "PeerDown" && *id == 1),
+            "{forwarded:?}"
+        );
+        assert_eq!(rib.retained_stale(peer).await, 1, "the route must stay");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
+    held_peer_up_retention(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_a_queued_owner_route_purge() {
+    held_peer_up_retention(true).await;
+}
+
+/// A queued end that names another session is kept, and this session still
+/// sends its own end so its staged context is cleared.
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_another_sessions_end_and_still_ends_itself() {
+    let mut rib = GatedRib::spawn();
+    rib.hold_full();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    let _ = s1.send_to_rib(crate::session::inbound::late_session_end(
+        RibUpdate::PeerDown {
+            peer,
+            session_id: 777,
+        },
+    ));
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+
+    let forwarded = rib.forwarded_since(mark);
+    assert!(
+        forwarded
+            .iter()
+            .any(|(kind, id)| *kind == "PeerDown" && *id == 777),
+        "the other session's end is kept: {forwarded:?}"
+    );
+    assert_eq!(
+        forwarded.last(),
+        Some(&("PeerDown", 1)),
+        "this session's own end follows: {forwarded:?}"
+    );
+    let (reply, response) = oneshot::channel();
+    rib.rib_tx
+        .send(RibUpdate::ConfirmImportRollbackTeardown {
+            peer,
+            session_id: 1,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        response.await.unwrap(),
+        rustbgpd_rib::update::ImportRollbackTeardown::Confirmed {
+            peer,
+            session_id: 1,
+        }
+    );
 }
