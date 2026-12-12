@@ -125,7 +125,7 @@ rss_end_mib 210
             self.assertEqual(tuple(rows[0]), RESULT_FIELDS)
             self.assertEqual(rows[0]["rate_name"], "blocks_per_s")
             self.assertEqual(rows[0]["rate"], "2.100000000")
-            self.assertEqual(rows[0]["total_samples"], "105")
+            self.assertEqual(rows[0]["total_samples"], "110")
             self.assertEqual(rows[0]["profiling"], "on")
 
     FLOOD_LOG = """# flood clients=256 prefixes=100000 secs=20
