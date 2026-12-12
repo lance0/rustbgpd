@@ -2348,6 +2348,7 @@ mod tests {
             assert_eq!(rule.encoded_len(Afi::Ipv4), 3, "raw={raw:#06x}");
         }
     }
+
     fn numeric(end_of_list: bool, and_bit: bool, value: u64) -> NumericMatch {
         NumericMatch {
             end_of_list,
@@ -2454,8 +2455,8 @@ mod tests {
     }
 
     #[test]
-    fn first_and_bit_does_not_change_length_or_encoding_order() {
-        let mut with_and = FlowSpecRule {
+    fn first_and_bit_does_not_change_encoded_length_or_bytes() {
+        let with_and = FlowSpecRule {
             components: vec![FlowSpecComponent::IpProtocol(vec![numeric(true, true, 6)])],
         };
         let without = FlowSpecRule {
@@ -2469,7 +2470,5 @@ mod tests {
         try_encode_flowspec_nlri(std::slice::from_ref(&with_and), &mut a, Afi::Ipv4).unwrap();
         try_encode_flowspec_nlri(std::slice::from_ref(&without), &mut b, Afi::Ipv4).unwrap();
         assert_eq!(a, b, "encoded-byte ordering key is identical");
-        with_and.components = without.components.clone();
-        assert_eq!(with_and.cmp(&without), std::cmp::Ordering::Equal);
     }
 }
