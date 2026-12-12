@@ -7091,6 +7091,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     fn record_full_fdb(&mut self, vni: EvpnInstanceId, mac: MacAddress, entry: OwnedEntry) {
         self.state.repaired_self.remove(&(vni, entry.vlan, mac));
+        // A VLAN move whose old row could not be deleted.
+        if let Some(old) = self.state.owned.get(vni, mac) {
+            self.state.repaired_self.remove(&(vni, old.vlan, mac));
+        }
         self.state.owned.record_applied(vni, mac, entry);
         self.state.retry.record_success((vni, mac));
     }
