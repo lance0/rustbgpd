@@ -1,17 +1,17 @@
 phase	samples	share_percent
-ingest + Adj-RIB-In insert	40	38.095238
-recompute	2	1.904762
-group-table commit	20	19.047619
-member-emit	10	9.523810
-exact encode	1	0.952381
-ceiling reuse	1	0.952381
-overlay reconciliation	1	0.952381
-group-prior materialization	1	0.952381
-channel enqueue	1	0.952381
-distribute residual	4	3.809524
-event-publish	5	4.761905
-staging walk	3	2.857143
-staging eval	10	9.523810
-shared-emit build	5	4.761905
-other	1	0.952381
-TOTAL	105	100.000000
+ingest + Adj-RIB-In insert	41	37.272727
+recompute	4	3.636364
+group-table commit	21	19.090909
+member-emit	11	10.000000
+exact encode	1	0.909091
+ceiling reuse	1	0.909091
+overlay reconciliation	1	0.909091
+group-prior materialization	1	0.909091
+channel enqueue	1	0.909091
+distribute residual	4	3.636364
+event-publish	5	4.545455
+staging walk	3	2.727273
+staging eval	10	9.090909
+shared-emit build	5	4.545455
+other	1	0.909091
+TOTAL	110	100.000000

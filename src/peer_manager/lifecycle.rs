@@ -833,14 +833,20 @@ impl PeerManager {
         context: &'static str,
         collision_dump: bool,
     ) -> PeerShutdownOutcome {
+        let deadline_at = tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT;
         self.retiring_sessions.insert(session_id, peer.clone());
-        if collision_dump {
-            let _ = handle
-                .collision_dump_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                .await;
-        }
+        let address = peer.address;
         let outcome = self
-            .shutdown_handle_bounded(peer.address, context, handle)
+            .await_session_sweep(async move {
+                if collision_dump {
+                    let _ = handle
+                        .collision_dump_timeout(
+                            deadline_at.saturating_duration_since(tokio::time::Instant::now()),
+                        )
+                        .await;
+                }
+                Self::shutdown_handle_until_owned(address, context, handle, deadline_at).await
+            })
             .await;
         Box::pin(self.drain_ready_session_notifications(Some(peer))).await;
         self.retiring_sessions.remove(&session_id);

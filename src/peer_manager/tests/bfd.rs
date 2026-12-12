@@ -740,7 +740,8 @@ async fn bfd_down_tears_down_pending_inbound_candidate() {
 
     mgr.handle_bfd_state_change(down(peer)).await;
 
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     wait_counter(&counters.stop, 1).await;
     assert!(
         mgr.peers
@@ -752,9 +753,9 @@ async fn bfd_down_tears_down_pending_inbound_candidate() {
 }
 
 /// Load-bearing BFD retirement proof: the pending actor emits max-prefix only
-/// while consuming BFD Down's Shutdown. Removing the retirement barrier loses
-/// the latch; restarting an administratively disabled peer on BFD Up bypasses
-/// the explicit-Enable contract.
+/// while consuming BFD Down's collision dump. Removing the retirement barrier
+/// loses the latch; restarting an administratively disabled peer on BFD Up
+/// bypasses the explicit-Enable contract.
 #[tokio::test]
 async fn bfd_pending_terminal_breach_blocks_later_automatic_restart() {
     let peer: IpAddr = "10.0.0.43".parse().unwrap();
@@ -769,7 +770,7 @@ async fn bfd_pending_terminal_breach_blocks_later_automatic_restart() {
             peer,
             2,
             rustbgpd_transport::SessionRole::InboundCandidate,
-            MaxPrefixTrigger::Shutdown,
+            MaxPrefixTrigger::CollisionDump,
             notify_tx,
             pending.clone(),
         ),
@@ -778,7 +779,8 @@ async fn bfd_pending_terminal_breach_blocks_later_automatic_restart() {
 
     mgr.handle_bfd_state_change(down(peer)).await;
 
-    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(pending.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     let managed = mgr.peers.get(&key(peer)).unwrap();
     assert!(!managed.enabled);
     assert!(managed.pending_inbound.is_none());
@@ -826,7 +828,8 @@ async fn back_to_idle_drops_candidate_while_bfd_withholding() {
     })
     .await;
 
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     assert!(
         mgr.peers
             .get(&key(peer))
@@ -834,6 +837,69 @@ async fn back_to_idle_drops_candidate_while_bfd_withholding() {
         "candidate must be dropped, not promoted, while BFD withholds"
     );
     assert!(mgr.peer_key_for_session(2).is_none());
+}
+
+/// A full command queue with `collision_dump = true` shares one 500 ms
+/// retirement deadline across the collision dump and shutdown (not 1 s),
+/// aborts and joins the stalled task, and clears its retiring/session records.
+#[tokio::test(start_paused = true)]
+async fn stalled_collision_dump_retirement_shares_one_500ms_deadline() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _rx) = coupled_mgr(peer, false, fake_bfd_peer_handle(counters));
+
+    mgr.handle_bfd_state_change(down(peer)).await;
+    let dropped = Arc::new(AtomicU32::new(0));
+    attach_test_pending_inbound(
+        &mut mgr,
+        peer,
+        stalled_shutdown_peer_handle(dropped.clone()).await,
+        2,
+    );
+
+    let started = tokio::time::Instant::now();
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: peer,
+    })
+    .await;
+    assert_eq!(
+        started.elapsed(),
+        PEER_LIFECYCLE_COMMAND_TIMEOUT,
+        "NotificationRetirement collision dump and shutdown must share one 500 ms deadline"
+    );
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "stalled candidate task must be aborted and joined"
+    );
+    assert!(
+        mgr.peers
+            .get(&key(peer))
+            .is_some_and(|m| m.pending_inbound.is_none())
+    );
+    assert!(!mgr.retiring_sessions.contains_key(&2));
+    assert!(mgr.peer_key_for_session(2).is_none());
+
+    // Direct quiesce_retiring_session(..., collision_dump = true) must enforce
+    // the same single 500 ms budget when the command queue is full.
+    let direct_dropped = Arc::new(AtomicU32::new(0));
+    let direct_handle = stalled_shutdown_peer_handle(direct_dropped.clone()).await;
+    mgr.register_session(3, &key(peer));
+    let started = tokio::time::Instant::now();
+    let outcome = mgr
+        .quiesce_retiring_session(&key(peer), 3, direct_handle, "test stalled quiesce", true)
+        .await;
+    assert_eq!(
+        started.elapsed(),
+        PEER_LIFECYCLE_COMMAND_TIMEOUT,
+        "quiesce_retiring_session collision dump and shutdown must share one 500 ms deadline"
+    );
+    assert_eq!(outcome, PeerShutdownOutcome::TimedOut);
+    assert_eq!(direct_dropped.load(Ordering::SeqCst), 1);
+    assert!(!mgr.retiring_sessions.contains_key(&3));
+    assert!(mgr.peer_key_for_session(3).is_none());
 }
 
 #[tokio::test]
@@ -1165,7 +1231,8 @@ async fn bfd_reload_uncertain_fence_stops_pending_collision_and_ignores_old_up()
         2,
     );
     mgr.fence_bfd_reload().await;
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     wait_counter(&counters.stop, 1).await;
     assert!(mgr.peers[&key(peer)].pending_inbound.is_none());
     mgr.handle_bfd_state_change(up_ack(peer)).await;

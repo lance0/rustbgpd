@@ -14,6 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reloadstall"))
 from converged_rejoin import quiet_problem  # noqa: E402
 
 
+# Most members that resync through a paged reconcile at once; the rest resync in one turn.
+PACED_MEMBERS = 64
+# The smallest table that resyncs in pages: INITIAL_DUMP_DEFER_MIN_ROUTES in crates/rib/src/manager/mod.rs.
+# The daemon counts Loc-RIB routes, two more than `rows` here, so 9,998 and 9,999 rows page too. No shape is
+# that close to the limit, and the check stays strict below it.
+PACED_MIN_ROWS = 10_000
 SMOKES = {"smoke": (4, 64), "smoke-chunked": (12, 2049)}
 SHAPES = {**SMOKES, "150x37000": (150, 37_000), "700x400000": (700, 400_000)}
 LIMIT_BYTES = 64 << 30
@@ -175,16 +181,28 @@ def wire_failure(raw, peers, rows):
 
 
 def announcements(raw, rows):
-    """Exact: the seed once, the two fills, one whole-table replay (a resync is
-    one envelope and the dirty flag clears only when it is admitted), and the
-    recovery probe once, inside that replay or as an ordinary send after it."""
-    expected = 2 * rows + 4
+    """Exact without the recovery probe: the seed once, the two fills and one
+    whole-table replay, whether one envelope or a reconcile's pages. The probe
+    goes out once, inside that replay or after it. A table of PACED_MIN_ROWS may
+    resync in pages, and then it may go out twice, with the same attributes, to
+    a member whose reconcile had started its scan: the change is sent at once as
+    a repair, and the scan then reaches its key."""
+    expected = 2 * rows + 3
+    most = 2 if rows >= PACED_MIN_ROWS else 1
+    twice = 0
     for member in raw["transport"]["receivers"]:
-        seen = count(member["wire"], "announcements")
+        probes = count(member["wire"], "recovery_probe_announcements")
+        seen = count(member["wire"], "announcements") - probes
         require(seen == expected,
-                f"{member['peer']}: {seen} announcements, expected exactly {expected} "
-                "(seed, two fills, one recovery replay, recovery probe)")
-    return expected
+                f"{member['peer']}: {seen} announcements besides the recovery probe, expected exactly {expected} "
+                "(seed, two fills, one recovery replay)")
+        require(1 <= probes <= most,
+                f"{member['peer']}: {probes} recovery probe announcements, expected 1"
+                + (", or 2 during a paged reconcile" if most == 2 else f" below {PACED_MIN_ROWS} rows"))
+        twice += probes == 2
+    require(twice <= PACED_MEMBERS,
+            f"{twice} receivers got the recovery probe twice, but at most {PACED_MEMBERS} reconcile in pages at once")
+    return expected, twice
 
 
 def proofs(raw, peers, rows):
@@ -283,7 +301,7 @@ def grade(raw, host, shape, peak):
     require(projections == walks * rows,
             f"{projections} projections disagree with {walks} completed walks of {rows} occupied rows")
     proof_summary = proofs(raw, peers, rows)
-    sent = announcements(raw, rows)
+    sent, twice = announcements(raw, rows)
     ns = raw["clocks_ns"]
     ts = {k: count(ns, k) for k in (
         "trigger_admission", "poll_start", "pass_start", "capture_start", "probe_admission",
@@ -319,7 +337,7 @@ def grade(raw, host, shape, peak):
     sighting = host["compiler_watch"]["first_compiler"]
     return "PASS", (
         f"{mode}, {peers} peers × {rows} rows, {raw['fresh_captures']} fresh captures, "
-        f"{raw['walks']} walks, {raw['projections']} projections, {sent} announcements per receiver; "
+        f"{raw['walks']} walks, {raw['projections']} projections, {sent} announcements per receiver besides the recovery probe, which {twice} got twice; "
         f"{proof_summary}; longest poll by phase: {poll_summary}; "
         f"capture pass {raw['capture_pass_ns']/1e6:.3f} ms, capture loop {raw['capture_loop_ns']/1e6:.3f} ms; "
         f"unrelated admission to dispatch {raw['probe_admission_to_dispatch_ns']/1e6:.3f} ms in the capture walk "

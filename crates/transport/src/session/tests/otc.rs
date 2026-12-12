@@ -154,6 +154,31 @@ async fn otc_ingress_adds_remote_asn_for_route_from_provider_unicast() {
     }
 }
 
+/// The MP-unicast form carries the added OTC too, unlike the form the other
+/// MP families share.
+#[tokio::test]
+async fn otc_ingress_adds_remote_asn_for_ipv6_route_from_provider() {
+    for role in [BgpRole::Customer, BgpRole::Peer, BgpRole::RouteServerClient] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        session.config.peer.local_role = Some(role);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+        install_test_negotiated_session(&mut session, negotiated);
+        let prefix = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+        session.process_update(ipv6_announce(prefix, 0)).await;
+        let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+            panic!("expected RoutesReceived");
+        };
+        assert_eq!(announced.len(), 1);
+        let otcs: Vec<u32> = announced[0]
+            .attributes
+            .iter()
+            .filter_map(PathAttribute::only_to_customer)
+            .collect();
+        assert_eq!(otcs, vec![65002], "role {role:?}");
+    }
+}
+
 #[tokio::test]
 async fn otc_ingress_provider_drops_tagged_unicast_from_customer_but_keeps_withdrawals() {
     for role in [BgpRole::Provider, BgpRole::RouteServer] {
