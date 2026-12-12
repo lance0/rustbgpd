@@ -3670,6 +3670,84 @@ async fn unchanged_candidate_keeps_the_noop_message_and_clears_the_binding_flag(
     assert!(!applied.plan.as_ref().expect("plan").bindings_changed);
 }
 
+/// A not-ready `auto-lacp` segment has no ESI, so it is absent from the
+/// resolved bindings; its recovery delay must still count as a binding edit.
+#[tokio::test]
+async fn not_ready_auto_lacp_delay_edit_is_a_binding_change() {
+    let baseline_toml = l2vni_auto_lacp_es_runtime_candidate_toml();
+    let candidate_toml = baseline_toml.replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\nrecovery_delay_seconds = 60",
+    );
+    let baseline = load_runtime_test_config(baseline_toml, "delay-baseline");
+    let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+    let request = |validate_only| proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: crate::test_support::tier_authorized_uds_test_config(&candidate_toml),
+        validate_only,
+    };
+
+    let validated = apply.apply_request(&request(true), None).await.unwrap();
+    assert_eq!(
+        validated.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
+    );
+    assert!(
+        validated.message.contains("would be updated"),
+        "{}",
+        validated.message
+    );
+    assert!(validated.plan.as_ref().expect("plan").bindings_changed);
+
+    let applied = apply.apply_request(&request(false), None).await.unwrap();
+    assert_eq!(
+        applied.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32
+    );
+    assert!(applied.plan.as_ref().expect("plan").bindings_changed);
+}
+
+/// Writing the default delay out explicitly is not a binding change.
+#[tokio::test]
+async fn explicit_default_auto_lacp_delay_is_still_a_noop() {
+    let baseline_toml = l2vni_auto_lacp_es_runtime_candidate_toml();
+    let candidate_toml = baseline_toml.replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\nrecovery_delay_seconds = 30",
+    );
+    let baseline = load_runtime_test_config(baseline_toml, "default-delay-baseline");
+    let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+
+    let applied = apply
+        .apply_request(
+            &proto::ApplyEvpnRuntimeRequest {
+                candidate_toml: crate::test_support::tier_authorized_uds_test_config(
+                    &candidate_toml,
+                ),
+                validate_only: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        applied.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32
+    );
+    assert!(!applied.plan.as_ref().expect("plan").bindings_changed);
+}
+
 /// ADR-0140: a core-isolation-only apply reports COMMITTED, records the
 /// binding change, and does not advance the EVPN model generation.
 #[tokio::test]

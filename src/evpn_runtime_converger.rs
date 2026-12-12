@@ -869,9 +869,11 @@ impl EvpnRuntimeReloadApply {
                 (Ok(old), Ok(new)) => old != new,
                 _ => true,
             };
+            let delays_differ =
+                committed.es_link_recovery_delays() != config.es_link_recovery_delays();
             let core_differs = committed.core_isolation_snapshot(&self.auto_lacp_esis)
                 != config.core_isolation_snapshot(&self.auto_lacp_esis);
-            bindings_differ || core_differs
+            bindings_differ || delays_differ || core_differs
         };
         let result = apply_evpn_runtime_candidate_locked(
             candidate,
