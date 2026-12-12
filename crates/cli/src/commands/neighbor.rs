@@ -848,7 +848,7 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     if cfg.map(|c| c.per_client_best).unwrap_or(false) {
         rows.field(0, "Per-Client Best", true);
     }
-    push_effective_posture(&mut rows, n.effective_posture.as_ref());
+    push_effective_posture(&mut rows, n);
     rows.field(
         0,
         "Distribution Mode",
@@ -1174,6 +1174,7 @@ fn prefixes_sent_label(n: &crate::proto::NeighborState) -> String {
 
 pub(crate) fn negotiation_status_label(state: &crate::proto::NeighborState) -> &'static str {
     match state.negotiation_available {
+        _ if state.retention_only == Some(true) => "unavailable (retention-only row: no session)",
         None => "unknown (not exposed by daemon)",
         Some(false) if state.stale => "unknown (stale state)",
         Some(false) => "unavailable (session not Established)",
@@ -1361,12 +1362,18 @@ fn json_effective_posture(
     })
 }
 
-fn push_effective_posture(
-    rows: &mut DetailRows,
-    posture: Option<&crate::proto::EffectiveNeighborPosture>,
-) {
-    let Some(posture) = posture else {
-        rows.field(0, "Effective Posture", "unknown (not exposed by daemon)");
+/// Why a row carries no effective posture.
+pub(crate) fn absent_posture_label(state: &crate::proto::NeighborState) -> &'static str {
+    if state.retention_only == Some(true) {
+        "none (retention-only row: no configuration)"
+    } else {
+        "unknown (not exposed by daemon)"
+    }
+}
+
+fn push_effective_posture(rows: &mut DetailRows, state: &crate::proto::NeighborState) {
+    let Some(posture) = state.effective_posture.as_ref() else {
+        rows.field(0, "Effective Posture", absent_posture_label(state));
         return;
     };
     rows.line(0, "Effective Posture:");
@@ -3171,6 +3178,31 @@ Last Error:               last_error-value
         );
         assert_eq!(negotiated_session_json(&state).0, None);
         assert!(negotiated_session_json(&state).1.is_none());
+        assert_eq!(
+            absent_posture_label(&state),
+            "unknown (not exposed by daemon)"
+        );
+
+        // A current daemon's retention-only row omits both fields too.
+        state.retention_only = Some(true);
+        assert_eq!(
+            negotiation_status_label(&state),
+            "unavailable (retention-only row: no session)"
+        );
+        assert_eq!(negotiated_session_json(&state).0, None);
+        assert_eq!(
+            absent_posture_label(&state),
+            "none (retention-only row: no configuration)"
+        );
+        let human = collapse_value_padding(render_neighbor_detail_human(&state).as_bytes());
+        for line in [
+            "\nNegotiation: unavailable (retention-only row: no session)\n",
+            "\nEffective Posture: none (retention-only row: no configuration)\n",
+        ] {
+            assert!(human.contains(line), "{line:?} in {human}");
+        }
+        assert!(!human.contains("not exposed by daemon"), "{human}");
+        state.retention_only = None;
 
         state.negotiation_available = Some(false);
         state.stale = true;

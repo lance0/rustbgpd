@@ -229,11 +229,10 @@ fn manager_peer_info(
 ) -> PeerInfo {
     let (rfc8212_import_policy, rfc8212_export_policy) =
         rfc8212_statuses(managed, ebgp_requires_policy);
-    let export_policy = managed
-        .transport_config
-        .neighbor_counters
-        .export_policy()
-        .snapshot();
+    // Owned by the neighbor, not the session, so a stale row reports the
+    // same totals a live one does.
+    let totals = &managed.transport_config.neighbor_counters;
+    let export_policy = totals.export_policy().snapshot();
     PeerInfo {
         address: peer.address,
         interface: peer.interface.clone(),
@@ -285,21 +284,19 @@ fn manager_peer_info(
         paths_limit_receive_max: managed.transport_config.peer.paths_limit_receive_max,
         peer_paths_limits: Vec::new(),
         effective_add_path_send_limits: Vec::new(),
-        updates_received: 0,
-        updates_sent: 0,
-        notifications_received: 0,
-        notifications_sent: 0,
+        updates_received: totals.updates_received(),
+        updates_sent: totals.updates_sent(),
+        notifications_received: totals.notifications_received(),
+        notifications_sent: totals.notifications_sent(),
         messages_received: 0,
         messages_sent: 0,
         route_reflector_client: managed.transport_config.route_reflector_client,
-        otc_routes_blocked: 0,
-        import_policy_routes_permitted: 0,
-        import_policy_routes_denied: 0,
-        // Owned by the neighbor's counter block, not the session, so a stale
-        // or down session still reports them.
+        otc_routes_blocked: totals.otc_routes_blocked(),
+        import_policy_routes_permitted: totals.import_policy_routes_permitted(),
+        import_policy_routes_denied: totals.import_policy_routes_denied(),
         export_policy_routes_permitted: export_policy.export_policy_routes_permitted,
         export_policy_routes_denied: export_policy.export_policy_routes_denied,
-        flap_count: 0,
+        flap_count: totals.flaps(),
         uptime_secs: 0,
         reconnect_in_secs: 0,
         last_error: String::new(),

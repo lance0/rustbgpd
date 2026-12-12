@@ -711,6 +711,70 @@ async fn neighbor_counters_survive_reconfigure_and_end_with_deletion() {
     assert_eq!(neighbor_counter_row(&mgr, &peer).await, (0, 0));
 }
 
+/// Every lifetime counter the neighbor's counter block owns, as the only row
+/// reports it, and whether the row is stale.
+async fn lifetime_counter_row(mgr: &PeerManager) -> (bool, [u64; 10]) {
+    let rows = mgr.list_peers().await;
+    let [row] = rows.as_slice() else {
+        panic!("expected one neighbor row, got {}", rows.len());
+    };
+    (
+        row.stale,
+        [
+            row.flap_count,
+            row.updates_received,
+            row.updates_sent,
+            row.notifications_received,
+            row.notifications_sent,
+            row.otc_routes_blocked,
+            row.import_policy_routes_permitted,
+            row.import_policy_routes_denied,
+            row.export_policy_routes_permitted,
+            row.export_policy_routes_denied,
+        ],
+    )
+}
+
+/// A neighbor that flapped reports the same lifetime counters once its
+/// session stops answering. Each counter has its own value, so a zeroed or
+/// swapped field fails.
+#[tokio::test]
+async fn a_stale_row_keeps_the_neighbor_lifetime_counters() {
+    let mut mgr = test_peer_manager();
+    let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+    let peer = key(address);
+    mgr.add_peer_with_admin_state(make_config(address, 65002), false, false)
+        .await
+        .unwrap();
+    let counters = &mgr.peers[&peer].transport_config.neighbor_counters;
+    counters.record_flap();
+    for _ in 0..2 {
+        counters.record_update_received();
+    }
+    for _ in 0..3 {
+        counters.record_update_sent();
+    }
+    for _ in 0..4 {
+        counters.record_notification_received();
+    }
+    for _ in 0..5 {
+        counters.record_notification_sent();
+    }
+    counters.record_otc_routes_blocked(6);
+    counters.record_import_policy_routes(7, 8);
+    record_exports(&mgr, &peer, 9, 10);
+
+    let expected = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    assert_eq!(lifetime_counter_row(&mgr).await, (false, expected));
+
+    // The session task ends without running its teardown, as in a crash.
+    mgr.peers[&peer].handle().abort_for_transport_safety();
+    assert_eq!(lifetime_counter_row(&mgr).await, (true, expected));
+    let single = mgr.get_peer_info(&peer).await.expect("neighbor row");
+    assert!(single.stale);
+    assert_eq!(single.flap_count, 1);
+}
+
 /// The `(export_policy_routes_permitted, export_policy_routes_denied)` the
 /// neighbor row reports.
 async fn export_policy_row(mgr: &PeerManager, peer: &PeerKey) -> (u64, u64) {

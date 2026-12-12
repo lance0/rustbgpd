@@ -5,8 +5,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table};
 
 use crate::commands::neighbor::{
-    negotiated_families_label, negotiation_status_label, next_hop_ownership_label,
-    optional_seconds_label, rfc8212_policy_status_label,
+    absent_posture_label, negotiated_families_label, negotiation_status_label,
+    next_hop_ownership_label, optional_seconds_label, rfc8212_policy_status_label,
 };
 use crate::output::{format_duration, neighbor_source_label, neighbor_state_label};
 use crate::tui::app::{
@@ -601,11 +601,7 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
             "  RS Control Communities:",
             "  ORR Vantage:",
         ] {
-            all_lines.push(row(
-                label,
-                "unknown (not exposed by daemon)".to_string(),
-                text,
-            ));
+            all_lines.push(row(label, absent_posture_label(neighbor).to_string(), text));
         }
     }
     all_lines.extend([
@@ -1752,6 +1748,53 @@ mod tests {
         );
         assert_detail_row(&rendered, "Import:", "unknown");
         assert_detail_row(&rendered, "Export:", "unknown");
+    }
+
+    /// A retention-only row comes from a current daemon: the absent session
+    /// and posture are named as such, not as an older daemon's omission.
+    #[test]
+    fn peer_detail_names_a_retention_only_row() {
+        let mut app = App::new();
+        app.on_data(snapshot(
+            vec![NeighborState {
+                config: Some(NeighborConfig {
+                    address: "198.51.100.2".into(),
+                    remote_asn: 65003,
+                    ..Default::default()
+                }),
+                retention_only: Some(true),
+                ..Default::default()
+            }],
+            Freshness::Fresh,
+        ));
+        app.view = View::PeerDetail("198.51.100.2".into());
+        let rendered = rendered_detail(&mut app, 130, 50);
+        for label in [
+            "Negotiation:",
+            "Local Address:",
+            "Negotiated Hold Time:",
+            "Keepalive Interval:",
+            "Negotiated Families:",
+        ] {
+            assert_detail_row(
+                &rendered,
+                label,
+                "unavailable (retention-only row: no session)",
+            );
+        }
+        for label in [
+            "NEXT_HOP Ownership:",
+            "Interpret RFC 1997:",
+            "RS Control Communities:",
+            "ORR Vantage:",
+        ] {
+            assert_detail_row(
+                &rendered,
+                label,
+                "none (retention-only row: no configuration)",
+            );
+        }
+        assert!(!rendered.contains("not exposed by daemon"));
     }
 
     /// Red proof: dropping either pending branch shows the desired count as
