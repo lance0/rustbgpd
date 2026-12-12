@@ -506,9 +506,9 @@ to confirm it. The family's table follows when the RIB takes the unlock.
 
 That confirmation also kept a peer-group edit from queuing every member's IPv6
 table at once, ahead of all other sessions' routes. A group edit or a reload
-generation therefore still waits for the RIB to send one neighbor's table
-before it gives the next neighbor its first IPv6 next hop. The wait cannot fail
-the edit. All waits of one edit share two minutes, the budget of the other
+generation therefore still waits for the RIB to handle one neighbor's unlock
+before it gives the next neighbor its first IPv6 next hop. The RIB may send
+part of a large table after that. The wait cannot fail the edit. All waits of one edit share two minutes, the budget of the other
 policy walks over many neighbors; after that the remaining tables queue at
 once, so a stuck RIB holds the edit once and not once per neighbor. A neighbor
 that waited takes its limits even if it has come to hold peer input meanwhile.
