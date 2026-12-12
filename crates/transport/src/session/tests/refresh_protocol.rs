@@ -556,10 +556,8 @@ async fn enhanced_only_peer_borr_and_eorr_reach_the_rib() {
         session.process_read_buffer().await;
         let update = rib_rx.try_recv().expect("enhanced refresh reaches the RIB");
         match (want_begin, update) {
-            (true, RibUpdate::BeginRouteRefresh { afi, safi, .. }) => {
-                assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
-            }
-            (false, RibUpdate::EndRouteRefresh { afi, safi, .. }) => {
+            (true, RibUpdate::BeginRouteRefresh { afi, safi, .. })
+            | (false, RibUpdate::EndRouteRefresh { afi, safi, .. }) => {
                 assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
             }
             (_, _) => panic!("unexpected RIB update"),

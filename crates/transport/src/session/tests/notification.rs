@@ -3294,7 +3294,7 @@ async fn start_in_idle_during_the_backoff_hold_connects_now() {
 /// Every reachable ignored refresh shape is driven through the real decoder.
 /// The two unknown-subtype paths deliberately share one warning class.
 fn ignored_refresh_frame(session: &mut PeerSession, case: usize) -> (Bytes, &'static str) {
-    install_enhanced_refresh_session(session, vec![(Afi::Ipv4, Safi::Unicast)], case == 5);
+    install_enhanced_refresh_session(session, vec![(Afi::Ipv4, Safi::Unicast)], case == 4);
     let mut frame = rustbgpd_wire::encode_message(&Message::RouteRefresh(
         RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast),
     ))
@@ -3303,37 +3303,33 @@ fn ignored_refresh_frame(session: &mut PeerSession, case: usize) -> (Bytes, &'st
     let negotiated = Arc::make_mut(session.negotiated.as_mut().unwrap());
     let message = match case {
         0 => {
-            negotiated.peer_route_refresh = false;
-            "ignoring ROUTE-REFRESH from peer without capability"
-        }
-        1 => {
             frame[19..21].copy_from_slice(&u16::MAX.to_be_bytes());
             "ignoring ROUTE-REFRESH for unknown AFI/SAFI"
         }
-        2 => {
+        1 => {
             frame[19..21].copy_from_slice(&2_u16.to_be_bytes());
             "ignoring ROUTE-REFRESH for unnegotiated family"
         }
-        3 => {
+        2 => {
             negotiated.peer_enhanced_route_refresh = false;
             frame[21] = 1;
             "ignoring BoRR from peer without Enhanced Route Refresh"
         }
-        4 => {
+        3 => {
             negotiated.peer_enhanced_route_refresh = false;
             frame[21] = 2;
             "ignoring EoRR from peer without Enhanced Route Refresh"
         }
-        5 => {
+        4 => {
             frame[21] = 1;
             "ignoring BoRR before End-of-RIB from Graceful Restart peer"
         }
-        6 | 7 => {
-            negotiated.peer_enhanced_route_refresh = case == 6;
+        5 | 6 => {
+            negotiated.peer_enhanced_route_refresh = case == 5;
             frame[21] = 3;
             "ignoring ROUTE-REFRESH with unknown subtype"
         }
-        8 => {
+        7 => {
             frame = rustbgpd_wire::encode_message(&Message::RouteRefresh(orf_rr(
                 OrfType::AddressPrefix,
                 one_permit_entry(),
@@ -3367,7 +3363,6 @@ fn ignored_refresh_events(
 fn ignored_refresh_warnings_follow_schedule_and_reconnect_reset() {
     use super::super::inbound::InboundWarningClass as Class;
     let classes = [
-        Class::RefreshNotNegotiated,
         Class::RefreshUnknownFamily,
         Class::RefreshUnnegotiatedFamily,
         Class::BorrNotNegotiated,
@@ -3378,11 +3373,6 @@ fn ignored_refresh_warnings_follow_schedule_and_reconnect_reset() {
         Class::OrfNotNegotiated,
     ];
     for (case, class) in classes.into_iter().enumerate() {
-        // Case 0 (a peer without Route Refresh capability) is now accepted:
-        // our own advertisement authorizes its inbound refresh.
-        if case == 0 {
-            continue;
-        }
         let mut fixture = PeerWarningFixture::new();
         let (frame, message) = ignored_refresh_frame(&mut fixture.session, case);
         for count in 1_u64..=16 {
@@ -3618,7 +3608,7 @@ async fn oversized_notification_with_extended_message_keeps_data() {
 }
 
 /// RFC 8654 §4: our advertised Extended Message capability applies while the
-/// peer is still in OpenConfirm. A legal 5000-octet Cease must be decoded,
+/// peer is still in `OpenConfirm`. A legal 5000-octet Cease must be decoded,
 /// not answered with 1/2 Bad Message Length.
 #[tokio::test]
 async fn open_confirm_accepts_a_large_cease_after_our_open() {
