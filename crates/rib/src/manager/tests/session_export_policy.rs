@@ -334,8 +334,8 @@ const COMMANDS: [Command; 7] = [
 ];
 
 /// Run `command` with `policy` for [`peer`]. `gone` drops its reply first.
-fn run(manager: &mut RibManager, command: Command, policy: PolicyChain, gone: bool) {
-    run_naming(manager, command, &[peer()], &policy, gone);
+fn run(manager: &mut RibManager, command: Command, policy: &PolicyChain, gone: bool) {
+    run_naming(manager, command, &[peer()], policy, gone);
 }
 
 /// [`run`] for a batch that names `peers`.
@@ -441,7 +441,7 @@ fn waiting_session(absent: Absent, recorded: PolicyChain) -> RibManager {
 async fn a_command_reaches_the_next_registration(command: Command, absent: Absent) {
     let commanded = chain(PolicyAction::Deny);
     let mut manager = waiting_session(absent, chain(PolicyAction::Permit));
-    run(&mut manager, command, commanded.clone(), false);
+    run(&mut manager, command, &commanded, false);
     match absent {
         Absent::Deferred => {
             assert!(!manager.outbound_peers.contains_key(&peer()));
@@ -492,7 +492,7 @@ async fn a_skipped_command_leaves_the_recorded_policy() {
         let recorded = chain(PolicyAction::Permit);
         let commanded = chain(PolicyAction::Deny);
         let mut manager = waiting_session(Absent::Deferred, recorded.clone());
-        run(&mut manager, command, commanded.clone(), true);
+        run(&mut manager, command, &commanded, true);
         let expected = match command {
             Command::ReplaceAuthoritatively | Command::ApplyPaced => recorded,
             _ => commanded,
@@ -533,7 +533,7 @@ async fn a_refused_batch_leaves_the_recorded_policy() {
                 false,
             );
             assert!(manager.pending_clean_policy_transition.is_some());
-            run(&mut manager, command, commanded.clone(), false);
+            run(&mut manager, command, &commanded, false);
             refused(&manager, command, "another transition runs");
         }
     }
