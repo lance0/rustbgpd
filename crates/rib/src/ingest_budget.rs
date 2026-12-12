@@ -347,15 +347,22 @@ impl FleetIngest {
     }
 
     /// Additional fleet units needed before admission. An already granted,
-    /// free, empty or unmetered envelope needs none. Otherwise charge its
-    /// actual rows, with a floor of [`FLEET_BYPASS_ROWS`] and a ceiling
-    /// of this fleet's bound. Session and distribution counts remain rows.
+    /// free, empty, routeless or unmetered envelope needs none. Otherwise
+    /// charge its actual rows, with a floor of [`FLEET_BYPASS_ROWS`] and a
+    /// ceiling of this fleet's bound. Session and distribution counts remain
+    /// rows.
     #[must_use]
     pub fn rows_needed(&self, update: &RibUpdate) -> u32 {
-        let (Some(_), RibUpdate::SessionRoutes { permit, .. }) = (&self.rows, update) else {
+        let (Some(_), RibUpdate::SessionRoutes { permit, routes }) = (&self.rows, update) else {
             return 0;
         };
-        if permit.fleet.is_some() || permit.free_envelope || permit.routes == 0 {
+        // An ORF update carries no routes: it spends only its own session's
+        // budget and never waits behind other sessions' bulk input.
+        if permit.fleet.is_some()
+            || permit.free_envelope
+            || permit.routes == 0
+            || routes.route_rows().is_none()
+        {
             return 0;
         }
         let charged = permit.routes.max(FLEET_BYPASS_ROWS).min(self.bound);

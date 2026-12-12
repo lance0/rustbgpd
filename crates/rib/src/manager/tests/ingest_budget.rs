@@ -647,3 +647,66 @@ async fn fleet_rows_return_through_the_actor_loop_without_new_input() {
         "channel, parked deque and windows"
     );
 }
+
+/// An ORF update costs its session the whole budget, takes no fleet units,
+/// and returns the charge however the RIB ends it.
+/// Red proof: a charge kept with the filter's installed state, or leaked by
+/// one of the refusals, leaves the session's socket unread for good.
+#[test]
+fn an_orf_update_returns_the_whole_budget_however_it_ends() {
+    use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfMatch, WhenToRefresh};
+
+    const UNREGISTERED: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
+    let entry = |sequence| AddressPrefixOrf {
+        action: OrfAction::Add,
+        match_: OrfMatch::Permit,
+        sequence,
+        min_len: 0,
+        max_len: 0,
+        prefix: Some(Prefix::V4(followed())),
+    };
+    let one = vec![vec![entry(1)]];
+    let too_many = vec![
+        (0..=u32::try_from(crate::orf::MAX_ORF_ENTRIES).unwrap())
+            .map(entry)
+            .collect(),
+    ];
+    let immediate = WhenToRefresh::Immediate;
+    for (case, peer, session_id, when, groups, accepted) in [
+        ("accepted", OBSERVER, 1, immediate, &one, true),
+        ("deferred", OBSERVER, 1, WhenToRefresh::Defer, &one, true),
+        (
+            "over the entry limit",
+            OBSERVER,
+            1,
+            immediate,
+            &too_many,
+            false,
+        ),
+        ("wrong session", OBSERVER, 7, immediate, &one, false),
+        ("unregistered", UNREGISTERED, 1, immediate, &one, false),
+    ] {
+        let (_tx, mut manager) = test_manager();
+        let _observer_rx = connect_peer(&mut manager, OBSERVER, 1, false, true);
+        let budget = IngestBudget::new();
+        let fleet = FleetIngest::new();
+        let (reply, mut answer) = oneshot::channel();
+        let update = metered(
+            RibUpdate::PeerOrfUpdate {
+                peer: peer_v4(peer),
+                session_id,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                when,
+                groups: groups.clone(),
+                reply,
+            },
+            &budget,
+        );
+        assert_eq!(budget.unfinished(), INGEST_BUDGET_ROUTES, "{case}");
+        assert_eq!(fleet.rows_needed(&update), 0, "{case}");
+        manager.handle_update(update);
+        assert_eq!(answer.try_recv().unwrap().is_ok(), accepted, "{case}");
+        assert_eq!(budget.unfinished(), 0, "{case}");
+    }
+}

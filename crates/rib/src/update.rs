@@ -3138,13 +3138,13 @@ pub enum RibUpdate {
         /// Accepted/reply-lost must fence rather than invent cancellation.
         reply: oneshot::Sender<Result<(), crate::dampening::DampeningControlError>>,
     },
-    /// A session's route-bearing message, charged to that session's ingest
-    /// budget until the RIB finishes it. Everything but the permit is the
-    /// wrapped message's; see [`RibUpdate::metered`].
+    /// A session's route-bearing message or ORF update, charged to that
+    /// session's ingest budget until the RIB finishes it. Everything but the
+    /// permit is the wrapped message's; see [`RibUpdate::metered`].
     SessionRoutes {
         /// Returns the routes to the session's budget when dropped.
         permit: crate::ingest_budget::IngestPermit,
-        /// One of the route-bearing variants.
+        /// One of the route-bearing variants, or `PeerOrfUpdate`.
         routes: Box<RibUpdate>,
     },
     /// Original-wire classification for an installed history consumer.
@@ -3408,7 +3408,8 @@ pub enum RibUpdate {
         /// malformed-reset and capacity rules of a single list update, and
         /// the message is followed by at most one resync.
         groups: Vec<Vec<AddressPrefixOrf>>,
-        /// Completion reply.
+        /// Completion reply. The session does not wait for it: the RIB logs
+        /// a refusal, and the message's ingest permit paces the peer.
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Peer session's slow-peer flag changed (LAN-470). Sent only when
@@ -4887,12 +4888,18 @@ pub enum RibUpdate {
 impl RibUpdate {
     /// Charge a route-bearing message to its session's `budget`, one route
     /// per announced or withdrawn entry of any family: a withdrawal fans out
-    /// to as many receivers as an announcement. Any other message is
-    /// returned unchanged and is never held back by the budget.
+    /// to as many receivers as an announcement. An ORF update costs the
+    /// whole budget, since it can re-evaluate the peer's whole table, so a
+    /// session has one unfinished at a time. Any other message is returned
+    /// unchanged and is never held back by the budget.
     #[must_use]
     pub fn metered(self, budget: &Arc<crate::ingest_budget::IngestBudget>) -> Self {
-        let Some(routes) = self.route_rows() else {
-            return self;
+        let routes = match &self {
+            Self::PeerOrfUpdate { .. } => crate::ingest_budget::INGEST_BUDGET_ROUTES,
+            update => match update.route_rows() {
+                Some(routes) => routes,
+                None => return self,
+            },
         };
         Self::SessionRoutes {
             permit: budget.charge(routes),

@@ -139,3 +139,16 @@ restarter or stale-holding helper), but no routes until it sends a plain
 ROUTE-REFRESH or an accepted IMMEDIATE filter within the 4096-entry limit.
 The daemon logs the entry-limit warning and increments
 `bgp_orf_capacity_rejections_total` for the peer and family.
+
+### 2026-12-12 — Transport does not wait for the RIB's reply
+
+The reply deadline in the second 2026-12-07 amendment no longer exists.
+Transport submits the ORF and goes on; the rest of that amendment stands.
+[ADR-0078](0078-inbound-rib-backpressure.md) describes what paces a peer that
+sends many. The RIB logs the updates it refuses or resets, as before, and
+transport no longer repeats them.
+
+A plain ROUTE-REFRESH that follows an ORF is always a request of its own.
+Transport merges refreshes of one family that the RIB has not started, and
+could merge one into a request queued ahead of the ORF, which the RIB answers
+without the new filter.

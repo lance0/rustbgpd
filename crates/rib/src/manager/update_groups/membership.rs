@@ -993,7 +993,9 @@ impl RibManager {
         true
     }
 
-    /// Resolve a chain-only change from an installed, single-family cohort.
+    /// Resolve a chain-only change from one installed unicast cohort.
+    /// The source key fixes both sendable unicast bits. Check every member
+    /// for private families outside the key and for holds on either family.
     /// Single-best RS control is member-specific at inventory and emission;
     /// the shared table retains the same pre-policy attributes as a cold ensure.
     pub(in crate::manager) fn reload_build_pair(
@@ -1046,7 +1048,7 @@ impl RibManager {
             let families = self.peer_sendable_families.get(&peer)?;
             if self.grouped_member_of(peer) != Some(source)
                 || !self.shared_policy_transition_ready_but_replay(peer)
-                || families.len() != 1
+                || families.is_empty()
                 || !families.iter().all(|&family| {
                     matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
                         && !self
