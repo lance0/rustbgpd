@@ -1,10 +1,9 @@
 ### Fixed
 
-- **EVPN reconciler pass timeout on silent kernel checks**: pre-write FDB
-  target and foreign-row checks now return `DataplaneError::Unanswered` on a
-  timeout or closed reply stream, stopping further FDB writes (and shutdown
-  FDB drain) for the current pass after the first wait instead of waiting out
-  the deadline for every remaining MAC. Missing-device (`ENODEV`) and stale
-  target errors remain ordinary per-op failures that do not stop other VNIs or
-  MACs, and skipped MACs are retried cleanly on the next pass without
-  recording an unconfirmed write.
+- **EVPN dataplane timeout when the kernel stops answering**: when the kernel
+  stops answering on the netlink socket during a pre-write target or
+  foreign-entry check, the EVPN dataplane now waits once and stops writing for
+  that round (and stops shutdown cleanup after the first wait). Before, it
+  waited up to 30 seconds for every remaining MAC. An ordinary error for one
+  MAC, such as a missing device, still does not stop other VNIs or MACs, and
+  skipped MACs are retried on the next round.
