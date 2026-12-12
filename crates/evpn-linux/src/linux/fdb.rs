@@ -231,10 +231,11 @@ impl<'a> DumpRows<'a> {
             legacy,
             ..
         } = self;
-        legacy.finish(&mut unicast);
+        let vlan_copies = legacy.finish(&mut unicast);
         FdbDump {
             local,
             unicast,
+            vlan_copies,
             flood,
         }
     }
@@ -249,6 +250,8 @@ pub(crate) struct FdbDump {
     pub(crate) local: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
     /// Per-MAC rows keyed by `(VNI, VLAN, MAC)`.
     pub(crate) unicast: HashMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry>,
+    /// See [`KernelSnapshot::vlan_copies`](crate::KernelSnapshot::vlan_copies).
+    pub(crate) vlan_copies: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// Zero-MAC flood rows as `(VNI, dst, ownership marker)`.
     pub(crate) flood: Vec<(EvpnInstanceId, IpAddr, bool)>,
 }
@@ -751,13 +754,17 @@ impl<'a> LegacyMasterCopies<'a> {
         false
     }
 
-    fn finish(self, rows: &mut UnicastRows) {
+    /// Add the copies whose native master was not seen, and return their keys.
+    fn finish(self, rows: &mut UnicastRows) -> BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)> {
+        let mut alone = BTreeSet::new();
         for (ifindex, (key, row)) in self.copies {
             if self.native_masters.contains(&(ifindex, row.mac)) {
                 continue;
             }
+            alone.insert(key);
             insert_fdb_row(rows, (key, row));
         }
+        alone
     }
 }
 

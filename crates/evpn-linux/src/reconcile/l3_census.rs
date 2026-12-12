@@ -421,11 +421,17 @@ impl ActorState {
             )
     }
 
+    /// Whether passes still adopt the previous daemon's L3 rows.
+    pub(super) fn l3_adoption_open(&self) -> bool {
+        self.l3_adoption_reap_after
+            .is_none_or(|deadline| Instant::now() < deadline)
+    }
+
     pub(super) fn needs_l3_census(&self, intent: &rustbgpd_evpn::DataplaneIntent) -> bool {
         // No configured VRFs after a departure: only outstanding receipts
         // can authorize looking for more rows. Never discover new ones there.
         (!intent.ip_vrfs.is_empty()
-            && (self.l3_adoption_reap_after.is_none() || !intent.remote_ip_prefixes.is_empty()))
+            && (self.l3_adoption_open() || !intent.remote_ip_prefixes.is_empty()))
             || self.l3_receipt_scopes().next().is_some()
     }
 

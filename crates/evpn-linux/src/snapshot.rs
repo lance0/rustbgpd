@@ -925,6 +925,9 @@ pub struct KernelSnapshot {
     /// Kept separate so remote mobility retains its existing takeover behavior.
     pub local_fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
     fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry>,
+    /// Keys in `fdb` that only a bridge without VLAN filtering makes, as
+    /// copies of an entry without a VLAN that this read did not show.
+    pub vlan_copies: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// All-zero-MAC ingress-replication entries per VNI. Kept apart from
     /// `fdb`: one zero-MAC entry holds many destinations, which the
     /// `(VNI, VLAN, MAC)` map would collapse into one.
@@ -982,6 +985,22 @@ impl KernelSnapshot {
         vlan: Option<u16>,
     ) -> Option<KernelFdbEntry> {
         self.fdb.remove(&(vni, vlan, mac))
+    }
+
+    /// Remove the VLAN copies of one entry from the FDB rows.
+    pub(crate) fn remove_vlan_copies(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
+        let first = (vni, None, MacAddress::new([0; 6]));
+        let last = (vni, Some(u16::MAX), MacAddress::new([0xff; 6]));
+        let copies: Vec<_> = self
+            .vlan_copies
+            .range(first..=last)
+            .filter(|key| key.2 == mac)
+            .copied()
+            .collect();
+        for key in copies {
+            self.vlan_copies.remove(&key);
+            self.fdb.remove(&key);
+        }
     }
 
     /// Look up a legacy non-VLAN-aware FDB entry.
@@ -1210,9 +1229,34 @@ pub struct OwnedSet {
     /// Not counted by [`Self::len`] / [`Self::keys`], which describe the
     /// unicast `(VNI, MAC)` rows.
     flood: BTreeSet<(EvpnInstanceId, IpAddr)>,
+    /// Keys given up while the actor still adopts rows; `None` otherwise.
+    pub(crate) released: Option<ReleasedKeys>,
+}
+
+/// Keys at which this process wrote a row that it no longer owns. What
+/// stands there now is not the previous daemon's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReleasedKeys {
+    pub(crate) macs: BTreeSet<(EvpnInstanceId, MacAddress)>,
+    pub(crate) flood: BTreeSet<(EvpnInstanceId, IpAddr)>,
 }
 
 impl OwnedSet {
+    /// Drop the peer-sync rows for which `keep` is false.
+    pub(crate) fn retain_peer_sync(
+        &mut self,
+        keep: impl Fn(&(EvpnInstanceId, Option<u16>, MacAddress), u32) -> bool,
+    ) {
+        let released = &mut self.released;
+        self.peer_sync.retain(|key, port| {
+            let keep = keep(key, *port);
+            if !keep && let Some(released) = released {
+                released.macs.insert((key.0, key.2));
+            }
+            keep
+        });
+    }
+
     /// Record a successful flood-row append.
     pub fn record_flood_applied(&mut self, vni: EvpnInstanceId, dst: IpAddr) {
         self.flood.insert((vni, dst));
@@ -1220,6 +1264,9 @@ impl OwnedSet {
 
     /// Drop a flood row on successful removal or relinquish.
     pub fn record_flood_withdrawn(&mut self, vni: EvpnInstanceId, dst: IpAddr) -> bool {
+        if let Some(released) = &mut self.released {
+            released.flood.insert((vni, dst));
+        }
         self.flood.remove(&(vni, dst))
     }
 
@@ -1259,6 +1306,9 @@ impl OwnedSet {
 
     /// Drop an entry on successful withdraw.
     pub fn record_withdrawn(&mut self, vni: EvpnInstanceId, mac: MacAddress) -> Option<OwnedEntry> {
+        if let Some(released) = &mut self.released {
+            released.macs.insert((vni, mac));
+        }
         self.entries.remove(&(vni, mac))
     }
 

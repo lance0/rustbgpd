@@ -91,6 +91,7 @@ enum L3RouteCover {
 
 #[derive(Debug)]
 struct State {
+    next_dump_edits: DumpEdits<KernelSnapshot>,
     next_l3_dump_edits: DumpEdits<L3AdoptionDump>,
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
@@ -384,6 +385,7 @@ impl InMemoryDataplane {
                 omit_remote_self_in_next_dump: BTreeSet::new(),
                 omit_remote_self_persistent: BTreeSet::new(),
                 omit_remote_fdb_in_next_dump: BTreeSet::new(),
+                next_dump_edits: DumpEdits(VecDeque::new()),
                 next_l3_dump_edits: DumpEdits(VecDeque::new()),
                 remote_fdb_lookup_calls: 0,
                 remote_fdb_lookup_failures: 0,
@@ -493,6 +495,9 @@ impl Dataplane for InMemoryDataplane {
         let omit_all = std::mem::take(&mut state.omit_remote_fdb_in_next_dump);
         for (vni, vlan, mac) in omit_all {
             snap.remove_fdb_in_vlan(vni, mac, vlan);
+        }
+        if let Some(edit) = state.next_dump_edits.0.pop_front() {
+            edit(&mut snap);
         }
         let gate = state.snapshot_gate.take();
         async move {
@@ -3151,9 +3156,19 @@ impl InMemoryHandle {
             .insert((l3vxlan_ifindex, router_mac));
     }
 
-    /// Change what the next `dump_l3_adoption_candidates` reports, not the
-    /// simulated kernel. A Linux dump can skip live rows without an error.
-    /// Further calls queue edits for the dumps after it.
+    /// Change what the next `dump_snapshot` reports, not the simulated
+    /// kernel. A Linux dump can skip live rows without an error. Further
+    /// calls queue edits for the dumps after it.
+    pub fn edit_next_dump(&self, edit: impl FnOnce(&mut KernelSnapshot) + Send + 'static) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .next_dump_edits
+            .0
+            .push_back(Box::new(edit));
+    }
+
+    /// The same for the next `dump_l3_adoption_candidates`.
     pub fn edit_next_l3_dump(&self, edit: impl FnOnce(&mut L3AdoptionDump) + Send + 'static) {
         self.state
             .lock()
