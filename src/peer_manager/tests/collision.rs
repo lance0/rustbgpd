@@ -3544,7 +3544,7 @@ pub(super) fn peer_update(prefix: [u8; 4], extra: Option<rustbgpd_wire::PathAttr
 }
 
 /// Import chain that denies 198.51.100.0/24 and permits everything else.
-fn deny_one_prefix_chain() -> PolicyChain {
+pub(super) fn deny_one_prefix_chain() -> PolicyChain {
     use rustbgpd_policy::{Policy, PolicyAction, PolicyStatement, RouteModifications};
     PolicyChain::new(vec![Policy {
         entries: vec![PolicyStatement {

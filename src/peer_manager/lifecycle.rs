@@ -4064,7 +4064,7 @@ impl PeerManager {
         peer: PeerKey,
         families: Vec<(Afi, Safi)>,
     ) -> Result<(), SoftResetFailure> {
-        self.soft_reset_target(&peer)?.send(families).await
+        self.soft_reset_target(&peer)?.send(families, None).await
     }
 
     /// What an inbound soft reset of `peer` needs, owned, so many peers'
@@ -4097,8 +4097,13 @@ pub(super) struct SoftResetTarget {
 
 impl SoftResetTarget {
     /// Ask the peer to resend `families`; empty asks for every family it
-    /// can be asked for.
-    pub(super) async fn send(self, families: Vec<(Afi, Safi)>) -> Result<(), SoftResetFailure> {
+    /// can be asked for. After a missed state probe, the caller supplies
+    /// one deadline shared by all families instead of a fresh one per family.
+    pub(super) async fn send(
+        self,
+        families: Vec<(Afi, Safi)>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), SoftResetFailure> {
         let address = self.address;
         // An empty request means "everything this peer can be asked for".
         let refresh_all = families.is_empty();
@@ -4114,7 +4119,9 @@ impl SoftResetTarget {
                 self.commands.clone(),
                 *afi,
                 *safi,
-                PEER_LIFECYCLE_COMMAND_TIMEOUT,
+                deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
+                    end.saturating_duration_since(tokio::time::Instant::now())
+                }),
             )
             .await
             {
@@ -4150,8 +4157,8 @@ impl SoftResetTarget {
                             PeerCommandError::RouteRefreshUnsupported => {
                                 SoftResetSession::Unsupported
                             }
+                            // Losing a reply is not proof that the session ended.
                             PeerCommandError::SessionExited
-                            | PeerCommandError::ReplyDropped
                             | PeerCommandError::NotEstablished
                             | PeerCommandError::SendFailed(_) => SoftResetSession::Ending,
                             _ => SoftResetSession::Live,
@@ -4189,7 +4196,7 @@ pub(super) enum SoftResetSession {
     Live,
     /// It did not negotiate Route Refresh, so no retry can succeed.
     Unsupported,
-    /// It is ending: its task exited or dropped the reply, it is no longer
+    /// It is ending: its task exited, it is no longer
     /// Established, or its writer closed (the priority queue is unbounded,
     /// so a failed enqueue means a closed writer). Its routes leave the RIB
     /// with its `PeerDown`.

@@ -1206,7 +1206,7 @@ async fn refresh_validation_dependent(
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
-    match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, target.send(families)).await {
+    match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, target.send(families, None)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(failure)) => {
             let error = failure.error;
@@ -3754,8 +3754,8 @@ impl PeerManager {
     /// `AdjRibIn` is empty until `PeerUp` installs the accepted session
     /// chain. Under `require_clean_convergence` an ambiguous observation
     /// (`SessionGone` / `TimedOut`) fails closed, as it cannot prove the
-    /// session kept the edit; otherwise a peer that is not Established arms
-    /// `pending_refresh` for the retry pipeline.
+    /// session kept the edit. Otherwise the refresh itself can answer a
+    /// missed probe. Only a positive down state skips the request.
     async fn dispatch_deferred_refresh(
         &mut self,
         peer_key: &PeerKey,
@@ -3793,37 +3793,21 @@ impl PeerManager {
                 managed.pending_refresh = true;
             }
         };
-        match state {
+        let missed = match state {
             StateQueryOutcome::State(state) if state.fsm_state == SessionState::Established => {
-                *refresh_count += 1;
-                let mut refreshed = self
-                    .soft_reset_in_reporting_delivery(peer_key.clone(), Vec::new())
-                    .await;
-                if context.install == rustbgpd_transport::ImportPolicyInstall::Restore {
-                    refreshed = self
-                        .reset_unrefreshable_restore(
-                            peer_key,
-                            refreshed,
-                            &mut context.reset_sessions,
-                        )
-                        .await;
-                }
-                let Err(failure) = refreshed else {
-                    return Ok(());
-                };
-                arm_pending_refresh(self);
-                Err(PolicyApplyFailure {
-                    code: RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
-                    message: format!("route refresh: {}", failure.error),
-                    refresh_delivery_began: failure.delivery_began,
-                })
+                false
             }
-            StateQueryOutcome::State(_) if require_clean_convergence => Ok(()),
+            StateQueryOutcome::State(_) => {
+                if !require_clean_convergence {
+                    arm_pending_refresh(self);
+                }
+                return Ok(());
+            }
             StateQueryOutcome::SessionGone | StateQueryOutcome::TimedOut
                 if require_clean_convergence =>
             {
                 arm_pending_refresh(self);
-                Err(PolicyApplyFailure {
+                return Err(PolicyApplyFailure {
                     code: if matches!(state, StateQueryOutcome::SessionGone) {
                         RuntimeConfigPolicyFailureCode::StateSessionGone
                     } else {
@@ -3831,12 +3815,55 @@ impl PeerManager {
                     },
                     message: "Route Refresh target state was not provably Established".to_string(),
                     refresh_delivery_began: false,
+                });
+            }
+            StateQueryOutcome::SessionGone | StateQueryOutcome::TimedOut => true,
+        };
+        *refresh_count += 1;
+        match self
+            .request_policy_refresh(
+                peer_key,
+                missed,
+                context.install,
+                &mut context.reset_sessions,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                arm_pending_refresh(self);
+                if missed && failure.session == super::lifecycle::SoftResetSession::Ending {
+                    return Ok(());
+                }
+                Err(PolicyApplyFailure {
+                    code: RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
+                    message: format!("route refresh: {}", failure.error),
+                    refresh_delivery_began: failure.delivery_began,
                 })
             }
-            _ => {
-                arm_pending_refresh(self);
-                Ok(())
-            }
+        }
+    }
+
+    /// The session checks Established and negotiation at command handling.
+    /// A missed state read is not evidence that its accepted routes are gone.
+    async fn request_policy_refresh(
+        &mut self,
+        peer: &PeerKey,
+        missed: bool,
+        install: rustbgpd_transport::ImportPolicyInstall,
+        reset_sessions: &mut Vec<PeerKey>,
+    ) -> Result<(), super::lifecycle::SoftResetFailure> {
+        let deadline =
+            missed.then(|| tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT);
+        let refreshed = self
+            .soft_reset_target(peer)?
+            .send(Vec::new(), deadline)
+            .await;
+        if install == rustbgpd_transport::ImportPolicyInstall::Restore {
+            self.reset_unrefreshable_restore(peer, refreshed, reset_sessions)
+                .await
+        } else {
+            refreshed
         }
     }
 
@@ -4612,7 +4639,7 @@ impl PeerManager {
         let retry_started = tokio::time::Instant::now();
         let retried = self
             .await_with_readiness(
-                tokio::time::timeout(remaining, target.send(Vec::new())),
+                tokio::time::timeout(remaining, target.send(Vec::new(), None)),
                 operator_reads,
             )
             .await;
@@ -6736,17 +6763,9 @@ impl PeerManager {
         // correctness guarantee — the loop above iterates
         // `self.peers`, which includes dynamic peers.
         //
-        // Gated on (a) the import policy materially changing — re-
-        // applying the same chain (no-op edits, redundant mutations)
-        // shouldn't trigger Route Refresh storms — and (b) the
-        // session being Established. Idle / Connect-state peers
-        // have nothing in AdjRibIn yet; they'll receive routes
-        // under the new policy when the session reaches
-        // Established naturally. Without the Established gate,
-        // `send_route_refresh` would error for any non-Established
-        // peer ("session not Established"), and an operator gRPC
-        // `SetPolicy` issued while one of N peers is mid-reconnect
-        // would fail.
+        // Skip only a peer known to be down. For an ambiguous observation
+        // the session itself can still answer the refresh within one command
+        // allowance. Strict state checks have already failed closed above.
         //
         // Failure for an Established peer bubbles up to
         // `apply_policy_change_owned`'s caller — for SIGHUP reloads, that
@@ -6762,21 +6781,27 @@ impl PeerManager {
         // A restore whose peer did not negotiate Route Refresh resets the
         // session instead, which already holds the restored chain
         // (`reset_unrefreshable_restore`).
-        if needs_refresh && is_established {
-            let mut refreshed = self
-                .soft_reset_in_reporting_delivery(peer_key.clone(), Vec::new())
+        if needs_refresh && !is_known_non_established {
+            let mut unreported = Vec::new();
+            let refreshed = self
+                .request_policy_refresh(
+                    &peer_key,
+                    !is_established,
+                    install,
+                    reset_sessions.unwrap_or(&mut unreported),
+                )
                 .await;
-            if install == rustbgpd_transport::ImportPolicyInstall::Restore {
-                let mut unreported = Vec::new();
-                refreshed = self
-                    .reset_unrefreshable_restore(
-                        &peer_key,
-                        refreshed,
-                        reset_sessions.unwrap_or(&mut unreported),
-                    )
-                    .await;
-            }
             if let Err(failure) = refreshed {
+                if !is_established
+                    && !rfc8212_refresh_required
+                    && failure.session == super::lifecycle::SoftResetSession::Ending
+                {
+                    if let Some(managed) = self.peers.get_mut(&peer_key) {
+                        managed.pending_refresh = true;
+                    }
+                    self.record_import_retention(retention_claim, &peer_key);
+                    return Ok(());
+                }
                 let error = failure.error;
                 match refresh_failure {
                     RefreshFailureHandling::Fatal => {
@@ -6820,23 +6845,8 @@ impl PeerManager {
                 w.import.pending = false;
             }
         } else if needs_refresh {
-            // `!is_established` here means one of: the peer really is
-            // Idle / Connect / OpenSent (no AdjRibIn to refresh — the
-            // refresh next call would be a no-op), OR
-            // a typed state query timed out or lost its session task for an
-            // actually-Established peer and the ordinary best-effort path does
-            // not require a clean-state proof. Re-arm `pending_refresh`
-            // unconditionally so that a subsequent call — once the session unblocks
-            // or the peer reaches Established — fires the refresh.
-            // Without this, a fresh `import_changed = true` in this
-            // call combined with a stale state query would silently
-            // drop refresh intent: bookkeeping advances, the retry
-            // sees `import_changed = false`, and AdjRibIn routes
-            // accepted under the prior policy stay stuck. The
-            // wasted-refresh cost on a genuinely Idle peer (next call
-            // sends Route Refresh against an empty / freshly-populated
-            // AdjRibIn) is small and acceptable next to silent
-            // staleness.
+            // The session answered down. Preserve the existing retry intent
+            // without waiting on a command it cannot honor.
             if let Some(managed) = self.peers.get_mut(&peer_key) {
                 managed.pending_refresh = match refresh_failure {
                     RefreshFailureHandling::BestEffortRestorePrior { pending_refresh } => {

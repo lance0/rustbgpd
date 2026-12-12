@@ -1542,164 +1542,170 @@ async fn rib_failure_preserves_pending_refresh_for_retry() {
     let _ = rib_drainer.await;
 }
 
-/// Stale-state-query regression: when
-/// `query_state_timeout` returns None — because the session task
-/// is back-pressured past the deadline and missed answering
-/// `QueryState` — `is_established` reads false even for a peer
-/// that is genuinely Established. With a fresh
-/// `import_changed = true`, the prior code (`else if
-/// had_pending_refresh && !is_established`) wouldn't re-arm
-/// `pending_refresh` because nothing was inherited; the function
-/// would advance bookkeeping, return Ok, and the next call would
-/// see `import_changed = false` and silently never fire refresh.
-/// `AdjRibIn` routes accepted under the prior import policy
-/// would stay stuck against a session that now had the new
-/// policy.
-///
-/// Fix: re-arm `pending_refresh` whenever
-/// `needs_refresh && !is_established`, regardless of whether
-/// the intent was inherited or freshly generated. This subsumes
-/// the prior `had_pending_refresh && !is_established` branch and
-/// covers the stale-query case that's indistinguishable from
-/// genuine Idle from this side.
-///
-/// The "wasted refresh on truly-Idle peer" cost is real but
-/// small (Route Refresh against an empty `AdjRibIn` is a no-op
-/// on the wire) and is the right tradeoff against silent
-/// stale-routes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the stale-query regression keeps fencing and retry assertions together"
-)]
-#[tokio::test]
-async fn stale_query_state_re_arms_pending_refresh() {
-    use rustbgpd_policy::{Policy, PolicyAction};
-    use rustbgpd_transport::PeerCommand;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+#[derive(Clone, Copy, Debug)]
+enum RefreshAnswer {
+    Accepted,
+    Dropped,
+    Silent,
+    FirstFamilyOnly,
+    NotEstablished,
+    Exited,
+    WriterClosed,
+    Unsupported,
+}
 
-    let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
-    let route_refresh_calls = Arc::new(AtomicU32::new(0));
-    let route_refresh_calls_in_task = route_refresh_calls.clone();
+/// Keep the channel alive even when one reply is lost. Wait for the receiver
+/// to close to distinguish a real query timeout from a dropped reply.
+fn import_probe_handle(
+    addr: IpAddr,
+    miss: bool,
+    answer: RefreshAnswer,
+    requests: Arc<AtomicUsize>,
+) -> PeerHandle {
+    use rustbgpd_transport::PeerCommandError;
+
+    let (tx, mut rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
+        let mut installed = false;
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
+                    installed = true;
+                    reply.send(Ok(())).unwrap();
                 }
+                PeerCommand::QueryState { mut reply } if installed && miss => reply.closed().await,
                 PeerCommand::QueryState { reply } => {
-                    // Drop the reply — caller observes None,
-                    // simulating a back-pressured session that
-                    // missed the deadline. From `update_runtime_policies`'s
-                    // perspective this is indistinguishable from
-                    // a genuinely Idle peer; the fix must re-arm
-                    // pending_refresh regardless.
-                    drop(reply);
+                    let mut state = policy_test_peer_state(addr, SessionState::Established);
+                    state.negotiated_session = Some(test_negotiated_session(true));
+                    let _ = reply.send(state);
                 }
-                PeerCommand::SendRouteRefresh { reply, .. } => {
-                    route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                PeerCommand::SendRouteRefresh { mut reply, .. } => {
+                    let index = requests.fetch_add(1, Ordering::Relaxed);
+                    let result = match answer {
+                        RefreshAnswer::Accepted => Ok(()),
+                        RefreshAnswer::FirstFamilyOnly if index == 0 => {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            Ok(())
+                        }
+                        RefreshAnswer::Silent | RefreshAnswer::FirstFamilyOnly => {
+                            reply.closed().await;
+                            continue;
+                        }
+                        RefreshAnswer::Dropped => continue,
+                        RefreshAnswer::NotEstablished => Err(PeerCommandError::NotEstablished),
+                        RefreshAnswer::Exited => Err(PeerCommandError::SessionExited),
+                        RefreshAnswer::WriterClosed => {
+                            Err(PeerCommandError::SendFailed("closed".into()))
+                        }
+                        RefreshAnswer::Unsupported => {
+                            Err(PeerCommandError::RouteRefreshUnsupported)
+                        }
+                    };
+                    reply.send(result).unwrap();
                 }
-                PeerCommand::Shutdown => break,
                 _ => {}
             }
         }
         Ok(())
     });
-    let handle = PeerHandle::from_parts(tx, task);
+    PeerHandle::from_parts(tx, task)
+}
 
-    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
-    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
-    let metrics = BgpMetrics::new();
-    let mut mgr = PeerManager::new(
-        cmd_rx,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
-        None,
-        None,
-        metrics,
-        rib_tx,
-        None,
-    );
-    let task_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let peer_config = make_config(task_addr, 65002);
-    let transport = mgr.build_transport_config(&peer_config);
-    let hold = transport.peer.hold_time;
-    mgr.peers.insert(
-        key(task_addr),
-        ManagedPeer::new(
-            handle,
-            1,
-            ManagedPeerState {
-                admin_down: None,
-                policy_known_down: false,
-                import_install_unknown: false,
-                export_install_unknown: false,
-                remote_asn: 65002,
-                description: "test".to_string(),
-                peer_group: None,
-                enabled: true,
-                hold_time: Some(hold),
-                max_prefixes: None,
-                max_prefix_restart_seconds: None,
-                transport_config: transport,
-                import_policy: None,
-                export_policy: None,
-                pending_inbound: None,
-                is_dynamic: false,
-                rfc8212_external: false,
-                tcp_ao_protected: false,
-                accepted_dynamic_range: None,
-                pending_refresh: false,
-                pending_export_apply: false,
-                tcp_ao_rotation: TcpAoRotationStatus::default(),
-                advertise_graceful_shutdown: false,
-            },
-        ),
-    );
+#[tokio::test(start_paused = true)]
+async fn missed_state_read_does_not_mask_a_lost_refresh_reply() {
+    for (answer, ending) in [
+        (RefreshAnswer::Dropped, false),
+        (RefreshAnswer::Silent, false),
+        (RefreshAnswer::Unsupported, false),
+        (RefreshAnswer::NotEstablished, true),
+        (RefreshAnswer::Exited, true),
+        (RefreshAnswer::WriterClosed, true),
+    ] {
+        let mut mgr = test_peer_manager();
+        let addr = "192.0.2.1".parse().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let handle = import_probe_handle(addr, true, answer, Arc::clone(&requests));
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+        let start = tokio::time::Instant::now();
+        let result = mgr
+            .update_runtime_policies(addr, Some(deny_policy_chain()), None)
+            .await;
+        assert_eq!(result.is_ok(), ending, "{answer:?}: {result:?}");
+        assert!(mgr.peers[&key(addr)].pending_refresh);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        if matches!(answer, RefreshAnswer::Silent) {
+            assert_eq!(
+                start.elapsed(),
+                PEER_QUERY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT
+            );
+        }
+    }
+}
 
-    let chain = PolicyChain::new(vec![Policy {
-        entries: Vec::new(),
-        default_action: PolicyAction::Deny,
-    }]);
-
-    // Fresh import_changed=true; both apply paths succeed; query
-    // returns None (stale). Without the fix, this call returns
-    // Ok and silently loses refresh intent.
-    let result = mgr
-        .update_runtime_policies(task_addr, Some(chain), None)
-        .await;
-
-    assert!(
-        result.is_ok(),
-        "Stale query state must NOT be treated as a failure — the call should \
-         succeed (apply paths did) and just defer the refresh via pending_refresh. \
-         Got: {result:?}"
+#[tokio::test(start_paused = true)]
+async fn missed_probe_shares_one_refresh_deadline_across_families() {
+    let mut mgr = test_peer_manager();
+    let addr = "192.0.2.1".parse().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let handle = import_probe_handle(
+        addr,
+        true,
+        RefreshAnswer::FirstFamilyOnly,
+        Arc::clone(&requests),
     );
-
-    let managed = mgr.peers.get(&key(task_addr)).expect("peer present");
-    assert!(
-        managed.pending_refresh,
-        "pending_refresh MUST be re-armed when query_state_timeout returned None \
-         with a fresh import_changed=true. The prior code only re-armed when the \
-         pending flag was *inherited*; a fresh refresh intent under a stale query \
-         was silently lost. Without this re-arm, the retry would see \
-         import_changed=false (bookkeeping advanced) and never fire refresh, \
-         leaving AdjRibIn stuck on the prior import policy."
-    );
-    assert!(
-        managed.import_policy.is_some(),
-        "managed.import_policy correctly advanced — session ACKed the new policy. \
-         The query was stale, but the apply itself succeeded."
-    );
+    insert_test_managed_peer(&mut mgr, addr, handle, false);
+    mgr.peers
+        .get_mut(&key(addr))
+        .unwrap()
+        .transport_config
+        .peer
+        .families
+        .push((Afi::Ipv6, Safi::Unicast));
+    let start = tokio::time::Instant::now();
+    mgr.update_runtime_policies(addr, Some(deny_policy_chain()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    assert!(mgr.peers[&key(addr)].pending_refresh);
     assert_eq!(
-        route_refresh_calls.load(Ordering::SeqCst),
-        0,
-        "Route Refresh must NOT have fired in this call — soft_reset_in is gated \
-         on Established (via query_state_timeout result), and the query was stale. \
-         The retry-on-next-call path is what fires refresh once the query unblocks."
+        start.elapsed(),
+        PEER_QUERY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_import_probes_cost_one_refresh_per_changed_peer() {
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    for count in [8_u8, 32] {
+        for slow in [1, count] {
+            let mut mgr = test_peer_manager();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let mut targets = Vec::new();
+            for i in 0..count {
+                let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, i + 1));
+                let handle = import_probe_handle(
+                    address,
+                    i < slow,
+                    RefreshAnswer::Accepted,
+                    Arc::clone(&requests),
+                );
+                insert_test_managed_peer(&mut mgr, address, handle, false);
+                targets.push(ResolvedPeerPolicy {
+                    address,
+                    interface: None,
+                    import_policy: Some(deny_policy_chain()),
+                    export_policy: None,
+                });
+            }
+            let start = tokio::time::Instant::now();
+            mgr.apply_resolved_policy_snapshot_classified(targets, false)
+                .await
+                .unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), usize::from(count));
+            assert_eq!(start.elapsed(), PEER_QUERY_TIMEOUT * u32::from(slow));
+        }
+    }
 }
 
 /// A single scoped peer selects the exact managed handle and preserves refusals.

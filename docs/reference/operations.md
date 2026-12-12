@@ -881,10 +881,12 @@ What happens:
    independently reloadable families in separate reloads.
 5. **Automatic Route Refresh on import-policy hot-apply** — when a
    peer's effective import chain changes (whether triggered by a
-   SIGHUP reload or a gRPC mutation), the peer manager issues
-   `soft_reset_in` (gated on Established) so routes already in
-   `AdjRibIn` get re-evaluated against the new policy. Operators no
-   longer need to run `refresh-in` manually after a chain swap.
+   SIGHUP reload or a gRPC mutation), the peer manager requests a
+   replay from Established peers. A missed state query alone no longer
+   skips that request during an edit or rollback. Reloads that require
+   a confirmed state still stop if they cannot obtain one. A successful
+   request means the session accepted it, not that the peer has finished
+   replaying its routes.
 
 Outside configuration transactions, a pending neighbor inventory or detail
 snapshot allows a bounded batch of policy-statistics reads to proceed while

@@ -7250,8 +7250,8 @@ async fn generation_retargets_a_peer_left_behind_by_an_honor_fan_out() {
 /// A peer that took the honored chain but did not get its Route Refresh is
 /// named as left behind, and the next generation heals it through the
 /// pending refresh alone: its installed chain already matches the config.
-/// Two causes: a lost state query (the fan-out's call succeeds with the
-/// refresh deferred) and a rejected Route Refresh (the call fails).
+/// A closed writer after a missed probe defers the refresh. The same
+/// rejection on a confirmed Established session fails the call.
 #[tokio::test]
 async fn honor_fan_out_names_and_generation_heals_a_peer_owing_route_refresh() {
     for lost_state_query in [false, true] {
@@ -7262,15 +7262,14 @@ async fn honor_fan_out_names_and_generation_heals_a_peer_owing_route_refresh() {
             harness.counters[&owed]
                 .drop_state_after
                 .store(1, Ordering::SeqCst);
-        } else {
-            harness.counters[&owed]
-                .refresh_failures
-                .lock()
-                .unwrap()
-                .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
-                    "injected writer rejection".to_string(),
-                ));
         }
+        harness.counters[&owed]
+            .refresh_failures
+            .lock()
+            .unwrap()
+            .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
+                "injected writer rejection".to_string(),
+            ));
 
         let partial = harness
             .mgr
@@ -7680,11 +7679,16 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
     harness.counters[&owed]
         .drop_state_after
         .store(1, Ordering::SeqCst);
+    harness.counters[&owed]
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .push_back(rustbgpd_transport::PeerCommandError::NotEstablished);
     let partial = harness
         .mgr
         .set_honor_graceful_shutdown(true, None)
         .await
-        .expect_err("a lost state query leaves the refresh owed");
+        .expect_err("a peer that went down still owes the refresh");
     assert_eq!(partial.failed.len(), 1);
     assert_eq!(partial.failed[0].1, "route refresh owed");
     assert!(harness.mgr.peers[&key(owed)].pending_refresh);
@@ -7695,9 +7699,8 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
         .route_refreshes
         .load(Ordering::SeqCst);
 
-    harness.counters[&owed]
-        .drop_state_after
-        .store(0, Ordering::SeqCst);
+    // The state read still gets no answer. Only the refresh reply proves
+    // that the live session accepted the re-drive.
     harness
         .mgr
         .set_honor_graceful_shutdown(true, None)
