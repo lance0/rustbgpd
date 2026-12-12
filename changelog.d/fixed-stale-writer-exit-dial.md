@@ -8,5 +8,5 @@
   the new attempt's own result. A connection reset right after accept is
   counted once instead of twice, and keeps its reason in `last_error` even
   when only the writer reports it; the double count had made the next retry
-  wait longer than configured. An RFC 9687 send-hold expiry that is ignored this way
-  is still counted in `bgp_send_hold_expirations_total`.
+  wait longer than configured. An RFC 9687 send-hold expiry that is ignored this
+  way is still counted in `bgp_send_hold_expirations_total`.

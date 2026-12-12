@@ -520,7 +520,8 @@ async fn connection_reset_in_open_sent_counts_one_failure() {
             session.last_error
         );
         // A writer that saw the reset reports an I/O error whose reason must
-        // have been kept; a writer with nothing to write stays quiet.
+        // have been kept. If the dial itself was reset there is no writer, so no
+        // exit is seen.
         if exit == Some(true) {
             assert!(!session.last_error.is_empty(), "no reason recorded");
         }
