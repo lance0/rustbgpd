@@ -3870,6 +3870,31 @@ mod tests {
     }
 
     #[test]
+    fn still_referenced_display_reports_omitted_count_when_capped() {
+        let exact = CatalogMutationError::StillReferenced {
+            kind: "peer group",
+            name: "ixp".into(),
+            references: (1..=16).map(|i| format!("neighbor 10.0.0.{i}")).collect(),
+        };
+        let exact_msg = exact.to_string();
+        assert!(exact_msg.contains("neighbor 10.0.0.16"));
+        assert!(!exact_msg.contains("more"));
+
+        let capped = CatalogMutationError::StillReferenced {
+            kind: "peer group",
+            name: "ixp".into(),
+            references: (1..=20).map(|i| format!("neighbor 10.0.0.{i}")).collect(),
+        };
+        let capped_msg = capped.to_string();
+        assert!(capped_msg.contains("neighbor 10.0.0.16"));
+        assert!(!capped_msg.contains("neighbor 10.0.0.17"));
+        assert!(
+            capped_msg.ends_with(", and 4 more"),
+            "capped display must report omitted count: {capped_msg}"
+        );
+    }
+
+    #[test]
     fn fully_compensated_status_preserves_original_status_and_adds_marker() {
         let mut metadata = tonic::metadata::MetadataMap::new();
         metadata.insert("existing-trailer", "kept".parse().unwrap());

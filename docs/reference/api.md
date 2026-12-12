@@ -1647,9 +1647,9 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 | `ListPolicies` | List named TOML policy definitions; excludes `.rpol` policies |
 | `GetPolicy` | Return one named TOML policy definition; does not look up `.rpol` policies |
 | `SetPolicy` | Create or replace a named policy definition |
-| `DeletePolicy` | Delete a named policy definition (rejected while referenced) |
+| `DeletePolicy` | Delete a named policy definition (`NOT_FOUND` if absent; `FAILED_PRECONDITION` listing blocking references while referenced) |
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
-| `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set |
+| `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set (`DeleteNeighborSet` returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` while referenced) |
 | `GetGlobalPolicyChains` | Return global import/export chain assignments |
 | `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained input at commit if the connection was already down at install or dropped with a required replay still outstanding. If that connection drops after commit with replay still outstanding, it withdraws its input on disconnect instead. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart). An export-only change does not withdraw retained input. Ambiguous sessions (`SessionGone` / state-query timeout) fail closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
 | `ClearGlobalImportChain` / `ClearGlobalExportChain` | Remove the global chain assignment |
@@ -1911,7 +1911,7 @@ subset of the member's effective configured families.
 | `ListPeerGroups` | List peer-group definitions ordered by name; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` |
 | `GetPeerGroup` | Return one peer-group definition |
 | `SetPeerGroup` | Create or replace a peer-group definition |
-| `DeletePeerGroup` | Delete a peer-group definition (rejected while referenced) |
+| `DeletePeerGroup` | Delete a peer-group definition (`NOT_FOUND` if absent; `FAILED_PRECONDITION` listing blocking references while referenced by a neighbor, dynamic range, neighbor set, or FIB table allow list) |
 | `SetNeighborPeerGroup` | Assign one neighbor to a peer group |
 | `ClearNeighborPeerGroup` | Remove a neighbor's peer-group reference |
 

@@ -499,6 +499,12 @@ impl CatalogMutationError {
     }
 }
 
+/// Maximum number of referencing owners rendered inline in a
+/// [`CatalogMutationError::StillReferenced`] error message before summarizing
+/// the remaining count (`", and N more"`). Keeps gRPC status headers bounded
+/// on large fleets without ever making the list appear shorter than it is.
+const MAX_DISPLAYED_REFERENCES: usize = 16;
+
 impl std::fmt::Display for CatalogMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -511,11 +517,16 @@ impl std::fmt::Display for CatalogMutationError {
                 kind,
                 name,
                 references,
-            } => write!(
-                f,
-                "{kind} {name} is still referenced by {}",
-                references.join(", ")
-            ),
+            } => {
+                write!(f, "{kind} {name} is still referenced by ")?;
+                let shown = references.len().min(MAX_DISPLAYED_REFERENCES);
+                f.write_str(&references[..shown].join(", "))?;
+                let omitted = references.len().saturating_sub(shown);
+                if omitted > 0 {
+                    write!(f, ", and {omitted} more")?;
+                }
+                Ok(())
+            }
         }
     }
 }

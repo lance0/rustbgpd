@@ -29,7 +29,7 @@ use crate::config::{
     normalized_discard_path_attributes,
 };
 use crate::policy_admin::{
-    CatalogKind, apply_config_event, apply_peer_group_definition, catalog_config_error,
+    apply_config_event, apply_peer_group_definition, catalog_config_error, precheck_catalog_delete,
 };
 
 use super::ManagedPeerState;
@@ -6959,14 +6959,7 @@ impl PeerManager {
         event: ConfigEvent,
         affected_peers: Option<Vec<PeerKey>>,
     ) -> OwnedCatalogMutationOutcome {
-        let deletion = match &event {
-            ConfigEvent::DeletePolicy { name, .. } => Some((CatalogKind::Policy, name)),
-            ConfigEvent::DeleteNeighborSet { name, .. } => Some((CatalogKind::NeighborSet, name)),
-            _ => None,
-        };
-        if let Some((kind, name)) = deletion
-            && let Err(error) = kind.check_references(&self.current_config, name)
-        {
+        if let Err(error) = precheck_catalog_delete(&self.current_config, &event) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }
         if let ConfigEvent::SetPolicy { name, .. } = &event
@@ -7874,9 +7867,7 @@ impl PeerManager {
         affected_peers: Vec<PeerKey>,
         listener_converged: bool,
     ) -> OwnedCatalogMutationOutcome {
-        if let ConfigEvent::DeletePeerGroup { name, .. } = &event
-            && let Err(error) = CatalogKind::Group.check_references(&self.current_config, name)
-        {
+        if let Err(error) = precheck_catalog_delete(&self.current_config, &event) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }
 
