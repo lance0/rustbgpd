@@ -33,6 +33,7 @@ use tracing::warn;
 
 use super::link_carrier::RTNLGRP_LINK;
 use super::read_links;
+use super::request::LOOKUP_TIMEOUT;
 use crate::error::DataplaneError;
 
 /// One kernel link as the core-isolation hold sees it.
@@ -144,12 +145,21 @@ impl AdminLinks {
     /// Read one link by ifindex; `Ok(None)` when no such link exists.
     ///
     /// # Errors
-    /// [`DataplaneError::Other`] on any other netlink failure.
+    /// [`DataplaneError::Other`] on any other netlink failure, if the
+    /// connection ends first, or without an answer within 5 seconds. An event
+    /// flood can make the kernel drop the answer.
     pub async fn get(&self, ifindex: u32) -> Result<Option<AdminLinkState>, DataplaneError> {
         let mut stream = self.handle.link().get().match_index(ifindex).execute();
-        match stream.try_next().await {
+        let Ok(answer) = tokio::time::timeout(LOOKUP_TIMEOUT, stream.try_next()).await else {
+            return Err(DataplaneError::Other(format!(
+                "link {ifindex} read: no answer within {LOOKUP_TIMEOUT:?}"
+            )));
+        };
+        match answer {
             Ok(Some(message)) => Ok(parse_link(&message)),
-            Ok(None) => Ok(None),
+            Ok(None) => Err(DataplaneError::Other(format!(
+                "link {ifindex} read: the connection ended without an answer"
+            ))),
             Err(rtnetlink::Error::NetlinkError(e)) if e.raw_code() == -libc::ENODEV => Ok(None),
             Err(e) => Err(DataplaneError::Other(format!("link {ifindex} read: {e}"))),
         }
@@ -295,6 +305,21 @@ mod tests {
             vec![],
         );
         assert_eq!(AdminLinks { handle }.dump().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_an_error_not_a_missing_link() {
+        let handle = super::super::scripted_socket::handle(|_| panic!("the connection ends"));
+        assert!(AdminLinks { handle }.get(7).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_kernel_is_an_error_not_a_missing_link() {
+        let handle = super::super::scripted_socket::handle(|_| vec![]);
+        let answer = tokio::time::timeout(LOOKUP_TIMEOUT * 2, AdminLinks { handle }.get(7))
+            .await
+            .expect("the lookup waited without a limit");
+        assert!(answer.is_err());
     }
 
     /// Both kinds of connection report the end of a dump.

@@ -989,6 +989,29 @@ async fn release_helper_drops_only_entries_whose_link_is_gone() {
     assert_eq!(names(&kept), ["m0", "m1"], "m0 unknown, m1 still down");
 }
 
+/// Nothing may wait forever while the receipt is locked, and no answer
+/// must not count as "gone". The check before a write asks the same way.
+#[tokio::test(start_paused = true)]
+async fn silent_kernel_keeps_every_entry() {
+    let silent = || AdminLinks::from_handle(crate::scripted_socket::handle(|_| vec![]));
+    let listed = [link(3, "bond0", None, true)];
+    let limit = std::time::Duration::from_secs(60);
+    let mut controller = controller_with_three_members();
+    controller.links = Some(silent());
+    let started = tokio::time::timeout(limit, controller.reconcile_at_start(&listed)).await;
+    assert!(started.expect("startup waits without a limit").is_err());
+    assert_eq!(names(&controller.receipt), ["m0", "m1", "m2"]);
+    let listed_down = [link(3, "bond0", None, true), link(7, "m0", Some(3), false)];
+    let entry = controller.receipt[0].clone();
+    let raised = tokio::time::timeout(limit, controller.release_entry(&entry, &listed_down)).await;
+    raised.expect("the check before a write waits without a limit");
+    assert_eq!(names(&controller.receipt), ["m0", "m1", "m2"]);
+
+    let entries = controller.receipt;
+    let release = release_entries(&silent(), &host(), &listed, entries).await;
+    assert_eq!(names(&release.unwrap()), ["m0", "m1", "m2"]);
+}
+
 #[test]
 fn ambiguous_entry_is_stale_only_with_nothing_left_down() {
     use super::receipt::ambiguous_entry_is_stale as stale;
