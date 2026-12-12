@@ -5803,14 +5803,33 @@ impl PeerManager {
         let mut rib_budget = LazyRibBudget::default();
         let mut repairs = Vec::new();
         let mut owed_exports = Vec::new();
+        let mut needs_room = false;
+        for dependent in dependents {
+            let key = &dependent.peer;
+            let peer = &self.peers[key];
+            if !(dependent.export && peer.pending_export_apply) {
+                continue;
+            }
+            // Only a known installed policy of the sole session can be resent.
+            if peer.export_install_unknown || peer.pending_inbound.is_some() {
+                return Err(unsettled_export(key));
+            }
+            // A session that went down has no registration and sends nothing.
+            needs_room |= peer
+                .handle()
+                .capture_export_registration(self.rib_peer_of(key), peer.session_id())
+                .is_some();
+        }
+        // Before the RIB proofs below, which wait longer for the same queue.
+        if needs_room {
+            self.require_rib_room(OperatorReadAdmission::Served)
+                .await
+                .map_err(|failure| failure.message)?;
+        }
         for dependent in dependents {
             let key = &dependent.peer;
             let peer = &self.peers[key];
             let export_owed = dependent.export && peer.pending_export_apply;
-            // Only a known installed policy of the sole session can be resent.
-            if export_owed && (peer.export_install_unknown || peer.pending_inbound.is_some()) {
-                return Err(unsettled_export(key));
-            }
             let owner = if dependent.import && peer.pending_refresh {
                 // Resolution visits sorted live keys, excluding removals,
                 // replacements and unresolved dynamic peers.
@@ -5854,13 +5873,8 @@ impl PeerManager {
         // Finish OLD before any candidate effect or rollback snapshot.
         // A sibling's refusal must not undo an acknowledged repair.
         let settled = !repairs.is_empty() || !owed_exports.is_empty();
-        if !owed_exports.is_empty() {
-            self.require_rib_room(OperatorReadAdmission::Served)
-                .await
-                .map_err(|failure| failure.message)?;
-            for key in owed_exports {
-                self.finish_owed_export(key, &mut rib_budget).await?;
-            }
+        for key in owed_exports {
+            self.finish_owed_export(key, &mut rib_budget).await?;
         }
         if !repairs.is_empty() {
             let deadline =
