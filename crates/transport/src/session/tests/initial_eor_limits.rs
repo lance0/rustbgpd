@@ -1040,6 +1040,81 @@ impl Receiver {
     }
 }
 
+async fn capped_replay_peer() -> (Receiver, PeerSession, TcpStream) {
+    let mut receiver = Receiver::start();
+    let (mut first, _wire) = receiver.connect(1, false).await;
+    first.process_update(replay_path(1, 2, 65001)).await;
+    assert_eq!(receiver.held().await, ([1, 0], 0));
+    first.handle_tcp_disconnect();
+    first.drive_fsm(Event::TcpConnectionFails).await;
+    let (mut second, wire) = receiver.connect(2, true).await;
+    assert_eq!(receiver.held().await, ([1, 0], 1));
+    second.config.max_prefix_action = crate::config::MaxPrefixAction::Block;
+    (receiver, second, wire)
+}
+
+fn replay_path(index: u8, path_id: u32, asn: u32) -> UpdateMessage {
+    UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            prefix: v4_prefix(index),
+            path_id,
+        }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![asn])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
+        ],
+        true,
+        true,
+        Ipv4UnicastMode::Body,
+    )
+}
+
+#[tokio::test]
+async fn gr_replay_path_block_withdraws_beyond_rejected_inventory() {
+    for asn in [65001, 65002] {
+        let (mut receiver, mut session, _wire) = capped_replay_peer().await;
+        session.config.max_prefixes_received_ipv4 = Some(10);
+        session.config.peer.paths_limit_receive_max = 1;
+        session.install_import_policy(Some(PolicyChain::new(vec![Policy {
+            entries: vec![],
+            default_action: PolicyAction::Deny,
+        }])));
+        // Policy rejection and AS loop (treat-as-withdraw) have separate admission sites.
+        session.process_update(replay_path(1, 1, asn)).await;
+        assert_eq!(receiver.held().await, ([1, 0], 1));
+        session.process_update(replay_path(1, 2, asn)).await;
+        assert_eq!(session.rejected_paths.len(), 1);
+        assert!(
+            session
+                .rejected_paths
+                .contains(&(Prefix::V4(v4_prefix(1)), 1))
+        );
+        assert!(session.received_eor_families.is_empty());
+        assert_eq!(receiver.held().await, ([0, 0], 0), "AS {asn}");
+    }
+}
+
+#[tokio::test]
+async fn gr_replay_prefix_block_retires_the_old_route_when_replay_order_changes() {
+    for received in [false, true] {
+        let (mut receiver, mut session, _wire) = capped_replay_peer().await;
+        if received {
+            session.config.max_prefixes_received_ipv4 = Some(1);
+        } else {
+            session.config.max_prefixes_ipv4 = Some(1);
+        }
+        session.process_update(replay_path(2, 1, 65001)).await;
+        assert_eq!(receiver.held().await, ([2, 0], 1));
+        session.process_update(replay_path(1, 2, 65001)).await;
+        assert!(session.received_eor_families.is_empty());
+        assert_eq!(receiver.held().await, ([1, 0], 0), "received={received}");
+    }
+}
+
 /// The server restarts, and the receiver holds every path as stale. It
 /// replays the new session's bytes frame by frame: each family's End-of-RIB
 /// comes after all of its paths were sent again, so it removes none.
