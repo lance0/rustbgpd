@@ -2573,11 +2573,6 @@ async fn stop_before_the_dial_finishes_keeps_the_notification_reason() {
     assert_eq!(session.fsm.state(), SessionState::Idle);
     session.config.remote_addr = "127.0.0.1:9".parse().unwrap();
     let _ = session.handle_command(PeerCommand::Start).await;
-    eprintln!(
-        "AFTER START flag={} connect={}",
-        session.notification_ended_connection,
-        session.connect_task.is_some()
-    );
     assert!(session.connect_task.is_some(), "Start must launch the dial");
     let _ = session
         .handle_command(PeerCommand::Stop { reason: None })
