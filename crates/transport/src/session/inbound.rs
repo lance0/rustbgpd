@@ -47,6 +47,7 @@ pub(super) enum InboundWarningClass {
     EorrNotNegotiated,
     BorrBeforeEor,
     RefreshUnknownSubtype,
+    OrfRibReply,
     /// Must stay the last variant: `COUNT` derives from it.
     OrfNotNegotiated,
 }
