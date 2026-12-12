@@ -33,6 +33,10 @@ use prometheus::{
 // Removal order is index first, then the live vec: a child rebuilt between
 // the two is indexed and live; the reverse order can leave it live but no
 // longer indexed.
+//
+// A series removed by one caller while another is re-creating it can leave a
+// detached child in the index until that peer's next reap. It is never
+// scraped, and a later removal of the same labels drops it.
 
 type PeerChildIndex<M> = Arc<Mutex<std::collections::HashMap<Box<str>, Vec<M>>>>;
 
@@ -241,6 +245,8 @@ where
             if let Some(children) = index.get_mut(peer.as_str()) {
                 let names = &self.label_names;
                 children.retain(|child| {
+                    #[cfg(test)]
+                    INDEX_CHILD_READS.set(INDEX_CHILD_READS.get() + 1);
                     let metric = child.metric();
                     !names.iter().zip(vals).all(|(name, value)| {
                         metric.get_label().iter().any(|label| {
@@ -269,6 +275,23 @@ where
     /// the entry is empty lets another actor's reap of the same peer
     /// proceed without either one restoring the other's children.
     fn take_where(&self, peer: &str, label: &str, value: &str) -> Vec<M> {
+        self.take_by(peer, |child| child_has_label(child, label, value))
+    }
+
+    /// Take the children of `peer` whose full label tuple, in declaration
+    /// order, is in `identities`: one pass under the index lock however many
+    /// identities are asked for.
+    fn take_identities(
+        &self,
+        peer: &str,
+        identities: &std::collections::HashSet<Vec<String>>,
+    ) -> Vec<M> {
+        self.take_by(peer, |child| {
+            identities.contains(&rebuild_label_values(child, &self.label_names))
+        })
+    }
+
+    fn take_by(&self, peer: &str, mut selected: impl FnMut(&M) -> bool) -> Vec<M> {
         let mut index = self
             .index
             .lock()
@@ -278,7 +301,9 @@ where
         };
         let mut matching = Vec::new();
         children.retain(|child| {
-            if child_has_label(child, label, value) {
+            #[cfg(test)]
+            INDEX_CHILD_READS.set(INDEX_CHILD_READS.get() + 1);
+            if selected(child) {
                 matching.push(child.clone());
                 false
             } else {
@@ -300,6 +325,16 @@ where
     /// Remove this peer's series whose `label` equals `value`.
     pub(crate) fn reap_peer_where(&self, peer: &str, label: &str, value: &str) -> usize {
         let matching = self.take_where(peer, label, value);
+        self.reap_entries(&matching)
+    }
+
+    /// Remove `peer`'s series whose label tuples are in `identities`.
+    pub(crate) fn reap_peer_identities(
+        &self,
+        peer: &str,
+        identities: &std::collections::HashSet<Vec<String>>,
+    ) -> usize {
+        let matching = self.take_identities(peer, identities);
         self.reap_entries(&matching)
     }
 
@@ -1039,6 +1074,8 @@ thread_local! {
 thread_local! {
     // Count wildcard-reap work without relying on load-sensitive timings.
     static REAP_SERIES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Count child label reads made while holding a peer index lock.
+    static INDEX_CHILD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Registered metric handles shared by each public handle clone.
@@ -5269,7 +5306,7 @@ impl BgpMetrics {
             .iter()
             .map(|((peer, direction), set)| ((peer.clone(), direction.clone()), set))
             .collect();
-        let mut retired = Vec::new();
+        let mut retired: BTreeMap<String, std::collections::HashSet<Vec<String>>> = BTreeMap::new();
         for family in self.0.policy_routes.collect() {
             for metric in family.get_metric() {
                 let labels = metric.get_label();
@@ -5292,7 +5329,7 @@ impl BgpMetrics {
                     continue;
                 };
                 if !scope_reachable.contains(&(policy.to_owned(), action.to_owned())) {
-                    retired.push([
+                    retired.entry(peer.to_owned()).or_default().insert(vec![
                         peer.to_owned(),
                         policy.to_owned(),
                         direction.to_owned(),
@@ -5302,13 +5339,10 @@ impl BgpMetrics {
             }
         }
 
-        let mut removed = 0;
-        for labels in retired {
-            let labels = labels.iter().map(String::as_str).collect::<Vec<_>>();
-            if self.0.policy_routes.remove_label_values(&labels).is_ok() {
-                removed += 1;
-            }
-        }
+        let removed: usize = retired
+            .iter()
+            .map(|(peer, identities)| self.0.policy_routes.reap_peer_identities(peer, identities))
+            .sum();
         if removed > 0 {
             POLICY_ROUTES_REAP_EPOCH.fetch_add(1, Ordering::Release);
             self.retire_peer_series_bindings();
@@ -12338,6 +12372,33 @@ mod tests {
         assert!(gather_text(&m).contains("bgp_messages_sent_total{"));
     }
 
+    /// Retiring every policy series of one peer reads each indexed child once
+    /// under the index lock, not once per retired identity.
+    #[test]
+    fn policy_routes_batch_reap_reads_each_child_once() {
+        let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
+        let reads = |identities: usize| {
+            let m = BgpMetrics::with_registry(Registry::new());
+            for n in 0..identities {
+                m.record_policy_routes("10.0.0.2", &format!("old-{n}"), "import", "deny");
+            }
+            let reachable = PolicyRoutesReachability::from([(
+                ("10.0.0.2".to_string(), "import".to_string()),
+                BTreeSet::new(),
+            )]);
+            INDEX_CHILD_READS.set(0);
+            assert_eq!(m.reap_unreachable_policy_routes(&reachable), identities);
+            assert_eq!(m.0.policy_routes.index_len("10.0.0.2"), 0);
+            INDEX_CHILD_READS.get()
+        };
+        for identities in [32, 128] {
+            assert!(
+                reads(identities) <= identities,
+                "retiring {identities} identities must read each child at most once"
+            );
+        }
+    }
+
     /// Deleting one peer must not visit series that belong to other peers:
     /// the work is the same with 8 and with 32 peers present.
     #[test]
@@ -12351,6 +12412,7 @@ mod tests {
             m.reap_peer_series("10.0.0.0");
             REAP_SERIES_VISITED.get()
         }
+        let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
         assert_eq!(
             visited(8),
             visited(32),
@@ -13243,6 +13305,7 @@ mod tests {
     /// can take over the other's series.
     #[test]
     fn same_address_neighbors_keep_separate_series_in_every_family() {
+        let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
         let m = BgpMetrics::with_registry(Registry::new());
         let address: IpAddr = "fe80::1".parse().unwrap();
         let eth0 = scoped_peer_label(address, Some("eth0"));
