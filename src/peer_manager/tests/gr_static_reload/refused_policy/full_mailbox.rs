@@ -486,14 +486,16 @@ async fn an_honor_change_over_a_full_mailbox_is_partial() {
     }
 }
 
-/// A session that takes import changes, stops at its first export or limit
-/// update until the test lets it go on, refuses that one, then accepts.
+/// A session stopped at one update until the test lets it go on.
 struct Gate {
     reached: oneshot::Receiver<()>,
     release: oneshot::Sender<()>,
 }
 
-fn refuses_when_released(mgr: &mut PeerManager, address: IpAddr) -> Gate {
+/// A session that takes import changes and stops at its first export or limit
+/// update. Once released it refuses the limit, or drops the export update
+/// without an answer; after that it accepts everything.
+fn fails_when_released(mgr: &mut PeerManager, address: IpAddr) -> Gate {
     let (tx, mut rx) = mpsc::channel(8);
     let (arrived, reached) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
@@ -511,7 +513,9 @@ fn refuses_when_released(mgr: &mut PeerManager, address: IpAddr) -> Gate {
                     let _ = reply.send(Ok(()));
                 }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
-                    let _ = reply.send(pass(&mut gate).await);
+                    if pass(&mut gate).await.is_ok() {
+                        let _ = reply.send(Ok(()));
+                    }
                 }
                 PeerCommand::UpdateRuntimeConfig { reply, .. } => {
                     let _ = reply.send(pass(&mut gate).await.map(|()| false));
@@ -550,6 +554,7 @@ enum Busy {
 /// Run `change`, in which the real session takes its new policy before
 /// `gate` is reached. Fill the mailbox there, let the gated session answer,
 /// and free the mailbox only after a later step has run out of answer time.
+/// The real session may itself be the gated one.
 async fn with_the_first_session_busy<T>(
     front: (&mpsc::Sender<RibUpdate>, &mut TcpStream, &BgpMetrics),
     gate: Gate,
@@ -575,10 +580,11 @@ async fn with_the_first_session_busy<T>(
     outcome
 }
 
-/// The first client accepts, the second refuses: the first must go back.
-async fn a_later_refusal_is_compensated(busy: Busy, cohort: bool, import: bool) {
+/// The first client accepts, the second never answers for its export policy:
+/// the first must go back.
+async fn a_later_failure_is_compensated(busy: Busy, cohort: bool, import: bool) {
     let mut front = Box::pin(Front::new(without_batch_setup())).await;
-    let gate = refuses_when_released(&mut front.f.mgr, MEMBER);
+    let gate = fails_when_released(&mut front.f.mgr, MEMBER);
     let metrics = front.metrics();
     let import = import.then(deny_policy_chain);
     let second = if cohort {
@@ -607,7 +613,7 @@ async fn a_later_refusal_is_compensated(busy: Busy, cohort: bool, import: bool) 
 
 #[tokio::test]
 async fn a_shared_batch_is_undone_while_its_first_session_holds_routes() {
-    Box::pin(a_later_refusal_is_compensated(
+    Box::pin(a_later_failure_is_compensated(
         Busy::HoldsRoutes,
         true,
         false,
@@ -617,7 +623,7 @@ async fn a_shared_batch_is_undone_while_its_first_session_holds_routes() {
 
 #[tokio::test]
 async fn a_shared_import_batch_is_undone_while_its_first_session_holds_routes() {
-    Box::pin(a_later_refusal_is_compensated(
+    Box::pin(a_later_failure_is_compensated(
         Busy::HoldsRoutes,
         true,
         true,
@@ -627,7 +633,7 @@ async fn a_shared_import_batch_is_undone_while_its_first_session_holds_routes() 
 
 #[tokio::test]
 async fn a_per_peer_walk_is_undone_while_its_first_session_holds_routes() {
-    Box::pin(a_later_refusal_is_compensated(
+    Box::pin(a_later_failure_is_compensated(
         Busy::HoldsRoutes,
         false,
         false,
@@ -637,28 +643,24 @@ async fn a_per_peer_walk_is_undone_while_its_first_session_holds_routes() {
 
 #[tokio::test]
 async fn a_shared_batch_is_undone_over_a_full_mailbox() {
-    Box::pin(a_later_refusal_is_compensated(Busy::Quiet, true, false)).await;
+    Box::pin(a_later_failure_is_compensated(Busy::Quiet, true, false)).await;
 }
 
 #[tokio::test]
 async fn a_per_peer_walk_is_undone_over_a_full_mailbox() {
-    Box::pin(a_later_refusal_is_compensated(Busy::Quiet, false, false)).await;
+    Box::pin(a_later_failure_is_compensated(Busy::Quiet, false, false)).await;
 }
 
-/// One neighbor edit changes a policy and a limit. Routes the session has to
-/// hold between the two steps must not leave the edit half applied.
-#[tokio::test]
-async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
-    let mut front = Box::pin(Front::new(plain())).await;
-    let metrics = front.metrics();
-    let real = front.f.mgr.peers[&key(SOURCE)].handle().commands_sender();
+/// Stop the real session's commands at the first one `at` names.
+fn stop_at(mgr: &mut PeerManager, at: fn(&PeerCommand) -> bool) -> Gate {
+    let real = mgr.peers[&key(SOURCE)].handle().commands_sender();
     let (relay, mut commands) = mpsc::channel(8);
     let (arrived, reached) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
     let relayed = tokio::spawn(async move {
         let mut gate = Some((arrived, released));
         while let Some(command) = commands.recv().await {
-            if matches!(command, PeerCommand::UpdateRuntimeConfig { .. })
+            if at(&command)
                 && let Some((arrived, released)) = gate.take()
             {
                 arrived.send(()).unwrap();
@@ -670,18 +672,96 @@ async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
         }
         Ok(())
     });
-    let session = front.f.mgr.peers[&key(SOURCE)].session_id();
-    let _real = front.f.mgr.peers.replace_handle(
+    let session = mgr.peers[&key(SOURCE)].session_id();
+    let _real = mgr.peers.replace_handle(
         &key(SOURCE),
         PeerHandle::from_parts(relay, relayed),
         session,
     );
+    Gate { reached, release }
+}
+
+/// One edit changes both policies of a neighbor. Routes the session has to
+/// hold between the two steps must not leave the edit half applied: an
+/// export change is taken whatever the session holds.
+async fn an_export_applies_when_routes_become_held_after_the_import(group: bool) {
+    let mut config = plain();
+    config.peer_group = group.then(|| "edge".to_string());
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    let metrics = front.metrics();
+    let gate = stop_at(&mut front.f.mgr, |command| {
+        matches!(command, PeerCommand::UpdateExportPolicy { .. })
+    });
+    let mgr = &mut front.f.mgr;
+    let change = async {
+        if group {
+            let mut event = edge_deny_all_event(mgr);
+            if let rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup { definition, .. } =
+                &mut event
+            {
+                definition.export_policy_chain = definition.import_policy_chain.clone();
+            }
+            let outcome = mgr
+                .apply_peer_group_change_owned(event, keys([SOURCE]))
+                .await;
+            let applied = matches!(outcome, OwnedCatalogMutationOutcome::Success);
+            (applied, format!("{outcome:?}"))
+        } else {
+            config.import_policy = Some(deny_policy_chain());
+            config.export_policy = Some(deny_policy_chain());
+            let outcome = mgr.hot_update_peer_owned(config).await;
+            let applied = matches!(outcome, OwnedHotUpdatePeerOutcome::Success);
+            (applied, format!("{outcome:?}"))
+        }
+    };
+    let (applied, outcome) = Box::pin(with_the_first_session_busy(
+        (&front.mailbox, &mut front.source, &metrics),
+        gate,
+        Busy::HoldsRoutes,
+        change,
+    ))
+    .await;
+    assert!(applied, "{outcome}");
+    let left = Left {
+        manager: (true, true),
+        session: (true, true),
+        rib_export: true,
+        ..undone(Class::Applied)
+    };
+    assert_eq!(front.left(Class::Applied).await, left, "{outcome}");
+}
+
+#[tokio::test]
+async fn a_neighbor_edit_applies_when_routes_become_held_after_its_import_step() {
+    Box::pin(an_export_applies_when_routes_become_held_after_the_import(
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_group_edit_applies_when_routes_become_held_after_its_import_step() {
+    Box::pin(an_export_applies_when_routes_become_held_after_the_import(
+        true,
+    ))
+    .await;
+}
+
+/// One neighbor edit changes a policy and a limit. Routes the session has to
+/// hold between the two steps must not leave the edit half applied.
+#[tokio::test]
+async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
+    let mut front = Box::pin(Front::new(plain())).await;
+    let metrics = front.metrics();
+    let gate = stop_at(&mut front.f.mgr, |command| {
+        matches!(command, PeerCommand::UpdateRuntimeConfig { .. })
+    });
     let mut config = plain();
     config.import_policy = Some(deny_policy_chain());
     config.max_prefixes = Some(5_000);
     let outcome = Box::pin(with_the_first_session_busy(
         (&front.mailbox, &mut front.source, &metrics),
-        Gate { reached, release },
+        gate,
         Busy::HoldsRoutes,
         front.f.mgr.hot_update_peer_owned(config),
     ))
@@ -710,7 +790,7 @@ async fn a_failed_generation_is_undone(busy: Busy, step: Step) {
     let mut config = plain();
     config.peer_group = Some("edge".to_string());
     let mut front = Box::pin(Front::new(config)).await;
-    let gate = refuses_when_released(&mut front.f.mgr, SIBLING);
+    let gate = fails_when_released(&mut front.f.mgr, SIBLING);
     let metrics = front.metrics();
     let mut candidate = front.f.mgr.current_config.clone();
     for neighbor in candidate.neighbors.all_mut() {

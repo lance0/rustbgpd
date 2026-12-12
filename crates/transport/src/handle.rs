@@ -30,8 +30,7 @@ use crate::session::PeerSession;
 use crate::session::import_decision_cache::{AllPathMatchLimitExceeded, ImportExplainReply};
 use crate::session::rejected_routes::RejectedRoutesReply;
 
-/// Why a [`PeerCommand::UpdateImportPolicy`] or a
-/// [`PeerCommand::UpdateExportPolicy`] is sent.
+/// Why a [`PeerCommand::UpdateImportPolicy`] is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportPolicyInstall {
     /// A forward change. An Established session that did not negotiate Route
@@ -41,8 +40,8 @@ pub enum ImportPolicyInstall {
     /// the new chain would stay accepted after a rollback. The check runs in
     /// the session, so no state change between a caller's probe and this
     /// command can slip past it. A session that holds its peer's input
-    /// because the RIB has no room for it refuses a change in either
-    /// direction with [`PeerCommandError::PendingRibAdmission`].
+    /// because the RIB has no room for it refuses a change with
+    /// [`PeerCommandError::PendingRibAdmission`].
     Change,
     /// Reinstating the chain the manager already records as running
     /// (rollback, compensation, adoption). Never refused for missing Route
@@ -852,8 +851,6 @@ pub enum PeerCommand {
     UpdateExportPolicy {
         /// New effective export policy chain (`None` = permit-all).
         policy: Option<Box<PolicyChain>>,
-        /// Whether this is a change the session may refuse.
-        install: ImportPolicyInstall,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -4118,9 +4115,8 @@ impl PeerHandle {
     pub async fn update_export_policy(
         &self,
         policy: Option<PolicyChain>,
-        install: ImportPolicyInstall,
     ) -> Result<(), PeerCommandError> {
-        Self::update_export_policy_via(self.commands.clone(), policy, install).await
+        Self::update_export_policy_via(self.commands.clone(), policy).await
     }
 
     /// Bounded variant of [`Self::update_export_policy`]. See
@@ -4133,10 +4129,9 @@ impl PeerHandle {
     pub async fn update_export_policy_timeout(
         &self,
         policy: Option<PolicyChain>,
-        install: ImportPolicyInstall,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        Self::update_export_policy_with(self.commands.clone(), policy, install, deadline).await
+        Self::update_export_policy_with(self.commands.clone(), policy, deadline).await
     }
 
     /// Owned-sender variant of [`Self::update_export_policy_timeout`]. This
@@ -4150,14 +4145,9 @@ impl PeerHandle {
     pub async fn update_export_policy_with(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
-        install: ImportPolicyInstall,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(
-            deadline,
-            Self::update_export_policy_via(commands, policy, install),
-        )
-        .await
+        match tokio::time::timeout(deadline, Self::update_export_policy_via(commands, policy)).await
         {
             Ok(result) => result,
             Err(_elapsed) => Err(PeerCommandError::TimedOut {
@@ -4186,13 +4176,11 @@ impl PeerHandle {
     pub async fn update_export_policy_via(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
-        install: ImportPolicyInstall,
     ) -> Result<(), PeerCommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
             .send(PeerCommand::UpdateExportPolicy {
                 policy: policy.map(Box::new),
-                install,
                 reply: reply_tx,
             })
             .await

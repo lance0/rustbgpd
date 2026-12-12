@@ -95,7 +95,6 @@ async fn accepted_export_policy_survives_rib_collision_promotion() {
     let (reply, accepted) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: Some(Box::new(next.clone())),
             reply,
         })
@@ -149,7 +148,6 @@ async fn accepted_export_policy_is_queued_before_ack_even_if_reply_dropped() {
     drop(accepted);
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: Some(Box::new(next.clone())),
             reply,
         })
@@ -194,7 +192,6 @@ async fn export_policy_is_acked_at_once_while_its_report_waits_for_a_contended_m
     let (reply, mut accepted) = oneshot::channel();
     let completion = {
         let command = session.handle_command(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: None,
             reply,
         });
@@ -238,13 +235,11 @@ async fn export_policy_is_acked_at_once_while_its_report_waits_for_a_contended_m
 async fn answer_export_update(
     session: &mut PeerSession,
     policy: Option<PolicyChain>,
-    install: crate::ImportPolicyInstall,
 ) -> Result<(), PeerCommandError> {
     let (reply, mut answer) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: policy.map(Box::new),
-            install,
             reply,
         })
         .await;
@@ -266,12 +261,7 @@ async fn a_waiting_export_policy_report_takes_later_policies_and_refuses_nothing
     session.rib_tx = tx;
     for action in [PolicyAction::Deny, PolicyAction::Permit] {
         assert_eq!(
-            answer_export_update(
-                &mut session,
-                Some(export_chain(action)),
-                crate::ImportPolicyInstall::Change,
-            )
-            .await,
+            answer_export_update(&mut session, Some(export_chain(action))).await,
             Ok(())
         );
         assert_eq!(session.export_policy, Some(export_chain(action)));
@@ -310,9 +300,8 @@ async fn no_held_message_puts_an_older_export_policy_back() {
     session.rib_tx = tx;
     let old = Some(export_chain(PolicyAction::Deny));
     let new = Some(export_chain(PolicyAction::Permit));
-    let change = crate::ImportPolicyInstall::Change;
     assert_eq!(
-        answer_export_update(&mut session, old.clone(), change).await,
+        answer_export_update(&mut session, old.clone()).await,
         Ok(())
     );
     let (client, _server) = connected_stream_pair().await;
@@ -337,12 +326,7 @@ async fn no_held_message_puts_an_older_export_policy_back() {
     };
     assert_eq!(named(&session), vec![old; 2], "a report and the PeerUp");
     assert_eq!(
-        answer_export_update(
-            &mut session,
-            new.clone(),
-            crate::ImportPolicyInstall::Restore
-        )
-        .await,
+        answer_export_update(&mut session, new.clone()).await,
         Ok(())
     );
     assert_eq!(named(&session), vec![new.clone(); 2]);
@@ -371,7 +355,7 @@ async fn no_held_message_puts_an_older_export_policy_back() {
 #[tokio::test]
 async fn export_policy_fails_and_keeps_the_old_policy_when_the_rib_is_gone() {
     async fn update(session: &mut PeerSession) -> Result<(), PeerCommandError> {
-        answer_export_update(session, None, crate::ImportPolicyInstall::Change).await
+        answer_export_update(session, None).await
     }
     let old = export_chain(PolicyAction::Deny);
 
@@ -393,12 +377,7 @@ async fn export_policy_fails_and_keeps_the_old_policy_when_the_rib_is_gone() {
     .unwrap();
     session.rib_tx = tx;
     assert_eq!(
-        answer_export_update(
-            &mut session,
-            Some(old.clone()),
-            crate::ImportPolicyInstall::Change
-        )
-        .await,
+        answer_export_update(&mut session, Some(old.clone())).await,
         Ok(())
     );
     assert_eq!(session.rib_backlog.len(), 1, "the report is held");
@@ -646,7 +625,6 @@ async fn export_policy_accepted_before_establishment_rides_peer_up() {
     let (reply, accepted) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: Some(Box::new(next.clone())),
             reply,
         })
@@ -696,12 +674,7 @@ async fn a_waiting_peer_up_takes_a_restored_export_policy() {
     let held = session.rib_backlog.len();
     let restored = Some(export_chain(PolicyAction::Permit));
     assert_eq!(
-        answer_export_update(
-            &mut session,
-            restored.clone(),
-            crate::ImportPolicyInstall::Restore
-        )
-        .await,
+        answer_export_update(&mut session, restored.clone()).await,
         Ok(())
     );
     assert_eq!(session.rib_backlog.len(), held, "no second message");
@@ -729,7 +702,6 @@ async fn an_export_policy_update_before_open_allocates_no_handle() {
     let (reply, accepted) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: Some(Box::new(export_chain(PolicyAction::Permit))),
             reply,
         })

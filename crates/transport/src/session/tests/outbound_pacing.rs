@@ -1068,7 +1068,6 @@ async fn outbound_pacing_stalled_writer_keeps_policy_apply_restore_fifo() {
     drop(lost_ack);
     commands
         .send(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: Some(Box::new(PolicyChain::new(vec![Policy {
                 entries: vec![],
                 default_action: PolicyAction::Deny,
@@ -1079,11 +1078,7 @@ async fn outbound_pacing_stalled_writer_keeps_policy_apply_restore_fifo() {
         .unwrap();
     tokio::time::timeout(
         Duration::from_millis(500),
-        crate::PeerHandle::update_export_policy_via(
-            commands.clone(),
-            None,
-            crate::ImportPolicyInstall::Change,
-        ),
+        crate::PeerHandle::update_export_policy_via(commands.clone(), None),
     )
     .await
     .expect("restore must not wait for pending writer capacity")
