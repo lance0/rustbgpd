@@ -3071,3 +3071,51 @@ async fn bfd_abort_reload_bumps_revision_if_previously_disabled_peer_remains_ena
     assert!(!mgr.bfd_withholding(&peer));
     assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 0);
 }
+
+/// A startup placeholder (missing interface) is held until the link monitor
+/// resolves the name; its acknowledgement starts BFD and releases BGP.
+#[tokio::test]
+async fn waiting_placeholder_starts_when_the_interface_appears() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _desired_rx, reload_rx) =
+        link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(counters));
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    let coupling = mgr.bfd_coupling.as_mut().expect("coupling");
+    let params = coupling.configured.get_mut(&peer).expect("waiting session");
+    params.scope_id = Some(u32::MAX);
+    params.destination = crate::bfd_runtime::bfd_destination(peer, Some(u32::MAX), false).unwrap();
+    params.enabled = false;
+    mgr.mark_bfd_withheld(peer);
+    assert!(
+        mgr.bfd_withholding(&peer),
+        "BGP waits before the interface exists"
+    );
+
+    mgr.handle_links_changed();
+    let actor = tokio::spawn(async move {
+        let mut reload_rx = reload_rx;
+        let command = reload_rx
+            .recv()
+            .await
+            .expect("scope refresh asks the actor");
+        let params = command
+            .desired
+            .sessions
+            .first()
+            .expect("one session")
+            .clone();
+        assert_ne!(params.scope_id, Some(u32::MAX), "placeholder replaced");
+        assert!(params.enabled, "real interface starts BFD");
+        let mut ack = up_ack(params.peer);
+        ack.revision = params.revision;
+        command.reply.send(vec![ack]).expect("actor answer");
+        params
+    });
+    mgr.run_due_bfd_scope_refresh().await;
+    let params = tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("refresh settles")
+        .unwrap();
+    assert_ne!(params.scope_id, Some(u32::MAX));
+    assert!(!mgr.bfd_withholding(&peer), "BFD Up releases BGP");
+}

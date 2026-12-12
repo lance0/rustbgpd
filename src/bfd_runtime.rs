@@ -441,7 +441,7 @@ impl BfdRuntimeConfig {
     /// neighbor whose own `bfd` (or inherited peer-group `bfd`) names a defined
     /// profile. Config validation has already checked the profile references.
     pub fn from_config(config: &Config) -> Result<BfdRuntimeConfig, BfdRuntimeConfigError> {
-        Self::from_reload(config, config, &std::collections::HashMap::new())
+        Self::from_reload_mode(config, config, &std::collections::HashMap::new(), true)
     }
 
     /// Retain accepted interface scopes for unchanged sessions. An unrelated
@@ -451,6 +451,19 @@ impl BfdRuntimeConfig {
         config: &Config,
         accepted_config: &Config,
         accepted: &std::collections::HashMap<IpAddr, BfdSessionParams>,
+    ) -> Result<BfdRuntimeConfig, BfdRuntimeConfigError> {
+        Self::from_reload_mode(config, accepted_config, accepted, false)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one derivation keeps retained scopes, startup waiting, and session construction together"
+    )]
+    fn from_reload_mode(
+        config: &Config,
+        accepted_config: &Config,
+        accepted: &std::collections::HashMap<IpAddr, BfdSessionParams>,
+        startup: bool,
     ) -> Result<BfdRuntimeConfig, BfdRuntimeConfigError> {
         let accepted_interfaces: std::collections::HashMap<_, _> = accepted_config
             .neighbors
@@ -517,12 +530,23 @@ impl BfdRuntimeConfig {
                     .and_then(|prior| prior.scope_id);
                 Some(match retained {
                     Some(scope) => scope,
-                    None => nix::net::if_::if_nametoindex(interface).map_err(|error| {
-                        BfdRuntimeConfigError(format!(
-                            "neighbor {:?} interface {:?}: failed to resolve IPv6 link-local BFD scope: {error}",
-                            neighbor.address, interface
-                        ))
-                    })?,
+                    None => match nix::net::if_::if_nametoindex(interface) {
+                        Ok(scope) => scope,
+                        // A valid name with no interface yet waits for the link
+                        // monitor. A malformed name, or any other lookup
+                        // failure, remains a fatal configuration error.
+                        Err(nix::errno::Errno::ENODEV)
+                            if startup && valid_waiting_interface(interface) =>
+                        {
+                            u32::MAX
+                        }
+                        Err(error) => {
+                            return Err(BfdRuntimeConfigError(format!(
+                                "neighbor {:?} interface {:?}: failed to resolve IPv6 link-local BFD scope: {error}",
+                                neighbor.address, interface
+                            )));
+                        }
+                    },
                 })
             } else {
                 None
@@ -545,7 +569,9 @@ impl BfdRuntimeConfig {
                 // so these conversions are exact (the fallbacks never fire).
                 detect_mult: u8::try_from(profile.multiplier).unwrap_or(u8::MAX),
                 strict: bfd.strict,
-                enabled: true,
+                // A placeholder scope waits for the interface without
+                // running a session; the link monitor fills it in.
+                enabled: scope_id != Some(u32::MAX),
                 multihop: bfd.multihop,
                 source,
             });
@@ -664,6 +690,12 @@ pub(crate) fn dynamic_range_socket_probes(
         }
     }
     Ok(probes)
+}
+
+/// A syntactically usable Linux interface name that may legitimately not
+/// exist yet. Bad names must not be mistaken for a missing interface.
+fn valid_waiting_interface(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 15 && !name.contains(['/', '\0'])
 }
 
 fn is_ipv6_link_local(peer: IpAddr) -> bool {
@@ -3857,7 +3889,7 @@ bfd = { profile = "p", enabled = false }
     }
 
     #[test]
-    fn nonexistent_link_local_interface_fails_checked_derivation() {
+    fn missing_link_local_interface_waits_with_a_preopened_family() {
         let config = config_with(
             r#"
 [[bfd_profiles]]
@@ -3865,20 +3897,39 @@ name = "p"
 
 [[neighbors]]
 address = "fe80::5"
-interface = "rustbgpd-no-such-interface"
+interface = "rbgpwait0"
+remote_asn = 65005
+bfd = { profile = "p" }
+"#,
+        );
+        let runtime = BfdRuntimeConfig::from_config(&config).expect("missing interface waits");
+        assert_eq!(runtime.sessions.len(), 1);
+        let session = &runtime.sessions[0];
+        assert_eq!(session.scope_id, Some(u32::MAX));
+        assert!(
+            !session.enabled,
+            "no BFD session before the interface exists"
+        );
+        assert!(runtime.needs_ipv6(), "IPv6 BFD socket is preopened");
+    }
+
+    #[test]
+    fn malformed_link_local_interface_still_fails_checked_derivation() {
+        let config = config_with(
+            r#"
+[[bfd_profiles]]
+name = "p"
+
+[[neighbors]]
+address = "fe80::5"
+interface = "bad/name"
 remote_asn = 65005
 bfd = { profile = "p" }
 "#,
         );
         let error = BfdRuntimeConfig::from_config(&config)
-            .expect_err("missing interface must fail before socket preparation");
-        let message = error.to_string();
-        assert!(message.contains("fe80::5"), "neighbor context: {message}");
-        assert!(
-            message.contains("rustbgpd-no-such-interface"),
-            "interface context: {message}"
-        );
-        assert!(message.contains("failed to resolve"), "reason: {message}");
+            .expect_err("a malformed interface is not a waiting interface");
+        assert!(error.to_string().contains("failed to resolve"));
     }
 
     #[test]

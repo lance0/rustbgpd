@@ -1313,6 +1313,9 @@ impl PeerManager {
             );
             params.scope_id = Some(ifindex);
             params.destination = destination;
+            // The placeholder opened the socket family; the first real
+            // interface now starts the session.
+            params.enabled = true;
             params.revision = coupling.next_revision;
             coupling.next_revision = coupling.next_revision.saturating_add(1);
             // An undelivered stop for this peer's BGP session belongs to the

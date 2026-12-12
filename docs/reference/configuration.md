@@ -1368,9 +1368,11 @@ unreachable and are retried on the normal timer, and inbound connections for
 the neighbor are not matched. At startup, a static link-local neighbor whose
 interface is not present yet is deferred with a warning rather than failing
 daemon startup, so other configured peers come up while that neighbor keeps
-retrying until the interface appears (link-local neighbors with BFD enabled
-still require their interface to exist at startup; SIGHUP and `AddNeighbor`
-still require a resolvable interface for new or replaced sessions).
+retrying until the interface appears. A link-local neighbor with BFD enabled
+also starts: its IPv6 BFD socket is opened, a strict-BFD BGP session stays
+down, and the session begins when the interface appears. SIGHUP and
+`AddNeighbor` still require a resolvable interface for new or replaced
+sessions.
 
 RFC 4007 §11.6 permits a default zone for an unscoped link-local address;
 rustbgpd does not assume one, so a selector keeps its meaning when another
