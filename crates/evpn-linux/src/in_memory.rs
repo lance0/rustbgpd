@@ -81,6 +81,8 @@ struct State {
     /// Scripted route observations, one per read. `None` fails the read.
     route_observation_dumps: VecDeque<Option<rustbgpd_evpn::IpVrfRouteDump>>,
     route_observation_reads: usize,
+    route_lookups: VecDeque<crate::dataplane::RoutePresence>,
+    route_lookups_done: usize,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
@@ -282,6 +284,8 @@ impl InMemoryDataplane {
                 route_observation_failure: false,
                 route_observation_dumps: VecDeque::new(),
                 route_observation_reads: 0,
+                route_lookups: VecDeque::new(),
+                route_lookups_done: 0,
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
@@ -451,6 +455,23 @@ impl Dataplane for InMemoryDataplane {
         };
         drop(state);
         async move { out }
+    }
+
+    fn lookup_ip_vrf_route(
+        &mut self,
+        _vrf_device: &str,
+        _table_id: u32,
+        _query: rustbgpd_evpn::EvpnIpPrefixValue,
+        _expected: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> impl std::future::Future<Output = crate::dataplane::RoutePresence> + Send {
+        let mut state = self.state.lock().expect("poisoned");
+        state.route_lookups_done += 1;
+        std::future::ready(
+            state
+                .route_lookups
+                .pop_front()
+                .unwrap_or(crate::dataplane::RoutePresence::Unproven),
+        )
     }
 
     fn dump_ip_vrf_routes(
@@ -2034,6 +2055,21 @@ impl InMemoryHandle {
             .expect("poisoned")
             .route_observation_dumps
             .push_back(dump);
+    }
+
+    /// Script one FIB-match lookup; defaults to unproven when the queue empties.
+    pub fn push_route_lookup(&self, presence: crate::dataplane::RoutePresence) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .route_lookups
+            .push_back(presence);
+    }
+
+    /// FIB-match lookups performed so far.
+    #[must_use]
+    pub fn route_lookups(&self) -> usize {
+        self.state.lock().expect("poisoned").route_lookups_done
     }
 
     /// Route observation reads performed so far.

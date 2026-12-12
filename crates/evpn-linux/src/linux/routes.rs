@@ -64,6 +64,8 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
+use crate::dataplane::RoutePresence;
+
 use super::request::FdbRequest;
 use crate::error::DataplaneError;
 
@@ -237,6 +239,61 @@ pub(crate) async fn dump_routes(
         .await?;
     }
     Ok(out)
+}
+
+/// Look up one prefix with `RTM_F_FIB_MATCH` through the VRF device.
+pub(crate) async fn fib_match(
+    request: &mut crate::linux::request::FdbRequest,
+    table_id: u32,
+    vrf_ifindex: u32,
+    query: EvpnIpPrefixValue,
+    expected: EvpnIpPrefixValue,
+) -> RoutePresence {
+    let route = match query {
+        EvpnIpPrefixValue::V4(p) => RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+            .destination_prefix(p.addr, 32)
+            .output_interface(vrf_ifindex)
+            .build(),
+        EvpnIpPrefixValue::V6(p) => RouteMessageBuilder::<std::net::Ipv6Addr>::new()
+            .destination_prefix(p.addr, 128)
+            .output_interface(vrf_ifindex)
+            .build(),
+    };
+    let reply =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), request.get_route(route))
+            .await
+        {
+            Err(_) => return RoutePresence::Timeout,
+            Ok(Ok(reply)) => reply,
+            Ok(Err(crate::linux::request::GetRouteError::NoRoute)) => {
+                return RoutePresence::NoRoute;
+            }
+            Ok(Err(crate::linux::request::GetRouteError::Failed(_))) => {
+                return RoutePresence::Unproven;
+            }
+        };
+    if extract_table_id(&reply) != table_id {
+        return RoutePresence::Unproven;
+    }
+    let Some(found) = extract_prefix(&reply) else {
+        return RoutePresence::Unproven;
+    };
+    if found == expected {
+        RoutePresence::SamePrefix
+    } else if prefix_len(found) < prefix_len(expected) {
+        RoutePresence::LessSpecific
+    } else if prefix_len(found) > prefix_len(expected) {
+        RoutePresence::MoreSpecific
+    } else {
+        RoutePresence::Unproven
+    }
+}
+
+fn prefix_len(prefix: EvpnIpPrefixValue) -> u8 {
+    match prefix {
+        EvpnIpPrefixValue::V4(p) => p.len,
+        EvpnIpPrefixValue::V6(p) => p.len,
+    }
 }
 
 /// One bounded address-family route dump, staging the rows the caller

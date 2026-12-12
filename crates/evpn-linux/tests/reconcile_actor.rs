@@ -10747,83 +10747,141 @@ fn l3_route_dump(prefixes: &[EvpnIpPrefixValue]) -> rustbgpd_evpn::IpVrfRouteDum
     }
 }
 
-fn report_has_l3_prefix(report: &rustbgpd_evpn::DataplaneReport) -> bool {
+fn report_prefix_rows(report: &rustbgpd_evpn::DataplaneReport) -> usize {
     report
         .ip_vrf_routes
         .as_ref()
         .and_then(|dump| dump.observations.get(&l3_vrf_id()))
-        .is_some_and(|rows| rows.iter().any(|row| row.prefix == l3_prefix()))
+        .map_or(0, Vec::len)
+}
+
+async fn send_route_read(
+    h: &mut Harness,
+    generation: u64,
+    dump: Option<rustbgpd_evpn::IpVrfRouteDump>,
+) {
+    h.handle.push_route_observation(dump);
+    h.intent_tx
+        .send(l3_intent(
+            generation,
+            l3_ip_vrfs(),
+            RemoteIpPrefixTable::new(),
+        ))
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_missing_l3_prefix_is_re_read_once_and_kept() {
+async fn a_missing_l3_prefix_is_kept_until_proven_gone() {
+    use rustbgpd_evpn_linux::RoutePresence;
     let mut h = spawn_l3_harness();
-    h.handle
-        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
-    h.intent_tx
-        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
-        .unwrap();
-    let report = wait_for_generation(&mut h, 1).await;
-    assert!(report_has_l3_prefix(&report), "first read has the prefix");
+    send_route_read(&mut h, 1, Some(l3_route_dump(&[l3_prefix()]))).await;
+    assert!(report_prefix_rows(&wait_for_generation(&mut h, 1).await) == 1);
 
-    let before = h.handle.route_observation_reads();
-    h.handle.push_route_observation(Some(l3_route_dump(&[])));
-    h.handle
-        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
-    h.intent_tx
-        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
-        .unwrap();
+    h.handle.push_route_lookup(RoutePresence::SamePrefix);
+    send_route_read(&mut h, 2, Some(l3_route_dump(&[]))).await;
+    assert_eq!(report_prefix_rows(&wait_for_generation(&mut h, 2).await), 1);
+    assert_eq!(h.handle.route_lookups(), 1);
+
+    h.handle.push_route_lookup(RoutePresence::LessSpecific);
+    send_route_read(&mut h, 3, Some(l3_route_dump(&[]))).await;
+    assert_eq!(report_prefix_rows(&wait_for_generation(&mut h, 3).await), 0);
+
+    // A more-specific answer is retried once at the prefix's last address.
+    send_route_read(&mut h, 4, Some(l3_route_dump(&[l3_prefix()]))).await;
+    let _ = wait_for_generation(&mut h, 4).await;
+    h.handle.push_route_lookup(RoutePresence::MoreSpecific);
+    h.handle.push_route_lookup(RoutePresence::SamePrefix);
+    send_route_read(&mut h, 5, Some(l3_route_dump(&[]))).await;
+    assert_eq!(report_prefix_rows(&wait_for_generation(&mut h, 5).await), 1);
+
+    h.handle.push_route_lookup(RoutePresence::MoreSpecific);
+    h.handle.push_route_lookup(RoutePresence::LessSpecific);
+    send_route_read(&mut h, 6, Some(l3_route_dump(&[]))).await;
+    assert_eq!(report_prefix_rows(&wait_for_generation(&mut h, 6).await), 0);
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unproven_lookups_withdraw_after_three_complete_reads_and_reset() {
+    use rustbgpd_evpn_linux::RoutePresence;
+    let mut h = spawn_l3_harness();
+    send_route_read(&mut h, 1, Some(l3_route_dump(&[l3_prefix()]))).await;
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    for generation in 2..=3 {
+        h.handle.push_route_lookup(RoutePresence::Unproven);
+        send_route_read(&mut h, generation, Some(l3_route_dump(&[]))).await;
+        assert_eq!(
+            report_prefix_rows(&wait_for_generation(&mut h, generation).await),
+            1
+        );
+    }
+    // A complete read that shows the route resets the count.
+    send_route_read(&mut h, 4, Some(l3_route_dump(&[l3_prefix()]))).await;
+    let _ = wait_for_generation(&mut h, 4).await;
+    for generation in 5..=6 {
+        h.handle.push_route_lookup(RoutePresence::Unproven);
+        send_route_read(&mut h, generation, Some(l3_route_dump(&[]))).await;
+        assert_eq!(
+            report_prefix_rows(&wait_for_generation(&mut h, generation).await),
+            1
+        );
+    }
+    h.handle.push_route_lookup(RoutePresence::Unproven);
+    send_route_read(&mut h, 7, Some(l3_route_dump(&[]))).await;
+    assert_eq!(report_prefix_rows(&wait_for_generation(&mut h, 7).await), 0);
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_and_a_timeout_do_not_count_as_proof() {
+    use rustbgpd_evpn_linux::RoutePresence;
+    let mut h = spawn_l3_harness();
+    send_route_read(&mut h, 1, Some(l3_route_dump(&[l3_prefix()]))).await;
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    send_route_read(&mut h, 2, None).await;
     let report = wait_for_generation(&mut h, 2).await;
-    assert_eq!(h.handle.route_observation_reads() - before, 2, "one retry");
-    assert!(
-        report_has_l3_prefix(&report),
-        "a prefix in either read stays"
-    );
+    assert!(report.ip_vrf_routes.is_none());
 
-    let before = h.handle.route_observation_reads();
-    h.handle.push_route_observation(Some(l3_route_dump(&[])));
-    h.handle.push_route_observation(Some(l3_route_dump(&[])));
-    h.intent_tx
-        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
-        .unwrap();
+    h.handle.push_route_lookup(RoutePresence::Timeout);
+    send_route_read(&mut h, 3, Some(l3_route_dump(&[]))).await;
     let report = wait_for_generation(&mut h, 3).await;
-    assert_eq!(h.handle.route_observation_reads() - before, 2);
-    assert!(!report_has_l3_prefix(&report), "missing from both is gone");
+    assert_eq!(report_prefix_rows(&report), 1);
+    assert_eq!(h.handle.route_lookups(), 1, "timeout stops further lookups");
 
-    h.handle
-        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
-    h.intent_tx
-        .send(l3_intent(4, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
-        .unwrap();
-    let report = wait_for_generation(&mut h, 4).await;
-    assert!(report_has_l3_prefix(&report), "seed a good read");
+    h.shutdown().await;
+}
 
-    let before = h.handle.route_observation_reads();
-    h.handle.push_route_observation(Some(l3_route_dump(&[])));
-    h.handle.push_route_observation(None);
-    h.intent_tx
-        .send(l3_intent(5, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
-        .unwrap();
-    let report = wait_for_generation(&mut h, 5).await;
-    assert_eq!(h.handle.route_observation_reads() - before, 2);
-    assert!(
-        report.ip_vrf_routes.is_none(),
-        "a failed second read publishes nothing new"
-    );
+#[tokio::test(start_paused = true)]
+async fn the_lookup_cap_does_not_starve_the_rest() {
+    use rustbgpd_evpn::EvpnIpPrefixValue;
+    use rustbgpd_evpn_linux::RoutePresence;
+    let prefixes: Vec<_> = (0..300u32)
+        .map(|i| {
+            EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+                std::net::Ipv4Addr::new(198, 51, (i >> 8) as u8, i as u8),
+                24,
+            ))
+        })
+        .collect();
+    let mut h = spawn_l3_harness();
+    send_route_read(&mut h, 1, Some(l3_route_dump(&prefixes))).await;
+    let _ = wait_for_generation(&mut h, 1).await;
 
-    let before = h.handle.route_observation_reads();
-    h.handle
-        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
-    h.intent_tx
-        .send(l3_intent(6, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
-        .unwrap();
-    let report = wait_for_generation(&mut h, 6).await;
+    for _ in 0..256 {
+        h.handle.push_route_lookup(RoutePresence::SamePrefix);
+    }
+    send_route_read(&mut h, 2, Some(l3_route_dump(&[]))).await;
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report_prefix_rows(&report), 300, "over-cap prefixes stay");
     assert_eq!(
-        h.handle.route_observation_reads() - before,
-        1,
-        "no retry needed"
+        h.handle.route_lookups(),
+        256,
+        "at most 256 lookups per pass"
     );
-    assert!(report_has_l3_prefix(&report));
 
     h.shutdown().await;
 }

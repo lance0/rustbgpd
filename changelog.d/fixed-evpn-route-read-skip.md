@@ -1,5 +1,7 @@
 ### Fixed
 
-- A Type 5 route is no longer withdrawn when one kernel route read leaves it
-  out but a second read confirms it. A route-table change during a read could
-  silently omit live prefixes, which briefly withdrew and re-advertised them.
+- A Type 5 route is now kept until a lookup proves it gone, for at most three
+  complete reads that miss it. A kernel route read can silently leave out live
+  prefixes while the table changes; the daemon no longer withdraws and
+  re-advertises them on that one read. If a policy rule answers from another
+  table, the route is treated as unproven and kept.

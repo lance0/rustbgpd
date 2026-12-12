@@ -10,16 +10,19 @@
 //! admitted request without a confirmed outcome is
 //! [`DataplaneError::Unconfirmed`].
 
+use std::num::NonZeroI32;
 use std::time::Duration;
 
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures::StreamExt;
 use netlink_packet_core::{
     NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
     NetlinkMessage, NetlinkPayload,
 };
 use netlink_packet_route::neighbour::NeighbourMessage;
+use netlink_packet_route::route::RouteMessage;
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::Handle;
 use tokio::time::{Instant, timeout_at};
@@ -33,6 +36,15 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one exact `RTM_GETNEIGH` key lookup.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Outcome of one `RTM_GETROUTE` FIB-match lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GetRouteError {
+    /// The kernel answered `ENETUNREACH`: no matching route.
+    NoRoute,
+    /// Any other failure: not proof either way.
+    Failed(String),
+}
 
 /// Debug-build instrumentation: what one FDB request socket asked the
 /// kernel, counted at the netlink request boundary.
@@ -222,6 +234,45 @@ impl FdbRequest {
             }
             RequestOutcome::Unconfirmed(detail) => Err(DataplaneError::Unconfirmed(detail)),
         }
+    }
+
+    /// One `RTM_GETROUTE` lookup with `RTM_F_FIB_MATCH` already set on the
+    /// message header. `NoRoute` is the kernel's `ENETUNREACH`; every other
+    /// error or missing reply is unproven.
+    pub(super) async fn get_route(
+        &mut self,
+        route: RouteMessage,
+    ) -> Result<RouteMessage, GetRouteError> {
+        let mut handle = self
+            .current()
+            .map_err(|error| GetRouteError::Failed(error.to_string()))?;
+        let mut route = route;
+        route.header.flags = netlink_packet_route::route::RouteFlags::FibMatch;
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(route));
+        message.header.flags = NLM_F_REQUEST;
+        let mut responses = handle
+            .request(message)
+            .map_err(|error| GetRouteError::Failed(error.to_string()))?;
+        while let Some(response) = responses.next().await {
+            match response.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
+                    return Ok(route);
+                }
+                NetlinkPayload::Error(error) => {
+                    if error.code.map(NonZeroI32::get) == Some(libc::ENETUNREACH) {
+                        return Err(GetRouteError::NoRoute);
+                    }
+                    return Err(GetRouteError::Failed(format!("{error}")));
+                }
+                NetlinkPayload::Done(_) => {
+                    return Err(GetRouteError::Failed(
+                        "route lookup ended without a reply".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err(GetRouteError::Failed("route lookup stream ended".into()))
     }
 
     /// One exact `RTM_GETNEIGH` key lookup (`bridge fdb get`).

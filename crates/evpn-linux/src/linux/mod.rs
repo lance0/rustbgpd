@@ -635,6 +635,27 @@ impl Dataplane for LinuxDataplane {
         Ok(snap)
     }
 
+    async fn lookup_ip_vrf_route(
+        &mut self,
+        vrf_device: &str,
+        table_id: u32,
+        query: rustbgpd_evpn::EvpnIpPrefixValue,
+        expected: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> crate::dataplane::RoutePresence {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        let Some(vrf) = cache.vrfs.get(vrf_device) else {
+            return crate::dataplane::RoutePresence::Unproven;
+        };
+        routes::fib_match(
+            &mut self.fdb_request,
+            table_id,
+            vrf.ifindex,
+            query,
+            expected,
+        )
+        .await
+    }
+
     async fn dump_ip_vrf_routes(
         &mut self,
         ip_vrfs: &IpVrfTable,

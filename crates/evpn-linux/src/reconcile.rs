@@ -937,6 +937,10 @@ struct ActorState {
     /// Last accepted route read, used to retry once when a read silently
     /// leaves out a live prefix.
     last_ip_vrf_routes: Option<rustbgpd_evpn::ip_vrf::IpVrfRouteDump>,
+    /// Complete reads that missed a prefix and left it unproven.
+    unproven_missing: BTreeMap<(IpVrfId, rustbgpd_evpn::EvpnIpPrefixValue), u8>,
+    /// Rotation cursor for the per-pass lookup cap.
+    route_lookup_cursor: usize,
     /// Last `IpVrfStatus` we observed for each configured IP-VRF, used
     /// to detect transitions (`Ready` ↔ `NotReady`, or a change in the
     /// failing-predicate set) so the per-pass `probe_ip_vrfs` call
@@ -1157,6 +1161,8 @@ impl ActorState {
             last_bum_plan: BTreeMap::new(),
             last_bum_port_names: BTreeMap::new(),
             last_ip_vrf_routes: None,
+            unproven_missing: BTreeMap::new(),
+            route_lookup_cursor: 0,
             last_ip_vrf_status: BTreeMap::new(),
             last_ip_vrf_definitions: None,
             last_probes: Arc::new(InstanceProbes::new()),
@@ -1484,6 +1490,146 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Keep a prefix missing from a complete read unless a targeted lookup
+    /// proves it gone, or three complete unproven reads have passed.
+    async fn settle_route_read(
+        &mut self,
+        ip_vrfs: &IpVrfTable,
+        mut current: rustbgpd_evpn::ip_vrf::IpVrfRouteDump,
+    ) -> rustbgpd_evpn::ip_vrf::IpVrfRouteDump {
+        const CAP: usize = 256;
+        let Some(previous) = self.state.last_ip_vrf_routes.clone() else {
+            self.state.last_ip_vrf_routes = Some(current.clone());
+            return current;
+        };
+        let current_set: std::collections::BTreeSet<_> = current
+            .observations
+            .iter()
+            .flat_map(|(vrf, rows)| rows.iter().map(move |row| (*vrf, row.prefix)))
+            .collect();
+        let mut missing: Vec<_> = previous
+            .observations
+            .iter()
+            .flat_map(|(vrf, rows)| {
+                rows.iter()
+                    .filter(|row| !current_set.contains(&(*vrf, row.prefix)))
+                    .map(move |row| (*vrf, *row))
+            })
+            .collect();
+        missing.sort_by_key(|(vrf, row)| (*vrf, row.prefix));
+        // A read that shows the route resets its count.
+        self.state
+            .unproven_missing
+            .retain(|key, _| !current_set.contains(key));
+
+        let len = missing.len();
+        let looked = len.min(CAP);
+        let offset = if len == 0 {
+            0
+        } else {
+            self.state.route_lookup_cursor % len
+        };
+        let mut stop = false;
+        for step in 0..len {
+            let (vrf_id, row) = missing[(offset + step) % len];
+            let key = (vrf_id, row.prefix);
+            if step >= looked || stop {
+                // Over the cap or after a timeout: keep and retry next pass.
+                Self::restore_row(&mut current, row);
+                continue;
+            }
+            let Some(vrf) = ip_vrfs.iter().find(|vrf| vrf.id == vrf_id) else {
+                Self::restore_row(&mut current, row);
+                continue;
+            };
+            let mut presence = self
+                .dataplane
+                .lookup_ip_vrf_route(&vrf.vrf_device, vrf.table_id, row.prefix, row.prefix)
+                .await;
+            if presence == crate::dataplane::RoutePresence::MoreSpecific {
+                let last = Self::last_address(row.prefix);
+                presence = self
+                    .dataplane
+                    .lookup_ip_vrf_route(&vrf.vrf_device, vrf.table_id, last, row.prefix)
+                    .await;
+            }
+            match presence {
+                crate::dataplane::RoutePresence::SamePrefix => {
+                    self.state.unproven_missing.remove(&key);
+                    Self::restore_row(&mut current, row);
+                }
+                crate::dataplane::RoutePresence::LessSpecific
+                | crate::dataplane::RoutePresence::NoRoute => {
+                    self.state.unproven_missing.remove(&key);
+                }
+                crate::dataplane::RoutePresence::Timeout => {
+                    stop = true;
+                    let count = self.state.unproven_missing.entry(key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count < 3 {
+                        Self::restore_row(&mut current, row);
+                    } else {
+                        self.state.unproven_missing.remove(&key);
+                    }
+                }
+                crate::dataplane::RoutePresence::MoreSpecific
+                | crate::dataplane::RoutePresence::Unproven => {
+                    let count = self.state.unproven_missing.entry(key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count < 3 {
+                        Self::restore_row(&mut current, row);
+                    } else {
+                        self.state.unproven_missing.remove(&key);
+                    }
+                }
+            }
+        }
+        if len > 0 {
+            self.state.route_lookup_cursor = (offset + looked) % len;
+        }
+        self.state.last_ip_vrf_routes = Some(current.clone());
+        current
+    }
+
+    fn last_address(prefix: rustbgpd_evpn::EvpnIpPrefixValue) -> rustbgpd_evpn::EvpnIpPrefixValue {
+        match prefix {
+            rustbgpd_evpn::EvpnIpPrefixValue::V4(p) => {
+                let host = u32::from(p.addr) | (u32::MAX >> p.len);
+                rustbgpd_evpn::EvpnIpPrefixValue::V4(rustbgpd_evpn::Ipv4Prefix::new(
+                    host.into(),
+                    32,
+                ))
+            }
+            rustbgpd_evpn::EvpnIpPrefixValue::V6(p) => {
+                let mut octets = p.addr.octets();
+                let bits = usize::from(p.len);
+                for (index, octet) in octets.iter_mut().enumerate() {
+                    let base = index * 8;
+                    if base >= bits {
+                        *octet = 0xff;
+                    } else if base + 8 > bits {
+                        *octet |= 0xffu8 >> (bits - base);
+                    }
+                }
+                rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+                    octets.into(),
+                    128,
+                ))
+            }
+        }
+    }
+
+    fn restore_row(
+        current: &mut rustbgpd_evpn::ip_vrf::IpVrfRouteDump,
+        row: rustbgpd_evpn::ip_vrf::LocalIpRouteObservation,
+    ) {
+        current
+            .observations
+            .entry(row.vrf_id)
+            .or_default()
+            .push(row);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one reconciliation pass preserves the plan's ordered safety checks"
@@ -1556,25 +1702,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // `[[evpn_ip_vrfs]]`), so L2-only and RR-only deployments
         // never pay the netlink dump cost.
         let routes = match self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await {
-            Ok(first) => {
-                // A kernel dump can silently leave out live prefixes when the
-                // table changes during the walk. Re-read once when the last
-                // good read had a prefix this one lacks; a prefix is gone only
-                // when both reads miss it.
-                let retry = self
-                    .state
-                    .last_ip_vrf_routes
-                    .as_ref()
-                    .is_some_and(|previous| first.misses_any(previous));
-                if retry {
-                    match self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await {
-                        Ok(second) => Ok(first.merged_with(second)),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Ok(first)
-                }
-            }
+            Ok(first) => Ok(self.settle_route_read(&intent.ip_vrfs, first).await),
             Err(error) => Err(error),
         };
         let ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);

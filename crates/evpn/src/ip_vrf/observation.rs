@@ -15,7 +15,7 @@
 //! route types, and the loop-back hazard of routes whose output
 //! device is the IP-VRF's own L3VXLAN.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use rustbgpd_wire::EvpnIpPrefixValue;
@@ -124,111 +124,4 @@ pub struct IpVrfRouteDump {
     /// this pass. The daemon increments `…_filtered_total` counters
     /// by these deltas.
     pub filter_counts: HashMap<(IpVrfId, RouteFilterReason), u64>,
-}
-
-impl IpVrfRouteDump {
-    /// Whether any prefix in `previous` is absent here.
-    #[must_use]
-    pub fn misses_any(&self, previous: &Self) -> bool {
-        previous.observations.iter().any(|(vrf, rows)| {
-            let current: BTreeSet<_> = self
-                .observations
-                .get(vrf)
-                .into_iter()
-                .flatten()
-                .map(|row| row.prefix)
-                .collect();
-            rows.iter().any(|row| !current.contains(&row.prefix))
-        })
-    }
-
-    /// Union of two reads. A prefix in either read is present; a row from
-    /// `newer` wins on the same prefix.
-    #[must_use]
-    pub fn merged_with(mut self, newer: Self) -> Self {
-        for (vrf, rows) in newer.observations {
-            let entry = self.observations.entry(vrf).or_default();
-            let mut by_prefix: BTreeMap<_, _> =
-                entry.drain(..).map(|row| (row.prefix, row)).collect();
-            for row in rows {
-                by_prefix.insert(row.prefix, row);
-            }
-            entry.extend(by_prefix.into_values());
-        }
-        self.filter_counts.extend(newer.filter_counts);
-        self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ip_vrf::RouteSource;
-    use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
-
-    fn v4(vrf: u32, octets: [u8; 4]) -> LocalIpRouteObservation {
-        LocalIpRouteObservation {
-            vrf_id: IpVrfId::new(vrf).unwrap(),
-            prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(octets.into(), 24)),
-            source: RouteSource::Static,
-            via: None,
-        }
-    }
-
-    fn v6(vrf: u32, octets: [u8; 16]) -> LocalIpRouteObservation {
-        LocalIpRouteObservation {
-            vrf_id: IpVrfId::new(vrf).unwrap(),
-            prefix: EvpnIpPrefixValue::V6(Ipv6Prefix::new(octets.into(), 64)),
-            source: RouteSource::Static,
-            via: None,
-        }
-    }
-
-    fn dump(rows: Vec<LocalIpRouteObservation>) -> IpVrfRouteDump {
-        let mut observations: HashMap<IpVrfId, Vec<_>> = HashMap::new();
-        for row in rows {
-            observations.entry(row.vrf_id).or_default().push(row);
-        }
-        IpVrfRouteDump {
-            observations,
-            filter_counts: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn a_missing_prefix_is_restored_by_the_second_read() {
-        let previous = dump(vec![
-            v4(100, [10, 1, 0, 0]),
-            v6(
-                100,
-                [0x20, 1, 0xd, 0xb8, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            ),
-        ]);
-        let first = dump(vec![]);
-        assert!(first.misses_any(&previous));
-        let second = dump(vec![
-            v4(100, [10, 1, 0, 0]),
-            v6(
-                100,
-                [0x20, 1, 0xd, 0xb8, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            ),
-            v4(100, [10, 2, 0, 0]),
-        ]);
-        let merged = first.merged_with(second);
-        assert!(!merged.misses_any(&previous));
-        assert_eq!(merged.observations[&IpVrfId::new(100).unwrap()].len(), 3);
-    }
-
-    #[test]
-    fn a_prefix_missing_from_both_reads_is_gone() {
-        let previous = dump(vec![v4(100, [10, 1, 0, 0])]);
-        let first = dump(vec![]);
-        let second = dump(vec![v4(100, [10, 2, 0, 0])]);
-        let merged = first.merged_with(second);
-        assert!(
-            merged.misses_any(&previous),
-            "the deleted prefix stays absent"
-        );
-        assert_eq!(merged.observations[&IpVrfId::new(100).unwrap()].len(), 1);
-    }
 }

@@ -676,6 +676,23 @@ pub enum ReapOutcome {
 /// Implementations own the kernel-state side of the boundary —
 /// netlink sockets, internal state, retry queues. The actor never
 /// touches netlink directly; everything goes through this trait.
+/// What one FIB-match lookup says about a prefix we still advertise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePresence {
+    /// The table has exactly this prefix.
+    SamePrefix,
+    /// The longest match is a less specific prefix: this one is gone.
+    LessSpecific,
+    /// The longest match is more specific: this prefix is unproven.
+    MoreSpecific,
+    /// The kernel has no route at all (`ENETUNREACH`): this one is gone.
+    NoRoute,
+    /// Another table or a kernel error: not proof either way.
+    Unproven,
+    /// The lookup did not answer in time.
+    Timeout,
+}
+
 pub trait Dataplane: Send {
     /// Probe each instance against the kernel-observed topology and
     /// produce per-instance `Ready` / `NotReady` / `Unbound` results.
@@ -726,6 +743,18 @@ pub trait Dataplane: Send {
         _ip_vrfs: &IpVrfTable,
     ) -> impl Future<Output = Result<IpVrfRouteDump, DataplaneError>> + Send {
         async { Ok(IpVrfRouteDump::default()) }
+    }
+
+    /// One FIB-match lookup for a prefix the last good read still had.
+    /// Implementations without kernel routes return unproven.
+    fn lookup_ip_vrf_route(
+        &mut self,
+        _vrf_device: &str,
+        _table_id: u32,
+        _query: rustbgpd_evpn::EvpnIpPrefixValue,
+        _expected: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> impl Future<Output = RoutePresence> + Send {
+        async { RoutePresence::Unproven }
     }
 
     /// Dump crash-leftover L3 kernel state that carries our ADR-0079
