@@ -787,6 +787,10 @@ impl EvpnRuntimeReloadApply {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shutdown, SVD, binding-seed, converge and rollback order is one critical section"
+    )]
     async fn apply_candidate_config_locked<M>(
         &self,
         config: &Config,
@@ -853,6 +857,24 @@ impl EvpnRuntimeReloadApply {
                 .collect();
             self.converger.seed_link_drain(&added)
         };
+        let bindings_changed = {
+            let committed = self
+                .committed_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bindings_differ = match (
+                committed.resolve_es_link_bindings(&self.auto_lacp_esis),
+                config.resolve_es_link_bindings(&self.auto_lacp_esis),
+            ) {
+                (Ok(old), Ok(new)) => old != new,
+                _ => true,
+            };
+            let delays_differ =
+                committed.es_link_recovery_delays() != config.es_link_recovery_delays();
+            let core_differs = committed.core_isolation_snapshot(&self.auto_lacp_esis)
+                != config.core_isolation_snapshot(&self.auto_lacp_esis);
+            bindings_differ || delays_differ || core_differs
+        };
         let result = apply_evpn_runtime_candidate_locked(
             candidate,
             validate_only,
@@ -862,7 +884,42 @@ impl EvpnRuntimeReloadApply {
             begin_mutation,
             self.forwarding_state.as_deref(),
         )
-        .await;
+        .await
+        .map(|mut response| {
+            if let Some(plan) = response.plan.as_mut() {
+                plan.bindings_changed = bindings_changed;
+            }
+            if bindings_changed {
+                let noop =
+                    response.outcome == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32;
+                let plan_otherwise_empty = response
+                    .plan
+                    .as_ref()
+                    .is_none_or(plan_summary_has_no_row_changes);
+                let binding_sentence = if validate_only {
+                    "Ethernet Segment bindings and core-isolation settings would be updated"
+                } else {
+                    "Ethernet Segment bindings and core-isolation settings updated"
+                };
+                if validate_only {
+                    response.message = if plan_otherwise_empty {
+                        format!(
+                            "candidate EVPN runtime model validated: {binding_sentence}; \
+                             generation not advanced"
+                        )
+                    } else {
+                        format!("{}; {binding_sentence}", response.message)
+                    };
+                } else if noop || plan_otherwise_empty {
+                    response.outcome =
+                        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32;
+                    response.message = binding_sentence.to_string();
+                } else {
+                    response.message = format!("{}; {binding_sentence}", response.message);
+                }
+            }
+            response
+        });
         // Undo the seed only when the apply provably left the committed
         // model in place (a no-effect status). A converge that left
         // candidate segments published (known divergence, or cut off once
@@ -880,6 +937,19 @@ impl EvpnRuntimeReloadApply {
         }
         result
     }
+}
+
+/// Whether a plan summary's row changesets and relink flag are all empty.
+fn plan_summary_has_no_row_changes(plan: &proto::EvpnRuntimePlanSummary) -> bool {
+    let empty = |summary: &Option<proto::EvpnRuntimeChangeSummary>| {
+        summary.as_ref().is_none_or(|summary| {
+            summary.added.is_empty() && summary.deleted.is_empty() && summary.redefined.is_empty()
+        })
+    };
+    empty(&plan.evpn_instances)
+        && empty(&plan.evpn_ip_vrfs)
+        && empty(&plan.ethernet_segments)
+        && !plan.ip_vrf_references_changed
 }
 
 fn classify_reload_terminal(

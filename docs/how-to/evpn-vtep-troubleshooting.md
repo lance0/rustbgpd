@@ -356,7 +356,9 @@ recovery_delay_seconds = 30  # hold-off after carrier returns (0-3600)
 - Bindings hot-apply: SIGHUP / `ApplyEvpnRuntime` may add, change, or
   remove `interface`/`recovery_delay_seconds`; a changed binding
   re-evaluates against the new link immediately, and removing the
-  binding clears any `link` drain.
+  binding clears any `link` drain. A dry run reports
+  `plan.bindings_changed` and names the pending binding update in its
+  message.
 
 Caveats:
 
