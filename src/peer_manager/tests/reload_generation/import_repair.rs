@@ -296,6 +296,55 @@ async fn missing_capability_unknown_chain_replacement_and_export_debt_still_reje
     }
 }
 
+/// Either connection may win the collision, so the primary's repair could
+/// settle the flag for a session that does not survive it.
+#[tokio::test(start_paused = true)]
+async fn collision_candidate_rejects_before_the_primary_is_repaired() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let mut h = GenerationHarness::new(&prior);
+    let peer = &members()[0];
+    h.owe(peer);
+    let (candidate, _counters) = generation_session(peer.address);
+    let session_id = h.mgr.next_session_id;
+    attach_test_pending_inbound(&mut h.mgr, peer.address, candidate, session_id);
+    refused(&h.change_members(&fixture).await, "import");
+    h.assert_old(peer);
+    let session = &h.counters[&peer.address];
+    // Rejected at once, before the qualification queries the session.
+    assert_eq!(session.state_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(session.route_refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(session.down_reads.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
+}
+
+/// An owed import refresh is unrelated to data only the export chain reads:
+/// it neither needs a down read nor blocks the reload, and stays owed.
+#[tokio::test(start_paused = true)]
+async fn export_only_dependent_keeps_its_import_debt_without_a_repair() {
+    let fixture = dataset_generation_fixture();
+    let file = fixture.dir.path().join("config.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let export_only = text.replace("import_policy_chain = [\"members-out\"]\n", "");
+    assert_ne!(export_only, text);
+    std::fs::write(file, export_only).unwrap();
+    let prior = fixture.load();
+    let mut h = GenerationHarness::new(&prior);
+    let peer = &members()[0];
+    h.owe(peer);
+    let session = h.counters[&peer.address].clone();
+    session.states.lock().unwrap().push_back(SessionState::Idle);
+    let outcome = h.change_members(&fixture).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(h.mgr.peers[peer].pending_refresh);
+    assert_eq!(session.down_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(session.route_refreshes.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn down_requires_exact_timely_empty_proof_only_for_matching_import_work() {
     let fixture = dataset_generation_fixture();
