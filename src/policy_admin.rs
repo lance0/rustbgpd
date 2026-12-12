@@ -1958,6 +1958,7 @@ peer_group = "fabric"
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
             restore_max_prefix_countdown: None,
+            restore_deleted_incidents: None,
             min_hold_time: Some(30),
             address,
             interface: None,

@@ -246,6 +246,7 @@ fn build_transport_config_reflects_every_transport_field() {
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
         restore_max_prefix_countdown: None,
+        restore_deleted_incidents: None,
         min_hold_time: Some(30),
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
         interface: Some("test-if".to_string()),
@@ -329,6 +330,7 @@ fn build_transport_config_reflects_every_transport_field() {
         restore_admin_enabled: _restore_admin_enabled, // NON-TRANSPORT: rollback-only admin state.
         restore_graceful_shutdown: _restore_graceful_shutdown, // NON-TRANSPORT: rollback-only GSHUT intent.
         restore_max_prefix_countdown: _restore_max_prefix_countdown, // NON-TRANSPORT: rollback-only countdown carry.
+        restore_deleted_incidents: _restore_deleted_incidents, // NON-TRANSPORT: rollback-only deleted incident carry.
         address,
         interface,
         scope_id,

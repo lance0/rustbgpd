@@ -13692,3 +13692,315 @@ async fn config_transaction_static_rollback_restores_startup_deferred_link_local
         "restored deferred peer must appear in ListPeers: {peers:?}"
     );
 }
+
+/// A static-neighbor config transaction that deletes a max-prefix-latched
+/// neighbor and a crash-latched neighbor, then fails in `staged.commit()`
+/// (`NotPublished`), rolls back and restores both latches, their metrics, and
+/// the original restart countdown (firing once at the deadline).
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end transaction delete rollback test keeps setup, rollback, metrics, and restart assertions together"
+)]
+async fn config_transaction_delete_rollback_restores_max_prefix_latch_and_crash_record() {
+    use rustbgpd_api::peer_types::AdminDownReason;
+
+    let current_toml = base_toml(
+        "[[neighbors]]\naddress = \"10.0.0.20\"\nremote_asn = 65020\n\
+         max_prefixes = 100\nmax_prefix_restart_seconds = 30\n\n\
+         [[neighbors]]\naddress = \"10.0.0.21\"\nremote_asn = 65021\n",
+    );
+    let candidate_toml = base_toml("");
+    let current = Config::load_toml_with_diagnostics(&current_toml, "tx-latch-current").unwrap();
+    let candidate =
+        Config::load_toml_with_diagnostics(&candidate_toml, "tx-latch-candidate").unwrap();
+    let startup_peers: Vec<PeerManagerNeighborConfig> = current
+        .resolved_neighbors_for_startup()
+        .unwrap()
+        .iter()
+        .map(crate::reload::build_peer_mgr_config)
+        .collect();
+
+    let metrics = BgpMetrics::new();
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    let mut peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        metrics.clone(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    let mp_key = PeerKey::new("10.0.0.20".parse().unwrap(), None);
+    let crash_key = PeerKey::new("10.0.0.21".parse().unwrap(), None);
+    peer_manager
+        .add_configured_peers_for_test(startup_peers)
+        .await;
+    let (_gen, deadline) = peer_manager.test_install_max_prefix_latch(
+        &mp_key,
+        "max-prefix limit exceeded".to_string(),
+        Some(30),
+    );
+    let deadline = deadline.expect("restart_seconds = 30 arms deadline");
+    peer_manager.test_record_session_crashes(&crash_key, 3);
+    let peer_task = tokio::spawn(peer_manager.run());
+
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let observed = Arc::new(Mutex::new(None));
+    let bridge = tokio::spawn(staged_transaction_bridge(
+        config_rx,
+        Ok(()),
+        Some(ConfigPersistCommitOutcome::NotPublished(
+            "simulated rename failure".to_string(),
+        )),
+        Arc::clone(&observed),
+    ));
+
+    let progress = RuntimeConfigMutationProgress::default();
+    let failure = commit_static_neighbors_locked(
+        &peer_tx,
+        &internal_tx,
+        &config_tx,
+        candidate_toml,
+        &candidate,
+        &[TRANSACTION_NEIGHBOR_DELETE_SECTION.to_string()],
+        &progress,
+    )
+    .await
+    .expect_err("NotPublished must fail and roll back the deleted peers");
+    assert!(
+        matches!(
+            failure.error,
+            ConfigTransactionApplyError::FullyCompensated(_)
+        ),
+        "expected FullyCompensated: {failure:?}"
+    );
+    assert!(failure.fence_reason.is_none(), "{failure:?}");
+    bridge.await.unwrap();
+
+    let list = |tx: mpsc::Sender<PeerManagerCommand>| async move {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(PeerManagerCommand::ListPeers { reply: reply_tx })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap()
+    };
+    let peers = list(peer_tx.clone()).await;
+    let mp_peer = peers
+        .iter()
+        .find(|p| p.address == mp_key.address)
+        .expect("max-prefix peer must be restored");
+    assert!(!mp_peer.enabled);
+    assert_eq!(
+        mp_peer.admin_down_reason,
+        Some(AdminDownReason::MaxPrefixLatched)
+    );
+    assert_eq!(mp_peer.last_error, "max-prefix limit exceeded");
+    let remaining_ms = mp_peer
+        .max_prefix_restart_remaining_millis
+        .expect("restored latch must keep its armed countdown");
+    assert!(remaining_ms > 0 && remaining_ms <= 30_000, "{remaining_ms}");
+
+    let crash_peer = peers
+        .iter()
+        .find(|p| p.address == crash_key.address)
+        .expect("crash-latched peer must be restored");
+    assert!(!crash_peer.enabled);
+    assert_eq!(
+        crash_peer.admin_down_reason,
+        Some(AdminDownReason::SessionCrashLatched)
+    );
+    assert!(
+        crash_peer.last_error.contains("session task crashed"),
+        "{}",
+        crash_peer.last_error
+    );
+
+    let gauge = |name: &str, peer_addr: &str| {
+        metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|f| f.name() == name)
+            .and_then(|f| {
+                f.get_metric().iter().find_map(|m| {
+                    let labels: Vec<_> = m
+                        .get_label()
+                        .iter()
+                        .map(|l| (l.name(), l.value()))
+                        .collect();
+                    (labels == [("interface", ""), ("peer", peer_addr)])
+                        .then(|| m.get_gauge().get_value())
+                })
+            })
+    };
+    assert_eq!(gauge("bgp_max_prefix_latched", "10.0.0.20"), Some(1.0));
+    assert_eq!(gauge("bgp_session_crash_latched", "10.0.0.21"), Some(1.0));
+
+    // Before deadline: still disabled.
+    tokio::time::advance(deadline - Duration::from_millis(1) - tokio::time::Instant::now()).await;
+    tokio::task::yield_now().await;
+    let before = list(peer_tx.clone()).await;
+    assert!(
+        !before
+            .iter()
+            .find(|p| p.address == mp_key.address)
+            .unwrap()
+            .enabled,
+        "must not restart before original deadline"
+    );
+
+    // At the deadline the timer restarts 10.0.0.20 once, while the
+    // crash-latched 10.0.0.21 stays disabled.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let after = list(peer_tx.clone()).await;
+    let mp_after = after.iter().find(|p| p.address == mp_key.address).unwrap();
+    assert!(
+        mp_after.enabled,
+        "must automatically restart at original deadline"
+    );
+    assert_eq!(mp_after.admin_down_reason, None);
+    let crash_after = after
+        .iter()
+        .find(|p| p.address == crash_key.address)
+        .unwrap();
+    assert!(
+        !crash_after.enabled,
+        "crash-latched peer must remain disabled"
+    );
+    assert_eq!(
+        crash_after.admin_down_reason,
+        Some(AdminDownReason::SessionCrashLatched)
+    );
+
+    peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    peer_task.await.unwrap();
+    drop(rib_tx);
+    rib_task.await.unwrap();
+}
+
+/// When the restart deadline passes while `staged.commit()` is waiting, the
+/// rolled-back neighbor restarts once as soon as the rollback finishes.
+#[tokio::test(start_paused = true)]
+async fn config_transaction_delete_rollback_restarts_once_when_deadline_passes_during_commit() {
+    let current_toml = base_toml(
+        "[[neighbors]]\naddress = \"10.0.0.20\"\nremote_asn = 65020\n\
+         max_prefixes = 100\nmax_prefix_restart_seconds = 30\n",
+    );
+    let candidate_toml = base_toml("");
+    let current = Config::load_toml_with_diagnostics(&current_toml, "tx-overdue-cur").unwrap();
+    let candidate = Config::load_toml_with_diagnostics(&candidate_toml, "tx-overdue-cand").unwrap();
+    let startup_peers: Vec<PeerManagerNeighborConfig> = current
+        .resolved_neighbors_for_startup()
+        .unwrap()
+        .iter()
+        .map(crate::reload::build_peer_mgr_config)
+        .collect();
+
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    let mut peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    let mp_key = PeerKey::new("10.0.0.20".parse().unwrap(), None);
+    peer_manager
+        .add_configured_peers_for_test(startup_peers)
+        .await;
+    peer_manager.test_install_max_prefix_latch(
+        &mp_key,
+        "max-prefix limit exceeded".to_string(),
+        Some(30),
+    );
+    let peer_task = tokio::spawn(peer_manager.run());
+
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    let bridge = tokio::spawn(async move {
+        let Some(ConfigEvent::ConfigTransactionCommitted { ack: Some(ack), .. }) =
+            config_rx.recv().await
+        else {
+            panic!("expected staged transaction commit");
+        };
+        let ConfigPersistAck::Staged { staged, commit } = ack else {
+            panic!("expected staged ack");
+        };
+        let _ = staged.send(Ok(()));
+        let reply = commit.await.expect("expected commit reply channel");
+        // Advance past the 30 s restart deadline while the peer is deleted.
+        tokio::time::advance(Duration::from_secs(35)).await;
+        let _ = reply.send(ConfigPersistCommitOutcome::NotPublished(
+            "late rename failure".to_string(),
+        ));
+    });
+
+    let progress = RuntimeConfigMutationProgress::default();
+    let failure = commit_static_neighbors_locked(
+        &peer_tx,
+        &internal_tx,
+        &config_tx,
+        candidate_toml,
+        &candidate,
+        &[TRANSACTION_NEIGHBOR_DELETE_SECTION.to_string()],
+        &progress,
+    )
+    .await
+    .expect_err("NotPublished must fail and roll back");
+    assert!(
+        matches!(
+            failure.error,
+            ConfigTransactionApplyError::FullyCompensated(_)
+        ),
+        "{failure:?}"
+    );
+    bridge.await.unwrap();
+
+    // Yield to let PeerManager::run wake on the overdue deadline and restart once.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    peer_tx
+        .send(PeerManagerCommand::ListPeers { reply: reply_tx })
+        .await
+        .unwrap();
+    let peers = reply_rx.await.unwrap();
+    let peer = peers.iter().find(|p| p.address == mp_key.address).unwrap();
+    assert!(
+        peer.enabled,
+        "overdue rolled-back latch must trigger restart"
+    );
+    assert_eq!(peer.admin_down_reason, None);
+
+    peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    peer_task.await.unwrap();
+    drop(rib_tx);
+    rib_task.await.unwrap();
+}
