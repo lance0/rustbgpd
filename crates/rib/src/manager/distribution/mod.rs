@@ -4085,6 +4085,11 @@ impl RibManager {
                             page_source,
                             pending.source_batch,
                         );
+                        manager.record_session_export_policy(
+                            member.peer,
+                            None,
+                            member.export_policy.as_ref(),
+                        );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
                         manager.clear_uncounted_admitted_receipt(member.peer, true);
                         if let Some(permit) = member.permit {
@@ -7728,6 +7733,7 @@ impl RibManager {
         peer: PeerId,
         export_policy: Option<PolicyChain>,
     ) -> Result<(), RibCommandError> {
+        self.record_session_export_policy(peer, None, export_policy.as_ref());
         self.with_replacement_summary_preflight(|manager| {
             let destination = manager.outbound_peers.contains_key(&peer).then(|| {
                 manager.compute_update_group_membership_for_policy(
@@ -7797,6 +7803,46 @@ impl RibManager {
             false,
         );
         Ok(())
+    }
+
+    /// Record `export_policy` as what `peer`'s live sessions install when they
+    /// next register: the one `session` that accepted it or, with `None`, all
+    /// of them.
+    ///
+    /// An export-policy command reaches a registered peer's installed chain
+    /// itself. A session whose registration is deferred, and one displaced by a
+    /// connection collision, register later from this record. Their own report
+    /// of the policy can still be queued by then, so each command records the
+    /// policy where it is applied. A command skipped because its caller has gone
+    /// records nothing.
+    pub(super) fn record_session_export_policy(
+        &mut self,
+        peer: PeerId,
+        session: Option<u64>,
+        export_policy: Option<&PolicyChain>,
+    ) {
+        let mut fallback = None;
+        for record in self.live_sessions.get_mut(&peer).into_iter().flatten() {
+            if session.is_some_and(|id| id != record.session_id)
+                || record.export_policy.as_ref() == export_policy
+            {
+                continue;
+            }
+            if let Some(job) = self
+                .first_group_build
+                .as_ref()
+                .filter(|job| job.founded_by(peer, record))
+            {
+                if !record.registration_policy_fallback {
+                    fallback = Some(job.paced_job());
+                }
+                record.registration_policy_fallback = true;
+            }
+            record.export_policy = export_policy.cloned();
+        }
+        if let Some(job) = fallback {
+            self.note_paced_fallback(job, PacedFallbackCause::GroupChanged, peer);
+        }
     }
 
     fn matches_export_registration(
@@ -7906,13 +7952,16 @@ impl RibManager {
             let readiness = manager.replacement_readiness.clone();
             let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
             let mut replacements = replacements;
+            let error = manager.pending_clean_policy_transition.as_ref().map(|_| {
+                "internal RIB sequencing error: policy transition already in progress".to_string()
+            });
             // An unregistered member has no outbound object to transition.
             // Skip it as the authoritative batch does; rejecting the cohort
             // would roll back every other member for no divergence. Each
             // way a member gets here installs the accepted chain later:
-            // - a deferred `PeerUp`: the session recorded the accepted chain
-            //   on this channel before acknowledging the hot-apply, and the
-            //   deferred registration re-reads that live-session record;
+            // - a deferred `PeerUp`: the chain is recorded for its live
+            //   session here, and the deferred registration re-reads that
+            //   record;
             // - a session that went down, even one that exited after its
             //   acknowledgement: its next `PeerUp` carries the session's
             //   chain, and a replacement session is spawned from the peer
@@ -7923,15 +7972,19 @@ impl RibManager {
                 checkpoint();
                 let registered = manager.outbound_peers.contains_key(&replacement.peer);
                 if !registered {
+                    if error.is_none() {
+                        manager.record_session_export_policy(
+                            replacement.peer,
+                            None,
+                            replacement.export_policy.as_ref(),
+                        );
+                    }
                     info!(
                         peer = %replacement.peer,
                         "export-policy cohort skipped a peer not registered in the RIB; its registration installs the session's accepted policy"
                     );
                 }
                 registered
-            });
-            let error = manager.pending_clean_policy_transition.as_ref().map(|_| {
-                "internal RIB sequencing error: policy transition already in progress".to_string()
             });
             if replacements.is_empty() || error.is_some() {
                 // With no member left, nothing will adopt a destination the
@@ -8615,6 +8668,16 @@ impl RibManager {
             return Err(RibCommandError::internal(
                 "internal RIB sequencing error: duplicate peer in a paced export-policy command",
             ));
+        }
+        // Members handed back below are recorded too: the caller's next
+        // command moves them, or its rollback records their prior policy.
+        for replacement in &replacements {
+            self.replacement_checkpoint(false);
+            self.record_session_export_policy(
+                replacement.peer,
+                None,
+                replacement.export_policy.as_ref(),
+            );
         }
         if receipt.duplicate_peers != 0 {
             receipt.precondition_us = receipt
