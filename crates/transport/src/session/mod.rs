@@ -386,9 +386,10 @@ pub(crate) struct PeerSession {
     /// send-hold expiry) surfaces as a TCP-disconnect event.
     writer_join: Option<writer::WriterJoin>,
     /// Test-only: fired after the run loop has fully handled one observed
-    /// writer exit, so a test can order its assertions without a sleep.
+    /// writer exit, so a test can order its assertions without a sleep. The
+    /// value is whether that exit was a write I/O error.
     #[cfg(test)]
-    pub(super) writer_exit_observed: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    pub(super) writer_exit_observed: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
     read_buf: ReadBuffer,
     timers: Timers,
     metrics: BgpMetrics,
@@ -3351,20 +3352,35 @@ impl PeerSession {
         &mut self,
         join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
     ) {
-        // A dial in flight has not installed its writer yet, so a join that
-        // resolves now belongs to the connection the previous teardown left
-        // behind. Its error says nothing about the new dial.
-        if self.connect_task.is_some() {
+        // In Connect or Active with no connection installed, an exiting
+        // writer belongs to a connection that has already ended: a
+        // replacement dial is in flight or has failed, or the reader already
+        // recorded this connection's failure. Its error says nothing about
+        // the current attempt and must not change `last_error`, the failure
+        // count or the retry timer.
+        if self.read_half.is_none()
+            && matches!(
+                self.fsm.state(),
+                SessionState::Connect | SessionState::Active
+            )
+        {
             if matches!(&join_result, Err(error) if error.is_panic()) {
                 warn!(
                     peer = %self.peer_label,
-                    "an earlier connection's writer task panicked while a dial is in progress"
+                    "an ended connection's writer task panicked"
                 );
             } else {
                 debug!(
                     peer = %self.peer_label,
-                    "discarding an earlier connection's writer exit while a dial is in progress"
+                    "discarding an ended connection's writer exit"
                 );
+            }
+            // The expiry did happen; only its effect on the session is dropped.
+            if matches!(
+                join_result,
+                Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
+            ) {
+                self.metrics.record_send_hold_expiration(&self.peer_label);
             }
             return;
         }
@@ -3857,10 +3873,12 @@ impl PeerSession {
                 // prevent the second-poll panic.
                 join_result = io::await_writer_join(writer_join), if writer_join.is_some() => {
                     self.writer_join = None;
+                    #[cfg(test)]
+                    let was_io = matches!(&join_result, Ok(Err(writer::WriterExit::Io(_))));
                     self.handle_writer_exit(join_result).await;
                     #[cfg(test)]
                     if let Some(observed) = &self.writer_exit_observed {
-                        let _ = observed.send(());
+                        let _ = observed.send(was_io);
                     }
                 }
 

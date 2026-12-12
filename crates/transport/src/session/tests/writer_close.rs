@@ -283,10 +283,11 @@ async fn old_writer_io_exit_during_new_connect_is_ignored() {
         .set_linger(Some(Duration::ZERO))
         .unwrap();
     drop(peer);
-    tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+    let was_io = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
         .await
         .expect("the old writer exit is observed")
         .expect("observation channel stays open");
+    assert!(was_io, "the old writer must end with an I/O error");
 
     let after = state(cmd_tx.clone()).await;
     cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
@@ -366,4 +367,176 @@ async fn a_replaced_writer_clears_the_saved_teardown_cause() {
         "{}",
         session.last_error
     );
+}
+
+/// Stall the current real-socket writer in its write.
+async fn wedge_writer(session: &mut PeerSession) {
+    let frame = Bytes::from(vec![0u8; 4096]);
+    let mut admitted = 0;
+    for _ in 0..100 {
+        while admitted < 3_000 && session.enqueue_bulk_encoded(frame.clone(), false).is_ok() {
+            admitted += 1;
+            if admitted % 64 == 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+/// An address nothing listens on, so a dial is refused at once.
+fn refused_addr() -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// Stop, Start, a refused dial, then the peer resets the old connection.
+/// Returns (state, last_error, failure count, retry deadline) before and after
+/// the old writer's I/O error is handled.
+async fn refused_dial_then_old_writer_io_error(
+    cease8: bool,
+) -> (
+    (SessionState, String, u32, Option<tokio::time::Instant>),
+    (SessionState, String, u32, Option<tokio::time::Instant>),
+) {
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    wedge_writer(&mut session).await;
+    session.config.remote_addr = refused_addr();
+    let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+    session.writer_exit_observed = Some(observed_tx);
+    if cease8 {
+        session.trigger_outbound_saturation_teardown();
+        assert!(session.pending_outbound_teardown_cause.is_some());
+    }
+    cmd_tx
+        .send(PeerCommand::Stop { reason: None })
+        .await
+        .unwrap();
+    cmd_tx.send(PeerCommand::Start).await.unwrap();
+    // Run until the refused dial has moved the session to Active.
+    tokio::select! {
+        _ = session.run() => panic!("run ended"),
+        () = async {
+            loop {
+                let (reply, rx) = oneshot::channel();
+                cmd_tx.send(PeerCommand::QueryState { reply }).await.unwrap();
+                if rx.await.unwrap().fsm_state == SessionState::Active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        } => {}
+    }
+    assert!(
+        observed_rx.try_recv().is_err(),
+        "old writer is still pending"
+    );
+    assert!(session.writer_join.is_some());
+    let snapshot = |s: &PeerSession| {
+        (
+            s.fsm.state(),
+            s.last_error.clone(),
+            s.fsm.connect_retry_counter(),
+            s.timers.connect_retry.as_ref().map(|t| t.deadline()),
+        )
+    };
+    let before = snapshot(&session);
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    let was_io = tokio::select! {
+        _ = session.run() => panic!("run ended"),
+        r = tokio::time::timeout(Duration::from_secs(3), observed_rx.recv()) => r.unwrap().unwrap(),
+    };
+    assert!(was_io, "the old writer must end with an I/O error");
+    (before, snapshot(&session))
+}
+
+/// The new dial failed; the old connection's writer error must not be
+/// charged to it a second time.
+#[tokio::test]
+async fn old_writer_io_exit_after_a_refused_dial_is_ignored() {
+    let (before, after) = refused_dial_then_old_writer_io_error(false).await;
+    assert_eq!(before, after);
+}
+
+/// The same when the old connection was torn down with Cease/8 and its writer
+/// had not ended: the refused dial's error must stay in `last_error`.
+#[tokio::test]
+async fn old_writer_io_exit_after_cease8_and_a_refused_dial_is_ignored() {
+    let (before, after) = refused_dial_then_old_writer_io_error(true).await;
+    assert_eq!(before, after);
+}
+
+/// A peer that accepts and resets at once: the reader ends the connection, the
+/// same connection's writer then fails, and the pair must count as one failure.
+/// Multi-thread runtime so reader and writer exits race for real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connection_reset_in_open_sent_counts_one_failure() {
+    for _ in 0..40 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                socket2::SockRef::from(&stream)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                drop(stream);
+            }
+        });
+        let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+        session.config.remote_addr = addr;
+        cmd_tx.send(PeerCommand::Start).await.unwrap();
+        // The fast retry is one second away, so this window sees one failure.
+        let _ = tokio::time::timeout(Duration::from_millis(200), session.run()).await;
+        accept.abort();
+        assert_eq!(
+            session.fsm.connect_retry_counter(),
+            1,
+            "{}",
+            session.last_error
+        );
+    }
+}
+
+/// A send-hold expiry of an ended connection still counts in the metric, and
+/// nothing else about it reaches the session.
+#[tokio::test]
+async fn ignored_send_hold_exit_counts_the_expiration_only() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    let _ = session.handle_command(PeerCommand::Start).await;
+    assert!(session.connect_task.is_some());
+    let last_error = session.last_error.clone();
+    assert!(session.last_down_reason.is_none());
+
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::SendHoldExpired {
+            limit: Duration::from_secs(2),
+        })))
+        .await;
+
+    let expirations = counter_value(
+        &session.metrics.clone(),
+        "bgp_send_hold_expirations_total",
+        &session.peer_label,
+    );
+    assert!(
+        (expirations - 1.0).abs() < f64::EPSILON,
+        "got {expirations}"
+    );
+    assert_eq!(session.last_error, last_error);
+    assert!(session.last_down_reason.is_none());
+    assert_eq!(session.fsm.state(), SessionState::Connect);
 }

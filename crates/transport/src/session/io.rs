@@ -551,9 +551,11 @@ impl PeerSession {
         if self.read_half.is_some() || self.connect_task.is_some() {
             return;
         }
-        // A new dial supersedes any earlier connection: its Cease/8 reason can
-        // no longer explain a failure of this attempt, whether the old writer
-        // exits late (and is discarded) or its join is replaced unseen.
+        // A dial starts only after the session left the state that waited for
+        // the Cease/8 writer exit (from Start, the retry timer or the
+        // reconnect timer), so the saved reason belongs to an earlier
+        // connection and cannot explain a failure of this attempt, whether the
+        // old writer exits late (and is discarded) or its join is replaced unseen.
         self.pending_outbound_teardown_cause = None;
         // A scoped link-local peer dials its interface's *current* index, so
         // an interface deleted and recreated under the same name is followed.
