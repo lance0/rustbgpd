@@ -2551,3 +2551,70 @@ async fn reconnect_clears_the_notification_connection_marker() {
         let _ = writer.await;
     }
 }
+
+/// Start then Stop before the replacement dial is up: the old writer's late
+/// error still belongs to the notification-ended connection.
+#[tokio::test]
+async fn stop_before_the_dial_finishes_keeps_the_notification_reason() {
+    use rustbgpd_wire::{NotificationCode, NotificationMessage};
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let notification = NotificationMessage::new(
+        NotificationCode::Cease,
+        rustbgpd_wire::notification::cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::new(),
+    );
+    session.record_notification_cause(SessionNotificationDirection::Received, &notification, None);
+    session
+        .drive_fsm(Event::NotificationReceived(notification))
+        .await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    session.config.remote_addr = "127.0.0.1:9".parse().unwrap();
+    let _ = session.handle_command(PeerCommand::Start).await;
+    eprintln!(
+        "AFTER START flag={} connect={}",
+        session.notification_ended_connection,
+        session.connect_task.is_some()
+    );
+    assert!(session.connect_task.is_some(), "Start must launch the dial");
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    session
+        .handle_writer_exit(Ok(Err(super::writer::WriterExit::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ))))
+        .await;
+    assert_eq!(
+        session.last_error, "received NOTIFICATION 6/4 (Administrative Reset)",
+        "late writer error replaced the reason after Start/Stop before dial"
+    );
+    if let Some(writer) = session.writer_join.take() {
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
+/// A dial that never connects records its own failure directly, even after a
+/// notification on the previous connection.
+#[tokio::test]
+async fn failed_dial_after_notification_still_shows_its_error() {
+    use rustbgpd_wire::{NotificationCode, NotificationMessage};
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let notification = NotificationMessage::new(
+        NotificationCode::Cease,
+        rustbgpd_wire::notification::cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::new(),
+    );
+    session.record_notification_cause(SessionNotificationDirection::Received, &notification, None);
+    session
+        .handle_connect_error(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        .await;
+    assert!(
+        session.last_error.contains("connection refused"),
+        "failed dial did not record its own error: {}",
+        session.last_error
+    );
+}
