@@ -618,7 +618,6 @@ impl RibManager {
                 let projected = counts.iter().find(|row| row.0 == (afi, Safi::Unicast));
                 family.limit.is_none()
                     || (!family.blocking
-                        && !family.rebuilding
                         && projected.map_or(0, |row| row.1) == limits.grouped_len(afi) as u64)
             })
         })
@@ -881,7 +880,6 @@ impl RibManager {
             let mut kept_next_hops = Vec::with_capacity(kept);
             self.replacement_checkpoint(true);
             let limits = &self.outbound_prefix_limits[&peer];
-            let mut due = None;
             for (route, next_hop) in announce.iter().zip(next_hop_override.iter()) {
                 self.replacement_checkpoint(false);
                 if keep(route) {
@@ -891,23 +889,10 @@ impl RibManager {
                     .family(prefix_family(&route.prefix).0)
                     .is_some_and(|family| family.rebuilding)
                 {
-                    let seen = due.get_or_insert_with(|| {
-                        withdraw
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
-                            .copied()
-                            .collect::<HashSet<_>>()
-                    });
                     #[cfg(test)]
                     crate::manager::tests::grouped_move_work::count("blocked recovery keys", 1);
-                    let key = (route.prefix, route.path_id);
-                    if !self.frozen_unicast_withdraw(peer, &key.0, key.1) && seen.insert(key) {
-                        withdraw.to_mut().push(key);
-                    }
+                    withdraw.to_mut().push((route.prefix, route.path_id));
                 }
-            }
-            if let Some(mut seen) = due {
-                super::retire_hash_set(&mut seen, &mut || self.replacement_checkpoint(false));
             }
             self.replacement_checkpoint(true);
             let retired = std::mem::replace(announce, kept_routes.into());
@@ -1217,7 +1202,10 @@ impl RibManager {
         let covered = LIMITED_FAMILIES.map(|afi| {
             limits.family(afi).is_some_and(|family| family.rebuilding)
                 && replay.is_none_or(|only| only == afi)
-                && !self.selection_deferred((afi, Safi::Unicast))
+                // A global hold need not have kept anything from this
+                // writer. A complete resync then ends its last retry.
+                && (!self.selection_deferred((afi, Safi::Unicast))
+                    || (replay.is_none() && !self.selection_resync_held(peer)))
         });
         if !covered.contains(&true) {
             return;
@@ -1939,6 +1927,30 @@ impl RibManager {
                 .is_some_and(|pending| pending.contains(&family))
     }
 
+    /// A private writer commits its baseline rows only after sending them.
+    /// Charge them now: regroup skips unchanged rows. They need not be
+    /// exhaustive after a dirty group departure (keys can also be owed as
+    /// extra withdrawals), so the resync still has to cover the family.
+    fn begin_grouped_limit_recovery(&mut self, peer: PeerId, afi: Afi) -> TypedGroupedAdmitted {
+        // A held join can be clean yet have sent none of the group
+        // table. Arrange a covering pass even without a missed send.
+        if !self.dirty_peers.contains(&peer) {
+            self.mark_outbound_dirty_inner(peer, false);
+        }
+        let Some(base) = self.pending_regroup_baseline.get(&peer) else {
+            return TypedGroupedAdmitted::collect(afi, std::iter::empty());
+        };
+        let prefixes = base.unicast.keys().filter_map(|&(prefix, _)| {
+            self.replacement_checkpoint(false);
+            (prefix_family(&prefix).0 == afi).then_some(prefix)
+        });
+        let capacity = prefixes.clone().count();
+        self.replacement_checkpoint(true);
+        let seed = TypedGroupedAdmitted::collect_with_capacity(afi, prefixes, capacity);
+        self.replacement_checkpoint(true);
+        seed
+    }
+
     /// Move one live family to its new maximum. `seeded` is the family's
     /// [`Self::outbound_limit_install_usage`] from the apply-time recheck. It
     /// is above `limit` only for a session preparation did not preflight,
@@ -1982,12 +1994,10 @@ impl RibManager {
             if let Some(admitted) = self.grouped_admitted_from_proof(peer, afi, grouped, seeded) {
                 return admitted;
             }
-            rebuilding =
-                self.dirty_peers.contains(&peer) && self.group_recovery_fallback(peer).is_some();
+            rebuilding = (grouped || self.dirty_peers.contains(&peer))
+                && self.group_recovery_fallback(peer).is_some();
             if grouped && rebuilding {
-                // The desired table may already include rows never sent.
-                // Recovery admits from the wire candidates, not that table.
-                return TypedGroupedAdmitted::collect(afi, std::iter::empty());
+                return self.begin_grouped_limit_recovery(peer, afi);
             }
             if !grouped {
                 // A refused proof can leave only local provenance for

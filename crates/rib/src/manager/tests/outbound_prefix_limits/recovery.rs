@@ -3,6 +3,8 @@
 use super::*;
 use crate::manager::tests::grouped_move_work::measured;
 
+mod first_install;
+
 const ROWS: u32 = 300;
 type Received = HashMap<(Prefix, u32), u32>;
 

@@ -1203,10 +1203,11 @@ sends nothing if the peer is up to date and the limit withheld no routes.
 Otherwise rustbgpd can resend the affected family to catch the peer up,
 including routes the peer already has. An edit does not cancel pending recovery.
 
-Adding or lowering a maximum is accepted only when every affected
-live peer — static or accepted dynamic, evaluated by effective value after
-peer-group inheritance — with a known count is at or below the candidate. An over-limit
-family rejects the whole edit and names the peer, family, current usage, and
+When you add or lower a maximum, rustbgpd checks every affected live peer
+(static or accepted dynamic) against its new maximum after peer-group inheritance.
+An unknown count rejects the edit even for a large maximum, but while rustbgpd
+rebuilds a limited peer's inventory it checks only the prefixes counted so far.
+An over-limit family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
 is not a pruning tool. An edit that keeps or raises a maximum has no usage
 condition. A session that establishes, or is still being sent its initial
