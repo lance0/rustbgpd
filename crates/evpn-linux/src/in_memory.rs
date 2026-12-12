@@ -141,9 +141,15 @@ struct State {
     /// leaves the latch unset" path.
     l3_adoption_dump_failures: u32,
     l3_adoption_dump_calls: u64,
-    /// Nexthop IDs whose next `del_nexthop` fails with a transient
-    /// I/O error. Each entry is consumed by one call for that ID.
-    del_nexthop_failures: Vec<u32>,
+    /// Number of `fdb_nexthop_references` census calls issued.
+    fdb_nexthop_references_calls: u64,
+    /// Pending `fdb_nexthop_references` failures, consumed FIFO.
+    fdb_nexthop_references_failures: VecDeque<DataplaneError>,
+    /// Time each `fdb_nexthop_references` call waits before it answers.
+    fdb_nexthop_references_delay: Option<std::time::Duration>,
+    /// Nexthop IDs whose next `del_nexthop` fails with a scripted error.
+    /// Each entry is consumed by one call for that ID.
+    del_nexthop_failures: Vec<(u32, ErrorTemplate)>,
     /// Pending lost replies for guarded SELF-leg writes. Each entry is
     /// consumed by the next write that changes the kernel; `true`
     /// applies it before reporting `Unconfirmed`, `false` leaves the
@@ -282,6 +288,9 @@ impl InMemoryDataplane {
                 l3_devices: BTreeSet::new(),
                 l3_adoption_dump_failures: 0,
                 l3_adoption_dump_calls: 0,
+                fdb_nexthop_references_calls: 0,
+                fdb_nexthop_references_failures: VecDeque::new(),
+                fdb_nexthop_references_delay: None,
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
                 l3_op_log: Vec::new(),
@@ -1668,9 +1677,13 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
-        if let Some(idx) = state.del_nexthop_failures.iter().position(|f| *f == id) {
-            state.del_nexthop_failures.remove(idx);
-            return Err(ErrorTemplate::Io.realize());
+        if let Some(idx) = state
+            .del_nexthop_failures
+            .iter()
+            .position(|(f, _)| *f == id)
+        {
+            let (_, template) = state.del_nexthop_failures.remove(idx);
+            return Err(template.realize());
         }
         // Idempotent: dropping a non-existent entry is fine, matching
         // the slice-2 `NexthopSocket::del` ENOENT-as-ACK contract.
@@ -1795,7 +1808,19 @@ impl NexthopOps for InMemoryDataplane {
     }
 
     async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, DataplaneError> {
+        let delay = self
+            .state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.state.lock().expect("poisoned");
+        state.fdb_nexthop_references_calls += 1;
+        if let Some(e) = state.fdb_nexthop_references_failures.pop_front() {
+            return Err(e);
+        }
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -1859,6 +1884,15 @@ impl InMemoryHandle {
             .expect("poisoned")
             .kernel
             .insert_fdb(vni, entry);
+    }
+
+    /// Simulate an external FDB entry disappearing outside the actor.
+    pub fn force_remove_fdb(&self, vni: EvpnInstanceId, vlan: Option<u16>, mac: MacAddress) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .kernel
+            .remove_fdb_in_vlan(vni, mac, vlan);
     }
 
     /// Pre-load a local bridge master row, including external ownership markers.
@@ -2172,7 +2206,44 @@ impl InMemoryHandle {
             .lock()
             .expect("poisoned")
             .del_nexthop_failures
-            .push(id);
+            .push((id, ErrorTemplate::Io));
+    }
+
+    /// Fail the next `del_nexthop(id)` with a permanent error
+    /// (`FailureClass::Permanent`).
+    pub fn inject_del_nexthop_failure_permanent(&self, id: u32) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .del_nexthop_failures
+            .push((id, ErrorTemplate::KernelTooOld));
+    }
+
+    /// Fail the next `fdb_nexthop_references` census with `error`.
+    pub fn inject_fdb_nexthop_references_failure(&self, error: DataplaneError) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_failures
+            .push_back(error);
+    }
+
+    /// Make every `fdb_nexthop_references` census wait `delay` before it
+    /// answers, as a kernel dump that runs into its time limit does.
+    pub fn delay_fdb_nexthop_references(&self, delay: std::time::Duration) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_delay = Some(delay);
+    }
+
+    /// Count of `fdb_nexthop_references` census calls issued so far.
+    #[must_use]
+    pub fn fdb_nexthop_references_calls(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_calls
     }
 
     /// Out-of-band kernel-side group-member-set mutation. Replaces

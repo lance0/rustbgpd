@@ -1051,7 +1051,10 @@ jobs:
       - name: LAN-78 MAC+IP VLAN attribution netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh macip_vlan_attribution
 
-      - name: LAN-64 SVD collect-metadata FDB VNI netns test
+      - name: Bridge-port permanent and self FDB filter netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh port_permanent_mac_filter
+
+      - name: SVD collect-metadata FDB VNI and held nexthop group netns tests
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh svd_fdb_vni
 
       - name: IMET ingress-replication flood list netns test

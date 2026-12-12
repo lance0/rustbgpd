@@ -125,10 +125,10 @@ async fn generated_route_server_tag_policies_build_private_forward_and_restore_d
     }
 }
 
-async fn check_reload_readiness(close_destination: bool) {
+async fn check_reload_readiness(change_snapshot: bool) {
     use crate::update::RibReadinessError::PolicyTransitionStalled;
 
-    let (manager, mut out) = installed(2048, community_chain(64512));
+    let (manager, _out) = installed(2048, community_chain(64512));
     let (tx, rx) = mpsc::channel(8);
     let mut manager = manager.with_readiness_queries(rx);
     manager.first_group_build_min_routes = 1;
@@ -143,8 +143,8 @@ async fn check_reload_readiness(close_destination: bool) {
     let mut during = queue_replacement_readiness(&tx);
     manager.drain_readiness_queries(None);
     assert_eq!(during.try_recv().unwrap(), Err(PolicyTransitionStalled));
-    if close_destination {
-        out.close();
+    if change_snapshot {
+        manager.vrp_table = Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![])));
         for _ in 0..64 {
             manager.advance_first_group_build();
             if manager.first_group_retiring_slots().is_some() {
@@ -160,8 +160,9 @@ async fn check_reload_readiness(close_destination: bool) {
         manager.drain_readiness_queries(None);
         assert_eq!(retiring.try_recv().unwrap(), Err(PolicyTransitionStalled));
     }
-    // A closed destination session retires the accepted build.
-    let expected: &[_] = if close_destination {
+    // A changed snapshot retires the build but leaves the terminal
+    // inventory populated, so its readiness checkpoint still runs.
+    let expected: &[_] = if change_snapshot {
         &[("reload_build", "source_changed", 1.0)]
     } else {
         &[]
@@ -199,6 +200,35 @@ async fn accepted_reload_readiness_keeps_its_age_through_terminal_inventory() {
 #[tokio::test(start_paused = true)]
 async fn accepted_reload_readiness_keeps_its_age_through_retirement_and_fallback() {
     check_reload_readiness(true).await;
+}
+
+#[test]
+fn losing_the_last_session_or_changing_aspa_retires_the_reload() {
+    for close in [true, false] {
+        let (mut manager, mut out) = installed(2048, community_chain(64512));
+        manager.first_group_build_min_routes = 1;
+        let mut ack = replace(&mut manager, None);
+        manager.advance_first_group_build();
+        assert!(manager.accepted_reload_build());
+        if close {
+            out.close();
+        } else {
+            manager.aspa_table = Some(Arc::new(rustbgpd_rpki::AspaTable::new(vec![])));
+        }
+        finish(&mut manager);
+        let back = ack.try_recv().unwrap().unwrap();
+        let lost = ("reload_build", "source_changed", 1.0);
+        if close {
+            assert_eq!(back, [receiver(1)]);
+            crate::manager::tests::assert_paced_fallbacks(
+                &manager.metrics,
+                &[lost, ("authoritative_cohort", "ineligible_shape", 1.0)],
+            );
+        } else {
+            assert_eq!(back, Vec::<PeerId>::new());
+            crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[lost]);
+        }
+    }
 }
 
 #[test]

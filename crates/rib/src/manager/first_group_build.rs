@@ -319,36 +319,30 @@ impl RibManager {
         let threshold = self.first_group_build_min_routes;
         #[cfg(not(test))]
         let threshold = super::INITIAL_DUMP_DEFER_MIN_ROUTES;
-        // `None` until the shape is classified, which only a reload that
-        // passed every earlier check reaches.
-        let mut pair = None;
         if self.loc_rib.len() >= threshold
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
             && self.first_group_slot_available()
-            && let Some((source, gid, exemplar)) =
-                *pair.insert(self.reload_build_pair(replacements))
-            && let Some(mut sessions) = replacements
+            && let Some((source, gid, exemplar)) = self.reload_build_pair(replacements)
+        {
+            let mut sessions: Vec<_> = replacements
                 .iter()
                 .filter(|r| {
                     !self.outbound_prefix_limits.contains_key(&r.peer)
                         && !self.is_initial_member_replay(r.peer)
                 })
-                .map(|r| {
+                .filter_map(|r| {
                     let sender = self.outbound_peers.get(&r.peer)?;
                     let &session_id = self.outbound_session_ids.get(&r.peer)?;
-                    (!sender.is_closed()).then(|| {
-                        (
-                            r.peer,
-                            Waiter {
-                                session_id,
-                                sender: sender.clone(),
-                            },
-                        )
-                    })
+                    Some((
+                        r.peer,
+                        Waiter {
+                            session_id,
+                            sender: sender.clone(),
+                        },
+                    ))
                 })
-                .collect::<Option<Vec<_>>>()
-        {
+                .collect();
             sessions.sort_unstable_by_key(|&(peer, _)| peer);
             self.authoritative_reload = Some(Box::new(AuthoritativeReload {
                 started: accepted,
@@ -389,15 +383,14 @@ impl RibManager {
                 && moves
                 && let Some(first) = replacements.first()
             {
-                let cause = match pair {
-                    // A replaced session closed or is not registered.
-                    Some(Some(_)) => PacedFallbackCause::SourceChanged,
-                    Some(None) => PacedFallbackCause::IneligibleShape,
-                    None if self.pending_clean_policy_transition.is_some() => {
-                        PacedFallbackCause::CleanTransition
-                    }
-                    None if self.unicast_release_partial() => PacedFallbackCause::SelectionRelease,
-                    None => PacedFallbackCause::SlotBusy,
+                let cause = if self.pending_clean_policy_transition.is_some() {
+                    PacedFallbackCause::CleanTransition
+                } else if self.unicast_release_partial() {
+                    PacedFallbackCause::SelectionRelease
+                } else if !self.first_group_slot_available() {
+                    PacedFallbackCause::SlotBusy
+                } else {
+                    PacedFallbackCause::IneligibleShape
                 };
                 self.note_paced_fallback(PacedJob::ReloadBuild, cause, first.peer);
             }
@@ -409,36 +402,33 @@ impl RibManager {
         self.authoritative_reload.is_some()
     }
 
-    /// Whether the accepted reload kept `peer` among its sessions. With no
-    /// reload accepted, every peer is.
+    /// Session events wait behind the build, but a writer can close between
+    /// pages. Neither it nor its successor may take the shared delta. Apply
+    /// the same test when choosing the commit exemplar and on either commit.
     pub(super) fn reload_session_member(&self, peer: PeerId) -> bool {
         self.authoritative_reload.as_ref().is_none_or(|reload| {
-            reload
+            let Ok(i) = reload
                 .sessions
                 .binary_search_by_key(&peer, |&(peer, _)| peer)
-                .is_ok()
+            else {
+                return false;
+            };
+            let waiter = &reload.sessions[i].1;
+            !waiter.sender.is_closed()
+                && self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
+                && self
+                    .outbound_peers
+                    .get(&peer)
+                    .is_some_and(|sender| sender.same_channel(&waiter.sender))
         })
     }
 
     fn reload_source_is_current(&mut self, job: &FirstGroupBuild, source: &ReloadSource) -> bool {
-        let sessions = &self
-            .authoritative_reload
-            .as_ref()
-            .expect("accepted reload")
-            .sessions;
+        // Pages use the group's inputs, not the original exemplar's session.
+        // Re-pair with a surviving member; the FIFO then processes any
+        // queued departure (including its withdrawals) against the new table.
         same_snapshot(source.vrp.as_ref(), self.vrp_table.as_ref())
             && same_snapshot(source.aspa.as_ref(), self.aspa_table.as_ref())
-            && sessions.iter().all(|(peer, waiter)| {
-                self.outbound_prefix_limits.contains_key(peer)
-                    || (self.outbound_session_ids.get(peer) == Some(&waiter.session_id)
-                        && self.outbound_peers.get(peer).is_some_and(|sender| {
-                            !sender.is_closed() && waiter.sender.same_channel(sender)
-                        }))
-            })
-            // A member that entered a reconcile is handed back; one must remain.
-            && sessions
-                .iter()
-                .any(|&(peer, _)| self.shared_policy_transition_member_ready(peer))
             && self
                 .reload_build_pair(authoritative_replacements(
                     job.writer.as_deref().expect("accepted reload"),

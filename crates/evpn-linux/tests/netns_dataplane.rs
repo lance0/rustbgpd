@@ -1553,3 +1553,448 @@ async fn peer_sync_partial_plan_preserves_takeover(
         ],
     );
 }
+
+async fn drain_expect_no_learned(
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    context: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+    while let Ok(Some(obs)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        assert!(
+            !matches!(obs, LocalMacObservation::Learned { .. }),
+            "{context}: unexpected Learned observation {obs:?}"
+        );
+    }
+}
+
+async fn expect_aged(
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    expected_vni: u32,
+    expected_mac: MacAddress,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let obs = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("timed out waiting for Aged vni={expected_vni} mac={expected_mac}")
+            })
+            .expect("local MAC observation channel closed");
+        if matches!(
+            obs,
+            LocalMacObservation::Aged { vni, mac }
+                if vni.as_u32() == expected_vni && mac == expected_mac
+        ) {
+            return;
+        }
+    }
+}
+
+async fn expect_no_aged_for(
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    vni_raw: u32,
+    mac_addr: MacAddress,
+    context: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+    while let Ok(Some(obs)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        assert!(
+            !matches!(
+                obs,
+                LocalMacObservation::Aged { vni, mac }
+                    if vni.as_u32() == vni_raw && mac == mac_addr
+            ),
+            "{context}: unexpected Aged observation {obs:?}"
+        );
+    }
+}
+
+fn send_ethernet_frame(dev: &str, src_mac: &str) {
+    let script = format!(
+        "import socket; s=socket.socket(socket.AF_PACKET, socket.SOCK_RAW); \
+         s.bind(({dev:?}, 0)); \
+         s.send(bytes.fromhex('ffffffffffff') + bytes.fromhex({src_mac:?}.replace(':','')) + b'\\x08\\x06' + b'\\x00'*46); \
+         s.close()"
+    );
+    run("python3", &["-c", &script]);
+}
+
+#[tokio::test]
+async fn linux_dataplane_ignores_port_permanent_macs_in_vlan_unaware_and_aware_bridges() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+
+    let inner_marker = std::env::var("RUSTBGPD_NETNS_INNER").ok();
+    if inner_marker.as_deref() == Some("port-permanent-macs") {
+        linux_dataplane_ignores_port_permanent_macs_inner().await;
+        return;
+    }
+
+    let ns = NetnsFixture::create("port-perm-macs");
+    let exe = std::env::current_exe().expect("self-exe");
+    let test_name = "linux_dataplane_ignores_port_permanent_macs_in_vlan_unaware_and_aware_bridges";
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(&exe)
+        .args(["--exact", "--nocapture", test_name])
+        .env("RUSTBGPD_NETNS_INNER", "port-permanent-macs")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .expect("spawn inner");
+    assert!(status.success(), "inner test invocation failed");
+}
+
+async fn linux_dataplane_ignores_port_permanent_macs_inner() {
+    let local_ip = "10.255.0.10";
+    run("ip", &["link", "set", "lo", "up"]);
+    run(
+        "ip",
+        &["addr", "add", &format!("{local_ip}/32"), "dev", "lo"],
+    );
+
+    // 1. VLAN-unaware bridge (vlan_filtering=0) that inherits its MAC from ports.
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "br100",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "0",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan100",
+            "type",
+            "vxlan",
+            "id",
+            "100",
+            "local",
+            local_ip,
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan100", "master", "br100"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "veth0", "type", "veth", "peer", "name", "host0",
+        ],
+    );
+    run(
+        "ip",
+        &["link", "set", "veth0", "address", "02:aa:00:00:00:01"],
+    );
+    run("ip", &["link", "set", "veth0", "master", "br100"]);
+    run("ip", &["link", "set", "br100", "up"]);
+    run("ip", &["link", "set", "vxlan100", "up"]);
+    run("ip", &["link", "set", "veth0", "up"]);
+    run("ip", &["link", "set", "host0", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host0", "up"]);
+
+    // 2. VLAN-aware bridge (vlan_filtering=1) that inherits its MAC from ports.
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "brvlan",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "1",
+        ],
+    );
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "10", "dev", "brvlan", "self"],
+    );
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan200",
+            "type",
+            "vxlan",
+            "id",
+            "200",
+            "local",
+            local_ip,
+            "dstport",
+            "4790",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan200", "master", "brvlan"]);
+    run(
+        "bridge",
+        &[
+            "vlan", "add", "vid", "10", "dev", "vxlan200", "pvid", "untagged",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "link", "add", "veth1", "type", "veth", "peer", "name", "host1",
+        ],
+    );
+    run(
+        "ip",
+        &["link", "set", "veth1", "address", "02:bb:00:00:00:01"],
+    );
+    run("ip", &["link", "set", "veth1", "master", "brvlan"]);
+    run(
+        "bridge",
+        &[
+            "vlan", "add", "vid", "10", "dev", "veth1", "pvid", "untagged",
+        ],
+    );
+    run("ip", &["link", "set", "brvlan", "up"]);
+    run("ip", &["link", "set", "vxlan200", "up"]);
+    run("ip", &["link", "set", "veth1", "up"]);
+    run("ip", &["link", "set", "host1", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host1", "up"]);
+
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("netlink connect inside netns");
+    let mut rx = dp.take_local_mac_rx().expect("local MAC receiver");
+    let mut table = EvpnInstanceTable::new();
+    let vni100 = EvpnInstanceId::new(100).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni100,
+                rd_for(vni100),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 100,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("br100".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 100"),
+        )
+        .expect("insert 100");
+    let vni200 = EvpnInstanceId::new(200).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni200,
+                rd_for(vni200),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 200,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("brvlan".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 200")
+            .with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())),
+        )
+        .expect("insert 200");
+    let probes = dp.probe(&table).await.expect("probe");
+    assert_eq!(probes.get(vni100), Some(&InstanceProbe::Ready));
+    assert_eq!(probes.get(vni200), Some(&InstanceProbe::Ready));
+
+    // --- VLAN-unaware bridge (VNI 100) ---
+    // Join ac1, change its MAC, detach & re-attach (bridge inherits address),
+    // and add default-permanent master row: none may emit Learned.
+    run("ip", &["link", "add", "ac1", "type", "dummy"]);
+    run(
+        "ip",
+        &["link", "set", "ac1", "address", "02:aa:00:00:00:02"],
+    );
+    run("ip", &["link", "set", "ac1", "master", "br100"]);
+    run("ip", &["link", "set", "ac1", "up"]);
+    let _ = dp.probe(&table).await.expect("probe after ac1 join");
+    run(
+        "ip",
+        &["link", "set", "ac1", "address", "02:aa:00:00:00:03"],
+    );
+    run("ip", &["link", "set", "ac1", "nomaster"]);
+    run("ip", &["link", "set", "ac1", "master", "br100"]);
+    let _ = dp.probe(&table).await.expect("probe after ac1 rejoin");
+    run(
+        "bridge",
+        &["fdb", "add", "02:aa:00:00:00:04", "dev", "ac1", "master"],
+    );
+    drain_expect_no_learned(&mut rx, "vlan_filtering=0 port join/change/leave/permanent").await;
+
+    // Dynamic host learn on veth0 (vlan=None) MUST emit Learned.
+    let dyn_mac_0 = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x01]);
+    send_ethernet_frame("host0", "02:ee:00:00:00:01");
+    expect_learned(&mut rx, 100, dyn_mac_0).await;
+
+    // Permanent entry on vlan 1 coexists with vlan=None dynamic host: must NOT withdraw!
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            "02:ee:00:00:00:01",
+            "dev",
+            "ac1",
+            "vlan",
+            "1",
+            "master",
+        ],
+    );
+    expect_no_aged_for(&mut rx, 100, dyn_mac_0, "vlan_filtering=0 vlan 1 permanent").await;
+
+    // NTF_SELF NIC filter on veth0 must neither learn nor withdraw the live host.
+    run(
+        "bridge",
+        &["fdb", "add", "02:ee:00:00:00:01", "dev", "veth0", "self"],
+    );
+    run(
+        "bridge",
+        &["fdb", "del", "02:ee:00:00:00:01", "dev", "veth0", "self"],
+    );
+    expect_no_aged_for(&mut rx, 100, dyn_mac_0, "vlan_filtering=0 self filter").await;
+
+    // Replacing the learned vlan=None key with permanent MUST withdraw as Aged.
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            "02:ee:00:00:00:01",
+            "dev",
+            "veth0",
+            "master",
+        ],
+    );
+    expect_aged(&mut rx, 100, dyn_mac_0).await;
+    // Unscoped `replace` on vlan_filtering=0 also notifies vlan=1 permanent;
+    // drain that duplicate Aged before checking the next Learned event.
+    drain_expect_no_learned(
+        &mut rx,
+        "vlan_filtering=0 replace trailing vlan=1 permanent",
+    )
+    .await;
+
+    // `master static` (NUD_NOARP) still advertises and withdraws cleanly.
+    let static_mac_0 = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x02]);
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            "02:ee:00:00:00:02",
+            "dev",
+            "veth0",
+            "master",
+            "static",
+        ],
+    );
+    expect_learned(&mut rx, 100, static_mac_0).await;
+    run(
+        "bridge",
+        &["fdb", "del", "02:ee:00:00:00:02", "dev", "veth0", "master"],
+    );
+    expect_aged(&mut rx, 100, static_mac_0).await;
+
+    // --- VLAN-aware bridge (VNI 200, VLAN 10) ---
+    run("ip", &["link", "add", "ac2", "type", "dummy"]);
+    run(
+        "ip",
+        &["link", "set", "ac2", "address", "02:bb:00:00:00:02"],
+    );
+    run("ip", &["link", "set", "ac2", "master", "brvlan"]);
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "10", "dev", "ac2", "pvid", "untagged"],
+    );
+    run("ip", &["link", "set", "ac2", "up"]);
+    let _ = dp.probe(&table).await.expect("probe after ac2 join");
+    run(
+        "ip",
+        &["link", "set", "ac2", "address", "02:bb:00:00:00:03"],
+    );
+    run("ip", &["link", "set", "ac2", "nomaster"]);
+    run("ip", &["link", "set", "ac2", "master", "brvlan"]);
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "10", "dev", "ac2", "pvid", "untagged"],
+    );
+    let _ = dp.probe(&table).await.expect("probe after ac2 rejoin");
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            "02:bb:00:00:00:04",
+            "dev",
+            "ac2",
+            "vlan",
+            "10",
+            "master",
+        ],
+    );
+    drain_expect_no_learned(&mut rx, "vlan_filtering=1 port join/change/leave/permanent").await;
+
+    // Dynamic host learn on veth1 (vid 10) MUST emit Learned, then replace -> Aged.
+    let dyn_mac_1 = MacAddress::new([0x02, 0xff, 0x00, 0x00, 0x00, 0x01]);
+    send_ethernet_frame("host1", "02:ff:00:00:00:01");
+    expect_learned(&mut rx, 200, dyn_mac_1).await;
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            "02:ff:00:00:00:01",
+            "dev",
+            "veth1",
+            "vlan",
+            "10",
+            "master",
+        ],
+    );
+    expect_aged(&mut rx, 200, dyn_mac_1).await;
+
+    // `vlan 10 master static` (NUD_NOARP) still advertises and withdraws cleanly.
+    let static_mac_1 = MacAddress::new([0x02, 0xff, 0x00, 0x00, 0x00, 0x02]);
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            "02:ff:00:00:00:02",
+            "dev",
+            "veth1",
+            "vlan",
+            "10",
+            "master",
+            "static",
+        ],
+    );
+    expect_learned(&mut rx, 200, static_mac_1).await;
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "del",
+            "02:ff:00:00:00:02",
+            "dev",
+            "veth1",
+            "vlan",
+            "10",
+            "master",
+        ],
+    );
+    expect_aged(&mut rx, 200, static_mac_1).await;
+}
