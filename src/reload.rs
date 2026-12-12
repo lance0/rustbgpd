@@ -12913,14 +12913,54 @@ tcp_ao = [
         );
     }
 
+    /// Refuse one outbound prefix-limit edit at `bucket`: its preflight, or
+    /// its activation after an accepted preflight (admission drift).
+    async fn refuse_prefix_limits(
+        mut rib_rx: mpsc::Receiver<rustbgpd_rib::RibUpdate>,
+        bucket: &'static str,
+    ) {
+        let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
+            rib_rx.recv().await
+        else {
+            panic!("expected prefix-limit preparation");
+        };
+        if bucket == "prefix_limit.prepare" {
+            reply.send(Err(Vec::new())).unwrap();
+            return;
+        }
+        reply.send(Ok(())).unwrap();
+        let Some(rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
+            activate: true,
+            reply,
+            ..
+        }) = rib_rx.recv().await
+        else {
+            panic!("expected prefix-limit activation");
+        };
+        reply.send(Err("admission drift".to_string())).unwrap();
+        assert!(
+            rib_rx.recv().await.is_none(),
+            "a refused activation leaves nothing to restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_sequential_failure_after_listener_auth_restores_inventory() {
+        sequential_prefix_limit_refusal_restores_inventory("prefix_limit.prepare").await;
+    }
+
+    #[tokio::test]
+    async fn reload_sequential_activation_drift_restores_inventory() {
+        sequential_prefix_limit_refusal_restores_inventory("prefix_limit.activate").await;
+    }
+
     /// A failure after `listener_auth.apply` on the sequential route restores
     /// the prior inventory before settling known-partial.
-    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "the sequential reload harness keeps fixture, mock and assertions together"
     )]
-    async fn reload_sequential_failure_after_listener_auth_restores_inventory() {
+    async fn sequential_prefix_limit_refusal_restores_inventory(bucket: &'static str) {
         let initial = baseline_toml().replace(
             "hold_time = 90",
             "hold_time = 90\nmd5_password = \"old-secret\"\nmax_prefixes_out_ipv4_unicast = 1000",
@@ -12947,15 +12987,8 @@ tcp_ao = [
                 }
             }
         });
-        let (rib_tx, mut rib_rx) = mpsc::channel(1);
-        let rib_task = tokio::spawn(async move {
-            let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
-                rib_rx.recv().await
-            else {
-                panic!("expected prefix-limit preparation");
-            };
-            let _ = reply.send(Err(Vec::new()));
-        });
+        let (rib_tx, rib_rx) = mpsc::channel(1);
+        let rib_task = tokio::spawn(refuse_prefix_limits(rib_rx, bucket));
         let (accept_tx, _accept_rx) = mpsc::channel(1);
         let listener =
             rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
@@ -12983,6 +13016,7 @@ tcp_ao = [
             Some(Arc::clone(&trace)),
         )
         .await;
+        drop(rib_tx);
         drop(peer_tx);
         peer_task.await.unwrap();
         rib_task.await.unwrap();
@@ -12992,10 +13026,13 @@ tcp_ao = [
         let SighupCompletion::KnownPartial { failures } = &authority.completion else {
             panic!("expected known-partial authority");
         };
+        assert_eq!(
+            authority.runtime.outbound_prefix_limits(),
+            current.outbound_prefix_limits(),
+            "a refused edit keeps the prior maxima in the partial authority"
+        );
         assert!(
-            failures
-                .iter()
-                .any(|failure| failure.bucket == "prefix_limit.prepare"),
+            failures.iter().any(|failure| failure.bucket == bucket),
             "{failures:?}"
         );
         {
@@ -13460,6 +13497,15 @@ md5_password = "k3"
 
     #[tokio::test]
     async fn prefix_limit_rejection_leaves_planned_finalizer_effects_unstaged() {
+        prefix_limit_refusal_is_clean("prefix_limit.prepare").await;
+    }
+
+    #[tokio::test]
+    async fn prefix_limit_activation_drift_leaves_planned_finalizer_effects_unstaged() {
+        prefix_limit_refusal_is_clean("prefix_limit.activate").await;
+    }
+
+    async fn prefix_limit_refusal_is_clean(bucket: &'static str) {
         let path = unique_temp_path("reload-prefix-limit-finalizer-plan");
         write_tier_test_config(&path, baseline_toml());
         let current = load_tier_test_config(&path);
@@ -13486,15 +13532,8 @@ md5_password = "k3"
         );
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
         let (internal_tx, mut internal_rx) = mpsc::channel(1);
-        let (rib_tx, mut rib_rx) = mpsc::channel(1);
-        let rib = tokio::spawn(async move {
-            let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
-                rib_rx.recv().await
-            else {
-                panic!("expected prefix-limit preparation");
-            };
-            reply.send(Err(Vec::new())).unwrap();
-        });
+        let (rib_tx, rib_rx) = mpsc::channel(1);
+        let rib = tokio::spawn(refuse_prefix_limits(rib_rx, bucket));
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
@@ -13515,16 +13554,15 @@ md5_password = "k3"
             Some(Arc::clone(&trace)),
         )
         .await;
+        drop(rib_tx);
         rib.await.unwrap();
         assert!(peer_mgr_rx.try_recv().is_err());
         assert!(internal_rx.try_recv().is_err());
-        assert!(matches!(
-            outcome,
-            SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(ReloadStepFailure {
-                bucket: "prefix_limit.prepare",
-                ..
-            }))
-        ));
+        let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = &outcome
+        else {
+            panic!("the refused edit must settle clean: {outcome:?}");
+        };
+        assert_eq!(failure.bucket, bucket);
         let trace = trace.lock().unwrap();
         assert_eq!(trace.route, Some("generation"));
         assert!(!trace.dynamic_limit_snapshot_pending);

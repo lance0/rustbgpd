@@ -4131,10 +4131,13 @@ pub enum RibUpdate {
     },
     /// Activate or discard a prepared outbound prefix-limit transaction.
     ///
-    /// Activation atomically rechecks the prepared target set, each peer's
-    /// session generation, the admission epoch, and the lowering
-    /// preconditions; drift rejects the whole activation rather than
-    /// applying part of it.
+    /// Activation resolves the candidate for every session live now, and
+    /// atomically rechecks the admission epoch and the lowering
+    /// preconditions; a prepared session that grew past its candidate
+    /// rejects the whole activation rather than applying part of it. A
+    /// session that registered after preparation, or was still being sent its
+    /// initial table then, takes the new limit even when it is already above
+    /// it, and withholds net-new prefixes.
     ApplyOutboundPrefixLimits {
         /// Transaction identity from the matching prepare.
         txn: u64,
