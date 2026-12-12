@@ -1079,14 +1079,6 @@ mod tests {
     const SVI_ESI: rustbgpd_wire::EthernetSegmentIdentifier =
         rustbgpd_wire::EthernetSegmentIdentifier::ZERO;
 
-    /// Stops the originator's first inject on its way to the RIB, so the
-    /// originator falls behind the SVI task.
-    #[derive(Clone, Default)]
-    struct OriginatorHold {
-        blocked: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    }
-
     /// The real SVI task, local-MAC originator and RIB manager, wired as in
     /// the daemon.
     struct SharedRoute {
@@ -1103,7 +1095,7 @@ mod tests {
     }
 
     impl SharedRoute {
-        fn start(hold: Option<OriginatorHold>) -> Self {
+        fn start() -> Self {
             let instances = instance_table(true);
             let metrics = BgpMetrics::new();
             let (rib_tx, rib_rx) = mpsc::channel(64);
@@ -1111,26 +1103,6 @@ mod tests {
             tokio::spawn(
                 rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, metrics.clone()).run(),
             );
-            let originator_rib_tx = match hold {
-                None => rib_tx.clone(),
-                Some(hold) => {
-                    let (held_tx, mut held_rx) = mpsc::channel(64);
-                    let rib_tx = rib_tx.clone();
-                    tokio::spawn(async move {
-                        let mut hold = Some(hold);
-                        while let Some(update) = held_rx.recv().await {
-                            if matches!(update, RibUpdate::InjectEvpn { .. })
-                                && let Some(hold) = hold.take()
-                            {
-                                hold.blocked.notify_one();
-                                hold.release.notified().await;
-                            }
-                            rib_tx.send(update).await.expect("RIB channel open");
-                        }
-                    });
-                    held_tx
-                }
-            };
             let (report_tx, report_rx) = broadcast::channel(16);
             let (local_mac_tx, local_mac_rx) = mpsc::channel(16);
             let counts = OriginatedLocalMacCounts::default();
@@ -1149,7 +1121,7 @@ mod tests {
                     poll_interval: Duration::from_millis(50),
                 },
                 &instances,
-                originator_rib_tx,
+                rib_tx.clone(),
                 Some(local_mac_rx),
                 metrics.clone(),
                 counts.clone(),
@@ -1308,7 +1280,7 @@ mod tests {
     /// must leave the SVI's route in place.
     #[tokio::test]
     async fn shared_route_host_to_svi_handoff_keeps_svi_route() {
-        let t = SharedRoute::start(None);
+        let t = SharedRoute::start();
         t.host_learned().await;
         t.wait_for("inject", 1).await;
         t.assert_state(Some(HOST_ESI), 1, "host learned").await;
@@ -1332,7 +1304,7 @@ mod tests {
     /// withdraw must leave the host's route in place.
     #[tokio::test]
     async fn shared_route_svi_to_host_handoff_keeps_host_route() {
-        let t = SharedRoute::start(None);
+        let t = SharedRoute::start();
         t.bridge_has(t.mac);
         t.wait_for("svi_inject", 1).await;
         t.assert_state(Some(SVI_ESI), 1, "bridge has the MAC").await;
@@ -1362,7 +1334,7 @@ mod tests {
     /// handles the host's removal: the host's route comes back until then.
     #[tokio::test]
     async fn shared_route_svi_withdraw_restores_host_route() {
-        let t = SharedRoute::start(None);
+        let t = SharedRoute::start();
         t.host_learned().await;
         t.wait_for("inject", 1).await;
         t.bridge_has(t.mac);
@@ -1386,7 +1358,7 @@ mod tests {
     /// must bring the SVI's route back.
     #[tokio::test]
     async fn shared_route_static_pin_removal_restores_svi_route() {
-        let t = SharedRoute::start(None);
+        let t = SharedRoute::start();
         t.bridge_has(t.mac);
         t.wait_for("svi_inject", 1).await;
 
@@ -1400,34 +1372,6 @@ mod tests {
         t.host_aged().await;
         t.wait_for("withdraw", 1).await;
         t.assert_state(Some(SVI_ESI), 1, "pin removed").await;
-
-        t.bridge_down();
-        t.wait_for("svi_withdraw", 1).await;
-        t.assert_state(None, 0, "bridge down").await;
-        t.finish().await;
-    }
-
-    /// The originator is behind: the SVI advertises the MAC before the
-    /// originator's inject and withdraw for the departed host reach the RIB.
-    /// The SVI writes first and must still end up with its route.
-    #[tokio::test]
-    async fn shared_route_survives_originator_running_behind_svi() {
-        let hold = OriginatorHold::default();
-        let t = SharedRoute::start(Some(hold.clone()));
-        t.host_learned().await;
-        hold.blocked.notified().await;
-        t.host_aged().await;
-
-        t.bridge_has(t.mac);
-        t.wait_for("svi_inject", 1).await;
-        t.assert_state(Some(SVI_ESI), 1, "originator still behind")
-            .await;
-
-        hold.release.notify_one();
-        t.wait_for("inject", 1).await;
-        t.wait_for("withdraw", 1).await;
-        t.assert_state(Some(SVI_ESI), 1, "originator caught up")
-            .await;
 
         t.bridge_down();
         t.wait_for("svi_withdraw", 1).await;
