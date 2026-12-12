@@ -143,8 +143,10 @@ struct State {
     l3_adoption_dump_failures: u32,
     l3_adoption_dump_calls: u64,
     install_l3_fdb_nhg_row_calls: u64,
+    add_nexthop_group_calls: u64,
     l3_fdb_lookup_calls: u64,
     l3_fdb_lookup_failures: u32,
+    l3_fdb_lookup_failing_mac: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
@@ -315,8 +317,10 @@ impl InMemoryDataplane {
                 l3_adoption_dump_failures: 0,
                 l3_adoption_dump_calls: 0,
                 install_l3_fdb_nhg_row_calls: 0,
+                add_nexthop_group_calls: 0,
                 l3_fdb_lookup_calls: 0,
                 l3_fdb_lookup_failures: 0,
+                l3_fdb_lookup_failing_mac: None,
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
@@ -550,7 +554,11 @@ impl Dataplane for InMemoryDataplane {
     {
         let mut state = self.state.lock().expect("poisoned");
         state.l3_fdb_lookup_calls += 1;
-        let result = if state.l3_fdb_lookup_failures > 0 {
+        let result = if state.l3_fdb_lookup_failing_mac == Some(router_mac) {
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected per-MAC L3VXLAN FDB keyed lookup failure",
+            )))
+        } else if state.l3_fdb_lookup_failures > 0 {
             state.l3_fdb_lookup_failures -= 1;
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected L3VXLAN FDB keyed lookup failure",
@@ -1793,6 +1801,7 @@ impl NexthopOps for InMemoryDataplane {
         member_ids: &[u32],
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
+        state.add_nexthop_group_calls += 1;
         if state.add_nexthop_group_failures > 0 {
             state.add_nexthop_group_failures -= 1;
             return Err(DataplaneError::Io(std::io::Error::other(
@@ -1892,6 +1901,13 @@ impl NexthopOps for InMemoryDataplane {
         state.install_l3_fdb_nhg_row_calls += 1;
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
+        }
+        // Mirror Linux vxlan_fdb_add: NDA_NH_ID referencing a nonexistent
+        // nexthop ID is rejected as EINVAL (permanent until the group exists).
+        if !state.nexthop_ops.contains_key(&nh_id) {
+            return Err(DataplaneError::InvalidArgument(format!(
+                "vxlan FDB nexthop group {nh_id:#x} does not exist"
+            )));
         }
         // Mirror Linux vxlan_fdb_add: NLM_F_REPLACE with NDA_NH_ID over an
         // existing scalar destination row is rejected until the scalar row is
@@ -2719,6 +2735,12 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_adoption_dump_calls
     }
 
+    /// Number of `add_nexthop_group` calls observed on this fake.
+    #[must_use]
+    pub fn add_nexthop_group_calls(&self) -> u64 {
+        self.state.lock().expect("poisoned").add_nexthop_group_calls
+    }
+
     /// Number of `install_l3_fdb_nhg_row` calls observed on this fake.
     #[must_use]
     pub fn install_l3_fdb_nhg_row_calls(&self) -> u64 {
@@ -2832,6 +2854,14 @@ impl InMemoryHandle {
     /// Queue one keyed `lookup_l3_vxlan_fdb` failure.
     pub fn inject_l3_fdb_lookup_failure(&self) {
         self.state.lock().expect("poisoned").l3_fdb_lookup_failures += 1;
+    }
+
+    /// Force every keyed `lookup_l3_vxlan_fdb` for `mac` to fail until cleared.
+    pub fn set_l3_fdb_lookup_failing_mac(&self, mac: Option<MacAddress>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .l3_fdb_lookup_failing_mac = mac;
     }
 
     /// Queue one `remove_l3_fdb_nhg_row` failure.

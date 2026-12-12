@@ -11445,68 +11445,243 @@ async fn l3_due_retry_is_not_starved_by_slow_passes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn l3_install_preserves_crash_leftover_on_group_create_failure_and_spares_late_foreign_row() {
-    // 1. Crash-leftover scalar row must stay intact when add_nexthop_group fails
-    //    (pre-delete happens right before the row write, AFTER members + group exist).
-    {
-        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
-        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
-        h.handle
-            .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0), ipa("10.0.0.9"), true);
-        h.handle.inject_add_nexthop_group_failure();
+async fn l3_install_preserves_crash_leftover_on_group_create_failure() {
+    // Crash-leftover scalar row must stay intact when add_nexthop_group fails
+    // (pre-delete happens right before the row write, AFTER members + group exist).
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0), ipa("10.0.0.9"), true);
+    h.handle.inject_add_nexthop_group_failure();
 
-        h.intent_tx
-            .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
-            .unwrap();
-        let _ = wait_for_generation(&mut h, 1).await;
-        assert!(
-            matches!(
-                h.handle
-                    .l3_vxlan_fdb()
-                    .get(&(L3_IFINDEX, l3_r2_mac(0)))
-                    .map(|r| r.target.clone()),
-                Some(rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-                    next_hop: ip,
-                }) if ip == ipa("10.0.0.9")
-            ),
-            "crash-leftover scalar FDB row must NOT be deleted before the nexthop group exists"
-        );
-        h.shutdown().await;
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(
+        matches!(
+            h.handle
+                .l3_vxlan_fdb()
+                .get(&(L3_IFINDEX, l3_r2_mac(0)))
+                .map(|r| r.target.clone()),
+            Some(rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
+                next_hop: ip,
+            }) if ip == ipa("10.0.0.9")
+        ),
+        "crash-leftover scalar FDB row must NOT be deleted before the nexthop group exists"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_install_spares_late_foreign_row_absent_from_dump() {
+    // A foreign row that appears after the dump (not seen in census) must be
+    // caught by the live keyed check right before the row write and spared.
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0), ipa("10.9.9.9"), false);
+    h.handle
+        .omit_l3_vxlan_fdb_in_next_dump(L3_IFINDEX, l3_r2_mac(0));
+
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert_eq!(report.foreign_state_counters.replaces_blocked, 1);
+    let row = h
+        .handle
+        .l3_vxlan_fdb()
+        .get(&(L3_IFINDEX, l3_r2_mac(0)))
+        .cloned()
+        .expect("late foreign row must remain intact");
+    assert!(!row.marked);
+    assert_eq!(
+        row.target,
+        rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
+            next_hop: ipa("10.9.9.9"),
+        }
+    );
+    assert!(h.handle.l3_routes().is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_suppressed_prefix_does_not_block_group_fdb_repair_after_group_readd() {
+    let (mut h, _) = spawn_l3_ready(l3_r2_table(1, 1, true)).await;
+    let group_id = match &h
+        .handle
+        .l3_vxlan_fdb()
+        .get(&(L3_IFINDEX, l3_r2_mac(0)))
+        .expect("group FDB row installed")
+        .target
+    {
+        rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::Nhg { nh_id } => *nh_id,
+        other => panic!("expected Nhg target, got {other:?}"),
+    };
+    assert_eq!(h.handle.l3_routes().len(), 1);
+
+    // Mirror `ip nexthop del id <group_id>`: both the group nexthop and the
+    // FDB row referencing it disappear behind the daemon's back.
+    assert!(h.handle.force_remove_nexthop_op(group_id).is_some());
+    assert!(
+        h.handle
+            .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0))
+            .is_some()
+    );
+
+    // Prefix 2 arrives behind the same router MAC before the periodic drift
+    // pass re-creates the group: its InstallL3FdbNhg fails with EINVAL and
+    // is permanently suppressed.
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), l3_r2_table(1, 2, true)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle.l3_routes().len(),
+        1,
+        "prefix 2 must be blocked while the group ID is missing"
+    );
+    assert!(!h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0)));
+
+    // Periodic drift pass re-creates the group, clears that group's permanent
+    // suppression, restores the FDB row, and installs prefix 2.
+    let mut recovered = false;
+    for _ in 0..3 {
+        let _ = next_periodic_report(&mut h).await;
+        if h.handle.nexthop_ops().contains_key(&group_id)
+            && h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0))
+            && h.handle.l3_routes().len() == 2
+        {
+            recovered = true;
+            break;
+        }
     }
+    assert!(
+        recovered,
+        "group, FDB row, and suppressed prefix 2 must all recover on periodic drift"
+    );
 
-    // 2. A foreign row that appears after the dump (not seen in census) must be
-    //    caught by the live keyed check right before the row write and spared.
-    {
-        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
-        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    // Prefix 3 arrives behind the same router MAC and installs cleanly too.
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), l3_r2_table(1, 3, true)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(h.handle.l3_routes().len(), 3);
+    assert!(matches!(
         h.handle
-            .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0), ipa("10.9.9.9"), false);
-        h.handle
-            .omit_l3_vxlan_fdb_in_next_dump(L3_IFINDEX, l3_r2_mac(0));
-
-        h.intent_tx
-            .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
-            .unwrap();
-        let report = wait_for_generation(&mut h, 1).await;
-        assert_eq!(report.foreign_state_counters.replaces_blocked, 1);
-        let row = h
-            .handle
             .l3_vxlan_fdb()
             .get(&(L3_IFINDEX, l3_r2_mac(0)))
-            .cloned()
-            .expect("late foreign row must remain intact");
-        assert!(!row.marked);
-        assert_eq!(
-            row.target,
-            rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-                next_hop: ipa("10.9.9.9"),
-            }
+            .map(|r| r.target.clone()),
+        Some(rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::Nhg { nh_id })
+            if nh_id == group_id
+    ));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_lookup_error_schedules_retry_and_puts_failing_key_last() {
+    const N: u32 = 200;
+
+    // 1. One transient lookup error during drift with 200 missing rows must
+    //    stop at 1 lookup and schedule a backoff retry (recovering in < 5 s,
+    //    not waiting for the 60 s periodic tick).
+    let (mut h, _) = spawn_l3_ready(l3_r2_table(N, 1, false)).await;
+    for k in 0..N {
+        assert!(
+            h.handle
+                .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(k))
+                .is_some()
         );
-        assert!(h.handle.l3_routes().is_empty());
-        h.shutdown().await;
     }
+    h.handle.inject_l3_fdb_lookup_failure();
+    let lookups0 = h.handle.l3_fdb_lookup_calls();
+    let r1 = next_periodic_report(&mut h).await;
+    assert_eq!(r1.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert_eq!(
+        h.handle.l3_fdb_lookup_calls(),
+        lookups0 + 1,
+        "drift must stop after the first lookup failure in a pass"
+    );
+    let t0 = tokio::time::Instant::now();
+    let mut repaired = false;
+    while t0.elapsed() < Duration::from_secs(5) {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+        if h.handle.l3_vxlan_fdb().len() == N as usize {
+            repaired = true;
+            break;
+        }
+    }
+    assert!(
+        repaired,
+        "all {N} drifted rows must recover via retry backoff well before the 60 s periodic tick"
+    );
+    h.shutdown().await;
+
+    // 2. One persistently failing key (key 0) must move to the back of the
+    //    drift candidate list on the retry pass so the other 199 healthy keys
+    //    repair instead of starving behind key 0.
+    let (mut h, _) = spawn_l3_ready(l3_r2_table(N, 1, false)).await;
+    for k in 0..N {
+        assert!(
+            h.handle
+                .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(k))
+                .is_some()
+        );
+    }
+    h.handle.set_l3_fdb_lookup_failing_mac(Some(l3_r2_mac(0)));
+    let _ = next_periodic_report(&mut h).await;
+    assert_eq!(
+        h.handle.l3_vxlan_fdb().len(),
+        0,
+        "pass 1 hits key 0 first and stops"
+    );
+    let t0 = tokio::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(5) && h.handle.l3_vxlan_fdb().len() < (N - 1) as usize
+    {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.l3_vxlan_fdb().len(),
+        (N - 1) as usize,
+        "all 199 healthy keys must repair on the retry pass instead of starving behind key 0"
+    );
+    assert!(!h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0)));
+    h.handle.set_l3_fdb_lookup_failing_mac(None);
+    h.shutdown().await;
+
+    // 3. After a lookup failure during planned group installs, remaining
+    //    groups in the same pass must fail early before allocating/creating
+    //    and rolling back kernel nexthop objects.
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle.inject_l3_fdb_lookup_failure();
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(10, 1, true)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.l3_fdb_lookup_calls(), 1);
+    assert_eq!(
+        h.handle.add_nexthop_group_calls(),
+        1,
+        "only the first group (before lookup_cache.failed) may create a kernel group"
+    );
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "remaining planned groups must not leave or churn kernel nexthops after lookup failure"
+    );
+    h.shutdown().await;
 }
 
 fn skipped_row_instances() -> EvpnInstanceTable {
