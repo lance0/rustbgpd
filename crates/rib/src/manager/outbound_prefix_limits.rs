@@ -330,6 +330,12 @@ pub(in crate::manager) fn assert_grouped_admitted_storage_is_family_typed(
     ipv6(&limits.grouped_admitted_ipv6);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LimitStep {
+    Stage,
+    Finish(bool),
+}
+
 /// Configuration and transaction state for outbound prefix limits.
 ///
 /// One field on [`RibManager`]: the resolver tables the operator's running
@@ -339,6 +345,8 @@ pub(in crate::manager) fn assert_grouped_admitted_storage_is_family_typed(
 pub(in crate::manager) struct OutboundLimitControl {
     /// Active resolver tables; every registration resolves against these.
     config: OutboundPrefixLimitConfig,
+    /// Keep the prior resolver off the actor's stack except during SIGHUP.
+    staged: Option<Box<(u64, OutboundPrefixLimitConfig)>>,
     /// The one prepared, inactive transaction. A second preparation
     /// replaces it, so an activation for a superseded identity is rejected
     /// rather than applied.
@@ -363,9 +371,10 @@ impl OutboundLimitControl {
     /// Whether the running configuration names any outbound prefix limit,
     /// including one for a neighbor that has not registered yet.
     pub(in crate::manager) fn configured(&self) -> bool {
-        !(self.config.neighbors.is_empty()
-            && self.config.interfaces.is_empty()
-            && self.config.groups.is_empty())
+        self.staged.is_some()
+            || !(self.config.neighbors.is_empty()
+                && self.config.interfaces.is_empty()
+                && self.config.groups.is_empty())
     }
 
     #[cfg(test)]
@@ -1012,6 +1021,36 @@ impl RibManager {
             .unwrap_or(0)
     }
 
+    /// Resolve inheritance separately before taking the tighter maximum.
+    /// A missing override in one configuration may inherit a lower group cap.
+    fn effective_limits(
+        &self,
+        config: &OutboundPrefixLimitConfig,
+        prior: Option<&OutboundPrefixLimitConfig>,
+        peer: PeerId,
+    ) -> OutboundPrefixLimitPair {
+        let next = self.resolve_outbound_limits(config, peer);
+        let Some(prior) = prior else { return next };
+        let old = self.resolve_outbound_limits(prior, peer);
+        let tighter = |a: Option<NonZeroU32>, b: Option<NonZeroU32>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => a.or(b),
+        };
+        OutboundPrefixLimitPair {
+            ipv4: tighter(old.ipv4, next.ipv4),
+            ipv6: tighter(old.ipv6, next.ipv6),
+        }
+    }
+
+    fn live_limits(&self, peer: PeerId) -> OutboundPrefixLimitPair {
+        let control = &self.outbound_limit_control;
+        self.effective_limits(
+            &control.config,
+            control.staged.as_deref().map(|(_, old)| old),
+            peer,
+        )
+    }
+
     /// Resolve a peer's effective maxima against candidate resolver tables,
     /// per family: a neighbor entry's family (by endpoint, or for an
     /// interface-only neighbor's learned endpoint, by its interface)
@@ -1130,7 +1169,7 @@ impl RibManager {
     /// is built, so a reconnect starts empty and admits up to the cap
     /// instead of flooding and then discovering it is over one.
     pub(super) fn install_registration_outbound_limits(&mut self, peer: PeerId) {
-        let resolved = self.resolve_outbound_limits(&self.outbound_limit_control.config, peer);
+        let resolved = self.live_limits(peer);
         for afi in LIMITED_FAMILIES {
             let limit = resolved.family(afi);
             if limit.is_some() || self.outbound_prefix_limits.contains_key(&peer) {
@@ -1168,7 +1207,7 @@ impl RibManager {
     /// Whether `peer`'s configuration limits either unicast family, read
     /// from the configuration, so before its registration installs it.
     pub(super) fn configured_outbound_limit(&self, peer: PeerId) -> bool {
-        let resolved = self.resolve_outbound_limits(&self.outbound_limit_control.config, peer);
+        let resolved = self.live_limits(peer);
         LIMITED_FAMILIES
             .into_iter()
             .any(|afi| resolved.family(afi).is_some())
@@ -1530,12 +1569,12 @@ impl RibManager {
     pub(super) fn handle_apply_outbound_prefix_limits(
         &mut self,
         txn: u64,
-        activate: bool,
+        step: LimitStep,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
-                manager.apply_outbound_prefix_limits(txn, activate, reply);
+                manager.apply_outbound_prefix_limits(txn, step, reply);
             });
         });
     }
@@ -1543,10 +1582,37 @@ impl RibManager {
     fn apply_outbound_prefix_limits(
         &mut self,
         txn: u64,
-        activate: bool,
+        step: LimitStep,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        if !activate {
+        let control = &mut self.outbound_limit_control;
+        if let Some((id, _)) = control.staged.as_deref() {
+            if *id != txn {
+                let _ = reply.send(Err(format!(
+                    "outbound prefix-limit generation {id} is staged"
+                )));
+                return;
+            }
+            if let LimitStep::Finish(commit) = step {
+                let (_, prior) = *control.staged.take().expect("matched staged generation");
+                // Staging already checked the tighter limits. Resolve the live
+                // registrations again, without a second usage veto at finish.
+                let prepared = PreparedOutboundLimits {
+                    txn,
+                    epoch: control.epoch,
+                    config: if commit {
+                        std::mem::take(&mut control.config)
+                    } else {
+                        prior
+                    },
+                    sessions: Vec::new(),
+                };
+                return self.install_prepared_limits(prepared, step, reply);
+            }
+            let _ = reply.send(Ok(()));
+            return;
+        }
+        if step == LimitStep::Finish(false) {
             if self
                 .outbound_limit_control
                 .prepared
@@ -1558,7 +1624,7 @@ impl RibManager {
             let _ = reply.send(Ok(()));
             return;
         }
-        if self.outbound_limit_control.activated == Some(txn) {
+        if step == LimitStep::Finish(true) && self.outbound_limit_control.activated == Some(txn) {
             // Idempotent by transaction identity: a retry or the boot-repair
             // path cannot apply two recovery transitions.
             let _ = reply.send(Ok(()));
@@ -1583,7 +1649,7 @@ impl RibManager {
         }
         // The transaction identity is checked before consuming the slot so a
         // stale Apply cannot discard a newer prepared transaction.
-        let mut prepared = self
+        let prepared = self
             .outbound_limit_control
             .prepared
             .take()
@@ -1594,13 +1660,25 @@ impl RibManager {
             ));
             return;
         }
+        self.install_prepared_limits(prepared, step, reply);
+    }
+
+    fn install_prepared_limits(
+        &mut self,
+        mut prepared: PreparedOutboundLimits,
+        step: LimitStep,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        let txn = prepared.txn;
         let started = std::time::Instant::now();
         let mut targets: Vec<_> = self
             .outbound_peers
             .keys()
             .map(|&peer| {
                 self.replacement_checkpoint_at("outbound_limit_install_targets", false);
-                (peer, self.resolve_outbound_limits(&prepared.config, peer))
+                let prior =
+                    (step == LimitStep::Stage).then_some(&self.outbound_limit_control.config);
+                (peer, self.effective_limits(&prepared.config, prior, peer))
             })
             .collect();
         targets.sort_unstable_by_key(|(peer, _)| *peer);
@@ -1630,7 +1708,13 @@ impl RibManager {
             }
             seeded.push(counts);
         }
-        self.outbound_limit_control.config = prepared.config;
+        let control = &mut self.outbound_limit_control;
+        let prior = std::mem::replace(&mut control.config, prepared.config);
+        if step == LimitStep::Stage {
+            control.staged = Some(Box::new((txn, prior)));
+        } else if step == LimitStep::Finish(true) {
+            control.activated = Some(txn);
+        }
         for ((peer, candidate), counts) in targets.drain(..).zip(seeded) {
             self.replacement_checkpoint_at("outbound_limit_install_targets", false);
             for afi in LIMITED_FAMILIES {
@@ -1643,7 +1727,6 @@ impl RibManager {
             self.replacement_checkpoint_at("outbound_limit_install_targets", false);
         });
         self.outbound_limit_control.epoch = self.outbound_limit_control.epoch.wrapping_add(1);
-        self.outbound_limit_control.activated = Some(txn);
         self.metrics
             .observe_rib_outbound_prefix_limit_apply(started.elapsed());
         let _ = reply.send(Ok(()));

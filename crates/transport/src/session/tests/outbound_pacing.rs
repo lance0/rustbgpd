@@ -3826,3 +3826,189 @@ async fn parked_unicast_groups_resume_in_their_own_attribute_form() {
         "{resumed_per_form:?}"
     );
 }
+
+/// Rows per envelope and writer slots of the row-ownership tests below. All
+/// rows of an envelope share one attribute set, so a slice is one frame and
+/// the slots bound its rows: three slices of 4, 4 and 2.
+const OWNED_ROWS: usize = 10;
+const OWNED_SLOTS: usize = 4;
+
+/// Send `update` through a writer of [`OWNED_SLOTS`] and report how many
+/// handles to `rows` exist at each probe point. The probe is the thread's, so
+/// the test must run on a current-thread runtime.
+async fn probe_row_handles(
+    family: (Afi, Safi),
+    mut update: OutboundRouteUpdate,
+    rows: std::sync::Weak<AttrSet>,
+) -> Vec<(super::outbound::SliceProbePoint, usize)> {
+    let (mut session, _wire) = shared_group_member(65001).await;
+    Arc::make_mut(session.negotiated.as_mut().unwrap()).negotiated_families = vec![family];
+    let (mut frames, completed) = hand_writer_with(&mut session, OWNED_SLOTS);
+    let samples = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let recorder = std::rc::Rc::clone(&samples);
+    super::outbound::SLICE_PROBE.set(Some(Box::new(move |point| {
+        recorder.borrow_mut().push((point, rows.strong_count()));
+    })));
+    update.exact_export_snapshot = Some(session.publish_export_profile());
+    session.handle_outbound_route_update(update).await;
+    for _ in 0..OWNED_ROWS {
+        let mut sent = Vec::new();
+        complete_all(&session, &mut frames, &completed, &mut sent);
+        assert!(sent.len() <= 1, "{family:?}: one frame per slice");
+        if session.pending_outbound.is_none() {
+            break;
+        }
+        session.advance_pending_outbound();
+    }
+    assert!(session.pending_outbound.is_none(), "{family:?}: complete");
+    super::outbound::SLICE_PROBE.set(None);
+    samples.take()
+}
+
+/// Announce envelopes of every family whose rows own a countable handle, each
+/// with that handle.
+fn owned_row_envelopes() -> Vec<((Afi, Safi), OutboundRouteUpdate, std::sync::Weak<AttrSet>)> {
+    macro_rules! envelope {
+        ($family:expr, $field:ident, $rows:expr) => {{
+            let mut rows = $rows;
+            rows.truncate(OWNED_ROWS);
+            let attributes = Arc::clone(&rows[0].attributes);
+            for row in &mut rows {
+                row.attributes = Arc::clone(&attributes);
+            }
+            let update = OutboundRouteUpdate {
+                $field: rows.into(),
+                ..OutboundRouteUpdate::default()
+            };
+            ($family, update, Arc::downgrade(&attributes))
+        }};
+    }
+    vec![
+        envelope!(
+            (Afi::Ipv4, Safi::Unicast),
+            announce,
+            pacing_routes(10, false)
+        ),
+        envelope!(
+            (Afi::L2Vpn, Safi::Evpn),
+            evpn_announce,
+            resume_evpn_routes()
+        ),
+        envelope!(
+            (Afi::Ipv4, Safi::MplsVpn),
+            vpn_announce,
+            resume_vpn_routes()
+        ),
+        envelope!(
+            (Afi::Ipv4, Safi::LabeledUnicast),
+            labeled_announce,
+            resume_labeled_routes()
+        ),
+        envelope!(
+            (Afi::BgpLs, Safi::BgpLs),
+            bgpls_announce,
+            resume_bgpls_routes()
+        ),
+        envelope!(
+            (Afi::Ipv4, Safi::RtConstrain),
+            rtc_announce,
+            resume_rtc_routes()
+        ),
+        envelope!(
+            (Afi::Ipv4, Safi::FlowSpec),
+            flowspec_announce,
+            resume_flowspec_routes(false)
+        ),
+    ]
+}
+
+/// The encoder borrows a slice's rows from the envelope, or moves them out of
+/// it. Were it to copy them, the copies would be alive beside the originals
+/// when attributes are prepared, a frame is queued, or the clock stops.
+#[tokio::test(start_paused = true)]
+async fn slices_are_encoded_without_copying_rows() {
+    use super::outbound::SliceProbePoint::{ClockStop, Frame, Prepare};
+    // Another owner keeps an EVPN or VPN inventory in the envelope, where it
+    // is read by index; otherwise its rows move into the slice.
+    for shared in [false, true] {
+        for (family, update, rows) in owned_row_envelopes() {
+            let _evpn = shared.then(|| Arc::clone(&update.evpn_announce));
+            let _vpn = shared.then(|| Arc::clone(&update.vpn_announce));
+            let samples = probe_row_handles(family, update, rows).await;
+            let count = |wanted| samples.iter().filter(|(point, _)| *point == wanted).count();
+            assert!(count(Prepare) >= 3, "{family:?}: {samples:?}");
+            assert_eq!((count(Frame), count(ClockStop)), (3, 3), "{family:?}");
+            assert!(
+                samples.iter().all(|&(_, live)| live <= OWNED_ROWS),
+                "{family:?}, shared inventory {shared}: rows were copied: {samples:?}"
+            );
+        }
+    }
+}
+
+/// A slice owns the rows it moved out of the envelope, and its time budget
+/// covers releasing them: they are gone before its clock stops.
+#[tokio::test(start_paused = true)]
+async fn slice_cost_covers_the_release_of_moved_rows() {
+    let moved = [Safi::Evpn, Safi::MplsVpn, Safi::LabeledUnicast];
+    for (family, update, rows) in owned_row_envelopes() {
+        if !moved.contains(&family.1) {
+            continue;
+        }
+        let left: Vec<_> = probe_row_handles(family, update, rows)
+            .await
+            .into_iter()
+            .filter(|(point, _)| *point == super::outbound::SliceProbePoint::ClockStop)
+            .map(|(_, live)| live)
+            .collect();
+        assert_eq!(left, [6, 2, 0], "{family:?}");
+    }
+}
+
+/// With one writer slot each marker is a slice of its own, so every marker
+/// after the first is found by its offset among the markers of its kind.
+#[tokio::test(start_paused = true)]
+async fn several_refresh_markers_cross_a_one_slot_writer_once_in_order() {
+    let (mut session, _wire) = shared_group_member(65001).await;
+    let families = [
+        (Afi::Ipv4, Safi::Unicast),
+        (Afi::Ipv6, Safi::Unicast),
+        (Afi::Ipv4, Safi::MplsVpn),
+    ];
+    let negotiated = Arc::make_mut(session.negotiated.as_mut().unwrap());
+    negotiated.negotiated_families = families.to_vec();
+    negotiated.peer_enhanced_route_refresh = true;
+    let (mut frames, completed) = hand_writer_with(&mut session, 1);
+    let kinds = [RouteRefreshSubtype::BoRR, RouteRefreshSubtype::EoRR];
+    let update = OutboundRouteUpdate {
+        // The two kinds alternate, so an offset counts only its own kind.
+        refresh_markers: families
+            .iter()
+            .flat_map(|&(afi, safi)| kinds.map(|kind| (afi, safi, kind)))
+            .collect(),
+        ..pacing_update(&session, pacing_routes(1, false))
+    };
+    session.handle_outbound_route_update(update).await;
+    let mut sent = Vec::new();
+    for _ in 0..32 {
+        complete_all(&session, &mut frames, &completed, &mut sent);
+        if session.pending_outbound.is_none() {
+            break;
+        }
+        session.advance_pending_outbound();
+    }
+    assert!(session.pending_outbound.is_none(), "envelope completed");
+    let markers = |kind| {
+        families.map(|(afi, safi)| {
+            format!(
+                "{:?}",
+                rustbgpd_wire::RouteRefreshMessage::new_with_subtype(afi, safi, kind)
+            )
+        })
+    };
+    let items = wire_items(sent);
+    assert_eq!(items.len(), 7, "{items:?}");
+    assert_eq!(items[..3], markers(RouteRefreshSubtype::BoRR));
+    assert!(items[3].starts_with("announce"), "{items:?}");
+    assert_eq!(items[4..], markers(RouteRefreshSubtype::EoRR));
+}

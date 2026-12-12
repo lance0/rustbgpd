@@ -459,3 +459,25 @@ A limited grouped member's admitted set is therefore bounded by its limit or
 by what it had been sent at activation, whichever is larger, and only shrinks
 while it is above the limit. The epoch and transaction-identity checks are
 unchanged.
+
+### 2026-12-12 amendment — release capacity after generation acceptance
+
+On the SIGHUP generation route, a raise used to open capacity before the
+peer manager accepted the change. A recovery replay could fill that space.
+If the manager then refused the generation, restoring the prior limit would
+require pruning advertised prefixes, so the daemon had to stop.
+
+After preparation, the RIB now stages the tighter of the two resolved maxima
+per peer and family. It resolves inheritance separately in each configuration
+and treats an absent maximum as unlimited. The activation checks above apply
+at staging. New and replacement sessions use the same rule before their first
+export, including after a peer-group change.
+When a reload removes limits and changes policy or sessions, the affected
+clients still have limits during that walk, so they cannot use paced initial
+replay or a shared first-group build for that reload.
+
+The peer manager's reply settles the same transaction. Acceptance releases
+the candidate's raises and removals. A confirmed rejection releases any
+temporary tightening. Neither outcome requires a lowering, and both use the
+normal recovery replay when capacity opens. An unconfirmed outcome still
+fences. Sequential reloads and persisted transactions keep their own ordering.

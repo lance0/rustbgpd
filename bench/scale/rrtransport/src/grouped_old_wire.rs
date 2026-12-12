@@ -76,6 +76,7 @@ pub(crate) struct GroupedWire {
     trigger: bool,
     probe: bool,
     recovery_probe: bool,
+    recovery_probes: u64,
     eors: usize,
     announcements: u64,
     withdrawals: u64,
@@ -92,6 +93,7 @@ impl GroupedWire {
             trigger: false,
             probe: false,
             recovery_probe: false,
+            recovery_probes: 0,
             eors: 0,
             announcements: 0,
             withdrawals: 0,
@@ -113,6 +115,7 @@ impl GroupedWire {
                 "wrong recovery probe payload"
             );
             self.recovery_probe = true;
+            self.recovery_probes += 1;
         } else if p.addr == TRIGGER {
             ensure!(source == SOURCE && tag == 3, "wrong trigger payload");
             self.trigger = true;
@@ -298,6 +301,7 @@ impl GroupedWire {
         json!({"present": self.seed_present + usize::from(self.trigger) + usize::from(self.probe)
                 + usize::from(self.recovery_probe),
             "recovery_probe_present": self.recovery_probe,
+            "recovery_probe_announcements": self.recovery_probes,
             "announcements": self.announcements, "withdrawals": self.withdrawals, "empty_initial_eors": self.eors,
             "replacement_version": self.mutable_version, "intermediate_fill_seen": self.saw_fill,
             "trigger_present": self.trigger, "probe_present": self.probe})

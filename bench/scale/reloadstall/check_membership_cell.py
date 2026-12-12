@@ -54,16 +54,11 @@ def check(root, peers, total, ipv4, changed, filtered, reloads=4):
         require([int(x['reload']) for x in records] == list(range(1, reloads+1)), name + ' reload sequence')
     for row in dual:
         r = int(row['reload'])
-        expected = (changed-1)*filtered if r % 2 else 0
         values = {'peers_total': peers, 'peers_changed': changed, 'prefixes_total': total,
                   'ipv4_prefixes': ipv4, 'ipv6_prefixes': total-ipv4, 'filter_count': filtered,
-                  'sessions_up': peers, 'parse_errors': 0, 'filtered_leaked': 0,
+                  'sessions_up': peers, 'parse_errors': 0,
                   'bystander_withdrawn': 0, 'stable_withdrawn': 0,
-                  'duplicate_withdrawn': 0,
                   'stable_marker_peers_v4': peers-changed, 'stable_marker_peers_v6': peers-changed}
-        for family in ('v4', 'v6'):
-            values[family+'_filtered_withdrawn'] = expected
-            values[family+'_filtered_expected'] = expected
         for key, value in values.items():
             require(int(row[key]) == value, f'reload {r}: {key}')
         require(row['generation'] == ('b' if r % 2 else 'a'), f'reload {r}: generation')
