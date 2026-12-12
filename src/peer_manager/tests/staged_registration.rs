@@ -195,10 +195,10 @@ async fn a_session_stopped_mid_registration_leaves_no_staged_context() {
     rib.abort();
 }
 
-/// A newer session's staged context survives the old session's late end and
-/// registers with its own export chain.
+/// The old session's end is handled before the newer session stages anything;
+/// the real overlap is covered by `a_newer_staged_context_survives_an_old_end_after_it`.
 #[tokio::test]
-async fn a_newer_staged_session_survives_the_old_late_end() {
+async fn the_old_late_end_is_handled_before_a_newer_staged_session() {
     let Retired {
         rib_tx,
         rib,
@@ -243,10 +243,10 @@ async fn a_newer_staged_session_survives_the_old_late_end() {
     rib.abort();
 }
 
-/// A registered newer session leaves the old leftover gone and keeps its own
-/// registration while the old session's late end is processed.
+/// The newer session is registered before the old session's end is queried;
+/// the old leftover is already gone.
 #[tokio::test]
-async fn a_registered_newer_session_keeps_its_registration() {
+async fn a_newer_registration_is_already_in_place_when_the_old_end_is_queried() {
     let Retired {
         rib_tx,
         rib,

@@ -1526,3 +1526,85 @@ async fn down_command_cannot_confirm_a_crashed_primary_or_its_retained_rows() {
         })
     ));
 }
+
+/// A session keeps its id across the reconnect, so when its `PeerUp` is held
+/// and its TCP fails again, the queued `PeerGracefulRestart` is the end that
+/// must be delivered: a plain `PeerDown` would drop the routes GR retains.
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
+    let mut rib = GatedRib::spawn();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    negotiate_graceful_restart(&mut s1, true);
+    let mut negotiated = (*s1.negotiated.clone().unwrap()).clone();
+    negotiated.peer_restart_time = 120;
+    s1.negotiated = Some(Arc::new(negotiated));
+    receive(&mut s1, first());
+    s1.process_read_buffer().await;
+    tcp_fails(&mut s1).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    rib.hold_full();
+    for _ in 0..3 {
+        rib.forward_one().await;
+    }
+    let (client, _again) = connected_stream_pair().await;
+    s1.test_install_stream(client);
+    s1.config.peer.graceful_restart = true;
+    s1.drive_fsm(Event::ManualStart).await;
+    s1.drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 65002 },
+            Capability::GracefulRestart {
+                restart_state: true,
+                notification: true,
+                restart_time: 120,
+                families: vec![rustbgpd_wire::GracefulRestartFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: true,
+                }],
+            },
+        ],
+    }))
+    .await;
+    s1.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(s1.fsm.state(), SessionState::Established);
+    negotiate_graceful_restart(&mut s1, true);
+    tcp_fails(&mut s1).await;
+    assert!(
+        s1.rib_backlog
+            .iter()
+            .any(|(update, _)| matches!(update, RibUpdate::PeerGracefulRestart { .. })),
+        "the restart end queues behind the held PeerUp"
+    );
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+
+    let forwarded = rib.forwarded_since(mark);
+    assert!(
+        forwarded
+            .iter()
+            .any(|(kind, id)| *kind == "PeerGracefulRestart" && *id == 1),
+        "{forwarded:?}"
+    );
+    assert!(
+        !forwarded
+            .iter()
+            .any(|(kind, id)| *kind == "PeerDown" && *id == 1),
+        "{forwarded:?}"
+    );
+    assert_eq!(rib.retained_stale(peer).await, 1, "the route must stay");
+}
