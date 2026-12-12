@@ -219,6 +219,14 @@ struct FamilyListener {
     socket: TcpListener,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ListenerTestHooks {
+    on_pending: Option<mpsc::UnboundedSender<SocketAddr>>,
+    accept_errors:
+        std::collections::VecDeque<(std::io::Error, Option<tokio::sync::oneshot::Sender<()>>)>,
+}
+
 /// BGP inbound listener. Accepts TCP connections and forwards them
 /// to the `PeerManager` for matching against known peers.
 ///
@@ -1191,7 +1199,23 @@ impl BgpListener {
     }
 
     /// Run the accept loop until the channel is closed.
-    pub async fn run(mut self) {
+    pub async fn run(self) {
+        #[cfg(not(test))]
+        self.run_loop().await;
+        #[cfg(test)]
+        self.run_loop(ListenerTestHooks::default()).await;
+    }
+
+    #[cfg(test)]
+    async fn run_with_test_hooks(self, hooks: ListenerTestHooks) {
+        self.run_loop(hooks).await;
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "biased select loop coordinates control commands, pending-connection backpressure, backoff, and accept"
+    )]
+    async fn run_loop(mut self, #[cfg(test)] mut hooks: ListenerTestHooks) {
         let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
         let mut transient_accept_log = LogThrottle::default();
         let mut rotation_open = true;
@@ -1219,10 +1243,6 @@ impl BgpListener {
                         return;
                     }
                 }
-                () = self.accept_tx.closed(), if pending_conn.is_none() => {
-                    warn!("accept channel closed, listener shutting down");
-                    return;
-                }
                 () = async {
                     if let Some(sleep) = backoff_sleep.as_mut() {
                         sleep.await;
@@ -1230,7 +1250,16 @@ impl BgpListener {
                 }, if backoff_sleep.is_some() => {
                     backoff_sleep = None;
                 }
-                (socket_index, accepted) = accept_any(&self.listeners),
+                (socket_index, accepted) = async {
+                    #[cfg(test)]
+                    if let Some((err, notify)) = hooks.accept_errors.pop_front() {
+                        if let Some(tx) = notify {
+                            let _ = tx.send(());
+                        }
+                        return (0, Err(err));
+                    }
+                    accept_any(&self.listeners).await
+                },
                     if pending_conn.is_none() && backoff_sleep.is_none() =>
                 {
                     match accepted {
@@ -1244,6 +1273,10 @@ impl BgpListener {
                             match self.accept_tx.try_send(conn) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(conn)) => {
+                                    #[cfg(test)]
+                                    if let Some(tx) = hooks.on_pending.as_ref() {
+                                        let _ = tx.send(conn.peer_addr);
+                                    }
                                     pending_conn = Some(conn);
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -5452,7 +5485,8 @@ mod tests {
     /// Control commands (`replace_inbound_auth`) must still be served while
     /// the accept queue is full and one accepted connection is waiting; at
     /// most one accepted connection waits, and dropping the accept receiver
-    /// ends the listener loop.
+    /// while a connection is waiting ends the listener loop through
+    /// `reserve_owned`.
     #[tokio::test(start_paused = true)]
     async fn listener_serves_control_commands_while_accept_queue_is_full() {
         use std::time::Duration;
@@ -5463,25 +5497,27 @@ mod tests {
             .unwrap();
         let addr = listener.local_addrs()[0];
         let control = listener.tcp_ao_rotation_handle();
-        let task = tokio::spawn(listener.run());
+        let (pending_tx, mut pending_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(listener.run_with_test_hooks(ListenerTestHooks {
+            on_pending: Some(pending_tx),
+            accept_errors: std::collections::VecDeque::new(),
+        }));
 
         // First connection fills the 1-slot accept channel; second parks in the
-        // listener waiting for a slot.
+        // listener waiting for a slot. Wait until the listener explicitly
+        // records c2 as pending before sending the control command.
         let c1 = TcpStream::connect(addr).await.unwrap();
-        for _ in 0..50 {
-            if !accept_rx.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(accept_rx.len(), 1, "first connection must fill accept_rx");
-
         let c2 = TcpStream::connect(addr).await.unwrap();
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let waiting = tokio::time::timeout(Duration::from_secs(2), pending_rx.recv())
+            .await
+            .expect("second connection must park in pending_conn")
+            .expect("pending channel open");
+        assert_eq!(accept_rx.len(), 1, "first connection must fill accept_rx");
+        assert_eq!(
+            waiting,
+            c2.local_addr().unwrap(),
+            "second connection must be waiting in pending_conn before control command"
+        );
 
         let started = tokio::time::Instant::now();
         let result = control.replace_inbound_auth(vec![], vec![], || {}).await;
@@ -5507,11 +5543,75 @@ mod tests {
         assert_eq!(first.peer_addr, c1.local_addr().unwrap());
         assert_eq!(second.peer_addr, c2.local_addr().unwrap());
 
-        // Dropping the accept receiver ends the listener loop cleanly.
-        drop((c1, c2, accept_rx));
+        // Park one connection again and drop accept_rx while it waits:
+        // reserve_owned returns Err and ends the loop cleanly.
+        let c3 = TcpStream::connect(addr).await.unwrap();
+        let c4 = TcpStream::connect(addr).await.unwrap();
+        let waiting2 = tokio::time::timeout(Duration::from_secs(2), pending_rx.recv())
+            .await
+            .expect("fourth connection must park in pending_conn")
+            .expect("pending channel open");
+        assert_eq!(waiting2, c4.local_addr().unwrap());
+
+        drop((c1, c2, c3, c4, accept_rx));
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
-            .expect("dropping accept_rx must end BgpListener::run")
+            .expect("dropping accept_rx while a connection waits must end BgpListener::run")
             .unwrap();
+    }
+
+    /// Control commands must still be answered while the listener is parked in
+    /// its accept-error (`ResourceExhausted`) backoff sleep, and accept must
+    /// resume once the backoff expires.
+    #[tokio::test(start_paused = true)]
+    async fn listener_serves_control_commands_during_accept_backoff() {
+        use std::time::Duration;
+
+        let (accept_tx, mut accept_rx) = mpsc::channel(4);
+        let listener = BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+            .await
+            .unwrap();
+        let addr = listener.local_addrs()[0];
+        let control = listener.tcp_ao_rotation_handle();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let mut accept_errors = std::collections::VecDeque::new();
+        accept_errors.push_back((
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+            Some(entered_tx),
+        ));
+        let task = tokio::spawn(listener.run_with_test_hooks(ListenerTestHooks {
+            on_pending: None,
+            accept_errors,
+        }));
+
+        // Wait until the listener returns EMFILE and enters backoff_sleep.
+        entered_rx.await.expect("injected EMFILE must run");
+        tokio::task::yield_now().await;
+
+        let started = tokio::time::Instant::now();
+        let result = control.replace_inbound_auth(vec![], vec![], || {}).await;
+        assert!(
+            matches!(result, ReloadDispatch::Replied(Ok(()))),
+            "replace_inbound_auth must succeed during accept backoff: {result:?}"
+        );
+        assert!(
+            started.elapsed() < ACCEPT_BACKOFF_INITIAL,
+            "control command must not wait for accept backoff ({:?}): elapsed={:?}",
+            ACCEPT_BACKOFF_INITIAL,
+            started.elapsed()
+        );
+
+        // Advance past the backoff window and confirm accept resumes.
+        tokio::time::advance(ACCEPT_BACKOFF_INITIAL + Duration::from_millis(1)).await;
+        let client = TcpStream::connect(addr).await.unwrap();
+        let accepted = tokio::time::timeout(Duration::from_secs(1), accept_rx.recv())
+            .await
+            .expect("listener must resume accepting after backoff")
+            .expect("accept channel open");
+        assert_eq!(accepted.peer_addr, client.local_addr().unwrap());
+
+        drop(client);
+        task.abort();
     }
 }

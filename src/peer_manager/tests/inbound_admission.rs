@@ -1207,6 +1207,11 @@ pub(super) fn backoff_session_handle(
                         .store(notification_idle_failures, Ordering::SeqCst);
                     let _ = reply.send(());
                 }
+                PeerCommand::CollisionDumpUnlessEstablished { reply, .. } => {
+                    let _ = reply.send(Ok(true));
+                    counters.collision_dump.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
                 PeerCommand::CollisionDump => {
                     counters.collision_dump.fetch_add(1, Ordering::SeqCst);
                     break;
@@ -1294,7 +1299,8 @@ async fn inbound_outside_escalated_backoff_is_accepted_and_keeps_the_streak() {
 
         mgr.handle_inbound(server, remote, None, None).await;
 
-        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
         let managed = &mgr.peers[&key(peer_addr)];
         assert_ne!(
             managed.session_id(),
@@ -1354,7 +1360,9 @@ async fn escalated_notification_backoff_drops_pending_candidate() {
         assert_eq!(managed.session_id(), 1, "BackToIdle={via_back_to_idle}");
         assert!(managed.pending_inbound.is_none());
         assert_eq!(candidate.activate.load(Ordering::SeqCst), 0);
-        assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(candidate.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 0);
+        assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 0);
         assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
         assert_eq!(
             inbound_drop_metric(&mgr.metrics, "notification_backoff"),
@@ -1402,7 +1410,8 @@ async fn promoted_candidate_inherits_the_primary_notification_streak() {
         mgr.handle_session_notification(notification).await;
 
         assert_eq!(mgr.peers[&key(peer_addr)].session_id(), 2);
-        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
         assert_eq!(candidate.activate.load(Ordering::SeqCst), 1);
         assert_eq!(
             candidate.promoted_with.load(Ordering::SeqCst),

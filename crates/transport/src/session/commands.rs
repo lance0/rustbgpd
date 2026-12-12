@@ -2448,28 +2448,35 @@ impl PeerSession {
                 .is_some_and(|neg| neg.peer_gr_capable)
     }
 
-    /// Send Cease/7 (Connection Collision Resolution) and tear down.
+    /// Send Cease/7 (Connection Collision Resolution) if a BGP connection is
+    /// open (`OpenSent`, `OpenConfirm`, or `Established`) and tear down.
+    /// Sessions without a connection (`Idle`, `Connect`, `Active`) close
+    /// silently without sending or counting a NOTIFICATION.
     fn collision_dump(&mut self) -> ControlFlow<()> {
         self.stop_requested = true;
         self.reconnect_timer = None;
-        // Send Cease/7 NOTIFICATION
-        let notif = rustbgpd_wire::NotificationMessage::new(
-            NotificationCode::Cease,
-            cease_subcode::CONNECTION_COLLISION_RESOLUTION,
-            bytes::Bytes::new(),
-        );
-        self.log_notification(SessionNotificationDirection::Sent, &notif, None);
-        self.session_telemetry_metric_lease.latch_down_reason(
-            rustbgpd_telemetry::reason_labels::SessionDownReason::LocalNotification,
-        );
-        self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
-        let _ = self.enqueue_priority(&Message::Notification(notif));
-        self.config.neighbor_counters.record_notification_sent();
-        self.metrics.record_notification_sent(
-            &self.peer_label,
-            &NotificationCode::Cease.as_u8().to_string(),
-            &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
-        );
+        if matches!(
+            self.fsm.state(),
+            SessionState::OpenSent | SessionState::OpenConfirm | SessionState::Established
+        ) {
+            let notif = rustbgpd_wire::NotificationMessage::new(
+                NotificationCode::Cease,
+                cease_subcode::CONNECTION_COLLISION_RESOLUTION,
+                bytes::Bytes::new(),
+            );
+            self.log_notification(SessionNotificationDirection::Sent, &notif, None);
+            self.session_telemetry_metric_lease.latch_down_reason(
+                rustbgpd_telemetry::reason_labels::SessionDownReason::LocalNotification,
+            );
+            self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
+            let _ = self.enqueue_priority(&Message::Notification(notif));
+            self.config.neighbor_counters.record_notification_sent();
+            self.metrics.record_notification_sent(
+                &self.peer_label,
+                &NotificationCode::Cease.as_u8().to_string(),
+                &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
+            );
+        }
         // Clean up RIB if Established
         if self.fsm.state() == SessionState::Established {
             self.session_telemetry_metric_lease.record_down();

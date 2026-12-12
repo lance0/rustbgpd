@@ -740,7 +740,8 @@ async fn bfd_down_tears_down_pending_inbound_candidate() {
 
     mgr.handle_bfd_state_change(down(peer)).await;
 
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     wait_counter(&counters.stop, 1).await;
     assert!(
         mgr.peers
@@ -752,9 +753,9 @@ async fn bfd_down_tears_down_pending_inbound_candidate() {
 }
 
 /// Load-bearing BFD retirement proof: the pending actor emits max-prefix only
-/// while consuming BFD Down's Shutdown. Removing the retirement barrier loses
-/// the latch; restarting an administratively disabled peer on BFD Up bypasses
-/// the explicit-Enable contract.
+/// while consuming BFD Down's collision dump. Removing the retirement barrier
+/// loses the latch; restarting an administratively disabled peer on BFD Up
+/// bypasses the explicit-Enable contract.
 #[tokio::test]
 async fn bfd_pending_terminal_breach_blocks_later_automatic_restart() {
     let peer: IpAddr = "10.0.0.43".parse().unwrap();
@@ -769,7 +770,7 @@ async fn bfd_pending_terminal_breach_blocks_later_automatic_restart() {
             peer,
             2,
             rustbgpd_transport::SessionRole::InboundCandidate,
-            MaxPrefixTrigger::Shutdown,
+            MaxPrefixTrigger::CollisionDump,
             notify_tx,
             pending.clone(),
         ),
@@ -778,7 +779,8 @@ async fn bfd_pending_terminal_breach_blocks_later_automatic_restart() {
 
     mgr.handle_bfd_state_change(down(peer)).await;
 
-    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(pending.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     let managed = mgr.peers.get(&key(peer)).unwrap();
     assert!(!managed.enabled);
     assert!(managed.pending_inbound.is_none());
@@ -1165,7 +1167,8 @@ async fn bfd_reload_uncertain_fence_stops_pending_collision_and_ignores_old_up()
         2,
     );
     mgr.fence_bfd_reload().await;
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     wait_counter(&counters.stop, 1).await;
     assert!(mgr.peers[&key(peer)].pending_inbound.is_none());
     mgr.handle_bfd_state_change(up_ack(peer)).await;

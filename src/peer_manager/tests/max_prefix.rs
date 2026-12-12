@@ -1021,7 +1021,7 @@ async fn inbound_replace_preserves_old_primary_terminal_breach() {
             addr,
             1,
             rustbgpd_transport::SessionRole::Primary,
-            MaxPrefixTrigger::Shutdown,
+            MaxPrefixTrigger::CollisionDump,
             notify_tx,
             old.clone(),
         ),
@@ -1042,7 +1042,8 @@ async fn inbound_replace_preserves_old_primary_terminal_breach() {
     )
     .await;
 
-    assert_eq!(old.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(old.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(old.shutdown.load(Ordering::SeqCst), 0);
     let managed = mgr.peers.get(&key(addr)).unwrap();
     assert_eq!(managed.session_id(), 2);
     assert!(!managed.enabled);
