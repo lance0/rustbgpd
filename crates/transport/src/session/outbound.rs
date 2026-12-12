@@ -1418,6 +1418,10 @@ impl PeerSession {
                             phase: window.phase,
                             moved: window.moved,
                         });
+                    } else {
+                        // Rows moved out of the envelope are released before
+                        // the clock stops: the slice budget covers it.
+                        drop(window);
                     }
                     if !sent {
                         self.outbound_admission_timer = None;
