@@ -308,13 +308,14 @@ Limits of the comparison:
   as a MAC-only route until the kernel reports a neighbor event for its IP,
   and an IP binding whose removal event was lost stays advertised until a
   later event for that IP or until the MAC goes away.
-- A host that the read no longer finds, or that moved here from a remote
-  VTEP, is confirmed with a single-entry FDB lookup, which needs Linux 4.20.
-  On an older kernel one such host makes the whole read fail, so nothing is
-  corrected while it exists.
+- A host that the read no longer finds, or finds only under a VLAN on a
+  VLAN-unaware bridge, is confirmed with a single-entry FDB lookup, which
+  needs Linux 4.20. On an older kernel one such host makes the whole read
+  fail, so nothing is corrected while it exists.
 - On a VLAN-unaware bridge the lookup covers every VLAN configured on the
-  host ports, and every VLAN under which a host entry has been seen. If many hosts disappear at once from a bridge whose ports carry
-  thousands of VLANs, one read may not get through all of them in 60 seconds.
+  host ports, and every VLAN under which a host entry has been seen. If many
+  hosts disappear at once from a bridge whose ports carry thousands of VLANs,
+  one read may not get through all of them in 60 seconds.
   The hosts it checked are corrected, and the next read continues with the
   rest.
 - On a VLAN-unaware bridge a `static` entry stays in the kernel after its VLAN

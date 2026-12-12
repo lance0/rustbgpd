@@ -3,7 +3,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use netlink_packet_route::neighbour::NeighbourMessage;
@@ -67,15 +67,15 @@ pub(super) async fn serve(
     link_cache: SharedLinkCache,
     mut queries: mpsc::Receiver<LocalHostQuery>,
     resync_needed: Arc<Notify>,
+    vlans: HostVlans,
 ) {
     let mut resume = None;
-    let mut vlans = BTreeMap::new();
     while let Some(query) = queries.recv().await {
         if query.reply.is_closed() {
             continue;
         }
         let cache = link_cache_snapshot(&link_cache).await;
-        let mut result = read(&mut source, &cache, &query, &mut resume, &mut vlans).await;
+        let mut result = read(&mut source, &cache, &query, &mut resume, &vlans).await;
         if result.is_ok() && resume.is_some() {
             resync_needed.notify_one();
         }
@@ -93,31 +93,39 @@ pub(super) async fn serve(
     }
 }
 
-/// VLANs whose keys have held a host row, per VNI. A static row outlives its
-/// VLAN on the port, so the port's VLANs alone do not name every key.
-type HostVlans = BTreeMap<EvpnInstanceId, BTreeSet<u16>>;
+/// VLANs whose keys have held a host row, per VNI, in an event or a dump.
+/// A static row outlives its VLAN on the port, so the port's VLANs alone do
+/// not name every key, and a dump can leave the row out.
+pub(super) type HostVlans = Arc<std::sync::Mutex<BTreeMap<EvpnInstanceId, BTreeSet<u16>>>>;
+
+pub(super) fn remember_vlan(vlans: &HostVlans, vni: EvpnInstanceId, row: &NeighbourMessage) {
+    if let Some(vlan) = notify::extract_vlan(row) {
+        let mut vlans = vlans.lock().unwrap_or_else(PoisonError::into_inner);
+        vlans.entry(vni).or_default().insert(vlan);
+    }
+}
 
 /// Compare once. `resume` is the host to look up first; it is set when the
-/// time ran out before every host was checked. `vlans` grows with every
-/// dump, because a later one can leave the row out.
+/// time ran out before every host was checked.
+///
+/// Only the row the bridge forwards by decides about a host. Rows under
+/// other keys count when that key is free. A dump cannot prove that, so a
+/// host it shows only there is looked up.
 async fn read(
     source: &mut impl HostSource,
     cache: &LinkCache,
     query: &LocalHostQuery,
     resume: &mut Option<HostId>,
-    vlans: &mut HostVlans,
+    vlans: &HostVlans,
 ) -> LocalHostChanges {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut hosts = HostComparison::new(&query.held);
     source
         .dump(|row| match notify::host_row(row, cache) {
             HostRow::Live { vni, mac, ifindex } if query.instances.get(vni).is_some() => {
-                hosts.live(vni, mac, ifindex);
-                if let Some(vlan) = notify::extract_vlan(row) {
-                    vlans.entry(vni).or_default().insert(vlan);
-                }
+                hosts.live((vni, mac), ifindex, notify::forwards_by(row, cache));
+                remember_vlan(vlans, vni, row);
             }
-            HostRow::Elsewhere { vni, mac } => hosts.not_local(vni, mac),
             _ => {}
         })
         .await?;
@@ -132,7 +140,11 @@ async fn read(
             continue;
         };
         if let Entry::Vacant(slot) = keys.entry(vni) {
-            slot.insert(host_keys(source, cache, instance, vlans.get(&vni)).await?);
+            let seen = {
+                let vlans = vlans.lock().unwrap_or_else(PoisonError::into_inner);
+                vlans.get(&vni).cloned().unwrap_or_default()
+            };
+            slot.insert(host_keys(source, cache, instance, &seen).await?);
         }
         let mut keep = keys[&vni].is_none();
         let mut moved_to = None;
@@ -152,7 +164,6 @@ async fn read(
                 continue;
             };
             // The bridge forwards by the first key, so a row there decides.
-            // Rows under other keys only count when it is free.
             let forwards = position == 0;
             match notify::host_row(&row, cache) {
                 HostRow::Live { ifindex, .. } if Some(ifindex) != host.held_on => {
@@ -161,11 +172,11 @@ async fn read(
                         break;
                     }
                 }
-                HostRow::Elsewhere { .. } if forwards => break,
-                HostRow::Elsewhere { .. } | HostRow::NotLocal => {}
+                HostRow::NotLocal if forwards => break,
+                HostRow::NotLocal => {}
                 // A controller's row, or one this inventory cannot
                 // attribute, changes nothing, like live events.
-                HostRow::Unproven if host.held_on.is_none() => {}
+                HostRow::Unproven if !forwards && host.held_on.is_none() => {}
                 HostRow::Live { .. } | HostRow::Unproven => {
                     keep = true;
                     break;
@@ -193,12 +204,11 @@ type HostId = (EvpnInstanceId, MacAddress);
 
 /// Held hosts checked off against the live rows of one dump.
 struct HostComparison {
-    /// Port, and whether the dump showed the host on it.
+    /// Port, and whether the bridge forwards the host there.
     held: BTreeMap<HostId, (u32, bool)>,
-    /// Port of a live row other than the held one.
-    elsewhere: BTreeMap<HostId, u32>,
-    /// MACs whose rows contradict each other.
-    disputed: BTreeSet<HostId>,
+    /// Other hosts: the port the bridge forwards to, or `None` when the dump
+    /// showed only rows under other keys.
+    new: BTreeMap<HostId, Option<u32>>,
 }
 
 /// A host the dump alone does not decide.
@@ -219,59 +229,38 @@ impl HostComparison {
                         .map(move |(&mac, &ifindex)| ((vni, mac), (ifindex, false)))
                 })
                 .collect(),
-            elsewhere: BTreeMap::new(),
-            disputed: BTreeSet::new(),
+            new: BTreeMap::new(),
         }
     }
 
-    /// Record one live host row. One host can have several rows, because a
-    /// VLAN-unaware bridge keeps static entries per VLAN, and they can name
-    /// different ports.
-    fn live(&mut self, vni: EvpnInstanceId, mac: MacAddress, ifindex: u32) {
-        let id = (vni, mac);
-        match self.held.get_mut(&id) {
-            Some((port, seen)) if *port == ifindex => *seen = true,
-            _ => {
-                let other = self.elsewhere.insert(id, ifindex);
-                if other.is_some_and(|other| other != ifindex) {
-                    self.disputed.insert(id);
-                }
+    /// Record one live host row.
+    fn live(&mut self, id: HostId, ifindex: u32, forwards: bool) {
+        if let Some((port, seen)) = self.held.get_mut(&id) {
+            *seen |= forwards && *port == ifindex;
+        } else {
+            let port = self.new.entry(id).or_default();
+            if forwards {
+                *port = Some(ifindex);
             }
         }
     }
 
-    /// Record a row that gives the MAC to something other than a local host.
-    /// Another row of the same MAC may still be live: a host that moved here
-    /// from a remote VTEP leaves the VTEP's per-VLAN rows behind.
-    fn not_local(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
-        self.disputed.insert((vni, mac));
-    }
-
-    /// Hosts that are new beyond doubt, then the hosts that need a lookup:
-    /// held ones the dump did not show on their port only, and any with rows
-    /// that contradict each other.
-    fn finish(mut self) -> (Vec<LocalMacObservation>, Vec<UnseenHost>) {
-        let mut unseen = Vec::new();
-        for (id, (port, seen)) in self.held {
-            let moved = self.elsewhere.remove(&id).is_some();
-            if !seen || moved || self.disputed.contains(&id) {
-                unseen.push(UnseenHost {
-                    vni: id.0,
-                    mac: id.1,
-                    held_on: Some(port),
-                });
-            }
-        }
+    /// New hosts, then the hosts that need a lookup.
+    fn finish(self) -> (Vec<LocalMacObservation>, Vec<UnseenHost>) {
         let mut new = Vec::new();
-        for ((vni, mac), ifindex) in self.elsewhere {
-            if self.disputed.contains(&(vni, mac)) {
-                unseen.push(UnseenHost {
-                    vni,
-                    mac,
-                    held_on: None,
-                });
-            } else {
+        let mut unseen = Vec::new();
+        for ((vni, mac), (port, seen)) in self.held {
+            if !seen {
+                let held_on = Some(port);
+                unseen.push(UnseenHost { vni, mac, held_on });
+            }
+        }
+        for ((vni, mac), port) in self.new {
+            if let Some(ifindex) = port {
                 new.push(LocalMacObservation::Learned { vni, mac, ifindex });
+            } else {
+                let held_on = None;
+                unseen.push(UnseenHost { vni, mac, held_on });
             }
         }
         (new, unseen)
@@ -291,7 +280,7 @@ async fn host_keys(
     source: &mut impl HostSource,
     cache: &LinkCache,
     instance: &EvpnInstance,
-    seen: Option<&BTreeSet<u16>>,
+    seen: &BTreeSet<u16>,
 ) -> Result<Option<Vec<HostKey>>, DataplaneError> {
     let vni = instance.id.as_u32();
     // An instance without a configured bridge still learns hosts through
@@ -319,7 +308,7 @@ async fn host_keys(
             DataplaneError::Other(format!("no current VLAN inventory for bridge {name}"))
         })?;
     let vlans = (1..=4094).filter(|&vlan| {
-        seen.is_some_and(|seen| seen.contains(&vlan))
+        seen.contains(&vlan)
             || bridge
                 .port_vlan_inventory
                 .iter()
@@ -541,7 +530,7 @@ mod tests {
     ) -> LocalHostChanges {
         let needed = Arc::new(Notify::new());
         let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
-        tokio::spawn(serve(kernel, shared, queries, needed));
+        tokio::spawn(serve(kernel, shared, queries, needed, Arc::default()));
         let held = held.iter().map(|&(last, port)| (mac(last), port)).collect();
         request(&reader, instances(), &BTreeMap::from([(vni(), held)])).await
     }
@@ -680,9 +669,9 @@ mod tests {
         }
     }
 
-    /// A remote VTEP's leftover row under one VLAN says nothing about the
-    /// local static entry under another, and neither does a controller's
-    /// row.
+    /// A leftover row of a remote VTEP or a controller under one VLAN says
+    /// nothing about the local static entry under another. A controller's
+    /// row that the bridge forwards by does.
     #[tokio::test]
     async fn static_row_counts_next_to_a_leftover_vxlan_row() {
         let rows = || vec![with_vlan(row(VXLAN, 1), 1), with_vlan(row(PORT, 1), 2)];
@@ -693,25 +682,85 @@ mod tests {
 
         let mut controller = row(OTHER_PORT, 1);
         controller.header.flags |= NeighbourFlags::ExtLearned;
-        let mut rows = rows();
-        rows.push(controller);
-        let new = compare(FakeKernel::new(rows), &[]).await.unwrap();
-        assert_eq!(new, vec![learned(1, PORT)]);
+        let leftover = with_vlan(controller.clone(), 1);
+        for (controller, expected) in [(leftover, vec![learned(1, PORT)]), (controller, Vec::new())]
+        {
+            let rows = vec![controller, with_vlan(row(PORT, 1), 2)];
+            let new = compare(FakeKernel::new(rows), &[]).await.unwrap();
+            assert_eq!(new, expected);
+        }
     }
 
     /// The bridge forwards by the key without a VLAN, so a leftover static
     /// row under a VLAN must not bring the host back every minute.
     #[tokio::test]
     async fn interface_address_wins_over_a_leftover_vlan_row() {
-        let rows = || vec![with_vlan(row(PORT, 1), 1), permanent(row(OTHER_PORT, 1))];
-        assert_eq!(
-            compare(FakeKernel::new(rows()), &[]).await.unwrap(),
-            Vec::new()
-        );
-        for held_on in [PORT, OTHER_PORT] {
-            let changes = compare(FakeKernel::new(rows()), &[(1, held_on)]).await;
-            assert_eq!(changes.unwrap(), vec![aged(1)]);
+        for interface in [OTHER_PORT, BRIDGE] {
+            let rows = || vec![with_vlan(row(PORT, 1), 1), permanent(row(interface, 1))];
+            let new = compare(FakeKernel::new(rows()), &[]).await.unwrap();
+            assert_eq!(new, Vec::new(), "{interface}");
+            for held_on in [PORT, OTHER_PORT] {
+                let changes = compare(FakeKernel::new(rows()), &[(1, held_on)]).await;
+                assert_eq!(changes.unwrap(), vec![aged(1)], "{interface}");
+            }
         }
+    }
+
+    /// The dump can leave out the row the bridge forwards by and still show
+    /// a leftover one. That is no proof of a local host.
+    #[tokio::test]
+    async fn leftover_row_does_not_replace_an_omitted_forwarding_row() {
+        let leftover = || with_vlan(row(PORT, 1), 1);
+        for (forwarding, held, expected) in [
+            (row(VXLAN, 1), None, None),
+            (row(VXLAN, 1), Some(PORT), Some(aged(1))),
+            (row(OTHER_PORT, 1), None, Some(learned(1, OTHER_PORT))),
+            (row(OTHER_PORT, 1), Some(PORT), Some(learned(1, OTHER_PORT))),
+        ] {
+            let mut kernel = FakeKernel::new(vec![leftover(), forwarding.clone()]);
+            kernel.omitted = vec![(mac(1), forwarding.header.ifindex)];
+            let on: Vec<_> = held.map(|port| (1, port)).into_iter().collect();
+            let changes = compare(kernel, &on).await.unwrap();
+            assert_eq!(changes, Vec::from_iter(expected), "{forwarding:?} {held:?}");
+        }
+    }
+
+    /// A host can be known from an event only, under a VLAN that its port
+    /// lost before the first dump, and that dump can leave its row out.
+    #[tokio::test]
+    async fn host_known_from_an_event_under_a_removed_vlan_is_kept() {
+        let host = with_vlan(row(PORT, 1), 5);
+        let shared = Arc::new(Mutex::new(Arc::new(cache())));
+        let vlans = HostVlans::default();
+        let (events, rx) = futures::channel::mpsc::unbounded();
+        let event = netlink_packet_core::NetlinkMessage::from(
+            netlink_packet_route::RouteNetlinkMessage::NewNeighbour(host.clone()),
+        );
+        events
+            .unbounded_send((event, netlink_sys::SocketAddr::new(0, 0)))
+            .unwrap();
+        drop(events);
+        let (tx, mut observations) = mpsc::channel(1);
+        super::super::notify_loop(
+            rx,
+            Arc::clone(&shared),
+            tx,
+            mpsc::channel(1).0,
+            Arc::new(|_| {}),
+            Arc::default(),
+            Arc::clone(&vlans),
+        )
+        .await;
+        assert_eq!(observations.recv().await, Some(learned(1, PORT)));
+
+        let mut kernel = FakeKernel::new(vec![host]);
+        kernel.omitted = vec![(mac(1), PORT)];
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        tokio::spawn(serve(kernel, shared, queries, needed, vlans));
+        let held = LocalHosts::from([(vni(), BTreeMap::from([(mac(1), PORT)]))]);
+        let changes = request(&reader, instances(), &held).await.unwrap();
+        assert_eq!(changes, Vec::new());
     }
 
     #[tokio::test]
@@ -785,7 +834,7 @@ mod tests {
         let needed = Arc::new(Notify::new());
         let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
         let shared = Arc::new(Mutex::new(Arc::new(cache())));
-        tokio::spawn(serve(kernel, shared, queries, needed));
+        tokio::spawn(serve(kernel, shared, queries, needed, Arc::default()));
         let on = |port| LocalHosts::from([(vni(), BTreeMap::from([(mac(1), port)]))]);
         for (port, expected) in [
             (PORT, vec![learned(1, OTHER_PORT)]),
@@ -820,7 +869,7 @@ mod tests {
         let needed = Arc::new(Notify::new());
         let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
         let shared = Arc::new(Mutex::new(Arc::new(cache())));
-        tokio::spawn(serve(kernel, shared, queries, needed));
+        tokio::spawn(serve(kernel, shared, queries, needed, Arc::default()));
 
         let mut held = LocalHosts::from([(vni(), (1..=15).map(|m| (mac(m), PORT)).collect())]);
         for (left, unfinished) in [(15, true), (9, true), (6, true), (6, false)] {
@@ -855,7 +904,7 @@ mod tests {
             let needed = Arc::new(Notify::new());
             let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
             let shared = Arc::new(Mutex::new(Arc::new(every_vlan)));
-            tokio::spawn(serve(kernel, shared, queries, needed));
+            tokio::spawn(serve(kernel, shared, queries, needed, Arc::default()));
             let both = (1..=2).map(|m| (mac(m), PORT)).collect();
             let mut held = LocalHosts::from([(vni(), both)]);
             for gone in [1, 2] {
@@ -889,7 +938,7 @@ mod tests {
         let needed = Arc::new(Notify::new());
         let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
         let shared = Arc::new(Mutex::new(Arc::new(aware)));
-        tokio::spawn(serve(kernel, shared, queries, needed));
+        tokio::spawn(serve(kernel, shared, queries, needed, Arc::default()));
         let changes = request(&reader, Arc::new(table), &held).await.unwrap();
         assert_eq!(changes, vec![aged(1)]);
     }
@@ -929,6 +978,7 @@ mod tests {
             Arc::new(Mutex::new(Arc::new(cache()))),
             queries,
             needed,
+            Arc::default(),
         ));
         let held = LocalHosts::from([(vni(), (1..=3).map(|m| (mac(m), PORT)).collect())]);
         for finished in [true, false, false] {

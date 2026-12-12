@@ -302,11 +302,7 @@ fn classify_bridge_fdb(
         // forwarding uses only the no-VLAN key, so a permanent row carrying a
         // VLAN tag says nothing about a learned host and is ignored.
         NeighEventKind::New if permanent => {
-            let unused_vlan_key = vlan.is_some()
-                && cache.bridges.values().any(|bridge| {
-                    !bridge.vlan_filtering && bridge.ce_port_ifindexes.contains(&ifindex)
-                });
-            (!unused_vlan_key).then_some(LocalMacObservation::Aged { vni, mac })
+            forwards_by(msg, cache).then_some(LocalMacObservation::Aged { vni, mac })
         }
         NeighEventKind::New => Some(LocalMacObservation::Learned { vni, mac, ifindex }),
         // A deleted `NUD_PERMANENT` entry was never advertised as a learned
@@ -315,6 +311,15 @@ fn classify_bridge_fdb(
         NeighEventKind::Del if permanent => None,
         NeighEventKind::Del => Some(LocalMacObservation::Aged { vni, mac }),
     }
+}
+
+/// Whether the bridge forwards by this host port row. A VLAN-unaware bridge
+/// also keeps rows under VLAN keys, but forwards only by the key without one.
+pub(super) fn forwards_by(msg: &NeighbourMessage, cache: &LinkCache) -> bool {
+    extract_vlan(msg).is_none()
+        || !cache.bridges.values().any(|bridge| {
+            !bridge.vlan_filtering && bridge.ce_port_ifindexes.contains(&msg.header.ifindex)
+        })
 }
 
 /// What one existing bridge FDB row says about a local host.
@@ -326,13 +331,7 @@ pub(super) enum HostRow {
         mac: MacAddress,
         ifindex: u32,
     },
-    /// The bridge forwards this MAC somewhere other than a local host,
-    /// whatever its other keys hold.
-    Elsewhere {
-        vni: EvpnInstanceId,
-        mac: MacAddress,
-    },
-    /// This key holds no local host, and says nothing about other keys.
+    /// The VXLAN port's row or an interface address, not a local host.
     NotLocal,
     /// A controller's row, or one that names no VNI: no evidence.
     Unproven,
@@ -345,13 +344,9 @@ pub(super) fn host_row(msg: &NeighbourMessage, cache: &LinkCache) -> HostRow {
         Some(LocalMacObservation::Learned { vni, mac, ifindex }) => {
             HostRow::Live { vni, mac, ifindex }
         }
-        Some(
-            LocalMacObservation::Aged { vni, mac }
-            | LocalMacObservation::ObservedOnVxlanPort { vni, mac },
-        ) => HostRow::Elsewhere { vni, mac },
+        Some(_) => HostRow::NotLocal,
         // The event rule ignores a permanent row under an unused VLAN key
-        // because it says nothing about the other keys. It still shows
-        // that this key holds an interface address.
+        // and one on the bridge itself. Both still hold an interface address.
         None if super::fdb::is_nud_permanent(msg.header.state)
             && !msg.header.flags.contains(NeighbourFlags::ExtLearned) =>
         {

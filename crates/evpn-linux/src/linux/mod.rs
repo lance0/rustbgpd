@@ -319,6 +319,7 @@ impl LinuxDataplane {
         let cache_for_notify = Arc::clone(&link_cache);
         let on_observation_drop: ObservationDropHook = Arc::new(on_observation_drop);
         let resync_needed = Arc::new(Notify::new());
+        let host_vlans = local_hosts::HostVlans::default();
         tokio::spawn(notify_loop(
             messages,
             cache_for_notify,
@@ -326,6 +327,7 @@ impl LinuxDataplane {
             kernel_event_tx,
             on_observation_drop,
             Arc::clone(&resync_needed),
+            Arc::clone(&host_vlans),
         ));
         let (local_host_reader, queries) = LocalHostReader::channel(Arc::clone(&resync_needed));
         tokio::spawn(local_hosts::serve(
@@ -333,6 +335,7 @@ impl LinuxDataplane {
             Arc::clone(&link_cache),
             queries,
             Arc::clone(&resync_needed),
+            host_vlans,
         ));
 
         // ADR-0059 slice 3b: open the dedicated NETLINK_ROUTE socket
@@ -403,6 +406,7 @@ async fn notify_loop(
     kernel_event_tx: mpsc::Sender<KernelEvent>,
     on_observation_drop: ObservationDropHook,
     resync_needed: Arc<Notify>,
+    host_vlans: local_hosts::HostVlans,
 ) {
     // A lost observation leaves the originator's host list wrong until it
     // is compared with the kernel again.
@@ -432,6 +436,9 @@ async fn notify_loop(
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::New, &neigh, &cache)
                 {
+                    if let LocalMacObservation::Learned { vni, .. } = obs {
+                        local_hosts::remember_vlan(&host_vlans, vni, &neigh);
+                    }
                     if let LocalMacObservation::IpAdded { vni, mac, ip } = obs
                         && let Some(key) = notify::ip_neighbour_cache_key(&neigh)
                     {
@@ -1379,7 +1386,16 @@ mod tests {
                 .unwrap();
         }
         drop(msg_tx);
-        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook, Arc::default()).await;
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
@@ -1484,7 +1500,16 @@ mod tests {
         send_new(perm_no_vlan);
 
         drop(msg_tx);
-        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook, Arc::default()).await;
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
@@ -1510,7 +1535,6 @@ mod tests {
     /// learn and age on VLAN 30 must still emit `Aged` cleanly.
     #[tokio::test]
     async fn notify_loop_vlan_reload_does_not_block_later_withdrawal() {
-        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
         use netlink_packet_route::AddressFamily;
         use netlink_packet_route::neighbour::NeighbourFlags;
 
@@ -1537,16 +1561,14 @@ mod tests {
             event_tx,
             hook,
             Arc::default(),
+            Arc::default(),
         ));
 
         let host_mac = [0x02, 0xee, 0x00, 0x00, 0x00, 0x10];
         let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
         let mac = MacAddress::new(host_mac);
         let send = |payload| {
-            let msg = NetlinkMessage::new(
-                NetlinkHeader::default(),
-                NetlinkPayload::InnerMessage(payload),
-            );
+            let msg = netlink_packet_core::NetlinkMessage::from(payload);
             msg_tx
                 .unbounded_send((msg, netlink_sys::SocketAddr::new(0, 0)))
                 .unwrap();
@@ -1669,7 +1691,16 @@ mod tests {
         send(RouteNetlinkMessage::DelNeighbour(static_no_vlan));
 
         drop(msg_tx);
-        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook, Arc::default()).await;
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
@@ -1720,6 +1751,7 @@ mod tests {
             event_tx,
             hook,
             Arc::clone(&resync_needed),
+            Arc::default(),
         )
         .await;
 
@@ -1781,6 +1813,7 @@ mod tests {
                 event_tx,
                 Arc::new(|_| {}),
                 Arc::clone(&resync_needed),
+                Arc::default(),
             )
             .await;
             assert_eq!(resync_needed.notified().now_or_never().is_some(), expected);
