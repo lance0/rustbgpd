@@ -499,7 +499,7 @@ fn is_ip_neighbour_revalidating(state: NeighbourState) -> bool {
     }
 }
 
-/// What one dumped or looked-up `AF_INET`/`AF_INET6` neighbour row says about
+/// What one dumped or looked-up `AF_INET`/`AF_INET6` neighbor row says about
 /// a local host IP binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IpRow {
@@ -517,7 +517,7 @@ pub(super) enum IpRow {
     Unproven,
 }
 
-/// Classify one dumped or looked-up `AF_INET`/`AF_INET6` neighbour row by the
+/// Classify one dumped or looked-up `AF_INET`/`AF_INET6` neighbor row by the
 /// same attribution, advertisability, and state rules as live events.
 pub(super) fn ip_row(msg: &NeighbourMessage, cache: &LinkCache) -> IpRow {
     let valid_family = matches!(

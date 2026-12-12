@@ -536,7 +536,7 @@ impl LinkCache {
             .map(|bridge| bridge.ifindex)
     }
 
-    /// Resolve `AF_INET` / `AF_INET6` neighbour `ifindex` to its EVPN VNI:
+    /// Resolve `AF_INET` / `AF_INET6` neighbor `ifindex` to its EVPN VNI:
     /// validated VLAN upper first, else non-filtering bridge ifindex.
     pub(super) fn ip_neighbour_vni(&self, ifindex: u32) -> Option<u32> {
         self.ip_neighbour_vlan_upper_to_vni
@@ -553,7 +553,7 @@ impl LinkCache {
     }
 
     /// Device `(optional_bridge_name, ifindex)` holding `AF_INET`/`AF_INET6`
-    /// neighbours for `instance`, or `None` when not attributed.
+    /// neighbors for `instance`, or `None` when not attributed.
     pub(super) fn ip_neighbour_device(
         &self,
         instance: &rustbgpd_evpn::EvpnInstance,
@@ -585,7 +585,7 @@ impl LinkCache {
             .collect()
     }
 
-    /// Whether both inventories assign every bridge FDB and IP neighbour row
+    /// Whether both inventories assign every bridge FDB and IP neighbor row
     /// to the same VNI and role.
     pub(crate) fn attributes_hosts_like(&self, other: &Self) -> bool {
         self.bridge_port_to_vni == other.bridge_port_to_vni

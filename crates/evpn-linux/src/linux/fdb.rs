@@ -153,7 +153,7 @@ pub(super) fn host_lookup(ifindex: u32, mac: MacAddress, vlan: Option<u16>) -> N
     bridge_lookup_message(GuardRoot::Bridge(ifindex), mac, vlan)
 }
 
-/// Dump every `AF_INET` or `AF_INET6` neighbour row within `deadline`.
+/// Dump every `AF_INET` or `AF_INET6` neighbor row within `deadline`.
 pub(super) async fn dump_ip_rows<T>(
     fdb_request: &mut FdbRequest,
     family: AddressFamily,
@@ -163,7 +163,7 @@ pub(super) async fn dump_ip_rows<T>(
 ) -> Result<(), DataplaneError> {
     fdb_request
         .dump(
-            "neighbour",
+            "neighbor",
             request::neighbour_dump(family),
             |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
             deadline,
@@ -175,7 +175,7 @@ pub(super) async fn dump_ip_rows<T>(
             },
         )
         .await
-        .map_err(|err| DataplaneError::Other(format!("neighbour dump: {err}")))
+        .map_err(|err| DataplaneError::Other(format!("neighbor dump: {err}")))
 }
 
 /// Exact single-entry `RTM_GETNEIGH` lookup body for `(ifindex, ip)` (Linux >= 5.0).

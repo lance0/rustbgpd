@@ -25,7 +25,7 @@ use crate::local_hosts::{LocalHostChanges, LocalHostIps, LocalHostQuery, LocalHo
 use crate::snapshot::vlan_rows_contain;
 
 /// Longest one comparison may take, so a bridge with very many VLAN keys
-/// or neighbour entries cannot hold the reader. The next one continues
+/// or neighbor entries cannot hold the reader. The next one continues
 /// where it stopped.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -39,7 +39,7 @@ const MAX_PRE_LEARNED_IPS: usize = 16;
 pub(super) trait HostSource {
     /// Pass every bridge FDB row of one complete dump to `row`.
     async fn dump(&mut self, row: impl FnMut(&NeighbourMessage)) -> Result<(), DataplaneError>;
-    /// Pass every `AF_INET` or `AF_INET6` neighbour row of one complete dump to `row`.
+    /// Pass every `AF_INET` or `AF_INET6` neighbor row of one complete dump to `row`.
     async fn dump_ips(
         &mut self,
         family: AddressFamily,
@@ -52,7 +52,7 @@ pub(super) trait HostSource {
         key: HostKey,
         mac: MacAddress,
     ) -> Result<Option<NeighbourMessage>, DataplaneError>;
-    /// Read one exact `(ifindex, ip)` neighbour entry (`RTM_GETNEIGH`); `None`
+    /// Read one exact `(ifindex, ip)` neighbor entry (`RTM_GETNEIGH`); `None`
     /// means the kernel returned `ENOENT`.
     async fn lookup_ip(
         &mut self,
@@ -94,8 +94,7 @@ impl HostSource for FdbRequest {
     ) -> Result<Option<NeighbourMessage>, DataplaneError> {
         let deadline = Instant::now() + LOOKUP_TIMEOUT;
         let lookup = fdb::ip_neighbour_lookup(ifindex, ip);
-        self.lookup_neighbour("IP neighbour", lookup, deadline)
-            .await
+        self.lookup_neighbour("IP neighbor", lookup, deadline).await
     }
 
     async fn bridge_ifindex(&mut self, bridge: &str) -> Result<Option<u32>, DataplaneError> {
@@ -371,7 +370,7 @@ async fn read(
                 {
                     if !std::mem::replace(warned_no_ip_lookup, true) {
                         warn!(
-                            "kernel does not support single-entry IP neighbour lookups \
+                            "kernel does not support single-entry IP neighbor lookups \
                              (RTM_GETNEIGH requires Linux >= 5.0); keeping unseen held IPs"
                         );
                     }
@@ -452,7 +451,7 @@ async fn ip_device(
 }
 
 /// Held `(VNI, MAC, IP)` bindings checked off against one `AF_INET` + `AF_INET6`
-/// neighbour dump.
+/// neighbor dump.
 struct IpComparison {
     held: BTreeMap<IpId, bool>,
     /// Valid (`Live`) rows from the dump: `(VNI, IP) -> MAC`.
@@ -1621,8 +1620,8 @@ mod tests {
         assert_eq!(changes, expected);
     }
 
-    /// VLAN-aware bridges read IP neighbours from the validated VLAN upper
-    /// device and ignore neighbours on the bridge itself.
+    /// VLAN-aware bridges read IP neighbors from the validated VLAN upper
+    /// device and ignore neighbors on the bridge itself.
     #[tokio::test]
     async fn vlan_aware_ip_comparison_uses_vlan_upper_only() {
         let mut aware = cache();
