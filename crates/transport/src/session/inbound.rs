@@ -4919,9 +4919,6 @@ pub(super) enum OnRibAdmission {
     EndRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
 }
 
-/// Mark a session end the hand-off delivers as late, so the RIB does not
-/// treat it as authoritative once the session is no longer registered.
-/// Everything else is delivered as it was held.
 /// The session id an end update names, looking through the late wrapper.
 pub(crate) fn session_end_id(update: &RibUpdate) -> Option<u64> {
     match update {
@@ -4936,6 +4933,9 @@ pub(crate) fn session_end_id(update: &RibUpdate) -> Option<u64> {
     }
 }
 
+/// Mark a session end the hand-off delivers as late, so the RIB does not
+/// treat it as authoritative once the session is no longer registered.
+/// Everything else is delivered as it was held.
 pub(crate) fn late_session_end(update: RibUpdate) -> RibUpdate {
     match update {
         RibUpdate::PeerDown { .. } | RibUpdate::PeerGracefulRestart { .. } => {
