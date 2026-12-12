@@ -1001,20 +1001,20 @@ impl PeerSession {
                     let received_length =
                         u16::try_from(raw_pdu.len()).expect("validated BGP frame length fits u16");
                     let limit = self.outbound_max_message_len();
-                    let data = if raw_pdu.len() <= usize::from(limit) - 21 {
-                        raw_pdu
-                    } else {
+                    let (notification, omitted) = super::fsm::fit_notification(
+                        rustbgpd_wire::NotificationMessage::new(
+                            NotificationCode::RouteRefreshMessage,
+                            rustbgpd_wire::notification::route_refresh_subcode::INVALID_MESSAGE_LENGTH,
+                            raw_pdu,
+                        ),
+                        limit,
+                    );
+                    if omitted > 0 {
                         // RFC 8654's receive limit prevents including the whole
                         // PDU required by RFC 7313; never send a truncated PDU.
-                        warn!(peer = %self.peer_label, received_length, limit,
+                        warn!(peer = %self.peer_label, received_length, limit, omitted,
                             "ROUTE-REFRESH error PDU exceeds notification data budget; omitting data");
-                        Bytes::new()
-                    };
-                    let notification = rustbgpd_wire::NotificationMessage::new(
-                        NotificationCode::RouteRefreshMessage,
-                        rustbgpd_wire::notification::route_refresh_subcode::INVALID_MESSAGE_LENGTH,
-                        data,
-                    );
+                    }
                     self.drive_fsm_with_notification(
                         Event::DecodeError(rustbgpd_wire::DecodeError::InvalidTypeLength {
                             message_type: rustbgpd_wire::MessageType::RouteRefresh,
