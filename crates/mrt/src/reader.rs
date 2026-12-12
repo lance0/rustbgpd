@@ -541,17 +541,11 @@ impl<'a> SnapshotReader<'a> {
         let prefix = if v6 {
             let mut octets = [0_u8; 16];
             octets[..n_bytes].copy_from_slice(prefix_bytes);
-            Prefix::V6(Ipv6Prefix {
-                addr: Ipv6Addr::from(octets),
-                len: prefix_len,
-            })
+            Prefix::V6(Ipv6Prefix::new(Ipv6Addr::from(octets), prefix_len))
         } else {
             let mut octets = [0_u8; 4];
             octets[..n_bytes].copy_from_slice(prefix_bytes);
-            Prefix::V4(Ipv4Prefix {
-                addr: Ipv4Addr::from(octets),
-                len: prefix_len,
-            })
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(octets), prefix_len))
         };
         let count = cur.u16("RIB entry count")?;
         self.check_entry_budget(u64::from(count))?;
@@ -1885,5 +1879,67 @@ mod tests {
                 let _ = drain(&mut reader);
             }
         }
+    }
+
+    /// RFC 6396 §4.3.2: trailing host bits in the final prefix octet are
+    /// irrelevant and must be masked so decoded prefixes uphold `Ipv4Prefix`
+    /// and `Ipv6Prefix`'s canonical invariant.
+    #[test]
+    fn rib_reader_masks_nonzero_trailing_prefix_bits() {
+        let peer_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let peer = make_peer(peer_addr, 65001);
+        let v4_route = make_route(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 128, 0), 17)),
+            peer_addr,
+            peer_addr,
+        );
+        let v6_route = make_route(
+            Prefix::V6(Ipv6Prefix::new("2001:db8:8000::".parse().unwrap(), 33)),
+            peer_addr,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+        );
+        let mut bytes = encode_snapshot(
+            COLLECTOR,
+            std::slice::from_ref(&peer),
+            &[v4_route, v6_route],
+            &[],
+            TS,
+        )
+        .unwrap();
+
+        // Set the trailing host bits on the encoded 10.0.128.0/17 (0a 00 80 ->
+        // 0a 00 ff) and 2001:db8:8000::/33 (20 01 0d b8 80 -> 20 01 0d b8 ff).
+        let v4_needle = [17u8, 0x0a, 0x00, 0x80];
+        let v4_pos = bytes
+            .windows(v4_needle.len())
+            .position(|w| w == v4_needle)
+            .expect("encoded IPv4 /17 prefix");
+        bytes[v4_pos + 3] = 0xff;
+
+        let v6_needle = [33u8, 0x20, 0x01, 0x0d, 0xb8, 0x80];
+        let v6_pos = bytes
+            .windows(v6_needle.len())
+            .position(|w| w == v6_needle)
+            .expect("encoded IPv6 /33 prefix");
+        bytes[v6_pos + 5] = 0xff;
+
+        let mut reader = SnapshotReader::new(&bytes).unwrap();
+        let (entries, err) = drain(&mut reader);
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(entries.len(), 2);
+        let prefixes: Vec<Prefix> = entries
+            .into_iter()
+            .map(|e| match e.nlri {
+                SnapshotNlri::Unicast(p) => p,
+                other @ SnapshotNlri::Generic { .. } => panic!("expected unicast, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            prefixes,
+            vec![
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 128, 0), 17)),
+                Prefix::V6(Ipv6Prefix::new("2001:db8:8000::".parse().unwrap(), 33)),
+            ]
+        );
     }
 }
