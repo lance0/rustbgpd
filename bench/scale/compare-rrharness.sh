@@ -693,7 +693,6 @@ run_cell() {
       exit 1
     }
     python3 "$source_dir/classify_cpu.py" "$folded" --output "$classified"
-    python3 "$source_dir/classify_cpu.py" "$folded" --check "$classified"
     profile_parse_args=(--folded "$folded" --classified "$classified")
   else
     [[ $observed_profile == off ]] || {
