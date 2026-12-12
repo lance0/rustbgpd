@@ -199,6 +199,7 @@ fn events(stage: &str) -> usize {
 enum Entry {
     Authoritative,
     Ordinary,
+    UnlimitedGroup,
 }
 
 // This matrix needs the initial receiver keys, but never uses a delta history
@@ -248,7 +249,11 @@ async fn route_work(
     let peers: Vec<_> = (1..=movers).map(receiver).collect();
     let source = manager.grouped_member_of(peers[0]).unwrap();
     let old_rows = manager.group_ribs[&source].table.len();
-    install_limits(&mut manager, &peers, 1);
+    if matches!(entry, Entry::UnlimitedGroup) {
+        manager.initial_member_replays.min_routes = Some(usize::from(rows));
+    } else {
+        install_limits(&mut manager, &peers, 1);
+    }
     manager.first_group_build_min_routes = 1;
     manager.paced_elapsed_for_test = Some(std::time::Duration::ZERO);
     manager.paced_recompute_for_test = Some(std::time::Duration::ZERO);
@@ -367,7 +372,7 @@ async fn route_work(
     assert_eq!(work.total, per_peer.map(|n| n * usize::from(movers)));
     assert_eq!(
         work.peak, per_peer,
-        "one limited client resync per actor poll"
+        "one table-sized client resync per actor poll"
     );
     assert_eq!(applied_commands, usize::from(movers));
     assert_eq!(work.retirement_count, usize::from(!stayer));
@@ -484,11 +489,38 @@ async fn paced_move_work_caps_two_offered_limited_clients_at_one_resync() {
     }
 }
 
+#[tokio::test]
+async fn large_grouped_walk_limits_physical_work_even_with_a_free_estimate() {
+    for restore in [false, true] {
+        for movers in [8, 32] {
+            // Offer the entire tail with zero estimated and measured cost.
+            Box::pin(route_work(
+                1536,
+                movers,
+                false,
+                restore,
+                Entry::UnlimitedGroup,
+                usize::from(movers),
+            ))
+            .await;
+        }
+    }
+}
+
 #[test]
-fn unchanged_limited_clients_before_and_after_a_move_do_not_consume_another_step() {
-    let mut fleet = Fleet::with_members(64, false, OLD, 4);
+fn unchanged_clients_before_and_after_a_capped_move_do_not_consume_another_step() {
+    for (rows, limited, applied) in [(64, true, 3), (1535, false, 4), (1536, false, 3)] {
+        check_paced_prefix(rows, limited, applied);
+    }
+}
+
+fn check_paced_prefix(rows: u16, limited: bool, applied: usize) {
+    let mut fleet = Fleet::with_members(rows, false, OLD, 4);
     let peers = [1, 2, 3, 4].map(receiver);
-    install_limits(&mut fleet.manager, &peers, 1);
+    fleet.manager.initial_member_replays.min_routes = Some(1536);
+    if limited {
+        install_limits(&mut fleet.manager, &peers, 1);
+    }
     fleet.manager.paced_elapsed_for_test = Some(std::time::Duration::ZERO);
     fleet.manager.paced_recompute_for_test = Some(std::time::Duration::ZERO);
     let mut offered = replacements(&peers, &policy(NEW));
@@ -505,10 +537,13 @@ fn unchanged_limited_clients_before_and_after_a_move_do_not_consume_another_step
             )
             .unwrap()
     });
-    assert_eq!(outcome.applied, 3);
-    assert_eq!(outcome.pending, peers[3..]);
+    assert_eq!(outcome.applied, applied);
+    assert_eq!(outcome.pending, peers[applied..]);
     assert_eq!(outcome.skipped, []);
-    assert_eq!(work.total("resync winner rows"), 64);
+    assert_eq!(
+        work.total("resync winner rows"),
+        usize::from(rows) * (applied - 2)
+    );
 }
 
 fn one_paced(manager: &mut RibManager, peer: PeerId, target: &PolicyChain, restore: bool) {
