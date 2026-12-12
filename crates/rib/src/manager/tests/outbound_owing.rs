@@ -1276,6 +1276,109 @@ fn flowspec_credit_follows_each_envelope_through_consumption_and_cancellation() 
     }
 }
 
+/// Announce `rule` from the source and read the source's own reflected copy.
+fn receive_credit_rule(
+    manager: &mut RibManager,
+    source: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    index: u8,
+) {
+    receive_discard_rule(manager, &credit_rule(Safi::FlowSpec, index, 32), false);
+    send_all(source);
+}
+
+/// A dirty receiver takes the preflight and the commit check instead of the
+/// owed-key gate. Red when both compare rows with the limit: the rules keep
+/// queueing past the weighted credit.
+#[test]
+fn a_dirty_receiver_stays_at_its_weighted_flowspec_credit() {
+    let family = (Afi::Ipv4, Safi::FlowSpec);
+    let mut manager = manager(12);
+    let mut source = up(&mut manager, peer_v4(SOURCE), vec![family]);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 12, 4));
+    let mut rx = up(&mut manager, peer, vec![family]);
+    send_all(&mut rx);
+    for index in 0..2 {
+        receive_credit_rule(&mut manager, &mut source, index);
+    }
+    manager.dirty_peers.insert(peer);
+    for index in 2..6 {
+        receive_credit_rule(&mut manager, &mut source, index);
+    }
+    assert_eq!(manager.outbound_credit_handle(peer).units(), 12);
+}
+
+/// Two receivers owe the family and only one gets credit back. Red when the
+/// drain step compares rows with the limit: the stopped receiver is sent the
+/// whole family, uncharged, past its spent credit. Red when the tick check
+/// does: every tick takes the executor handoff for nothing.
+#[test]
+fn a_tick_for_one_receiver_sends_nothing_to_another_with_spent_weight() {
+    let family = (Afi::Ipv4, Safi::FlowSpec);
+    let mut manager = manager(12);
+    let mut source = up(&mut manager, peer_v4(SOURCE), vec![family]);
+    let [stopped, reading] = [5, 6].map(|host| peer_v4(Ipv4Addr::new(10, 0, 12, host)));
+    let mut stopped_rx = up(&mut manager, stopped, vec![family]);
+    let mut reading_rx = up(&mut manager, reading, vec![family]);
+    send_all(&mut stopped_rx);
+    send_all(&mut reading_rx);
+    for index in 0..3 {
+        receive_credit_rule(&mut manager, &mut source, index);
+    }
+    let queued = held(&mut stopped_rx);
+    assert!(manager.owes(stopped, family) && manager.owes(reading, family));
+    assert!(!manager.owing_tick_due(), "no receiver has credit");
+    manager.sample_outbound_credit_gauges();
+    let gauge = |name| gauge_metric_value(&manager.metrics, name, &[]);
+    assert!((gauge("bgp_rib_outbound_credit_rows") - 4.0).abs() < f64::EPSILON);
+    assert!((gauge("bgp_rib_outbound_credit_units") - 24.0).abs() < f64::EPSILON);
+
+    assert_eq!(send_all(&mut reading_rx).len(), 2);
+    assert!(manager.owing_tick_due());
+    manager.resync_dirty_peers_bounded();
+    assert_eq!(send_all(&mut reading_rx).len(), 1);
+    assert!(stopped_rx.is_empty(), "spent credit holds the owed family");
+    drop(queued);
+    manager.resync_dirty_peers_bounded();
+    assert_eq!(send_all(&mut stopped_rx).len(), 1);
+}
+
+/// The weight's edges: 128 heap bytes cost one unit, the next component or
+/// term more, and bitmask terms count too.
+#[test]
+fn flowspec_credit_prices_the_threshold_and_bitmask_terms() {
+    use rustbgpd_wire::{BitmaskMatch, FlowSpecComponent};
+
+    let credit = Arc::new(crate::outbound_credit::OutboundCredit::default());
+    let cost = |rule: &FlowSpecRoute| {
+        let update = OutboundRouteUpdate {
+            flowspec_announce: vec![rule.clone()],
+            ..OutboundRouteUpdate::default()
+        };
+        let charge = crate::OutboundCharge::for_update(&credit, 1, &update);
+        let units = credit.units();
+        drop(charge);
+        assert_eq!(credit.units(), 0);
+        units
+    };
+    // Two components of 32 bytes; numeric terms of 16 bytes.
+    assert_eq!(cost(&credit_rule(Safi::FlowSpec, 1, 4)), 1);
+    assert_eq!(cost(&credit_rule(Safi::FlowSpec, 1, 5)), 2);
+    let mut flags = credit_rule(Safi::FlowSpec, 1, 0);
+    flags.rule.components.push(FlowSpecComponent::TcpFlags(
+        (0..100)
+            .map(|value| BitmaskMatch {
+                end_of_list: value == 99,
+                and_bit: false,
+                not_bit: false,
+                match_bit: false,
+                value,
+            })
+            .collect(),
+    ));
+    // 80 + 64 + 600 bytes.
+    assert_eq!(cost(&flags), 6);
+}
+
 #[test]
 fn vpn_flowspec_refresh_absorbs_only_its_own_owed_withdrawals() {
     const GLOBAL: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
