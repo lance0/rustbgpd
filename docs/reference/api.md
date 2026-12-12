@@ -1230,7 +1230,7 @@ added at runtime.
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer |
 | `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR) |
-| `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families |
+| `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families. A peer that cannot refresh (not Established, Route Refresh not negotiated, or a family the request names was not negotiated) or a session that exited or closed its writer before anything was sent returns `FAILED_PRECONDITION`; a request that timed out or lost its reply returns `DEADLINE_EXCEEDED` (the refresh may or may not have been sent, and repeating it is safe); an unknown peer is `NOT_FOUND`; a bad family name is `INVALID_ARGUMENT`; other failures stay `INTERNAL`. With several families, a later refusal after an earlier family was accepted is `INTERNAL`, because delivery cannot be excluded. |
 | `RefreshOutbound` | Re-emit one peer's current exportable outbound inventory across all negotiated families, without resetting the session |
 | `ReplayOutbound` | Schedule one Established peer's negotiated IPv4/IPv6 unicast replay with terminal UPDATE EoRs; outside the v1 contract |
 | `ResetNeighbor` | Administratively reset one enabled peer's session (Cease/Administrative Reset with an optional shutdown communication) |
@@ -5307,8 +5307,10 @@ pending-delete count, and whether periodic drift recovery latched off
 after a permanent dump failure. `orphan_nexthops_count` and
 `pending_delete_count` cover L2 FDB-NHG nexthops;
 `l3_orphan_nexthops_count` and `l3_pending_delete_count` report the same
-state for L3 (all-active Type 5) FDB nexthops, which share the retry
-queue.
+state for L3 (all-active Type 5) FDB nexthops, which share the cleanup
+queue (newly retired IDs awaiting a reference check, IDs held by a live
+kernel FDB or group reference and checked again every 60 seconds, and
+transient kernel delete retries).
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

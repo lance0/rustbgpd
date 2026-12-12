@@ -574,6 +574,9 @@ pub struct FdbNhgDriftCounters {
     /// Adopted single-dst FDB rows reaped after the deferral because
     /// no EVPN route re-claimed them (ADR-0079).
     pub single_dst_reaped: u64,
+    /// Nexthop reference checks that failed or timed out; cleanup was
+    /// put off until a complete check succeeds.
+    pub census_deferred: u64,
 }
 
 /// Per-report deltas for the ADR-0079 EVPN L3 crash-restart adoption
@@ -661,13 +664,24 @@ pub struct FdbNexthopDataplaneStatus {
     /// with a live owned group. These are retained or cleaned by the
     /// reconciler depending on current kernel FDB references.
     pub orphan_nexthops_count: u32,
-    /// Count of L2 FDB-NHG tagged nexthop IDs queued for retry because
-    /// a kernel delete failed during GC / teardown.
+    /// Count of L2 FDB-NHG tagged nexthop IDs queued for cleanup (held by
+    /// a kernel reference, awaiting retry after a failed delete, or newly
+    /// retired).
     pub pending_delete_count: u32,
+    /// Subset of `pending_delete_count` confirmed held by a live kernel
+    /// reference and checked again every 60 seconds.
+    pub pending_delete_held_count: u32,
+    /// Subset of `pending_delete_count` whose kernel delete failed
+    /// transiently and retries on each reconcile pass.
+    pub pending_delete_failed_count: u32,
     /// L3 (all-active Type 5) counterpart of `orphan_nexthops_count`.
     pub l3_orphan_nexthops_count: u32,
     /// L3 (all-active Type 5) counterpart of `pending_delete_count`.
     pub l3_pending_delete_count: u32,
+    /// L3 counterpart of `pending_delete_held_count`.
+    pub l3_pending_delete_held_count: u32,
+    /// L3 counterpart of `pending_delete_failed_count`.
+    pub l3_pending_delete_failed_count: u32,
     /// `true` when steady-state `RTM_GETNEXTHOP` drift recovery was
     /// disabled for this daemon instance after a permanent dump
     /// failure. Normal FDB-NHG apply paths can still work.

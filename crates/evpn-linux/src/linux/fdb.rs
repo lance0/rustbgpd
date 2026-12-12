@@ -76,7 +76,7 @@ const NUD_PERMANENT: u16 = 0x80;
 /// iproute2's `bridge fdb add ... extern_learn` sends on the wire).
 /// Centralized here so both [`apply_op`] and the dump-side decoder
 /// use the same constant.
-const NUD_NOARP_PERMANENT: u16 = NUD_NOARP | NUD_PERMANENT;
+pub(super) const NUD_NOARP_PERMANENT: u16 = NUD_NOARP | NUD_PERMANENT;
 
 /// Dump every bridge FDB entry in the kernel and key them by
 /// `(EvpnInstanceId, Option<VLAN>, MacAddress)`.
@@ -957,6 +957,16 @@ fn infer_svd_bridge_vlan(cache: &LinkCache, ifindex: u32, vni: u32) -> Option<u1
     found
 }
 
+/// True when an `ndm_state` value carries the `NUD_PERMANENT` (`0x80`) bit,
+/// including combined bitmasks such as `NUD_NOARP | NUD_PERMANENT` (`0xc0`).
+pub(super) fn is_nud_permanent(state: NeighbourState) -> bool {
+    match state {
+        NeighbourState::Permanent => true,
+        NeighbourState::Other(bits) => bits & NUD_PERMANENT != 0,
+        _ => false,
+    }
+}
+
 /// Decode an `ndm_state` value into the flag fields we care about.
 ///
 /// The crate's [`NeighbourState`] enum has separate `Noarp` and
@@ -968,16 +978,13 @@ fn infer_svd_bridge_vlan(cache: &LinkCache, ifindex: u32, vni: u32) -> Option<u1
 /// "permanent `extern_learn`" entry surfaces with both
 /// [`KernelFdbFlags::permanent`] and [`KernelFdbFlags::noarp`] set.
 fn decode_state(state: NeighbourState, flags: &mut KernelFdbFlags) {
+    if is_nud_permanent(state) {
+        flags.permanent = true;
+    }
     match state {
-        NeighbourState::Permanent => flags.permanent = true,
         NeighbourState::Noarp => flags.noarp = true,
-        NeighbourState::Other(bits) => {
-            if bits & NUD_PERMANENT != 0 {
-                flags.permanent = true;
-            }
-            if bits & NUD_NOARP != 0 {
-                flags.noarp = true;
-            }
+        NeighbourState::Other(bits) if bits & NUD_NOARP != 0 => {
+            flags.noarp = true;
         }
         _ => {}
     }

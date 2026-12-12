@@ -61,6 +61,8 @@ EVPN_METRICS: dict[str, tuple[str, tuple[str, ...]]] = {
     "evpn_fdb_nhg_drift_groups_replaced_total": ("counter", ()),
     "evpn_fdb_nhg_orphans_cleaned_total": ("counter", ()),
     "evpn_fdb_nhg_drift_disabled_total": ("counter", ()),
+    "evpn_fdb_nhg_census_deferred_total": ("counter", ()),
+    "evpn_fdb_nhg_pending_deletes": ("gauge", ("layer", "reason")),
     "evpn_fdb_single_dst_adopted_total": ("counter", ()),
     "evpn_fdb_single_dst_reaped_total": ("counter", ()),
     "evpn_l3_route_adopted_total": ("counter", ()),
@@ -129,6 +131,10 @@ EVPN_REQUIRED_PANELS = {
         "evpn_fdb_nhg_drift_groups_replaced_total",
         "evpn_fdb_nhg_orphans_cleaned_total",
         "evpn_fdb_nhg_drift_disabled_total",
+        "evpn_fdb_nhg_census_deferred_total",
+    },
+    "FDB-NHG pending deletes": {
+        "evpn_fdb_nhg_pending_deletes",
     },
     "Startup adoption and deferred reap": {
         "evpn_fdb_single_dst_adopted_total",
@@ -251,6 +257,14 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
     ("FDB-NHG repair and cleanup", "D"): (
         'sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~"$instance"}[$__rate_interval]))',
         "{{instance}} drift disabled/s",
+    ),
+    ("FDB-NHG repair and cleanup", "E"): (
+        'sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~"$instance"}[$__rate_interval]))',
+        "{{instance}} reference checks deferred/s",
+    ),
+    ("FDB-NHG pending deletes", "A"): (
+        'sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~"$instance"})',
+        "{{instance}} {{layer}} {{reason}} pending deletes",
     ),
     ("Startup adoption and deferred reap", "A"): (
         'sum by (instance) (rate(evpn_fdb_single_dst_adopted_total{instance=~"$instance"}[$__rate_interval]))',

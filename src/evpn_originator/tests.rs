@@ -8337,3 +8337,57 @@ async fn type2_import_eligibility_gates_contenders_and_duplicate_accounting() {
         }
     }
 }
+
+/// An `Aged` observation for a MAC the originator does not hold (for example,
+/// a `NUD_PERMANENT` bridge-port entry classified as `Aged` on `NEWNEIGH`)
+/// must emit no RIB writes, leave counts at zero, and record no errors.
+#[tokio::test]
+async fn aged_observation_for_unheld_mac_is_harmless_noop() {
+    let mut h = duplicate_ip_harness(true);
+
+    h.observe(LocalMacObservation::Aged {
+        vni: vni(100),
+        mac: mac(0x55),
+    })
+    .await;
+
+    assert!(
+        h.take_log().await.is_empty(),
+        "Aged for an unheld MAC must not emit any RIB command"
+    );
+    assert_eq!(h.counts.count(vni(100)), 0);
+    assert!(
+        h.state
+            .local_macs
+            .get(&vni(100))
+            .is_none_or(BTreeMap::is_empty)
+    );
+    assert_duplicate_ip_metrics(&h.metrics, 0, 0);
+    assert!(
+        !gather_metrics_text(&h.metrics).contains("evpn_local_origination_errors_total{"),
+        "Aged for an unheld MAC must not record origination errors"
+    );
+
+    // Repeating Aged after a real learn -> withdraw cycle also stays a no-op.
+    h.observe(learned_aa()).await;
+    let _ = h.take_log().await;
+    h.observe(LocalMacObservation::Aged {
+        vni: vni(100),
+        mac: mac(0xAA),
+    })
+    .await;
+    let first_withdraw = h.take_log().await;
+    assert_eq!(first_withdraw.len(), 1);
+    assert_eq!(h.counts.count(vni(100)), 0);
+
+    h.observe(LocalMacObservation::Aged {
+        vni: vni(100),
+        mac: mac(0xAA),
+    })
+    .await;
+    assert!(
+        h.take_log().await.is_empty(),
+        "duplicate Aged after withdrawal must emit no second RIB withdraw"
+    );
+    assert_eq!(h.counts.count(vni(100)), 0);
+}

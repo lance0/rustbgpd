@@ -641,6 +641,7 @@ pub(crate) fn peer_lifecycle_error_status(error: PeerLifecycleError) -> Status {
         PeerLifecycleError::Invalid(message) => Status::invalid_argument(message),
         PeerLifecycleError::RestartRequired(message)
         | PeerLifecycleError::Precondition(message) => Status::failed_precondition(message),
+        PeerLifecycleError::DeadlineExceeded(message) => Status::deadline_exceeded(message),
         error @ PeerLifecycleError::InterfaceOnlyExists(_) => {
             Status::already_exists(error.to_string())
         }
@@ -3908,6 +3909,10 @@ mod tests {
             (
                 PeerLifecycleError::Internal("session failed".to_string()),
                 tonic::Code::Internal,
+            ),
+            (
+                PeerLifecycleError::DeadlineExceeded("reply lost".to_string()),
+                tonic::Code::DeadlineExceeded,
             ),
         ];
 
