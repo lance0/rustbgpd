@@ -176,6 +176,11 @@ impl GroupRibOut {
             *budget -= 1;
             if let Some((source, prefix)) = self.table.retire_first_group_slot() {
                 self.dec_source(source, &prefix);
+                // Unlike a policy-free founder, an unclaimed reload
+                // destination can retain the original control attributes.
+                if !self.source_control_passthrough {
+                    self.source_attrs.remove(&(prefix, 0));
+                }
                 self.apply_lane(prefix, None);
                 self.set_rs_targets((prefix, 0), None);
                 pending.displaced = self.rs_fallback.remove(&prefix);
