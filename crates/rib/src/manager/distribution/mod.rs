@@ -8910,7 +8910,8 @@ impl RibManager {
         // handed back (a changed residual in either authoritative batch, or
         // one past the paced budget) is restored to its installed chain.
         let mut deferred: HashSet<PeerId> = HashSet::new();
-        let mut moved_limited = false;
+        let large_table = self.loc_rib.len() >= self.initial_member_replay_min_routes();
+        let mut moved_capped = false;
         let (mut applied, mut recompute_max, mut over_budget) =
             (0_usize, std::time::Duration::ZERO, false);
         let mut estimate = if let ResidualMode::Paced { cost, .. } = mode {
@@ -8947,10 +8948,13 @@ impl RibManager {
                     // the applied prefix; one behind the prefix's end is
                     // still handed back, in caller order.
                     if !unchanged && !over_budget {
-                        let limited = self.outbound_prefix_limits.contains_key(&peer);
-                        over_budget = (limited && moved_limited)
+                        // A full writer can make the previous pass look free.
+                        // Bound whole-table retries independently of that estimate.
+                        let capped = self.outbound_prefix_limits.contains_key(&peer)
+                            || (large_table && self.grouped_unicast_only(peer));
+                        over_budget = (capped && moved_capped)
                             || !paced_admits_next(elapsed, applied, estimate);
-                        moved_limited |= limited && !over_budget;
+                        moved_capped |= capped && !over_budget;
                     }
                     over_budget
                 }
@@ -9110,6 +9114,18 @@ impl RibManager {
             recompute_max,
             pass_max,
         })
+    }
+
+    // A unicast group can also carry clients with private EVPN work.
+    fn grouped_unicast_only(&self, peer: PeerId) -> bool {
+        self.grouped_member_of(peer).is_some()
+            && self
+                .peer_sendable_families
+                .get(&peer)
+                .is_some_and(|families| {
+                    !families.is_empty()
+                        && families.iter().all(|f| f.1 == rustbgpd_wire::Safi::Unicast)
+                })
     }
 
     /// Retire only refusals covered by this member's reserved announcements.
