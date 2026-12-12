@@ -2316,6 +2316,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 | `clean_transition` | A fenced policy cohort handed back for authoritative application |
+| `vrp_validation` | New routes extended a changed VRP's range beyond the original table size (`lag`). Validation finishes that range in fixed pages of the original route slots. |
 | `authoritative_cohort` | An export-policy change or rollback could not move a cohort together, or had to retry an individual member separately |
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
@@ -3808,6 +3809,13 @@ failed lifecycle record for triage. The counter intentionally omits
 details stay in the structured daemon log and RPC status.
 
 ### RPKI / ASPA validation
+
+The VRP counts reflect the new snapshot as soon as the RIB installs it.
+Existing routes are checked in batches. During convergence, two prefixes can
+show results from different snapshots. Before selecting a route for a prefix,
+the RIB checks all its paths against the new snapshot, including retained
+paths. The `validation` turn covers installation and the first batch; later
+batches run between messages.
 
 | Metric | What it tells you |
 |--------|-------------------|

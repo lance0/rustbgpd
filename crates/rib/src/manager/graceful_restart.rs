@@ -5,14 +5,12 @@ use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustbgpd_rpki::VrpTable;
 use rustbgpd_wire::{Afi, Safi};
 use tracing::info;
 
 use super::RibManager;
 use super::helpers::{
     AspaInvalidHopSummary, LlgrPeerConfig, gauge_val, validate_route_aspa_detailed,
-    validate_route_rpki,
 };
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::route::BgpLsFamily;
@@ -813,102 +811,6 @@ impl RibManager {
                 peer,
             );
         }
-    }
-
-    /// Returns the work done: route revalidations and routes whose state
-    /// changed.
-    pub(super) fn handle_rpki_cache_update(
-        &mut self,
-        table: Arc<VrpTable>,
-        delta: Option<Vec<rustbgpd_rpki::VrpEntry>>,
-    ) -> (u64, u64) {
-        let started = std::time::Instant::now();
-        // The delta arm assumes every stored `validation_state` reflects the
-        // previously distributed snapshot. Before the first table there is
-        // no such baseline, so the first update always rescans fully.
-        let delta = if self.vrp_table.is_some() {
-            delta
-        } else {
-            None
-        };
-        let mode = if delta.is_some() { "delta" } else { "full" };
-        self.vrp_table = Some(table);
-        let Some(table) = self.vrp_table.as_ref().map(Arc::clone) else {
-            return (0, 0);
-        };
-        let vrps = table.len();
-        self.metrics
-            .set_rpki_vrp_count("ipv4", gauge_val(table.v4_count()));
-        self.metrics
-            .set_rpki_vrp_count("ipv6", gauge_val(table.v6_count()));
-
-        let mut affected = HashSet::new();
-        let mut routes_revalidated = 0_u64;
-        let mut changed_routes = 0_u64;
-        // Dispatch advanced the table version for this update: a source
-        // whose stored verdicts change takes it as its write stamp.
-        let now = self.route_page_table_version;
-        if let Some(delta) = delta {
-            // A route's RFC 6811 outcome depends only on the VRPs covering
-            // its prefix, and coverage is by VRP prefix length (max_len only
-            // gates the Valid decision). Every entry that differs between
-            // the previous and this snapshot is in `delta`, so the union of
-            // the delta entries' covered sets is a superset of every route
-            // whose outcome can change — including Valid→NotFound/Invalid
-            // flips from withdrawals and overlap where a surviving VRP still
-            // covers. Revalidating covered routes against the FULL new table
-            // keeps outcomes identical to a full rescan; only the set of
-            // routes revisited shrinks. Overlapping delta entries may visit
-            // a route twice; revalidation is idempotent.
-            for rib in self.ribs.values_mut() {
-                let changed_before = changed_routes;
-                for entry in &delta {
-                    let Some(covering) = super::helpers::vrp_covering_prefix(entry) else {
-                        continue;
-                    };
-                    routes_revalidated += rib.revalidate_rpki_covered(
-                        &covering,
-                        |route| validate_route_rpki(route, &table, self.local_as),
-                        |prefix| {
-                            changed_routes += 1;
-                            affected.insert(prefix);
-                        },
-                    );
-                }
-                if changed_routes > changed_before {
-                    rib.last_unicast_write = now;
-                }
-            }
-        } else {
-            for rib in self.ribs.values_mut() {
-                let changed_before = changed_routes;
-                routes_revalidated += rib.revalidate_rpki_all(
-                    |route| validate_route_rpki(route, &table, self.local_as),
-                    |prefix| {
-                        changed_routes += 1;
-                        affected.insert(prefix);
-                    },
-                );
-                if changed_routes > changed_before {
-                    rib.last_unicast_write = now;
-                }
-            }
-        }
-
-        if !affected.is_empty() {
-            let changed = self.recompute_best(&affected);
-            self.distribute_changes(&changed, &affected);
-        }
-        info!(
-            vrps,
-            mode,
-            routes_revalidated,
-            changed_routes,
-            affected_prefixes = affected.len(),
-            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "RPKI cache update re-validation complete"
-        );
-        (routes_revalidated, changed_routes)
     }
 
     pub(super) fn handle_aspa_cache_update(

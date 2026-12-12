@@ -388,6 +388,10 @@ impl RibManager {
                 })
     }
 
+    pub(in crate::manager) fn release_owns_selection(&self) -> bool {
+        !self.unicast_release.jobs.is_empty()
+    }
+
     pub(in crate::manager) fn unicast_release_runnable(&self) -> bool {
         !self.unicast_release.jobs.is_empty()
             || self.unicast_release.retiring_peers
@@ -424,7 +428,7 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        if self.small_unicast_release() {
+        if self.vrp_walk.is_none() && self.small_unicast_release() {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
@@ -548,7 +552,8 @@ impl RibManager {
             );
         }
         gate.finishing = terminal.is_some();
-        gate.selection_staged = true;
+        // Keep recording deferred changes until the older VRP walk finishes.
+        gate.selection_staged = already_staged || self.vrp_walk.is_none();
         if let Some(pos) = self
             .unicast_release
             .jobs
@@ -610,6 +615,20 @@ impl RibManager {
         tracing::info!(?afi, safi = ?Safi::Unicast, reason, "RFC 4724 route-selection deferral released");
     }
 
+    fn enroll_release_batch(&mut self, family: (Afi, Safi), after: &mut Option<PeerId>) -> bool {
+        if after.is_none()
+            && let Some(selection) = &mut self.selection_deferral
+        {
+            selection.stage_for_release(family);
+        }
+        let peers = self.release_peer_batch(*after, PEERS_PER_STEP);
+        for &peer in &peers {
+            self.enroll_release_peer(peer, family);
+        }
+        *after = peers.last().copied();
+        peers.len() < PEERS_PER_STEP
+    }
+
     fn enroll_release_peer(&mut self, peer: PeerId, family: (Afi, Safi)) {
         if !self
             .peer_sendable_families
@@ -661,12 +680,7 @@ impl RibManager {
         };
         let family = (job.afi, Safi::Unicast);
         if let Phase::Enroll(after) = &mut job.phase {
-            let peers = self.release_peer_batch(*after, PEERS_PER_STEP);
-            for &peer in &peers {
-                self.enroll_release_peer(peer, family);
-            }
-            if peers.len() == PEERS_PER_STEP {
-                *after = peers.last().copied();
+            if !self.enroll_release_batch(family, after) {
                 self.unicast_release.jobs.push_back(job);
                 return;
             }

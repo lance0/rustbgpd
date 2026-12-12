@@ -3,6 +3,8 @@ use crate::PeerId;
 use crate::manager::helpers::AspaInvalidHopSummary;
 use crate::test_support::peer_v4;
 
+mod paged;
+
 /// Red proof: retention, eviction/admission accounting, or counts/order break exact output.
 #[test]
 fn aspa_invalid_hop_summary_keeps_smallest_pairs_and_exact_suppression() {
@@ -1384,6 +1386,7 @@ fn insert_routes(manager: &mut RibManager, peer: Ipv4Addr, routes: Vec<Route>) {
     let peer = peer_v4(peer);
     let mut rib = crate::adj_rib_in::AdjRibIn::new(peer);
     for route in routes {
+        manager.register_unicast_announcer(peer, route.prefix);
         rib.insert(route);
     }
     manager.ribs.insert(peer, rib);

@@ -957,6 +957,85 @@ fn source_end_of_rib() -> RibUpdate {
     }
 }
 
+#[test]
+fn vrp_walk_keeps_even_a_small_release_behind_the_new_verdict() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let mut manager = gated_source(mpsc::channel(1).1);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let key = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24);
+    let row = make_route_with_as_path(key, SOURCE, vec![65001]);
+    manager.handle_update(update(vec![row], vec![]));
+    drain_route_chunks(&mut manager);
+    manager.handle_rpki_cache_update(Arc::new(VrpTable::new(vec![])), None);
+    let vrp = VrpEntry {
+        prefix: key.addr.into(),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    };
+    let mut delta = vec![
+        VrpEntry {
+            prefix: Ipv4Addr::LOCALHOST.into(),
+            ..vrp.clone()
+        };
+        crate::loc_rib::REGISTRATION_PAGE_SIZE
+    ];
+    delta.push(vrp.clone());
+    manager.start_vrp_walk(Arc::new(VrpTable::new(vec![vrp])), Some(delta), None);
+    manager.handle_update(source_end_of_rib());
+    assert!(manager.selection_deferred(FAMILY));
+    assert!(outbound.try_recv().is_err());
+    while manager.advance_vrp_walk() {}
+    assert!(manager.loc_rib.is_empty());
+    drain_unicast_release(&mut manager);
+    drain_resync_ticks(&mut manager);
+    let first = outbound.try_recv().unwrap();
+    assert_eq!(first.announce[0].validation_state, RpkiValidation::Valid);
+    assert_eq!(
+        manager
+            .loc_rib
+            .get(&Prefix::V4(key))
+            .unwrap()
+            .validation_state,
+        RpkiValidation::Valid
+    );
+}
+
+#[test]
+fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
+    let (tx, rx) = mpsc::channel(4);
+    let mut manager = gated_source(rx);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let expected = start_release(&mut manager);
+    tx.try_send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: None,
+    })
+    .unwrap();
+    let mut delivery = false;
+    let mut rows = BTreeSet::new();
+    let mut marker = false;
+    while manager.release_owns_selection() {
+        delivery |= manager.release_delivery_pending();
+        assert!(manager.try_recv_primary().is_none());
+        manager.advance_unicast_release();
+        if !manager.release_delivery_pending() {
+            manager.resync_dirty_peers_bounded();
+        }
+        while let Ok(u) = outbound.try_recv() {
+            apply(&mut rows, &u);
+            marker |= u.end_of_rib.contains(&FAMILY);
+        }
+    }
+    assert!(delivery);
+    assert_eq!(rows, expected);
+    assert!(marker);
+    let cache = manager.try_recv_primary().unwrap();
+    manager.handle_update(cache);
+    assert!(manager.vrp_table.is_some());
+}
+
 fn drive_release(manager: &mut RibManager) -> ReleaseWork {
     let handoffs = EXECUTOR_HANDOFFS.with(|handoffs| handoffs.get().0);
     let start = Instant::now();

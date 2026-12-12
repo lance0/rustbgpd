@@ -1454,6 +1454,24 @@ impl AdjRibIn {
     pub fn revalidate_rpki_covered(
         &mut self,
         covering: &Prefix,
+        validate: impl FnMut(&Route) -> RpkiValidation,
+        on_changed: impl FnMut(Prefix),
+    ) -> u64 {
+        self.revalidate_rpki_range(covering, false, validate, on_changed)
+    }
+
+    pub(crate) fn unicast_slot_count(&self) -> usize {
+        self.routes.slot_count()
+    }
+
+    pub(crate) fn unicast_slot_prefix(&self, slot: usize) -> Option<Prefix> {
+        self.routes.get(u32::try_from(slot).ok()?).map(|r| r.prefix)
+    }
+
+    pub(crate) fn revalidate_rpki_range(
+        &mut self,
+        covering: &Prefix,
+        exact: bool,
         mut validate: impl FnMut(&Route) -> RpkiValidation,
         mut on_changed: impl FnMut(Prefix),
     ) -> u64 {
@@ -1465,7 +1483,7 @@ impl AdjRibIn {
             ..
         } = self;
         let mut visited = 0_u64;
-        for (_, ids) in prefix_index.children(covering) {
+        let mut visit = |ids: &PathIndex<u32>| {
             for (_, handle) in ids.iter() {
                 let Some(route) = routes.get_mut(handle) else {
                     continue;
@@ -1484,6 +1502,15 @@ impl AdjRibIn {
                 counts.increment(new_state);
                 route.validation_state = new_state;
                 on_changed(route.prefix);
+            }
+        };
+        if exact {
+            if let Some(ids) = prefix_index.get(covering) {
+                visit(ids);
+            }
+        } else {
+            for (_, ids) in prefix_index.children(covering) {
+                visit(ids);
             }
         }
         visited

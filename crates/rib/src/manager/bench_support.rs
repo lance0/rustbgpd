@@ -2794,7 +2794,7 @@ impl RibManager {
     /// its query seams or Tokio yields.
     pub fn bench_drain_primary_updates(&mut self) {
         loop {
-            if self.process_next_route_chunk() {
+            if self.process_next_route_chunk() || self.advance_vrp_walk() {
                 continue;
             }
             let Some(update) = self.try_recv_primary() else {

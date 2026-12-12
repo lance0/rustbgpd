@@ -114,7 +114,7 @@ impl DependencyScan {
     }
 }
 
-fn prefix_covers(cover: Prefix, prefix: Prefix) -> bool {
+pub(super) fn prefix_covers(cover: Prefix, prefix: Prefix) -> bool {
     match (cover, prefix) {
         (Prefix::V4(cover), Prefix::V4(prefix)) => {
             prefix.len >= cover.len && Ipv4Prefix::new(prefix.addr, cover.len) == cover

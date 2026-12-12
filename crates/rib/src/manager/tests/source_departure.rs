@@ -728,6 +728,56 @@ async fn grouped_departure_chunks_an_uneven_member_tail_and_keeps_private_walks_
     assert!(mixed.inspected <= 16 * 8 && mixed.emitted <= 16 * 8);
 }
 
+#[tokio::test]
+async fn vrp_page_waits_for_departure_delivery() {
+    let mut manager = RibManager::new(
+        mpsc::channel(1).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    );
+    for source in [SOURCE, OTHER] {
+        register_test_peer(&mut manager, peer_v4(source), 0);
+    }
+    let _exports = register_source_only(&mut manager);
+    let mut receivers: Vec<_> = (0..8)
+        .map(|i| join(&mut manager, i, Shape::Grouped))
+        .collect();
+    seed(&mut manager, Shape::Grouped, ROWS);
+    manager.handle_update(announce(OTHER, probe_prefix()));
+    drain_route_chunks(&mut manager);
+    for rx in &mut receivers {
+        while rx.try_recv().is_ok() {}
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    manager.start_vrp_walk(
+        Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        None,
+        Some(gate.clone().try_acquire_owned().unwrap()),
+    );
+    manager.handle_update(down(SOURCE));
+    assert!(manager.source_departure.is_some());
+    SAW_DEPARTURE.set(false);
+    manager.actor_turn_check = Some(|m| {
+        if m.source_departure.is_some() {
+            SAW_DEPARTURE.set(true);
+            assert!(
+                m.vrp_walk.is_some(),
+                "a validation page overtook source delivery"
+            );
+        }
+    });
+    let end = Box::pin(manager.run_actor()).await;
+    assert!(SAW_DEPARTURE.get());
+    assert_eq!(gate.available_permits(), 1);
+    assert_eq!(end.loc_rib.len(), 1);
+    assert_eq!(
+        end.loc_rib.get(&Prefix::V4(probe_prefix())).unwrap().peer,
+        peer_v4(OTHER)
+    );
+}
+
 /// Drive a departure unit by unit while an admissible UPDATE stays queued,
 /// so every unit runs under FIFO pressure.
 fn pressured_departure(shape: Shape, count: u16, rows: u32) -> PollCounts {
