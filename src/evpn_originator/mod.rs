@@ -325,20 +325,21 @@ enum OriginatorCommand {
     },
 }
 
-/// Per-MAC set of outstanding `EvpnRouteKey`s — one MAC may be
-/// advertising multiple Type 2 NLRIs simultaneously (MAC-only +
-/// MAC+IP, or multiple MAC+IP for a dual-stack host).
-type MacRouteSet = BTreeMap<MacAddress, HashSet<EvpnRouteKey>>;
+/// Per-MAC set of outstanding `(LocalEvpnOrigin, EvpnRouteKey)` entries —
+/// one MAC may advertise multiple Type 2 NLRIs simultaneously (MAC-only +
+/// MAC+IP, dual-stack MAC+IP, or a brief handoff overlap between `Native`
+/// and `NativeSvi`). Keying by origin ensures one task's withdraw does not
+/// clear the count while the other still advertises the MAC.
+type MacRouteSet = BTreeMap<MacAddress, HashSet<(rustbgpd_rib::LocalEvpnOrigin, EvpnRouteKey)>>;
 
 /// Live read-side counts of locally-originated Type 2 MAC routes
 /// accepted by the RIB, keyed by VNI.
 ///
-/// Tracks **per-`EvpnRouteKey`** rather than per-MAC so a MAC with
-/// multiple live MAC+IP routes (e.g., dual-stack host with v4 and
-/// v6 bindings, or a future second IP) doesn't get prematurely
-/// removed from the count when only one of its `(MAC, IP)` keys
-/// withdraws. `count()` returns the number of MACs with at least
-/// one live key.
+/// Tracks **per-`(LocalEvpnOrigin, EvpnRouteKey)`** rather than per-MAC so
+/// a MAC with multiple live MAC+IP routes (or an overlapping handoff
+/// between the local-MAC and SVI actors) doesn't get prematurely removed
+/// from the count when one key or origin withdraws. `count()`
+/// returns the number of MACs with at least one live entry.
 #[derive(Debug, Clone, Default)]
 pub struct OriginatedLocalMacCounts {
     inner: Arc<RwLock<BTreeMap<EvpnInstanceId, MacRouteSet>>>,
@@ -355,7 +356,13 @@ impl OriginatedLocalMacCounts {
             .map_or(0, |per_mac| per_mac.len() as u64)
     }
 
-    pub(crate) fn record_inject(&self, vni: EvpnInstanceId, mac: MacAddress, key: EvpnRouteKey) {
+    pub(crate) fn record_inject(
+        &self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        origin: rustbgpd_rib::LocalEvpnOrigin,
+        key: EvpnRouteKey,
+    ) {
         self.inner
             .write()
             .expect("originated local MAC count lock poisoned")
@@ -363,10 +370,16 @@ impl OriginatedLocalMacCounts {
             .or_default()
             .entry(mac)
             .or_default()
-            .insert(key);
+            .insert((origin, key));
     }
 
-    pub(crate) fn record_withdraw(&self, vni: EvpnInstanceId, mac: MacAddress, key: EvpnRouteKey) {
+    pub(crate) fn record_withdraw(
+        &self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        origin: rustbgpd_rib::LocalEvpnOrigin,
+        key: EvpnRouteKey,
+    ) {
         let mut guard = self
             .inner
             .write()
@@ -375,7 +388,7 @@ impl OriginatedLocalMacCounts {
             return;
         };
         if let Some(keys) = per_mac.get_mut(&mac) {
-            keys.remove(&key);
+            keys.remove(&(origin, key));
             if keys.is_empty() {
                 per_mac.remove(&mac);
             }
