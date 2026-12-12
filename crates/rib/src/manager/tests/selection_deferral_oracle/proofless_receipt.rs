@@ -95,28 +95,87 @@ fn receipt_after(setup: &[Op], hold: &[Op]) -> (Option<[usize; 8]>, usize, usize
             .is_some(),
         "the successor kept the refused-proof fallback"
     );
-    let current: Vec<_> = harness
-        .wire
-        .keys()
-        .filter(|key| !harness.stale.contains(*key))
-        .collect();
-    let hosts = current
-        .iter()
-        .filter(|key| crate::adj_rib_out::is_unicast_host(&key.0))
-        .count();
+    let (rows, hosts) = harness.current_rows();
     (
         harness
             .manager
             .initial_group_admitted_counts(peer_v4(OBSERVER)),
-        current.len(),
+        rows,
         hosts,
     )
 }
 
+fn per_peer_policy(on: bool) -> Op {
+    Op::Regroup {
+        kind: RegroupKind::PeerPolicy,
+        on,
+    }
+}
+
+/// The generated case: a session that registers private inside the hold has
+/// no receipt, then joins a group whose capture is refused. The wire holds
+/// only the ended session's GR-stale aggregate, so a new local host is
+/// provably absent and must not wait for the release.
+#[test]
+fn private_successor_joining_a_group_lets_a_new_exempt_host_through_the_hold() {
+    use RefusalCause::{DaemonLimit, PeerLimit};
+    for cause in [PeerLimit, DaemonLimit] {
+        for per_client_best in [false, true] {
+            let hold = [
+                per_peer_policy(true),
+                reconnect(false),
+                Op::RefuseProof {
+                    required: false,
+                    cause,
+                },
+                per_peer_policy(false),
+                injected(0, false),
+                Op::Drain,
+            ];
+            run(
+                refusal_config(per_client_best, false),
+                &[injected(2, false)],
+                &hold,
+            )
+            .unwrap_or_else(|reason| {
+                panic!("{cause:?}, per-client-best={per_client_best}: {reason}")
+            });
+        }
+    }
+}
+
+/// The receipt taken into the group counts what the private session sent,
+/// not zero: a host sent before the join is in it, and the host sent after
+/// the join moves it. An undercount could prove a row the peer holds absent.
+#[test]
+fn private_successor_takes_its_sent_rows_into_the_group_receipt() {
+    let join = [
+        per_peer_policy(true),
+        reconnect(true),
+        injected(1, false),
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::PeerLimit,
+        },
+        per_peer_policy(false),
+        Op::Drain,
+    ];
+    let setup = [injected(2, false)];
+    assert_eq!(
+        receipt_after(&setup, &join),
+        (Some([1, 0, 0, 0, 1, 0, 1, 0]), 1, 1)
+    );
+    let added = [&join[..], &[injected(0, false), Op::Drain]].concat();
+    assert_eq!(
+        receipt_after(&setup, &added),
+        (Some([2, 0, 0, 0, 2, 0, 2, 0]), 2, 2)
+    );
+}
+
 /// Both directions of the proofless receipt on a grouped successor: a
-/// withdrawal of a counted local host, and a new local row announced on a
-/// nonzero receipt. Each must leave the receipt equal to the current
-/// session's wire or unknown.
+/// withdrawal of a counted local host, and new local rows announced on a
+/// nonzero receipt. The receipt settles each key, so it must stay equal to
+/// the current session's wire.
 #[test]
 fn proofless_sends_keep_the_successor_receipt_honest() {
     let setup = [received(1)];
@@ -131,30 +190,58 @@ fn proofless_sends_keep_the_successor_receipt_honest() {
     ];
     let withdrawn = [&start[..], &[Op::Delete { prefix: 0, path: 1 }, Op::Drain]].concat();
     let host = [&start[..], &[injected(1, false), Op::Drain]].concat();
+    let replaced = [&start[..], &[inject_path(0, 1), Op::Drain]].concat();
     let aggregate = [&start[..], &[injected(2, true), Op::Drain]].concat();
     let stale: Vec<_> = [
         ("withdrawal", withdrawn),
         ("host announcement", host),
+        ("host replacement", replaced),
         ("BLACKHOLE aggregate announcement", aggregate),
     ]
     .into_iter()
     .filter_map(|(name, hold)| {
         let (receipt, rows, hosts) = receipt_after(&setup, &hold);
-        receipt
-            .filter(|receipt| (receipt[0], receipt[6]) != (rows, hosts))
-            .map(|receipt| format!("{name}: receipt {receipt:?}, wire {rows} rows, {hosts} hosts"))
+        (receipt != Some([rows, 0, 0, 0, rows, 0, hosts, 0]))
+            .then(|| format!("{name}: receipt {receipt:?}, wire {rows} rows, {hosts} hosts"))
     })
     .collect();
     assert!(stale.is_empty(), "stale proofless receipts: {stale:?}");
 }
 
-/// Only a withdrawal the writer's local provenance proves moves the
+/// An ordinary send between the refusal and a missed one must not cost the
+/// receipt: every row on this session's wire is local, so the blackhole its
+/// full writer missed is provably absent once the writer drains.
+#[test]
+fn proofless_announcement_lets_a_missed_blackhole_through_the_hold() {
+    for (first, missed) in [
+        (injected(1, false), injected(2, true)),
+        (injected(2, true), injected(1, false)),
+    ] {
+        let hold = [
+            Op::RefuseProof {
+                required: false,
+                cause: RefusalCause::PeerLimit,
+            },
+            inject_path(0, 1),
+            reconnect(true),
+            first,
+            Op::Backpressure(true),
+            missed.clone(),
+            Op::Backpressure(false),
+            Op::Drain,
+        ];
+        run(refusal_config(false, false), &[received(3)], &hold)
+            .unwrap_or_else(|reason| panic!("missed {missed:?}: {reason}"));
+    }
+}
+
+/// Only a key the writer's receipt and local provenance settle moves the
 /// receipt. The successor carries one counted local host; the ended
 /// session's received host is GR-stale at the helper and was never on this
 /// session's receipt. No ordinary send withdraws such a key through this
 /// branch today, so the plan is pinned directly.
 #[test]
-fn proofless_withdrawal_needs_local_provenance() {
+fn proofless_receipt_needs_local_provenance() {
     let mut harness = Harness::new(refusal_config(false, false));
     let rt = Rc::clone(&harness.rt);
     let _clock = rt.enter();
@@ -192,6 +279,23 @@ fn proofless_withdrawal_needs_local_provenance() {
     assert_eq!(plan(&[stale]), None, "an unproven withdrawal");
     assert_eq!(plan(&[local, stale]), None, "one unproven key in the page");
     assert_eq!(plan(&[]), Some(receipt), "a marker moves nothing");
+
+    // A counted host without provenance could be the announced key.
+    let mut unproven = receipt;
+    for slot in [0, 4, 6] {
+        unproven[slot] += 1;
+    }
+    let Prefix::V4(target) = prefix(1) else {
+        unreachable!()
+    };
+    let announce = [make_route_with_lp(target, SOURCE, 100)];
+    let announced = |receipt| {
+        harness
+            .manager
+            .proofless_admitted_counts(observer, receipt, &announce, &[], None, true)
+    };
+    assert_eq!(announced(receipt), Some(unproven), "provably new");
+    assert_eq!(announced(unproven), None, "an unproven announcement");
 }
 
 fn drain_successor(

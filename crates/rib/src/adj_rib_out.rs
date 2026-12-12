@@ -1318,6 +1318,23 @@ impl AdjRibOut {
         afi_slot(afi).map_or(0, |slot| self.unicast_key_counts.local_hosts[slot])
     }
 
+    /// Unicast v4/v6 and VPN v4/v6 path counts, then unicast v4/v6 prefix and
+    /// host-key counts: the manager's admitted receipt for a writer whose
+    /// whole wire is this table. O(1).
+    pub(crate) fn admitted_counts(&self) -> [usize; 8] {
+        let lens = self.family_lens();
+        [
+            lens.unicast[0],
+            lens.unicast[1],
+            lens.vpn[0],
+            lens.vpn[1],
+            self.unicast_prefix_count(Afi::Ipv4),
+            self.unicast_prefix_count(Afi::Ipv6),
+            self.unicast_host_key_count(Afi::Ipv4),
+            self.unicast_host_key_count(Afi::Ipv6),
+        ]
+    }
+
     /// Return all path IDs currently advertised for a given prefix.
     #[must_use]
     pub fn path_ids_for_prefix(&self, prefix: &Prefix) -> SmallVec<[u32; 1]> {
