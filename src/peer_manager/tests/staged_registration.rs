@@ -1,14 +1,22 @@
-//! Reproduction probe: stopping a session partway through registration
-//! through the peer manager's retire path leaves its context staged in a
-//! real RIB manager.
+//! A session retired partway through registration can leave its pre-`PeerUp`
+//! context staged in a real RIB manager. The cleanup must end exactly that
+//! session's context and leave a newer session untouched.
 
 use super::collision::{mock_open, read_bgp_message};
 use super::*;
+use rustbgpd_rib::{ImportRollbackTeardown, PeerId};
 
-#[tokio::test]
-async fn a_session_stopped_mid_registration_leaves_staged_context() {
+struct Retired {
+    rib_tx: mpsc::Sender<RibUpdate>,
+    rib: tokio::task::JoinHandle<()>,
+    peer: PeerId,
+    old_session: u64,
+}
+
+/// Start a real session, fill the one-slot RIB channel so its `PeerUp` is
+/// held, retire it through the peer manager, then run a real RIB manager.
+async fn retired_mid_registration() -> Retired {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
-    // One slot, no consumer: the session fills it and holds its PeerUp.
     let (rib_tx, rib_rx) = mpsc::channel(1);
     let probe_tx = rib_tx.clone();
     let (_query_tx, query_rx) = mpsc::channel(4);
@@ -41,8 +49,8 @@ async fn a_session_stopped_mid_registration_leaves_staged_context() {
     );
     let commands = handle.commands_sender();
     insert_test_managed_peer_with_asn(&mut mgr, peer_addr, 65002, handle, false);
-    let session_id = mgr.peers[&key(peer_addr)].session_id();
-    let rib_peer = mgr.peers[&key(peer_addr)]
+    let old_session = mgr.peers[&key(peer_addr)].session_id();
+    let peer = mgr.peers[&key(peer_addr)]
         .transport_config
         .rib_peer
         .current(peer_addr);
@@ -58,8 +66,6 @@ async fn a_session_stopped_mid_registration_leaves_staged_context() {
     bytes.extend(encode_message(&Message::Keepalive).unwrap());
     stream.write_all(&bytes).await.unwrap();
 
-    // Handshake: the registration context fills the channel and the session
-    // is Established with its PeerUp still held.
     for _ in 0..10_000 {
         let state = mgr.peers[&key(peer_addr)]
             .handle()
@@ -73,39 +79,105 @@ async fn a_session_stopped_mid_registration_leaves_staged_context() {
         tokio::task::yield_now().await;
     }
     assert_eq!(probe_tx.capacity(), 0, "the RIB queue is full");
-    // Let the session finish queuing the rest of its registration so the
-    // PeerUp sits held in its backlog when it is retired.
     for _ in 0..1_000 {
         tokio::task::yield_now().await;
     }
 
-    // The peer manager's retire path stops the session with its backlog held.
     let (handle, _id, _state) = mgr.peers.remove(&key(peer_addr)).unwrap().into_parts();
     let _ = mgr
-        .quiesce_retiring_session(&key(peer_addr), session_id, handle, "probe retire", false)
+        .quiesce_retiring_session(
+            &key(peer_addr),
+            old_session,
+            handle,
+            "staged registration test",
+            false,
+        )
         .await;
 
     let rib = tokio::spawn(
         rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
     );
-    // The hand-off task delivers the session end behind the queued context.
-    // Query until the RIB has consumed both; the old head never confirms.
+    Retired {
+        rib_tx: probe_tx,
+        rib,
+        peer,
+        old_session,
+    }
+}
+
+async fn confirm(
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    session_id: u64,
+) -> ImportRollbackTeardown {
+    let (reply, response) = oneshot::channel();
+    rib_tx
+        .send(RibUpdate::ConfirmImportRollbackTeardown {
+            peer,
+            session_id,
+            reply,
+        })
+        .await
+        .unwrap();
+    response.await.unwrap()
+}
+
+/// Register `session_id` for the peer with the deny export chain.
+async fn register_newer(rib_tx: &mpsc::Sender<RibUpdate>, peer: PeerId, session_id: u64) {
+    let (outbound, _outbound_rx) = mpsc::channel(8);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    for update in [
+        RibUpdate::SetPeerExportContext {
+            peer,
+            session_id,
+            local_role: None,
+        },
+        RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_gr_families: vec![family],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        },
+        RibUpdate::PeerUp {
+            peer,
+            session_id,
+            supersedes: None,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+            outbound_tx: outbound,
+            export_policy: Some(deny_policy_chain()),
+            sendable_families: vec![family],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        },
+    ] {
+        rib_tx.send(update).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_session_stopped_mid_registration_leaves_no_staged_context() {
+    let Retired {
+        rib_tx,
+        rib,
+        peer,
+        old_session,
+    } = retired_mid_registration().await;
     let mut confirmed = None;
     for _ in 0..10_000 {
-        let (reply, response) = oneshot::channel();
-        probe_tx
-            .send(RibUpdate::ConfirmImportRollbackTeardown {
-                peer: rib_peer,
-                session_id,
-                reply,
-            })
-            .await
-            .unwrap();
-        let verdict = response.await.unwrap();
-        if matches!(
-            verdict,
-            rustbgpd_rib::ImportRollbackTeardown::Confirmed { .. }
-        ) {
+        let verdict = confirm(&rib_tx, peer, old_session).await;
+        if matches!(verdict, ImportRollbackTeardown::Confirmed { .. }) {
             confirmed = Some(verdict);
             break;
         }
@@ -113,10 +185,81 @@ async fn a_session_stopped_mid_registration_leaves_staged_context() {
     }
     assert_eq!(
         confirmed,
-        Some(rustbgpd_rib::ImportRollbackTeardown::Confirmed {
-            peer: rib_peer,
-            session_id,
+        Some(ImportRollbackTeardown::Confirmed {
+            peer,
+            session_id: old_session,
         })
     );
+    rib.abort();
+}
+
+/// A newer session's staged context survives the old session's late end and
+/// registers with its own export chain.
+#[tokio::test]
+async fn a_newer_staged_session_survives_the_old_late_end() {
+    let Retired {
+        rib_tx,
+        rib,
+        peer,
+        old_session,
+    } = retired_mid_registration().await;
+    let newer = old_session + 1;
+    rib_tx
+        .send(RibUpdate::SetPeerExportContext {
+            peer,
+            session_id: newer,
+            local_role: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        confirm(&rib_tx, peer, newer).await,
+        ImportRollbackTeardown::StagingPresent {
+            requested_session_id,
+            ..
+        } if requested_session_id == newer
+    ));
+    register_newer(&rib_tx, peer, newer).await;
+    assert!(matches!(
+        confirm(&rib_tx, peer, newer).await,
+        ImportRollbackTeardown::SessionPresent { session_id, .. } if session_id == newer
+    ));
+    assert!(matches!(
+        confirm(&rib_tx, peer, old_session).await,
+        ImportRollbackTeardown::SessionPresent { session_id, .. } if session_id == newer
+    ));
+    let (reply, installed) = oneshot::channel();
+    rib_tx
+        .send(RibUpdate::QueryInstalledExportChain { peer, reply })
+        .await
+        .unwrap();
+    assert_eq!(
+        installed.await.unwrap().unwrap().chain,
+        Some(deny_policy_chain().compiled_shared()),
+        "the newer session's own export chain"
+    );
+    rib.abort();
+}
+
+/// A registered newer session leaves the old leftover gone and keeps its own
+/// registration while the old session's late end is processed.
+#[tokio::test]
+async fn a_registered_newer_session_keeps_its_registration() {
+    let Retired {
+        rib_tx,
+        rib,
+        peer,
+        old_session,
+    } = retired_mid_registration().await;
+    let newer = old_session + 1;
+    register_newer(&rib_tx, peer, newer).await;
+    assert!(matches!(
+        confirm(&rib_tx, peer, newer).await,
+        ImportRollbackTeardown::SessionPresent { session_id, .. } if session_id == newer
+    ));
+    assert!(matches!(
+        confirm(&rib_tx, peer, old_session).await,
+        ImportRollbackTeardown::SessionPresent { session_id, .. } if session_id == newer
+    ));
     rib.abort();
 }

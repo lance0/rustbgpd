@@ -2697,11 +2697,10 @@ impl BgpMetrics {
 
         let update_group_residue_entries = IntGauge::new(
             "bgp_update_group_residue_entries",
-            "Withdrawal residue currently held for dirty update-group members: \
-             group tombstones (unicast + VPN) plus per-member pending extra \
-             withdraws. Bounded in practice by the resync timer; a sustained \
-             climb means a wedged member is accumulating residue its resync \
-             never clears.",
+            "Shared unicast and VPN withdrawal entries plus pending extra \
+             withdrawals per update-group member. Shared entries can grow \
+             while any member is behind and clear when none are behind. \
+             A member's own entries clear when it catches up or its session ends.",
         )
         .expect("valid metric definition");
 

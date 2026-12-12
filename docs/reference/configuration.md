@@ -3467,7 +3467,8 @@ fallback reason on its `Update Group` line. Metrics:
 `bgp_update_group_interned_chains` (currently retained policy contents),
 `bgp_update_group_keys` (historical key slots, append-only for the process lifetime),
 `bgp_update_group_residue_entries` (withdrawal residue held while a
-member is dirty; returns to zero when its resync completes), and
+member is behind; the group's shared list frees once every member has
+caught up or its session ended), and
 `bgp_update_group_runner_up_entries` (staged per-client-best runner-up
 lane entries across groups, ADR-0126 — grows with announcement
 overlap, never with member count).
