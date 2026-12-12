@@ -1,6 +1,6 @@
 ### Fixed
 
-- The Linux EVPN dataplane now retries failed topology, IP-VRF readiness
-  and kernel snapshot reads with backoff, even before the first successful
-  pass. A transient startup failure no longer has to wait for another event
-  or the next one-minute scan.
+- The Linux EVPN dataplane now retries failed topology, IP-VRF readiness,
+  route observation, kernel snapshot and startup L2/L3 nexthop adoption
+  reads with backoff. Each failed read logs its cause once and reports
+  recovery, without waiting for another event or the one-minute scan.

@@ -1770,6 +1770,134 @@ async fn cold_inventory_failure_retries_without_a_new_intent_or_kernel_event() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn inventory_outages_warn_and_recover_once_per_read() {
+    use std::sync::Mutex;
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
+    impl Subscriber for Capture {
+        fn register_callsite(
+            &self,
+            _: &'static Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if event.metadata().fields().field("read").is_some() {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), format!("{event:?}")));
+            }
+        }
+    }
+
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let mut h = spawn_l3_harness();
+    // Keep the VRF outage open while a second failure stops the whole pass.
+    h.handle.set_ip_vrf_probe_unknown(true);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    for inject in [
+        InMemoryHandle::inject_snapshot_dump_failure as fn(&InMemoryHandle),
+        InMemoryHandle::inject_probe_dump_failure,
+        |handle| handle.inject_failure_io(None),
+        InMemoryHandle::inject_l3_nexthop_dump_failure,
+        InMemoryHandle::inject_route_observation_failure,
+    ] {
+        for _ in 0..2 {
+            inject(&h.handle);
+            tokio::time::timeout(Duration::from_secs(7), h.report_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    h.handle.set_ip_vrf_probe_unknown(false);
+    tokio::time::timeout(Duration::from_secs(7), h.report_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    h.shutdown().await;
+
+    let events = capture.0.lock().unwrap();
+    for read in [
+        "Topology",
+        "VrfReadiness",
+        "Snapshot",
+        "RouteObservations",
+        "L2Nexthops",
+        "L3Nexthops",
+    ] {
+        let logs = events
+            .iter()
+            .filter(|(_, fields)| fields.contains(read))
+            .collect::<Vec<_>>();
+        let [warning, recovered] = logs.as_slice() else {
+            panic!("{read}: {events:?}")
+        };
+        assert_eq!(warning.0, Level::WARN);
+        assert!(warning.1.contains("injected"), "missing cause: {warning:?}");
+        assert_eq!(recovered.0, Level::INFO);
+        assert!(recovered.1.contains("recovered"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_l2_adoption_failure_retries() {
+    cold_adoption_retries(|h| h.inject_failure_io(None)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_l3_adoption_failure_retries() {
+    cold_adoption_retries(InMemoryHandle::inject_l3_nexthop_dump_failure).await;
+}
+
+async fn cold_adoption_retries(fail: impl Fn(&InMemoryHandle)) {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    fail(&h.handle);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx.send(intent(1, inst, macs.build())).unwrap();
+    let skipped = h.next_report().await;
+    assert!(skipped.applied.is_empty() && skipped.failed.is_empty());
+    assert_eq!(h.handle.apply_count(), 0);
+    h.next_report().await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(h.try_drain_reports().await.is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_route_observation_failure_retries() {
+    let mut h = spawn_l3_harness();
+    h.handle.inject_route_observation_failure();
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    assert!(h.next_report().await.ip_vrf_routes.is_none());
+    assert!(h.next_report().await.ip_vrf_routes.is_some());
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn persistent_probe_failure_backs_off_without_programming() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     for _ in 0..32 {
