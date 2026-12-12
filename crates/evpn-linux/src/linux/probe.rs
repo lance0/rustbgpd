@@ -63,7 +63,8 @@ pub(crate) fn probe_instances(instances: &EvpnInstanceTable, cache: &LinkCache) 
 /// [`crate::ProbeError::VlanInventory`] when one requires evidence the
 /// dump could not produce. An empty inventory from a failed extension
 /// dump must never be read as "the VLAN does not exist": that would turn
-/// missing evidence into an observed `NotReady` and drain owned rows.
+/// missing evidence into an observed `NotReady` and drain owned rows. The
+/// same goes for an instance that is not ready by an older VLAN row.
 pub(crate) fn check_vlan_evidence(
     instances: &EvpnInstanceTable,
     cache: &LinkCache,
@@ -83,8 +84,26 @@ pub(crate) fn check_vlan_evidence(
         Some(reason) => Err(crate::ProbeError::VlanInventory {
             reason: reason.clone(),
         }),
-        None => Ok(true),
+        None => match instances.iter().find_map(|inst| older_row(inst, cache)) {
+            Some(ifindex) => Err(crate::ProbeError::VlanInventory {
+                reason: format!("the VLAN row for ifindex {ifindex} is out of date"),
+            }),
+            None => Ok(true),
+        },
     }
+}
+
+/// Link whose older VLAN row may be the only reason why a VLAN-aware
+/// instance is not ready.
+fn older_row(inst: &EvpnInstance, cache: &LinkCache) -> Option<u32> {
+    let vlan = inst.bridge_vlan?.as_u16();
+    let bridge = cache.bridges.get(inst.bridge.as_deref()?)?;
+    let older = |ifindex: &u32| cache.older_vlan_rows.contains(ifindex);
+    let mut vxlans = bridge.port_vlan_inventory.iter().filter(|p| p.is_vxlan);
+    Some(bridge.ifindex)
+        .filter(|ifindex| older(ifindex) && !vlan_rows_contain(&bridge.vlans, vlan))
+        .or_else(|| vxlans.find_map(|port| Some(port.ifindex).filter(older)))
+        .filter(|_| matches!(probe_one(inst, cache), InstanceProbe::NotReady { .. }))
 }
 
 fn probe_one(inst: &EvpnInstance, cache: &LinkCache) -> InstanceProbe {
@@ -412,6 +431,7 @@ mod tests {
             bridge_ports_by_name: HashMap::new(),
             master_slaves_by_name: std::sync::Arc::default(),
             vlan_inventory_error: None,
+            older_vlan_rows: HashSet::new(),
         }
     }
 

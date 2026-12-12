@@ -226,6 +226,10 @@ pub(crate) struct LinkCache {
     /// instance's readiness does depend on them, so the probe treats
     /// this as unknown evidence rather than an empty VLAN setup.
     pub vlan_inventory_error: Option<String>,
+    /// Links whose VLAN row the last list lacked, so that an older one
+    /// stands in. It can prove that a VLAN is there, not that it is
+    /// missing.
+    pub older_vlan_rows: HashSet<u32>,
 }
 
 /// Kernel target for programming one remote-MAC FDB row.
@@ -866,7 +870,9 @@ fn bridge_vlan_query() -> LinkMessage {
 /// A VLAN list that is still incomplete, or that the kernel refused, is
 /// reported as `vlan_inventory_error`, as in [`dump_links`]. For a bridge or
 /// a VXLAN port, an older row without VLANs doesn't fill the gap either: the
-/// VLANs may be back, and "no VLANs" would withdraw live MACs. Any other
+/// VLANs may be back, and "no VLANs" would withdraw live MACs. For the same
+/// reason the probe doesn't conclude from an older row that a VLAN is
+/// missing. Any other
 /// port counts only if the last link list and an older one show it.
 /// Otherwise it came or went between two lists.
 pub(super) async fn dump_pass_links(
@@ -962,7 +968,12 @@ pub(super) async fn dump_pass_links(
                     "{reads} interrupted link dumps in a row left out ifindex {lost}"
                 )));
             }
-            return Ok(finish_link_dump(state, vlan_gap));
+            let older = vlans.into_keys().filter(|link| !listed.contains(link));
+            let older_vlan_rows = older.collect();
+            return Ok(LinkCache {
+                older_vlan_rows,
+                ..finish_link_dump(state, vlan_gap)
+            });
         }
         reads += 1;
         older_vlans = vlans;
@@ -1096,6 +1107,7 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         bridge_ports_by_name,
         master_slaves_by_name: master_slaves_by_name.into(),
         vlan_inventory_error,
+        older_vlan_rows: HashSet::new(),
     }
 }
 
@@ -3080,6 +3092,30 @@ mod pass_inventory_tests {
             let (cache, reads) = pass(vec![lists]).await;
             assert_unknown(&cache.unwrap(), ifindex);
             assert_eq!(reads, LINK_READS);
+        }
+    }
+
+    /// The VLAN can be back since the older row was read.
+    #[tokio::test]
+    async fn older_row_without_the_vlan_is_unknown() {
+        for (ifindex, row) in [(BRIDGE, 0), (VXLAN, 1)] {
+            let mut first = healthy();
+            first.interrupted = true;
+            first.vlan_rows.as_mut().unwrap()[row] = vlan_row(ifindex, &[VLAN + 1]);
+            let without = without_vlan_row(ifindex);
+            let cache = pass_ok(vec![first.clone(), without]).await;
+            let Err(ProbeError::VlanInventory { reason }) = verdict(&cache) else {
+                panic!("an older row decided that the VLAN is missing");
+            };
+            assert!(reason.contains(&format!("ifindex {ifindex} ")), "{reason}");
+
+            // With the VLAN it shows that the instance is ready.
+            let mut before = healthy();
+            before.interrupted = true;
+            assert_ready(&pass_ok(vec![before.clone(), without_vlan_row(ifindex)]).await);
+
+            // The last list itself does decide that the VLAN is missing.
+            assert_not_ready(&pass_ok(vec![before, first]).await, "VLAN");
         }
     }
 

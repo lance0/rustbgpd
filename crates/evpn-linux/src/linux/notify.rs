@@ -802,6 +802,7 @@ pub(super) mod tests {
             bridge_ports_by_name: HashMap::new(),
             master_slaves_by_name: std::sync::Arc::default(),
             vlan_inventory_error: None,
+            older_vlan_rows: HashSet::new(),
         }
     }
 
