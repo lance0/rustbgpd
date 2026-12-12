@@ -592,6 +592,20 @@ async fn a_waiting_mac_does_not_hold_back_its_group() {
     }
 }
 
+/// A MAC joins a group in the same intent that changes its members. The plan
+/// carries an install and a member change, but the group is written once.
+#[tokio::test(start_paused = true)]
+async fn a_joining_mac_and_a_member_change_write_the_group_once() {
+    let mut h = harness(&[]);
+    publish(&mut h, 1, &[(1, grouped().unwrap())]).await;
+    let writes = h.handle.add_nexthop_group_calls();
+    let shrunk = [1, 2].map(|id| (id, entry_multi_homed(DST, &[], 7)));
+    publish(&mut h, 2, &shrunk).await;
+    assert_eq!(group_size(&h), 1);
+    assert_eq!(h.handle.add_nexthop_group_calls(), writes + 1);
+    h.shutdown().await;
+}
+
 /// The reply to our delete is lost, and another program's VXLAN row is there
 /// by the next pass. Nothing of ours is left, so later the MAC gets a normal
 /// pair again.
