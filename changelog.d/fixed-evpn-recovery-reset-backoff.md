@@ -1,3 +1,6 @@
 ### Fixed
 
-- Keep and escalate the NOTIFICATION reconnect backoff streak across automated EVPN recovery resets (`recovery_provenance_exhausted`), matching locally sent Cease/8 teardowns, while leaving operator `rbgp neighbor reset` streak clearing, wire NOTIFICATION subcodes, and graceful-restart route purging unchanged.
+- An EVPN session that the daemon resets by itself because recovery memory
+  ran out now waits longer after each reset, like other sessions that end
+  with a NOTIFICATION. Before, it reconnected after the shortest wait every
+  time. `rbgp neighbor reset` still clears the wait.
