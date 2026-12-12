@@ -2419,7 +2419,7 @@ jobs:
           set -euo pipefail
           attempts=2
           for attempt in $(seq 1 "$attempts"); do
-            if timeout -k 10 120 docker build --build-arg TARGETARCH=amd64 \
+            if timeout -k 10 240 docker build --build-arg TARGETARCH=amd64 \
               --build-arg GOBGP_SOURCE_SHA256="${{ steps.gobgp_source_archive.outputs.sha256 }}" \
               -t gobgp:m122-fsm-trace -f tests/interop/Dockerfile.gobgp-m122-trace tests/interop &&
                timeout -k 10 120 docker build -t rustbgpd:m122-tools \
