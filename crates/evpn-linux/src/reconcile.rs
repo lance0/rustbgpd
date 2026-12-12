@@ -1234,7 +1234,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // if it's `DataplaneIntent::empty()`), so borrow() is safe
         // before any `changed()` await.
         if !self.config.skip_initial_dump {
-            self.reconcile_once().await;
+            self.reconcile_once(false).await;
         }
 
         loop {
@@ -1335,10 +1335,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     // channel layout (ADR-0054 §1).
                 }
                 _ = periodic.tick() => {
-                    self.reconcile_once().await;
+                    self.reconcile_once(true).await;
                 }
                 () = wait_until(retry_due) => {
-                    self.reconcile_once().await;
+                    self.reconcile_once(false).await;
                 }
             }
         }
@@ -1364,7 +1364,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // triggered reconcile to handle it.
             let _ = self.intent_rx.has_changed();
         }
-        self.reconcile_once().await;
+        self.reconcile_once(false).await;
     }
 
     /// Observable pass for a probe that produced no verdicts.
@@ -1462,8 +1462,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     }
 
     /// One reconcile pass: probe → dump → diff → apply → emit report.
-    async fn reconcile_once(&mut self) {
-        self.reconcile_pass().await;
+    async fn reconcile_once(&mut self, from_periodic_tick: bool) {
+        self.reconcile_pass(from_periodic_tick).await;
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
         self.state.inventory_retry.defer_due(self.state.now_ms());
@@ -1484,7 +1484,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         clippy::too_many_lines,
         reason = "one reconciliation pass preserves the plan's ordered safety checks"
     )]
-    async fn reconcile_pass(&mut self) {
+    async fn reconcile_pass(&mut self, from_periodic_tick: bool) {
         let pass_started = Instant::now();
         self.state.progress.checkpoint();
         self.state.reconcile_generation = self.state.reconcile_generation.saturating_add(1);
@@ -2242,10 +2242,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // time so it does not leave the timer overdue and fire again
         // immediately.
         if self.state.adoption_done && !adoption_flipped_this_pass && !self.state.drift_disabled {
-            let due = self
-                .state
-                .last_drift_check
-                .is_none_or(|t| t.elapsed() >= self.config.periodic_dump);
+            let due = drift_check_due(
+                self.state.last_drift_check,
+                self.config.periodic_dump,
+                from_periodic_tick,
+            );
             if due
                 && self
                     .reconcile_drift(
@@ -6817,8 +6818,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     }
 }
 
-/// Helper — async sleep until an optional `Instant`. If `None`, sleeps
-/// forever (`tokio::select!` with this branch effectively disables it).
 /// Anchor `last_drift_check` to the start of the reconcile pass so a check
 /// that takes time does not push the next `periodic_dump` tick slightly under
 /// the interval and skip it. If the pass itself took at least one full
@@ -6832,6 +6831,29 @@ fn drift_check_anchor(pass_started: Instant, finished: Instant, interval: Durati
     }
 }
 
+/// Whether the steady-state kernel drift check should run on this pass.
+///
+/// Periodic ticks get a small slack (`interval / 10`) so a tick whose previous
+/// pass started slightly late (because another pass was running or due to
+/// scheduling delay) does not fall a few seconds short of `interval` and skip
+/// the next tick. Non-periodic passes (intent/event/retry) require the full
+/// `interval` so continuous intent updates cannot accelerate checks.
+fn drift_check_due(
+    last_drift_check: Option<Instant>,
+    interval: Duration,
+    from_periodic_tick: bool,
+) -> bool {
+    last_drift_check.is_none_or(|t| {
+        if from_periodic_tick {
+            t.elapsed().saturating_add(interval / 10) >= interval
+        } else {
+            t.elapsed() >= interval
+        }
+    })
+}
+
+/// Helper — async sleep until an optional `Instant`. If `None`, sleeps
+/// forever (`tokio::select!` with this branch effectively disables it).
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(when) => sleep_until(when).await,
