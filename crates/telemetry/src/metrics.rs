@@ -3774,7 +3774,7 @@ impl BgpMetrics {
         let bmp_source_drops = PeerCounterVec::new(
             Opts::new(
                 "bmp_source_drops_total",
-                "Per-peer BMP events or periodic reports dropped before BmpManager by reason (channel_full, channel_closed, state_query_timeout)",
+                "Per-peer BMP events or periodic reports dropped before BmpManager by reason (channel_full, channel_closed, state_query_timeout, no_stats_available)",
             ),
             &["peer", "reason"],
         )
@@ -11890,6 +11890,7 @@ mod tests {
         m.record_bmp_source_drop("10.0.0.1", "channel_full");
         m.record_bmp_source_drop("10.0.0.2", "channel_closed");
         m.record_bmp_source_drop("10.0.0.3", "state_query_timeout");
+        m.record_bmp_source_drop("10.0.0.4", "no_stats_available");
 
         let full =
             m.0.bmp_source_drops
@@ -11908,6 +11909,12 @@ mod tests {
                 .with_label_values(&["10.0.0.3", "state_query_timeout"])
                 .get();
         assert_eq!(state_unknown, 1);
+
+        let no_stats =
+            m.0.bmp_source_drops
+                .with_label_values(&["10.0.0.4", "no_stats_available"])
+                .get();
+        assert_eq!(no_stats, 1);
     }
 
     #[test]

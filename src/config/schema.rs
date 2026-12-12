@@ -772,8 +772,11 @@ fn default_mrt_file_prefix() -> String {
     "rib".to_string()
 }
 
+/// Default BMP Initiation `sysName` when omitted or configured as `""`.
+pub const DEFAULT_BMP_SYS_NAME: &str = "rustbgpd";
+
 fn default_bmp_sys_name() -> String {
-    "rustbgpd".to_string()
+    DEFAULT_BMP_SYS_NAME.to_string()
 }
 
 fn default_bmp_reconnect() -> u64 {

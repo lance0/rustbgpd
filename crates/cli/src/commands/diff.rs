@@ -667,14 +667,26 @@ fn parse_prefix(prefix: &str) -> Result<(IpAddr, u8, FamilyId), String> {
     let len: u8 = len
         .parse()
         .map_err(|_| format!("invalid prefix length {len:?}"))?;
-    let (family, max_len) = if addr.is_ipv4() {
-        (FamilyId::IPV4_UNICAST, 32)
-    } else {
-        (FamilyId::IPV6_UNICAST, 128)
+    let (addr, family) = match addr {
+        IpAddr::V4(v4) => {
+            if len > 32 {
+                return Err(format!("prefix length {len} exceeds 32: {prefix}"));
+            }
+            (
+                IpAddr::V4(rustbgpd_wire::Ipv4Prefix::new(v4, len).addr),
+                FamilyId::IPV4_UNICAST,
+            )
+        }
+        IpAddr::V6(v6) => {
+            if len > 128 {
+                return Err(format!("prefix length {len} exceeds 128: {prefix}"));
+            }
+            (
+                IpAddr::V6(rustbgpd_wire::Ipv6Prefix::new(v6, len).addr),
+                FamilyId::IPV6_UNICAST,
+            )
+        }
     };
-    if len > max_len {
-        return Err(format!("prefix length {len} exceeds {max_len}: {prefix}"));
-    }
     Ok((addr, len, family))
 }
 
@@ -3584,6 +3596,29 @@ mod tests {
             err.to_string()
                 .contains("content after the completion trailer"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// Snapshot prefixes with nonzero host bits canonicalize to the network
+    /// prefix so `rbgp diff` reports no false mismatch against live routes.
+    #[tokio::test]
+    async fn diff_canonicalizes_noncanonical_snapshot_prefix_against_live_route() {
+        let mut live_v4 = live_route("10.0.128.0", 0);
+        live_v4.prefix_length = 17;
+        let mut live_v6 = live_route("2001:db8:8000::", 0);
+        live_v6.prefix_length = 33;
+
+        let file = snapshot_file(&[
+            header_line(),
+            route_line("10.0.255.0/17", None),
+            route_line("2001:db8:ff00::/33", None),
+            trailer_line(2),
+        ]);
+        let server = server_with_pages(vec![page(vec![live_v4, live_v6], "", 2)]).await;
+        let (rendered, code) = run_against(&server, &opts(file.path())).await.unwrap();
+        assert_eq!(
+            code, EXIT_IN_SYNC,
+            "non-canonical host bits in snapshot caused false diff:\n{rendered}"
         );
     }
 }

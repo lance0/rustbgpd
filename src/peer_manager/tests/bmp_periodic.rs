@@ -492,3 +492,122 @@ async fn periodic_reports_skip_a_neighbor_excluded_from_bmp() {
     drop(manager);
     rib.await.unwrap();
 }
+
+/// RFC 7854 §4.8 requires every Stats Report to carry at least one statistic.
+/// When the RIB stats query misses its deadline, an EVPN-only peer (no
+/// IPv4/IPv6 unicast) or an Add-Path-receive peer without rejected-route
+/// retention has zero available statistics: omit the report and count it in
+/// `bmp_source_drops_total{reason="no_stats_available"}`, while a peer that
+/// still has session-side unicast counts still emits its report.
+#[tokio::test(start_paused = true)]
+async fn evpn_only_and_add_path_peers_omit_zero_count_stats_reports() {
+    fn fixed_state_peer(state: PeerSessionState) -> PeerHandle {
+        let (tx, mut rx) = mpsc::channel(4);
+        let task = tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    PeerCommand::QueryState { reply } => {
+                        let _ = reply.send(state.clone());
+                    }
+                    PeerCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        PeerHandle::from_parts(tx, task)
+    }
+
+    let make_state = |ip, families, add_path_rx| {
+        let mut state = policy_test_peer_state(ip, SessionState::Established);
+        let mut neg = test_negotiated_session(true);
+        neg.families = families;
+        neg.add_path_receive_families = add_path_rx;
+        state.negotiated_session = Some(neg);
+        state
+    };
+
+    let evpn_peer: IpAddr = "192.0.2.30".parse().unwrap();
+    let add_path_peer: IpAddr = "192.0.2.31".parse().unwrap();
+    let unicast_peer: IpAddr = "192.0.2.32".parse().unwrap();
+
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(8);
+    let mut manager = test_peer_manager();
+    manager.rib_tx = rib_tx;
+    manager.bmp_tx = Some(bmp_tx);
+    for (peer, families, add_path_rx) in [
+        (evpn_peer, vec![(Afi::L2Vpn, Safi::Evpn)], vec![]),
+        (
+            add_path_peer,
+            vec![(Afi::Ipv4, Safi::Unicast)],
+            vec![(Afi::Ipv4, Safi::Unicast)],
+        ),
+        (unicast_peer, vec![(Afi::Ipv4, Safi::Unicast)], vec![]),
+    ] {
+        let state = make_state(peer, families, add_path_rx);
+        insert_test_managed_peer(&mut manager, peer, fixed_state_peer(state), false);
+    }
+
+    // Hold the RIB peer-stats reply unanswered past PEER_QUERY_TIMEOUT so
+    // query_bmp_peer_stats returns None under controlled virtual time.
+    let (query_seen_tx, query_seen_rx) = oneshot::channel();
+    let rib = tokio::spawn(async move {
+        let mut held = Vec::new();
+        let mut seen = Some(query_seen_tx);
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::QueryBmpPeerStats { reply } = update {
+                if let Some(tx) = seen.take() {
+                    let _ = tx.send(());
+                }
+                held.push(reply);
+            }
+        }
+        assert_eq!(held.len(), 1, "expected one RIB peer-stats query");
+    });
+
+    manager.emit_periodic_bmp_stats().await;
+    query_seen_rx.await.unwrap();
+
+    let report = bmp_rx
+        .try_recv()
+        .expect("unicast peer with post-policy counts still emits a report");
+    assert!(
+        matches!(
+            &report,
+            BmpEvent::StatsReport {
+                peer_info,
+                rfc9972_adj_rib_in_post: Some(_),
+                adj_rib_out_post: None,
+                ..
+            } if peer_info.peer_addr == unicast_peer
+        ),
+        "unexpected BMP event: {report:?}"
+    );
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "EVPN-only and Add-Path-receive peers must not emit zero-count Stats Reports"
+    );
+
+    for (peer_label, expected) in [
+        ("192.0.2.30", 1.0),
+        ("192.0.2.31", 1.0),
+        ("192.0.2.32", 0.0),
+    ] {
+        let got = bmp_drop_count(
+            &manager.metrics,
+            "bmp_source_drops_total",
+            &[("peer", peer_label), ("reason", "no_stats_available")],
+        );
+        assert!(
+            (got - expected).abs() < f64::EPSILON,
+            "{peer_label}: got {got}"
+        );
+    }
+
+    for (_, managed) in manager.peers.drain() {
+        managed.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
+    drop(manager);
+    rib.await.unwrap();
+}

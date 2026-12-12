@@ -3136,8 +3136,12 @@ The sibling `bmp_source_drops_total{peer,reason}` counts per-peer loss before
 the BMP manager. `channel_full` / `channel_closed` cover the
 PeerSession/PeerManager→BmpManager path. `state_query_timeout` means the
 periodic statistics tick could not obtain a current session snapshot within
-its bounded deadline; the session may still be Established, so this is not a
-Peer Down signal and the report is retried on the next tick.
+its bounded deadline; `no_stats_available` means zero statistics were
+available for that peer on that tick (for example, the RIB stats query missed
+its deadline for an EVPN-only peer or an Add-Path-receive peer without
+rejected-route retention), so the zero-count report was omitted per RFC 7854
+§4.8. Neither is a Peer Down signal and the report is retried on the next
+tick.
 
 The periodic sampler gathers session, peer-RIB, and Loc-RIB values concurrently
 under their existing 100 ms input budgets, including RIB channel admission.

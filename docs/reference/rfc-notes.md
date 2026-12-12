@@ -2103,12 +2103,19 @@ or finite.
 
 - BMP exporter (router-initiated). Six of the seven RFC 7854 message types
   are encoded; Route Mirroring (type 6) is not emitted.
-- Per-collector TCP client with reconnect/backoff.
+- Per-collector TCP client with reconnect/backoff. Initiation messages
+  always carry both `sysDescr` (type 1) and `sysName` (type 2) Information
+  TLVs (§4.3); an explicit `[bmp] sys_name = ""` falls back to `"rustbgpd"`
+  the same way an empty `sys_descr` falls back to `"rustbgpd <version>"`.
 - Peer Up replay on collector reconnect.
 - Periodic Stats Report every 60s. Type 7 (routes in Adj-RIB-In, the
   pre-policy table per §2) is sent only when the pre-policy count is exact;
   see the RFC 9972 entry below. It is omitted, not approximated by the
-  post-policy count, for any other session.
+  post-policy count, for any other session. Per §4.8, when zero statistics
+  are available for a peer on a tick (for example, the RIB stats query
+  misses its deadline for an EVPN-only peer or an Add-Path-receive peer
+  without rejected-route retention), the report is omitted and counted under
+  `bmp_source_drops_total{reason="no_stats_available"}`.
 - Coordinated Termination on daemon shutdown.
 - RFC 9736 (Peer Up message namespace) is satisfied by construction: Peer
   Up stays message type 3, the ordinary Peer Up carries no Information

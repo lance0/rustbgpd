@@ -181,8 +181,8 @@ the last increment ages out:
 - `BmpSourceDrops`, `BmpLocRibSourceDrops`, and `BmpCollectorDrops` are warning
   severity because routing is unaffected. For `BmpSourceDrops`,
   `channel_full` and `channel_closed` mean a source-channel event or report was
-  lost, while `state_query_timeout` means one periodic report was omitted and
-  will be retried on the next tick. An increment alone does not prove that the
+  lost, while `state_query_timeout` and `no_stats_available` mean one periodic
+  report was omitted and will be retried on the next tick. An increment alone does not prove that the
   Route Monitoring stream diverged or reset; `bmp_stream_diverged` is the
   authoritative per-peer divergence signal. A dropped Loc-RIB event leaves
   Loc-RIB collectors stale until their next reconnect, and a collector-side
