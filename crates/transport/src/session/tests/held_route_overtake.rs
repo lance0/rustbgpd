@@ -405,10 +405,6 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
     );
 
     let policy = tagging_policy(prefix);
-    let (ack_tx, ack) = oneshot::channel::<()>();
-    let then = super::inbound::OnRibAdmission::Acknowledge(Box::new(move || {
-        let _ = ack_tx.send(());
-    }));
     let command = match scenario.command {
         Command::ExportPolicy => {
             session.export_policy = Some(policy.clone());
@@ -434,23 +430,17 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
     }
     match order {
         Order::Ahead | Order::AheadMidBatch => {
-            session
-                .send_to_rib_ahead_of_held_routes(command, then)
-                .unwrap();
-            // The peer manager's 500 ms policy-update deadline.
-            tokio::time::timeout(Duration::from_millis(500), ack)
-                .await
-                .expect("acknowledged within the deadline")
-                .unwrap();
+            let held = session.rib_backlog.len();
+            session.send_to_rib_ahead_of_held_routes(command).unwrap();
+            assert_eq!(session.rib_backlog.len(), held, "the command went ahead");
             apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
             drop(others);
             admit_held(session).await;
         }
         Order::Fifo => {
-            session.send_to_rib_then(command, then).unwrap();
+            session.send_to_rib(command).unwrap();
             drop(others);
             admit_held(session).await;
-            ack.await.unwrap();
             apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
         }
         Order::Unread => unreachable!("run in `unread_run`"),
@@ -572,10 +562,6 @@ async fn unread_run(
     assert!(!session.read_buf.buf.is_empty(), "the UPDATE stays unread");
 
     let policy = tagging_policy(prefix);
-    let (ack_tx, ack) = oneshot::channel::<()>();
-    let then = super::inbound::OnRibAdmission::Acknowledge(Box::new(move || {
-        let _ = ack_tx.send(());
-    }));
     let command = match scenario.command {
         Command::ExportPolicy => {
             session.export_policy = Some(policy.clone());
@@ -592,11 +578,11 @@ async fn unread_run(
             add_path_send_limit: None,
         },
     };
-    session.send_to_rib_then(command, then).unwrap();
-    tokio::time::timeout(Duration::from_millis(500), ack)
-        .await
-        .expect("nothing held: admitted at once")
-        .unwrap();
+    session.send_to_rib(command).unwrap();
+    assert!(
+        session.rib_backlog.is_empty(),
+        "nothing held: admitted at once"
+    );
     apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
     // The RIB finishes the session's earlier routes: the gate reopens and
     // the UPDATE is read.
