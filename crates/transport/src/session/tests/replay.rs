@@ -1469,3 +1469,15 @@ async fn refused_enrollment_after_reset_names_the_empty_collector_view() {
     assert!(session.replay_eor_suppressed);
     manager.abort();
 }
+
+#[test]
+fn a_rib_closed_after_the_reservation_is_reported_as_unavailable() {
+    let (sender, receiver) = mpsc::channel::<RibUpdate>(1);
+    drop(receiver);
+    let error = crate::session::replay::ensure_rib_open(&sender)
+        .expect_err("a closed RIB cannot receive the replay");
+    assert!(matches!(
+        error,
+        PeerCommandError::ReplayUnavailable(message) if message.contains("RIB manager is unavailable")
+    ));
+}

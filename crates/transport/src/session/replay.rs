@@ -16,6 +16,19 @@ use crate::PeerCommandError;
 /// Same bounded operation window as the daemon's RIB scheduling request.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Reject a reserved RIB slot whose manager closed before the send.
+pub(super) fn ensure_rib_open(
+    sender: &tokio::sync::mpsc::Sender<RibUpdate>,
+) -> Result<(), PeerCommandError> {
+    if sender.is_closed() {
+        Err(PeerCommandError::ReplayUnavailable(
+            "RIB manager is unavailable".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Append the collector consequence to a failure after BMP Begin reset it.
 pub(super) fn after_collector_reset(error: PeerCommandError) -> PeerCommandError {
     match error {
@@ -281,11 +294,7 @@ impl PeerSession {
                 ));
             }
             let sender = permit.release();
-            if sender.is_closed() {
-                return Err(PeerCommandError::ReplayUnavailable(
-                    "RIB manager is unavailable".into(),
-                ));
-            }
+            ensure_rib_open(&sender)?;
             let permit = sender.reserve_owned().await.map_err(|_| {
                 PeerCommandError::ReplayUnavailable("RIB manager is unavailable".into())
             })?;
