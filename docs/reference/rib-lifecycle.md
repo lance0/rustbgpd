@@ -599,7 +599,8 @@ message (of any size) ahead of another peer's update, not the whole
 burst. With 1,200-route messages that is two messages, the workload of
 `unpaced_burst_leaves_at_most_two_messages_ahead_of_another_source` in
 [`tests/ingest_budget.rs`](../../crates/transport/src/session/tests/ingest_budget.rs).
-That bound holds for ordinary reads. Two paths process frames past a
+An ORF update counts as the whole budget, so a session has one unfinished
+at a time. That bound holds for ordinary reads. Two paths process frames past a
 closed gate, and those frames can be UPDATEs: while the gate stays
 closed, each hold-timer expiry that finds a complete frame admits that one
 frame, for at most eight consecutive expiries (`MAX_GATE_HOLD_ADMISSIONS`);

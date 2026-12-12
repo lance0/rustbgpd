@@ -2574,7 +2574,7 @@ async fn withheld_ipv6_unicast_is_staged_before_peer_up() {
     );
 }
 
-fn local_ipv6_nexthop_update(
+pub(super) fn local_ipv6_nexthop_update(
     session: &PeerSession,
     value: Option<Ipv6Addr>,
 ) -> crate::handle::PeerRuntimeConfigUpdate {
