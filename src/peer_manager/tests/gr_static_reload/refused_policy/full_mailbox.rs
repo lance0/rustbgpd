@@ -34,6 +34,8 @@ struct Front {
     peer_up_families: PeerUpFamilies,
     /// How often the session told the RIB that a family can now be sent.
     unlocks: Arc<AtomicUsize>,
+    /// While false, nothing leaves `mailbox` for the RIB.
+    relaying: tokio::sync::watch::Sender<bool>,
 }
 
 /// What is left once the mailbox has drained: the settlement class, and
@@ -69,8 +71,15 @@ impl Front {
         let up_families = Arc::clone(&peer_up_families);
         let unlocks = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::clone(&unlocks);
+        let (relaying, mut relay) = tokio::sync::watch::channel(true);
         tokio::spawn(async move {
-            while let Some(update) = queued.recv().await {
+            while relay.wait_for(|relaying| *relaying).await.is_ok() {
+                let update = tokio::select! {
+                    biased;
+                    Ok(()) = relay.changed() => continue,
+                    update = queued.recv() => update,
+                };
+                let Some(update) = update else { break };
                 if let RibUpdate::PeerUp {
                     sendable_families, ..
                 } = &update
@@ -104,6 +113,7 @@ impl Front {
             reported,
             peer_up_families,
             unlocks,
+            relaying,
         }
     }
 
@@ -1210,10 +1220,10 @@ async fn ipv6_unlock_over_full_mailbox_exports_once_only_after_rib_admission() {
     assert_eq!(front.left(Class::Applied).await, undone(Class::Applied));
 }
 
-/// Real session + real RIB: the mailbox has one free slot when the edit runs
-/// so `PeerFamilySendable` fills the queue right after acceptance, and the
-/// queue stays full past the answer deadline. No confirmation waits or fences,
-/// and IPv6 goes out exactly once after the queue drains.
+/// Real session + real RIB: the edit's unlock takes the mailbox's last free
+/// slot, and nothing leaves the mailbox until the edit is done. The edit needs
+/// neither more room nor an answer from the RIB, and IPv6 goes out exactly
+/// once after the queue drains.
 #[tokio::test]
 async fn ipv6_unlock_when_queue_fills_right_after_acceptance() {
     let mut config = plain();
@@ -1226,20 +1236,29 @@ async fn ipv6_unlock_when_queue_fills_right_after_acceptance() {
     let mut buf = BytesMut::new();
     let _ = collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(50)).await;
 
-    // Leave exactly one free slot: the session's PeerFamilySendable fills it.
+    front.relaying.send_replace(false);
     let slots = front
         .mailbox
         .reserve_many(front.mailbox.max_capacity() - 1)
         .await
         .unwrap();
     config.local_ipv6_nexthop = Some(nh);
-    let outcome = Box::pin(front.f.mgr.hot_update_peer_owned(config)).await;
-    assert_eq!(hot_class(&outcome), Class::Applied, "{outcome:?}");
-
     tokio::time::pause();
-    tokio::time::sleep(PAST_THE_ANSWER).await;
+    let started = tokio::time::Instant::now();
+    let edit = front.f.mgr.hot_update_peer_owned(config);
+    let outcome = Box::pin(bounded(edit)).await;
+    let waited = started.elapsed();
     tokio::time::resume();
+    assert_eq!(hot_class(&outcome), Class::Applied, "{outcome:?}");
+    assert!(
+        waited < crate::peer_manager::PEER_POLICY_UPDATE_TIMEOUT,
+        "{waited:?}"
+    );
+    assert_eq!(front.mailbox.capacity(), 0, "the unlock took the last slot");
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 0);
+
     drop(slots);
+    front.relaying.send_replace(true);
 
     let announced = await_v6_wire(&mut front.source, &mut buf, 1, Duration::from_millis(120)).await;
     assert_eq!(
