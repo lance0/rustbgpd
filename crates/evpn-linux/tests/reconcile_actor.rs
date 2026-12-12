@@ -13793,3 +13793,6 @@ mod skipped_rows;
 
 #[path = "reconcile_actor/lost_rows.rs"]
 mod lost_rows;
+
+#[path = "reconcile_actor/silent_cleanup.rs"]
+mod silent_cleanup;

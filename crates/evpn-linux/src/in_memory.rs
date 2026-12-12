@@ -233,6 +233,9 @@ struct State {
     /// pre-write row in place.
     self_lost_replies: VecDeque<bool>,
     self_unanswered_mac: Option<MacAddress>,
+    /// See [`InMemoryHandle::set_silent_removals`].
+    silent_removals: Option<(EvpnInstanceId, bool)>,
+    silent_waits: Vec<tokio::time::Instant>,
     /// Successful L3 `apply` calls in arrival order. The ADR-0079
     /// reap-order test asserts route → neighbor → FDB teardown
     /// sequencing, which no end-state map can capture.
@@ -407,6 +410,8 @@ impl InMemoryDataplane {
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
                 self_unanswered_mac: None,
+                silent_removals: None,
+                silent_waits: Vec::new(),
                 l3_op_log: Vec::new(),
             })),
             events_rx,
@@ -527,8 +532,20 @@ impl Dataplane for InMemoryDataplane {
         &mut self,
         op: &DataplaneOp,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send {
-        let result = self.apply_inner(op);
-        async move { result }
+        let silent = match op {
+            DataplaneOp::RemoveFloodFdb { vni, .. } => self.silent_removal(*vni),
+            _ => None,
+        };
+        let result = match &silent {
+            Some(_) => Ok(()),
+            None => self.apply_inner(op),
+        };
+        async move {
+            if let Some(wait) = silent {
+                return Err(wait.await);
+            }
+            result
+        }
     }
 
     fn reap_remote_fdb(
@@ -542,6 +559,7 @@ impl Dataplane for InMemoryDataplane {
         // Real Linux `reap_remote_fdb` revalidates with a keyed `GuardRead`
         // lookup, not a full table dump, so full-dump skip injections do not
         // corrupt the revalidation read.
+        let silent = self.silent_removal(vni);
         let live = self
             .state
             .lock()
@@ -549,7 +567,9 @@ impl Dataplane for InMemoryDataplane {
             .kernel
             .find_fdb_in_vlan(vni, mac, vlan)
             .cloned();
-        let result = if !live.is_some_and(|row| row.matches_adopted(dst)) {
+        let result = if silent.is_some() {
+            Ok(crate::ReapOutcome::Deferred)
+        } else if !live.is_some_and(|row| row.matches_adopted(dst)) {
             Ok(crate::ReapOutcome::Replaced)
         } else if !current() {
             Ok(crate::ReapOutcome::Deferred)
@@ -557,7 +577,12 @@ impl Dataplane for InMemoryDataplane {
             self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })
                 .map(|()| crate::ReapOutcome::Removed)
         };
-        async move { result }
+        async move {
+            if let Some(wait) = silent {
+                return Err(wait.await);
+            }
+            result
+        }
     }
 
     fn probe_ip_vrfs(
@@ -788,6 +813,24 @@ impl Dataplane for InMemoryDataplane {
 }
 
 impl InMemoryDataplane {
+    /// The wait for a removal on `vni` that gets no answer, if it is silent.
+    fn silent_removal(
+        &self,
+        vni: EvpnInstanceId,
+    ) -> Option<impl Future<Output = DataplaneError> + Send + use<>> {
+        let mut state = self.state.lock().expect("poisoned");
+        let (_, lost) = state.silent_removals.filter(|silent| silent.0 == vni)?;
+        state.silent_waits.push(tokio::time::Instant::now());
+        Some(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if lost {
+                DataplaneError::Unconfirmed("injected lost removal".into())
+            } else {
+                DataplaneError::Unanswered("injected silent device".into())
+            }
+        })
+    }
+
     /// Synchronous half of [`Dataplane::apply_remote_self`].
     ///
     /// Uses the shared [`plan_self_leg`] guard, then models the split
@@ -2161,6 +2204,9 @@ impl NexthopOps for InMemoryDataplane {
         vlan: Option<u16>,
         nh_id: Option<u32>,
     ) -> Result<(), DataplaneError> {
+        if let Some(wait) = self.silent_removal(vni) {
+            return Err(wait.await);
+        }
         let mut state = self.state.lock().expect("poisoned");
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
@@ -2594,6 +2640,19 @@ impl InMemoryHandle {
     /// Make every tracked SELF check for `mac` return `DataplaneError::Unanswered`.
     pub fn set_self_unanswered_mac(&self, mac: Option<MacAddress>) {
         self.state.lock().expect("poisoned").self_unanswered_mac = mac;
+    }
+
+    /// Let each removal of a leftover FDB row on this VNI wait 30 s and fail
+    /// without an answer: to the write if the flag is set, to the check before
+    /// it otherwise. Nothing reaches the kernel.
+    pub fn set_silent_removals(&self, silent: Option<(EvpnInstanceId, bool)>) {
+        self.state.lock().expect("poisoned").silent_removals = silent;
+    }
+
+    /// When each of those waits began.
+    #[must_use]
+    pub fn silent_waits(&self) -> Vec<tokio::time::Instant> {
+        self.state.lock().expect("poisoned").silent_waits.clone()
     }
 
     /// Inject a `KernelTooOld` failure (permanent, unretryable).

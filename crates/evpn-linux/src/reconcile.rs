@@ -1191,6 +1191,8 @@ struct ActorState {
     /// state). A second crash inside the deferral window re-adopts
     /// harmlessly in the next process (ADR-0079 rule 4).
     fdb_adoption_reap_after: Option<Instant>,
+    /// When the cleanup of leftover FDB rows last had to stop at this VNI.
+    leftover_stopped: BTreeMap<EvpnInstanceId, Instant>,
     /// ADR-0079 L3 sweep: crash-leftover VRF routes adopted from the
     /// first successful `dump_l3_adoption_candidates` of this process
     /// lifetime — marker rows (`proto bgp` + onlink in a configured
@@ -1370,6 +1372,7 @@ impl ActorState {
             adopted_fdb: BTreeMap::new(),
             repaired_self: BTreeSet::new(),
             fdb_adoption_reap_after: None,
+            leftover_stopped: BTreeMap::new(),
             adopted_l3_routes: BTreeMap::new(),
             adopted_l3_neighbors: BTreeMap::new(),
             adopted_l3_fdb: BTreeMap::new(),
@@ -2655,6 +2658,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // clamping a check slower than `periodic_dump` to completion
         // time so it does not leave the timer overdue and fire again
         // immediately.
+        let mut stale_rows = Vec::new();
         if self.state.adoption_done && !adoption_flipped_this_pass && !self.state.drift_disabled {
             let due = drift_check_due(
                 self.state.last_drift_check,
@@ -2668,6 +2672,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         &snapshot,
                         intent.remote_macs.as_ref(),
                         !intent.ip_vrfs.is_empty() && self.state.l3_adoption_reap_after.is_some(),
+                        &mut stale_rows,
                     )
                     .await
             {
@@ -2682,7 +2687,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // ADR-0079 slice 2: drop claimed rows from the adopted set
         // and, once the deferral has elapsed and this pass converged
         // cleanly, reap adopted-but-unclaimed single-dst rows.
-        self.reap_adopted_fdb(
+        self.remove_leftover_fdb(
+            stale_rows,
             &snapshot,
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
@@ -4781,6 +4787,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         allow_l3_unreferenced_cleanup: bool,
+        stale_rows: &mut Vec<(FdbVlanKey, u32)>,
     ) -> bool {
         use crate::dataplane::KernelNexthopKind;
         use crate::nh_id_alloc::NhIdAllocator;
@@ -4973,8 +4980,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // (3) Stale tagged FDB rows from a prior daemon — emit
-        //     `remove_fdb_nhg_row` for any FDB row whose `nh_id` is
+        // (3) Stale tagged FDB rows from a prior daemon — collect
+        //     for `remove_leftover_fdb` any FDB row whose `nh_id` is
         //     in our tag space but neither tracked nor owned **and
         //     not currently desired**. The `desired` guard is the
         //     safety net for a `(VNI, MAC)` whose install hasn't
@@ -4987,7 +4994,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //     op naturally; if the row is *also* genuinely stale,
         //     the install path's REPLACE semantics will overwrite
         //     the `nh_id` cleanly.
-        let stale_rows: Vec<(EvpnInstanceId, Option<u16>, MacAddress, u32)> = snapshot
+        *stale_rows = snapshot
             .iter_fdb()
             .filter_map(|((vni, mac), entry)| {
                 let nh_id = entry.nh_id?;
@@ -5003,40 +5010,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if desired.get(vni, mac).is_some() {
                     return None;
                 }
-                Some((vni, entry.vlan, mac, nh_id))
+                Some(((vni, entry.vlan, mac), nh_id))
             })
             .collect();
-        for (vni, vlan, mac, nh_id) in stale_rows {
-            self.state.progress.checkpoint();
-            match self
-                .dataplane
-                .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
-                .await
-            {
-                Ok(()) => tracing::info!(
-                    ?vni,
-                    %mac,
-                    "drift: removed stale tagged FDB row left over from prior daemon"
-                ),
-                // No ownership hangs on this row, so there is nothing to
-                // settle: the next drift pass reads the kernel again.
-                Err(e) if e.stops_fdb_pass() => {
-                    tracing::warn!(
-                        error = %e,
-                        ?vni,
-                        %mac,
-                        "drift: stale FDB row remove unanswered; leaving the rest for the next check"
-                    );
-                    break;
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    ?vni,
-                    %mac,
-                    "drift: stale FDB row remove failed; deferring"
-                ),
-            }
-        }
 
         // (4) Untracked tagged NHIDs — fold into adopted_unreferenced
         //     and run `cleanup_unreferenced_adoptions` IN-LINE below.
@@ -6362,49 +6338,117 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    async fn reap_adopted_fdb(
+    /// Remove `stale_rows` from the drift check and, once their deadline has
+    /// passed and this pass converged, the adopted rows that no route claimed.
+    /// The first unanswered call ends the pass for all of them, and its VNI
+    /// goes last in the next one, so that a silent device can't block the rest.
+    async fn remove_leftover_fdb(
         &mut self,
+        stale_rows: Vec<(FdbVlanKey, u32)>,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
         pass_had_failures: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
+        let state = &mut self.state;
+        let owned = &state.owned;
+        state
+            .adopted_flood
+            .retain(|&(vni, dst)| !owned.owns_flood(vni, dst));
+        state
+            .adopted_fdb
+            .retain(|&(vni, vlan, mac), _| owned.get(vni, mac).is_none_or(|o| o.vlan != vlan));
         // Any FDB-family write whose reply was lost leaves the pass's
         // view behind the kernel; no adopted-row delete may aim from it.
-        if self.state.pending_fdb_attempt.is_some() {
+        let unsettled = self.state.pending_fdb_attempt.is_some();
+        if unsettled {
             tracing::debug!("adopted FDB reaps withheld until the unconfirmed FDB write settles");
-            return;
         }
-        self.reap_adopted_flood(snapshot, desired, instances, pass_had_failures)
-            .await;
-        // A flood reap whose reply was lost leaves the row unknown;
-        // no later FDB delete may aim from that stale view.
-        if self.state.pending_fdb_attempt.is_some() || self.state.adopted_fdb.is_empty() {
-            return;
+        let reap_after = self.state.fdb_adoption_reap_after;
+        let reap =
+            !unsettled && !pass_had_failures && reap_after.is_some_and(|at| Instant::now() >= at);
+        let mut vnis: BTreeSet<_> = stale_rows.iter().map(|(key, _)| key.0).collect();
+        if reap {
+            vnis.extend(self.state.adopted_flood.iter().map(|key| key.0));
+            vnis.extend(self.state.adopted_fdb.keys().map(|key| key.0));
         }
-        {
-            let ActorState {
-                adopted_fdb, owned, ..
-            } = &mut self.state;
-            adopted_fdb
-                .retain(|&(vni, vlan, mac), _| owned.get(vni, mac).is_none_or(|o| o.vlan != vlan));
+        let mut vnis: Vec<_> = vnis.into_iter().collect();
+        vnis.sort_by_key(|vni| self.state.leftover_stopped.get(vni));
+        for vni in vnis {
+            let stopped = self.remove_stale_rows(vni, &stale_rows).await
+                || reap
+                    && (self
+                        .reap_adopted_flood(vni, snapshot, desired, instances)
+                        .await
+                        || self
+                            .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
+                            .await);
+            if stopped {
+                self.state.leftover_stopped.insert(vni, Instant::now());
+                return;
+            }
         }
-        if pass_had_failures {
-            return;
+    }
+
+    /// Remove the stale tagged rows of one VNI. `true` ends the pass: a call
+    /// got no answer.
+    async fn remove_stale_rows(
+        &mut self,
+        stale_vni: EvpnInstanceId,
+        stale_rows: &[(FdbVlanKey, u32)],
+    ) -> bool {
+        for &((vni, vlan, mac), nh_id) in stale_rows.iter().filter(|(key, _)| key.0 == stale_vni) {
+            self.state.progress.checkpoint();
+            match self
+                .dataplane
+                .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
+                .await
+            {
+                Ok(()) => tracing::info!(
+                    ?vni,
+                    %mac,
+                    "drift: removed stale tagged FDB row left over from prior daemon"
+                ),
+                // No ownership hangs on this row, so there is nothing to
+                // settle: the next drift pass reads the kernel again.
+                Err(e) if e.stops_fdb_pass() => {
+                    tracing::warn!(
+                        error = %e,
+                        ?vni,
+                        %mac,
+                        "drift: stale FDB row remove unanswered; leaving the rest for the next check"
+                    );
+                    return true;
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    ?vni,
+                    %mac,
+                    "drift: stale FDB row remove failed; deferring"
+                ),
+            }
         }
-        let Some(reap_after) = self.state.fdb_adoption_reap_after else {
-            return;
-        };
-        if Instant::now() < reap_after {
-            return;
-        }
+        false
+    }
+
+    /// Reap the adopted unicast rows of one VNI. `true` ends the pass: a call
+    /// got no answer, or a newer intent is waiting.
+    async fn reap_adopted_fdb(
+        &mut self,
+        reap_vni: EvpnInstanceId,
+        snapshot: &KernelSnapshot,
+        desired: &RemoteMacTable,
+        instances: &EvpnInstanceTable,
+        unconfirmed: &BTreeSet<FdbVlanKey>,
+    ) -> bool {
         // Snapshot the keys into a Vec so the loop body can mutate
         // `adopted_fdb`; cheaper than cloning the tree structure.
         let candidates: Vec<_> = self
             .state
             .adopted_fdb
-            .iter()
+            .range((reap_vni, None, MacAddress::new([0; 6]))..)
+            .take_while(|(key, _)| key.0 == reap_vni)
             .map(|(&key, &dst)| (key, dst))
             .collect();
         for (key @ (vni, vlan, mac), dst) in candidates {
@@ -6441,7 +6485,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .reap_remote_fdb(vni, vlan, mac, dst, current)
                 .await
             {
-                Ok(crate::ReapOutcome::Deferred) => break,
+                Ok(crate::ReapOutcome::Deferred) => return true,
                 Ok(crate::ReapOutcome::Replaced) => {
                     self.state.adopted_fdb.remove(&key);
                 }
@@ -6464,7 +6508,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 vlan,
                             }));
                     }
-                    break;
+                    return true;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -6476,33 +6520,26 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+        false
     }
 
-    /// ADR-0079 reap for adopted zero-MAC flood destinations: same
-    /// deadline and convergence gate as the single-dst reap. A desired
-    /// destination is re-claimed by the diff's idempotent append instead.
+    /// [`Self::reap_adopted_fdb`] for adopted zero-MAC flood destinations. A
+    /// desired destination is re-claimed by the diff's idempotent append
+    /// instead.
     async fn reap_adopted_flood(
         &mut self,
+        reap_vni: EvpnInstanceId,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
-        pass_had_failures: bool,
-    ) {
-        let owned = &self.state.owned;
-        self.state
-            .adopted_flood
-            .retain(|&(vni, dst)| !owned.owns_flood(vni, dst));
-        if self.state.adopted_flood.is_empty() || pass_had_failures {
-            return;
-        }
-        if self
+    ) -> bool {
+        let candidates: Vec<_> = self
             .state
-            .fdb_adoption_reap_after
-            .is_none_or(|reap_after| Instant::now() < reap_after)
-        {
-            return;
-        }
-        let candidates: Vec<_> = self.state.adopted_flood.iter().copied().collect();
+            .adopted_flood
+            .range((reap_vni, IpAddr::from([0; 4]))..)
+            .take_while(|key| key.0 == reap_vni)
+            .copied()
+            .collect();
         for (vni, dst) in candidates {
             self.state.progress.checkpoint();
             if instances.get(vni).is_none()
@@ -6536,7 +6573,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if matches!(&e, DataplaneError::Unconfirmed(_)) {
                         self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op));
                     }
-                    break;
+                    return true;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -6548,13 +6585,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+        false
     }
 
     /// ADR-0079 L3 reap: remove adopted crash-leftover L3 rows (VRF
     /// routes, L3 neighbors, L3VXLAN FDB) that no Type 5 re-claimed,
     /// once the deferral deadline has passed and the current L3 pass
     /// had no failed ops (the same convergence gate as
-    /// [`Self::reap_adopted_fdb`] — reaping before BGP reconverges is
+    /// [`Self::remove_leftover_fdb`] — reaping before BGP reconverges is
     /// the known traffic-gap failure mode).
     ///
     /// Claims are implicit (ADR-0079 rule 2): every L3 add applies
