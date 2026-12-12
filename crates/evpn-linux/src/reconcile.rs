@@ -291,9 +291,10 @@ fn bounded_apply_error(error: &str) -> String {
     error[..end].chars().filter(|c| !c.is_control()).collect()
 }
 
-/// FDB op shapes whose outcome a snapshot can settle; NHG writes keep
-/// their own bookkeeping and are only gated.
-fn is_fdb_settlement_shape(op: &DataplaneOp) -> bool {
+/// Every mutation that writes an FDB row or flood destination. An
+/// unknown outcome is held for the next snapshot to settle and withholds
+/// the rest of that pass's FDB plan.
+fn is_fdb_write(op: &DataplaneOp) -> bool {
     matches!(
         op,
         DataplaneOp::AddRemoteFdb { .. }
@@ -303,17 +304,9 @@ fn is_fdb_settlement_shape(op: &DataplaneOp) -> bool {
             | DataplaneOp::RemovePeerSyncFdb { .. }
             | DataplaneOp::AddFloodFdb { .. }
             | DataplaneOp::RemoveFloodFdb { .. }
+            | DataplaneOp::InstallFdbNhg { .. }
+            | DataplaneOp::RemoveFdbNhg { .. }
     )
-}
-
-/// Every mutation that writes an FDB row or flood destination; an
-/// unknown outcome withholds the rest of that pass's FDB plan.
-fn is_fdb_write(op: &DataplaneOp) -> bool {
-    is_fdb_settlement_shape(op)
-        || matches!(
-            op,
-            DataplaneOp::InstallFdbNhg { .. } | DataplaneOp::RemoveFdbNhg { .. }
-        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +324,18 @@ fn row_is_ours(row: &KernelFdbEntry, nh_id: Option<u32>, dst: Option<IpAddr>) ->
     row.is_extern_learned() && row.nh_id == nh_id && row.dst == dst
 }
 
+/// `true` when `row` is our marked row pointing at this group's nexthop.
+fn row_names_group(
+    row: &KernelFdbEntry,
+    group_key: crate::group_state::AliasGroupKey,
+    state: &ActorState,
+) -> bool {
+    state
+        .groups
+        .group(&group_key)
+        .is_some_and(|group| row_is_ours(row, Some(group.id), None))
+}
+
 /// `true` for our marked remote row with no bridge-master leg — the
 /// VXLAN self row landed but the two-leg write is incomplete.
 fn row_is_self_only(row: &KernelFdbEntry) -> bool {
@@ -338,6 +343,10 @@ fn row_is_self_only(row: &KernelFdbEntry) -> bool {
 }
 
 /// Compare this attempt with the fresh row and the value owned before the write.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match keeps every FDB write shape's settlement rule together"
+)]
 fn fdb_attempt_outcome(
     op: &DataplaneOp,
     snapshot: &KernelSnapshot,
@@ -397,6 +406,46 @@ fn fdb_attempt_outcome(
                 Some(_) => Replaced,
             }
         }
+        DataplaneOp::InstallFdbNhg {
+            vni,
+            mac,
+            vlan,
+            group_key,
+            ..
+        } => match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
+            // A dump can miss a live row. Own the key until a write or
+            // delete with a confirmed reply proves its state. A plain claim
+            // stays plain: its delete goes by MAC and removes either shape.
+            None if prior(*vni, *mac, *vlan).is_some()
+                || state.adopted_fdb.contains_key(&(*vni, *vlan, *mac)) =>
+            {
+                Retry
+            }
+            None => Applied,
+            Some(row) if row_names_group(row, *group_key, state) => Applied,
+            // The plain row a conversion replaces still stands.
+            Some(row)
+                if prior(*vni, *mac, *vlan)
+                    .map(Some)
+                    .or_else(|| state.adopted_fdb.get(&(*vni, *vlan, *mac)).copied())
+                    .is_some_and(|dst| row.matches_adopted(dst)) =>
+            {
+                Retry
+            }
+            Some(_) => Replaced,
+        },
+        DataplaneOp::RemoveFdbNhg {
+            vni,
+            mac,
+            vlan,
+            group_key,
+        } => match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
+            // The diff repeats the delete even without a row; only its
+            // reply releases the group.
+            None => Retry,
+            Some(row) if row_names_group(row, *group_key, state) => Retry,
+            Some(_) => Replaced,
+        },
         DataplaneOp::AddPeerSyncFdb {
             vni,
             mac,
@@ -1593,6 +1642,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // This complete dump settles the previous write even if intent
             // keeps changing. Only planning new writes needs fresh probes.
             self.settle_pending_fdb_attempt(&snapshot, intent.remote_macs.as_ref());
+            // Collect the group the settlement released before this pass
+            // can hold cleanup again with another lost reply.
+            let _ = self.drain_pending_deletes().await;
             if self.intent_rx.borrow().generation != intent.generation {
                 return;
             }
@@ -3311,10 +3363,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 Err(err) => {
                     if matches!(&err, DataplaneError::Unconfirmed(_)) {
-                        // Keep the exact attempted op; a coordinator
-                        // write keeps its own bookkeeping but still
-                        // withholds later FDB writes.
-                        if is_fdb_settlement_shape(op) {
+                        // Keep the exact attempted op for the next
+                        // snapshot to settle.
+                        if is_fdb_write(op) {
                             self.state.pending_fdb_attempt =
                                 Some(PendingFdbAttempt::Op(op.clone()));
                         }
@@ -4241,7 +4292,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //     op naturally; if the row is *also* genuinely stale,
         //     the install path's REPLACE semantics will overwrite
         //     the `nh_id` cleanly.
-        let stale_rows: Vec<(EvpnInstanceId, Option<u16>, MacAddress)> = snapshot
+        let stale_rows: Vec<(EvpnInstanceId, Option<u16>, MacAddress, u32)> = snapshot
             .iter_fdb()
             .filter_map(|((vni, mac), entry)| {
                 let nh_id = entry.nh_id?;
@@ -4257,17 +4308,32 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if desired.get(vni, mac).is_some() {
                     return None;
                 }
-                Some((vni, entry.vlan, mac))
+                Some((vni, entry.vlan, mac, nh_id))
             })
             .collect();
-        for (vni, vlan, mac) in stale_rows {
+        for (vni, vlan, mac, nh_id) in stale_rows {
             self.state.progress.checkpoint();
-            match self.dataplane.remove_fdb_nhg_row(vni, mac, vlan).await {
+            match self
+                .dataplane
+                .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
+                .await
+            {
                 Ok(()) => tracing::info!(
                     ?vni,
                     %mac,
                     "drift: removed stale tagged FDB row left over from prior daemon"
                 ),
+                // No ownership hangs on this row, so there is nothing to
+                // settle: the next drift pass reads the kernel again.
+                Err(e @ DataplaneError::Unconfirmed(_)) => {
+                    tracing::warn!(
+                        error = %e,
+                        ?vni,
+                        %mac,
+                        "drift: stale FDB row remove reply lost; leaving the rest for the next check"
+                    );
+                    break;
+                }
                 Err(e) => tracing::warn!(
                     error = %e,
                     ?vni,
@@ -5413,6 +5479,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Settle the attempt against the first complete snapshot since it
     /// failed, by its own key/value and never by current intent.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one settlement keeps each write shape's ownership effect together"
+    )]
     fn settle_pending_fdb_attempt(&mut self, snapshot: &KernelSnapshot, desired: &RemoteMacTable) {
         let Some(attempt) = self.state.pending_fdb_attempt.take() else {
             return;
@@ -5446,6 +5516,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         match fdb_attempt_outcome(&op, snapshot, &self.state) {
             FdbSettlement::Applied => self.record_success(&op, desired),
             FdbSettlement::Retry => {
+                self.release_attempted_group_ref(&op);
                 // A partially installed scalar row still needs a reap on withdrawal.
                 if let DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
                 | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. } = &op
@@ -5465,8 +5536,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             FdbSettlement::Replaced => {
                 // Another writer's row holds the key: release a stale
-                // single-dst claim so nothing deletes it. An FDB-NHG
-                // claim keeps its bookkeeping until marker loss.
+                // claim so nothing deletes it.
+                self.release_attempted_group_ref(&op);
                 let released = match &op {
                     DataplaneOp::AddFloodFdb { vni, dst }
                     | DataplaneOp::RemoveFloodFdb { vni, dst } => {
@@ -5479,8 +5550,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         .peer_sync
                         .remove(&(*vni, *vlan, *mac))
                         .is_some(),
+                    DataplaneOp::RemoveFdbNhg {
+                        vni,
+                        mac,
+                        group_key,
+                        ..
+                    } => {
+                        release_fdb_nhg_group_refs(&mut self.state, *vni, *mac, *group_key);
+                        self.state.owned.record_withdrawn(*vni, *mac).is_some()
+                    }
                     DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. } => {
+                    | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
+                    | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. } => {
                         let single_dst = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
                             matches!(entry.kind, OwnedEntryKind::SingleDst { .. })
                         });
@@ -5516,6 +5597,27 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                      (row preserved)"
                 );
             }
+        }
+    }
+
+    /// Drop the group reference an unconfirmed `InstallFdbNhg` held while
+    /// its row might have been live, unless the MAC already owned a row on
+    /// that group before the attempt.
+    fn release_attempted_group_ref(&mut self, op: &DataplaneOp) {
+        let DataplaneOp::InstallFdbNhg {
+            vni,
+            mac,
+            group_key,
+            ..
+        } = op
+        else {
+            return;
+        };
+        let still_owned = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
+            matches!(entry.kind, OwnedEntryKind::FdbNhg { group_key: owned } if owned == *group_key)
+        });
+        if !still_owned {
+            release_fdb_nhg_group_refs(&mut self.state, *vni, *mac, *group_key);
         }
     }
 
@@ -9584,25 +9686,41 @@ where
     // dst-shaped row at this MAC and rejects in-place dst→nhid
     // conversion with -EOPNOTSUPP, so delete it now — immediately
     // before the nhid install, so the forwarding gap is bounded by
-    // one netlink round-trip for this one MAC. `remove_fdb_nhg_row`
-    // deletes by MAC regardless of the row's shape and treats ENOENT
-    // as ACK, so a row that vanished since the snapshot is harmless.
-    if convert_from_dst && let Err(e) = dataplane.remove_fdb_nhg_row(vni, mac, vlan).await {
-        rollback_partial_install(state, &new_members, new_group, "install_convert");
-        return Err(e);
-    }
+    // one netlink round-trip for this one MAC. A row that vanished or
+    // moved to a nexthop since the snapshot is harmless: the delete
+    // skips it and the install replaces it.
+    let cleared = if convert_from_dst {
+        dataplane.remove_fdb_nhg_row(vni, mac, vlan, None).await
+    } else {
+        Ok(())
+    };
     // Step 3: install the FDB row pointing at the group. On failure,
     // roll back the newly-created group (if any) and members — they
     // have no MAC ref yet, so they're true orphans without rollback.
-    if let Err(e) = dataplane
-        .install_fdb_nhg_row(vni, mac, vlan, group_id)
-        .await
-    {
-        rollback_partial_install(state, &new_members, new_group, "install_step3");
-        return Err(e);
+    let written = match cleared {
+        Ok(()) => {
+            dataplane
+                .install_fdb_nhg_row(vni, mac, vlan, group_id)
+                .await
+        }
+        failed => failed,
+    };
+    match written {
+        Ok(()) => {
+            state.groups.record_mac_ref(group_key, vni, mac);
+            Ok(())
+        }
+        // The row may be live and name this group, so the attempt keeps
+        // the reference until the next snapshot settles it.
+        Err(e @ crate::error::DataplaneError::Unconfirmed(_)) => {
+            state.groups.record_mac_ref(group_key, vni, mac);
+            Err(e)
+        }
+        Err(e) => {
+            rollback_partial_install(state, &new_members, new_group, "install_row");
+            Err(e)
+        }
     }
-    state.groups.record_mac_ref(group_key, vni, mac);
-    Ok(())
 }
 
 /// Update path: per-VTEP members (added, incl. the ADR-0083 standby)
@@ -9725,8 +9843,13 @@ async fn apply_remove_fdb_nhg<D>(
 where
     D: crate::dataplane::NexthopOps,
 {
-    // FDB row first (ADR §5 invariant 2).
-    dataplane.remove_fdb_nhg_row(vni, mac, vlan).await?;
+    // FDB row first (ADR §5 invariant 2). The claim can outlive the row:
+    // another controller's row at the key uses a different nexthop.
+    if let Some(nh_id) = state.groups.group(&group_key).map(|group| group.id) {
+        dataplane
+            .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
+            .await?;
+    }
     release_fdb_nhg_group_refs(state, vni, mac, group_key);
     Ok(())
 }
