@@ -186,11 +186,16 @@ ends the run INVALID with the cause and the attempted bytes.
 
 These counts are exact and a mismatch is INVALID: two walks per capture, no
 walk outside a sealed grouped capture, projections equal to walks times rows,
-keys equal to rows, and `2 × rows + 4` announcements per receiver (the seed,
-two fills, one recovery replay and the recovery probe). Slab slots have a
-lower bound only, since vacant slots depend on reuse order. Polls and resync
-slices per phase have a lower bound of one, since they depend on how the
-harness's draining meets the resync tick.
+keys equal to rows, and `2 × rows + 3` announcements per receiver besides the
+recovery probe (the seed, two fills and one recovery replay). Below 10,000 rows
+the recovery probe is announced exactly once. From 10,000 rows, the daemon's
+limit for resyncing in pages, it may be announced twice to at most 64
+receivers: a member that resyncs through a paged reconcile sends a mid-scan
+change at once as a repair, and again, unchanged, if its scan has yet to reach
+that key. A smoke is below that limit, so it cannot cover the paged path. Slab
+slots have a lower bound only, since vacant slots depend on reuse order. Polls
+and resync slices per phase have a lower bound of one, since they depend on how
+the harness's draining meets the resync tick.
 
 Independent checks fold both accepted RIB envelopes and decoded TCP UPDATEs.
 After recovery each client must have the correct keys, origin, next hop, AS path
