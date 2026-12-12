@@ -4378,14 +4378,14 @@ is one number applied to every session. "Enable it, but not on the hot
 full-table peers" is not a posture this knob offers — it is the whole
 daemon, or nothing.
 
-**Sizing the choice.** Retention at the default size is
-**partial-table**, not complete. Budget roughly:
-
-```
-sum over nonempty peer caches (
-  ~1 KiB + min(max(1, cache_size), recorded decisions for that peer) × ~600 B
-)
-```
+**Sizing the choice.** `cache_size` limits decisions, not bytes. For each
+session, budget for the LRU index and one decision per retained key, plus
+one copy of the communities and AS path per UPDATE with at least one live
+decision. Next hops and policy modifications are per decision. With 64
+prefixes in one UPDATE, 1,000 standard communities take 4,000 bytes of
+payload once. With one prefix per UPDATE, the same communities can take
+256,000 bytes across those 64 entries. Separate UPDATEs do not share a
+snapshot, even when their attributes match.
 
 Each session also remembers every key the cap evicts, so an evicted prefix
 answers `evicted` rather than `not_seen`. That memory grows only after
@@ -4396,19 +4396,10 @@ about 72 MB if every evicted key carries a nonzero Add-Path identifier. Past
 the cap the session stops recording and answers `evicted` for any prefix it
 has no record of.
 
-The one-time term covers the LRU's list sentinels and first hash-table
-allocation. The first insertion in the minimal allocation probe requested
-1,428 heap bytes; the estimate above budgets about 1.6 KiB for one entry.
-The ~600 B term includes the growing index and entry payload at larger
-occupancy. Actual memory depends on attributes, occupancy, and allocator.
-There is no fixed 154 KiB reservation per session. The allocation discussion
-in [ADR-0073](../adr/0073-import-policy-explain.md) and the historical
-[`explain-cache opt-in receipt`](../perf/explain-cache-opt-in-2026-07.md)
-describe the previous eager index and should not be used to predict the
-memory saved by this change. The
-[October 2026 quiet-host receipt](../perf/explain-cache-quiet-host-2026-10.md)
-measures the current lazy index in a running daemon. The configured ceiling
-bounds retained decisions per session, not total daemon memory.
+The index grows as entries arrive. A withdrawal keeps a lightweight
+decision but releases its reference to the UPDATE. The last such release
+frees the snapshot. The [October 2026 quiet-host receipt](../perf/explain-cache-quiet-host-2026-10.md)
+measures the lazy index before snapshot sharing.
 
 This is **diagnostic state only** — it never affects which routes are
 accepted. Scope is IPv4 / IPv6 unicast. The cache resets on peer session

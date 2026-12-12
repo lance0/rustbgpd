@@ -1,6 +1,6 @@
 //! Import-explain cache write microbenchmarks.
 //!
-//! The clone component uses the real compact policy context. The cache groups
+//! The clone component shares an UPDATE's policy context. The cache groups
 //! exercise the actual bounded `ImportDecisionCache::insert` seam after the
 //! cache is full, with a fresh key and `CachedDecision` for every write. They
 //! do not measure full UPDATE decoding or policy evaluation.
@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use rustbgpd_policy::RouteModifications;
 use rustbgpd_transport::{
     CachedDecision, CachedOutcome, CachedPolicyContext, ExplainSnapshotBenchCache,
@@ -30,13 +30,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const CACHE_CAPACITY: usize = 4_096;
 
-fn policy_context(as_path_hops: u32, communities: usize) -> CachedPolicyContext {
+fn policy_context(as_path_hops: u32, communities: usize) -> Arc<CachedPolicyContext> {
     let as_path = AsPath {
         segments: vec![AsPathSegment::AsSequence(
             (0..as_path_hops).map(|i| 65_000 + i).collect(),
         )],
     };
-    CachedPolicyContext {
+    Arc::new(CachedPolicyContext {
         extended_communities: vec![ExtendedCommunity::new(0x0002_FDE8_0000_0064)],
         communities: (0..communities as u32)
             .map(|i| (65_001u32 << 16) | i)
@@ -49,7 +49,7 @@ fn policy_context(as_path_hops: u32, communities: usize) -> CachedPolicyContext 
         as_path: Some(as_path),
         local_pref: Some(100),
         med: Some(50),
-    }
+    })
 }
 
 fn modifications() -> RouteModifications {
@@ -60,13 +60,13 @@ fn modifications() -> RouteModifications {
     }
 }
 
-fn decision(context: &CachedPolicyContext, matched_policy: &Arc<str>) -> CachedDecision {
+fn decision(context: &Arc<CachedPolicyContext>, matched_policy: &Arc<str>) -> CachedDecision {
     CachedDecision {
         outcome: CachedOutcome::Permit,
         matched_policy: Some(Arc::clone(matched_policy)),
         rpki: RpkiValidation::NotFound,
         aspa: AspaValidation::Unknown,
-        policy_context: context.clone(),
+        policy_context: Arc::clone(context),
         next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
         modifications: modifications(),
         evaluated_at: SystemTime::now(),
@@ -84,7 +84,7 @@ fn key(path_id: u32) -> ImportDecisionKey {
 }
 
 fn full_cache(
-    context: &CachedPolicyContext,
+    context: &Arc<CachedPolicyContext>,
     matched_policy: &Arc<str>,
 ) -> ExplainSnapshotBenchCache {
     let mut cache = ExplainSnapshotBenchCache::with_capacity(CACHE_CAPACITY);
@@ -95,18 +95,10 @@ fn full_cache(
 }
 
 fn bench_explain_snapshot(c: &mut Criterion) {
-    let mut clones = c.benchmark_group("explain_snapshot_cached_policy_context_clone");
-    for (label, hops, communities) in [("typical", 4, 4), ("heavy", 24, 64)] {
-        let context = policy_context(hops, communities);
-        clones.bench_with_input(
-            BenchmarkId::from_parameter(label),
-            &context,
-            |b, context| {
-                b.iter(|| std::hint::black_box(std::hint::black_box(context).clone()));
-            },
-        );
-    }
-    clones.finish();
+    let context = policy_context(4, 4);
+    c.bench_function("explain_snapshot_shared_context_clone", |b| {
+        b.iter(|| std::hint::black_box(Arc::clone(std::hint::black_box(&context))));
+    });
 
     let mut writes = c.benchmark_group("explain_snapshot_full_cache_insert");
     for (label, hops, communities) in [("typical", 4, 4), ("heavy", 24, 64)] {

@@ -158,10 +158,8 @@ pub struct CachedDecision {
     pub rpki: RpkiValidation,
     /// ASPA path-verification state at evaluation time.
     pub aspa: AspaValidation,
-    /// Pre-policy context fields exactly as the policy evaluator saw them.
-    /// Cloned at the eval site only when import explain is enabled; the
-    /// original UPDATE path is unchanged.
-    pub policy_context: CachedPolicyContext,
+    /// One pre-policy snapshot shared by all decisions from the same UPDATE.
+    pub policy_context: Arc<CachedPolicyContext>,
     /// The next-hop the evaluation context saw. Stored separately
     /// because it is not part of `policy_context`: MP-unicast routes carry it
     /// in `MP_REACH` framing, which is stripped before route attributes are
@@ -494,8 +492,12 @@ impl ImportDecisionCache {
     /// anyway.
     pub fn mark_withdrawn(&mut self, key: &ImportDecisionKey) {
         if let Some(decision) = self.entries.as_mut().and_then(|e| e.get_mut(key)) {
+            // Tombstones must release the UPDATE without allocating a
+            // replacement context for each withdrawn prefix.
+            static EMPTY: std::sync::LazyLock<Arc<CachedPolicyContext>> =
+                std::sync::LazyLock::new(Arc::default);
             decision.outcome = CachedOutcome::Withdrawn;
-            decision.policy_context = CachedPolicyContext::default();
+            decision.policy_context = Arc::clone(&EMPTY);
             decision.modifications = RouteModifications::default();
         }
     }
@@ -590,6 +592,15 @@ impl ImportDecisionCache {
         self.entries.as_ref().map_or(0, LruCache::len)
     }
 
+    // Inspect the retained entries directly: lookup clones its result.
+    #[cfg(test)]
+    pub(super) fn decisions(&self) -> impl Iterator<Item = &CachedDecision> {
+        self.entries
+            .iter()
+            .flat_map(LruCache::iter)
+            .map(|(_, decision)| decision)
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.as_ref().is_none_or(LruCache::is_empty)
@@ -635,7 +646,7 @@ mod tests {
             matched_policy: Some("test-permit".into()),
             rpki: RpkiValidation::NotFound,
             aspa: AspaValidation::Unknown,
-            policy_context: CachedPolicyContext::default(),
+            policy_context: Arc::default(),
             next_hop: None,
             modifications: RouteModifications::default(),
             evaluated_at: SystemTime::UNIX_EPOCH,
@@ -649,7 +660,7 @@ mod tests {
             matched_policy: Some("test-deny".into()),
             rpki: RpkiValidation::NotFound,
             aspa: AspaValidation::Unknown,
-            policy_context: CachedPolicyContext::default(),
+            policy_context: Arc::default(),
             next_hop: None,
             modifications: RouteModifications::default(),
             evaluated_at: SystemTime::UNIX_EPOCH,
@@ -719,14 +730,15 @@ mod tests {
         // churny peer can't fill the LRU with full-payload dead entries.
         let mut cache = ImportDecisionCache::with_capacity(4);
         let mut decision = permit_at(0);
-        decision.policy_context = CachedPolicyContext {
+        decision.policy_context = Arc::new(CachedPolicyContext {
             communities: vec![100],
             as_path: Some(rustbgpd_wire::AsPath {
                 segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
             }),
             as_path_len: 1,
             ..CachedPolicyContext::default()
-        };
+        });
+        let live = Arc::downgrade(&decision.policy_context);
         decision.modifications = RouteModifications {
             set_local_pref: Some(150),
             ..RouteModifications::default()
@@ -737,10 +749,11 @@ mod tests {
             LookupResult::Hit(d) => {
                 assert_eq!(d.outcome, CachedOutcome::Withdrawn);
                 assert_eq!(
-                    d.policy_context,
+                    *d.policy_context,
                     CachedPolicyContext::default(),
                     "policy context dropped on withdraw"
                 );
+                assert!(live.upgrade().is_none());
                 assert!(
                     d.modifications.set_local_pref.is_none(),
                     "modifications dropped on withdraw"

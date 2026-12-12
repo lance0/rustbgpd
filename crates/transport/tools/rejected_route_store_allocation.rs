@@ -31,8 +31,7 @@ pub mod import_decision_cache;
 pub mod rejected_routes;
 
 use import_decision_cache::{
-    CachedDecision, CachedOutcome, CachedPolicyContext, ImportDecisionCache, ImportDecisionKey,
-    LookupResult,
+    CachedDecision, CachedOutcome, ImportDecisionCache, ImportDecisionKey, LookupResult,
 };
 use rejected_routes::{DEFAULT_REJECT_RETENTION_CAPACITY, RejectedRouteEntry, RejectedRouteStore};
 
@@ -263,7 +262,7 @@ fn decision() -> CachedDecision {
         matched_policy: None,
         rpki: RpkiValidation::NotFound,
         aspa: AspaValidation::Unknown,
-        policy_context: CachedPolicyContext::default(),
+        policy_context: std::sync::Arc::default(),
         next_hop: None,
         modifications: Default::default(),
         evaluated_at: SystemTime::UNIX_EPOCH,

@@ -3,8 +3,7 @@ use super::*;
 #[tokio::test]
 async fn explain_command_rejects_oversized_all_path_answer() {
     use super::import_decision_cache::{
-        AllPathMatchLimitExceeded, CachedDecision, CachedOutcome, CachedPolicyContext,
-        ImportDecisionKey, LookupResult,
+        AllPathMatchLimitExceeded, CachedDecision, CachedOutcome, ImportDecisionKey, LookupResult,
     };
 
     let peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
@@ -31,7 +30,7 @@ async fn explain_command_rejects_oversized_all_path_answer() {
         matched_policy: None,
         rpki: rustbgpd_wire::RpkiValidation::NotFound,
         aspa: rustbgpd_wire::AspaValidation::Unknown,
-        policy_context: CachedPolicyContext::default(),
+        policy_context: Arc::default(),
         next_hop: None,
         modifications: RouteModifications::default(),
         evaluated_at: std::time::SystemTime::UNIX_EPOCH,

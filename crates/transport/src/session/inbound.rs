@@ -3341,7 +3341,8 @@ impl PeerSession {
         let explain_evictions_before = self.import_decision_cache.evictions_since_reset();
         let policy_summary =
             PolicyAttrSummary::from_route_attrs(&route_attrs, self.import_needs_as_path_string);
-        let cached_policy_context = explain_enabled.then(|| policy_summary.to_cached_context());
+        let cached_policy_context =
+            explain_enabled.then(|| Arc::new(policy_summary.to_cached_context()));
         let PolicyAttrSummary {
             extended_communities: update_ecs,
             communities: update_communities,
@@ -3536,7 +3537,7 @@ impl PeerSession {
                                 matched_policy: evaluation.matched_policy.clone(),
                                 rpki: rpki_state,
                                 aspa: body_aspa_state,
-                                policy_context: policy_context.clone(),
+                                policy_context: Arc::clone(policy_context),
                                 next_hop: Some(body_next_hop),
                                 modifications: result.modifications.clone(),
                                 evaluated_at: SystemTime::now(),
@@ -4187,7 +4188,7 @@ impl PeerSession {
                                     matched_policy: evaluation.matched_policy.clone(),
                                     rpki: mp_rpki_state,
                                     aspa: mp_aspa_state,
-                                    policy_context: policy_context.clone(),
+                                    policy_context: Arc::clone(policy_context),
                                     next_hop: Some(mp.next_hop),
                                     modifications: result.modifications.clone(),
                                     evaluated_at: SystemTime::now(),

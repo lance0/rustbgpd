@@ -429,6 +429,64 @@ async fn configured_route_server_attribute_discards_normalize_before_rib_and_cou
 }
 
 #[tokio::test]
+async fn import_explain_shares_one_context_per_update() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.import_explain_enabled = true;
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let entries: Vec<_> = (0..64)
+        .map(|n| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(10, 1, n, 0), 24),
+        })
+        .collect();
+    let update = UpdateMessage::build(
+        &entries,
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+            PathAttribute::Communities((0..1000).map(|i| (65002 << 16) | i).collect()),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    session.process_update(update).await;
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected accepted UPDATE");
+    };
+    assert_eq!(announced.len(), 64);
+    let decisions = session
+        .import_decision_cache
+        .decisions()
+        .collect::<Vec<_>>();
+    assert_eq!(decisions.len(), 64);
+    let mut buffers = HashMap::new();
+    for d in &decisions {
+        let communities = &d.policy_context.communities;
+        assert_eq!(communities.len(), 1000);
+        buffers.insert(
+            communities.as_ptr(),
+            communities.capacity() * size_of::<u32>(),
+        );
+    }
+    eprintln!(
+        "retained community capacity: {} bytes in {} buffers",
+        buffers.values().sum::<usize>(),
+        buffers.len()
+    );
+    assert_eq!(buffers.len(), 1);
+    assert!(
+        decisions
+            .iter()
+            .all(|d| Arc::ptr_eq(&d.policy_context, &decisions[0].policy_context))
+    );
+}
+
+#[tokio::test]
 async fn configured_discard_is_the_import_policy_and_explain_view() {
     use super::import_decision_cache::{ImportDecisionKey, LookupResult};
 
