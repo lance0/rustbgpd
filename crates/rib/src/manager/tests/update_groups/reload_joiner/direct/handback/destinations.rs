@@ -226,7 +226,15 @@ async fn partial_per_client_best_and_closed_writers_keep_healthy_members_shared(
             if closed {
                 feeds.drain(..2);
             }
-            let back = submit(&mut m, &peers, target, restore).poll().unwrap();
+            let mut reply = submit(&mut m, &peers, target, restore);
+            let back = if closed {
+                // A surviving writer can start the paged build even when
+                // the first two writers closed. Per-client best cannot.
+                assert!(reply.poll().is_none());
+                finish(&mut m, reply)
+            } else {
+                reply.poll().unwrap()
+            };
             assert_eq!(back, peers[..2]);
             assert_eq!(shared(&m), 3);
             for peer in back {
