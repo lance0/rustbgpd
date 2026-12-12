@@ -148,6 +148,11 @@ fn received_route_to_json(row: &crate::proto::ReceivedFlowSpecRouteEntry) -> ser
     })
 }
 
+/// How a listed rule separates its components.
+fn join_components(components: &[String]) -> String {
+    components.join(", ")
+}
+
 fn print_route(route: &crate::proto::FlowSpecRouteEntry) -> Result<(), CliError> {
     let components: Vec<String> = route.components.iter().map(format_component).collect();
     let actions: Vec<String> = route.actions.iter().map(format_action).collect();
@@ -167,7 +172,7 @@ fn print_route(route: &crate::proto::FlowSpecRouteEntry) -> Result<(), CliError>
     let marker = output::format_stale_marker(route.stale, route.llgr_stale);
     outln!(
         "{marker} match [{}] action [{}] from {} ({}){scope}{lease}",
-        components.join(", "),
+        join_components(&components),
         actions.join(", "),
         route.peer_address,
         output::format_family(route.afi_safi),
@@ -381,6 +386,11 @@ fn split_components(raw: &[String]) -> Vec<String> {
         let mut current = String::new();
         for token in occurrence.split_whitespace() {
             if component_type(token).is_some() && !current.is_empty() {
+                // The listing's ", " between components is not part of the
+                // value. Commas inside an expression (`==80, ==443`) stay.
+                if current.ends_with(',') {
+                    current.pop();
+                }
                 components.push(std::mem::take(&mut current));
             }
             if !current.is_empty() {
@@ -746,6 +756,23 @@ mod tests {
             );
             assert!(component_type(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_whole_listed_rule_pastes_back_as_one_match() {
+        let originals = [
+            component(1, "192.0.2.0/24", ""),
+            component(4, "", ">=1024 & <=65535"),
+            component(4, "", "==80, ==443"),
+            component(3, "", "==6"),
+            component(9, "", "0x0002/match & 0x0004"),
+        ];
+        let listed = join_components(&originals.each_ref().map(format_component));
+        let parsed: Vec<_> = split_components(std::slice::from_ref(&listed))
+            .iter()
+            .map(|text| parse_component(text).unwrap())
+            .collect();
+        assert_eq!(parsed, originals, "listed as {listed:?}");
     }
 
     #[test]
