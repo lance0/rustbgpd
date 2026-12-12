@@ -553,7 +553,10 @@ struct SighupMutationProgress<'a> {
 
 /// The failure target for the one policy-session snapshot dispatch, naming
 /// exactly the sections this reload changed.
-fn policy_snapshot_sync_target(explain_changed: bool, reject_retention_changed: bool) -> String {
+pub(crate) fn policy_snapshot_sync_target(
+    explain_changed: bool,
+    reject_retention_changed: bool,
+) -> String {
     match (explain_changed, reject_retention_changed) {
         (false, true) => "[policy.reject_retention]".to_string(),
         (true, true) => "[policy.explain], [policy.reject_retention]".to_string(),
