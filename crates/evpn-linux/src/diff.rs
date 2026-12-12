@@ -194,41 +194,16 @@ pub fn compute_diff(
     // membership and standby. In particular, single-active MACs can name
     // different advertising PEs (RFC 7432 §14.1.1); neither MAC may replace
     // the other's destination. Detect conflicts before emitting any group op.
-    let mut group_intents = BTreeMap::new();
-    let mut conflicting_groups = BTreeSet::new();
-    for (&(vni, mac), entry) in desired.iter() {
-        let Some((esi, tag)) = entry.alias_group_key else {
-            continue;
-        };
-        if !probes.is_ready(vni)
-            || !all_same_family(entry)
-            || instances.get(vni).is_some_and(|i| !i.apply_aliasing_ecmp)
-        {
-            continue;
-        }
+    let conflicting_groups = conflicting_groups(desired, probes, instances, |vni, mac| {
         // Match the NHG emission ownership gate, including the old slot
         // during VLAN conversion. A blocked MAC cannot contribute new intent;
         // its retained current group is frozen separately above.
         let vlan = desired_vlan(instances, vni);
-        if foreign.contains(vni, mac, vlan)
-            || last_applied
+        !foreign.contains(vni, mac, vlan)
+            && last_applied
                 .get(vni, mac)
-                .is_some_and(|owned| owned.vlan != vlan && foreign.contains(vni, mac, owned.vlan))
-        {
-            continue;
-        }
-        let key = AliasGroupKey::new(vni, esi, tag);
-        let intent = (group_members(entry), entry.single_active_backup_vtep_ip);
-        match group_intents.entry(key) {
-            Entry::Vacant(slot) => {
-                slot.insert(intent);
-            }
-            Entry::Occupied(slot) if slot.get() != &intent => {
-                conflicting_groups.insert(key);
-            }
-            Entry::Occupied(_) => {}
-        }
-    }
+                .is_none_or(|owned| owned.vlan == vlan || !foreign.contains(vni, mac, owned.vlan))
+    });
 
     // Pass 1 + 1b — creates / updates. Scoped to Ready instances;
     // entries for NotReady / Unbound instances contribute zero ops.
@@ -434,30 +409,6 @@ pub fn compute_diff(
     // `convert_from_dst`. Mobility-style `UpdateRemoteFdb` ops stay
     // in `updates` because they're atomic netlink REPLACE calls, no
     // remove needed.
-    // De-dupe redundant `UpdateFdbNhgMembers` ops: if the same plan
-    // also carries an `InstallFdbNhg` for the same `group_key`
-    // (whether in `creates` or inside a conversion pair), the
-    // Install path's REPLACE branch in `apply_nhg_op` already covers
-    // the member-set update, so emitting the Update would be a second
-    // REPLACE on the same NHID — wasted netlink churn and a more
-    // complicated failure-classification surface.
-    let install_group_keys: BTreeSet<AliasGroupKey> = creates
-        .iter()
-        .chain(conversions.iter())
-        .filter_map(|op| match op {
-            DataplaneOp::InstallFdbNhg { group_key, .. } => Some(*group_key),
-            _ => None,
-        })
-        .collect();
-    if !install_group_keys.is_empty() {
-        updates.retain(|op| match op {
-            DataplaneOp::UpdateFdbNhgMembers { group_key, .. } => {
-                !install_group_keys.contains(group_key)
-            }
-            _ => true,
-        });
-    }
-
     let foreign_blocked_flood_vnis = flood_pass(
         desired,
         snapshot,
@@ -721,17 +672,56 @@ pub(crate) fn desired_vlan(instances: &EvpnInstanceTable, vni: EvpnInstanceId) -
         .and_then(|inst| inst.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16))
 }
 
+/// Segment keys whose MACs do not all want the same members and standby.
+/// Every MAC on such a key gets a single-dst row. Only MACs that `counts`
+/// accepts have a say.
+pub(crate) fn conflicting_groups(
+    desired: &RemoteMacTable,
+    probes: &InstanceProbes,
+    instances: &EvpnInstanceTable,
+    counts: impl Fn(EvpnInstanceId, MacAddress) -> bool,
+) -> BTreeSet<AliasGroupKey> {
+    let mut intents = BTreeMap::new();
+    let mut conflicting = BTreeSet::new();
+    for (&(vni, mac), entry) in desired.iter() {
+        let Some((esi, tag)) = entry.alias_group_key else {
+            continue;
+        };
+        if !probes.is_ready(vni)
+            || !all_same_family(entry)
+            || instances.get(vni).is_some_and(|i| !i.apply_aliasing_ecmp)
+            || !counts(vni, mac)
+        {
+            continue;
+        }
+        let key = AliasGroupKey::new(vni, esi, tag);
+        let intent = (group_members(entry), entry.single_active_backup_vtep_ip);
+        match intents.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(intent);
+            }
+            Entry::Occupied(slot) if slot.get() != &intent => {
+                conflicting.insert(key);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    conflicting
+}
+
 /// `true` when the normal diff programs this desired entry through the
 /// single-dst path rather than an FDB nexthop group. Mirrors the
-/// dispatch in [`compute_diff`] for the shape gates the scoped tracked
-/// SELF-leg pass needs; same-key conflicting group intents still take
-/// the single-dst arm in the diff without being modelled here.
+/// dispatch in [`compute_diff`].
 #[must_use]
 pub(crate) fn desired_programs_single_dst(
+    vni: EvpnInstanceId,
     entry: &RemoteMacEntry,
     instance: Option<&rustbgpd_evpn::EvpnInstance>,
+    conflicting: &BTreeSet<AliasGroupKey>,
 ) -> bool {
-    entry.alias_group_key.is_none()
+    entry
+        .alias_group_key
+        .is_none_or(|(esi, tag)| conflicting.contains(&AliasGroupKey::new(vni, esi, tag)))
         || instance.is_none_or(|instance| !instance.apply_aliasing_ecmp)
         || !all_same_family(entry)
 }

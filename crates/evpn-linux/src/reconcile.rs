@@ -5772,6 +5772,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             },
         }
 
+        // Without this, a repaired MAC on such a segment would lose its row
+        // here and get it back from the planner, in every pass. MACs that the
+        // planner leaves out as foreign have a say here: at worst a repaired
+        // MAC stays on its VTEP when the group would do.
+        let conflicting = if self.state.repaired_self.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::diff::conflicting_groups(desired, probes, instances, |_, _| true)
+        };
         let mut scoped = BTreeSet::new();
         let mut steps = Vec::new();
         for (&(vni, mac), owned) in self.state.owned.iter() {
@@ -5804,7 +5813,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let want = (desired_vlan == owned.vlan)
                 .then_some(desired.get(vni, mac))
                 .flatten()
-                .filter(|entry| crate::diff::desired_programs_single_dst(entry, instances.get(vni)))
+                .filter(|entry| {
+                    crate::diff::desired_programs_single_dst(
+                        vni,
+                        entry,
+                        instances.get(vni),
+                        &conflicting,
+                    )
+                })
                 .map(|entry| entry.remote_vtep_ip);
             let ready = probes.is_ready(vni);
             let apply = |expected, want, receipt| Step::Apply {
@@ -11011,11 +11027,11 @@ where
                 rollback_partial_install(state, &new_members, new_group, "install_step2_replace");
                 return Err(e);
             }
-            // ADR-0083 slice 3: when the plan carried an Install for
-            // this group (the diff dedupes the redundant
-            // UpdateFdbNhgMembers away), the drift-heal REPLACE here
-            // is where a one-member swap actually lands — surface it
-            // the same way as the update path.
+            // ADR-0083 slice 3: when the plan carries an Install for
+            // this group, it runs before the UpdateFdbNhgMembers (then
+            // a no-op), so the REPLACE here is where a one-member swap
+            // actually lands — surface it the same way as the update
+            // path.
             note_single_active_swap(state, group_key, &existing_members, members);
             // ADR-0083: re-pin the standby BEFORE the member GC so a
             // member that just became the standby (or vice versa) is
@@ -11124,6 +11140,16 @@ where
     D: crate::dataplane::NexthopOps,
 {
     use std::collections::BTreeSet;
+
+    // An install of the same plan already changed the group. The plan carries
+    // both, because that install can also be held back or fail.
+    if state
+        .groups
+        .group(&group_key)
+        .is_some_and(|group| group.members.iter().eq(members) && group.standby == standby)
+    {
+        return Ok(());
+    }
 
     // Track newly-created per-VTEP members so Step 2 failure can
     // roll them back; the group itself pre-exists (the op-name says

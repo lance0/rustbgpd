@@ -504,3 +504,113 @@ async fn a_lost_vxlan_row_is_repaired_to_the_new_vtep() {
     assert_eq!(rows(&h)[0].dst, Some(ipa("10.0.0.9")));
     h.shutdown().await;
 }
+
+async fn publish(
+    h: &mut Harness,
+    generation: u64,
+    macs: &[(u8, RemoteMacEntry)],
+) -> rustbgpd_evpn::DataplaneReport {
+    let mut table = RemoteMacTable::builder();
+    for (id, entry) in macs {
+        table.insert(vni(100), mac(*id), entry.clone()).unwrap();
+    }
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    h.intent_tx
+        .send(intent(generation, instances, table.build()))
+        .unwrap();
+    wait_for_generation(h, generation).await
+}
+
+fn group_size(h: &Harness) -> usize {
+    let (_, groups) = split_nexthop_ops(&h.handle.nexthop_ops());
+    match &groups[0].kind {
+        rustbgpd_evpn_linux::dataplane::KernelNexthopKind::Group { member_ids } => member_ids.len(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Two MACs of one single-active segment can name different active PEs. Both
+/// then get a VTEP row, also after a flush, and it stays.
+#[tokio::test(start_paused = true)]
+async fn a_flushed_mac_on_a_disputed_segment_keeps_its_row() {
+    let mut h = harness(&[]);
+    let macs = [
+        (1, entry_single_active("10.0.0.2", "10.0.0.3", 7)),
+        (2, entry_single_active("10.0.0.3", "10.0.0.2", 7)),
+    ];
+    publish(&mut h, 1, &macs).await;
+    h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+    publish(&mut h, 2, &macs).await;
+    publish(&mut h, 3, &macs).await;
+    let writes = h.handle.apply_count();
+    for generation in 4..7 {
+        publish(&mut h, generation, &macs).await;
+    }
+    assert_eq!(h.handle.apply_count(), writes);
+    let row = h.handle.kernel_snapshot();
+    let row = row.find_fdb(vni(100), mac(1)).unwrap();
+    assert!(
+        row.is_repaired_self() && row.dst == Some(ipa(DST)),
+        "{row:?}"
+    );
+    // Once the MACs agree, both share a group.
+    let agreed = [1, 2].map(|id| (id, macs[0].1.clone()));
+    publish(&mut h, 7, &agreed).await;
+    publish(&mut h, 8, &agreed).await;
+    for id in [1, 2] {
+        let group = h.handle.kernel_fdb_nh_id(vni(100), mac(id));
+        assert_eq!(group, Some(group_id(&h)), "MAC {id}");
+    }
+    publish(&mut h, 9, &[]).await;
+    assert_eq!(rows(&h), [bridge_row(1, None)]);
+    assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+}
+
+/// A MAC that waits for its lookup must not hold back a member change of its
+/// group.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_mac_does_not_hold_back_its_group() {
+    for owned in [false, true] {
+        for lookup_fails in [true, false] {
+            let mut h = harness(&[]);
+            let both = [1, 2].map(|id| (id, grouped().unwrap()));
+            publish(&mut h, 1, if owned { &both } else { &both[..1] }).await;
+            h.handle.pre_load_fdb(vni(100), bridge_row(2, None));
+            if lookup_fails {
+                h.handle.set_remote_fdb_lookup_failing_mac(Some(mac(2)));
+            } else {
+                h.handle.inject_failure_io(None);
+            }
+            publish(&mut h, 2, &both).await;
+            let shrunk = [1, 2].map(|id| (id, entry_multi_homed(DST, &[], 7)));
+            publish(&mut h, 3, &shrunk).await;
+            assert_eq!(group_size(&h), 1, "owned {owned}, lookup {lookup_fails}");
+            assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(2)), None);
+            h.shutdown().await;
+        }
+    }
+}
+
+/// The reply to our delete is lost, and another program's VXLAN row is there
+/// by the next pass. Nothing of ours is left, so later the MAC gets a normal
+/// pair again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_delete_under_a_replacement_leaves_no_receipt() {
+    let mut h = harness(&[bridge_row(1, None)]);
+    want(&mut h, 1, grouped()).await;
+    let mut theirs = rows(&h).remove(0);
+    theirs.nh_id = Some(99);
+    h.handle.inject_self_lost_reply(true);
+    want(&mut h, 2, None).await;
+    h.handle.pre_load_fdb(vni(100), theirs.clone());
+    want(&mut h, 3, None).await;
+    assert_eq!(rows(&h), [theirs]);
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    want(&mut h, 4, grouped()).await;
+    want(&mut h, 5, grouped()).await;
+    assert!(!rows(&h)[0].is_repaired_self());
+    want(&mut h, 6, None).await;
+    assert_eq!(rows(&h), []);
+    h.shutdown().await;
+}
