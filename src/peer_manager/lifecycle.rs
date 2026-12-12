@@ -3347,7 +3347,17 @@ impl PeerManager {
         if reap_metric_series {
             // Authoritative deletion: clear both incident maps, carrying them on
             // the returned prior so a rollback re-add restores them.
-            let max_prefix_latch = self.remove_max_prefix_latch(&peer);
+            let mut max_prefix_latch = self.remove_max_prefix_latch(&peer);
+            // Enabled when detached, so this latch came from a notice the
+            // stopping session sent after it left `peers`, where the
+            // configured duration could not be read.
+            if removed_config.restore_admin_enabled == Some(true)
+                && let Some(latch) = &mut max_prefix_latch
+            {
+                latch.deadline = removed_config.max_prefix_restart_seconds.map(|seconds| {
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
+                });
+            }
             let session_crashes = self
                 .take_session_crashes(&peer)
                 .map(super::notifications::SessionCrashes::into_restore);

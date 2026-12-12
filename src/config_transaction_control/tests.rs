@@ -13693,7 +13693,7 @@ async fn config_transaction_static_rollback_restores_startup_deferred_link_local
     );
 }
 
-/// Path 2: a static-neighbor config transaction that deletes a max-prefix-latched
+/// A static-neighbor config transaction that deletes a max-prefix-latched
 /// neighbor and a crash-latched neighbor, then fails in `staged.commit()`
 /// (`NotPublished`), rolls back and restores both latches, their metrics, and
 /// the original restart countdown (firing once at the deadline).
@@ -13861,8 +13861,8 @@ async fn config_transaction_delete_rollback_restores_max_prefix_latch_and_crash_
         "must not restart before original deadline"
     );
 
-    // At deadline: PeerManager::run timer fires and restarts 10.0.0.2 once,
-    // while crash-latched 10.0.0.3 stays disabled.
+    // At the deadline the timer restarts 10.0.0.20 once, while the
+    // crash-latched 10.0.0.21 stays disabled.
     tokio::time::advance(Duration::from_millis(2)).await;
     for _ in 0..10 {
         tokio::task::yield_now().await;
@@ -13893,9 +13893,8 @@ async fn config_transaction_delete_rollback_restores_max_prefix_latch_and_crash_
     rib_task.await.unwrap();
 }
 
-/// Path 2 overdue deadline: when the restart deadline passes while
-/// `staged.commit()` is waiting, the rolled-back neighbor restarts once as
-/// soon as rollback finishes.
+/// When the restart deadline passes while `staged.commit()` is waiting, the
+/// rolled-back neighbor restarts once as soon as the rollback finishes.
 #[tokio::test(start_paused = true)]
 async fn config_transaction_delete_rollback_restarts_once_when_deadline_passes_during_commit() {
     let current_toml = base_toml(

@@ -2257,10 +2257,10 @@ async fn unrelated_ebgp_add_after_a_pending_sighup_is_allowed() {
     );
 }
 
-/// Path 3: a rolled-back peer-group hot change that toggles `admin_down`
-/// (clearing it or setting it) and edits `max_prefix_restart_seconds` on a
-/// max-prefix-latched member preserves the latch's original generation and
-/// deadline and restarts once after the deadline.
+/// A rolled-back peer-group hot change that clears `admin_down` and removes
+/// `max_prefix_restart_seconds` on a max-prefix-latched member keeps the
+/// latch's original generation and deadline, and the member restarts once at
+/// that deadline.
 #[tokio::test(start_paused = true)]
 async fn peer_group_hot_rollback_preserves_latched_members_countdown_across_admin_down_change() {
     let config = load_test_config(&format!(
