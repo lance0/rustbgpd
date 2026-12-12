@@ -373,7 +373,11 @@ async fn audit_layer_records_metric_and_forwards_request() {
     assert_eq!(response.status(), http::StatusCode::OK);
 
     let text = gather_text(&metrics);
-    assert!(text.contains("bgp_grpc_authz_decisions_total"));
+    let mut decisions = text
+        .lines()
+        .filter(|line| line.starts_with("bgp_grpc_authz_decisions_total{"));
+    assert!(decisions.next().unwrap().ends_with(" 1"));
+    assert_eq!(decisions.next(), None);
     assert!(text.contains("tier=\"sensitive_read\""));
     assert!(text.contains("result=\"handler_ok\""));
     assert!(text.contains("authn=\"bearer_token\""));
@@ -1419,15 +1423,14 @@ async fn liveness_rpc_authenticates_and_respects_read_listener_cap() {
     server.await.unwrap().unwrap();
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pinned level per audit case plus the in-scope callsite warm-up"
-)]
-fn only_successful_read_audits_are_debug_and_all_are_counted() {
+fn capture_audits(
+    run: impl Fn(&BgpMetrics),
+    metrics: &BgpMetrics,
+) -> Vec<(tracing::Level, String)> {
     use tracing::{Event, Level, Metadata, Subscriber, span};
-    struct Levels(Arc<Mutex<Vec<Level>>>);
-    impl Subscriber for Levels {
+    #[derive(Default)]
+    struct Audits(Arc<Mutex<Vec<(Level, String)>>>);
+    impl Subscriber for Audits {
         fn register_callsite(
             &self,
             _: &'static Metadata<'static>,
@@ -1443,12 +1446,108 @@ fn only_successful_read_audits_are_debug_and_all_are_counted() {
         fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
         fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
         fn event(&self, event: &Event<'_>) {
-            self.0.lock().unwrap().push(*event.metadata().level());
+            if event.metadata().target() == "grpc_authz" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), format!("{event:?}")));
+            }
         }
         fn enter(&self, _: &span::Id) {}
         fn exit(&self, _: &span::Id) {}
     }
-    let levels = Arc::new(Mutex::new(Vec::new()));
+    let audits = Audits::default();
+    let events = audits.0.clone();
+    tracing::subscriber::with_default(audits, || {
+        // A sibling thread can register the callsite with no subscriber just
+        // as this dispatcher raises the max level from OFF. Warm it and
+        // rebuild interest before measuring, with separate scratch metrics.
+        run(&BgpMetrics::new());
+        tracing::callsite::rebuild_interest_cache();
+        events.lock().unwrap().clear();
+        run(metrics);
+    });
+    std::mem::take(&mut *events.lock().unwrap())
+}
+
+#[test]
+fn dropped_authorized_call_audits_cancellation_once() {
+    let metrics = BgpMetrics::new();
+    let events = capture_audits(
+        |metrics| {
+            let context = tier_test_context(
+                "uds",
+                AuthTier::OperatorOnly,
+                GrpcAuthnKind::UdsOwner,
+                LOCAL_OPERATOR_PRINCIPAL,
+                PrincipalRole::Operator,
+            );
+            let mut service = GrpcAuthzLayer::new(context, metrics.clone()).layer(
+                tower::service_fn(|request: Request<Body>| async move {
+                    request
+                        .extensions()
+                        .get::<GrpcAuditHandle>()
+                        .unwrap()
+                        .set_summary(GrpcRequestSummary::new("candidate_toml=<redacted>"));
+                    std::future::pending::<Result<Response<Body>, Infallible>>().await
+                }),
+            );
+            let request = Request::builder()
+                .uri("/rustbgpd.v1.ConfigService/ApplyConfigTransaction")
+                .body(Body::empty())
+                .unwrap();
+            let mut call = service.call(request);
+            assert!(
+                call.as_mut()
+                    .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            drop(call);
+        },
+        &metrics,
+    );
+    let text = gather_text(&metrics);
+    let decisions: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("bgp_grpc_authz_decisions_total{"))
+        .collect();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert!(decisions[0].contains("result=\"handler_cancelled\"") && decisions[0].ends_with(" 1"));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let (level, fields) = &events[0];
+    assert_eq!(*level, tracing::Level::WARN);
+    for expected in [
+        "handler_cancelled",
+        LOCAL_OPERATOR_PRINCIPAL,
+        "ApplyConfigTransaction",
+        "candidate_toml=<redacted>",
+    ] {
+        assert!(fields.contains(expected), "{fields}");
+    }
+}
+
+#[test]
+fn unpolled_authorized_call_is_still_counted() {
+    let metrics = BgpMetrics::new();
+    let context = tier_test_context(
+        "uds",
+        AuthTier::OperatorOnly,
+        GrpcAuthnKind::UdsOwner,
+        LOCAL_OPERATOR_PRINCIPAL,
+        PrincipalRole::Operator,
+    );
+    let mut service = GrpcAuthzLayer::new(context, metrics.clone()).layer(EchoService);
+    let request = Request::builder()
+        .uri("/rustbgpd.v1.ControlService/GetHealth")
+        .body(Body::empty())
+        .unwrap();
+    drop(service.call(request));
+    assert!(gather_text(&metrics).contains("result=\"handler_cancelled\""));
+}
+
+#[test]
+fn only_successful_read_audits_are_debug_and_all_are_counted() {
+    use tracing::Level;
     let metrics = BgpMetrics::new();
     let context = tier_test_context(
         "uds",
@@ -1512,20 +1611,14 @@ fn only_successful_read_audits_are_debug_and_all_are_counted() {
             );
         }
     };
-    tracing::subscriber::with_default(Levels(levels.clone()), || {
-        // Registering this dispatcher raises the process max level from OFF,
-        // so sibling tests start registering these callsites right now, and
-        // whichever thread registers one first caches its interest
-        // process-wide; a thread with no subscriber caches `Interest::never()`,
-        // which drops the event on the macro fast path. Warm the callsites,
-        // then re-register everything against this subscriber; a callsite
-        // registers once, so the measured calls cannot lose that race.
-        record(&BgpMetrics::new());
-        tracing::callsite::rebuild_interest_cache();
-        levels.lock().unwrap().clear();
-        record(&metrics);
-    });
-    assert_eq!(*levels.lock().unwrap(), cases.map(|(_, _, level)| level));
+    let events = capture_audits(record, &metrics);
+    assert_eq!(
+        events
+            .into_iter()
+            .map(|(level, _)| level)
+            .collect::<Vec<_>>(),
+        cases.map(|(_, _, level)| level)
+    );
     assert_eq!(
         gather_text(&metrics)
             .lines()

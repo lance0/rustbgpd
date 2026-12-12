@@ -12,7 +12,9 @@ use tower::{Layer, Service};
 use crate::audit::GrpcAuditHandle;
 
 use super::context::GrpcAuthAuditContext;
-use super::decision::{audit_lookup_for_path, audit_result_for_response, record_audit_decision};
+use super::decision::{
+    GrpcAuthAuditLookup, audit_lookup_for_path, audit_result_for_response, record_audit_decision,
+};
 
 /// Tower layer that records ADR-0064 runtime decisions and enforces
 /// the listener's method-tier ceiling.
@@ -48,6 +50,32 @@ pub struct GrpcAuthzService<S> {
     inner: S,
     context: GrpcAuthAuditContext,
     metrics: BgpMetrics,
+}
+
+/// One decision per admitted call, even if the transport drops the response
+/// future before its first poll. This describes the RPC, not mutation settlement.
+struct CallAudit {
+    path: String,
+    lookup: GrpcAuthAuditLookup,
+    context: GrpcAuthAuditContext,
+    principal: String,
+    metrics: BgpMetrics,
+    handle: GrpcAuditHandle,
+    result: &'static str,
+}
+
+impl Drop for CallAudit {
+    fn drop(&mut self) {
+        record_audit_decision(
+            &self.path,
+            &self.lookup,
+            &self.context,
+            &self.principal,
+            &self.metrics,
+            self.result,
+            self.handle.summary().as_ref(),
+        );
+    }
 }
 
 impl<S, B> Service<http::Request<B>> for GrpcAuthzService<S>
@@ -135,26 +163,23 @@ where
             role.max_tier().min(self.context.max_tier),
         ));
         req.extensions_mut().insert(audit_handle.clone());
-        let context = self.context.clone();
-        let metrics = self.metrics.clone();
-        let principal = principal.into_owned();
+        let mut audit = CallAudit {
+            path,
+            lookup,
+            context: self.context.clone(),
+            principal: principal.into_owned(),
+            metrics: self.metrics.clone(),
+            handle: audit_handle,
+            result: "handler_cancelled",
+        };
         let fut = self.inner.call(req);
         Box::pin(async move {
             let response = fut.await;
-            let result = match &response {
+            audit.result = match &response {
                 Ok(response) => audit_result_for_response(response),
                 Err(_) => "handler_service_error",
             };
-            let summary = audit_handle.summary();
-            record_audit_decision(
-                &path,
-                &lookup,
-                &context,
-                &principal,
-                &metrics,
-                result,
-                summary.as_ref(),
-            );
+            drop(audit);
             response
         })
     }
