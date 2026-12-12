@@ -943,8 +943,10 @@ async fn primary_back_to_idle_promotes_pending_inbound_candidate() {
     })
     .await;
 
-    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
     assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.collision_dump.load(Ordering::SeqCst), 0);
     assert_eq!(
         pending.activate_max_prefix_metrics.load(Ordering::SeqCst),
         1,
@@ -1736,14 +1738,14 @@ async fn assert_candidate_promoted_over_connectionless_primary(primary_state: Se
         "{primary_state:?} primary: the only live connection must not be dumped"
     );
     assert_eq!(
-        primary.shutdown.load(Ordering::SeqCst),
+        primary.collision_dump.load(Ordering::SeqCst),
         1,
-        "{primary_state:?} primary and its connect attempt must be stopped and joined"
+        "{primary_state:?} primary retires via collision dump (silent unless connected)"
     );
     assert_eq!(
-        primary.collision_dump.load(Ordering::SeqCst),
+        primary.shutdown.load(Ordering::SeqCst),
         0,
-        "{primary_state:?} primary has no connection to send Cease 6/7 on"
+        "{primary_state:?} primary must never be retired with Administrative Shutdown"
     );
     assert_eq!(
         pending.activate_max_prefix_metrics.load(Ordering::SeqCst),
@@ -2229,7 +2231,8 @@ async fn inbound_candidate_held_while_primary_active_is_promoted() {
 
     mgr.handle_session_notification(notification).await;
 
-    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
     let msg = tokio::time::timeout(
         Duration::from_secs(2),
         read_bgp_message(&mut client, &mut buf),
@@ -2409,6 +2412,89 @@ async fn collision_loser_is_closed_from_open_confirm_without_keepalive() {
         assert!(
             !matches!(update, rustbgpd_rib::RibUpdate::PeerUp { .. }),
             "the collision loser must never register with the RIB"
+        );
+    }
+}
+
+/// A real inbound candidate in `OpenConfirm` dropped because the primary's
+/// state query timed out after `BackToIdle` must close with Cease 6/7
+/// (Connection Collision Resolution), never Cease 6/2 (Administrative Shutdown).
+#[tokio::test]
+async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7() {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 255, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = mgr.allocate_session_id();
+    let accept_time = Arc::new(FakePeerCounters::default());
+    insert_test_managed_peer_with_asn(
+        &mut mgr,
+        peer_addr,
+        65002,
+        fake_peer_handle(peer_addr, SessionState::Active, None, accept_time),
+        false,
+    );
+    let mut client = accept_real_candidate(&mut mgr, peer_addr).await;
+
+    let mut buf = BytesMut::with_capacity(4096);
+    let _ = candidate_open_exchange(&mut mgr, &mut client, &mut buf).await;
+    assert_eq!(
+        pending_candidate_state(&mgr, peer_addr).await,
+        SessionState::OpenConfirm
+    );
+
+    // Replace the primary with a stalled state-query handle so BackToIdle's
+    // backoff query times out and drops the candidate via NotificationRetirement.
+    let session_id = mgr.peers[&key(peer_addr)].session_id();
+    let (accept_handle, _) = mgr
+        .peers
+        .replace_handle(&key(peer_addr), stalled_policy_query_handle(), session_id)
+        .unwrap();
+    let _ = accept_handle.shutdown().await;
+
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr,
+    })
+    .await;
+
+    assert!(
+        mgr.peers
+            .get(&key(peer_addr))
+            .is_some_and(|m| m.pending_inbound.is_none() && m.session_id() == session_id),
+        "primary keeps ownership when its state query times out"
+    );
+    let msg = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_bgp_message(&mut client, &mut buf),
+    )
+    .await
+    .expect("dropped candidate must close with a NOTIFICATION");
+    let Message::Notification(notification) = msg else {
+        panic!("expected Cease/7 NOTIFICATION, got {msg:?}");
+    };
+    assert_eq!(
+        notification.code,
+        rustbgpd_wire::notification::NotificationCode::Cease
+    );
+    assert_eq!(
+        notification.subcode,
+        rustbgpd_wire::notification::cease_subcode::CONNECTION_COLLISION_RESOLUTION
+    );
+    while let Ok(update) = rib_rx.try_recv() {
+        assert!(
+            !matches!(update, rustbgpd_rib::RibUpdate::PeerUp { .. }),
+            "dropped candidate must never register with the RIB"
         );
     }
 }
@@ -5157,5 +5243,112 @@ async fn inbound_replacement_reads_registration_after_the_old_task_ends() {
         residual_peer_up(&mut rib_rx, replacement).await,
         Some(retired),
         "the replacement must use the final registration publication"
+    );
+}
+
+/// Regression: when a primary is observed in Idle/Connect/Active on candidate
+/// OPEN arrival, its outbound dial can still connect and enter `OpenSent` during
+/// candidate sync and claim. Retiring it must send Cease/7 (Connection
+/// Collision Resolution), never Cease/2 (Administrative Shutdown).
+#[tokio::test]
+async fn primary_connecting_during_promotion_sync_receives_collision_cease() {
+    use rustbgpd_transport::PeerCommand;
+
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+    );
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = mgr.allocate_session_id();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut config = mgr.build_transport_config(&make_config(peer_addr, 65002));
+    config.remote_addr = listener.local_addr().unwrap();
+    let primary = PeerHandle::spawn(
+        config,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    let primary_commands = primary.commands_sender();
+    insert_test_managed_peer_with_asn(&mut mgr, peer_addr, 65002, primary, false);
+
+    let (candidate_tx, mut candidate_rx) = mpsc::channel::<PeerCommand>(8);
+    let (stream_tx, stream_rx) = tokio::sync::oneshot::channel();
+    let candidate_task = tokio::spawn(async move {
+        let mut stream_tx = Some(stream_tx);
+        while let Some(command) = candidate_rx.recv().await {
+            match command {
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
+                    // The primary's outbound dial connects and enters OpenSent
+                    // while the candidate syncs settings before promotion.
+                    if let Some(stream_tx) = stream_tx.take() {
+                        primary_commands.send(PeerCommand::Start).await.unwrap();
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut buf = BytesMut::new();
+                        let open = read_bgp_message(&mut stream, &mut buf).await;
+                        assert!(matches!(open, Message::Open(_)));
+                        let _ = stream_tx.send((stream, buf));
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::ClaimCollisionPromotion { reply } => {
+                    let _ = reply.send(true);
+                }
+                PeerCommand::ActivateMaxPrefixMetrics { reply, .. } => {
+                    let _ = reply.send(());
+                }
+                PeerCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    attach_test_pending_inbound(
+        &mut mgr,
+        peer_addr,
+        PeerHandle::from_parts(candidate_tx, candidate_task),
+        2,
+    );
+    mgr.handle_session_notification(SessionNotification::OpenReceived {
+        session_id: 2,
+        role: rustbgpd_transport::SessionRole::InboundCandidate,
+        peer_addr,
+        remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        peer_asn: 65002,
+        graceful_restart: false,
+    })
+    .await;
+    assert_eq!(mgr.peers[&key(peer_addr)].session_id(), 2, "promoted");
+
+    let (mut stream, buf) = stream_rx.await.unwrap();
+    let mut rest = buf.to_vec();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+        .await
+        .expect("old primary connection must close");
+    let notification = (rest.len() >= 21 && rest[18] == 3).then(|| (rest[19], rest[20]));
+    assert_eq!(
+        notification,
+        Some((6, 7)),
+        "collision loser must receive Cease/7 (Connection Collision Resolution), never Cease/2"
     );
 }

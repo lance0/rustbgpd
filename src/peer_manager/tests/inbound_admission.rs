@@ -114,6 +114,24 @@ async fn plaintext_dynamic_range_discards_protected_accept_observably() {
     .await;
 }
 
+/// A TCP-AO-protected connection accepted before a key rotation commits (for
+/// example while waiting in the listener's parked-connection slot) carries the
+/// older `tcp_ao_generation` and must be rejected once `PeerManager` commits
+/// the newer generation.
+#[tokio::test]
+async fn stale_tcp_ao_generation_connection_is_rejected_after_rotation_commits() {
+    let mut manager = dynamic_tcp_ao_test_manager(true);
+    let old_gen = rustbgpd_transport::TcpAoRotationGeneration::STARTUP;
+    let new_gen = old_gen.next().expect("generation advances");
+    manager.tcp_ao_generation = new_gen;
+    manager.tcp_ao_rotation.applied = new_gen;
+    manager.tcp_ao_rotation.desired = new_gen;
+    manager.tcp_ao_rotation.phase = rustbgpd_transport::TcpAoRotationPhase::Idle;
+
+    let accepted = dynamic_tcp_ao_snapshot("127.0.0.0".parse().unwrap(), 8);
+    assert_dynamic_accept_discarded(&mut manager, Some(accepted), Some(old_gen)).await;
+}
+
 /// Listener inspection is necessary but not sufficient: a protected child
 /// whose redacted MKT inventory cannot be reconciled to the selected dynamic
 /// owner must be closed before a peer or admission slot is created.
@@ -788,7 +806,8 @@ async fn dynamic_peer_auto_removal_drains_pending_inbound_candidate() {
     })
     .await;
 
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     assert!(mgr.peers.is_empty());
     assert_eq!(mgr.dynamic_peer_count, 0);
     assert!(mgr.peer_key_for_session(1).is_none());
@@ -1189,6 +1208,11 @@ pub(super) fn backoff_session_handle(
                         .store(notification_idle_failures, Ordering::SeqCst);
                     let _ = reply.send(());
                 }
+                PeerCommand::CollisionDumpUnlessEstablished { reply, .. } => {
+                    let _ = reply.send(Ok(true));
+                    counters.collision_dump.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
                 PeerCommand::CollisionDump => {
                     counters.collision_dump.fetch_add(1, Ordering::SeqCst);
                     break;
@@ -1276,7 +1300,8 @@ async fn inbound_outside_escalated_backoff_is_accepted_and_keeps_the_streak() {
 
         mgr.handle_inbound(server, remote, None, None).await;
 
-        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
         let managed = &mgr.peers[&key(peer_addr)];
         assert_ne!(
             managed.session_id(),
@@ -1336,7 +1361,9 @@ async fn escalated_notification_backoff_drops_pending_candidate() {
         assert_eq!(managed.session_id(), 1, "BackToIdle={via_back_to_idle}");
         assert!(managed.pending_inbound.is_none());
         assert_eq!(candidate.activate.load(Ordering::SeqCst), 0);
-        assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(candidate.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 0);
+        assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 0);
         assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
         assert_eq!(
             inbound_drop_metric(&mgr.metrics, "notification_backoff"),
@@ -1384,7 +1411,8 @@ async fn promoted_candidate_inherits_the_primary_notification_streak() {
         mgr.handle_session_notification(notification).await;
 
         assert_eq!(mgr.peers[&key(peer_addr)].session_id(), 2);
-        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
         assert_eq!(candidate.activate.load(Ordering::SeqCst), 1);
         assert_eq!(
             candidate.promoted_with.load(Ordering::SeqCst),
@@ -1444,7 +1472,8 @@ async fn back_to_idle_with_timed_out_primary_query_drops_pending_candidate() {
     );
     assert!(managed.pending_inbound.is_none());
     assert_eq!(candidate.activate.load(Ordering::SeqCst), 0);
-    assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(candidate.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 0);
 }
 
 /// Inbound drops a remote can repeat at will log one line per interval:

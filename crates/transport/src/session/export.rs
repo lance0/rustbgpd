@@ -637,6 +637,8 @@ impl SessionExportProfile {
         local_ipv4: Option<Ipv4Addr>,
         nh_override: Option<&rustbgpd_policy::NextHopAction>,
     ) -> (Vec<PathAttribute>, bool) {
+        #[cfg(test)]
+        super::outbound::probe_slice(super::outbound::SliceProbePoint::Prepare);
         let mut missing_local_ipv4 = false;
         let nh_override = local_self_next_hop(route, nh_override);
         // An injected next-hop-self route stores the unspecified sentinel;
@@ -789,6 +791,8 @@ impl SessionExportProfile {
         peer_router_id: Ipv4Addr,
         family: (Afi, Safi),
     ) -> Vec<PathAttribute> {
+        #[cfg(test)]
+        super::outbound::probe_slice(super::outbound::SliceProbePoint::Prepare);
         let is_ebgp = self.is_ebgp();
         let mut attrs = Vec::new();
         for attr in attributes.iter() {

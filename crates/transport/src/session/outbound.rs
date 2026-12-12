@@ -476,7 +476,7 @@ impl RetiringRest {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum OutboundPhase {
     Requests,
     Begin,
@@ -597,13 +597,102 @@ fn resumed_log_names(phase: OutboundPhase, afi: Afi, safi: Safi) -> (&'static st
     (family, withdrawal)
 }
 
-/// Rows `start..end` of an announce-aligned side column. A column may be
-/// shorter than the announcements (empty means none for every row).
-fn aligned_slice<T: Clone>(column: &[T], start: usize, end: usize) -> Arc<Vec<T>> {
-    match column.get(start..end.min(column.len())) {
-        Some(rows) if !rows.is_empty() => Arc::new(rows.to_vec()),
-        _ => Arc::default(),
+/// One bounded phase window over a `PendingOutbound`'s update, borrowing
+/// in-place rows from `pending.update` instead of copying them per slice.
+/// Only the three private-moved announcement iterators (`evpn_announce`,
+/// `vpn_announce`, `labeled_announce`) move their slice into `moved`.
+struct SliceWindow {
+    phase: OutboundPhase,
+    start: usize,
+    end: usize,
+    moved: MovedSlice,
+}
+
+#[derive(Clone, Copy)]
+struct SliceScope<'a>(Option<&'a SliceWindow>);
+
+impl<'a> SliceScope<'a> {
+    #[cfg(any(test, feature = "bench-internals"))]
+    fn whole() -> Self {
+        Self(None)
     }
+
+    fn window(window: &'a SliceWindow) -> Self {
+        Self(Some(window))
+    }
+
+    fn is_whole(self) -> bool {
+        self.0.is_none()
+    }
+
+    fn includes(self, phase: OutboundPhase) -> bool {
+        self.0.is_none_or(|window| window.phase == phase)
+    }
+
+    fn range(self, phase: OutboundPhase, len: usize) -> std::ops::Range<usize> {
+        match self.0 {
+            None => 0..len,
+            Some(window) if window.phase == phase => window.start..window.end,
+            Some(_) => 0..0,
+        }
+    }
+
+    fn slice<T>(self, phase: OutboundPhase, rows: &[T]) -> &[T] {
+        &rows[self.range(phase, rows.len())]
+    }
+
+    fn evpn_announce<'b>(self, update: &'b OutboundRouteUpdate) -> &'b [EvpnRibRoute]
+    where
+        'a: 'b,
+    {
+        match self.0 {
+            None => &update.evpn_announce,
+            Some(window) if window.phase == OutboundPhase::EvpnAnnounce => match &window.moved {
+                MovedSlice::Evpn(rows) => rows.as_slice(),
+                _ => &update.evpn_announce[window.start..window.end],
+            },
+            Some(_) => &[],
+        }
+    }
+
+    fn vpn_announce<'b>(self, update: &'b OutboundRouteUpdate) -> &'b [VpnRibRoute]
+    where
+        'a: 'b,
+    {
+        match self.0 {
+            None => &update.vpn_announce,
+            Some(window) if window.phase == OutboundPhase::VpnAnnounce => match &window.moved {
+                MovedSlice::Vpn(rows) => rows.as_slice(),
+                _ => &update.vpn_announce[window.start..window.end],
+            },
+            Some(_) => &[],
+        }
+    }
+
+    fn labeled_announce<'b>(self, update: &'b OutboundRouteUpdate) -> &'b [LabeledRibRoute]
+    where
+        'a: 'b,
+    {
+        match self.0 {
+            None => &update.labeled_announce,
+            Some(window) if window.phase == OutboundPhase::LabeledAnnounce => match &window.moved {
+                MovedSlice::Labeled(rows) => rows.as_slice(),
+                _ => &update.labeled_announce[window.start..window.end],
+            },
+            Some(_) => &[],
+        }
+    }
+}
+
+fn unicast_withdraw_window(
+    update: &OutboundRouteUpdate,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = &(Prefix, u32)> {
+    let shared_len = update.shared_withdraw.len();
+    let shared = &update.shared_withdraw[range.start.min(shared_len)..range.end.min(shared_len)];
+    let own = &update.withdraw
+        [range.start.saturating_sub(shared_len)..range.end.saturating_sub(shared_len)];
+    shared.iter().chain(own.iter())
 }
 
 impl PendingOutbound {
@@ -836,37 +925,10 @@ impl PendingOutbound {
         true
     }
 
-    fn next_slice(&mut self, budget: usize) -> Option<(usize, OutboundRouteUpdate)> {
-        while let Some(phase) = OUTBOUND_PHASES.get(self.phase) {
-            let mut slice = OutboundRouteUpdate {
-                exact_export_snapshot: self.update.exact_export_snapshot.clone(),
-                announce_source_exclusion: self.update.announce_source_exclusion,
-                announce_rule_exclusion: self.update.announce_rule_exclusion.clone(),
-                ..OutboundRouteUpdate::default()
-            };
-            macro_rules! payload {
-                ($field:ident) => {{
-                    let end = (self.offset + budget).min(self.update.$field.len());
-                    slice.$field = self.update.$field[self.offset..end].to_vec().into();
-                    end
-                }};
-            }
-            macro_rules! moved {
-                ($field:ident) => {{
-                    slice.$field = self.$field.by_ref().take(budget).collect();
-                    self.offset + slice.$field.len()
-                }};
-            }
-            macro_rules! shared_or_moved {
-                ($field:ident) => {{
-                    if self.update.$field.is_empty() {
-                        slice.$field = self.$field.by_ref().take(budget).collect::<Vec<_>>().into();
-                        self.offset + slice.$field.len()
-                    } else {
-                        payload!($field)
-                    }
-                }};
-            }
+    fn next_slice(&mut self, budget: usize) -> Option<SliceWindow> {
+        while let Some(&phase) = OUTBOUND_PHASES.get(self.phase) {
+            let cap = |len: usize| (self.offset + budget).min(len);
+            let mut moved = MovedSlice::None;
             let end = match phase {
                 // Requests are sent directly, one frame at a time by advance.
                 OutboundPhase::Requests => self.requests.len(),
@@ -876,53 +938,63 @@ impl PendingOutbound {
                     } else {
                         RouteRefreshSubtype::EoRR
                     };
-                    slice.refresh_markers = self
+                    cap(self
                         .update
                         .refresh_markers
                         .iter()
-                        .copied()
                         .filter(|(_, _, subtype)| *subtype == wanted)
-                        .skip(self.offset)
-                        .take(budget)
-                        .collect();
-                    self.offset + slice.refresh_markers.len()
+                        .count())
                 }
                 OutboundPhase::Withdraw => {
-                    let end = (self.offset + budget)
-                        .min(self.update.shared_withdraw.len() + self.update.withdraw.len());
-                    slice.withdraw = self.withdraw_rows(end);
-                    end
+                    cap(self.update.shared_withdraw.len() + self.update.withdraw.len())
                 }
                 OutboundPhase::Announce => {
                     // Blackholing rows lead the envelope and go out in slices
                     // of their own, so no slice mixes them with ordinary rows
                     // that its attribute groups could send first.
                     let exempt = self.update.exempt_announce.min(self.update.announce.len());
-                    let end = if self.offset < exempt {
-                        (self.offset + budget).min(exempt)
+                    cap(if self.offset < exempt {
+                        exempt
                     } else {
-                        (self.offset + budget).min(self.update.announce.len())
-                    };
-                    slice.announce = self.update.announce[self.offset..end].to_vec().into();
-                    slice.next_hop_override =
-                        aligned_slice(&self.update.next_hop_override, self.offset, end);
-                    slice.announce_rules =
-                        aligned_slice(&self.update.announce_rules, self.offset, end);
-                    end
+                        self.update.announce.len()
+                    })
                 }
-                OutboundPhase::FlowspecWithdraw => payload!(flowspec_withdraw),
-                OutboundPhase::EvpnWithdraw => payload!(evpn_withdraw),
-                OutboundPhase::BgplsWithdraw => payload!(bgpls_withdraw),
-                OutboundPhase::VpnWithdraw => payload!(vpn_withdraw),
-                OutboundPhase::LabeledWithdraw => payload!(labeled_withdraw),
-                OutboundPhase::RtcWithdraw => payload!(rtc_withdraw),
-                OutboundPhase::EvpnAnnounce => shared_or_moved!(evpn_announce),
-                OutboundPhase::BgplsAnnounce => payload!(bgpls_announce),
-                OutboundPhase::VpnAnnounce => shared_or_moved!(vpn_announce),
-                OutboundPhase::LabeledAnnounce => moved!(labeled_announce),
-                OutboundPhase::RtcAnnounce => payload!(rtc_announce),
-                OutboundPhase::FlowspecAnnounce => payload!(flowspec_announce),
-                OutboundPhase::Eor => payload!(end_of_rib),
+                OutboundPhase::FlowspecWithdraw => cap(self.update.flowspec_withdraw.len()),
+                OutboundPhase::EvpnWithdraw => cap(self.update.evpn_withdraw.len()),
+                OutboundPhase::BgplsWithdraw => cap(self.update.bgpls_withdraw.len()),
+                OutboundPhase::VpnWithdraw => cap(self.update.vpn_withdraw.len()),
+                OutboundPhase::LabeledWithdraw => cap(self.update.labeled_withdraw.len()),
+                OutboundPhase::RtcWithdraw => cap(self.update.rtc_withdraw.len()),
+                OutboundPhase::EvpnAnnounce if self.update.evpn_announce.is_empty() => {
+                    let rows: Vec<_> = self.evpn_announce.by_ref().take(budget).collect();
+                    let len = rows.len();
+                    if len > 0 {
+                        moved = MovedSlice::Evpn(rows.into_iter());
+                    }
+                    self.offset + len
+                }
+                OutboundPhase::EvpnAnnounce => cap(self.update.evpn_announce.len()),
+                OutboundPhase::BgplsAnnounce => cap(self.update.bgpls_announce.len()),
+                OutboundPhase::VpnAnnounce if self.update.vpn_announce.is_empty() => {
+                    let rows: Vec<_> = self.vpn_announce.by_ref().take(budget).collect();
+                    let len = rows.len();
+                    if len > 0 {
+                        moved = MovedSlice::Vpn(rows.into_iter());
+                    }
+                    self.offset + len
+                }
+                OutboundPhase::VpnAnnounce => cap(self.update.vpn_announce.len()),
+                OutboundPhase::LabeledAnnounce => {
+                    let rows: Vec<_> = self.labeled_announce.by_ref().take(budget).collect();
+                    let len = rows.len();
+                    if len > 0 {
+                        moved = MovedSlice::Labeled(rows.into_iter());
+                    }
+                    self.offset + len
+                }
+                OutboundPhase::RtcAnnounce => cap(self.update.rtc_announce.len()),
+                OutboundPhase::FlowspecAnnounce => cap(self.update.flowspec_announce.len()),
+                OutboundPhase::Eor => cap(self.update.end_of_rib.len()),
             };
             if end == self.offset {
                 self.phase += 1;
@@ -930,27 +1002,15 @@ impl PendingOutbound {
             } else {
                 let start = self.offset;
                 self.offset = end;
-                return Some((start, slice));
+                return Some(SliceWindow {
+                    phase,
+                    start,
+                    end,
+                    moved,
+                });
             }
         }
         None
-    }
-
-    /// Unicast withdraw rows `offset..end`: the group's shared rows, then
-    /// this envelope's own.
-    fn withdraw_rows(&self, end: usize) -> Vec<(Prefix, u32)> {
-        let shared = &self.update.shared_withdraw;
-        let own = &self.update.withdraw;
-        let mut rows = Vec::with_capacity(end - self.offset);
-        if self.offset < shared.len() {
-            rows.extend_from_slice(&shared[self.offset..end.min(shared.len())]);
-        }
-        if end > shared.len() {
-            rows.extend_from_slice(
-                &own[self.offset.max(shared.len()) - shared.len()..end - shared.len()],
-            );
-        }
-        rows
     }
 
     /// Size the next ordinary slice from what this one cost.
@@ -1342,54 +1402,34 @@ impl PeerSession {
                     pending.phase = 1;
                     pending.offset = 0;
                 }
-                if let Some((source_start, mut slice)) =
-                    pending.next_slice(budget.min(pending.slice_routes))
-                {
+                if let Some(window) = pending.next_slice(budget.min(pending.slice_routes)) {
                     let started = Instant::now();
                     let mut groups = VecDeque::new();
                     let sent = self.send_route_update_slice(
-                        &slice,
+                        &pending.update,
+                        SliceScope::window(&window),
                         &mut pending.dropped_ipv6_next_hops,
                         &mut groups,
                     );
                     if !sent || !groups.is_empty() {
-                        let moved = match OUTBOUND_PHASES[pending.phase] {
-                            OutboundPhase::EvpnAnnounce
-                                if pending.update.evpn_announce.is_empty() =>
-                            {
-                                MovedSlice::Evpn(
-                                    Arc::try_unwrap(std::mem::take(&mut slice.evpn_announce))
-                                        .expect("fresh moved slice has one owner")
-                                        .into_iter(),
-                                )
-                            }
-                            OutboundPhase::VpnAnnounce
-                                if pending.update.vpn_announce.is_empty() =>
-                            {
-                                MovedSlice::Vpn(
-                                    Arc::try_unwrap(std::mem::take(&mut slice.vpn_announce))
-                                        .expect("fresh moved slice has one owner")
-                                        .into_iter(),
-                                )
-                            }
-                            OutboundPhase::LabeledAnnounce => MovedSlice::Labeled(
-                                std::mem::take(&mut slice.labeled_announce).into_iter(),
-                            ),
-                            _ => MovedSlice::None,
-                        };
                         pending.pending_slice = Some(PendingSlice {
                             groups,
-                            source_start,
-                            phase: OUTBOUND_PHASES[pending.phase],
-                            moved,
+                            source_start: window.start,
+                            phase: window.phase,
+                            moved: window.moved,
                         });
+                    } else {
+                        // Rows moved out of the envelope are released before
+                        // the clock stops: the slice budget covers it.
+                        drop(window);
                     }
-                    drop(slice);
                     if !sent {
                         self.outbound_admission_timer = None;
                         self.pending_outbound = pending.into_retiring();
                         return;
                     }
+                    #[cfg(test)]
+                    probe_slice(SliceProbePoint::ClockStop);
                     let cost = started.elapsed();
                     // Tests pin the cost so slice sizes never follow host speed.
                     #[cfg(test)]
@@ -1459,6 +1499,37 @@ impl PeerSession {
         }
         self.sample_outbound_queue_depth();
     }
+}
+
+/// Where a slice's encode runs the probe a test installed on its thread, so
+/// the test can count the rows alive at that point.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliceProbePoint {
+    /// A row's attributes are about to be prepared for export.
+    Prepare,
+    /// A bulk frame is about to enter the writer queue.
+    Frame,
+    /// The clock of a fresh slice is about to stop.
+    ClockStop,
+}
+
+#[cfg(test)]
+pub(super) type SliceProbe = Box<dyn Fn(SliceProbePoint)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SLICE_PROBE: std::cell::RefCell<Option<SliceProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn probe_slice(point: SliceProbePoint) {
+    SLICE_PROBE.with_borrow(|probe| {
+        if let Some(probe) = probe {
+            probe(point);
+        }
+    });
 }
 
 impl PeerSession {
@@ -1798,8 +1869,12 @@ impl PeerSession {
     pub(super) fn send_route_update(&mut self, update: OutboundRouteUpdate) {
         let mut dropped_ipv6_next_hops = DroppedIpv6NextHops::default();
         let mut deferred = VecDeque::new();
-        let sent =
-            self.send_route_update_slice(&update, &mut dropped_ipv6_next_hops, &mut deferred);
+        let sent = self.send_route_update_slice(
+            &update,
+            SliceScope::whole(),
+            &mut dropped_ipv6_next_hops,
+            &mut deferred,
+        );
         assert!(
             !sent || deferred.is_empty(),
             "direct test/benchmark sender did not complete its update"
@@ -1824,6 +1899,7 @@ impl PeerSession {
     fn send_route_update_slice(
         &mut self,
         update: &OutboundRouteUpdate,
+        scope: SliceScope<'_>,
         dropped_ipv6_next_hops: &mut DroppedIpv6NextHops,
         deferred: &mut VecDeque<PendingGroup>,
     ) -> bool {
@@ -1834,8 +1910,10 @@ impl PeerSession {
             .as_any()
             .downcast_ref::<SessionExportProfile>()
             .expect("validated session export snapshot");
-        for route in &update.otc_blocked {
-            self.record_otc_egress_block(route);
+        if scope.is_whole() {
+            for route in &update.otc_blocked {
+                self.record_otc_egress_block(route);
+            }
         }
         let peer_err = self
             .negotiated
@@ -1851,7 +1929,7 @@ impl PeerSession {
         // `PeerCommand::SendRouteRefresh`; a peer without the capability
         // cannot be asked, so the staleness window lasts until its next
         // natural re-advertisement — surfaced by the warning.
-        if update.request_refresh_all_negotiated {
+        if scope.is_whole() && update.request_refresh_all_negotiated {
             let negotiated = match self.negotiated.clone() {
                 Some(negotiated) if negotiated.peer_route_refresh => Some(negotiated),
                 _ => None,
@@ -1889,12 +1967,20 @@ impl PeerSession {
                 );
             }
         }
-        if peer_err {
+        if peer_err && scope.includes(OutboundPhase::Begin) {
+            let begin_total = update
+                .refresh_markers
+                .iter()
+                .filter(|(_, _, subtype)| matches!(subtype, RouteRefreshSubtype::BoRR))
+                .count();
+            let begin_range = scope.range(OutboundPhase::Begin, begin_total);
             for (afi, safi, subtype) in update
                 .refresh_markers
                 .iter()
                 .copied()
                 .filter(|(_, _, subtype)| matches!(subtype, RouteRefreshSubtype::BoRR))
+                .skip(begin_range.start)
+                .take(begin_range.len())
             {
                 if !self.send_or_defer(
                     deferred,
@@ -1918,7 +2004,13 @@ impl PeerSession {
         let mut v6_withdraw: Vec<NlriEntry> = Vec::new();
         let mut v6_wire = None;
         let mut scoped_ipv4_without_extended_nexthop = 0usize;
-        for (source, &(ref prefix, path_id)) in update.unicast_withdrawals().enumerate() {
+        let withdraw_range = scope.range(
+            OutboundPhase::Withdraw,
+            update.shared_withdraw.len() + update.withdraw.len(),
+        );
+        for (source, &(ref prefix, path_id)) in
+            unicast_withdraw_window(update, withdraw_range).enumerate()
+        {
             if !self.is_family_negotiated(prefix) {
                 continue;
             }
@@ -2063,7 +2155,9 @@ impl PeerSession {
             Vec::new();
         let mut v6_routes: Vec<(&Route, Option<&rustbgpd_policy::NextHopAction>, usize)> =
             Vec::new();
-        for (i, route) in update.announce.iter().enumerate() {
+        let announce_range = scope.range(OutboundPhase::Announce, update.announce.len());
+        for (source, idx) in announce_range.enumerate() {
+            let route = &update.announce[idx];
             // Group-transition envelopes may share one immutable full-cohort
             // payload. Split horizon is still member-specific: never encode a
             // route learned from this target back to it. Ordinary RIB paths
@@ -2071,7 +2165,7 @@ impl PeerSession {
             // defense-in-depth no-op outside the shared transition seam.
             // The same envelope also names the RFC 7947 control rules the
             // RIB excluded for this member; transport only reads the ids.
-            if !update.announces(i) {
+            if !update.announces(idx) {
                 continue;
             }
             if !self.is_family_negotiated(&route.prefix) {
@@ -2084,10 +2178,10 @@ impl PeerSession {
                 self.record_otc_egress_block(route);
                 continue;
             }
-            let nh_override = update.next_hop_override.get(i).and_then(|o| o.as_ref());
+            let nh_override = update.next_hop_override.get(idx).and_then(|o| o.as_ref());
             match route.prefix {
-                Prefix::V4(_) => v4_routes.push((route, nh_override, i)),
-                Prefix::V6(_) => v6_routes.push((route, nh_override, i)),
+                Prefix::V4(_) => v4_routes.push((route, nh_override, source)),
+                Prefix::V6(_) => v6_routes.push((route, nh_override, source)),
             }
         }
         // Send IPv4 announcements via body NLRI or IPv4 MP_REACH_NLRI;
@@ -2351,7 +2445,9 @@ impl PeerSession {
         }
         // Send FlowSpec withdrawals via MP_UNREACH_NLRI, grouped by family:
         // global rules by AFI, VPN rules apart, each in its own typed list.
-        if !update.flowspec_withdraw.is_empty() {
+        let flowspec_withdraw =
+            scope.slice(OutboundPhase::FlowspecWithdraw, &update.flowspec_withdraw);
+        if !flowspec_withdraw.is_empty() {
             use super::export::FlowSpecNlri;
             type GlobalGroup = Option<(Afi, Ipv4UnicastMode, Vec<FlowSpecRule>, Vec<usize>)>;
             type VpnGroup = Option<(Afi, Ipv4UnicastMode, Vec<VpnFlowSpecRule>, Vec<usize>)>;
@@ -2359,7 +2455,7 @@ impl PeerSession {
             // IPv6, then IPv4/IPv6 VPN (SAFI 134).
             let mut global: [GlobalGroup; 2] = [None, None];
             let mut vpn: [VpnGroup; 2] = [None, None];
-            for (source, key) in update.flowspec_withdraw.iter().enumerate() {
+            for (source, key) in flowspec_withdraw.iter().enumerate() {
                 let PreparedWithdrawal::FlowSpec(prepared) = export
                     .prepare_withdrawal(ExportWithdrawal::FlowSpec(key))
                     .expect("FlowSpec withdrawal preparation is infallible")
@@ -2473,11 +2569,12 @@ impl PeerSession {
         // RFC 8654 Extended Messages). A bulk withdrawal of an entire fabric
         // can otherwise exceed the limit and `enqueue_bulk` returns
         // `MessageTooLong`, dropping the rest of the update.
-        if !update.evpn_withdraw.is_empty() {
-            let mut routes = Vec::with_capacity(update.evpn_withdraw.len());
+        let evpn_withdraw = scope.slice(OutboundPhase::EvpnWithdraw, &update.evpn_withdraw);
+        if !evpn_withdraw.is_empty() {
+            let mut routes = Vec::with_capacity(evpn_withdraw.len());
             let mut wire = None;
             let mut sources = Vec::new();
-            for (source, key) in update.evpn_withdraw.iter().enumerate() {
+            for (source, key) in evpn_withdraw.iter().enumerate() {
                 let PreparedWithdrawal::Evpn(prepared) = export
                     .prepare_withdrawal(ExportWithdrawal::Evpn(key))
                     .expect("EVPN withdrawal preparation is infallible")
@@ -2512,7 +2609,8 @@ impl PeerSession {
         // Send BGP-LS withdrawals via MP_UNREACH_NLRI, grouped by SAFI and
         // chunked so the RIB never commits a route that transport could not
         // enqueue.
-        if !update.bgpls_withdraw.is_empty() {
+        let bgpls_withdraw = scope.slice(OutboundPhase::BgplsWithdraw, &update.bgpls_withdraw);
+        if !bgpls_withdraw.is_empty() {
             let mut groups = Vec::<(
                 Afi,
                 Safi,
@@ -2520,7 +2618,7 @@ impl PeerSession {
                 Vec<rustbgpd_wire::bgpls::BgpLsNlri>,
                 Vec<usize>,
             )>::new();
-            for (source, key) in update.bgpls_withdraw.iter().enumerate() {
+            for (source, key) in bgpls_withdraw.iter().enumerate() {
                 let PreparedWithdrawal::BgpLs(prepared) = export
                     .prepare_withdrawal(ExportWithdrawal::BgpLs(key))
                     .expect("BGP-LS withdrawal preparation is infallible")
@@ -2582,7 +2680,8 @@ impl PeerSession {
         // and chunked. RFC 8277 §2.4 withdraw-mode NLRI carries a 3-octet
         // compatibility field instead of a label stack, so the rebuilt NLRI
         // carries no labels (the withdraw encoder ignores them).
-        if !update.vpn_withdraw.is_empty() {
+        let vpn_withdraw = scope.slice(OutboundPhase::VpnWithdraw, &update.vpn_withdraw);
+        if !vpn_withdraw.is_empty() {
             let mut groups = Vec::<(
                 Afi,
                 Safi,
@@ -2590,7 +2689,7 @@ impl PeerSession {
                 Vec<rustbgpd_wire::VpnNlriEntry>,
                 Vec<usize>,
             )>::new();
-            for (source, key) in update.vpn_withdraw.iter().enumerate() {
+            for (source, key) in vpn_withdraw.iter().enumerate() {
                 let PreparedWithdrawal::Vpn(prepared) = export
                     .prepare_withdrawal(ExportWithdrawal::Vpn(key))
                     .expect("VPN withdrawal preparation is infallible")
@@ -2652,7 +2751,9 @@ impl PeerSession {
         // 3-octet compatibility field instead of a label stack, so the
         // rebuilt NLRI carries no labels (the withdraw encoder ignores
         // them).
-        if !update.labeled_withdraw.is_empty() {
+        let labeled_withdraw =
+            scope.slice(OutboundPhase::LabeledWithdraw, &update.labeled_withdraw);
+        if !labeled_withdraw.is_empty() {
             let mut groups = Vec::<(
                 Afi,
                 Safi,
@@ -2660,7 +2761,7 @@ impl PeerSession {
                 Vec<rustbgpd_wire::LabeledNlriEntry>,
                 Vec<usize>,
             )>::new();
-            for (source, key) in update.labeled_withdraw.iter().enumerate() {
+            for (source, key) in labeled_withdraw.iter().enumerate() {
                 let PreparedWithdrawal::Labeled(prepared) = export
                     .prepare_withdrawal(ExportWithdrawal::Labeled(key))
                     .expect("labeled withdrawal preparation is infallible")
@@ -2720,15 +2821,16 @@ impl PeerSession {
         // Send RT-Constrain withdrawals via MP_UNREACH_NLRI. One codec for
         // both directions (RFC 4684 has no withdraw-mode split); single
         // family tuple (AFI 1 only).
-        if !update.rtc_withdraw.is_empty()
+        let rtc_withdraw = scope.slice(OutboundPhase::RtcWithdraw, &update.rtc_withdraw);
+        if !rtc_withdraw.is_empty()
             && self
                 .negotiated_families()
                 .contains(&(Afi::Ipv4, Safi::RtConstrain))
         {
-            let mut routes = Vec::with_capacity(update.rtc_withdraw.len());
+            let mut routes = Vec::with_capacity(rtc_withdraw.len());
             let mut wire = None;
             let mut sources = Vec::new();
-            for (source, key) in update.rtc_withdraw.iter().enumerate() {
+            for (source, key) in rtc_withdraw.iter().enumerate() {
                 let PreparedWithdrawal::Rtc(prepared) = export
                     .prepare_withdrawal(ExportWithdrawal::Rtc(key))
                     .expect("RTC withdrawal preparation is infallible")
@@ -2761,12 +2863,13 @@ impl PeerSession {
         }
         // Send EVPN announcements via MP_REACH_NLRI, grouped by (next-hop, attributes)
         // and chunked so each UPDATE fits the negotiated maximum message length.
-        if !update.evpn_announce.is_empty() {
+        let evpn_announce = scope.evpn_announce(update);
+        if !evpn_announce.is_empty() {
             type EvpnGroup = (IpAddr, Arc<Vec<PathAttribute>>, Vec<EvpnRoute>, Vec<usize>);
             let mut attr_cache = MpAttrCache::default();
             let mut index = AttrGroupIndex::default();
             let mut evpn_groups: Vec<EvpnGroup> = Vec::new();
-            for (source, evpn_route) in update.evpn_announce.iter().enumerate() {
+            for (source, evpn_route) in evpn_announce.iter().enumerate() {
                 let prepared =
                     SessionExportProfile::prepare_evpn_candidate_with(evpn_route, || {
                         export.prepare_mp_attributes_cached(
@@ -2811,7 +2914,8 @@ impl PeerSession {
         }
         // Send BGP-LS announcements via MP_REACH_NLRI, grouped by
         // (family, next-hop, attributes) and chunked.
-        if !update.bgpls_announce.is_empty() {
+        let bgpls_announce = scope.slice(OutboundPhase::BgplsAnnounce, &update.bgpls_announce);
+        if !bgpls_announce.is_empty() {
             #[allow(
                 clippy::type_complexity,
                 reason = "BGP-LS UPDATE grouping keeps family, next-hop, attributes, and route batch identity explicit"
@@ -2823,7 +2927,7 @@ impl PeerSession {
                 Vec<rustbgpd_wire::bgpls::BgpLsNlri>,
                 Vec<usize>,
             )> = Vec::new();
-            for (source, bgpls_route) in update.bgpls_announce.iter().enumerate() {
+            for (source, bgpls_route) in bgpls_announce.iter().enumerate() {
                 let safi = bgpls_route.family.to_afi_safi().1;
                 if !self.negotiated_families().contains(&(Afi::BgpLs, safi)) {
                     continue;
@@ -2882,12 +2986,13 @@ impl PeerSession {
         // (family, next-hop, attributes) and chunked. ADR-0077 §6: the
         // original NLRI (RD + MPLS label stack) and the stored VPN next-hop
         // pass through reflection verbatim.
-        if !update.vpn_announce.is_empty() {
+        let vpn_announce = scope.vpn_announce(update);
+        if !vpn_announce.is_empty() {
             let mut attr_cache = MpAttrCache::default();
             let mut index = MpGroupIndex::default();
             let mut source_groups: Vec<Vec<usize>> = Vec::new();
             let mut vpn_groups: Vec<MpRouteGroup<rustbgpd_wire::VpnNlriEntry>> = Vec::new();
-            for (source, vpn_route) in update.vpn_announce.iter().enumerate() {
+            for (source, vpn_route) in vpn_announce.iter().enumerate() {
                 let family = vpn_route.afi_safi();
                 if !self.negotiated_families().contains(&family) {
                     continue;
@@ -2952,12 +3057,13 @@ impl PeerSession {
         // (family, next-hop, attributes) and chunked. ADR-0077 §4/§6: the
         // stored MPLS label stack and next-hop pass through reflection
         // verbatim — transport never rewrites either.
-        if !update.labeled_announce.is_empty() {
+        let labeled_announce = scope.labeled_announce(update);
+        if !labeled_announce.is_empty() {
             let mut attr_cache = MpAttrCache::default();
             let mut index = MpGroupIndex::default();
             let mut source_groups: Vec<Vec<usize>> = Vec::new();
             let mut labeled_groups: Vec<MpRouteGroup<rustbgpd_wire::LabeledNlriEntry>> = Vec::new();
-            for (source, labeled_route) in update.labeled_announce.iter().enumerate() {
+            for (source, labeled_route) in labeled_announce.iter().enumerate() {
                 let family = labeled_route.afi_safi();
                 if !self.negotiated_families().contains(&family) {
                     continue;
@@ -3023,7 +3129,8 @@ impl PeerSession {
         // through reflection unchanged; the one exception is the locally-
         // originated default NLRI, whose next-hop is stored unspecified and
         // emitted as the session-local address (mirroring next-hop-self).
-        if !update.rtc_announce.is_empty()
+        let rtc_announce = scope.slice(OutboundPhase::RtcAnnounce, &update.rtc_announce);
+        if !rtc_announce.is_empty()
             && self
                 .negotiated_families()
                 .contains(&(Afi::Ipv4, Safi::RtConstrain))
@@ -3035,7 +3142,7 @@ impl PeerSession {
                 Vec<usize>,
             );
             let mut rtc_groups: Vec<RtcGroup> = Vec::new();
-            for (source, rtc_route) in update.rtc_announce.iter().enumerate() {
+            for (source, rtc_route) in rtc_announce.iter().enumerate() {
                 let prepared = export.prepare_rtc_candidate(rtc_route);
                 let attrs = prepared.attrs;
                 let nh = prepared.next_hop;
@@ -3072,7 +3179,9 @@ impl PeerSession {
         }
         // Send FlowSpec announcements via MP_REACH_NLRI, grouped by (family,
         // attributes) in typed lists: one UPDATE never mixes SAFI 133 and 134.
-        if !update.flowspec_announce.is_empty() {
+        let flowspec_announce =
+            scope.slice(OutboundPhase::FlowspecAnnounce, &update.flowspec_announce);
+        if !flowspec_announce.is_empty() {
             use super::export::FlowSpecNlri;
             type Group<T> = (Afi, Vec<PathAttribute>, Vec<T>, Vec<usize>);
             fn push<T>(
@@ -3094,7 +3203,7 @@ impl PeerSession {
             }
             let mut global: Vec<Group<FlowSpecRule>> = Vec::new();
             let mut vpn: Vec<Group<VpnFlowSpecRule>> = Vec::new();
-            for (source, fs_route) in update.flowspec_announce.iter().enumerate() {
+            for (source, fs_route) in flowspec_announce.iter().enumerate() {
                 let prepared = export.prepare_flowspec_candidate(fs_route);
                 match prepared.nlri {
                     FlowSpecNlri::Global(rule) => {
@@ -3179,12 +3288,20 @@ impl PeerSession {
                 }
             }
         }
-        if peer_err {
+        if peer_err && scope.includes(OutboundPhase::End) {
+            let end_total = update
+                .refresh_markers
+                .iter()
+                .filter(|(_, _, subtype)| matches!(subtype, RouteRefreshSubtype::EoRR))
+                .count();
+            let end_range = scope.range(OutboundPhase::End, end_total);
             for (afi, safi, subtype) in update
                 .refresh_markers
                 .iter()
                 .copied()
                 .filter(|(_, _, subtype)| matches!(subtype, RouteRefreshSubtype::EoRR))
+                .skip(end_range.start)
+                .take(end_range.len())
             {
                 if !self.send_or_defer(
                     deferred,
@@ -3198,7 +3315,7 @@ impl PeerSession {
             }
         }
         // Send End-of-RIB markers
-        for (afi, safi) in &update.end_of_rib {
+        for (afi, safi) in scope.slice(OutboundPhase::Eor, &update.end_of_rib) {
             if peer_err
                 && update
                     .refresh_markers
@@ -4382,16 +4499,22 @@ mod tests {
             test_slice_cost: None,
         };
         let mut sliced = Vec::new();
-        while let Some((_, slice)) = pending.next_slice(3) {
-            if slice.announce.is_empty() {
+        while let Some(window) = pending.next_slice(3) {
+            if window.phase != OutboundPhase::Announce {
                 continue;
             }
-            let path_ids: Vec<u32> = slice.announce.iter().map(|route| route.path_id).collect();
+            let path_ids: Vec<u32> = pending.update.announce[window.start..window.end]
+                .iter()
+                .map(|route| route.path_id)
+                .collect();
             let aligned: Vec<_> = path_ids
                 .iter()
                 .map(|&path_id| overrides[usize::try_from(path_id).unwrap() - 1].clone())
                 .collect();
-            assert_eq!(slice.next_hop_override.to_vec(), aligned);
+            assert_eq!(
+                pending.update.next_hop_override[window.start..window.end],
+                aligned
+            );
             sliced.push(path_ids);
         }
         assert_eq!(sliced, [vec![1, 2], vec![3, 4, 5]]);

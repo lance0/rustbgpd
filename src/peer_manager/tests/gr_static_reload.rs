@@ -8,8 +8,10 @@
 //! are about what the RIB advertised and withdrew, not about a test channel
 //! that merely stayed empty.
 
+mod down_import_settle;
 mod established_import_claim;
 mod import_probe;
+mod limit_rollback;
 mod restart_reconnect;
 mod staged_commit;
 

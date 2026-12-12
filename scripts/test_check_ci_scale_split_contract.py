@@ -507,8 +507,8 @@ class ScaleSplitContractTests(unittest.TestCase):
             ),
             (
                 WORKFLOW,
-                "cargo test --locked -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation shared_set_batch_allocations_do_not_scale_per_peer -- --exact",
-                "cargo test -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation shared_set_batch_allocations_do_not_scale_per_peer -- --locked --exact",
+                "cargo test --locked -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation",
+                "cargo test -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation",
             ),
             (
                 WORKFLOW,
@@ -546,7 +546,7 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("clippy", "cargo clippy --locked -p rustbgpd-rib --all-targets -- -D warnings"),
             ("clippy", "cargo clippy --locked --workspace --all-targets -- -D warnings"),
             ("clippy", "cargo clippy --locked -p rustbgpd-wire --all-targets --features tokio-codec -- -D warnings"),
-            ("test", "cargo test --locked -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation shared_set_batch_allocations_do_not_scale_per_peer -- --exact"),
+            ("test", "cargo test --locked -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation"),
         ):
             with self.subTest(command=command):
                 with tempfile.TemporaryDirectory() as temporary:
