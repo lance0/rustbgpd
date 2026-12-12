@@ -4119,8 +4119,7 @@ pub enum RibUpdate {
     ///
     /// Nothing observable changes: the running limits, admission state,
     /// Adj-RIB-Out, and wire state stay as they are until
-    /// [`RibUpdate::ApplyOutboundPrefixLimits`] activates the same
-    /// transaction identity.
+    /// the same transaction is staged or activated.
     PrepareOutboundPrefixLimits {
         /// Caller transaction identity; activation is idempotent by it.
         txn: u64,
@@ -4129,7 +4128,15 @@ pub enum RibUpdate {
         /// Every family that is already above its candidate, or `Ok`.
         reply: oneshot::Sender<Result<(), Vec<OutboundPrefixLimitViolation>>>,
     },
-    /// Activate or discard a prepared outbound prefix-limit transaction.
+    /// Enforce only the tightenings of a prepared SIGHUP generation until
+    /// `ApplyOutboundPrefixLimits` commits or rolls back the same transaction.
+    StageOutboundPrefixLimits {
+        /// Transaction identity from the matching prepare.
+        txn: u64,
+        /// The same all-peer recheck as direct activation.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Activate or discard a prepared or staged outbound prefix-limit transaction.
     ///
     /// Activation resolves the candidate for every session live now, and
     /// atomically rechecks the admission epoch and the lowering
@@ -5127,6 +5134,7 @@ impl RibUpdate {
             | Self::SetPeerExportEncoder { .. }
             | Self::SetPeerGracefulRestartContext { .. } => RibActorTurnKind::PeerState,
             Self::PrepareOutboundPrefixLimits { .. }
+            | Self::StageOutboundPrefixLimits { .. }
             | Self::ApplyOutboundPrefixLimits { .. }
             | Self::ReplacePeerExportPolicy { .. }
             | Self::ReplacePeerExportPolicies { .. }
