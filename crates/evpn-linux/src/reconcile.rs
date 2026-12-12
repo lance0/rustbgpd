@@ -5981,6 +5981,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             unscoped_apply_failures,
             bum_enforcement: payload.bum_enforcement,
             ip_vrf_status: payload.ip_vrf_status,
+            ip_vrf_definitions: self
+                .state
+                .last_ip_vrf_definitions
+                .clone()
+                .unwrap_or_default(),
             ip_vrf_routes: payload.ip_vrf_routes,
             managed_netdevs: payload.managed_netdevs,
             ip_vrf_installed_routes,

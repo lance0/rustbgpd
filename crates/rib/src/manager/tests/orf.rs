@@ -585,7 +585,7 @@ async fn orf_unmatchable_entry_is_installed_and_warned() {
         Some("(Ipv4, Unicast)")
     );
     assert_eq!(
-        fields.get("entries").map(String::as_str),
+        fields.get("examples").map(String::as_str),
         Some(r#"["10.0.0.0/8 min 0 max 4"]"#)
     );
     assert!(
@@ -2594,4 +2594,202 @@ async fn an_update_queued_behind_a_defer_filter_is_exported_under_it() {
         !announced.contains(&Prefix::V4(late)),
         "the UPDATE behind the DEFER deny was exported under the old filter"
     );
+}
+
+/// The unmatchable warning names at most three entries and counts the rest.
+#[tokio::test]
+async fn orf_unmatchable_warning_limits_examples_to_three() {
+    use std::sync::{Arc as StdArc, Mutex};
+
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let entries: Vec<AddressPrefixOrf> = (0..5)
+        .map(|seq| {
+            orf_permit(
+                seq,
+                0,
+                4,
+                Ipv4Prefix::new(Ipv4Addr::new(10, u8::try_from(seq).unwrap(), 0, 0), 16),
+            )
+        })
+        .collect();
+    let (mut manager, _out_rx) = manager_with_outbound_peer(peer);
+    let captured = StdArc::new(Mutex::new(Vec::new()));
+    let subscriber = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: StdArc::clone(&captured),
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        let (mut warm, _warm_rx) = manager_with_outbound_peer(peer);
+        let (warm_reply, _) = oneshot::channel();
+        warm.handle_peer_orf_update(
+            peer,
+            Afi::Ipv4,
+            Safi::Unicast,
+            WhenToRefresh::Defer,
+            std::slice::from_ref(&entries),
+            warm_reply,
+        );
+        tracing::callsite::rebuild_interest_cache();
+        captured.lock().unwrap().clear();
+
+        let (reply, _) = oneshot::channel();
+        manager.handle_peer_orf_update(
+            peer,
+            Afi::Ipv4,
+            Safi::Unicast,
+            WhenToRefresh::Defer,
+            std::slice::from_ref(&entries),
+            reply,
+        );
+    });
+
+    let events = captured.lock().unwrap();
+    let warned: Vec<&CapturedFields> = events
+        .iter()
+        .filter(|fields| {
+            fields
+                .0
+                .get("message")
+                .is_some_and(|message| message.contains("can never match"))
+        })
+        .collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "one warning for the whole message: {events:?}"
+    );
+    let fields = warned[0];
+    assert_eq!(
+        fields.0["examples"].matches(" min ").count(),
+        3,
+        "examples are capped at three: {fields:?}"
+    );
+    assert_eq!(fields.0["omitted"], "2", "{fields:?}");
+}
+
+/// The RIB's ORF WARNs follow a per-session power-of-two schedule. The
+/// schedule lives in the live session, so an empty-filter reap from a
+/// malformed or capacity rejection does not reset it.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture drives every ORF warning class and a session replacement"
+)]
+async fn orf_rib_warnings_follow_the_session_schedule_across_reaps() {
+    use std::sync::{Arc as StdArc, Mutex};
+
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (mut manager, _out_rx) = manager_with_outbound_peer(peer);
+    manager.live_sessions.insert(
+        peer,
+        vec![LiveSessionRecord::test_record(65002, mpsc::channel(1).0)],
+    );
+    let captured = StdArc::new(Mutex::new(Vec::new()));
+    let subscriber = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: StdArc::clone(&captured),
+    };
+    let warning_count = |needle: &str| {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fields| {
+                fields
+                    .0
+                    .get("message")
+                    .is_some_and(|message| message.contains(needle))
+            })
+            .count()
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        let (mut warm, _warm_rx) = manager_with_outbound_peer(peer);
+        warm.live_sessions.insert(
+            peer,
+            vec![LiveSessionRecord::test_record(65002, mpsc::channel(1).0)],
+        );
+        let malformed = orf_permit(1, 10, 5, Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
+        let (reply, _) = oneshot::channel();
+        warm.handle_peer_orf_update(
+            peer,
+            Afi::Ipv4,
+            Safi::Unicast,
+            WhenToRefresh::Immediate,
+            &[vec![malformed]],
+            reply,
+        );
+        tracing::callsite::rebuild_interest_cache();
+        captured.lock().unwrap().clear();
+
+        let send =
+            |manager: &mut RibManager, when: WhenToRefresh, groups: &[Vec<AddressPrefixOrf>]| {
+                let (reply, _) = oneshot::channel();
+                manager.handle_peer_orf_update(peer, Afi::Ipv4, Safi::Unicast, when, groups, reply);
+            };
+
+        let malformed = orf_permit(1, 10, 5, Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
+        for _ in 0..3 {
+            send(&mut manager, WhenToRefresh::Immediate, &[vec![malformed]]);
+        }
+        let unmatchable = orf_permit(2, 0, 4, Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
+        send(&mut manager, WhenToRefresh::Immediate, &[vec![unmatchable]]);
+        let remove_all = AddressPrefixOrf {
+            action: OrfAction::RemoveAll,
+            match_: OrfMatch::Permit,
+            sequence: 0,
+            min_len: 0,
+            max_len: 0,
+            prefix: None,
+        };
+        for _ in 0..2 {
+            send(&mut manager, WhenToRefresh::Immediate, &[vec![remove_all]]);
+            send(&mut manager, WhenToRefresh::Immediate, &[vec![unmatchable]]);
+        }
+        let capacity: Vec<AddressPrefixOrf> = (0..=u32::try_from(crate::orf::MAX_ORF_ENTRIES)
+            .unwrap())
+            .map(|seq| orf_permit(seq, 0, 32, Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)))
+            .collect();
+        // Start each capacity rejection from an empty (reaped) filter.
+        send(&mut manager, WhenToRefresh::Immediate, &[vec![remove_all]]);
+        for _ in 0..3 {
+            send(
+                &mut manager,
+                WhenToRefresh::Defer,
+                std::slice::from_ref(&capacity),
+            );
+        }
+        for _ in 0..3 {
+            send(&mut manager, WhenToRefresh::Unknown(7), &[vec![]]);
+        }
+
+        // A replacement session starts a fresh record: its first malformed
+        // message logs again.
+        manager.live_sessions.insert(
+            peer,
+            vec![LiveSessionRecord::test_record(65002, mpsc::channel(1).0)],
+        );
+        send(&mut manager, WhenToRefresh::Immediate, &[vec![malformed]]);
+    });
+
+    assert_eq!(
+        warning_count("malformed ORF entry"),
+        3,
+        "two plus the new session"
+    );
+    assert_eq!(warning_count("can never match"), 2);
+    assert_eq!(warning_count("ORF entry limit exceeded"), 2);
+    assert_eq!(warning_count("unknown ORF When-to-refresh"), 2);
+    let family = manager
+        .metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == "bgp_orf_capacity_rejections_total")
+        .expect("capacity metric");
+    let value: f64 = family
+        .get_metric()
+        .iter()
+        .map(|metric| metric.get_counter().get_value())
+        .sum();
+    assert_eq!(value, 3.0, "metrics count every capacity rejection");
 }
