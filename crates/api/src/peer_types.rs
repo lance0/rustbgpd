@@ -501,9 +501,16 @@ impl CatalogMutationError {
 
 /// Maximum number of referencing owners rendered inline in a
 /// [`CatalogMutationError::StillReferenced`] error message before summarizing
-/// the remaining count (`", and N more"`). Keeps gRPC status headers bounded
-/// on large fleets without ever making the list appear shorter than it is.
+/// the remaining count (`", and N more"`). Combined with
+/// [`MAX_DISPLAYED_REFERENCE_BYTES`], this keeps gRPC status headers bounded
+/// even when peer-group names approach `MAX_PEER_GROUP_NAME_BYTES`.
 const MAX_DISPLAYED_REFERENCES: usize = 16;
+
+/// Soft byte budget for the rendered reference list in
+/// [`CatalogMutationError::StillReferenced`]. Whole references are included
+/// until appending the next `", <ref>"` would exceed this budget; the first
+/// reference is always shown so the caller sees at least one owner.
+const MAX_DISPLAYED_REFERENCE_BYTES: usize = 2048;
 
 impl std::fmt::Display for CatalogMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -519,8 +526,24 @@ impl std::fmt::Display for CatalogMutationError {
                 references,
             } => {
                 write!(f, "{kind} {name} is still referenced by ")?;
-                let shown = references.len().min(MAX_DISPLAYED_REFERENCES);
-                f.write_str(&references[..shown].join(", "))?;
+                let mut shown = 0usize;
+                let mut list_bytes = 0usize;
+                for reference in references.iter().take(MAX_DISPLAYED_REFERENCES) {
+                    let added_bytes = if shown == 0 {
+                        reference.len()
+                    } else {
+                        2 + reference.len()
+                    };
+                    if shown > 0 && list_bytes + added_bytes > MAX_DISPLAYED_REFERENCE_BYTES {
+                        break;
+                    }
+                    if shown > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(reference)?;
+                    list_bytes += added_bytes;
+                    shown += 1;
+                }
                 let omitted = references.len().saturating_sub(shown);
                 if omitted > 0 {
                     write!(f, ", and {omitted} more")?;
@@ -3083,5 +3106,62 @@ mod tests {
         assert!(!rendered.contains("hunter2-secret"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
         assert!(rendered.contains("policy.rpol"), "{rendered}");
+    }
+
+    #[test]
+    fn still_referenced_display_bounds_reference_list_by_bytes_and_count() {
+        let short_refs: Vec<String> = (1..=16).map(|i| format!("neighbor 10.0.0.{i}")).collect();
+        let short_rendered = super::CatalogMutationError::StillReferenced {
+            kind: "peer group",
+            name: "edge".into(),
+            references: short_refs.clone(),
+        }
+        .to_string();
+        for reference in &short_refs {
+            assert!(
+                short_rendered.contains(reference),
+                "expected all 16 short references, missing {reference:?}"
+            );
+        }
+        assert!(
+            !short_rendered.contains(", and "),
+            "16 short references must not be truncated: {short_rendered}"
+        );
+
+        let long_refs: Vec<String> = (0..16)
+            .map(|i| {
+                let prefix = format!("g{i:02}-");
+                let group = format!("{prefix}{}", "a".repeat(1024 - prefix.len()));
+                format!("peer_group {group} import_policy_chain")
+            })
+            .collect();
+        let long_rendered = super::CatalogMutationError::StillReferenced {
+            kind: "policy",
+            name: "shared".into(),
+            references: long_refs.clone(),
+        }
+        .to_string();
+        assert!(
+            long_rendered.contains(&long_refs[0]),
+            "at least the first whole reference must be shown"
+        );
+        assert!(
+            !long_rendered.contains(&long_refs[1]),
+            "second 1 KiB reference must not be added past the 2 KiB budget"
+        );
+        assert!(
+            long_rendered.ends_with(", and 15 more"),
+            "omitted count must reflect the remaining 15 references: {long_rendered}"
+        );
+        let list_part = long_rendered
+            .strip_prefix("policy shared is still referenced by ")
+            .unwrap()
+            .strip_suffix(", and 15 more")
+            .unwrap();
+        assert!(
+            list_part.len() <= super::MAX_DISPLAYED_REFERENCE_BYTES,
+            "rendered list ({} bytes) exceeded budget",
+            list_part.len()
+        );
     }
 }

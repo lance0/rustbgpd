@@ -684,6 +684,11 @@ impl CatalogKind {
     ) -> Result<(), CatalogMutationError> {
         let references = match self {
             Self::Group => peer_group_references(config, name),
+            // During a sequential reload moving a policy from TOML into an
+            // `.rpol` file under the same name, `.rpol` sync lands before the
+            // TOML definition is deleted; references still resolve to the
+            // `.rpol` policy and `validate_without!` verifies arity/direction.
+            Self::Policy if config.policy.rpol.policies.contains_key(name) => Vec::new(),
             Self::Policy => policy_references(config, name),
             Self::NeighborSet => neighbor_set_references(config, name),
         };
@@ -2648,8 +2653,39 @@ allowed_peer_groups = ["used-by-fib"]
             harness.assert_no_trace(&before);
         }
 
+        // No-bridge (actor-only) path must also reject a policy referenced only
+        // by a peer-group chain with FAILED_PRECONDITION and no event trace.
+        {
+            use rustbgpd_api::proto;
+            use rustbgpd_api::proto::policy_service_server::PolicyService as PolicyServiceRpc;
+            use tonic::Request;
+
+            let err = PolicyServiceRpc::delete_policy(
+                &harness.policy_svc_no_bridge,
+                Request::new(proto::DeletePolicyRequest {
+                    name: "in-group-import".to_string(),
+                }),
+            )
+            .await
+            .expect_err("actor-only peer-group-chain policy delete must fail");
+            assert_eq!(
+                err.code(),
+                tonic::Code::FailedPrecondition,
+                "msg={}",
+                err.message()
+            );
+            assert!(
+                err.message()
+                    .contains("peer_group used-by-neighbor import_policy_chain"),
+                "msg={}",
+                err.message()
+            );
+            harness.assert_no_trace(&before);
+        }
+
         // Sanity check: deleting each unused object succeeds through the real
-        // bridge, persists the change, and advances the snapshot.
+        // bridge, persists the change, advances the snapshot, and publishes a
+        // policy/config event (positive control for assert_no_trace above).
         for (kind, name) in [
             (CatalogKind::Policy, "spare-policy"),
             (CatalogKind::NeighborSet, "spare-set"),
@@ -2659,6 +2695,15 @@ allowed_peer_groups = ["used-by-fib"]
                 .delete_via_bridge(kind, name)
                 .await
                 .unwrap_or_else(|err| panic!("deleting unused {kind:?} {name} failed: {err}"));
+            let event = harness.policy_events.try_recv().unwrap_or_else(|err| {
+                panic!("deleting unused {kind:?} {name} must publish a policy event: {err}")
+            });
+            assert_eq!(event.operation, "delete");
+            assert_eq!(
+                event.target, name,
+                "expected policy event for {name:?}, got {:?}",
+                event.target
+            );
         }
 
         assert!(
@@ -2672,5 +2717,211 @@ allowed_peer_groups = ["used-by-fib"]
         assert!(!persisted.contains("spare-policy"));
         assert!(!persisted.contains("spare-set"));
         assert!(!persisted.contains("spare-group"));
+    }
+
+    #[test]
+    fn toml_to_rpol_validate_delete_refuses_incompatible_rpol_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rpol_path = dir.path().join("foo.rpol");
+        std::fs::write(
+            &rpol_path,
+            "policy foo(lp: u32) {\n  term set-lp { set local-pref lp; accept }\n}\n",
+        )
+        .unwrap();
+
+        let toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy.definitions.foo]
+default_action = "permit"
+
+[peer_groups.G]
+import_policy_chain = ["foo"]
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "G"
+"#;
+        let mut working =
+            Config::load_toml_with_diagnostics(toml, "working.toml").expect("parse working config");
+        // Simulate mid-sequential-reload state after SyncRpolPolicies: both the
+        // TOML definition and an incompatible parameterized .rpol policy share
+        // the name `foo`.
+        let rpol_only_toml = format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [policy]\nrpol_files = [{:?}]\n",
+            rpol_path.display().to_string()
+        );
+        let rpol_cfg =
+            Config::load_toml_with_diagnostics_at(&rpol_only_toml, "rpol.toml", Some(dir.path()))
+                .expect("parse rpol config");
+        working.policy.rpol_files = rpol_cfg.policy.rpol_files;
+        working.policy.rpol = rpol_cfg.policy.rpol;
+
+        let err = CatalogKind::Policy
+            .validate_delete(&mut working, "foo")
+            .expect_err("incompatible .rpol replacement must be refused");
+        match err {
+            CatalogMutationError::Invalid(message) => {
+                assert!(
+                    message.contains("takes 1 parameter(s), 0 given"),
+                    "expected arity mismatch from validate_structure, got: {message}"
+                );
+            }
+            other => panic!("expected Invalid arity error from validate_structure, got {other:?}"),
+        }
+        assert!(
+            working.policy.definitions.contains_key("foo"),
+            "refused validate_delete must leave working TOML definitions intact"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bridge pre-check test covers absent and in-use catalog delete events in one loop"
+    )]
+    async fn config_bridge_directly_rejects_absent_and_in_use_catalog_deletes() {
+        use rustbgpd_api::peer_types::{ConfigEvent, ConfigPersistAck, ConfigPersistError};
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, CATALOG_DELETE_FIXTURE).unwrap();
+        let initial =
+            Arc::new(crate::config::AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (_replace_tx, replace_rx) = mpsc::channel(4);
+        let (mutation_tx, mut mutation_rx) = mpsc::channel(16);
+        let (accepted_tx, accepted_rx) = tokio::sync::watch::channel(initial);
+        let bridge = tokio::spawn(crate::reload::run_config_bridge_accepted(
+            event_rx,
+            replace_rx,
+            mutation_tx,
+            accepted_tx,
+        ));
+
+        for (event, expected_msg) in [
+            (
+                CatalogKind::Policy,
+                "absent-policy",
+                "policy absent-policy not found",
+            ),
+            (
+                CatalogKind::NeighborSet,
+                "absent-set",
+                "neighbor set absent-set not found",
+            ),
+            (
+                CatalogKind::Group,
+                "absent-group",
+                "peer group absent-group not found",
+            ),
+        ]
+        .into_iter()
+        .map(|(kind, name, expected)| {
+            let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
+            let (_commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+            let ack = Some(ConfigPersistAck::Staged {
+                staged: staged_tx,
+                commit: commit_rx,
+            });
+            let event = match kind {
+                CatalogKind::Policy => ConfigEvent::DeletePolicy {
+                    name: name.to_string(),
+                    ack,
+                },
+                CatalogKind::NeighborSet => ConfigEvent::DeleteNeighborSet {
+                    name: name.to_string(),
+                    ack,
+                },
+                CatalogKind::Group => ConfigEvent::DeletePeerGroup {
+                    name: name.to_string(),
+                    ack,
+                },
+            };
+            ((event, staged_rx), expected)
+        }) {
+            let (event, staged_rx) = event;
+            event_tx.send(event).await.unwrap();
+            let result = tokio::select! {
+                res = staged_rx => res.expect("bridge replied"),
+                mutation = mutation_rx.recv() => {
+                    panic!(
+                        "rejected delete must not reach persister (received={})",
+                        mutation.is_some()
+                    );
+                }
+            };
+            match result {
+                Err(ConfigPersistError::Rejected(CatalogMutationError::NotFound(msg))) => {
+                    assert!(
+                        msg.contains(expected_msg),
+                        "expected {expected_msg:?} in {msg:?}"
+                    );
+                }
+                other => panic!("expected Rejected(NotFound), got {other:?}"),
+            }
+            assert!(
+                matches!(
+                    mutation_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
+                "rejected bridge event must not enqueue a persistence mutation"
+            );
+            assert!(
+                !accepted_rx.has_changed().expect("accepted_rx alive"),
+                "rejected bridge event must not advance accepted_rx"
+            );
+        }
+
+        // Also pin in-use rejection directly at the bridge.
+        let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
+        let (_commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        event_tx
+            .send(ConfigEvent::DeletePolicy {
+                name: "in-group-import".to_string(),
+                ack: Some(ConfigPersistAck::Staged {
+                    staged: staged_tx,
+                    commit: commit_rx,
+                }),
+            })
+            .await
+            .unwrap();
+        let result = tokio::select! {
+            res = staged_rx => res.expect("bridge replied"),
+            mutation = mutation_rx.recv() => {
+                panic!(
+                    "in-use delete must not reach persister (received={})",
+                    mutation.is_some()
+                );
+            }
+        };
+        assert!(
+            matches!(
+                result,
+                Err(ConfigPersistError::Rejected(
+                    CatalogMutationError::StillReferenced { .. }
+                ))
+            ),
+            "expected Rejected(StillReferenced), got {result:?}"
+        );
+        assert!(matches!(
+            mutation_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        drop(event_tx);
+        bridge.abort();
     }
 }

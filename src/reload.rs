@@ -1444,17 +1444,30 @@ async fn sequential_group_step(
     catalog_outcome(progress, dispatch, |outcome| (outcome, ()))
 }
 
+#[derive(Default)]
+struct SequentialRemovals {
+    groups: Arc<std::collections::BTreeSet<String>>,
+    policies: Arc<std::collections::BTreeSet<String>>,
+}
+
 async fn sequential_delete_step(
     tx: Option<&mpsc::Sender<InternalCommand>>,
     progress: &mut SighupMutationProgress<'_>,
     working: &mut Config,
-    removed: &mut Arc<std::collections::BTreeSet<String>>,
+    removed: &mut SequentialRemovals,
     kind: CatalogKind,
     name: &str,
 ) -> Result<(), OwnedStepFailure> {
     kind.validate_delete(working, name)
         .map_err(|error| OwnedStepFailure::Partial(ReloadStepError::Rejected(error.to_string())))?;
     let dispatch = if let Some(tx) = tx {
+        let dispatched_policies = if kind == CatalogKind::Policy {
+            let mut next = Arc::clone(&removed.policies);
+            Arc::make_mut(&mut next).insert(name.into());
+            next
+        } else {
+            Arc::clone(&removed.policies)
+        };
         dispatch_actor_mutation_step(tx, progress, |reply| {
             InternalCommand::SequentialCatalogDelete {
                 input: if kind == CatalogKind::Group {
@@ -1462,7 +1475,8 @@ async fn sequential_delete_step(
                 } else {
                     crate::peer_manager::SequentialDeleteInput::Policies {
                         rows: honor_policy_rows(working),
-                        removed_groups: Arc::clone(removed),
+                        removed_groups: Arc::clone(&removed.groups),
+                        removed_policies: dispatched_policies,
                     }
                 },
                 reply,
@@ -1475,7 +1489,9 @@ async fn sequential_delete_step(
     let affected = catalog_outcome(progress, dispatch, |receipt| receipt)?;
     kind.remove(working, name);
     if kind == CatalogKind::Group {
-        Arc::make_mut(removed).insert(name.into());
+        Arc::make_mut(&mut removed.groups).insert(name.into());
+    } else if kind == CatalogKind::Policy {
+        Arc::make_mut(&mut removed.policies).insert(name.into());
     }
     progress.deletions.push(policy_admin::CatalogDeletion {
         kind,
@@ -4687,7 +4703,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         (CatalogKind::NeighborSet, &policy_diff.neighbor_sets_removed),
     ] {
         for name in names {
-            let removed = removal_history.get_or_insert_with(Arc::default);
+            let removed = removal_history.get_or_insert_with(SequentialRemovals::default);
             let bucket = kind.bucket();
             if let Err(failure) = sequential_delete_step(
                 peer_mgr_internal_tx,

@@ -6884,11 +6884,12 @@ impl PeerManager {
         &mut self,
         input: super::SequentialDeleteInput,
     ) -> (OwnedCatalogMutationOutcome, usize) {
-        let (mut rows, removed_groups) = match input {
+        let (mut rows, removed_groups, removed_policies) = match input {
             super::SequentialDeleteInput::Policies {
                 rows,
                 removed_groups,
-            } => (rows, removed_groups),
+                removed_policies,
+            } => (rows, removed_groups, removed_policies),
             super::SequentialDeleteInput::Group(name) => {
                 // An attachment on the group itself counts even without members.
                 if let Some(group) = self.current_config.peer_groups.get(&name)
@@ -6905,10 +6906,24 @@ impl PeerManager {
             }
         };
         // The working structure passed validation after this deletion and all
-        // earlier deletions. No configured chain can reach their definitions;
-        // only a live dynamic session may still name a now-orphaned group.
+        // earlier deletions. Strip removed TOML definitions when resolving so
+        // any same-name `.rpol` replacement synced earlier in the reload now
+        // takes effect on live peers and conditional advertisements instead of
+        // remaining shadowed by the retired TOML entry.
+        let candidate = (!removed_policies.is_empty()
+            && removed_policies
+                .iter()
+                .any(|name| self.current_config.policy.definitions.contains_key(name)))
+        .then(|| {
+            let mut next = self.current_config.clone();
+            for name in removed_policies.iter() {
+                next.policy.definitions.remove(name);
+            }
+            next
+        });
+        let resolve_config = candidate.as_ref().unwrap_or(&self.current_config);
         let targets = match self.resolve_catalog_targets(
-            &self.current_config,
+            resolve_config,
             self.peers.keys().cloned(),
             Some((&mut rows, &removed_groups)),
         ) {
@@ -6917,7 +6932,7 @@ impl PeerManager {
         };
         let prior = self.installed_policy_routes_reachability();
         match self
-            .apply_policy_snapshot_with_conditional_install(None, targets)
+            .apply_policy_snapshot_with_conditional_install(candidate.as_ref(), targets)
             .await
         {
             Ok(priors) => {
