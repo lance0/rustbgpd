@@ -615,6 +615,16 @@ impl LazyRibBudget {
     }
 }
 
+/// An open outer import-retention scope, which is one operator edit or one
+/// step of a sequential reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportRetentionScope {
+    Open,
+    /// The edit changes an export policy and found room in the RIB's queue,
+    /// so it does not wait for room again.
+    RibHadRoom,
+}
+
 /// Per-transaction state of one resolved policy snapshot: the RIB budgets its
 /// walks share, the clean-convergence retry window, and the operator-read
 /// admission its owner decided at entry.
@@ -2142,10 +2152,91 @@ impl PeerManager {
     /// so an outer entry is the only thing that settles.
     pub(super) fn begin_import_retention_scope(&mut self) {
         debug_assert!(
-            !self.import_retention_scope_open,
+            self.import_retention_scope.is_none(),
             "import-retention scopes do not nest; use the inner variant"
         );
-        self.import_retention_scope_open = true;
+        self.import_retention_scope = Some(ImportRetentionScope::Open);
+    }
+
+    /// Refuse an edit that changes an export policy while the RIB's queue
+    /// stays full for [`PEER_POLICY_UPDATE_TIMEOUT`]. Past this point its
+    /// sessions hold the new policy while the RIB command that installs it
+    /// waits for room, for up to the owner's whole budget. Called before the
+    /// edit's first effect, so a refusal leaves nothing to undo.
+    ///
+    /// The outer edit waits at most once, however many neighbors or steps it
+    /// has: its scope remembers the answer. The queue can fill again
+    /// afterwards; the RIB commands themselves then wait as before. An edit
+    /// without a scope is not checked here (see
+    /// [`Self::set_honor_graceful_shutdown`]), nor is a restore, which must
+    /// run whatever the queue holds.
+    pub(super) async fn require_rib_room(
+        &mut self,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), PolicySnapshotFailure> {
+        if self.import_retention_scope != Some(ImportRetentionScope::Open) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.rib_room_checks += 1;
+        }
+        let rib_tx = self.rib_tx.clone();
+        let failure = match self
+            .await_with_readiness_budget(
+                async move { rib_tx.reserve().await.is_ok() },
+                PEER_POLICY_UPDATE_TIMEOUT,
+                operator_reads,
+            )
+            .await
+        {
+            Some(true) => {
+                self.import_retention_scope = Some(ImportRetentionScope::RibHadRoom);
+                return Ok(());
+            }
+            Some(false) => "RIB manager unavailable".to_string(),
+            None => format!(
+                "the RIB's queue had no room for {PEER_POLICY_UPDATE_TIMEOUT:?}; retry once it \
+                 has drained"
+            ),
+        };
+        warn!(reason = %failure, "export policy change refused before any effect");
+        Err(PolicySnapshotFailure::rejected_code(
+            RuntimeConfigPolicyFailureCode::PreflightRejected,
+            format!("export policy change refused before any effect: {failure}"),
+        ))
+    }
+
+    /// Whether installing `export_policy` on `peer_key` sends the RIB an
+    /// export-policy command: the policy differs, or an earlier install or
+    /// RIB command is still owed.
+    pub(super) fn export_step_owed(
+        &self,
+        peer_key: &PeerKey,
+        export_policy: Option<&PolicyChain>,
+    ) -> bool {
+        self.peers.get(peer_key).is_some_and(|managed| {
+            managed.export_install_unknown
+                || managed.pending_export_apply
+                || managed.export_policy.as_ref() != export_policy
+        })
+    }
+
+    /// [`Self::require_rib_room`] for resolved `targets`.
+    pub(super) async fn require_rib_room_for(
+        &mut self,
+        targets: &[ResolvedPeerPolicy],
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), PolicySnapshotFailure> {
+        if targets.iter().any(|target| {
+            self.export_step_owed(
+                &PeerKey::new(target.address, target.interface.clone()),
+                target.export_policy.as_ref(),
+            )
+        }) {
+            self.require_rib_room(operator_reads).await?;
+        }
+        Ok(())
     }
 
     /// End the outer import-retention scope. A failed operation drops the
@@ -2156,8 +2247,8 @@ impl PeerManager {
         &mut self,
         committed: bool,
     ) -> Result<(), PolicySnapshotFailure> {
-        debug_assert!(self.import_retention_scope_open);
-        self.import_retention_scope_open = false;
+        debug_assert!(self.import_retention_scope.is_some());
+        self.import_retention_scope = None;
         if !committed {
             self.pending_import_retention.clear();
             return Ok(());
@@ -2174,7 +2265,7 @@ impl PeerManager {
     /// import-retention scope, so it must not drain one it happens to run
     /// inside; a config transaction likewise owns the next boundary.
     async fn commit_standalone_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
-        if self.import_retention_scope_open || self.config_snapshot_staged {
+        if self.import_retention_scope.is_some() || self.config_snapshot_staged {
             return Ok(());
         }
         self.commit_import_retention().await
@@ -2328,6 +2419,8 @@ impl PeerManager {
             phases.preflight_us = elapsed_us(preflight_started);
             preflight
                 .map_err(|error| PolicySnapshotFailure::rejected_code(error.code, error.message))?;
+            self.require_rib_room_for(&targets, context.operator_reads)
+                .await?;
         }
         // The presence proofs share one absolute budget among themselves.
         // The walks that follow are stall-bounded from their own first RIB
@@ -3421,6 +3514,7 @@ impl PeerManager {
                     rustbgpd_transport::PeerHandle::update_export_policy_via(
                         commands,
                         target.export_policy.clone(),
+                        context.install,
                     ),
                     "update_export_policy",
                 )
@@ -3433,8 +3527,8 @@ impl PeerManager {
                         .await;
                 }
                 // A missing export acknowledgement can mean NEW reached
-                // registration. For an export-only forward change the shared
-                // restore must then cover both the session and its RIB.
+                // registration. The shared restore must then cover the RIB as
+                // well as both session chains.
                 //
                 // A restore's prior chains are the candidate it is removing,
                 // so a failed restore reasserts neither: the failing member's
@@ -3445,7 +3539,6 @@ impl PeerManager {
                 // again would only add a second refusal.
                 let restoring = context.install == rustbgpd_transport::ImportPolicyInstall::Restore;
                 let include_in_restore = !restoring
-                    && !import_changed
                     && matches!(
                         error,
                         rustbgpd_transport::PeerCommandError::TimedOut { .. }
@@ -3469,6 +3562,7 @@ impl PeerManager {
                         rustbgpd_transport::PeerHandle::update_export_policy_via(
                             restore_commands,
                             prior.policy.export_policy.clone(),
+                            rustbgpd_transport::ImportPolicyInstall::Restore,
                         ),
                         "update_export_policy",
                     )
@@ -3485,8 +3579,10 @@ impl PeerManager {
                 // LAN-462: the failing member's import chain was already
                 // acknowledged (and bookkeeping advanced) during setup, so
                 // reassert its prior import chain too, unwinding in reverse
-                // of the import-then-export forward order.
-                let failing_import_restore = if import_changed && !restoring {
+                // of the import-then-export forward order. The shared restore
+                // does both for a member it covers.
+                let failing_import_restore = if import_changed && !restoring && !include_in_restore
+                {
                     let import_restore_commands = self
                         .peers
                         .get(peer_key)
@@ -6572,7 +6668,11 @@ impl PeerManager {
 
         let export_apply_result = if export_changed {
             handle
-                .update_export_policy_timeout(export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
+                .update_export_policy_timeout(
+                    export_policy.clone(),
+                    install,
+                    PEER_POLICY_UPDATE_TIMEOUT,
+                )
                 .await
         } else {
             Ok(())
@@ -7338,6 +7438,10 @@ impl PeerManager {
         next_config: Option<&Config>,
         targets: Vec<ResolvedPeerPolicy>,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        // The install is the edit's first effect, so the room its chains need
+        // is checked ahead of it.
+        self.require_rib_room_for(&targets, OperatorReadAdmission::Served)
+            .await?;
         // Nothing precedes the install, so one that never reached the RIB is
         // a clean rejection; an unacknowledged one may have committed.
         let conditional_prior = self
@@ -7718,6 +7822,12 @@ impl PeerManager {
         }
     }
 
+    /// This fan-out and [`Self::set_honor_blackhole`] open no
+    /// import-retention scope and do not check the RIB's queue for room
+    /// first. Each neighbor is its own best-effort edit, every RIB wait
+    /// shares the fan-out's one budget, and a neighbor that runs out of it is
+    /// reported in the partial result: a full queue neither refuses the knob
+    /// nor leaves the daemon in an unknown state.
     #[expect(clippy::too_many_lines, reason = "preserve fan-out order")]
     pub(super) async fn set_honor_graceful_shutdown(
         &mut self,
@@ -8421,6 +8531,13 @@ impl PeerManager {
             Ok(cohort) => cohort,
             Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
         };
+        if cohort
+            .iter()
+            .any(|(next, _)| self.hot_update_needs_rib_room(next))
+            && let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await
+        {
+            return failure.into_owned_outcome();
+        }
         let members = cohort.len();
         let mut applied = Vec::new();
         // One retry allowance for the whole edit, its compensation included.

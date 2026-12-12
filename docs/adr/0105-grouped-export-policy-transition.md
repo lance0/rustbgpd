@@ -941,10 +941,10 @@ persistence failure replays the successful transaction's returned prior token
 through the same transaction owner.
 
 During forward cohort setup, a timeout or dropped reply does not say which
-export chain the session installed. If that member's import chain did not
-change, rollback starts with that member, even if the timeout was spent
-waiting for mailbox space. The ordinary restore reinstalls its prior session
-chain and accounts for the RIB registration. A definite session refusal or
+export chain the session installed. Rollback then starts with that member, even
+if the timeout was spent waiting for mailbox space. The ordinary restore
+reinstalls its prior session chains, the import chain included when it changed,
+and accounts for the RIB registration. A definite session refusal or
 closed mailbox does not add the member to the RIB restore. Failure during
 rollback never puts the candidate back.
 

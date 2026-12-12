@@ -920,6 +920,7 @@ async fn replacement_follows_every_pending_end() {
     let (reply, _accepted) = oneshot::channel();
     let _ = s2
         .handle_command(PeerCommand::UpdateExportPolicy {
+            install: crate::ImportPolicyInstall::Change,
             policy: None,
             reply,
         })

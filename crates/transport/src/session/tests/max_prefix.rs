@@ -230,6 +230,7 @@ async fn max_prefix_capacity_metrics_follow_updates_and_runtime_limits() {
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(crate::handle::PeerRuntimeConfigUpdate {
                     max_prefixes: None,
                     max_prefixes_ipv4: None,
@@ -851,6 +852,7 @@ async fn runtime_lowering_per_family_limit_enforces_immediately() {
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(crate::handle::PeerRuntimeConfigUpdate {
                     max_prefixes: None,
                     max_prefixes_ipv4: Some(1),
@@ -906,6 +908,7 @@ async fn runtime_lowering_aggregate_limit_keeps_next_update_semantics() {
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(crate::handle::PeerRuntimeConfigUpdate {
                     max_prefixes: Some(1),
                     max_prefixes_ipv4: None,
@@ -1528,6 +1531,7 @@ async fn runtime_received_bound_enable_requests_refresh_and_disable_drops_tracki
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(received_runtime_update(&session, Some(5))),
                 reply,
             })
@@ -1570,6 +1574,7 @@ async fn runtime_received_bound_enable_requests_refresh_and_disable_drops_tracki
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(received_runtime_update(&session, None)),
                 reply,
             })
@@ -1616,6 +1621,7 @@ async fn runtime_lowering_received_limit_enforces_immediately() {
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(received_runtime_update(&session, Some(2))),
                 reply,
             })
@@ -3090,6 +3096,7 @@ async fn block_never_latches_and_switching_to_shutdown_enforces_immediately() {
     let (reply, done) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
             config: Box::new(mode_runtime_update(
                 &session,
                 Some(1),
@@ -3139,6 +3146,7 @@ async fn block_never_latches_and_switching_to_shutdown_enforces_immediately() {
     let (reply, done) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
             config: Box::new(mode_runtime_update(
                 &session,
                 Some(1),
@@ -3189,6 +3197,7 @@ async fn leaving_block_clears_all_family_episodes_with_one_refresh() {
     let (reply, done) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
             config: Box::new(mode_runtime_update(
                 &session,
                 Some(1),
@@ -3236,6 +3245,7 @@ async fn removing_blocked_bound_clears_episode_and_gauge() {
     let (reply, done) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
             config: Box::new(mode_runtime_update(
                 &session,
                 None,
@@ -3284,6 +3294,7 @@ async fn disabling_warning_threshold_rearms_it_for_reenable() {
     let (reply, done) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
             config: Box::new(disabled),
             reply,
         })
@@ -3298,6 +3309,7 @@ async fn disabling_warning_threshold_rearms_it_for_reenable() {
     let (reply, done) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
             config: Box::new(reenabled),
             reply,
         })

@@ -263,7 +263,13 @@ async fn a_held_session_rejects(change: Edit) {
         Class::NoEffect,
         "{change:?}: a refusal that changed nothing must not fence: {reply}"
     );
-    assert!(reply.contains("pending RIB admission"), "{reply}");
+    // An export change is refused before it reaches the session.
+    let cause = if matches!(change, Edit::Export | Edit::CohortImport) {
+        "queue had no room"
+    } else {
+        "pending RIB admission"
+    };
+    assert!(reply.contains(cause), "{reply}");
     assert_eq!(holds(&f.mgr, "channel_full"), 1.0, "still the same hold");
     for peer in [SOURCE, MEMBER] {
         let Some(managed) = f.mgr.peers.get(&key(peer)) else {
@@ -406,9 +412,16 @@ fn scripted(
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     settle("export", exports.pop_front().unwrap_or(Accept), reply);
                 }
-                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                PeerCommand::UpdateRuntimeConfig {
+                    refusable, reply, ..
+                } => {
                     let (result, limit) = oneshot::channel();
-                    settle("limit", exports.pop_front().unwrap_or(Accept), result);
+                    let leg = if refusable {
+                        "limit"
+                    } else {
+                        "completing limit"
+                    };
+                    settle(leg, exports.pop_front().unwrap_or(Accept), result);
                     if let Ok(result) = limit.await {
                         let _ = reply.send(result.map(|()| false));
                     }
@@ -632,7 +645,9 @@ async fn a_refused_rollback_of_a_live_candidate_still_fences() {
 }
 
 /// One neighbor edit that changes policy and a limit: once the policy step
-/// has taken effect, a refused limit leaves the update half applied.
+/// has taken effect, a refused limit would leave the update half applied, so
+/// the manager tells the session not to refuse it. If it fails all the same,
+/// the outcome stays unknown.
 #[tokio::test]
 async fn a_limit_refused_after_the_policy_step_still_fences() {
     for (policy_changes, class) in [(true, Class::Fences), (false, Class::NoEffect)] {
@@ -642,12 +657,18 @@ async fn a_limit_refused_after_the_policy_step_still_fences() {
         } else {
             &[Refuse]
         };
-        let _ = scripted(&mut mgr, FIRST, &[], exports);
+        let updates = scripted(&mut mgr, FIRST, &[], exports);
         let mut config = make_config(FIRST, 65002);
         config.export_policy = policy_changes.then(deny_policy_chain);
         config.max_prefixes = Some(5_000);
         let outcome = mgr.hot_update_peer_owned(config).await;
         assert_eq!(hot_class(&outcome), class, "{outcome:?}");
+        let expected: &[_] = if policy_changes {
+            &[("export", Accept), ("completing limit", Refuse)]
+        } else {
+            &[("limit", Refuse)]
+        };
+        assert_eq!(*updates.lock().unwrap(), expected);
         rib_task.abort();
     }
 }

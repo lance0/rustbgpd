@@ -860,6 +860,8 @@ async fn forward_walk_rib_budget_starts_after_session_apply() {
 
 /// Saturating the primary lane must bound both the read-only preflight and
 /// export admission. A canceled send must not become a late forward mutation.
+/// The walk runs without a scope of its own, as it does when the lane fills
+/// after the edit's one check for room.
 #[tokio::test(start_paused = true)]
 async fn forward_walk_rib_budget_bounds_full_channel_admission() {
     use rustbgpd_api::peer_types::ResolvedPeerPolicy;
@@ -902,12 +904,16 @@ async fn forward_walk_rib_budget_bounds_full_channel_admission() {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             RIB_BATCH_REPLY_TIMEOUT * 3,
-            manager.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
-                address: peer.addr(),
-                interface: None,
-                import_policy: retained_proof.then(deny_policy_chain),
-                export_policy: Some(deny_policy_chain()),
-            }]),
+            manager.apply_resolved_policy_snapshot_nested(
+                vec![ResolvedPeerPolicy {
+                    address: peer.addr(),
+                    interface: None,
+                    import_policy: retained_proof.then(deny_policy_chain),
+                    export_policy: Some(deny_policy_chain()),
+                }],
+                false,
+                OperatorReadAdmission::Served,
+            ),
         )
         .await
         .expect("full-channel admission must not park the snapshot forever");
@@ -1021,7 +1027,7 @@ pub(super) fn cohort_session_with_import_stats(
         let mut restore_failed = false;
         while let Some(command) = session_rx.recv().await {
             match command {
-                PeerCommand::UpdateExportPolicy { policy, reply } => {
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     installs.fetch_add(1, Ordering::SeqCst);
                     restore_failed = reject_restore && policy.is_none();
                     let result = if restore_failed {

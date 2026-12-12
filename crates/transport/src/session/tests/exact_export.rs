@@ -419,6 +419,7 @@ async fn export_profile_generation_changes_once_per_wire_runtime_mutation() {
         assert_eq!(
             session
                 .handle_command(PeerCommand::UpdateRuntimeConfig {
+                    refusable: true,
                     config: Box::new(crate::handle::PeerRuntimeConfigUpdate {
                         max_prefixes: Some(123),
                         max_prefixes_ipv4: None,

@@ -470,7 +470,11 @@ async fn runtime_family_limit_lowering_enforces_and_removal_drops_series() {
     let config = Box::new(update(&session, None));
     assert_eq!(
         session
-            .handle_command(PeerCommand::UpdateRuntimeConfig { config, reply })
+            .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
+                config,
+                reply
+            })
             .await,
         ControlFlow::Continue(())
     );
@@ -481,7 +485,11 @@ async fn runtime_family_limit_lowering_enforces_and_removal_drops_series() {
     let config = Box::new(update(&session, Some(2)));
     assert_eq!(
         session
-            .handle_command(PeerCommand::UpdateRuntimeConfig { config, reply })
+            .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
+                config,
+                reply
+            })
             .await,
         ControlFlow::Continue(())
     );

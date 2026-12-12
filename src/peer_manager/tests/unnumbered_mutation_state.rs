@@ -745,7 +745,7 @@ async fn policy_timeout_requires_convergence(path: PolicyMutation) {
             };
             while let Some(command) = receiver.recv().await {
                 match command {
-                    PeerCommand::UpdateExportPolicy { policy, reply } => {
+                    PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                         *accepted_by_session.lock().unwrap() = policy.map(|policy| *policy);
                         let _ = reply.send(Ok(()));
                     }

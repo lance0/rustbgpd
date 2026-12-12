@@ -268,6 +268,190 @@ async fn a_change_that_needs_no_room_applies_over_a_full_mailbox() {
     }
 }
 
+/// Move the `edge` group's export chain, and nothing else, onto deny-all.
+fn export_edit(mgr: &PeerManager) -> rustbgpd_api::peer_types::ConfigEvent {
+    let mut event = edge_deny_all_event(mgr);
+    let rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup { definition, .. } = &mut event else {
+        unreachable!("the helper builds a group edit")
+    };
+    definition.export_policy_chain = std::mem::take(&mut definition.import_policy_chain);
+    event
+}
+
+/// Two members or neighbors, one edit: it waits for room once, and before
+/// its first session, whether or not room comes.
+#[tokio::test(start_paused = true)]
+async fn a_group_edit_waits_for_room_once() {
+    let (mut mgr, rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
+    let sessions = [SOURCE, SIBLING].map(|member| {
+        let updates = scripted(&mut mgr, member, &[], &[]);
+        let managed = mgr.peers.get_mut(&key(member)).unwrap();
+        managed.peer_group = Some("edge".to_string());
+        updates
+    });
+    let slots = rib.reserve_many(rib.max_capacity()).await.unwrap();
+    let members = keys([SOURCE, SIBLING]);
+    let event = export_edit(&mgr);
+    let refused = Box::pin(mgr.apply_peer_group_change_owned(event, members.clone())).await;
+    assert!(
+        matches!(refused, OwnedCatalogMutationOutcome::RejectedNoEffect(_)),
+        "{refused:?}"
+    );
+    assert_eq!(mgr.rib_room_checks, 1);
+    assert!(sessions.iter().all(|seen| seen.lock().unwrap().is_empty()));
+
+    drop(slots);
+    let event = export_edit(&mgr);
+    let applied = Box::pin(mgr.apply_peer_group_change_owned(event, members)).await;
+    assert!(
+        matches!(applied, OwnedCatalogMutationOutcome::Success),
+        "{applied:?}"
+    );
+    assert_eq!(mgr.rib_room_checks, 2, "once more for the second edit");
+    for seen in sessions {
+        assert_eq!(*seen.lock().unwrap(), [("export", Accept)]);
+    }
+    rib_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reload_of_several_neighbors_waits_for_room_once() {
+    let (mut mgr, rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
+    let sessions = [SOURCE, SIBLING].map(|peer| scripted(&mut mgr, peer, &[], &[]));
+    let mut candidate = mgr.current_config.clone();
+    for neighbor in candidate.neighbors.all_mut() {
+        neighbor.export_policy_chain = vec!["deny-all".to_string()];
+    }
+    let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    let slots = rib.reserve_many(rib.max_capacity()).await.unwrap();
+    let refused = Box::pin(mgr.apply_reload_generation(
+        candidate.clone(),
+        actions.clone(),
+        PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(refused, ReloadGenerationOutcome::RejectedNoEffect(_)),
+        "{refused:?}"
+    );
+    assert_eq!(mgr.rib_room_checks, 1);
+    assert!(sessions.iter().all(|seen| seen.lock().unwrap().is_empty()));
+
+    drop(slots);
+    let applied = Box::pin(mgr.apply_reload_generation(
+        candidate,
+        actions,
+        PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(applied, ReloadGenerationOutcome::Applied(_)),
+        "{applied:?}"
+    );
+    assert_eq!(mgr.rib_room_checks, 2, "once more for the second reload");
+    for seen in sessions {
+        assert_eq!(*seen.lock().unwrap(), [("export", Accept)]);
+    }
+    rib_task.abort();
+}
+
+/// A catalog edit installs its conditional advertisements ahead of its
+/// chains. Room that comes only after the wait finds neither sent.
+#[tokio::test]
+async fn a_catalog_edit_checks_for_room_before_its_conditional_install() {
+    let (mut mgr, rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
+    let seen = scripted(&mut mgr, SOURCE, &[], &[]);
+    // The RIB holds a gate the candidate does not attach, so the edit installs.
+    mgr.conditional_advertisements
+        .attachments
+        .insert(SOURCE.into(), vec![Arc::from("backup")]);
+    let installed = mgr.conditional_advertisements.clone();
+    let saved = mgr.current_config.clone();
+    let change = mgr.apply_policy_change_owned(
+        rustbgpd_api::peer_types::ConfigEvent::SetNeighborExportChain {
+            address: SOURCE,
+            policy_names: vec!["deny-all".to_string()],
+            interface: None,
+            ack: None,
+        },
+        Some(keys([SOURCE])),
+    );
+    let outcome = Box::pin(over_a_full_mailbox(&rib, PAST_THE_ANSWER, change)).await;
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(mgr.conditional_advertisements, installed);
+    assert_eq!(mgr.current_config, saved);
+    assert!(seen.lock().unwrap().is_empty());
+    rib_task.abort();
+}
+
+/// An unconfirmed install or an owed RIB command is resent by the next edit
+/// even when that edit names the recorded policy, so it needs room too.
+#[tokio::test]
+async fn an_owed_export_step_needs_room_for_an_unchanged_policy() {
+    for unknown in [true, false] {
+        let (mut mgr, rib, rib_task) = manager_with_rib();
+        let seen = scripted(&mut mgr, FIRST, &[], &[]);
+        let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
+        managed.export_install_unknown = unknown;
+        managed.pending_export_apply = !unknown;
+        let same = vec![policy(FIRST, None, None)];
+        let change = apply_snapshot(&mut mgr, same);
+        let (class, reply) = Box::pin(over_a_full_mailbox(&rib, PAST_THE_ANSWER, change)).await;
+        assert_eq!(class, Class::NoEffect, "unknown={unknown}: {reply}");
+        assert!(seen.lock().unwrap().is_empty(), "unknown={unknown}");
+        let managed = &mgr.peers[&key(FIRST)];
+        assert_eq!(managed.export_install_unknown, unknown);
+        assert_eq!(managed.pending_export_apply, !unknown);
+        rib_task.abort();
+    }
+}
+
+/// The honor knobs make no such check: a neighbor whose owed export command
+/// finds no room within the fan-out's budget is named in a partial result,
+/// and the daemon runs on.
+#[tokio::test(start_paused = true)]
+async fn an_honor_change_over_a_full_mailbox_is_partial() {
+    for blackhole in [false, true] {
+        let (mut mgr, rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
+        for peer in [SOURCE, SIBLING] {
+            let _ = scripted(&mut mgr, peer, &[], &[]);
+            mgr.peers.get_mut(&key(peer)).unwrap().pending_export_apply = true;
+        }
+        let slots = rib.reserve_many(rib.max_capacity()).await.unwrap();
+        let (reply, result) = oneshot::channel();
+        let command = if blackhole {
+            PeerManagerCommand::SetHonorBlackhole {
+                enabled: true,
+                reply,
+            }
+        } else {
+            PeerManagerCommand::SetHonorGracefulShutdown {
+                enabled: true,
+                reply,
+            }
+        };
+        let started = tokio::time::Instant::now();
+        assert!(Box::pin(mgr.dispatch_command(command)).await.is_continue());
+        assert!(
+            started.elapsed() <= Duration::from_secs(130),
+            "one budget for both neighbors: {:?}",
+            started.elapsed()
+        );
+        let partial = result.await.unwrap().unwrap_err();
+        assert_eq!(partial.targeted, 2, "{partial}");
+        assert_eq!(partial.failed.len(), 2, "{partial}");
+        assert_eq!(mgr.rib_room_checks, 0);
+        for peer in [SOURCE, SIBLING] {
+            assert!(mgr.peers[&key(peer)].pending_export_apply, "still owed");
+        }
+        drop(slots);
+        rib_task.abort();
+    }
+}
+
 /// A session that takes import changes, stops at its first export or limit
 /// update until the test lets it go on, refuses that one, then accepts.
 struct Gate {
@@ -330,9 +514,9 @@ enum Busy {
 }
 
 /// Run `change`, in which the real session takes its new policy before
-/// `gate` is reached. Fill the mailbox there, let the gated session refuse,
-/// and free the mailbox only after the undo has run out of answer time.
-async fn refused_with_the_first_session_busy<T>(
+/// `gate` is reached. Fill the mailbox there, let the gated session answer,
+/// and free the mailbox only after a later step has run out of answer time.
+async fn with_the_first_session_busy<T>(
     front: (&mpsc::Sender<RibUpdate>, &mut TcpStream, &BgpMetrics),
     gate: Gate,
     busy: Busy,
@@ -372,7 +556,7 @@ async fn a_later_refusal_is_compensated(busy: Busy, cohort: bool, import: bool) 
         policy(SOURCE, import.clone(), Some(deny_policy_chain())),
         policy(MEMBER, import, Some(second)),
     ];
-    let (class, reply) = Box::pin(refused_with_the_first_session_busy(
+    let (class, reply) = Box::pin(with_the_first_session_busy(
         (&front.mailbox, &mut front.source, &metrics),
         gate,
         busy,
@@ -384,6 +568,7 @@ async fn a_later_refusal_is_compensated(busy: Busy, cohort: bool, import: bool) 
         undone(Class::Compensated),
         "{busy:?} cohort={cohort}: {reply}"
     );
+    assert_eq!(front.f.mgr.rib_room_checks, 1, "the undo never waits");
 }
 
 #[tokio::test]
@@ -426,6 +611,58 @@ async fn a_per_peer_walk_is_undone_over_a_full_mailbox() {
     Box::pin(a_later_refusal_is_compensated(Busy::Quiet, false, false)).await;
 }
 
+/// One neighbor edit changes a policy and a limit. Routes the session has to
+/// hold between the two steps must not leave the edit half applied.
+#[tokio::test]
+async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
+    let mut front = Box::pin(Front::new(plain())).await;
+    let metrics = front.metrics();
+    let real = front.f.mgr.peers[&key(SOURCE)].handle().commands_sender();
+    let (relay, mut commands) = mpsc::channel(8);
+    let (arrived, reached) = oneshot::channel();
+    let (release, released) = oneshot::channel::<()>();
+    let relayed = tokio::spawn(async move {
+        let mut gate = Some((arrived, released));
+        while let Some(command) = commands.recv().await {
+            if matches!(command, PeerCommand::UpdateRuntimeConfig { .. })
+                && let Some((arrived, released)) = gate.take()
+            {
+                arrived.send(()).unwrap();
+                released.await.unwrap();
+            }
+            if real.send(command).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+    let session = front.f.mgr.peers[&key(SOURCE)].session_id();
+    let _real = front.f.mgr.peers.replace_handle(
+        &key(SOURCE),
+        PeerHandle::from_parts(relay, relayed),
+        session,
+    );
+    let mut config = plain();
+    config.import_policy = Some(deny_policy_chain());
+    config.max_prefixes = Some(5_000);
+    let outcome = Box::pin(with_the_first_session_busy(
+        (&front.mailbox, &mut front.source, &metrics),
+        Gate { reached, release },
+        Busy::HoldsRoutes,
+        front.f.mgr.hot_update_peer_owned(config),
+    ))
+    .await;
+    let applied = Left {
+        manager: (true, false),
+        session: (true, false),
+        ..undone(Class::Applied)
+    };
+    let class = hot_class(&outcome);
+    assert_eq!(front.left(class).await, applied, "{outcome:?}");
+    let managed = &front.f.mgr.peers[&key(SOURCE)];
+    assert_eq!(managed.max_prefixes, Some(5_000));
+}
+
 /// What a generation changed on the real session before a later step failed.
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -450,7 +687,7 @@ async fn a_failed_generation_is_undone(busy: Busy, step: Step) {
         }
     }
     let actions = plan_reload_peer_actions(&front.f.mgr.current_config, &candidate).unwrap();
-    let outcome = Box::pin(refused_with_the_first_session_busy(
+    let outcome = Box::pin(with_the_first_session_busy(
         (&front.mailbox, &mut front.source, &metrics),
         gate,
         busy,
@@ -518,6 +755,7 @@ async fn an_aborted_commit_is_undone(busy: Busy, import: bool) {
         let metrics = front.metrics();
         until(|| holds_in(&metrics, "channel_full") >= 1.0).await;
     }
+    let waits = front.f.mgr.rib_room_checks;
     let (reply, result) = oneshot::channel();
     tokio::time::pause();
     let ((), ()) = tokio::join!(
@@ -538,6 +776,7 @@ async fn an_aborted_commit_is_undone(busy: Busy, import: bool) {
     );
     tokio::time::resume();
     let result = result.await.unwrap();
+    assert_eq!(front.f.mgr.rib_room_checks, waits, "a restore never waits");
     assert_eq!(
         front.left(class_of(&result)).await,
         undone(Class::Applied),

@@ -2602,6 +2602,7 @@ async fn hot_apply_local_ipv6_nexthop(session: &mut PeerSession, value: Option<I
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(update),
                 reply,
             })
@@ -2630,6 +2631,7 @@ async fn ipv6_unlock_holds_for_a_full_mailbox_and_acks_on_admission() {
     let completion = {
         let mut command =
             std::pin::pin!(session.handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
                 config: Box::new(update),
                 reply,
             }));

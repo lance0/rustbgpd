@@ -50,7 +50,9 @@ fn session(
                         tokio::time::sleep(PEER_POLICY_UPDATE_TIMEOUT * 3 / 2).await;
                     }
                 }
-                PeerCommand::UpdateExportPolicy { policy, mut reply } => {
+                PeerCommand::UpdateExportPolicy {
+                    policy, mut reply, ..
+                } => {
                     updates += 1;
                     let chain = policy.map(|p| *p);
                     attempts.lock().unwrap().push((address, chain.clone()));
@@ -263,12 +265,12 @@ async fn missing_ack_then_failed_session_restore_is_not_clean() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn combined_change_keeps_its_import_reassert_and_refresh() {
+async fn combined_change_is_restored_in_the_rib_with_its_import_and_refresh() {
     let mut rig = RealRib::start_with(PAIR.map(|p| member(p, MOVED, true, true)).to_vec()).await;
     let target = addr(PAIR[1]);
     let mut change = targets(&rig);
-    // Only the failing member changes both directions. The other members'
-    // export-only changes must not make it eligible for shared compensation.
+    // Only the failing member changes both directions. Its lost export reply
+    // still puts it in the shared restore, which reasserts both chains.
     change[1].import_policy = Some(deny_policy_chain());
     let counters = Arc::clone(&rig.harness.counters[&target]);
     counters.late_export_acks.store(1, Ordering::SeqCst);
@@ -291,7 +293,10 @@ async fn combined_change_keeps_its_import_reassert_and_refresh() {
         .filter(|(k, _)| *k == "restore")
         .map(|(_, p)| p)
         .collect();
-    assert_eq!(restored, [&vec![addr(PAIR[0])]]);
+    assert_eq!(
+        restored,
+        [&PAIR[..2].iter().map(|p| addr(p)).collect::<Vec<_>>()]
+    );
     assert_eq!(counters.import_installs.load(Ordering::SeqCst), 2);
     assert_eq!(counters.route_refreshes.load(Ordering::SeqCst), 1);
     assert!(!rig.harness.mgr.peers[&key(target)].pending_refresh);

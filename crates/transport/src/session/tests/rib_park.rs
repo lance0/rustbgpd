@@ -847,6 +847,27 @@ async fn rib_park_shutdown_sends_cease_then_delivers_in_order() {
     );
 }
 
+/// The session's own knobs, with a new total prefix limit.
+fn limit_update(
+    session: &PeerSession,
+    max_prefixes: u32,
+) -> crate::handle::PeerRuntimeConfigUpdate {
+    crate::handle::PeerRuntimeConfigUpdate {
+        max_prefixes: Some(max_prefixes),
+        max_prefixes_ipv4: session.config.max_prefixes_ipv4,
+        max_prefixes_ipv6: session.config.max_prefixes_ipv6,
+        max_prefixes_received_ipv4: session.config.max_prefixes_received_ipv4,
+        max_prefixes_received_ipv6: session.config.max_prefixes_received_ipv6,
+        max_prefixes_family: session.config.max_prefixes_family,
+        max_prefix_action: session.config.max_prefix_action,
+        max_prefix_warning_percent: session.config.max_prefix_warning_percent,
+        gr_stale_routes_time: session.config.gr_stale_routes_time,
+        gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
+        local_ipv6_nexthop: session.config.local_ipv6_nexthop,
+        remove_private_as: session.config.remove_private_as,
+    }
+}
+
 /// A refused policy, graceful-shutdown or limit update answers with its own
 /// error and changes nothing, so the caller may treat the prior state as
 /// proven.
@@ -862,20 +883,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     park_with_buffered(&mut session, &[]).await;
     let chain = || Box::new(deny_export_to_peer_group("members"));
     let generation = session.import_policy_generation;
-    let config = crate::handle::PeerRuntimeConfigUpdate {
-        max_prefixes: Some(1),
-        max_prefixes_ipv4: session.config.max_prefixes_ipv4,
-        max_prefixes_ipv6: session.config.max_prefixes_ipv6,
-        max_prefixes_received_ipv4: session.config.max_prefixes_received_ipv4,
-        max_prefixes_received_ipv6: session.config.max_prefixes_received_ipv6,
-        max_prefixes_family: session.config.max_prefixes_family,
-        max_prefix_action: session.config.max_prefix_action,
-        max_prefix_warning_percent: session.config.max_prefix_warning_percent,
-        gr_stale_routes_time: session.config.gr_stale_routes_time,
-        gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
-        local_ipv6_nexthop: session.config.local_ipv6_nexthop,
-        remove_private_as: session.config.remove_private_as,
-    };
+    let config = limit_update(&session, 1);
 
     let mut replies = Vec::new();
     for update in ["import", "export", "graceful-shutdown"] {
@@ -887,6 +895,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
                 reply,
             },
             "export" => PeerCommand::UpdateExportPolicy {
+                install: crate::ImportPolicyInstall::Change,
                 policy: Some(chain()),
                 reply,
             },
@@ -907,6 +916,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     }
     let (reply, mut answer) = oneshot::channel();
     let command = PeerCommand::UpdateRuntimeConfig {
+        refusable: true,
         config: Box::new(config),
         reply,
     };
@@ -922,6 +932,56 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     assert!(!session.advertise_graceful_shutdown);
     assert_eq!(session.config.max_prefixes, None);
     assert_eq!(session.rib_backlog.len(), 1, "only `held` waits");
+    assert_eq!(rib_rx.len(), fillers, "nothing reached the RIB channel");
+}
+
+/// A restore, and a limit step that completes an edit whose policy step the
+/// session took, have no prior state to keep. A parked session takes both at
+/// once, and the RIB learns the restored export policy behind the held input.
+#[tokio::test]
+async fn a_parked_session_takes_a_restore_and_a_completing_limit() {
+    let RibPark {
+        mut session,
+        rib_rx,
+        server: _server,
+        fillers,
+        ..
+    } = rib_park().await;
+    park_with_buffered(&mut session, &[]).await;
+    let chain = deny_export_to_peer_group("members");
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::UpdateImportPolicy {
+        policy: Some(Box::new(chain.clone())),
+        install: crate::ImportPolicyInstall::Restore,
+        reply,
+    };
+    assert!(session.handle_command(command).await.is_continue());
+    assert_eq!(answer.try_recv(), Ok(Ok(())));
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::UpdateExportPolicy {
+        policy: Some(Box::new(chain.clone())),
+        install: crate::ImportPolicyInstall::Restore,
+        reply,
+    };
+    assert!(session.handle_command(command).await.is_continue());
+    assert_eq!(answer.try_recv(), Ok(Ok(())));
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::UpdateRuntimeConfig {
+        config: Box::new(limit_update(&session, 5_000)),
+        refusable: false,
+        reply,
+    };
+    assert!(session.handle_command(command).await.is_continue());
+    assert!(matches!(answer.try_recv(), Ok(Ok(_))));
+
+    assert_eq!(session.import_policy, Some(chain.clone()));
+    assert_eq!(session.export_policy, Some(chain));
+    assert_eq!(session.config.max_prefixes, Some(5_000));
+    assert_eq!(session.rib_backlog.len(), 2);
+    assert!(matches!(
+        session.rib_backlog.back(),
+        Some((RibUpdate::SetPeerSessionExportPolicy { .. }, _))
+    ));
     assert_eq!(rib_rx.len(), fillers, "nothing reached the RIB channel");
 }
 

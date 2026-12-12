@@ -390,6 +390,19 @@ impl PeerManager {
             .map(|definition| Arc::clone(&definition.name))
             .collect();
 
+        // The conditional install below is the generation's first effect, so
+        // the room its policy chains need in the RIB's queue is checked ahead
+        // of it.
+        if let Err(failure) = self
+            .require_rib_room_for(&resolved.policy_targets, OperatorReadAdmission::Served)
+            .await
+        {
+            return ReloadGenerationOutcome::RejectedNoEffect(format!(
+                "policy snapshot: {}",
+                failure.message
+            ));
+        }
+
         // 0. ADR-0137: conditional advertisements, before the candidate
         //    chains can export and before any session this generation adds
         //    or replaces can register, so no export runs under a mix of

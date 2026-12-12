@@ -1531,7 +1531,11 @@ impl PeerManager {
             )
             .await?;
         handle
-            .update_export_policy_timeout(managed.export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
+            .update_export_policy_timeout(
+                managed.export_policy.clone(),
+                rustbgpd_transport::ImportPolicyInstall::Restore,
+                PEER_POLICY_UPDATE_TIMEOUT,
+            )
             .await?;
         handle
             .update_graceful_shutdown_timeout(
@@ -1553,6 +1557,8 @@ impl PeerManager {
                 config.gr_peer_restart_time_max,
                 config.local_ipv6_nexthop,
                 config.remove_private_as,
+                // The knobs the manager already runs for this neighbor.
+                false,
                 PEER_POLICY_UPDATE_TIMEOUT,
             )
             .await

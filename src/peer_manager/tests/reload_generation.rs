@@ -100,7 +100,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     *in_task.installed_import.lock().unwrap() = policy.as_deref().cloned();
                     answer_policy_update(&in_task.late_import_acks, reply);
                 }
-                PeerCommand::UpdateExportPolicy { policy, reply } => {
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     if in_task.reject_export_updates.load(Ordering::SeqCst) > 0 {
                         in_task.reject_export_updates.fetch_sub(1, Ordering::SeqCst);
                         let _ =
@@ -132,7 +132,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     }
                     answer_policy_update(&in_task.late_export_acks, reply);
                 }
-                PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     if in_task.refuse_runtime_updates.load(Ordering::SeqCst) > 0 {
                         in_task
                             .refuse_runtime_updates
