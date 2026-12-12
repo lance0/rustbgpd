@@ -889,14 +889,17 @@ pub enum NetlinkSubscriber {
     BlackholeDiscard,
     /// Fast external failover link/address watcher.
     FastExternalFailover,
+    /// EVPN dataplane neighbor/link/route watcher.
+    Evpn,
 }
 
 impl NetlinkSubscriber {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::LinkCarrier,
         Self::GeneralFib,
         Self::BlackholeDiscard,
         Self::FastExternalFailover,
+        Self::Evpn,
     ];
 
     /// Stable Prometheus actor-label value for this bounded subscriber.
@@ -907,6 +910,7 @@ impl NetlinkSubscriber {
             Self::GeneralFib => "general_fib",
             Self::BlackholeDiscard => "blackhole_discard",
             Self::FastExternalFailover => "fast_external_failover",
+            Self::Evpn => "evpn",
         }
     }
 }
@@ -7232,7 +7236,7 @@ impl BgpMetrics {
 
     /// Record one observed `NETLINK_ROUTE` receive-buffer overrun notification.
     ///
-    /// The subscriber vocabulary is type-bounded to the three socket owners.
+    /// The subscriber vocabulary is type-bounded to the socket owners.
     /// One notification proves that at least one multicast event may have been
     /// lost, but does not reveal the drop count.
     pub fn record_netlink_subscription_overrun(&self, subscriber: NetlinkSubscriber) {
