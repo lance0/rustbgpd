@@ -164,6 +164,14 @@ struct State {
     remote_fdb_lookup_calls: u64,
     /// Pending `lookup_remote_fdb` failures, consumed one per call.
     remote_fdb_lookup_failures: u32,
+    /// VNIs whose `lookup_remote_fdb` fails with `LinkNotFound` (simulating a
+    /// deleted VXLAN device).
+    remote_fdb_lookup_missing_vnis: BTreeSet<EvpnInstanceId>,
+    /// MAC whose `lookup_remote_fdb` always fails with a transient I/O error
+    /// until cleared.
+    remote_fdb_lookup_failing_mac: Option<MacAddress>,
+    /// Optional delay before each `lookup_remote_fdb` resolves.
+    remote_fdb_lookup_delay: Option<std::time::Duration>,
     /// Number of `dump_owned_nexthops` calls issued.
     owned_nexthops_dump_calls: u64,
     /// Time each `dump_owned_nexthops` call waits before it answers.
@@ -329,6 +337,9 @@ impl InMemoryDataplane {
                 omit_remote_fdb_in_next_dump: BTreeSet::new(),
                 remote_fdb_lookup_calls: 0,
                 remote_fdb_lookup_failures: 0,
+                remote_fdb_lookup_missing_vnis: BTreeSet::new(),
+                remote_fdb_lookup_failing_mac: None,
+                remote_fdb_lookup_delay: None,
                 owned_nexthops_dump_calls: 0,
                 owned_nexthops_dump_delay: None,
                 fdb_nexthop_references_calls: 0,
@@ -464,11 +475,17 @@ impl Dataplane for InMemoryDataplane {
         dst: Option<IpAddr>,
         current: impl FnOnce() -> bool + Send,
     ) -> Result<crate::ReapOutcome, DataplaneError> {
-        let snapshot = self.dump_snapshot().await?;
-        if !snapshot
+        // Real Linux `reap_remote_fdb` revalidates with a keyed `GuardRead`
+        // lookup, not a full table dump, so full-dump skip injections do not
+        // corrupt the revalidation read.
+        let live = self
+            .state
+            .lock()
+            .expect("poisoned")
+            .kernel
             .find_fdb_in_vlan(vni, mac, vlan)
-            .is_some_and(|row| row.matches_adopted(dst))
-        {
+            .cloned();
+        if !live.is_some_and(|row| row.matches_adopted(dst)) {
             return Ok(crate::ReapOutcome::Replaced);
         }
         if !current() {
@@ -534,7 +551,16 @@ impl Dataplane for InMemoryDataplane {
     ) -> impl Future<Output = Result<Option<KernelFdbEntry>, DataplaneError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
         state.remote_fdb_lookup_calls += 1;
-        let result = if state.remote_fdb_lookup_failures > 0 {
+        let delay = state.remote_fdb_lookup_delay;
+        let result = if state.remote_fdb_lookup_missing_vnis.contains(&vni) {
+            Err(DataplaneError::LinkNotFound {
+                name: format!("VXLAN target for VNI {vni}"),
+            })
+        } else if state.remote_fdb_lookup_failing_mac == Some(mac) {
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected per-MAC remote FDB keyed lookup failure",
+            )))
+        } else if state.remote_fdb_lookup_failures > 0 {
             state.remote_fdb_lookup_failures -= 1;
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected remote FDB keyed lookup failure",
@@ -542,7 +568,12 @@ impl Dataplane for InMemoryDataplane {
         } else {
             Ok(state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned())
         };
-        async move { result }
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            result
+        }
     }
 
     fn lookup_l3_vxlan_fdb(
@@ -2816,6 +2847,32 @@ impl InMemoryHandle {
             .lock()
             .expect("poisoned")
             .remote_fdb_lookup_failures = count;
+    }
+
+    /// Toggle `LinkNotFound` on `lookup_remote_fdb` for `vni` (simulating a
+    /// deleted VXLAN device).
+    pub fn set_remote_fdb_lookup_missing_vni(&self, vni: EvpnInstanceId, missing: bool) {
+        let mut state = self.state.lock().expect("poisoned");
+        if missing {
+            state.remote_fdb_lookup_missing_vnis.insert(vni);
+        } else {
+            state.remote_fdb_lookup_missing_vnis.remove(&vni);
+        }
+    }
+
+    /// Force `lookup_remote_fdb` for `mac` to fail with a transient I/O error
+    /// until cleared.
+    pub fn set_remote_fdb_lookup_failing_mac(&self, mac: Option<MacAddress>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .remote_fdb_lookup_failing_mac = mac;
+    }
+
+    /// Delay every `lookup_remote_fdb` by `delay` (for time-cap and shutdown
+    /// ordering tests).
+    pub fn set_remote_fdb_lookup_delay(&self, delay: Option<std::time::Duration>) {
+        self.state.lock().expect("poisoned").remote_fdb_lookup_delay = delay;
     }
 
     /// Strip the VXLAN `self` leg for `(vni, vlan, mac)` from every subsequent

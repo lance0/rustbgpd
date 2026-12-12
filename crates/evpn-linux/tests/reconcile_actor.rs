@@ -12115,10 +12115,20 @@ async fn remote_fdb_confirm_cap_splits_work_without_backoff_or_blocking() {
     // 50 unconfirmed withdrawn rows + 1 unrelated row remain after pass 1.
     assert_eq!(h.handle.kernel_snapshot().fdb_len(), 51);
 
-    // Advance only one coalesce_window (+ margin) — proves over-cap keys take a
-    // fast follow-up pass with no growing backoff — and confirm the last 50.
+    // Advance only one coalesce_window (+ margin) and enforce a strict < 1 s
+    // timeout (periodic_dump is 600 s!) so this test fails if the follow-up
+    // timer is missing.
+    let followup_started = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_millis(60)).await;
-    let followup = h.report_rx.recv().await.expect("follow-up report");
+    let followup = tokio::time::timeout(Duration::from_secs(1), h.report_rx.recv())
+        .await
+        .expect("follow-up pass must fire within 1 s, not wait for the 600 s periodic tick")
+        .expect("follow-up report");
+    assert!(
+        followup_started.elapsed() < Duration::from_secs(1),
+        "follow-up elapsed {:?} must stay well below periodic_dump",
+        followup_started.elapsed()
+    );
     assert_eq!(followup.foreign_state_counters.owned_relinquished, 0);
     assert_eq!(
         h.handle.remote_fdb_lookup_calls() - lookups_before,
@@ -12259,6 +12269,700 @@ async fn shutdown_drain_confirms_above_per_pass_cap_without_leaving_rows() {
         0,
         "shutdown drain must remove every confirmed row, leaving zero rows behind"
     );
+}
+
+fn two_vni_instances() -> EvpnInstanceTable {
+    let mut table = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    table
+        .insert(instance(200, Some("br200"), "10.0.0.1"))
+        .unwrap();
+    table
+}
+
+fn master_only_row(m: MacAddress) -> KernelFdbEntry {
+    KernelFdbEntry {
+        mac: m,
+        vlan: None,
+        dst: None,
+        nh_id: None,
+        protocol: None,
+        flags: KernelFdbFlags {
+            extern_learn: true,
+            permanent: true,
+            noarp: true,
+            master: true,
+            self_flag: false,
+            self_repair: false,
+        },
+    }
+}
+
+/// Finding 2: a missing VXLAN device (`LinkNotFound`) on VNI 100 during
+/// adopted-row cleanup must skip only VNI 100 and still reap VNI 200.
+#[tokio::test(start_paused = true)]
+async fn adopted_reap_missing_vxlan_vni_does_not_block_healthy_vni() {
+    let grace = Duration::from_secs(10);
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(50),
+        fdb_adoption_reap_deferral: grace,
+        ..ReconcileActorConfig::for_tests()
+    });
+    for v in [100, 200] {
+        h.handle.set_probe(vni(v), InstanceProbe::Ready);
+        h.handle
+            .pre_load_fdb(vni(v), extern_learn_row(mac(1), "10.0.0.2"));
+    }
+    h.intent_tx
+        .send(intent(1, two_vni_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // Operator deletes vxlan100; VNI 200's adopted row stays live but its
+    // SELF leg is omitted from dumps.
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "vxlan100 deleted".into(),
+        },
+    );
+    h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+    h.handle.omit_remote_self_persistent(vni(200), None, mac(1));
+
+    tokio::time::advance(grace + Duration::from_millis(200)).await;
+    h.intent_tx
+        .send(intent(2, two_vni_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let mut reaped = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = tokio::time::timeout_at(deadline, h.report_rx.recv())
+            .await
+            .expect("timed out waiting for gen 2")
+            .expect("report channel open");
+        reaped += r.fdb_nhg_drift_counters.single_dst_reaped;
+        if r.intent_generation >= 2 {
+            break;
+        }
+    }
+    assert_eq!(reaped, 1);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(200), mac(1)),
+        "healthy VNI 200 adopted row must be reaped even when VNI 100 has no VXLAN device"
+    );
+
+    h.handle.clear_omit_remote_self_persistent();
+    h.shutdown().await;
+}
+
+/// Finding 3: (a) missing VXLAN device on VNI 100 must not block a healthy
+/// VNI 200 in the main loop and must recover all VNI 100 rows on the first
+/// pass once VNI 100 returns; (b) one MAC whose lookup always fails with an
+/// I/O error moves behind untried keys so 49 healthy MACs delete in ~1 s.
+#[tokio::test(start_paused = true)]
+async fn missing_vxlan_vni_and_one_failing_mac_do_not_starve_healthy_confirmations() {
+    // Part (a): missing VXLAN device on VNI 100 with 5 repaired-SELF rows
+    // must not block healthy VNI 200 withdrawal.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            coalesce_window: Duration::from_millis(50),
+            ..ReconcileActorConfig::for_tests()
+        });
+        for v in [100, 200] {
+            h.handle.set_probe(vni(v), InstanceProbe::Ready);
+        }
+        let build = |want_200: bool| {
+            let mut b = RemoteMacTable::builder();
+            for i in 1..=5u32 {
+                b.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+                    .unwrap();
+            }
+            if want_200 {
+                b.insert(vni(200), mac(1), entry("10.0.0.2", None)).unwrap();
+            }
+            b.build()
+        };
+        h.intent_tx
+            .send(intent(1, two_vni_instances(), build(true)))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+        for i in 1..=5u32 {
+            h.handle
+                .pre_load_fdb(vni(100), master_only_row(numbered_mac(i)));
+        }
+        h.intent_tx
+            .send(intent(2, two_vni_instances(), build(true)))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+
+        // Delete vxlan100.
+        for i in 1..=5u32 {
+            h.handle.force_remove_fdb(vni(100), None, numbered_mac(i));
+        }
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "vxlan100 deleted".into(),
+            },
+        );
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+        h.handle.omit_remote_self_persistent(vni(200), None, mac(1));
+        h.intent_tx
+            .send(intent(3, two_vni_instances(), build(false)))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 3).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(200), mac(1)),
+            "withdrawn row on healthy VNI 200 must delete immediately despite VNI 100 LinkNotFound"
+        );
+
+        // Device 100 returns: all 5 rows recover on the first pass (no stale
+        // backoff left behind by LinkNotFound).
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), false);
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.intent_tx
+            .send(intent(4, two_vni_instances(), build(false)))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 4).await;
+        for i in 1..=5u32 {
+            assert!(
+                h.handle.kernel_has_fdb(vni(100), numbered_mac(i)),
+                "VNI 100 row {i} must recover on the first pass once vxlan100 returns"
+            );
+        }
+        h.handle.clear_omit_remote_self_persistent();
+        h.shutdown().await;
+    }
+
+    // Part (b): one MAC whose lookup always fails with I/O error moves to the
+    // back on pass 2 so all 49 healthy MACs delete on the 1 s retry pass.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            coalesce_window: Duration::from_millis(50),
+            periodic_dump: Duration::from_secs(600),
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let mut b = RemoteMacTable::builder();
+        for i in 1..=50u32 {
+            b.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+                .unwrap();
+        }
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), b.build()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        for i in 1..=50u32 {
+            h.handle
+                .omit_remote_self_persistent(vni(100), None, numbered_mac(i));
+        }
+        h.handle
+            .set_remote_fdb_lookup_failing_mac(Some(numbered_mac(1)));
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        assert_eq!(h.handle.kernel_snapshot().fdb_len(), 50);
+
+        // Advance just past the 1 s initial error backoff: untried MACs 2..=50
+        // run first and all 49 delete in ~1 s (not 61 s).
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), h.report_rx.recv())
+            .await
+            .expect("error-backoff retry pass must fire at ~1 s")
+            .expect("retry report");
+        assert_eq!(
+            h.handle.kernel_snapshot().fdb_len(),
+            1,
+            "all 49 healthy withdrawn MACs must delete on the first retry pass"
+        );
+        assert!(h.handle.kernel_has_fdb(vni(100), numbered_mac(1)));
+
+        h.handle.set_remote_fdb_lookup_failing_mac(None);
+        h.handle.clear_omit_remote_self_persistent();
+        h.shutdown().await;
+    }
+}
+
+/// Finding 4: above the 1,000-lookup cap with a NotReady VNI (1,100 master-only
+/// rows on VNI 100 + 1 skipped withdrawn row on Ready VNI 200), the cursor
+/// advances so VNI 200 deletes on pass 2 and the quick follow-up stops after
+/// one full round instead of hot-looping.
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_cap_advances_cursor_and_stops_after_one_round() {
+    const N: u32 = 1_100;
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(50),
+        periodic_dump: Duration::from_secs(600),
+        ..ReconcileActorConfig::for_tests()
+    });
+    for v in [100, 200] {
+        h.handle.set_probe(vni(v), InstanceProbe::Ready);
+    }
+    let build = |want_200: bool| {
+        let mut b = RemoteMacTable::builder();
+        for i in 1..=N {
+            b.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+                .unwrap();
+        }
+        if want_200 {
+            b.insert(vni(200), mac(1), entry("10.0.0.2", None)).unwrap();
+        }
+        b.build()
+    };
+    h.intent_tx
+        .send(intent(1, two_vni_instances(), build(true)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "down".into(),
+        },
+    );
+    for i in 1..=N {
+        h.handle
+            .pre_load_fdb(vni(100), master_only_row(numbered_mac(i)));
+    }
+    h.handle.omit_remote_self_persistent(vni(200), None, mac(1));
+
+    let lookups0 = h.handle.remote_fdb_lookup_calls();
+    h.intent_tx
+        .send(intent(2, two_vni_instances(), build(false)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups0, 1_000);
+
+    // Run 60 virtual seconds: pass 2 finishes the round (101 lookups, deleting
+    // VNI 200's withdrawn row) and then stops with zero further passes!
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut extra_passes = 0u32;
+    while let Ok(Some(_)) = tokio::time::timeout_at(end, h.report_rx.recv()).await {
+        extra_passes += 1;
+    }
+    assert!(
+        !h.handle.kernel_has_fdb(vni(200), mac(1)),
+        "cursor must reach and delete VNI 200's withdrawn row on pass 2"
+    );
+    assert_eq!(
+        extra_passes, 1,
+        "quick follow-up must stop after one full round instead of hot-looping"
+    );
+    assert_eq!(
+        h.handle.remote_fdb_lookup_calls() - lookups0,
+        u64::from(N) + 1,
+        "exact one-round lookup count across pass 1 (1000) and pass 2 (101)"
+    );
+
+    h.handle.clear_omit_remote_self_persistent();
+    h.shutdown().await;
+}
+
+/// Per-pass 1 s duration limit: slow successful lookups stop after ~1 s and
+/// resume via cursor on the follow-up pass.
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_respects_one_second_duration_cap() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(50),
+        periodic_dump: Duration::from_secs(600),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut b = RemoteMacTable::builder();
+    for i in 1..=10u32 {
+        b.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+            .unwrap();
+    }
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), b.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    for i in 1..=10u32 {
+        h.handle
+            .omit_remote_self_persistent(vni(100), None, numbered_mac(i));
+    }
+    // 400 ms per lookup: pass 1 stops after 3 lookups (1.2 s >= 1 s), not all 10.
+    h.handle
+        .set_remote_fdb_lookup_delay(Some(Duration::from_millis(400)));
+    let lookups0 = h.handle.remote_fdb_lookup_calls();
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let pass1_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = tokio::time::timeout_at(pass1_deadline, h.report_rx.recv())
+            .await
+            .expect("timed out waiting for pass 1 report")
+            .expect("report channel open");
+        if r.intent_generation >= 2 {
+            break;
+        }
+    }
+    let pass1_lookups = h.handle.remote_fdb_lookup_calls() - lookups0;
+    assert_eq!(
+        pass1_lookups, 3,
+        "1 s duration cap must stop pass 1 after 3 * 400 ms lookups"
+    );
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), 7);
+
+    // Follow-up passes finish the remaining 7 rows in < 10 s (well below 600 s).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while h.handle.kernel_snapshot().fdb_len() > 0 {
+        tokio::time::timeout_at(deadline, h.report_rx.recv())
+            .await
+            .expect("follow-up passes must drain all 10 slow rows within 10 s")
+            .expect("report channel open");
+    }
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups0, 10);
+
+    h.handle.set_remote_fdb_lookup_delay(None);
+    h.handle.clear_omit_remote_self_persistent();
+    h.shutdown().await;
+}
+
+/// Finding 5: shutdown deletes dump-proved healthy rows BEFORE running keyed
+/// lookups on missing/suspect records, so a hanging 6 s lookup on one vanished
+/// record never leaves 500 healthy rows behind.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_deletes_dump_proved_rows_before_suspect_lookups() {
+    const LIVE: u32 = 500;
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(50),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let build = |count: u32| {
+        let mut b = RemoteMacTable::builder();
+        for i in 1..=count {
+            b.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+                .unwrap();
+        }
+        b.build()
+    };
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), build(LIVE + 1)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // Row LIVE+1 disappears from the kernel and is withdrawn (record kept as
+    // suspect because normal passes don't look up completely missing rows).
+    h.handle
+        .force_remove_fdb(vni(100), None, numbered_mac(LIVE + 1));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), build(LIVE)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+
+    // A 6 s lookup exceeds the 5 s shutdown drain timeout. Because dump-proved
+    // rows delete FIRST, all 500 healthy rows must still be removed.
+    h.handle
+        .set_remote_fdb_lookup_delay(Some(Duration::from_secs(6)));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert_eq!(
+        handle.kernel_snapshot().fdb_len(),
+        0,
+        "all 500 dump-proved healthy rows must be deleted before the 6 s suspect lookup runs"
+    );
+}
+
+/// Covers surviving mutants:
+/// - lookup returning `Ok(None)` must remove the stale master-only dump row
+///   from `snapshot` so a wanted MAC installs cleanly (not blocked as foreign)
+///   and a withdrawn MAC does not count a false takeover;
+/// - a `repaired_self` row whose SELF leg is omitted from a dump is confirmed
+///   via keyed lookup instead of falsely relinquished;
+/// - an unconfirmed wanted key is not planned/applied, and error backoff is
+///   checked before lookups across rapid intent updates.
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_absent_repaired_self_unconfirmed_plan_and_backoff_gate() {
+    // 1. Lookup returns Ok(None) while dump showed a stale master-only row:
+    //    must strip the stale dump row so a wanted MAC installs with 0 blocked.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let mut b = RemoteMacTable::builder();
+        b.insert(vni(100), mac(1), entry("10.0.0.2", None)).unwrap();
+        let tbl = b.build();
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), tbl.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        // Dump sees master-only (omit self), then before lookup runs the row
+        // disappears from the kernel so lookup returns Ok(None).
+        h.handle
+            .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+        let (dumped, resume) = h.handle.gate_next_snapshot();
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), tbl))
+            .unwrap();
+        dumped.await.unwrap();
+        h.handle.force_remove_fdb(vni(100), None, mac(1));
+        resume.send(()).unwrap();
+        let report = wait_for_generation(&mut h, 2).await;
+        assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+        assert_eq!(report.foreign_state_counters.owned_relinquished, 0);
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "stale dump master row must be cleared on Ok(None) so the wanted MAC re-installs"
+        );
+        h.shutdown().await;
+    }
+
+    // 2. Repaired-SELF row whose SELF leg is omitted from dump is confirmed
+    //    via lookup instead of being relinquished or re-written.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let mut b = RemoteMacTable::builder();
+        b.insert(vni(100), mac(1), entry("10.0.0.2", None)).unwrap();
+        let tbl = b.build();
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), tbl.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+        h.handle.pre_load_fdb(vni(100), master_only_row(mac(1)));
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), tbl.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+
+        // Now mac(1) is in repaired_self. Omit its whole row in the next dump
+        // while withdrawing: lookup must confirm it and delete only the SELF leg.
+        let lookups0 = h.handle.remote_fdb_lookup_calls();
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), None, mac(1));
+        h.intent_tx
+            .send(intent(3, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, 3).await;
+        assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups0, 1);
+        assert_eq!(report.foreign_state_counters.owned_relinquished, 0);
+        let surviving = h
+            .handle
+            .kernel_snapshot()
+            .find_fdb_in_vlan(vni(100), mac(1), None)
+            .cloned()
+            .expect("master leg must survive repaired-SELF withdrawal");
+        assert!(surviving.dst.is_none() && !surviving.flags.self_flag);
+        h.shutdown().await;
+    }
+
+    // 3. Unconfirmed wanted key is not planned/applied, and error backoff
+    //    prevents lookups on a new intent arriving 100 ms later.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            coalesce_window: Duration::from_millis(10),
+            periodic_dump: Duration::from_secs(600),
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let mut b = RemoteMacTable::builder();
+        b.insert(vni(100), mac(1), entry("10.0.0.2", None)).unwrap();
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), b.build()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        // Change desired dst to 10.0.0.9 while dump omits SELF and lookup fails.
+        h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+        h.handle.inject_remote_fdb_lookup_failure();
+        let mut b2 = RemoteMacTable::builder();
+        b2.insert(vni(100), mac(1), entry("10.0.0.9", None))
+            .unwrap();
+        let tbl2 = b2.build();
+        let lookups0 = h.handle.remote_fdb_lookup_calls();
+        let applies0 = h.handle.apply_count();
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), tbl2.clone()))
+            .unwrap();
+        let r2 = wait_for_generation(&mut h, 2).await;
+        assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups0, 1);
+        assert_eq!(
+            h.handle.apply_count() - applies0,
+            0,
+            "unconfirmed wanted key must not be planned or applied"
+        );
+        assert_eq!(r2.foreign_state_counters.replaces_blocked, 0);
+        assert_eq!(r2.foreign_state_counters.owned_relinquished, 0);
+
+        // New intent 100 ms later while 1 s error backoff is active: MUST issue
+        // 0 lookups until backoff elapses.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        h.intent_tx
+            .send(intent(3, skipped_row_instances(), tbl2))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 3).await;
+        assert_eq!(
+            h.handle.remote_fdb_lookup_calls() - lookups0,
+            1,
+            "backoff check must skip lookups before the 1 s backoff deadline"
+        );
+
+        h.handle.clear_omit_remote_self_persistent();
+        h.shutdown().await;
+    }
+}
+
+/// Adopted cleanup coverage for surviving mutants:
+/// (a) lookup error keeps the adopted record so it still reaps on recovery;
+/// (b) adopted cleanup shares the 1,000-lookup cap and finishes via follow-up;
+/// (c) foreign replacement confirmed by lookup drops the adopted record and
+///     leaves the foreign row untouched.
+#[tokio::test(start_paused = true)]
+async fn adopted_reap_confirm_honors_lookup_error_cap_and_drops_foreign_row() {
+    let grace = Duration::from_secs(10);
+
+    // (a) Lookup error keeps adopted record; once error clears, row is reaped.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            coalesce_window: Duration::from_millis(20),
+            periodic_dump: Duration::from_secs(600),
+            fdb_adoption_reap_deferral: grace,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+        h.handle.inject_remote_fdb_lookup_failure();
+        tokio::time::advance(grace + Duration::from_millis(100)).await;
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+        // After 1 s error backoff, lookup succeeds and the kept record reaps.
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let r = tokio::time::timeout(Duration::from_secs(2), h.report_rx.recv())
+            .await
+            .expect("adopted reap retry must fire after 1 s backoff")
+            .expect("retry report");
+        assert_eq!(r.fdb_nhg_drift_counters.single_dst_reaped, 1);
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+        h.handle.clear_omit_remote_self_persistent();
+        h.shutdown().await;
+    }
+
+    // (b) Adopted cleanup obeys the 1,000-lookup cap and finishes on follow-up.
+    {
+        const TOTAL: u32 = 1_050;
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            coalesce_window: Duration::from_millis(50),
+            periodic_dump: Duration::from_secs(600),
+            fdb_adoption_reap_deferral: grace,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        for i in 1..=TOTAL {
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(numbered_mac(i), "10.0.0.2"));
+        }
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        for i in 1..=TOTAL {
+            h.handle
+                .omit_remote_self_persistent(vni(100), None, numbered_mac(i));
+        }
+        let lookups0 = h.handle.remote_fdb_lookup_calls();
+        tokio::time::advance(grace + Duration::from_secs(1)).await;
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            h.handle.remote_fdb_lookup_calls() - lookups0,
+            1_000,
+            "adopted cleanup must share the 1,000-lookup per-pass cap"
+        );
+        assert_eq!(h.handle.kernel_snapshot().fdb_len(), 50);
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), h.report_rx.recv())
+            .await
+            .expect("adopted cap follow-up must finish within 1 s")
+            .expect("follow-up report");
+        assert_eq!(h.handle.kernel_snapshot().fdb_len(), 0);
+        h.handle.clear_omit_remote_self_persistent();
+        h.shutdown().await;
+    }
+
+    // (c) Foreign row confirmed by lookup drops the adopted record (no further
+    //     lookups on later passes) and leaves the foreign row intact.
+    {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            fdb_adoption_reap_deferral: grace,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        // Replace with a real static foreign row.
+        h.handle.pre_load_fdb(
+            vni(100),
+            KernelFdbEntry {
+                mac: mac(1),
+                vlan: None,
+                dst: Some(ipa("10.0.0.99")),
+                nh_id: None,
+                protocol: None,
+                flags: KernelFdbFlags {
+                    extern_learn: false,
+                    permanent: true,
+                    noarp: true,
+                    master: true,
+                    self_flag: true,
+                    self_repair: false,
+                },
+            },
+        );
+        let lookups0 = h.handle.remote_fdb_lookup_calls();
+        tokio::time::advance(grace + Duration::from_secs(1)).await;
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups0, 1);
+
+        // Record must be dropped now: a third pass issues 0 lookups and keeps
+        // the foreign row intact.
+        h.intent_tx
+            .send(intent(3, skipped_row_instances(), RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 3).await;
+        assert_eq!(
+            h.handle.remote_fdb_lookup_calls() - lookups0,
+            1,
+            "adopted record must be dropped once lookup confirms a foreign row"
+        );
+        let row = h
+            .handle
+            .kernel_snapshot()
+            .find_fdb_in_vlan(vni(100), mac(1), None)
+            .cloned()
+            .expect("foreign row must remain untouched");
+        assert!(!row.flags.extern_learn);
+        assert_eq!(row.dst, Some(ipa("10.0.0.99")));
+        h.shutdown().await;
+    }
 }
 
 #[path = "reconcile_actor/edited_vrf.rs"]

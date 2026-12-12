@@ -568,3 +568,75 @@ async fn skipped_adopted_row_after_a_lost_conversion_is_still_reaped() {
     );
     h.shutdown().await;
 }
+
+/// The grace ends before the dump that misses the adopted row, so the
+/// cleanup itself has to find the row again.
+#[tokio::test(start_paused = true)]
+async fn adopted_row_skipped_after_the_grace_and_a_lost_conversion_is_still_reaped() {
+    let grace = Duration::from_secs(30);
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        fdb_adoption_reap_deferral: grace,
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle
+        .pre_load_fdb(vni(100), extern_learn_row(mac(1), VTEPS[0]));
+    h.handle.inject_lost_reply(remove(1), false);
+    let report = publish(&mut h, 1, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+
+    // Withdraw, and let the grace end before the next dump runs.
+    let lookups = h.handle.remote_fdb_lookup_calls();
+    let row = h
+        .handle
+        .kernel_snapshot()
+        .find_fdb(vni(100), mac(1))
+        .cloned();
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    let (dumped, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, instances(), grouped(&[])))
+        .unwrap();
+    tokio::time::advance(grace).await;
+    dumped.await.unwrap();
+    h.handle
+        .pre_load_fdb(vni(100), row.expect("the row is live"));
+    resume.send(()).unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups, 1);
+    assert_eq!(report.fdb_nhg_drift_counters.single_dst_reaped, 1);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "one incomplete dump ended the claim on the adopted row"
+    );
+    h.shutdown().await;
+}
+
+/// A dump that shows only the bridge half of the row must not settle the
+/// lost write as a takeover.
+#[tokio::test(start_paused = true)]
+async fn half_skipped_row_after_a_lost_write_is_still_deleted() {
+    for op in ["remove", "install"] {
+        let mut h = spawn();
+        publish(&mut h, 1, grouped(&[2])).await;
+        if op == "remove" {
+            publish(&mut h, 2, grouped(&[1, 2])).await;
+            h.handle.inject_lost_reply(remove(1), false);
+            publish(&mut h, 3, grouped(&[2])).await;
+        } else {
+            h.handle.inject_lost_reply(install(1, false), true);
+            publish(&mut h, 3, grouped(&[1, 2])).await;
+        }
+        h.handle
+            .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+        publish(&mut h, 4, grouped(&[2])).await;
+        for g in 5..10 {
+            publish(&mut h, g, grouped(&[2])).await;
+        }
+        let left = h.handle.kernel_has_fdb(vni(100), mac(1));
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert!(!left, "lost {op}: withdrawn row stayed in the kernel");
+        assert!(!handle.kernel_has_fdb(vni(100), mac(1)));
+    }
+}

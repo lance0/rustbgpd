@@ -1,9 +1,6 @@
 ### Fixed
-
-- Confirm owned EVPN remote MAC FDB entries with a keyed bridge and VXLAN
-  lookup before relinquishing ownership or retiring a record when a full
-  kernel FDB dump returns only a partial row. Under heavy local-port flaps,
-  Linux `AF_BRIDGE` dumps can silently omit a live VXLAN row; previously,
-  that leaked withdrawn VXLAN FDB entries and reported false takeovers on
-  still-wanted MACs. Adopted-row cleanup and shutdown drain confirm skipped
-  entries the same way.
+- **EVPN Linux dataplane:** EVPN no longer leaves withdrawn remote MACs in the
+  kernel's forwarding table when local ports go up and down. In that situation
+  Linux can leave out live entries when the daemon reads the table. The daemon
+  then forgot entries it had installed, or reported that another program had
+  taken them over. It now looks up the single MAC before it decides either.
