@@ -336,6 +336,8 @@ impl PeerSession {
         encoded: Bytes,
         is_update: bool,
     ) -> Result<(), TransportError> {
+        #[cfg(test)]
+        super::outbound::probe_slice(super::outbound::SliceProbePoint::Frame);
         // Clone the sender so the caller's mutable borrow of self is
         // free for the saturation handler if try_send returns Full.
         let Some(tx) = self.writer_bulk_tx.clone() else {
