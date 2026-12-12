@@ -455,10 +455,6 @@ impl BfdRuntimeConfig {
         Self::from_reload_mode(config, accepted_config, accepted, false)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one derivation keeps retained scopes, startup waiting, and session construction together"
-    )]
     fn from_reload_mode(
         config: &Config,
         accepted_config: &Config,
@@ -532,14 +528,9 @@ impl BfdRuntimeConfig {
                     Some(scope) => scope,
                     None => match nix::net::if_::if_nametoindex(interface) {
                         Ok(scope) => scope,
-                        // A valid name with no interface yet waits for the link
-                        // monitor. A malformed name, or any other lookup
-                        // failure, remains a fatal configuration error.
-                        Err(nix::errno::Errno::ENODEV)
-                            if startup && valid_waiting_interface(interface) =>
-                        {
-                            WAITING_INTERFACE_SCOPE
-                        }
+                        // No interface of that name yet: wait for the link
+                        // monitor. Validation refused names no link can have.
+                        Err(nix::errno::Errno::ENODEV) if startup => WAITING_INTERFACE_SCOPE,
                         Err(error) => {
                             return Err(BfdRuntimeConfigError(format!(
                                 "neighbor {:?} interface {:?}: failed to resolve IPv6 link-local BFD scope: {error}",
@@ -690,12 +681,6 @@ pub(crate) fn dynamic_range_socket_probes(
         }
     }
     Ok(probes)
-}
-
-/// A syntactically usable Linux interface name that may legitimately not
-/// exist yet. Bad names must not be mistaken for a missing interface.
-fn valid_waiting_interface(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 15 && !name.contains(['/', '\0'])
 }
 
 fn is_ipv6_link_local(peer: IpAddr) -> bool {
@@ -3921,25 +3906,6 @@ bfd = { profile = "p" }
             "no BFD session before the interface exists"
         );
         assert!(runtime.needs_ipv6(), "IPv6 BFD socket is preopened");
-    }
-
-    #[test]
-    fn malformed_link_local_interface_still_fails_checked_derivation() {
-        let config = config_with(
-            r#"
-[[bfd_profiles]]
-name = "p"
-
-[[neighbors]]
-address = "fe80::5"
-interface = "bad/name"
-remote_asn = 65005
-bfd = { profile = "p" }
-"#,
-        );
-        let error = BfdRuntimeConfig::from_config(&config)
-            .expect_err("a malformed interface is not a waiting interface");
-        assert!(error.to_string().contains("failed to resolve"));
     }
 
     #[test]

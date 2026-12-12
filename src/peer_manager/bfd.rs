@@ -1308,14 +1308,15 @@ impl PeerManager {
             };
             info!(
                 %peer,
-                old_scope = ?params.scope_id,
+                old_scope = params.scope_id.filter(|_| !params.waits_for_interface()),
                 new_scope = ifindex,
-                "BFD link-local interface has a new index; replacing the session"
+                "BFD link-local interface has a new index; starting its session there"
             );
             params.scope_id = Some(ifindex);
             params.destination = destination;
-            // The first real interface ends the wait; publication derives
-            // enabled from the scope, not this field.
+            // The wait is over. A reload compares this field: left `false`, the
+            // next one would replace the running session.
+            params.enabled = true;
             params.revision = coupling.next_revision;
             coupling.next_revision = coupling.next_revision.saturating_add(1);
             // An undelivered stop for this peer's BGP session belongs to the

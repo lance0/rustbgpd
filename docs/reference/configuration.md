@@ -1231,8 +1231,10 @@ be made without rebuilding its sessions.
 
 IPv6 link-local neighbors (`fe80::/10`) must set `interface`, because a
 link-local address is not globally unique (RFC 4007). Numbered IPv4 / IPv6
-neighbors must not set `interface`. Duplicate numbered peers are rejected by
-address, and link-local peers by `(address, interface)`.
+neighbors must not set `interface`. A name longer than 15 bytes, one that
+contains `/`, and `.` or `..` are configuration errors, because no interface
+can have them. Duplicate numbered peers are rejected by address, and
+link-local peers by `(address, interface)`.
 
 One link-local address may name a neighbor on each of several interfaces, for
 example parallel links to a router that uses the same MAC, and so the same
@@ -2022,7 +2024,8 @@ is rejected at config time. IPv4, IPv6 global, and IPv6
 link-local neighbors are supported for single-hop; multihop requires a global
 peer address. A link-local neighbor already requires a
 unique bare address plus `interface`; startup resolves that interface to the
-BFD transmit scope and rejects an unresolvable name before preparing sockets.
+BFD transmit scope, or waits for it when it does not exist yet (see
+[scoped neighbor identity](#scoped-neighbor-identity)).
 Receive-side `IPV6_PKTINFO` must report the same interface for every link-local
 control packet, including zero-discriminator bootstrap packets. The public BFD
 status reports the bare peer address beside its `peer_interface`;

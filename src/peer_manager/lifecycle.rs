@@ -1077,6 +1077,10 @@ impl PeerManager {
         // Resync after registration: an initial BFD ack may have arrived
         // before the strict peers existed and could not release their holds.
         self.republish_bfd_desired();
+        // A link change handled before these peers existed moved no BFD scope;
+        // look once more, or a session waiting for its interface stays off
+        // until some later link change.
+        self.link_check.bfd_refresh_due = true;
         result
     }
 

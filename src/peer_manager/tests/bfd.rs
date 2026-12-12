@@ -3118,6 +3118,43 @@ async fn waiting_placeholder_starts_when_the_interface_appears() {
         .unwrap();
     assert_ne!(params.scope_id, Some(u32::MAX));
     assert!(!mgr.bfd_withholding(&peer), "BFD Up releases BGP");
+    // A reload compares the whole session: a leftover `false` would replace it.
+    assert!(mgr.bfd_coupling.as_ref().unwrap().configured[&peer].enabled);
+}
+
+/// The link change that reports the interface can be handled before startup has
+/// added the peers. Adding them must look again, not wait for another change.
+#[tokio::test]
+async fn waiting_session_starts_when_the_interface_appeared_before_the_peers() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _desired_rx, mut reload_rx) =
+        link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(counters));
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    make_waiting(&mut mgr, peer);
+    mgr.peers.drain();
+    let (_links_tx, links) = watch::channel(super::link_failover::snapshot_with("rbgpwait0", 9));
+    let mut mgr = mgr.with_link_failover(links);
+    mgr.handle_links_changed();
+    mgr.run_due_bfd_scope_refresh().await;
+    assert!(reload_rx.try_recv().is_err(), "no peer to move yet");
+
+    let mut config = make_config(peer, 65002);
+    config.interface = Some("rbgpwait0".to_owned());
+    config.scope_id = None;
+    mgr.add_configured_peers(vec![config]).await.unwrap();
+    let answered = answer_reload(reload_rx, rustbgpd_bfd::SessionState::Down);
+    mgr.run_due_bfd_scope_refresh().await;
+    assert_eq!(
+        mgr.bfd_coupling.as_ref().unwrap().configured[&peer].scope_id,
+        Some(9),
+        "the session follows the interface that is already there"
+    );
+    let desired = answered.await.unwrap().expect("the actor was asked");
+    assert!(desired.sessions[0].enabled);
+    for (_, managed) in mgr.peers.drain() {
+        let (handle, _, _) = managed.into_parts();
+        let _ = handle.shutdown().await;
+    }
 }
 
 fn make_waiting(mgr: &mut PeerManager, peer: IpAddr) {
@@ -3167,6 +3204,31 @@ async fn waiting_placeholder_survives_republish_switched_off() {
         !desired.borrow_and_update().sessions[0].enabled,
         "enabling a peer does not start a waiting session"
     );
+}
+
+/// A reload, or another session's scope move, publishes the whole set through
+/// the acknowledged path: the waiting session stays off there too.
+#[tokio::test]
+async fn waiting_placeholder_stays_off_across_an_acknowledged_reload() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _desired, mut reload_rx) =
+        link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(counters));
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    make_waiting(&mut mgr, peer);
+    mgr.mark_bfd_withheld(peer);
+    let coupling = mgr.bfd_coupling.as_mut().unwrap();
+    coupling.pending = Some(coupling.configured.clone());
+    coupling.reloading = true;
+    let actor = tokio::spawn(async move {
+        let command = reload_rx.recv().await.expect("the actor is asked");
+        command.reply.send(Vec::new()).expect("actor answer");
+        command.desired
+    });
+    mgr.commit_bfd_reload(None)
+        .await
+        .expect("no session is expected");
+    assert!(!actor.await.unwrap().sessions[0].enabled);
+    assert!(mgr.bfd_withholding(&peer), "strict BGP stays held");
 }
 
 /// A waiting non-strict peer does not withhold BGP.
