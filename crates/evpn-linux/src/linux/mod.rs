@@ -755,6 +755,7 @@ impl Dataplane for LinuxDataplane {
         // marker classifiers, and the all-or-nothing failure handling
         // (any sub-dump error → `None`, with the failing surface
         // logged) live in `linux::l3_adoption`.
+        self.unreachable_means_gone = [None; 2];
         l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs, prior_tables).await
     }
 
@@ -766,6 +767,22 @@ impl Dataplane for LinuxDataplane {
     ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
         let cache = self.link_cache.lock().await.clone();
         fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan).await
+    }
+
+    async fn lookup_l3_row(
+        &mut self,
+        vrf_id: IpVrfId,
+        row: crate::l3_adoption::L3RowKey,
+        live: &mut crate::l3_adoption::L3AdoptionDump,
+    ) -> Result<bool, DataplaneError> {
+        l3_adoption::lookup_l3_row(
+            &mut self.fdb_request,
+            &mut self.unreachable_means_gone,
+            vrf_id,
+            row,
+            live,
+        )
+        .await
     }
 
     async fn lookup_l3_vxlan_fdb(

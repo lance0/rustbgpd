@@ -60,7 +60,7 @@ use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_
 use super::links::{
     FdbVxlanTarget, LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni,
 };
-use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite};
+use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite, LOOKUP_TIMEOUT};
 
 /// `NDA_NH_ID` neighbour attribute (kind = 13). Not exposed as a typed
 /// variant by `netlink-packet-route 0.32.1`; we read it via the
@@ -487,7 +487,11 @@ async fn read_guard_rows(
     }
     for vlan in vids {
         if let Some(row) = fdb_request
-            .lookup_neighbour("bridge FDB", bridge_lookup_message(root, mac, vlan))
+            .lookup_neighbour(
+                "bridge FDB",
+                bridge_lookup_message(root, mac, vlan),
+                Instant::now() + LOOKUP_TIMEOUT,
+            )
             .await?
         {
             rows.absorb(&row);
@@ -495,7 +499,11 @@ async fn read_guard_rows(
     }
     if let Some((ifindex, vni)) = self_leg
         && let Some(row) = fdb_request
-            .lookup_neighbour("VXLAN self FDB", self_lookup_message(ifindex, mac, vni))
+            .lookup_neighbour(
+                "VXLAN self FDB",
+                self_lookup_message(ifindex, mac, vni),
+                Instant::now() + LOOKUP_TIMEOUT,
+            )
             .await?
     {
         rows.absorb(&row);
