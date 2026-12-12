@@ -772,6 +772,17 @@ async fn a_remainder_refusal_restores_the_committed_cohort() {
             assert_eq!(class, expected, "{shape}: {reply}");
             assert!(mgr.peers[&key(third)].policy_settled(None, None), "{shape}");
             assert_eq!(export_unknown(&mgr, FIRST), restore == Refuse, "{shape}");
+            // Every restored member is back on its old policies; a refused
+            // restore leaves that member unsettled and no other.
+            assert!(
+                mgr.peers[&key(SECOND)].policy_settled(None, None),
+                "{shape}"
+            );
+            assert_eq!(
+                mgr.peers[&key(FIRST)].policy_settled(None, None),
+                restore == Accept,
+                "{shape}"
+            );
             rib_task.abort();
         }
     }
