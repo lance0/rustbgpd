@@ -96,7 +96,7 @@ listener beyond loopback only with the mTLS controls in `docs/reference/security
 | `GET /route/{prefix}/export/{id}` | `RibService.ListAdvertisedRoutes` (paged; exact prefix, else the view's most-specific covering prefix) + prefix-filtered `ListBestRoutes` for truthful `primary` |
 | `GET /route/{prefix}/table/{table}` | `RibService.LookupBestPath` (bounded longest-prefix match with one matched-prefix candidate set) |
 | `GET /routes/peer/{peer}`    | `RibService.ListReceivedRoutes` (paged, all unicast families) + `ListBestRoutes` identity join for truthful `primary` |
-| `GET /routes/filtered/{id}`  | `PolicyService.ListRejectedRoutes` (unpaged — the store is bounded at the `[policy.reject_retention]` capacity, default 1024/peer) |
+| `GET /routes/filtered/{id}`  | `PolicyService.ListRejectedRoutes` (paged; the store is bounded at the `[policy.reject_retention]` capacity, default 1024/peer) |
 | `GET /routes/lc-zwild/protocol/{id}/{x}/{y}` | `GlobalService.GetGlobal` to dispatch: `PolicyService.ListRejectedRoutes` for IXP Manager's `{daemon ASN}:1101:*` filtered-prefix query, or the paged `RibService.ListReceivedRoutes` + `ListBestRoutes` accepted-route scan for any other `(x, y)` wildcard |
 | `GET /routes/noexport/{id}`  | `RibService.ListBestRoutes` − `RibService.ListAdvertisedRoutes` (both paged), each missing prefix explained by `RibService.ExplainAdvertisedRoute` |
 
@@ -349,16 +349,16 @@ peer view. The endpoint adds no truncation beyond each peer's bounded
 retention store. A configured peer that is still dialing has a session task
 and therefore an empty store whose capacity counts.
 
-The reject stores are session-local and carry no version, so the adapter uses
-an inventory-stability retry: it snapshots the table's
-members (address, session state, staleness, retained count) with one
-`ListNeighbors`, reads each store with one unpaged `ListRejectedRoutes`,
-then re-reads the inventory. Any change between the two snapshots discards
-the capture and retries, at most three attempts, before answering a sanitized
-HTTP 502 after three changed inventories. This detects inventory changes, but
-it is not a generation or content fence for the session-local stores. A
-member whose inventory changes on every attempt therefore fails the request,
-and Alice retries a failed routes-store refresh after ten seconds.
+The reject stores are session-local and carry no version, so the adapter uses an
+inventory-stability retry: it snapshots the table's members (address, session
+state, staleness, retained count) with one `ListNeighbors`, reads each store
+with paged `ListRejectedRoutes` calls, then re-reads the inventory. Any change
+between the two snapshots discards the capture and retries, at most three
+attempts, before answering a sanitized HTTP 502 after three changed inventories.
+This detects inventory changes, but it is not a generation or content fence for
+the session-local stores. A member whose inventory changes on every attempt
+therefore fails the request, and Alice retries a failed routes-store refresh
+after ten seconds.
 
 **Cost:** each attempt is `2 + N` RPCs for `N` members aliased to the table.
 With stable `N`, three attempts have a ceiling of `3 × (2 + N)` RPCs. One

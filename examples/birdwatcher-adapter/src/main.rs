@@ -2466,8 +2466,8 @@ fn carries_large_community(route: &proto::Route, x: u64, y: u64) -> bool {
 }
 
 /// Build the filtered-view response body from a `ListRejectedRoutes`
-/// reply. The store is bounded (`[policy.reject_retention]` capacity,
-/// default 1024) and the RPC is unpaged — one call returns everything.
+/// reply, with all pages already merged. The store is bounded
+/// (`[policy.reject_retention]` capacity, default 1024).
 fn filtered_routes_body(
     resp: &proto::ListRejectedRoutesResponse,
     peer: IpAddr,
