@@ -134,20 +134,20 @@ issue #187) so reviewers can distinguish real stability from flake masking.
   with a nexthop group on the runner kernel; a kernel that rejects it (fixed
   upstream by Linux `7308ef8b4a67`) skips the lab with a warning.
 - M123: RFC 9785 Don't-Preempt recovery against Nokia SR Linux 25.10.1.
-- Docker netns selectors, in job order — `fdb_nhg`, `fib_runtime`,
-  `blackhole_discard`, `bfd_runtime`, `dataplane_vlan_fdb`, `peer_sync_local_fdb`,
+- Docker netns selectors, in job order — `fdb_nhg`, `fib_runtime`, `blackhole_discard`,
+  `bfd_runtime`, `dataplane_vlan_fdb`, `dataplane_port_churn`, `peer_sync_local_fdb`,
   `dataplane_remote_mac`, `vlan_local_mac_attribution`, `macip_vlan_attribution`,
   `port_permanent_mac_filter`, `svd_fdb_vni`, `flood_list`, `svd_flood_list`,
   `managed_bridge`, `managed_vxlan`, `managed_svd_vxlan`, `managed_vlan_upper`,
-  `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`,
-  `core_isolation`, `core_isolation_daemon`, `fast_external_failover`, `ac_gate`,
-  `nexthop_raw`, `foreign_state_l2`, `foreign_state_l2_dst`, `foreign_state_nhid`,
-  `ra_discovery`, and `interface_only_neighbors`. Eight further
+  `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`, `core_isolation`,
+  `core_isolation_daemon`, `fast_external_failover`, `ac_gate`, `nexthop_raw`,
+  `foreign_state_l2`, `foreign_state_l2_dst`, `foreign_state_nhid`, `ra_discovery`, and
+  `interface_only_neighbors`. Nine further
   L3 selectors run only when the job's `vrf-available` probe loads the `vrf`
   kernel module, and skip otherwise: `l3_multipath`,
   `managed_ip_vrf_ready`, `l3_all_active_writer`, `foreign_state_l3`,
-  `l3_route_event`, `l3_single_path_cycle`, `l3_foreign_route_cycle`, and
-  `l3_router_mac_fdb_drift`.
+  `l3_route_event`, `l3_single_path_cycle`, `l3_foreign_route_cycle`,
+  `l3_router_mac_fdb_drift`, and `route_dump_skip_decision`.
   Between `blackhole_discard` and `bfd_runtime`, the job also runs a supplementary
   `bfd_runtime_ipv4` step with `AF_INET6` denied by a seccomp profile, proving
   the IPv4 BFD path does not depend on that family. It is deliberately outside
@@ -155,9 +155,9 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 
 The job always publishes a stable `netns-selector-receipt` JSON artifact and a
 concise job summary. A selector is recorded only after its harness invocation
-succeeds. The finalizer requires all 39 selectors when VRF is available; when
-VRF is unavailable it requires the 31 unconditional selectors and records the
-eight L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
+succeeds. The finalizer requires all 41 selectors when VRF is available; when
+VRF is unavailable it requires the 32 unconditional selectors and records the
+nine L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
 unexpected required selectors fail the job.
 
 The automatic selector inventory now includes the four exact direct-netns

@@ -17,10 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rustbgpd_evpn::ip_vrf::{
-    IpVrf, IpVrfId, IpVrfKernelSnapshot, IpVrfStatus, IpVrfTable, L3VxlanObservation,
-    VrfObservation,
+    IpVrf, IpVrfId, IpVrfKernelSnapshot, IpVrfRouteDump, IpVrfStatus, IpVrfTable,
+    L3VxlanObservation, VrfObservation,
 };
 use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
@@ -30,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
-    NexthopOps, SelfLegAction, plan_self_leg,
+    NexthopOps, RoutePresence, SelfLegAction, plan_self_leg,
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
@@ -72,12 +73,23 @@ pub struct InMemoryDataplane {
 struct State {
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
+    snapshot_dump_calls: u64,
     /// Probe calls still to fail with [`crate::ProbeError::LinkInventory`].
     /// Models an unreadable kernel link inventory; consumed once per
     /// probe call.
     probe_dump_failures: u32,
     l3_nexthop_dump_failure: bool,
-    route_observation_failure: bool,
+    /// Route reads still to fail.
+    route_observation_failures: u32,
+    /// What every route read returns.
+    ip_vrf_routes: IpVrfRouteDump,
+    route_observation_reads: usize,
+    /// Answer to every route lookup and how long it takes.
+    route_lookup_answer: (RoutePresence, Duration),
+    /// Prefixes that every lookup finds, whatever the answer above.
+    found_routes: BTreeSet<EvpnIpPrefixValue>,
+    /// Prefixes looked up, in order.
+    route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
@@ -149,6 +161,30 @@ struct State {
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
+    /// Keys whose VXLAN `self` leg is stripped from the next `dump_snapshot`
+    /// while leaving the bridge-master leg and real kernel row intact
+    /// (models a Linux `AF_BRIDGE` full dump skipping a live VXLAN row).
+    omit_remote_self_in_next_dump: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Keys whose VXLAN `self` leg is stripped from every `dump_snapshot`
+    /// until cleared (for multi-pass backoff/cap tests).
+    omit_remote_self_persistent: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Keys completely omitted from the next `dump_snapshot` while staying
+    /// intact in the simulated kernel.
+    omit_remote_fdb_in_next_dump: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Number of keyed `lookup_remote_fdb` calls issued.
+    remote_fdb_lookup_calls: u64,
+    /// Pending `lookup_remote_fdb` failures, consumed one per call.
+    remote_fdb_lookup_failures: u32,
+    /// VNIs whose `lookup_remote_fdb` fails with `LinkNotFound` (simulating a
+    /// deleted VXLAN device).
+    remote_fdb_lookup_missing_vnis: BTreeSet<EvpnInstanceId>,
+    /// MAC whose `lookup_remote_fdb` always fails with a transient I/O error
+    /// until cleared.
+    remote_fdb_lookup_failing_mac: Option<MacAddress>,
+    /// Errno that every `lookup_remote_fdb` returns until cleared.
+    remote_fdb_lookup_errno: Option<i32>,
+    /// Optional delay before each `lookup_remote_fdb` resolves.
+    remote_fdb_lookup_delay: Option<std::time::Duration>,
     /// Number of `dump_owned_nexthops` calls issued.
     owned_nexthops_dump_calls: u64,
     /// Time each `dump_owned_nexthops` call waits before it answers.
@@ -282,9 +318,15 @@ impl InMemoryDataplane {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
                 snapshot_dump_failures: 0,
+                snapshot_dump_calls: 0,
                 probe_dump_failures: 0,
                 l3_nexthop_dump_failure: false,
-                route_observation_failure: false,
+                route_observation_failures: 0,
+                ip_vrf_routes: IpVrfRouteDump::default(),
+                route_observation_reads: 0,
+                route_lookup_answer: (RoutePresence::Unproven, Duration::ZERO),
+                found_routes: BTreeSet::new(),
+                route_lookups: Vec::new(),
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
@@ -308,6 +350,15 @@ impl InMemoryDataplane {
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
+                omit_remote_self_in_next_dump: BTreeSet::new(),
+                omit_remote_self_persistent: BTreeSet::new(),
+                omit_remote_fdb_in_next_dump: BTreeSet::new(),
+                remote_fdb_lookup_calls: 0,
+                remote_fdb_lookup_failures: 0,
+                remote_fdb_lookup_missing_vnis: BTreeSet::new(),
+                remote_fdb_lookup_failing_mac: None,
+                remote_fdb_lookup_errno: None,
+                remote_fdb_lookup_delay: None,
                 owned_nexthops_dump_calls: 0,
                 owned_nexthops_dump_delay: None,
                 fdb_nexthop_references_calls: 0,
@@ -390,9 +441,27 @@ impl Dataplane for InMemoryDataplane {
         &mut self,
     ) -> impl Future<Output = Result<KernelSnapshot, DataplaneError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
+        state.snapshot_dump_calls += 1;
         let failed = state.snapshot_dump_failures > 0;
         state.snapshot_dump_failures = state.snapshot_dump_failures.saturating_sub(1);
-        let snap = state.kernel.clone();
+        let mut snap = state.kernel.clone();
+        let omit_self = std::mem::take(&mut state.omit_remote_self_in_next_dump);
+        for (vni, vlan, mac) in omit_self
+            .into_iter()
+            .chain(state.omit_remote_self_persistent.iter().copied())
+        {
+            if let Some(mut row) = snap.find_fdb_in_vlan(vni, mac, vlan).cloned() {
+                row.dst = None;
+                row.nh_id = None;
+                row.flags.self_flag = false;
+                row.flags.self_repair = false;
+                snap.insert_fdb(vni, row);
+            }
+        }
+        let omit_all = std::mem::take(&mut state.omit_remote_fdb_in_next_dump);
+        for (vni, vlan, mac) in omit_all {
+            snap.remove_fdb_in_vlan(vni, mac, vlan);
+        }
         let gate = state.snapshot_gate.take();
         async move {
             if let Some((started, resume)) = gate {
@@ -417,26 +486,33 @@ impl Dataplane for InMemoryDataplane {
         async move { result }
     }
 
-    async fn reap_remote_fdb(
+    fn reap_remote_fdb(
         &mut self,
         vni: EvpnInstanceId,
         vlan: Option<u16>,
         mac: MacAddress,
         dst: Option<IpAddr>,
         current: impl FnOnce() -> bool + Send,
-    ) -> Result<crate::ReapOutcome, DataplaneError> {
-        let snapshot = self.dump_snapshot().await?;
-        if !snapshot
+    ) -> impl Future<Output = Result<crate::ReapOutcome, DataplaneError>> + Send {
+        // Real Linux `reap_remote_fdb` revalidates with a keyed `GuardRead`
+        // lookup, not a full table dump, so full-dump skip injections do not
+        // corrupt the revalidation read.
+        let live = self
+            .state
+            .lock()
+            .expect("poisoned")
+            .kernel
             .find_fdb_in_vlan(vni, mac, vlan)
-            .is_some_and(|row| row.matches_adopted(dst))
-        {
-            return Ok(crate::ReapOutcome::Replaced);
-        }
-        if !current() {
-            return Ok(crate::ReapOutcome::Deferred);
-        }
-        self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })?;
-        Ok(crate::ReapOutcome::Removed)
+            .cloned();
+        let result = if !live.is_some_and(|row| row.matches_adopted(dst)) {
+            Ok(crate::ReapOutcome::Replaced)
+        } else if !current() {
+            Ok(crate::ReapOutcome::Deferred)
+        } else {
+            self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })
+                .map(|()| crate::ReapOutcome::Removed)
+        };
+        async move { result }
     }
 
     fn probe_ip_vrfs(
@@ -469,13 +545,39 @@ impl Dataplane for InMemoryDataplane {
         _ip_vrfs: &IpVrfTable,
     ) -> impl Future<Output = Result<rustbgpd_evpn::IpVrfRouteDump, DataplaneError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
-        std::future::ready(if std::mem::take(&mut state.route_observation_failure) {
+        state.route_observation_reads += 1;
+        std::future::ready(if state.route_observation_failures > 0 {
+            state.route_observation_failures -= 1;
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected route observation failure",
             )))
         } else {
-            Ok(rustbgpd_evpn::IpVrfRouteDump::default())
+            Ok(state.ip_vrf_routes.clone())
         })
+    }
+
+    async fn lookup_ip_vrf_route(
+        &mut self,
+        _vrf_ifindex: u32,
+        _l3vxlan_ifindex: u32,
+        _table_id: u32,
+        prefix: EvpnIpPrefixValue,
+    ) -> RoutePresence {
+        let (presence, delay) = {
+            let mut state = self.state.lock().expect("poisoned");
+            state.route_lookups.push(prefix);
+            let (presence, delay) = state.route_lookup_answer;
+            if state.found_routes.contains(&prefix) {
+                (RoutePresence::Present, delay)
+            } else {
+                (presence, delay)
+            }
+        };
+        // Even a zero sleep takes a timer tick.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        presence
     }
 
     fn dump_l3_adoption_candidates(
@@ -485,6 +587,41 @@ impl Dataplane for InMemoryDataplane {
     ) -> impl Future<Output = Option<L3AdoptionDump>> + Send {
         let result = self.dump_l3_adoption_candidates_inner(ip_vrfs, prior_tables);
         async move { result }
+    }
+
+    fn lookup_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+    ) -> impl Future<Output = Result<Option<KernelFdbEntry>, DataplaneError>> + Send {
+        let mut state = self.state.lock().expect("poisoned");
+        state.remote_fdb_lookup_calls += 1;
+        let delay = state.remote_fdb_lookup_delay;
+        let result = if state.remote_fdb_lookup_missing_vnis.contains(&vni) {
+            Err(DataplaneError::LinkNotFound {
+                name: format!("VXLAN target for VNI {vni}"),
+            })
+        } else if let Some(errno) = state.remote_fdb_lookup_errno {
+            Err(DataplaneError::Io(std::io::Error::from_raw_os_error(errno)))
+        } else if state.remote_fdb_lookup_failing_mac == Some(mac) {
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected per-MAC remote FDB keyed lookup failure",
+            )))
+        } else if state.remote_fdb_lookup_failures > 0 {
+            state.remote_fdb_lookup_failures -= 1;
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected remote FDB keyed lookup failure",
+            )))
+        } else {
+            Ok(state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned())
+        };
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            result
+        }
     }
 
     fn lookup_l3_vxlan_fdb(
@@ -2168,12 +2305,43 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_nexthop_dump_failure = true;
     }
 
+    /// Set what every later route read returns.
+    pub fn set_ip_vrf_routes(&self, routes: IpVrfRouteDump) {
+        self.state.lock().expect("poisoned").ip_vrf_routes = routes;
+    }
+
+    /// Set the answer to every later route lookup and how long it takes.
+    pub fn set_route_lookup_answer(&self, presence: RoutePresence, delay: Duration) {
+        self.state.lock().expect("poisoned").route_lookup_answer = (presence, delay);
+    }
+
+    /// Let every later lookup find `prefix`.
+    pub fn set_found_route(&self, prefix: EvpnIpPrefixValue) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .found_routes
+            .insert(prefix);
+    }
+
+    /// Prefixes looked up so far, in order.
+    #[must_use]
+    pub fn route_lookups(&self) -> Vec<EvpnIpPrefixValue> {
+        self.state.lock().expect("poisoned").route_lookups.clone()
+    }
+
+    /// Route reads so far, failed ones included.
+    #[must_use]
+    pub fn route_observation_reads(&self) -> usize {
+        self.state.lock().expect("poisoned").route_observation_reads
+    }
+
     /// Fail one route observation without changing the VRF readiness probe.
     pub fn inject_route_observation_failure(&self) {
         self.state
             .lock()
             .expect("poisoned")
-            .route_observation_failure = true;
+            .route_observation_failures += 1;
     }
 
     /// Fail the next complete snapshot dump, before a plan is available.
@@ -2732,10 +2900,126 @@ impl InMemoryHandle {
             .install_l3_fdb_nhg_row_calls
     }
 
+    /// Total `dump_snapshot` calls observed on this fake.
+    #[must_use]
+    pub fn snapshot_dump_calls(&self) -> u64 {
+        self.state.lock().expect("poisoned").snapshot_dump_calls
+    }
+
+    /// Number of keyed `lookup_remote_fdb` calls observed on this fake.
+    #[must_use]
+    pub fn remote_fdb_lookup_calls(&self) -> u64 {
+        self.state.lock().expect("poisoned").remote_fdb_lookup_calls
+    }
+
+    /// Queue one keyed `lookup_remote_fdb` failure.
+    pub fn inject_remote_fdb_lookup_failure(&self) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .remote_fdb_lookup_failures += 1;
+    }
+
+    /// Set the exact number of pending keyed `lookup_remote_fdb` failures.
+    pub fn set_remote_fdb_lookup_failures(&self, count: u32) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .remote_fdb_lookup_failures = count;
+    }
+
+    /// Toggle `LinkNotFound` on `lookup_remote_fdb` for `vni` (simulating a
+    /// deleted VXLAN device).
+    pub fn set_remote_fdb_lookup_missing_vni(&self, vni: EvpnInstanceId, missing: bool) {
+        let mut state = self.state.lock().expect("poisoned");
+        if missing {
+            state.remote_fdb_lookup_missing_vnis.insert(vni);
+        } else {
+            state.remote_fdb_lookup_missing_vnis.remove(&vni);
+        }
+    }
+
+    /// Force `lookup_remote_fdb` for `mac` to fail with a transient I/O error
+    /// until cleared.
+    pub fn set_remote_fdb_lookup_failing_mac(&self, mac: Option<MacAddress>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .remote_fdb_lookup_failing_mac = mac;
+    }
+
+    /// Force every `lookup_remote_fdb` to fail with `errno` until cleared
+    /// (simulating a kernel without single-row reads).
+    pub fn set_remote_fdb_lookup_errno(&self, errno: Option<i32>) {
+        self.state.lock().expect("poisoned").remote_fdb_lookup_errno = errno;
+    }
+
+    /// Delay every `lookup_remote_fdb` by `delay` (for time-cap and shutdown
+    /// ordering tests).
+    pub fn set_remote_fdb_lookup_delay(&self, delay: Option<std::time::Duration>) {
+        self.state.lock().expect("poisoned").remote_fdb_lookup_delay = delay;
+    }
+
+    /// Strip the VXLAN `self` leg for `(vni, vlan, mac)` from every subsequent
+    /// `dump_snapshot` until [`Self::clear_omit_remote_self_persistent`] is called.
+    pub fn omit_remote_self_persistent(
+        &self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+    ) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .omit_remote_self_persistent
+            .insert((vni, vlan, mac));
+    }
+
+    /// Clear all persistent VXLAN `self`-leg omissions.
+    pub fn clear_omit_remote_self_persistent(&self) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .omit_remote_self_persistent
+            .clear();
+    }
+
     /// Number of keyed `lookup_l3_vxlan_fdb` calls observed on this fake.
     #[must_use]
     pub fn l3_fdb_lookup_calls(&self) -> u64 {
         self.state.lock().expect("poisoned").l3_fdb_lookup_calls
+    }
+
+    /// Strip the VXLAN `self` leg for `(vni, vlan, mac)` from the next
+    /// `dump_snapshot` while leaving the live kernel row intact (models a
+    /// Linux `AF_BRIDGE` full dump that returns the bridge-master row but
+    /// omits the VXLAN `self` row during concurrent deletes).
+    pub fn omit_remote_self_in_next_dump(
+        &self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+    ) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .omit_remote_self_in_next_dump
+            .insert((vni, vlan, mac));
+    }
+
+    /// Omit `(vni, vlan, mac)` completely from the next `dump_snapshot`
+    /// while leaving the live kernel row intact.
+    pub fn omit_remote_fdb_in_next_dump(
+        &self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+    ) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .omit_remote_fdb_in_next_dump
+            .insert((vni, vlan, mac));
     }
 
     /// Omit `(l3vxlan_ifindex, router_mac)` from the next full L3 census dump
