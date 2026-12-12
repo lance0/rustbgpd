@@ -298,3 +298,72 @@ async fn old_writer_io_exit_during_new_connect_is_ignored() {
     );
     assert_eq!(after.1, before.1, "old writer exit overwrote last_error");
 }
+
+/// A discarded exit must not keep a previous Cease/8 teardown reason alive:
+/// the next connection failure has to record its own cause.
+#[tokio::test]
+async fn a_discarded_writer_exit_clears_the_saved_teardown_cause() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    session.pending_outbound_teardown_cause =
+        Some(crate::handle::SessionFailureCause::OutboundSaturation);
+    let _ = session.handle_command(PeerCommand::Start).await;
+    assert!(session.connect_task.is_some());
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        ))))
+        .await;
+    assert_eq!(session.pending_outbound_teardown_cause, None);
+
+    // The new dial fails by itself: its reason must reach last_error.
+    session.connect_task = None;
+    session
+        .handle_tcp_read_result(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )))
+        .await;
+    assert!(
+        session.last_error.contains("TCP reader I/O failure"),
+        "{}",
+        session.last_error
+    );
+}
+
+/// The same when the new dial finishes first and installing its writer drops
+/// the old join before it is ever observed.
+#[tokio::test]
+async fn a_replaced_writer_clears_the_saved_teardown_cause() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    session.pending_outbound_teardown_cause =
+        Some(crate::handle::SessionFailureCause::OutboundSaturation);
+    let _ = session.handle_command(PeerCommand::Start).await;
+    assert!(session.connect_task.is_some());
+
+    let (replacement, _peer) = connected_stream_pair().await;
+    session.connect_task = None;
+    session.handle_connect_success(replacement, None).await;
+    assert_eq!(session.pending_outbound_teardown_cause, None);
+
+    session
+        .handle_tcp_read_result(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )))
+        .await;
+    assert!(
+        session.last_error.contains("TCP reader I/O failure"),
+        "{}",
+        session.last_error
+    );
+}

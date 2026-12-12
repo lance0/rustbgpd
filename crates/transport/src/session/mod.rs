@@ -3355,10 +3355,17 @@ impl PeerSession {
         // resolves now belongs to the connection the previous teardown left
         // behind. Its error says nothing about the new dial.
         if self.connect_task.is_some() {
-            debug!(
-                peer = %self.peer_label,
-                "discarding an earlier connection's writer exit while a dial is in progress"
-            );
+            if matches!(&join_result, Err(error) if error.is_panic()) {
+                warn!(
+                    peer = %self.peer_label,
+                    "an earlier connection's writer task panicked while a dial is in progress"
+                );
+            } else {
+                debug!(
+                    peer = %self.peer_label,
+                    "discarding an earlier connection's writer exit while a dial is in progress"
+                );
+            }
             return;
         }
         // A local Cease/8 cause owns the diagnostic until the writer exit
