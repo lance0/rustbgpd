@@ -392,7 +392,7 @@ fn refused_addr() -> std::net::SocketAddr {
 }
 
 /// Stop, Start, a refused dial, then the peer resets the old connection.
-/// Returns (state, last_error, failure count, retry deadline) before and after
+/// Returns (state, `last_error`, failure count, retry deadline) before and after
 /// the old writer's I/O error is handled.
 async fn refused_dial_then_old_writer_io_error(
     cease8: bool,
