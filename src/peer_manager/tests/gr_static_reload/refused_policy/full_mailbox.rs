@@ -6,7 +6,9 @@
 use super::*;
 
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+use crate::peer_manager::PeerManagerOperatorQuery;
 use crate::peer_manager::generation::ReloadGenerationOutcome;
+use rustbgpd_wire::{AsPath, Ipv6Prefix, Origin, PathAttribute};
 
 /// Longer than the 500 ms a change waits for room, or a session has to
 /// answer.
@@ -15,6 +17,8 @@ const PAST_THE_ANSWER: Duration = Duration::from_millis(600);
 const PAST_THE_BATCH_SETUP: Duration = Duration::from_secs(6);
 /// The second member of the `edge` group in the test config.
 const SIBLING: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+
+type PeerUpFamilies = Arc<Mutex<Vec<Vec<(Afi, Safi)>>>>;
 
 /// One real Established session whose manager and session send through a
 /// mailbox of their own, in front of the RIB's. The test fills that one and
@@ -26,6 +30,12 @@ struct Front {
     rib: mpsc::Sender<RibUpdate>,
     /// Each export policy the session gave the RIB, oldest first.
     reported: Arc<Mutex<Vec<Option<PolicyChain>>>>,
+    /// `sendable_families` of every `PeerUp` the session sent, oldest first.
+    peer_up_families: PeerUpFamilies,
+    /// How often the session told the RIB that a family can now be sent.
+    unlocks: Arc<AtomicUsize>,
+    /// While false, nothing leaves `mailbox` for the RIB.
+    relaying: tokio::sync::watch::Sender<bool>,
 }
 
 /// What is left once the mailbox has drained: the settlement class, and
@@ -57,12 +67,32 @@ impl Front {
         mgr.rib_tx = mailbox.clone();
         let reported = Arc::new(Mutex::new(Vec::new()));
         let (seen, next) = (Arc::clone(&reported), rib.clone());
+        let peer_up_families = Arc::new(Mutex::new(Vec::new()));
+        let up_families = Arc::clone(&peer_up_families);
+        let unlocks = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::clone(&unlocks);
+        let (relaying, mut relay) = tokio::sync::watch::channel(true);
         tokio::spawn(async move {
-            while let Some(update) = queued.recv().await {
+            while relay.wait_for(|relaying| *relaying).await.is_ok() {
+                let update = tokio::select! {
+                    biased;
+                    Ok(()) = relay.changed() => continue,
+                    update = queued.recv() => update,
+                };
+                let Some(update) = update else { break };
+                if let RibUpdate::PeerUp {
+                    sendable_families, ..
+                } = &update
+                {
+                    up_families.lock().unwrap().push(sendable_families.clone());
+                }
                 if let RibUpdate::PeerUp { export_policy, .. }
                 | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } = &update
                 {
                     seen.lock().unwrap().push(export_policy.clone());
+                }
+                if matches!(update, RibUpdate::PeerFamilySendable { .. }) {
+                    unlocked.fetch_add(1, Ordering::SeqCst);
                 }
                 if next.send(update).await.is_err() {
                     break;
@@ -81,6 +111,9 @@ impl Front {
             mailbox,
             rib,
             reported,
+            peer_up_families,
+            unlocks,
+            relaying,
         }
     }
 
@@ -1000,6 +1033,575 @@ async fn an_aborted_shared_commit_is_undone_while_a_session_holds_routes() {
         false,
     ))
     .await;
+}
+
+/// A neighbor edit that gives an eBGP session over IPv4 its first IPv6 next
+/// hop queues the family's resync, which needs mailbox room as well.
+#[tokio::test]
+async fn an_ipv6_next_hop_edit_waits_out_a_full_mailbox() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+    let (mailbox, next_hop) = (front.mailbox.clone(), config.local_ipv6_nexthop);
+    let change = front.f.mgr.hot_update_peer_owned(config);
+    let outcome = Box::pin(over_a_full_mailbox(&mailbox, PAST_THE_ANSWER, change)).await;
+    let class = hot_class(&outcome);
+    assert_eq!(
+        front.left(class).await,
+        undone(Class::Applied),
+        "{outcome:?}"
+    );
+    let managed = &front.f.mgr.peers[&key(SOURCE)];
+    assert_eq!(managed.transport_config.local_ipv6_nexthop, next_hop);
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 1);
+}
+
+fn test_v6_prefix() -> Ipv6Prefix {
+    Ipv6Prefix::new("2001:db8:feed::".parse().unwrap(), 48)
+}
+
+async fn inject_local_v6(rib: &mpsc::Sender<RibUpdate>, prefix: Ipv6Prefix) {
+    let route = rustbgpd_rib::Route {
+        prefix: Prefix::V6(prefix),
+        next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        attributes: rustbgpd_rib::AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+        ]),
+        received_at: rustbgpd_rib::route::ReceivedAt::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Local,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        received_as_path: None,
+        aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
+    };
+    let (reply, response) = oneshot::channel();
+    rib.send(RibUpdate::InjectRoute { route, reply })
+        .await
+        .unwrap();
+    response.await.unwrap().unwrap();
+}
+
+/// Extract `(prefix, next_hop)` pairs for IPv6 unicast announcements from a BGP message.
+fn extract_v6_announcements(msg: &Message) -> Vec<(Ipv6Prefix, IpAddr)> {
+    let Message::Update(update) = msg else {
+        return Vec::new();
+    };
+    let Ok(parsed) = update.parse(true, false, &[]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for attr in parsed.attributes {
+        if let PathAttribute::MpReachNlri(mp) = attr
+            && mp.afi == Afi::Ipv6
+            && mp.safi == Safi::Unicast
+        {
+            for entry in mp.announced {
+                if let Prefix::V6(v6) = entry.prefix {
+                    out.push((v6, mp.next_hop));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Drain all IPv6 unicast announcements arriving on `stream` until `quiet` elapses
+/// with no new BGP messages.
+async fn collect_v6_wire(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    quiet: Duration,
+) -> Vec<(Ipv6Prefix, IpAddr)> {
+    let mut seen = Vec::new();
+    while let Ok(msg) = tokio::time::timeout(
+        quiet,
+        crate::peer_manager::tests::collision::read_bgp_message(stream, buf),
+    )
+    .await
+    {
+        seen.extend(extract_v6_announcements(&msg));
+    }
+    seen
+}
+
+/// Wait until at least `want` IPv6 announcements arrive, then keep reading for
+/// `quiet` to catch any duplicate re-emission.
+async fn await_v6_wire(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    want: usize,
+    quiet: Duration,
+) -> Vec<(Ipv6Prefix, IpAddr)> {
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.len() < want {
+            let msg = crate::peer_manager::tests::collision::read_bgp_message(stream, buf).await;
+            seen.extend(extract_v6_announcements(&msg));
+        }
+    })
+    .await
+    .expect("expected IPv6 announcement on the wire");
+    seen.extend(collect_v6_wire(stream, buf, quiet).await);
+    seen
+}
+
+fn dual_stack_open() -> OpenMessage {
+    let mut open = graceful_open(SOURCE_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    open.capabilities.push(Capability::MultiProtocol {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+    });
+    open
+}
+
+/// Real session + real RIB: while the RIB mailbox is full, giving an eBGP
+/// neighbor its first `local_ipv6_nexthop` succeeds immediately, emits no IPv6
+/// routes while the unlock is held, and exports IPv6 once after RIB admission.
+#[tokio::test]
+async fn ipv6_unlock_over_full_mailbox_exports_once_only_after_rib_admission() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    let v6 = test_v6_prefix();
+    let nh: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    inject_local_v6(&front.rib, v6).await;
+
+    let mut buf = BytesMut::new();
+    assert!(
+        collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(80))
+            .await
+            .is_empty(),
+        "withheld IPv6 family must not export before local_ipv6_nexthop is set"
+    );
+
+    // Fill the mailbox and keep it full past the session answer deadline.
+    let slots = front
+        .mailbox
+        .reserve_many(front.mailbox.max_capacity())
+        .await
+        .unwrap();
+    config.local_ipv6_nexthop = Some(nh);
+    let outcome = Box::pin(front.f.mgr.hot_update_peer_owned(config)).await;
+    assert_eq!(hot_class(&outcome), Class::Applied, "{outcome:?}");
+    assert_eq!(
+        front.unlocks.load(Ordering::SeqCst),
+        0,
+        "unlock must remain held while the RIB mailbox is full"
+    );
+    assert!(
+        collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(80))
+            .await
+            .is_empty(),
+        "IPv6 routes must not start before the RIB receives PeerFamilySendable"
+    );
+
+    tokio::time::pause();
+    tokio::time::sleep(PAST_THE_ANSWER).await;
+    tokio::time::resume();
+    drop(slots);
+
+    let announced = await_v6_wire(&mut front.source, &mut buf, 1, Duration::from_millis(120)).await;
+    assert_eq!(
+        announced,
+        vec![(v6, IpAddr::V6(nh))],
+        "IPv6 must be exported exactly once with the configured next hop"
+    );
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 1);
+    assert_eq!(front.left(Class::Applied).await, undone(Class::Applied));
+}
+
+/// Real session + real RIB: the edit's unlock takes the mailbox's last free
+/// slot, and nothing leaves the mailbox until the edit is done. The edit needs
+/// neither more room nor an answer from the RIB, and IPv6 goes out exactly
+/// once after the queue drains.
+#[tokio::test]
+async fn ipv6_unlock_when_queue_fills_right_after_acceptance() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    let v6 = test_v6_prefix();
+    let nh: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    inject_local_v6(&front.rib, v6).await;
+
+    let mut buf = BytesMut::new();
+    let _ = collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(50)).await;
+
+    front.relaying.send_replace(false);
+    let slots = front
+        .mailbox
+        .reserve_many(front.mailbox.max_capacity() - 1)
+        .await
+        .unwrap();
+    config.local_ipv6_nexthop = Some(nh);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let edit = front.f.mgr.hot_update_peer_owned(config);
+    let outcome = Box::pin(bounded(edit)).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    assert_eq!(hot_class(&outcome), Class::Applied, "{outcome:?}");
+    assert!(
+        waited < crate::peer_manager::PEER_POLICY_UPDATE_TIMEOUT,
+        "{waited:?}"
+    );
+    assert_eq!(front.mailbox.capacity(), 0, "the unlock took the last slot");
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 0);
+
+    drop(slots);
+    front.relaying.send_replace(true);
+
+    let announced = await_v6_wire(&mut front.source, &mut buf, 1, Duration::from_millis(120)).await;
+    assert_eq!(
+        announced,
+        vec![(v6, IpAddr::V6(nh))],
+        "IPv6 must be exported exactly once without a follow-up refresh"
+    );
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 1);
+    assert_eq!(front.left(Class::Applied).await, undone(Class::Applied));
+}
+
+/// Real session + real RIB: undoing `local_ipv6_nexthop` while the RIB mailbox
+/// is still full and the first unlock is still held succeeds immediately,
+/// exports zero IPv6 routes when the queue drains, and does not block a later
+/// re-enable.
+#[tokio::test]
+async fn ipv6_unlock_can_be_undone_while_mailbox_is_full() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    let v6 = test_v6_prefix();
+    inject_local_v6(&front.rib, v6).await;
+
+    let mut buf = BytesMut::new();
+    let _ = collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(50)).await;
+
+    let slots = front
+        .mailbox
+        .reserve_many(front.mailbox.max_capacity())
+        .await
+        .unwrap();
+
+    // Edit 1: set first local_ipv6_nexthop while mailbox is full.
+    config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+    let first = Box::pin(front.f.mgr.hot_update_peer_owned(config.clone())).await;
+    assert_eq!(hot_class(&first), Class::Applied, "{first:?}");
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 0);
+
+    // Edit 2: undo while the mailbox is still full and PeerFamilySendable is held.
+    config.local_ipv6_nexthop = None;
+    let undo = Box::pin(front.f.mgr.hot_update_peer_owned(config.clone())).await;
+    assert_eq!(
+        hot_class(&undo),
+        Class::Applied,
+        "undo while unlock is held must succeed: {undo:?}"
+    );
+    assert_eq!(
+        front.f.mgr.peers[&key(SOURCE)]
+            .transport_config
+            .local_ipv6_nexthop,
+        None
+    );
+
+    tokio::time::pause();
+    tokio::time::sleep(PAST_THE_ANSWER).await;
+    tokio::time::resume();
+    drop(slots);
+
+    until(|| front.unlocks.load(Ordering::SeqCst) == 1).await;
+    assert!(
+        collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(120))
+            .await
+            .is_empty(),
+        "undone unlock must not leak any IPv6 route onto the wire"
+    );
+
+    // Edit 3: setting a new next hop later still exports IPv6 cleanly.
+    let nh2: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    config.local_ipv6_nexthop = Some(nh2);
+    let reapply = Box::pin(front.f.mgr.hot_update_peer_owned(config)).await;
+    assert_eq!(hot_class(&reapply), Class::Applied, "{reapply:?}");
+    let announced = await_v6_wire(&mut front.source, &mut buf, 1, Duration::from_millis(120)).await;
+    assert_eq!(announced, vec![(v6, IpAddr::V6(nh2))]);
+    assert_eq!(front.left(Class::Applied).await, undone(Class::Applied));
+}
+
+/// Real session + real RIB: if the session resets while `PeerFamilySendable` is
+/// still held in the session's backlog, the held unlock drains ahead of the
+/// session end, and the reconnected `PeerUp` carries IPv6 in `sendable_families`
+/// and exports the table with the new next hop.
+#[tokio::test]
+async fn ipv6_unlock_held_during_session_reset_carries_family_on_next_peer_up() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    let v6 = test_v6_prefix();
+    let nh: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    inject_local_v6(&front.rib, v6).await;
+
+    assert!(
+        !front.peer_up_families.lock().unwrap()[0].contains(&(Afi::Ipv6, Safi::Unicast)),
+        "initial PeerUp withheld IPv6 unicast"
+    );
+
+    let slots = front
+        .mailbox
+        .reserve_many(front.mailbox.max_capacity())
+        .await
+        .unwrap();
+    config.local_ipv6_nexthop = Some(nh);
+    let outcome = Box::pin(front.f.mgr.hot_update_peer_owned(config)).await;
+    assert_eq!(hot_class(&outcome), Class::Applied, "{outcome:?}");
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 0);
+
+    // Administratively reset the session while the unlock is still held in rib_backlog.
+    let old_session = front.f.mgr.peers[&key(SOURCE)].session_id();
+    front.f.mgr.reset_peer(key(SOURCE), None).await.unwrap();
+    drop(front.source);
+    await_back_to_idle(&mut front.f.mgr, old_session).await;
+    assert_eq!(
+        front.unlocks.load(Ordering::SeqCst),
+        0,
+        "unlock is still held in rib_backlog when the session reaches Idle"
+    );
+
+    // Release the mailbox so [PeerFamilySendable, PeerDown] drain in order,
+    // then reconnect and verify the next PeerUp carries IPv6 in sendable_families.
+    drop(slots);
+    let (mut reconnected, _new_session) =
+        establish_source_with(&mut front.f.mgr, dual_stack_open()).await;
+
+    until(|| front.peer_up_families.lock().unwrap().len() >= 2).await;
+    assert!(
+        front.peer_up_families.lock().unwrap()[1].contains(&(Afi::Ipv6, Safi::Unicast)),
+        "next PeerUp after reset must carry IPv6 unicast in sendable_families"
+    );
+
+    // Send EoR on the reconnected session so initial selection/export releases.
+    send_bgp_message(
+        &mut reconnected,
+        &Message::Update(UpdateMessage::build(
+            &[],
+            &[],
+            &[],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )),
+    )
+    .await;
+    let mut buf = BytesMut::new();
+    let announced = await_v6_wire(&mut reconnected, &mut buf, 1, Duration::from_millis(120)).await;
+    assert_eq!(
+        announced,
+        vec![(v6, IpAddr::V6(nh))],
+        "reconnected session must export IPv6 with the configured next hop"
+    );
+    front.f.rib_task.abort();
+}
+
+/// Real session + real RIB: changing `local_ipv6_nexthop` to a second address
+/// while the first unlock is still held in `rib_backlog` succeeds immediately
+/// and exports IPv6 with the second next hop, never the superseded first one.
+#[tokio::test]
+async fn ipv6_unlock_then_address_change_while_held_sends_new_next_hop() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    let v6 = test_v6_prefix();
+    let nh1: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let nh2: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    inject_local_v6(&front.rib, v6).await;
+
+    let mut buf = BytesMut::new();
+    let _ = collect_v6_wire(&mut front.source, &mut buf, Duration::from_millis(50)).await;
+
+    let slots = front
+        .mailbox
+        .reserve_many(front.mailbox.max_capacity())
+        .await
+        .unwrap();
+
+    config.local_ipv6_nexthop = Some(nh1);
+    let first = Box::pin(front.f.mgr.hot_update_peer_owned(config.clone())).await;
+    assert_eq!(hot_class(&first), Class::Applied, "{first:?}");
+
+    config.local_ipv6_nexthop = Some(nh2);
+    let second = Box::pin(front.f.mgr.hot_update_peer_owned(config)).await;
+    assert_eq!(hot_class(&second), Class::Applied, "{second:?}");
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 0);
+
+    drop(slots);
+
+    let announced = await_v6_wire(&mut front.source, &mut buf, 1, Duration::from_millis(120)).await;
+    assert!(
+        !announced.is_empty()
+            && announced
+                .iter()
+                .all(|&(p, nh)| p == v6 && nh == IpAddr::V6(nh2)),
+        "expected only {nh2}, never superseded {nh1}: {announced:?}"
+    );
+    assert_eq!(front.left(Class::Applied).await, undone(Class::Applied));
+}
+
+/// An Established session of group `edge` that withheld IPv6 and unlocks it
+/// when the edit brings a next hop. Returns whether each update was refusable.
+fn unlocking(mgr: &mut PeerManager, address: IpAddr) -> Arc<Mutex<Vec<bool>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (updates, rib_tx) = (Arc::clone(&seen), mgr.rib_tx.clone());
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        while let Some(command) = command_rx.recv().await {
+            if let PeerCommand::UpdateRuntimeConfig {
+                refusable, reply, ..
+            } = command
+            {
+                updates.lock().unwrap().push(refusable);
+                let unlock = RibUpdate::PeerFamilySendable {
+                    peer: PeerId::from_addr(address),
+                    session_id: 0,
+                    family: (Afi::Ipv6, Safi::Unicast),
+                    add_path_send_limit: None,
+                };
+                rib_tx.send(unlock).await.unwrap();
+                let _ = reply.send(Ok(true));
+            }
+        }
+        Ok(())
+    });
+    insert_test_managed_peer(mgr, address, PeerHandle::from_parts(commands, task), false);
+    mgr.peers.get_mut(&key(address)).unwrap().peer_group = Some("edge".to_string());
+    seen
+}
+
+/// `edge` gets its first IPv6 next hop: the manager, its RIB queue, the edit,
+/// and the members in the order the edit reaches them.
+fn group_unlock_edit() -> (
+    PeerManager,
+    mpsc::Receiver<RibUpdate>,
+    rustbgpd_api::peer_types::ConfigEvent,
+    [IpAddr; 3],
+) {
+    let third = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11));
+    let config = load_test_config(&format!(
+        "{GROUP_RELOAD_TOML}\n[[neighbors]]\naddress = \"{third}\"\nremote_asn = 65002\npeer_group = \"edge\"\n"
+    ));
+    let (mut mgr, _, rib_task) = manager_with_rib_for(config);
+    rib_task.abort();
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    mgr.rib_tx = rib_tx;
+    let mut event = edge_deny_all_event(&mgr);
+    let rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup { definition, .. } = &mut event else {
+        unreachable!("the helper builds a group edit")
+    };
+    definition.import_policy_chain.clear();
+    definition.local_ipv6_nexthop = Some("2001:db8::1".to_string());
+    (mgr, rib_rx, event, [SOURCE, SIBLING, third])
+}
+
+/// Each member's whole IPv6 table is one RIB turn. The edit queues them one at
+/// a time, so another session's message waits behind at most one, whether the
+/// RIB answers the pacing query or drops it.
+#[tokio::test(start_paused = true)]
+async fn another_session_gets_in_between_two_members_ipv6_tables() {
+    let (mut mgr, mut rib_rx, event, members) = group_unlock_edit();
+    let seen = members.map(|member| unlocking(&mut mgr, member));
+    let other = mgr.rib_tx.clone();
+    let order = async {
+        let mut order = Vec::new();
+        while order.len() < 6 {
+            match rib_rx.recv().await.unwrap() {
+                RibUpdate::PeerFamilySendable { .. } => {
+                    // While the RIB sends this table, the edit goes as far as
+                    // it can, and then another session sends a message.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    order.push("table");
+                    other.send(RibUpdate::BeginClose).await.unwrap();
+                }
+                RibUpdate::BeginClose => order.push("other session"),
+                RibUpdate::QueryInstalledExportChain { reply, .. } if order.len() == 1 => {
+                    let _ = reply.send(None);
+                }
+                _ => {}
+            }
+        }
+        order
+    };
+    let edit = mgr.apply_peer_group_change_owned(event, keys(members));
+    let (outcome, order) = tokio::join!(Box::pin(bounded(edit)), order);
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    assert_eq!(order, ["table", "other session"].repeat(3));
+    let refusable = seen.map(|updates| updates.lock().unwrap().clone());
+    assert_eq!(
+        refusable,
+        [[true], [false], [false]],
+        "routes held since the wait began do not fail the edit"
+    );
+}
+
+/// A stuck RIB holds the whole edit for one shared limit, not one per member,
+/// and the edit still applies. Operator reads answered meanwhile count too,
+/// even when there is always another slow one waiting.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_rib_delays_a_group_ipv6_edit_once() {
+    for slow_reads in [false, true] {
+        let (mut mgr, _rib_rx, event, members) = group_unlock_edit();
+        let _seen = members.map(|member| unlocking(&mut mgr, member));
+        let silent = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 13));
+        let (commands, _unread) = mpsc::channel(1024);
+        let handle = PeerHandle::from_parts(commands, tokio::spawn(std::future::pending()));
+        insert_test_managed_peer(&mut mgr, silent, handle, false);
+        let (operator, reads) = mpsc::channel(1);
+        mgr = mgr.with_operator_queries(reads);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        let readers = tokio::spawn(async move {
+            if !slow_reads {
+                return;
+            }
+            loop {
+                let (reply, row) = oneshot::channel();
+                let peer = key(silent);
+                let read = PeerManagerOperatorQuery::GetPeerState { peer, reply };
+                if operator.send(read.into()).await.is_err() || row.await.is_err() {
+                    break;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let edit = mgr.apply_peer_group_change_owned(event, keys(members));
+        let outcome = Box::pin(bounded(edit)).await;
+        let waited = started.elapsed();
+        readers.abort();
+        assert!(
+            matches!(outcome, OwnedCatalogMutationOutcome::Success),
+            "{outcome:?}"
+        );
+        assert_eq!(answered.load(Ordering::SeqCst) > 10, slow_reads);
+        // One read can be under way when the limit comes.
+        let limit = crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT;
+        assert!(
+            waited >= limit && waited < limit + Duration::from_secs(3),
+            "slow reads {slow_reads}: {waited:?}"
+        );
+        for member in members {
+            let held = mgr.peers[&key(member)].transport_config.local_ipv6_nexthop;
+            assert_eq!(held, Some("2001:db8::1".parse().unwrap()));
+        }
+    }
 }
 
 /// Longer than `RIB_REPLY_TIMEOUT` (5 s) so a conditional-advertisement undo
