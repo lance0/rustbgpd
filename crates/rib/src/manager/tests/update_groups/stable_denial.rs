@@ -696,9 +696,9 @@ fn per_client_best_cohort_with_a_stable_denial_still_hands_off() {
 }
 
 /// After inventory refusal, the authoritative owner can still stage the new
-/// table in pages. Closing a writer in between selects its synchronous path.
+/// table in pages. A writer that closes in between is handed back alone.
 #[tokio::test]
-async fn stable_denial_refusal_counts_one_turn_only_when_authoritative_apply_selects_it() {
+async fn stable_denial_refusal_pages_past_a_closed_writer() {
     use crate::manager::first_group_build::authoritative_reload_build_pages;
 
     let old = deny_chain(fixture_prefix(3));
@@ -755,20 +755,12 @@ async fn stable_denial_refusal_counts_one_turn_only_when_authoritative_apply_sel
         .unwrap();
         let failed_peers = result.await.unwrap().unwrap();
         let pages = authoritative_reload_build_pages() - before;
-        if close_writer {
-            assert_eq!(pages, 0);
-            assert_paced_fallbacks(
-                &metrics,
-                &[rejected, ("reload_build", "source_changed", 1.0)],
-            );
-        } else {
-            assert_eq!(failed_peers, Vec::<PeerId>::new());
-            assert!(
-                pages > 0,
-                "the authoritative destination used a paged build"
-            );
-            assert_paced_fallbacks(&metrics, &[rejected]);
-        }
+        assert_eq!(failed_peers, &peers[..usize::from(close_writer)]);
+        assert!(
+            pages > 0,
+            "the authoritative destination used a paged build"
+        );
+        assert_paced_fallbacks(&metrics, &[rejected]);
         drop(tx);
         actor.await.unwrap();
     }
