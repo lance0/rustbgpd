@@ -5846,6 +5846,75 @@ async fn fdb_nhg_drift_check_runs_on_next_tick_after_late_start() {
     h.shutdown().await;
 }
 
+/// A pass that starts well before the interval and is held until after it
+/// must be judged, and anchored, at its start: the held pass (started at
+/// ~10 s, reaching the drift stage at ~61 s) is not due, so the next
+/// non-periodic pass at ~70 s must not run a second check within the interval.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_drift_check_held_pass_does_not_repeat_within_interval() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, inst.clone(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), 1);
+
+    // Start an intent pass at ~10 s and hold it before the drift stage.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let _ = h.try_drain_reports().await;
+    let (entered, release) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, inst.clone(), table.clone()))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(1), entered)
+        .await
+        .expect("intent pass should enter dump_snapshot")
+        .expect("gate sender open");
+
+    // Release it at ~61 s, after the 60 s tick came due behind it.
+    tokio::time::advance(Duration::from_secs(51)).await;
+    release.send(()).expect("release snapshot gate");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let _ = h.try_drain_reports().await;
+
+    // More intent updates around ~70 s.
+    for gen_idx in 3..=5u64 {
+        tokio::time::advance(Duration::from_secs(3)).await;
+        h.intent_tx
+            .send(intent(gen_idx, inst.clone(), table.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, gen_idx).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert!(
+        h.handle.owned_nexthops_dump_calls() <= 2,
+        "at most one drift check between t=10s and t=~70s, got {} dumps",
+        h.handle.owned_nexthops_dump_calls()
+    );
+
+    h.shutdown().await;
+}
+
 /// With intent updates arriving every second across three 60 s intervals,
 /// drift checks must never run more than once per interval (plus the startup
 /// adoption dump).

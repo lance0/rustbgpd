@@ -2235,15 +2235,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // event) don't push extra netlink dumps onto the actor.
         // `last_drift_check` advances only when the dump succeeds —
         // a transient `dump_owned_nexthops` failure must not
-        // postpone the next attempt by a full interval. Anchor to
-        // `pass_started` so a check that takes time does not push the
-        // next periodic tick under `periodic_dump` and skip it, while
+        // postpone the next attempt by a full interval. Both the due
+        // decision and the saved time use `pass_started`: a pass held
+        // before this stage must not count as late (a check at its
+        // pass start 10 s, due at 60 s) and then save an earlier time
+        // that makes the next pass due again. A check that takes time
+        // also does not push the next periodic tick under `periodic_dump`
+        // and skip it, while
         // clamping a check slower than `periodic_dump` to completion
         // time so it does not leave the timer overdue and fire again
         // immediately.
         if self.state.adoption_done && !adoption_flipped_this_pass && !self.state.drift_disabled {
             let due = drift_check_due(
                 self.state.last_drift_check,
+                pass_started,
                 self.config.periodic_dump,
                 from_periodic_tick,
             );
@@ -6833,6 +6838,12 @@ fn drift_check_anchor(pass_started: Instant, finished: Instant, interval: Durati
 
 /// Whether the steady-state kernel drift check should run on this pass.
 ///
+/// The age of the last check is measured at `pass_started`, the same point
+/// `drift_check_anchor` saves. Measuring at the time the pass reaches the
+/// drift stage instead would count work done earlier in the pass, so a pass
+/// that starts at 10 s and reaches the stage at 60 s would run a check, save
+/// 10 s, and make the next pass at 70 s due again.
+///
 /// Periodic ticks get a small slack (`interval / 10`) so a tick whose previous
 /// pass started slightly late (because another pass was running or due to
 /// scheduling delay) does not fall a few seconds short of `interval` and skip
@@ -6840,14 +6851,16 @@ fn drift_check_anchor(pass_started: Instant, finished: Instant, interval: Durati
 /// `interval` so continuous intent updates cannot accelerate checks.
 fn drift_check_due(
     last_drift_check: Option<Instant>,
+    pass_started: Instant,
     interval: Duration,
     from_periodic_tick: bool,
 ) -> bool {
     last_drift_check.is_none_or(|t| {
+        let age = pass_started.saturating_duration_since(t);
         if from_periodic_tick {
-            t.elapsed().saturating_add(interval / 10) >= interval
+            age.saturating_add(interval / 10) >= interval
         } else {
-            t.elapsed() >= interval
+            age >= interval
         }
     })
 }
