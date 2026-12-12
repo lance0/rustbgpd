@@ -573,28 +573,30 @@ impl LinkCache {
             .then_some(vni)
     }
 
-    /// Device `(optional_bridge_name, ifindex)` holding `AF_INET`/`AF_INET6`
-    /// neighbors for `instance`, or `None` when not attributed.
-    pub(super) fn ip_neighbour_device(
+    /// Devices `(optional_bridge_name, ifindex)` holding `AF_INET`/`AF_INET6`
+    /// neighbors for `instance`. Several bridges can have the VNI if the
+    /// instance names none.
+    pub(super) fn ip_neighbour_devices(
         &self,
         instance: &rustbgpd_evpn::EvpnInstance,
-    ) -> Option<(Option<&str>, u32)> {
+    ) -> Vec<(Option<&str>, u32)> {
         let vni = instance.id.as_u32();
         if instance.bridge_vlan.is_some() {
-            return self
-                .ip_neighbour_vlan_upper_to_vni
-                .iter()
-                .find_map(|(&ifindex, &mapped)| (mapped == vni).then_some((None, ifindex)));
+            let uppers = self.ip_neighbour_vlan_upper_to_vni.iter();
+            return uppers
+                .filter(|&(_, &mapped)| mapped == vni)
+                .map(|(&ifindex, _)| (None, ifindex))
+                .collect();
         }
-        if let Some(name) = instance.bridge.as_deref() {
-            let (key, bridge) = self.bridges.get_key_value(name)?;
-            return (!bridge.vlan_filtering && bridge.vxlan.as_ref().is_some_and(|v| v.vni == vni))
-                .then_some((Some(key.as_str()), bridge.ifindex));
-        }
-        self.bridges.iter().find_map(|(name, b)| {
-            (!b.vlan_filtering && b.vxlan.as_ref().is_some_and(|v| v.vni == vni))
-                .then_some((Some(name.as_str()), b.ifindex))
-        })
+        self.bridges
+            .iter()
+            .filter(|&(name, b)| {
+                instance.bridge.as_ref().is_none_or(|own| own == name)
+                    && !b.vlan_filtering
+                    && b.vxlan.as_ref().is_some_and(|v| v.vni == vni)
+            })
+            .map(|(name, b)| (Some(name.as_str()), b.ifindex))
+            .collect()
     }
 
     fn ip_neighbour_bridges(&self) -> std::collections::BTreeMap<u32, u32> {

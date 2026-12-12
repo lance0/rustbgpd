@@ -318,7 +318,7 @@ async fn read(
     let first = resume.ip.take();
     unseen_ips.sort_by_key(|&id| (Some(id) < first, id));
     let mut ip_devices = BTreeMap::new();
-    for (idx, &(vni, held_mac, ip)) in unseen_ips.iter().enumerate() {
+    'ips: for (idx, &(vni, held_mac, ip)) in unseen_ips.iter().enumerate() {
         if checked > 0 && Instant::now() >= deadline {
             warn!(
                 checked,
@@ -338,46 +338,50 @@ async fn read(
                 let places = places.lock().unwrap_or_else(PoisonError::into_inner);
                 places.ip_devices.get(&vni).copied()
             };
-            slot.insert(ip_device(source, cache, instance, last).await?);
+            slot.insert(ip_devices_of(source, cache, instance, last).await?);
         }
-        let ifindex = match ip_devices[&vni] {
-            IpDevice::Unknown => continue,
-            IpDevice::Deleted => {
-                ip_removed.push((vni, held_mac, ip));
-                continue;
-            }
-            IpDevice::Present(ifindex) => ifindex,
+        let Some(devices) = &ip_devices[&vni] else {
+            continue;
         };
-        match source.lookup_ip(ifindex, ip).await {
-            Ok(None) => ip_removed.push((vni, held_mac, ip)),
-            Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::ENODEV) => {
-                ip_removed.push((vni, held_mac, ip));
-            }
-            // The answer is about this device, listed or not.
-            Ok(Some(row)) => match notify::ip_row_of(vni, &row) {
-                IpRow::Live { mac, .. } | IpRow::Revalidating { mac, .. } if mac == held_mac => {}
-                IpRow::Live { mac: new_mac, .. } => {
-                    ip_removed.push((vni, held_mac, ip));
-                    let listed = cache.ip_neighbour_vni(ifindex) == Some(vni.as_u32());
-                    if listed && live_macs.contains(&(vni, new_mac)) {
-                        new_ips.entry((vni, new_mac)).or_default().insert(ip);
+        let mut moved_to = None;
+        for &ifindex in devices {
+            match source.lookup_ip(ifindex, ip).await {
+                Ok(None) => {}
+                Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::ENODEV) => {}
+                // The answer is about this device, listed or not.
+                Ok(Some(row)) => match notify::ip_row_of(vni, &row) {
+                    IpRow::Live { mac, .. } | IpRow::Revalidating { mac, .. }
+                        if mac == held_mac =>
+                    {
+                        continue 'ips;
                     }
+                    IpRow::Live { mac, .. } => {
+                        let listed = cache.ip_neighbour_vni(ifindex) == Some(vni.as_u32());
+                        if listed && live_macs.contains(&(vni, mac)) {
+                            moved_to = Some(mac);
+                        }
+                    }
+                    IpRow::Revalidating { .. } | IpRow::Gone => {}
+                    IpRow::Unproven => continue 'ips,
+                },
+                Err(DataplaneError::Io(ref err))
+                    if err.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+                {
+                    if !std::mem::replace(warned_no_ip_lookup, true) {
+                        warn!(
+                            "kernel does not support single-entry IP neighbor lookups \
+                             (RTM_GETNEIGH requires Linux >= 5.0); keeping unseen held IPs"
+                        );
+                    }
+                    break 'ips;
                 }
-                IpRow::Revalidating { .. } | IpRow::Gone => {
-                    ip_removed.push((vni, held_mac, ip));
-                }
-                IpRow::Unproven => {}
-            },
-            Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
-                if !std::mem::replace(warned_no_ip_lookup, true) {
-                    warn!(
-                        "kernel does not support single-entry IP neighbor lookups \
-                         (RTM_GETNEIGH requires Linux >= 5.0); keeping unseen held IPs"
-                    );
-                }
-                break;
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
+        }
+        // No device has the binding any more.
+        ip_removed.push((vni, held_mac, ip));
+        if let Some(mac) = moved_to {
+            new_ips.entry((vni, mac)).or_default().insert(ip);
         }
     }
 
@@ -404,35 +408,33 @@ struct Resume {
     ips_only: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum IpDevice {
-    Unknown,
-    /// The VNI has no device any more.
-    Deleted,
-    Present(u32),
-}
-
-/// Device that holds the IP entries of `instance`. `last` is the one where
-/// they were seen last.
-async fn ip_device(
+/// Every device that can hold the IP entries of `instance`: none when the
+/// kernel has none any more, or `None` when that is unknown. `last` is the
+/// one where they were seen last.
+async fn ip_devices_of(
     source: &mut impl HostSource,
     cache: &LinkCache,
     instance: &EvpnInstance,
     last: Option<u32>,
-) -> Result<IpDevice, DataplaneError> {
-    if let Some((bridge_name, cached_ifindex)) = cache.ip_neighbour_device(instance) {
-        if let Some(name) = bridge_name {
-            match source.bridge_ifindex(name).await? {
-                None => return Ok(IpDevice::Deleted),
-                Some(live) if live != cached_ifindex => {
-                    return Err(DataplaneError::Other(format!(
-                        "bridge {name} changed ifindex during local host IP read"
-                    )));
+) -> Result<Option<Vec<u32>>, DataplaneError> {
+    let listed = cache.ip_neighbour_devices(instance);
+    if !listed.is_empty() {
+        let mut devices = Vec::new();
+        for (bridge_name, cached_ifindex) in listed {
+            if let Some(name) = bridge_name {
+                match source.bridge_ifindex(name).await? {
+                    None => continue,
+                    Some(live) if live != cached_ifindex => {
+                        return Err(DataplaneError::Other(format!(
+                            "bridge {name} changed ifindex during local host IP read"
+                        )));
+                    }
+                    Some(_) => {}
                 }
-                Some(_) => {}
             }
+            devices.push(cached_ifindex);
         }
-        return Ok(IpDevice::Present(cached_ifindex));
+        return Ok(Some(devices));
     }
     // The inventory has no device for this VNI. That proves nothing, so ask
     // the kernel about the last one, unless it belongs to another VNI now or
@@ -454,18 +456,14 @@ async fn ip_device(
             || cache.bridges.values().any(|listed| {
                 listed.ifindex == ifindex && (vlan.is_some() || other_bridge(ifindex))
             });
-        return Ok(if moved {
-            IpDevice::Deleted
-        } else {
-            IpDevice::Present(ifindex)
-        });
+        return Ok(Some(if moved { vec![] } else { vec![ifindex] }));
     }
     if let Some(name) = instance.bridge.as_deref()
         && source.bridge_ifindex(name).await?.is_none()
     {
-        return Ok(IpDevice::Deleted);
+        return Ok(Some(vec![]));
     }
-    Ok(IpDevice::Unknown)
+    Ok(None)
 }
 
 /// Held `(VNI, MAC, IP)` bindings checked off against one `AF_INET` + `AF_INET6`
@@ -2322,6 +2320,46 @@ mod tests {
             };
             assert_eq!(changes, expected, "{instance:?}");
         }
+    }
+
+    /// Without a configured bridge, every bridge with the VNI can hold its
+    /// IPs, so only all of them together prove that one is gone.
+    #[tokio::test]
+    async fn missing_ip_is_looked_up_on_every_bridge_that_counts() {
+        const OTHER: u32 = BRIDGE + 1;
+        let mut two = cache();
+        let mut other = two.bridges["br100"].clone();
+        other.ifindex = OTHER;
+        two.bridges.insert("br-a".to_owned(), other);
+        let mut any_bridge = instance(100);
+        any_bridge.bridge = None;
+        let mut table = EvpnInstanceTable::new();
+        table.insert(any_bridge).unwrap();
+
+        let mut kernel = FakeKernel::new([1, 2].map(|last| row(PORT, last)).to_vec());
+        let (failed, none) = (NeighbourState::Failed, NeighbourFlags::empty());
+        kernel.ip_rows = vec![
+            ip_live(OTHER, v4(1), 1),
+            ip_row_msg(BRIDGE, v4(1), None, failed, none),
+            ip_live(BRIDGE, v4(2), 1),
+            ip_live(OTHER, v4(2), 2),
+            // 3 is gone, and 4 moved.
+            ip_live(OTHER, v4(4), 2),
+        ];
+        kernel.omitted_ips = (1..=4).map(v4).collect();
+        let changes = compare_with_ips_in(
+            Arc::new(Mutex::new(Arc::new(two))),
+            Arc::new(table),
+            kernel,
+            &[(1, PORT), (2, PORT)],
+            &[1, 2, 3, 4].map(|last| (1, v4(last))),
+        )
+        .await;
+        let gone = [3, 4].map(|last| ip_removed(1, v4(last)));
+        assert_eq!(
+            changes.unwrap(),
+            [&gone[..], &[ip_added(2, v4(4))]].concat()
+        );
     }
 
     /// Rows that every dump leaves out cost lookups in every read. Neither
