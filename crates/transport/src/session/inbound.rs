@@ -1739,6 +1739,10 @@ impl PeerSession {
     /// under this session's id, so one late session end follows everything
     /// still held for the session; the RIB removes only that id's staged
     /// context, and a newer session's settings stay as they are.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one hand-off keeps the truncated tail, every session end, and the spawned delivery together"
+    )]
     pub(super) fn hand_off_rib_backlog(&mut self) {
         if let Some((peer_up, peer)) =
             self.rib_backlog
@@ -1753,30 +1757,43 @@ impl PeerSession {
             while unseen > 0 && is_registration_context(&self.rib_backlog[unseen - 1].0) {
                 unseen -= 1;
             }
-            // A session keeps its id across a reconnect, so a restart end
-            // queued behind the held `PeerUp` still owns the routes retained
-            // for this session. Send that end instead of a plain PeerDown,
-            // which would tear the retention down; otherwise the staged
-            // context needs a session end of its own.
-            let restart_end = self
+            // A session keeps its id across a reconnect, so every session end
+            // still queued behind the held `PeerUp` matters: a restart end
+            // keeps its retained routes, and an owner purge removes them.
+            // Keep each end in order; if this session's own id is absent, add
+            // its end so its staged context is cleared.
+            let mut kept_own_end = false;
+            let own_id = self.session_identity.id;
+            let drained: Vec<RibUpdate> = self
                 .rib_backlog
                 .drain(unseen..)
                 .map(|(update, _)| update)
-                .find(|update| matches!(update, RibUpdate::PeerGracefulRestart { .. }));
-            // A session that never registered still sends an end: the
-            // context admitted before the held `PeerUp` is staged in the RIB
-            // under this id, and only a session end clears it. Queued behind
-            // everything still held, it cannot overtake this session's own
-            // messages; the hand-off task absorbs a full queue. The RIB
-            // removes only the staged context unless this session also owns
-            // the retained routes, in which case the restart end keeps them.
-            self.rib_backlog.push_back((
-                late_session_end(restart_end.unwrap_or(RibUpdate::PeerDown {
-                    peer,
-                    session_id: self.session_identity.id,
-                })),
-                OnRibAdmission::Nothing,
-            ));
+                .collect();
+            for update in drained {
+                let id = match &update {
+                    RibUpdate::PeerDown { session_id, .. }
+                    | RibUpdate::PeerGracefulRestart { session_id, .. } => Some(*session_id),
+                    RibUpdate::LateSessionEnd(end) => match end.as_ref() {
+                        RibUpdate::PeerDown { session_id, .. }
+                        | RibUpdate::PeerGracefulRestart { session_id, .. } => Some(*session_id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(id) = id else { continue };
+                kept_own_end |= id == own_id;
+                self.rib_backlog
+                    .push_back((late_session_end(update), OnRibAdmission::Nothing));
+            }
+            if !kept_own_end {
+                self.rib_backlog.push_back((
+                    late_session_end(RibUpdate::PeerDown {
+                        peer,
+                        session_id: own_id,
+                    }),
+                    OnRibAdmission::Nothing,
+                ));
+            }
             self.established.rollback().replace(None);
             self.rollback_read = None;
             self.rib_epoch = None;

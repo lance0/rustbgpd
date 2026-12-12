@@ -1530,8 +1530,7 @@ async fn down_command_cannot_confirm_a_crashed_primary_or_its_retained_rows() {
 /// A session keeps its id across the reconnect, so when its `PeerUp` is held
 /// and its TCP fails again, the queued `PeerGracefulRestart` is the end that
 /// must be delivered: a plain `PeerDown` would drop the routes GR retains.
-#[tokio::test(start_paused = true)]
-async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
+async fn held_peer_up_retention(purge: bool) {
     let mut rib = GatedRib::spawn();
     let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
     let peer = s1.rib_peer();
@@ -1587,6 +1586,15 @@ async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
             .any(|(update, _)| matches!(update, RibUpdate::PeerGracefulRestart { .. })),
         "the restart end queues behind the held PeerUp"
     );
+    if purge {
+        let retained = s1.gr_retained_connection.get().expect("retained owner");
+        let _ = s1.send_to_rib(crate::session::inbound::late_session_end(
+            RibUpdate::PeerDown {
+                peer: s1.rib_peer(),
+                session_id: retained.session_id,
+            },
+        ));
+    }
     let mark = rib.forwarded.len();
     owned(s1, s1_commands)
         .abort_for_transport_safety_and_wait()
@@ -1600,11 +1608,35 @@ async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
             .any(|(kind, id)| *kind == "PeerGracefulRestart" && *id == 1),
         "{forwarded:?}"
     );
-    assert!(
-        !forwarded
-            .iter()
-            .any(|(kind, id)| *kind == "PeerDown" && *id == 1),
-        "{forwarded:?}"
-    );
-    assert_eq!(rib.retained_stale(peer).await, 1, "the route must stay");
+    if purge {
+        assert!(
+            forwarded
+                .iter()
+                .any(|(kind, id)| *kind == "PeerDown" && *id == 1),
+            "the owner purge is kept: {forwarded:?}"
+        );
+        assert_eq!(
+            rib.retained_stale(peer).await,
+            0,
+            "the purge removes the route"
+        );
+    } else {
+        assert!(
+            !forwarded
+                .iter()
+                .any(|(kind, id)| *kind == "PeerDown" && *id == 1),
+            "{forwarded:?}"
+        );
+        assert_eq!(rib.retained_stale(peer).await, 1, "the route must stay");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
+    held_peer_up_retention(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_a_queued_owner_route_purge() {
+    held_peer_up_retention(true).await;
 }
