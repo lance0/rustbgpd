@@ -540,6 +540,11 @@ async fn a_dynamic_peer_that_crashes_on_every_reconnect_is_latched() {
         tokio::time::advance(Duration::from_secs(60)).await;
     }
     assert!(mgr.session_crash_latched(&key(PEER)));
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        Some(1.0),
+        "the dynamic peer's latch is published"
+    );
     let managed = &mgr.peers[&key(PEER)];
     assert!(managed.is_dynamic && !managed.enabled, "kept, disabled");
     let kept_id = managed.session_id();

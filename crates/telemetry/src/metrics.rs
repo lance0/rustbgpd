@@ -1186,7 +1186,8 @@ impl BgpMetrics {
             Opts::new(
                 "bgp_peer_admin_enabled",
                 "Effective peer administrative state (1 = enabled, 0 = disabled by \
-                 operator or latched off by a max-prefix shutdown)",
+                 operator, or latched off by a max-prefix shutdown or repeated \
+                 session-task crashes)",
             ),
             &["peer", "interface"],
         )
@@ -5140,8 +5141,9 @@ impl BgpMetrics {
         }
     }
 
-    /// Publish the effective administrative state: 0 covers both an operator
-    /// disable and a max-prefix shutdown latch.
+    /// Publish the effective administrative state: 0 covers an operator
+    /// disable, a max-prefix shutdown latch, and a repeated session-task
+    /// crash latch.
     pub fn set_peer_admin_enabled(&self, peer: &str, interface: &str, enabled: bool) {
         self.0
             .peer_admin_enabled

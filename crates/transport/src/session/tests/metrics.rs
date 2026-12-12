@@ -408,11 +408,17 @@ async fn unpromoted_candidate_establishment_and_drop_remain_silent() {
         SessionState::Established,
     )
     .await;
+    let flap_counter = candidate.config.neighbor_counters.clone();
     drop(candidate);
     assert!(gauge_rows(&metrics, "bgp_peer_session_state").is_empty());
     for reason in SessionDownReason::ALL {
         assert_sample(down_value(&metrics, reason), 0.0, reason);
     }
+    assert!(
+        counter_samples(&metrics, "bgp_session_flaps_total").is_empty(),
+        "an unpromoted candidate's drop is not a flap"
+    );
+    assert_eq!(flap_counter.flaps(), 0);
 }
 
 #[tokio::test]

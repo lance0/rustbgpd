@@ -207,8 +207,8 @@ inside the bounded window does.
   so enabled peers that never Established are visible while disabled peers do
   not page. The admin series is the effective administrative state, so a
   max-prefix latched peer also reads 0 there; `BgpMaxPrefixLatched` covers it,
-and `BgpSessionCrashLatched` covers a peer held off by repeated session-task
-crashes.
+  and `BgpSessionCrashLatched` covers a peer held off by repeated
+  session-task crashes.
 - For exact session state, query the one-hot `bgp_peer_session_state` vector
   directly (no shipped panel plots it); preserving
   `interface` keeps scoped siblings distinct and summing the six rows provides

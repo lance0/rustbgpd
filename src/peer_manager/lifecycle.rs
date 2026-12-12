@@ -3257,7 +3257,6 @@ impl PeerManager {
             // the latch for the replacement generation.
             self.remove_max_prefix_latch(&peer);
             self.clear_session_crashes(&peer);
-            self.publish_session_crash_latched_metric(&peer);
         }
         if shutdown.joined() {
             info!(peer = %address, "peer deleted");

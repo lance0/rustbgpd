@@ -312,7 +312,9 @@ groups:
             {{ $labels.instance }} is held down after repeated session-task
             crashes. Find the crash cause in the log first (the latch event
             carries the last error), then run `rbgp neighbor <addr> enable`
-            to restart it.
+            to restart it; for an interface-only neighbor use its interface
+            name, and enable is refused until the neighbor has a bound
+            address.
 
       - alert: BgpMaxPrefixBlocking
         # Inbound sibling of BgpOutboundPrefixBlocking. Under

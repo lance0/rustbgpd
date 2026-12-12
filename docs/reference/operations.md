@@ -2617,6 +2617,7 @@ never removed.
 
 The exact `bgp_peer_admin_enabled{peer,interface}`,
 `bgp_max_prefix_latched{peer,interface}`,
+`bgp_session_crash_latched{peer,interface}`,
 `bgp_peer_session_established{peer,interface}`,
 `bgp_peer_session_state{peer,interface,state}`, and
 `bgp_peer_info{peer,interface,remote_asn,description,peer_group}` identity is

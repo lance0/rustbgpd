@@ -1923,6 +1923,16 @@ async fn a_session_crash_latch_moves_with_a_new_learned_address() {
     h.links_changed(snapshot(true, &[("swp1", 7, false)]));
     h.reconcile().await;
     assert!(!h.mgr.peers.contains_key(&old));
+    assert_eq!(
+        super::peer_identity_gauge(
+            &h.mgr.metrics,
+            "bgp_session_crash_latched",
+            &rustbgpd_telemetry::interface_peer_label("swp1"),
+            "swp1",
+        ),
+        Some(1.0),
+        "the latch gauge holds while the neighbor is unbound"
+    );
     // Unbound, the row still says why it is down.
     // Mutation-red: projecting only the held max-prefix latch drops it.
     let rows = h.mgr.list_peers().await;
