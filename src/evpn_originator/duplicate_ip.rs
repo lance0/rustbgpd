@@ -86,9 +86,15 @@ pub(super) fn observe_local(
     metrics: &BgpMetrics,
 ) {
     let (vni, mac) = match *obs {
-        LocalMacObservation::Learned { .. } => return,
+        LocalMacObservation::Learned { .. } | LocalMacObservation::IpRemoved { mac: None, .. } => {
+            return;
+        }
         LocalMacObservation::IpAdded { vni, mac, .. }
-        | LocalMacObservation::IpRemoved { vni, mac, .. }
+        | LocalMacObservation::IpRemoved {
+            vni,
+            mac: Some(mac),
+            ..
+        }
         | LocalMacObservation::Aged { vni, mac }
         | LocalMacObservation::ObservedOnVxlanPort { vni, mac } => (vni, mac),
     };

@@ -70,22 +70,16 @@
 //!    will program in a future slice (today there's no programmer for
 //!    these, but the guard keeps the contract consistent with the
 //!    `AF_BRIDGE` path).
-//! 2. Drop if `header.state` doesn't include a "valid" NUD bit
-//!    (`NUD_REACHABLE` / `NUD_STALE` / `NUD_PERMANENT` / `NUD_NOARP`).
-//!    Kernel emits transient probe states (`NUD_INCOMPLETE`,
-//!    `NUD_FAILED`) that don't represent a usable binding — those
-//!    would just produce origination thrash if we acted on them.
-//! 3. Resolve `header.ifindex` → VNI via `LinkCache::bridges` —
-//!    `AF_INET` / `AF_INET6` neighbours sit on the **bridge** itself,
-//!    not on a bridge port, so the `bridge_port_to_vni` map doesn't
-//!    apply.
-//! 4. Extract MAC (`NDA_LLADDR`) and IP (`NDA_DST`).
-//! 5. Emit `IpAdded { vni, mac, ip }` (or `IpRemoved` on
-//!    `RTM_DELNEIGH`). The notify loop remembers the MAC per
-//!    `(ifindex, ip)`; when an `RTM_NEWNEIGH` replaces that MAC in
-//!    place (an IP rebinding to a new MAC — the kernel sends no
-//!    `RTM_DELNEIGH` for the old binding), it emits `IpRemoved` for
-//!    the displaced MAC before the new `IpAdded`.
+//! 2. On `RTM_NEWNEIGH`: valid NUD bits (`REACHABLE`/`STALE`/`PERMANENT`/
+//!    `NOARP`) emit `IpAdded { vni, mac, ip }`; `NUD_FAILED` emits
+//!    `IpRemoved { vni, mac, ip }` (with `mac: None` when the kernel omits
+//!    `NDA_LLADDR`). Transient probe states (`INCOMPLETE`/`DELAY`/`PROBE`)
+//!    are dropped.
+//! 3. Resolve `header.ifindex` → VNI via `LinkCache::ip_neighbour_vni`.
+//! 4. On `RTM_DELNEIGH`, emit `IpRemoved { vni, mac: extract_mac(msg), ip }`
+//!    regardless of NUD state. The originator owns the `(VNI, IP) → MAC`
+//!    index, resolves `mac: None`, and displaces the previous owner on an
+//!    in-place `IpAdded` rebind.
 //!
 //! # Why classification is a pure function
 //!
@@ -389,60 +383,13 @@ pub(super) fn resolve_bridge_port_observation_vni(
     cache.bridge_port_to_vni.get(&ifindex).copied()
 }
 
-/// `AF_INET` / `AF_INET6` classifier — kernel learns an `(IP, MAC)`
-/// binding via ARP / ND on the bridge itself, surfaced for MAC+IP
-/// Type 2 origination (Gate 7b+2).
+/// `AF_INET` / `AF_INET6` classifier — kernel ARP / ND events on the bridge
+/// or validated VLAN upper, surfaced for MAC+IP Type 2 origination.
 fn classify_ip_neighbour(
     kind: NeighEventKind,
     msg: &NeighbourMessage,
     cache: &LinkCache,
 ) -> Option<LocalMacObservation> {
-    classify_ip_neighbour_with_cached_mac(kind, msg, cache, None)
-}
-
-/// Classify an `AF_INET` / `AF_INET6` neighbour delete using a MAC
-/// remembered from the matching add edge. Linux delete notifications
-/// for bridge neighbours can omit `NDA_LLADDR` (for example:
-/// `Deleted 192.0.2.10 dev br100 FAILED`), but the originator needs
-/// both `(MAC, IP)` to withdraw the precise Type 2 route.
-pub(crate) fn classify_ip_neighbour_delete_with_cached_mac(
-    msg: &NeighbourMessage,
-    cache: &LinkCache,
-    cached_mac: MacAddress,
-) -> Option<LocalMacObservation> {
-    classify_ip_neighbour_with_cached_mac(NeighEventKind::Del, msg, cache, Some(cached_mac))
-}
-
-/// Return the cache key for an advertisable IP-neighbour message.
-/// The notify loop uses this to remember the MAC from the add edge
-/// so a later delete edge can be classified even when the kernel omits
-/// `NDA_LLADDR`.
-pub(crate) fn ip_neighbour_cache_key(msg: &NeighbourMessage) -> Option<(u32, IpAddr)> {
-    if !matches!(
-        msg.header.family,
-        AddressFamily::Inet | AddressFamily::Inet6
-    ) {
-        return None;
-    }
-    let ip = extract_ip(msg)?;
-    if !is_advertisable_ip(ip) {
-        return None;
-    }
-    Some((msg.header.ifindex, ip))
-}
-
-fn classify_ip_neighbour_with_cached_mac(
-    kind: NeighEventKind,
-    msg: &NeighbourMessage,
-    cache: &LinkCache,
-    cached_mac: Option<MacAddress>,
-) -> Option<LocalMacObservation> {
-    // Resolve ifindex → VNI. Plain VLAN-unaware bridges still use the
-    // bridge ifindex. VLAN-aware bridges must not use bridge-ifindex
-    // fallback: AF_INET / AF_INET6 neighbour netlink does not carry a
-    // bridge VLAN. The only VLAN-aware path accepted here is a VLAN
-    // upper device (`br0.10`) that the link cache has already tied to
-    // exactly one configured `bridge_vlan` instance.
     let ifindex = msg.header.ifindex;
     let Some(vni_raw) = cache.ip_neighbour_vni(ifindex) else {
         debug!(
@@ -453,30 +400,29 @@ fn classify_ip_neighbour_with_cached_mac(
         return None;
     };
     let vni = EvpnInstanceId::new(vni_raw).ok()?;
-
-    // For RTM_NEWNEIGH, require a usable NUD state — a probe in
-    // NUD_INCOMPLETE / NUD_FAILED isn't a binding worth originating.
-    // RTM_DELNEIGH skips the check: a deletion is meaningful even if
-    // the entry was in a transient state.
-    if matches!(kind, NeighEventKind::New) && !is_ip_neighbour_valid(msg.header.state) {
-        return None;
+    let ip = extract_ip(msg).filter(|&ip| is_advertisable_ip(ip))?;
+    match kind {
+        NeighEventKind::New if is_ip_neighbour_valid(msg.header.state) => {
+            Some(LocalMacObservation::IpAdded {
+                vni,
+                mac: extract_mac(msg)?,
+                ip,
+            })
+        }
+        NeighEventKind::New if is_ip_neighbour_failed(msg.header.state) => {
+            Some(LocalMacObservation::IpRemoved {
+                vni,
+                mac: extract_mac(msg),
+                ip,
+            })
+        }
+        NeighEventKind::Del => Some(LocalMacObservation::IpRemoved {
+            vni,
+            mac: extract_mac(msg),
+            ip,
+        }),
+        NeighEventKind::New => None,
     }
-
-    let mac = extract_mac(msg).or(cached_mac)?;
-    let ip = extract_ip(msg)?;
-
-    // Drop addresses that aren't valid EVPN MAC+IP advertisement
-    // candidates (multicast, unspecified, link-local, loopback, etc.).
-    // Filter both add and remove edges — if the domain shouldn't see
-    // it as a candidate, the domain shouldn't see either edge.
-    if !is_advertisable_ip(ip) {
-        return None;
-    }
-
-    Some(match kind {
-        NeighEventKind::New => LocalMacObservation::IpAdded { vni, mac, ip },
-        NeighEventKind::Del => LocalMacObservation::IpRemoved { vni, mac, ip },
-    })
 }
 
 /// Whether `ip` is eligible to ride on an EVPN MAC+IP Type 2
@@ -536,6 +482,14 @@ fn is_ip_neighbour_valid(state: NeighbourState) -> bool {
             // revalidation produces origination thrash.
             (bits & NUD_VALID_MASK) != 0 && (bits & NUD_INVALID_MASK) == 0
         }
+        _ => false,
+    }
+}
+
+fn is_ip_neighbour_failed(state: NeighbourState) -> bool {
+    match state {
+        NeighbourState::Failed => true,
+        NeighbourState::Other(bits) => (bits & NUD_FAILED) != 0,
         _ => false,
     }
 }
@@ -1388,64 +1342,60 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn classify_inet_del_uses_cached_mac_when_kernel_omits_lladdr() {
-        // Linux can emit bridge-neighbour deletes as only
-        // `Deleted 192.0.2.10 dev br100 FAILED`, with no `NDA_LLADDR`.
-        // The notify loop supplies the MAC remembered from IpAdded so
-        // the originator can withdraw the exact `(MAC, IP)` Type 2.
+    fn classify_inet_del_and_failed_emit_ip_removed_without_lladdr() {
+        // Linux can emit both `RTM_NEWNEIGH` (`NUD_FAILED`) and `RTM_DELNEIGH`
+        // without `NDA_LLADDR`. Both emit `IpRemoved { mac: None }` so the
+        // originator resolves the MAC from its own index.
         let cache = cache_for(100, 11, 22);
         let v4: IpAddr = "192.0.2.10".parse().unwrap();
-        let msg = ip_neigh_msg(
-            AddressFamily::Inet,
-            99,
-            NeighbourState::Other(NUD_FAILED),
-            NeighbourFlags::empty(),
-            None,
-            Some(v4),
-        );
-        assert!(classify_neigh(NeighEventKind::Del, &msg, &cache).is_none());
-        assert_eq!(ip_neighbour_cache_key(&msg), Some((99, v4)));
-
-        let cached_mac = MacAddress::new([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
-        let obs = classify_ip_neighbour_delete_with_cached_mac(&msg, &cache, cached_mac)
-            .expect("cached delete should classify");
-        assert!(
-            matches!(
+        for (kind, state) in [
+            (NeighEventKind::Del, NeighbourState::Other(NUD_FAILED)),
+            (NeighEventKind::New, NeighbourState::Failed),
+            (NeighEventKind::New, NeighbourState::Other(NUD_FAILED)),
+        ] {
+            let msg = ip_neigh_msg(
+                AddressFamily::Inet,
+                99,
+                state,
+                NeighbourFlags::empty(),
+                None,
+                Some(v4),
+            );
+            let obs = classify_neigh(kind, &msg, &cache).expect("emit");
+            assert_eq!(
                 obs,
-                LocalMacObservation::IpRemoved { vni, mac, ip }
-                    if vni.as_u32() == 100 && mac == cached_mac && ip == v4
-            ),
-            "unexpected observation: {obs:?}"
-        );
+                LocalMacObservation::IpRemoved {
+                    vni: EvpnInstanceId::new(100).unwrap(),
+                    mac: None,
+                    ip: v4,
+                }
+            );
+        }
     }
 
     #[test]
-    fn classify_inet_del_on_vlan_upper_uses_cached_mac() {
+    fn classify_inet_del_and_failed_on_vlan_upper_emit_ip_removed_without_lladdr() {
         let cache = vlan_upper_cache();
         let v4: IpAddr = "192.0.2.10".parse().unwrap();
-        let msg = ip_neigh_msg(
-            AddressFamily::Inet,
-            44,
-            NeighbourState::Other(NUD_FAILED),
-            NeighbourFlags::empty(),
-            None,
-            Some(v4),
-        );
-        assert!(classify_neigh(NeighEventKind::Del, &msg, &cache).is_none());
-        assert_eq!(ip_neighbour_cache_key(&msg), Some((44, v4)));
-
-        let cached_mac = MacAddress::new([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
-        let obs = classify_ip_neighbour_delete_with_cached_mac(&msg, &cache, cached_mac)
-            .expect("cached delete should classify");
-
-        assert!(
-            matches!(
+        for kind in [NeighEventKind::Del, NeighEventKind::New] {
+            let msg = ip_neigh_msg(
+                AddressFamily::Inet,
+                44,
+                NeighbourState::Failed,
+                NeighbourFlags::empty(),
+                None,
+                Some(v4),
+            );
+            let obs = classify_neigh(kind, &msg, &cache).expect("emit");
+            assert_eq!(
                 obs,
-                LocalMacObservation::IpRemoved { vni, mac, ip }
-                    if vni.as_u32() == 100 && mac == cached_mac && ip == v4
-            ),
-            "unexpected observation: {obs:?}"
-        );
+                LocalMacObservation::IpRemoved {
+                    vni: EvpnInstanceId::new(100).unwrap(),
+                    mac: None,
+                    ip: v4,
+                }
+            );
+        }
     }
 
     #[test]

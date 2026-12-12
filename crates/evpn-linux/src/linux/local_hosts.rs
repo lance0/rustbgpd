@@ -496,7 +496,11 @@ fn order_changes(
     );
     out.extend(aged);
     for (vni, mac, ip) in ip_removed {
-        out.push(LocalMacObservation::IpRemoved { vni, mac, ip });
+        out.push(LocalMacObservation::IpRemoved {
+            vni,
+            mac: Some(mac),
+            ip,
+        });
     }
     for (vni, mac, ifindex) in new_macs {
         if let Some(ips) = new_ips.remove(&(vni, mac)) {
@@ -755,7 +759,7 @@ mod tests {
     fn ip_removed(last: u8, ip: IpAddr) -> LocalMacObservation {
         LocalMacObservation::IpRemoved {
             vni: vni(),
-            mac: mac(last),
+            mac: Some(mac(last)),
             ip,
         }
     }

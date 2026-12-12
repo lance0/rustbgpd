@@ -507,3 +507,354 @@ async fn poll_only_live_host_next_to_a_reply_waits_for_the_rib() {
     assert_eq!(r.h.advertised(), vec![key(1)]);
     r.h.originator.shutdown().await;
 }
+
+/// Case 1: a host whose MAC and IP were both in the kernel before startup is
+/// advertised directly as MAC+IP with a single RIB write (no MAC-only churn).
+#[tokio::test(start_paused = true)]
+async fn repro_prelearned_host_ip_is_missing_after_startup_comparison() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    let (query, _) = r.query().await;
+    assert!(query.held_ips.is_empty());
+    let (vni, host_mac, ip) = (vni(100), mac(0x51), ipa("192.0.2.10"));
+    query
+        .reply
+        .send(Ok(vec![
+            LocalMacObservation::IpAdded {
+                vni,
+                mac: host_mac,
+                ip,
+            },
+            learned(0x51, 22),
+        ]))
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![macip_key_with(100, 0x51, Some("192.0.2.10"))],
+        "pre-learned host IP should be advertised as MAC+IP after startup comparison"
+    );
+    assert_eq!(
+        r.h.rib.lock().unwrap().writes,
+        1,
+        "startup host with known IP must go straight to MAC+IP in one write"
+    );
+    r.h.originator.shutdown().await;
+}
+
+/// Case 2: when an IP removal event is lost while the MAC stays live on its
+/// bridge port, the comparison receives `held_ips` and downgrades the host
+/// back to MAC-only.
+#[tokio::test(start_paused = true)]
+async fn repro_lost_ip_removal_leaves_stale_mac_ip_advertised() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[(0x51, 22)]).await;
+    let (vni, host_mac, ip) = (vni(100), mac(0x51), ipa("192.0.2.10"));
+    r.live(LocalMacObservation::IpAdded {
+        vni,
+        mac: host_mac,
+        ip,
+    })
+    .await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![macip_key_with(100, 0x51, Some("192.0.2.10"))]
+    );
+
+    r.needed.notify_one();
+    let (query, _) = r.query().await;
+    assert_eq!(query.held[&vni].get(&host_mac), Some(&22));
+    assert!(
+        query
+            .held_ips
+            .get(&vni)
+            .and_then(|m| m.get(&host_mac))
+            .is_some_and(|ips| ips.contains(&ip)),
+        "comparison query must carry live_mac_ip"
+    );
+    query
+        .reply
+        .send(Ok(vec![LocalMacObservation::IpRemoved {
+            vni,
+            mac: Some(host_mac),
+            ip,
+        }]))
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![key(0x51)],
+        "lost IP removal should downgrade the host back to MAC-only after comparison"
+    );
+    r.h.originator.shutdown().await;
+}
+
+/// Case 3: a comparison removes a MAC (clearing `live_mac_ip`) and a later
+/// comparison finds the MAC and its still-live IP again; `held_ips` is empty
+/// after the age, and the host returns directly as MAC+IP.
+#[tokio::test(start_paused = true)]
+async fn repro_comparison_aged_then_relearned_mac_loses_its_ip() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[(0x51, 22)]).await;
+    let (vni, host_mac, ip) = (vni(100), mac(0x51), ipa("192.0.2.10"));
+    r.live(LocalMacObservation::IpAdded {
+        vni,
+        mac: host_mac,
+        ip,
+    })
+    .await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![macip_key_with(100, 0x51, Some("192.0.2.10"))]
+    );
+
+    // First comparison ages the MAC, wiping live_mac_ip and withdrawing MAC+IP.
+    r.needed.notify_one();
+    let (first, _) = r.query().await;
+    first.reply.send(Ok(vec![aged(0x51)])).unwrap();
+    settle().await;
+    assert_eq!(r.h.advertised(), Vec::new());
+
+    // Second comparison sees held_ips empty for 0x51 and restores MAC+IP directly.
+    r.needed.notify_one();
+    let (second, _) = r.query().await;
+    assert!(
+        second
+            .held_ips
+            .get(&vni)
+            .and_then(|m| m.get(&host_mac))
+            .is_none()
+    );
+    second
+        .reply
+        .send(Ok(vec![
+            LocalMacObservation::IpAdded {
+                vni,
+                mac: host_mac,
+                ip,
+            },
+            learned(0x51, 22),
+        ]))
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![macip_key_with(100, 0x51, Some("192.0.2.10"))],
+        "re-learned host should regain its still-live IP binding after comparison"
+    );
+    r.h.originator.shutdown().await;
+}
+
+/// An IP discovered only by startup comparison (never seen as a live event)
+/// must withdraw immediately when a live `FAILED`/`DELNEIGH` without a MAC
+/// (`mac: None`) arrives, without waiting for the next periodic comparison.
+#[tokio::test(start_paused = true)]
+async fn compared_ip_then_failed_without_mac_withdraws_at_once() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    let (vni, host_mac, ip) = (vni(100), mac(0x51), ipa("192.0.2.10"));
+    let (startup, _) = r.query().await;
+    startup
+        .reply
+        .send(Ok(vec![
+            LocalMacObservation::IpAdded {
+                vni,
+                mac: host_mac,
+                ip,
+            },
+            learned(0x51, 22),
+        ]))
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![macip_key_with(100, 0x51, Some("192.0.2.10"))]
+    );
+
+    // Live NUD_FAILED without NDA_LLADDR: resolved via originator's ip_owners.
+    r.live(LocalMacObservation::IpRemoved { vni, mac: None, ip })
+        .await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![key(0x51)],
+        "compared IP must downgrade to MAC-only immediately on mac: None removal"
+    );
+    // No comparison was triggered by the removal.
+    assert!(r.queries.try_recv().is_err());
+    r.h.originator.shutdown().await;
+}
+
+/// Unknown `FAILED` / `DELNEIGH` events without a MAC (such as an ARP scan)
+/// must be O(log N) no-ops with zero RIB writes and zero resync triggers.
+#[tokio::test(start_paused = true)]
+async fn unknown_failed_without_mac_does_not_write_or_resync() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[(0x51, 22)]).await;
+    let writes_before = r.h.rib.lock().unwrap().writes;
+    for host in 1..=100u8 {
+        r.live(LocalMacObservation::IpRemoved {
+            vni: vni(100),
+            mac: None,
+            ip: IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, host)),
+        })
+        .await;
+    }
+    assert_eq!(r.h.rib.lock().unwrap().writes, writes_before);
+    assert!(r.queries.try_recv().is_err());
+    r.h.originator.shutdown().await;
+}
+
+/// An in-place `IpAdded` for a new MAC displaces the previous owner directly
+/// in the originator (withdrawing the old MAC+IP, downgrading the old MAC to
+/// MAC-only, injecting the new MAC+IP, and recording a duplicate-IP move).
+#[tokio::test(start_paused = true)]
+async fn in_place_ip_added_rebind_displaces_previous_mac_and_records_move() {
+    let mut table = EvpnInstanceTable::new();
+    let mut inst = local_instance(100);
+    inst.duplicate_ip_detection.enabled = true;
+    table.insert(inst).unwrap();
+    let mut r = ManualReader::spawn(&Arc::new(table));
+    let (vni, old_mac, new_mac, ip) = (vni(100), mac(1), mac(2), ipa("192.0.2.10"));
+    let (startup, _) = r.query().await;
+    startup
+        .reply
+        .send(Ok(vec![
+            LocalMacObservation::IpAdded {
+                vni,
+                mac: old_mac,
+                ip,
+            },
+            learned(1, 22),
+            learned(2, 22),
+        ]))
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![macip_key_with(100, 1, Some("192.0.2.10")), key(2)]
+    );
+
+    // Single live IpAdded for new_mac (no separate IpRemoved from notify_loop).
+    r.live(LocalMacObservation::IpAdded {
+        vni,
+        mac: new_mac,
+        ip,
+    })
+    .await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![key(1), macip_key_with(100, 2, Some("192.0.2.10"))]
+    );
+    assert_duplicate_ip_metrics(&r.h.metrics, 1, 0);
+    r.h.originator.shutdown().await;
+}
+
+/// A live IP event during an open comparison overtakes the comparison's IP
+/// diff for that `(vni, ip)`, and a live `Aged` overtakes a stale comparison
+/// `IpAdded` for the dead MAC.
+#[tokio::test(start_paused = true)]
+async fn live_ip_and_aged_events_overtake_comparison_ip_diffs() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[(1, 22), (2, 22)]).await;
+    let (vni, ip1, ip2) = (vni(100), ipa("192.0.2.1"), ipa("192.0.2.2"));
+    r.live(LocalMacObservation::IpAdded {
+        vni,
+        mac: mac(1),
+        ip: ip1,
+    })
+    .await;
+
+    r.needed.notify_one();
+    let (query, _) = r.query().await;
+    // Live events arrive while the comparison is in flight:
+    // - mac(1) loses ip1 live, while comparison still thought ip1 was live/added.
+    // - mac(2) ages out live, while comparison still wants to add ip2 to mac(2).
+    r.live(LocalMacObservation::IpRemoved {
+        vni,
+        mac: None,
+        ip: ip1,
+    })
+    .await;
+    r.live(aged(2)).await;
+
+    query
+        .reply
+        .send(Ok(vec![
+            LocalMacObservation::IpAdded {
+                vni,
+                mac: mac(1),
+                ip: ip1,
+            },
+            LocalMacObservation::IpAdded {
+                vni,
+                mac: mac(2),
+                ip: ip2,
+            },
+        ]))
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        r.h.advertised(),
+        vec![key(1)],
+        "live IP removal and MAC age must beat stale comparison IP diffs"
+    );
+    r.h.originator.shutdown().await;
+}
+
+/// Scale test: 10,000 hosts with 2 IPs each delivered through startup
+/// comparison advertise 20,000 MAC+IP routes with exactly 20,000 RIB writes
+/// (zero MAC-only inject+withdraw churn across 256-item actor turns).
+#[tokio::test(start_paused = true)]
+async fn startup_ten_thousand_hosts_with_two_ips_emits_zero_mac_only_writes() {
+    const HOSTS: u32 = 10_000;
+    let mut r = ManualReader::spawn(&instance_table(100));
+    let (startup, _) = r.query().await;
+    let vni = vni(100);
+    let mut changes = Vec::with_capacity((HOSTS * 3) as usize);
+    for i in 0..HOSTS {
+        let b = i.to_be_bytes();
+        let host_mac = MacAddress::new([2, 0, b[0], b[1], b[2], b[3]]);
+        let ip4 = IpAddr::V4(std::net::Ipv4Addr::new(10, b[1], b[2], b[3]));
+        let ip6 = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001,
+            0x0db8,
+            0,
+            0,
+            0,
+            0,
+            u16::from_be_bytes([b[0], b[1]]),
+            u16::from_be_bytes([b[2], b[3]]),
+        ));
+        changes.push(LocalMacObservation::IpAdded {
+            vni,
+            mac: host_mac,
+            ip: ip4,
+        });
+        changes.push(LocalMacObservation::IpAdded {
+            vni,
+            mac: host_mac,
+            ip: ip6,
+        });
+        changes.push(LocalMacObservation::Learned {
+            vni,
+            mac: host_mac,
+            ifindex: 22,
+        });
+    }
+    let t0 = std::time::Instant::now();
+    startup.reply.send(Ok(changes)).unwrap();
+    settle().await;
+    let elapsed = t0.elapsed();
+    let (adv_len, writes) = {
+        let view = r.h.rib.lock().unwrap();
+        (view.advertised.len(), view.writes)
+    };
+    assert_eq!(adv_len, (HOSTS * 2) as usize);
+    assert_eq!(
+        writes,
+        (HOSTS * 2) as usize,
+        "expected exactly 1 RIB write per (MAC, IP) with zero MAC-only churn"
+    );
+    eprintln!(
+        "10k hosts x 2 IPs originator: elapsed={elapsed:?}, advertised={adv_len}, rib_writes={writes}"
+    );
+    r.h.originator.shutdown().await;
+}

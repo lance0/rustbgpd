@@ -3270,7 +3270,7 @@ async fn last_ip_removed_downgrades_to_mac_only() {
     handle_observation(
         &LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa("192.0.2.10"),
         },
         &mut state,
@@ -3343,7 +3343,7 @@ async fn non_last_ip_removed_keeps_mac_in_mac_ip_regime() {
     handle_observation(
         &LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa("192.0.2.10"),
         },
         &mut state,
@@ -3518,7 +3518,7 @@ async fn non_last_ip_removed_keeps_originated_count_stable() {
     handle_observation(
         &LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa("192.0.2.10"),
         },
         &mut state,
@@ -3541,7 +3541,7 @@ async fn non_last_ip_removed_keeps_originated_count_stable() {
     handle_observation(
         &LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa("2001:db8::1"),
         },
         &mut state,
@@ -5128,11 +5128,17 @@ async fn pending_ip_bindings_mac_entry_cap_bounds_the_map() {
             u8::try_from(i >> 8).unwrap(),
             u8::try_from(i & 0xFF).unwrap(),
         ]);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            0,
+            u8::try_from(i >> 8).unwrap(),
+            u8::try_from(i & 0xFF).unwrap(),
+        ));
         observe_test(
             LocalMacObservation::IpAdded {
                 vni: vni(100),
                 mac,
-                ip: ipa("10.0.2.1"),
+                ip,
             },
             &mut state,
             &instances,
@@ -5203,7 +5209,7 @@ async fn ip_rebound_to_new_mac_withdraws_old_route_and_injects_new() {
     for obs in [
         LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip,
         },
         LocalMacObservation::IpAdded {
@@ -6224,7 +6230,7 @@ async fn ip_owner_sequence_failed_snapshot_withdraws_and_cancels_superseded_acti
         },
         LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa("192.0.2.10"),
         },
         LocalMacObservation::ObservedOnVxlanPort {
@@ -6381,7 +6387,7 @@ async fn ip_owner_sequence_actor_withdraws_before_failed_snapshot_recovers() {
     local_tx
         .send(LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa("192.0.2.10"),
         })
         .await
@@ -6687,7 +6693,7 @@ async fn ip_owner_sequence_uses_effective_maximum_and_recomputes_withdrawals() {
     assert!(h.state.remote_ip_owners.is_empty());
     h.observe(LocalMacObservation::IpRemoved {
         vni: vni(100),
-        mac: mac(0xDD),
+        mac: Some(mac(0xDD)),
         ip: ipa("192.0.2.10"),
     })
     .await;
@@ -6745,7 +6751,7 @@ async fn ip_owner_sequence_retains_higher_local_and_exact_peer_floors() {
     for ip in ["192.0.2.10", "2001:db8::10"] {
         h.observe(LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(0xAA),
+            mac: Some(mac(0xAA)),
             ip: ipa(ip),
         })
         .await;
@@ -7961,7 +7967,7 @@ fn ip_observation(mac_byte: u8, ip: &str, added: bool) -> LocalMacObservation {
     } else {
         LocalMacObservation::IpRemoved {
             vni: vni(100),
-            mac: mac(mac_byte),
+            mac: Some(mac(mac_byte)),
             ip: ipa(ip),
         }
     }
@@ -8177,8 +8183,7 @@ async fn duplicate_ip_expiry_redefine_and_delete_drop_old_history() {
     super::duplicate_ip::reset_vni(&mut h.state, h.instances.get(vni(100)).unwrap());
     h.observe(ip_observation(0xAA, "192.0.2.10", true)).await;
     assert_duplicate_ip_metrics(&h.metrics, 1, 0);
-    h.observe(ip_observation(0xAA, "192.0.2.10", false)).await;
-    h.observe(ip_observation(0xAA, "192.0.2.10", true)).await;
+    h.observe(ip_observation(0xBB, "192.0.2.10", true)).await;
     assert_duplicate_ip_metrics(&h.metrics, 2, 0); // reset discarded the previous M/N window
     remove_vni_state(&mut h.state, vni(100), &h.metrics);
     h.observe(ip_observation(0xCC, "192.0.2.10", true)).await;

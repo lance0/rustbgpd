@@ -290,22 +290,13 @@ async fn expect_ip_added(
 async fn expect_ip_rebound(
     rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
     want_vni: u32,
-    old_mac: MacAddress,
+    _old_mac: MacAddress,
     new_mac: MacAddress,
     want_ip: IpAddr,
 ) {
-    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timed out waiting for IpRemoved of the displaced MAC")
-        .expect("local MAC channel closed");
-    assert!(
-        matches!(
-            first,
-            LocalMacObservation::IpRemoved { vni, mac, ip }
-                if vni.as_u32() == want_vni && mac == old_mac && ip == want_ip
-        ),
-        "expected IpRemoved for the displaced MAC first, got: {first:?}"
-    );
+    // Displacement of the prior MAC now lives in the originator's IP owner
+    // index, so the dataplane forwards the kernel's in-place replacement as
+    // a single `IpAdded` for the new MAC.
     expect_ip_added(rx, want_vni, new_mac, want_ip).await;
 }
 
@@ -2037,6 +2028,14 @@ impl HeldHosts {
                 }
             }
             LocalMacObservation::IpAdded { vni, mac, ip } => {
+                if let Some(vni_ips) = self.1.get_mut(&vni) {
+                    vni_ips.retain(|&m, ips| {
+                        if m != mac {
+                            ips.remove(&ip);
+                        }
+                        !ips.is_empty()
+                    });
+                }
                 self.1
                     .entry(vni)
                     .or_default()
@@ -2045,12 +2044,19 @@ impl HeldHosts {
                     .insert(ip);
             }
             LocalMacObservation::IpRemoved { vni, mac, ip } => {
-                if let Some(vni_ips) = self.1.get_mut(&vni)
-                    && let Some(set) = vni_ips.get_mut(&mac)
-                {
-                    set.remove(&ip);
-                    if set.is_empty() {
-                        vni_ips.remove(&mac);
+                if let Some(vni_ips) = self.1.get_mut(&vni) {
+                    if let Some(mac) = mac {
+                        if let Some(set) = vni_ips.get_mut(&mac) {
+                            set.remove(&ip);
+                            if set.is_empty() {
+                                vni_ips.remove(&mac);
+                            }
+                        }
+                    } else {
+                        vni_ips.retain(|_, set| {
+                            set.remove(&ip);
+                            !set.is_empty()
+                        });
                     }
                 }
             }
@@ -2489,7 +2495,6 @@ async fn linux_dataplane_recovers_hosts_after_burst_overflow_inner() {
     .await
     .expect("LinuxDataplane::connect_with_observation_drop_hook");
     let mut rx = dp.take_local_mac_rx().expect("local_mac_rx");
-
     let reader = dp.take_local_host_reader().expect("local host reader");
 
     let mut table = EvpnInstanceTable::new();
@@ -2761,6 +2766,7 @@ async fn linux_dataplane_finds_prelearned_host_ips_before_startup_inner() {
     let mut dp = LinuxDataplane::connect()
         .await
         .expect("LinuxDataplane::connect");
+    let mut rx = dp.take_local_mac_rx().expect("local mac rx");
     let reader = dp.take_local_host_reader().expect("local host reader");
 
     let mut table = EvpnInstanceTable::new();
@@ -2849,12 +2855,12 @@ async fn linux_dataplane_finds_prelearned_host_ips_before_startup_inner() {
         vec![
             LocalMacObservation::IpRemoved {
                 vni: vni100,
-                mac: mac0,
+                mac: Some(mac0),
                 ip: "192.0.2.10".parse().unwrap(),
             },
             LocalMacObservation::IpRemoved {
                 vni: vni200,
-                mac: mac1,
+                mac: Some(mac1),
                 ip: "198.51.100.10".parse().unwrap(),
             },
         ]
@@ -2886,7 +2892,7 @@ async fn linux_dataplane_finds_prelearned_host_ips_before_startup_inner() {
         .position(|o| {
             *o == LocalMacObservation::IpRemoved {
                 vni: vni100,
-                mac: mac0,
+                mac: Some(mac0),
                 ip: "2001:db8::10".parse().unwrap(),
             }
         })
@@ -2904,5 +2910,48 @@ async fn linux_dataplane_finds_prelearned_host_ips_before_startup_inner() {
     assert!(
         rm_pos < add_pos,
         "IpRemoved must precede IpAdded on moved IP: {moved:?}"
+    );
+
+    // Real-kernel NUD_FAILED without NDA_LLADDR on a compared IP: drain prior
+    // live events, flip 2001:db8::10 to `nud failed` (no lladdr), and verify
+    // `notify_loop` immediately emits `IpRemoved { mac: None }`.
+    while rx.try_recv().is_ok() {}
+    run(
+        "ip",
+        &[
+            "-6",
+            "neigh",
+            "replace",
+            "2001:db8::10",
+            "nud",
+            "failed",
+            "dev",
+            "br100",
+        ],
+    );
+    let failed_obs = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let obs = rx.recv().await.expect("local mac rx closed");
+            if matches!(
+                obs,
+                LocalMacObservation::IpRemoved {
+                    vni,
+                    mac: None,
+                    ip,
+                } if vni == vni100 && ip == "2001:db8::10".parse::<IpAddr>().unwrap()
+            ) {
+                return obs;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for IpRemoved { mac: None } on NUD_FAILED");
+    assert_eq!(
+        failed_obs,
+        LocalMacObservation::IpRemoved {
+            vni: vni100,
+            mac: None,
+            ip: "2001:db8::10".parse().unwrap(),
+        }
     );
 }

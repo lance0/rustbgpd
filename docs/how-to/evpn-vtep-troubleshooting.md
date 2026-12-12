@@ -95,11 +95,13 @@ Expected signals:
    raises it even when no MAC event was lost.
 
    After a full channel or an overrun the daemon compares its local hosts
-   with the kernel, so missing or stale MAC routes correct themselves. IP
-   bindings are not compared: a MAC+IP route can stay stale or missing until
-   the next neighbor event for that IP. A repeated
-   `local host read failed` warning means the comparison cannot complete.
-   `local host read ran out of time` needs no action: the next read continues.
+   and IP bindings with the kernel, so missing or stale MAC and MAC+IP routes
+   correct themselves. A repeated `local host read failed` warning means the
+   comparison cannot complete. `local host read ran out of time` and
+   `local host IP read ran out of time` need no action: the next read
+   continues. On kernels before 5.0 without single-entry `RTM_GETNEIGH`, the
+   reader logs a warning once and keeps unseen held IP bindings rather than
+   withdrawing them.
 
 4. Check RIB handoff failures:
 
