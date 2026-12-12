@@ -55,6 +55,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteType,
 };
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
 use tokio::time::Instant;
@@ -64,7 +65,7 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
-use super::request::FdbRequest;
+use super::request::{FdbRequest, ROUTE_LOOKUP_TIMEOUT};
 use crate::dataplane::RoutePresence;
 use crate::error::DataplaneError;
 
@@ -245,13 +246,19 @@ pub(crate) async fn dump_routes(
 /// The request names the VRF device and asks for the matching table entry.
 /// A more specific route can hide the prefix at its first address, so that
 /// answer is followed by one lookup of the last address.
+///
+/// All requests of one call share one deadline. `unreachable_means_gone`
+/// keeps the answer of [`l3mdev_rule_comes_first`] for IPv4 and IPv6; the
+/// caller clears it before each read.
 pub(super) async fn lookup_route(
     request: &mut FdbRequest,
+    unreachable_means_gone: &mut [Option<bool>; 2],
     vrf_ifindex: u32,
     l3vxlan_ifindex: u32,
     table_id: u32,
     prefix: EvpnIpPrefixValue,
 ) -> RoutePresence {
+    let deadline = Instant::now() + ROUTE_LOOKUP_TIMEOUT;
     let (first, last, len) = address_range(prefix);
     for address in [first, last] {
         let Ok(message) = RouteMessageBuilder::<IpAddr>::new()
@@ -265,9 +272,20 @@ pub(super) async fn lookup_route(
             // Without it, IPv4 replies always name the main table.
             message.header.flags |= RouteFlags::LookupTable;
         }
-        let route = match request.lookup_route(message).await {
+        let route = match request.lookup_route(message, deadline).await {
             Ok(Some(route)) => route,
-            Ok(None) => return RoutePresence::Gone,
+            Ok(None) => {
+                let known = &mut unreachable_means_gone[usize::from(address.is_ipv6())];
+                if known.is_none() {
+                    *known =
+                        Some(l3mdev_rule_comes_first(request, address.is_ipv6(), deadline).await);
+                }
+                return if *known == Some(true) {
+                    RoutePresence::Gone
+                } else {
+                    RoutePresence::Unproven
+                };
+            }
             Err(_) => return RoutePresence::Unproven,
         };
         if extract_table_id(&route) != table_id {
@@ -286,6 +304,42 @@ pub(super) async fn lookup_route(
         }
     }
     RoutePresence::Unproven
+}
+
+/// Whether `ENETUNREACH` proves that the VRF's own table has no route.
+///
+/// An `unreachable` policy rule gives the same answer. If it comes before
+/// the rule that selects the VRF's table, the kernel never read that table.
+/// The kernel returns the rules in the order in which it applies them.
+async fn l3mdev_rule_comes_first(request: &mut FdbRequest, ipv6: bool, deadline: Instant) -> bool {
+    let mut message = RuleMessage::default();
+    message.header.family = if ipv6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    };
+    let mut first = None;
+    let read = request
+        .dump(
+            "policy rules",
+            RouteNetlinkMessage::GetRule(message).into(),
+            |row| matches!(row, RouteNetlinkMessage::NewRule(_)),
+            deadline,
+            &mut first,
+            |row, first| {
+                let RouteNetlinkMessage::NewRule(rule) = row else {
+                    return;
+                };
+                let l3mdev = rule.attributes.contains(&RuleAttribute::L3MDev(true));
+                match rule.header.action {
+                    RuleAction::Unreachable => first.get_or_insert(false),
+                    RuleAction::ToTable if l3mdev => first.get_or_insert(true),
+                    _ => return,
+                };
+            },
+        )
+        .await;
+    read.is_ok() && first == Some(true)
 }
 
 /// First address, last address and length of `prefix`.

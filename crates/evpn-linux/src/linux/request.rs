@@ -34,8 +34,8 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one exact `RTM_GETNEIGH` key lookup.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Deadline for one `RTM_GETROUTE` lookup. A pass may need many of them.
-const ROUTE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Deadline for all requests about one route that a full read left out.
+pub(super) const ROUTE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Debug-build instrumentation: what one FDB request socket asked the
 /// kernel, counted at the netlink request boundary.
@@ -244,7 +244,7 @@ impl FdbRequest {
             label,
             request,
             libc::ENOENT,
-            LOOKUP_TIMEOUT,
+            Instant::now() + LOOKUP_TIMEOUT,
             |row| match row {
                 RouteNetlinkMessage::NewNeighbour(row) => Some(row),
                 _ => None,
@@ -263,13 +263,14 @@ impl FdbRequest {
     pub(super) async fn lookup_route(
         &mut self,
         message: RouteMessage,
+        deadline: Instant,
     ) -> Result<Option<RouteMessage>, DataplaneError> {
         let request = RouteNetlinkMessage::GetRoute(message);
         self.lookup(
             "route",
             request,
             libc::ENETUNREACH,
-            ROUTE_LOOKUP_TIMEOUT,
+            deadline,
             |row| match row {
                 RouteNetlinkMessage::NewRoute(row) => Some(row),
                 _ => None,
@@ -294,7 +295,7 @@ impl FdbRequest {
         label: &str,
         request: RouteNetlinkMessage,
         absent: i32,
-        timeout: Duration,
+        deadline: Instant,
         row: impl Fn(RouteNetlinkMessage) -> Option<T>,
     ) -> Result<Option<T>, DataplaneError> {
         let mut handle = self.current()?;
@@ -307,7 +308,7 @@ impl FdbRequest {
                 "kernel {label} lookup request could not be sent: {error}"
             )))
         })?;
-        let answer = timeout_at(Instant::now() + timeout, async {
+        let answer = timeout_at(deadline, async {
             use futures::StreamExt;
 
             while let Some(response) = responses.next().await {
@@ -359,7 +360,7 @@ impl FdbRequest {
         } else {
             self.retire().await;
             Err(DataplaneError::Other(format!(
-                "kernel {label} lookup exceeded {timeout:?}; no mutation was sent"
+                "kernel {label} lookup exceeded its deadline; no mutation was sent"
             )))
         }
     }

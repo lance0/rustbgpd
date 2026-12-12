@@ -798,9 +798,10 @@ enum InventoryRead {
 /// A route is withdrawn when this many complete reads in a row leave it
 /// out, even if no lookup confirms that it is gone.
 const MAX_MISSED_READS: u8 = 3;
-/// Route lookups one pass may send.
+/// Missing routes one pass may ask the kernel about.
 const MAX_ROUTE_LOOKUPS: usize = 10_000;
-/// No route lookup starts after this much time in one pass.
+/// A pass asks about no further route after this much time. The last one
+/// asked about can take another second.
 const ROUTE_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 
 /// Why a retired tagged nexthop ID is still waiting in `pending_deletes`.

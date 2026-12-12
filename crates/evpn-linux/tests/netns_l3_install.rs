@@ -2266,6 +2266,7 @@ async fn route_dump_skip_decision() {
         .parse()
         .unwrap();
     let l3vxlan_ifindex = read_l3vxlan_ifindex();
+    let ip_vrfs = actor_ip_vrfs(MacAddress::new([0x02, 0, 0, 0, 0, 0xdd]));
     let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
 
     let v6 = rustbgpd_evpn::Ipv6Prefix::new("2001:db8:10::".parse().unwrap(), 64);
@@ -2293,6 +2294,8 @@ async fn route_dump_skip_decision() {
             ip(&format!("{family} route {action} table {TABLE_ID} {spec}"));
         };
         let mut expect = async |want: RoutePresence, case: &str| {
+            // As in the actor, a read comes before each lookup.
+            dp.dump_ip_vrf_routes(&ip_vrfs).await.unwrap();
             let got = dp
                 .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, TABLE_ID, prefix)
                 .await;
@@ -2365,6 +2368,22 @@ async fn route_dump_skip_decision() {
         expect(Unproven, "policy rule, route deleted").await;
         ip(&format!("{family} rule del priority 100"));
         expect(Gone, "policy rule removed").await;
+
+        // An `unreachable` rule gives the same error as a table without a
+        // match. It counts only after the rule that selects the VRF's table.
+        table("add", &format!("{route} dev d0"));
+        for action in ["unreachable", "prohibit", "blackhole"] {
+            ip(&format!(
+                "{family} rule add priority 100 to {route} {action}"
+            ));
+            expect(Unproven, &format!("{action} rule, route exists")).await;
+            ip(&format!("{family} rule del priority 100"));
+        }
+        expect(Present, "policy rules removed").await;
+        table("del", route);
+        ip(&format!("{family} rule add priority 2000 unreachable"));
+        expect(Gone, "unreachable rule after the VRF's table").await;
+        ip(&format!("{family} rule del priority 2000"));
         ip("link add up0 type dummy");
         ip("link set up0 up");
         ip(&format!("{family} route add {default} dev up0"));

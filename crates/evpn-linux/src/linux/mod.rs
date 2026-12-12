@@ -93,6 +93,9 @@ const IP_NEIGHBOUR_MAC_CACHE_LIMIT: usize = 16_384;
 pub struct LinuxDataplane {
     handle: Handle,
     fdb_request: request::FdbRequest,
+    /// Per address family: whether `ENETUNREACH` proves that a VRF has no
+    /// route. Read from the policy rules at most once for each route read.
+    unreachable_means_gone: [Option<bool>; 2],
     /// Last full link inventory from a successful dump. `probe` reads
     /// this to resolve bridge names to ifindex without hammering
     /// netlink. Wrapped in `Mutex` because the trait methods take
@@ -323,6 +326,7 @@ impl LinuxDataplane {
         Ok(Self {
             handle,
             fdb_request,
+            unreachable_means_gone: [None; 2],
             link_cache,
             local_mac_rx: Some(local_mac_rx),
             kernel_event_rx,
@@ -642,6 +646,7 @@ impl Dataplane for LinuxDataplane {
         if ip_vrfs.is_empty() {
             return Ok(IpVrfRouteDump::default());
         }
+        self.unreachable_means_gone = [None; 2];
         // One read budget for the link inventory and both route families.
         let deadline = Instant::now() + request::DUMP_TIMEOUT;
         let observations =
@@ -662,6 +667,7 @@ impl Dataplane for LinuxDataplane {
     ) -> RoutePresence {
         routes::lookup_route(
             &mut self.fdb_request,
+            &mut self.unreachable_means_gone,
             vrf_ifindex,
             l3vxlan_ifindex,
             table_id,
