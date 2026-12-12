@@ -5878,12 +5878,11 @@ mod tests {
     #[test]
     fn peer_info_to_proto_carries_last_error_time() {
         let mut info = peer_info("10.0.0.1".parse().unwrap());
-        info.last_error = "hold timer expired".to_string();
+        info.last_error = "received NOTIFICATION 6/4 (Administrative Reset)".to_string();
         info.last_error_unix_ms = 1_700_000_000_123;
-        assert_eq!(
-            peer_info_to_proto(&info).last_error_unix_ms,
-            1_700_000_000_123
-        );
+        let state = peer_info_to_proto(&info);
+        assert_eq!(state.last_error, info.last_error);
+        assert_eq!(state.last_error_unix_ms, 1_700_000_000_123);
     }
 
     /// Load-bearing provenance proof: removing the converter projection makes

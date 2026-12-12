@@ -8391,3 +8391,5 @@ async fn aged_observation_for_unheld_mac_is_harmless_noop() {
     );
     assert_eq!(h.counts.count(vni(100)), 0);
 }
+
+mod resync;

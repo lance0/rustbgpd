@@ -34,9 +34,9 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Deadline for one multipart dump or preflight read.
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one exact `RTM_GETNEIGH` key lookup.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Deadline for all requests about one route that a full read left out.
-pub(super) const ROUTE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for all requests about one L3 row that a full read left out.
+pub(super) const SKIPPED_L3_ROW_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Debug-build instrumentation: what one FDB request socket asked the
 /// kernel, counted at the netlink request boundary.
@@ -239,18 +239,13 @@ impl FdbRequest {
         &mut self,
         label: &str,
         message: NeighbourMessage,
+        deadline: Instant,
     ) -> Result<Option<NeighbourMessage>, DataplaneError> {
         let request = RouteNetlinkMessage::GetNeighbour(message);
-        self.lookup(
-            label,
-            request,
-            libc::ENOENT,
-            Instant::now() + LOOKUP_TIMEOUT,
-            |row| match row {
-                RouteNetlinkMessage::NewNeighbour(row) => Some(row),
-                _ => None,
-            },
-        )
+        self.lookup(label, request, libc::ENOENT, deadline, |row| match row {
+            RouteNetlinkMessage::NewNeighbour(row) => Some(row),
+            _ => None,
+        })
         .await
     }
 
@@ -363,6 +358,27 @@ impl FdbRequest {
             Err(DataplaneError::Other(format!(
                 "kernel {label} lookup exceeded its deadline; no mutation was sent"
             )))
+        }
+    }
+
+    /// Read the ifindex the kernel gives `name` now, or `None` when no
+    /// such link exists.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Other`] when the kernel gave no answer.
+    pub(super) async fn link_ifindex(&mut self, name: &str) -> Result<Option<u32>, DataplaneError> {
+        use futures::TryStreamExt;
+
+        let handle = self.current()?;
+        let mut links = handle.link().get().match_name(name).execute();
+        match timeout_at(Instant::now() + LOOKUP_TIMEOUT, links.try_next()).await {
+            Ok(Ok(Some(link))) => Ok(Some(link.header.index)),
+            Ok(Err(rtnetlink::Error::NetlinkError(e))) if e.raw_code() == -libc::ENODEV => Ok(None),
+            Ok(Err(e)) => Err(DataplaneError::Other(format!("link {name} read: {e}"))),
+            Ok(Ok(None)) | Err(_) => {
+                self.retire().await;
+                Err(DataplaneError::Other(format!("link {name} read: no reply")))
+            }
         }
     }
 
@@ -558,7 +574,11 @@ mod tests {
         let mut request = FdbRequest::from_handle(handle);
         let result = tokio::time::timeout(
             LOOKUP_TIMEOUT * 2,
-            request.lookup_neighbour("test", NeighbourMessage::default()),
+            request.lookup_neighbour(
+                "test",
+                NeighbourMessage::default(),
+                Instant::now() + LOOKUP_TIMEOUT,
+            ),
         )
         .await
         .expect("lookup exceeded its deadline");

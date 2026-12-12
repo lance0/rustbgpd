@@ -57,13 +57,16 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    PriorTableRoute,
+    L3RowKey, PriorTableRoute,
 };
 
 use super::ip_vrf;
-use super::request::{DUMP_TIMEOUT, FdbRequest, neighbour_dump};
+use super::request::{
+    DUMP_TIMEOUT, FdbRequest, LOOKUP_TIMEOUT, SKIPPED_L3_ROW_TIMEOUT, neighbour_dump,
+};
 use super::routes::{
-    IpVrfRoutingResolution, extract_output_ifindex, extract_prefix, extract_table_id,
+    IpVrfRoutingResolution, RouteAnswer, extract_output_ifindex, extract_prefix, extract_table_id,
+    find_route,
 };
 
 /// `NUD_PERMANENT` — non-aging neighbor entry. Mirrors the private
@@ -137,8 +140,26 @@ pub(crate) fn classify_adoption_route(
 }
 
 /// ADR-0079 route marker: `RTPROT_BGP` and `RTNH_F_ONLINK` together.
+///
+/// For an IPv6 multipath route the kernel sets `onlink` only on the paths.
+/// For IPv4 it sets the flag of our routes on the route as well; a route with
+/// flags on the paths alone is another program's.
+/// A route via a nexthop object is never ours: our routes name their
+/// gateways. The kernel deletes such an IPv6 route whatever gateway the
+/// request names.
 fn has_route_marker(msg: &RouteMessage) -> bool {
-    msg.header.protocol == RouteProtocol::Bgp && msg.header.flags.contains(RouteFlags::Onlink)
+    msg.header.protocol == RouteProtocol::Bgp
+        && (msg.header.flags.contains(RouteFlags::Onlink)
+            || msg.header.address_family == AddressFamily::Inet6
+                && msg.attributes.iter().any(|attribute| {
+                    matches!(attribute, RouteAttribute::MultiPath(paths) if paths
+                        .iter()
+                        .all(|path| path.flags.contains(RouteNextHopFlags::Onlink)))
+                }))
+        && !msg
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, RouteAttribute::NhId(_)))
 }
 
 fn extract_route_targets(msg: &RouteMessage) -> Option<(Vec<IpAddr>, u32)> {
@@ -410,14 +431,11 @@ pub(crate) async fn lookup_l3_vxlan_fdb(
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
 ) -> Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError> {
-    let mut msg = NeighbourMessage::default();
-    msg.header.family = AddressFamily::Bridge;
-    msg.header.ifindex = l3vxlan_ifindex;
-    msg.header.flags = NeighbourFlags::Own;
-    msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
-        router_mac.octets().to_vec(),
-    ));
-    let Some(row) = request.lookup_neighbour("L3VXLAN FDB", msg).await? else {
+    let msg = l3_vxlan_fdb_lookup(l3vxlan_ifindex, router_mac);
+    let Some(row) = request
+        .lookup_neighbour("L3VXLAN FDB", msg, Instant::now() + LOOKUP_TIMEOUT)
+        .await?
+    else {
         return Ok(crate::dataplane::L3VxlanFdbLookup::Absent);
     };
     let managed = HashMap::from([(l3vxlan_ifindex, vrf_id)]);
@@ -426,6 +444,78 @@ pub(crate) async fn lookup_l3_vxlan_fdb(
     } else {
         Ok(crate::dataplane::L3VxlanFdbLookup::Foreign)
     }
+}
+
+/// Ask the kernel for one row that a full read left out. A row it finds is
+/// added to `live` as the read would have added it.
+///
+/// `Ok(false)`: the kernel's answer settles nothing. Another route hides
+/// this one, or no VRF device reaches its table.
+pub(crate) async fn lookup_l3_row(
+    request: &mut FdbRequest,
+    unreachable_means_gone: &mut [Option<bool>; 2],
+    vrf_id: IpVrfId,
+    row: L3RowKey,
+    live: &mut L3AdoptionDump,
+) -> Result<bool, DataplaneError> {
+    let mut msg = NeighbourMessage::default();
+    match row {
+        L3RowKey::Route((table_id, prefix)) => {
+            let Some(&vrf_ifindex) = live.vrf_ifindexes.get(&table_id) else {
+                return Ok(false);
+            };
+            let answer = find_route(
+                request,
+                unreachable_means_gone,
+                vrf_ifindex,
+                table_id,
+                prefix,
+            )
+            .await?;
+            return Ok(match answer {
+                // Ours can stand behind another program's route with a
+                // better metric.
+                RouteAnswer::Route(route) if !has_route_marker(&route) => {
+                    live.foreign_in_lookup.insert(row);
+                    false
+                }
+                RouteAnswer::Route(route) => {
+                    ingest_route(&route, &HashMap::from([(table_id, vrf_id)]), live);
+                    true
+                }
+                RouteAnswer::Gone => true,
+                RouteAnswer::Unproven => false,
+            });
+        }
+        L3RowKey::Neighbor((ifindex, next_hop)) => {
+            msg.header.ifindex = ifindex;
+            let (family, address) = match next_hop {
+                IpAddr::V4(v4) => (AddressFamily::Inet, NeighbourAddress::Inet(v4)),
+                IpAddr::V6(v6) => (AddressFamily::Inet6, NeighbourAddress::Inet6(v6)),
+            };
+            msg.header.family = family;
+            msg.attributes
+                .push(NeighbourAttribute::Destination(address));
+        }
+        L3RowKey::Fdb((ifindex, router_mac)) => msg = l3_vxlan_fdb_lookup(ifindex, router_mac),
+    }
+    let (family, ifindex) = (msg.header.family, msg.header.ifindex);
+    let deadline = Instant::now() + SKIPPED_L3_ROW_TIMEOUT;
+    if let Some(found) = request.lookup_neighbour("L3 row", msg, deadline).await? {
+        ingest_neighbor(&found, family, &HashMap::from([(ifindex, vrf_id)]), live);
+    }
+    Ok(true)
+}
+
+fn l3_vxlan_fdb_lookup(l3vxlan_ifindex: u32, router_mac: MacAddress) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = AddressFamily::Bridge;
+    msg.header.ifindex = l3vxlan_ifindex;
+    msg.header.flags = NeighbourFlags::Own;
+    msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
+        router_mac.octets().to_vec(),
+    ));
+    msg
 }
 
 /// Walk all three kernel surfaces and collect marker-matching rows.
@@ -486,6 +576,9 @@ pub(crate) async fn dump_l3_adoption_candidates(
         let scope = observations.snapshot_for(&vrf.vrf_device, &vrf.l3vxlan_device);
         if let Some(identity) = crate::l3_adoption::cleanup_scope(vrf, &scope) {
             out.verified_scopes.insert(vrf.id, identity);
+            if let Some(device) = scope.vrf {
+                out.vrf_ifindexes.insert(device.table_id, device.ifindex);
+            }
         }
     }
     // Same-VRF table migration: a prior table is read only when no
@@ -693,6 +786,22 @@ mod tests {
     use rustbgpd_evpn::Ipv4Prefix;
     use std::net::Ipv4Addr;
 
+    #[tokio::test(start_paused = true)]
+    async fn one_silent_row_lookup_takes_a_second() {
+        let neighbor = L3RowKey::Neighbor((42, Ipv4Addr::new(10, 0, 0, 2).into()));
+        let router_mac = L3RowKey::Fdb((42, MacAddress::new([2, 0, 0, 0, 0, 1])));
+        for row in [neighbor, router_mac] {
+            let mut request = super::super::scripted_socket::request(|_| vec![]);
+            let started = Instant::now();
+            let mut live = L3AdoptionDump::default();
+            lookup_l3_row(&mut request, &mut [None; 2], vrf_id(1), row, &mut live)
+                .await
+                .unwrap_err();
+            let took = started.elapsed();
+            assert!(took < std::time::Duration::from_millis(1_100), "{took:?}");
+        }
+    }
+
     fn vrf_id(n: u32) -> IpVrfId {
         IpVrfId::new(n).unwrap()
     }
@@ -895,6 +1004,51 @@ mod tests {
     }
 
     // ── LAN-283 foreign classifiers ──
+
+    /// Recorded from an IPv6 route with two paths: no `onlink` in the header.
+    #[test]
+    fn ipv6_multipath_route_with_onlink_paths_is_ours() {
+        let path = |last: u16, onlink| {
+            let mut path = RouteNextHop::default();
+            path.interface_index = 7;
+            if onlink {
+                path.flags = RouteNextHopFlags::Onlink;
+            }
+            path.attributes
+                .push(RouteAttribute::Gateway(RouteAddress::Inet6(
+                    std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last),
+                )));
+            path
+        };
+        for (onlink, marked) in [(true, true), (false, false)] {
+            let mut msg = route_msg(200, RouteProtocol::Bgp, false, None, None, None);
+            msg.header.address_family = AddressFamily::Inet6;
+            msg.attributes.push(RouteAttribute::MultiPath(vec![
+                path(2, true),
+                path(9, onlink),
+            ]));
+            assert_eq!(has_route_marker(&msg), marked);
+            // Our IPv4 routes have the flag in the header.
+            msg.header.address_family = AddressFamily::Inet;
+            assert!(!has_route_marker(&msg));
+        }
+    }
+
+    #[test]
+    fn route_via_a_nexthop_object_is_foreign() {
+        let mut msg = route_msg(
+            200,
+            RouteProtocol::Bgp,
+            true,
+            Some(Ipv4Addr::new(203, 0, 113, 0)),
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            Some(7),
+        );
+        assert!(has_route_marker(&msg));
+        msg.attributes.push(RouteAttribute::NhId(20));
+        assert!(!has_route_marker(&msg));
+        assert!(classify_foreign_route(&msg, &tables(&[(200, 100)])).is_some());
+    }
 
     #[test]
     fn foreign_route_in_configured_table_is_keyed() {
