@@ -1771,8 +1771,7 @@ impl PeerSession {
                     continue;
                 };
                 kept_own_end |= id == own_id;
-                self.rib_backlog
-                    .push_back((late_session_end(update), OnRibAdmission::Nothing));
+                self.queue_session_end(peer, update, id, own_id);
             }
             if !kept_own_end {
                 self.rib_backlog.push_back((
@@ -1849,6 +1848,31 @@ impl PeerSession {
                 read.finish(&mut reserve).await;
             }
         });
+    }
+
+    /// Queue one end still behind the held `PeerUp`. An own `PeerDown` is a
+    /// purge of the retained routes; the RIB never saw this session's `PeerUp`,
+    /// so also name the predecessor that may own them. A graceful-restart end
+    /// keeps those routes and names nobody.
+    fn queue_session_end(
+        &mut self,
+        peer: rustbgpd_rib::PeerId,
+        update: RibUpdate,
+        id: u64,
+        own_id: u64,
+    ) {
+        let purge = is_peer_down_end(&update);
+        let predecessor = (purge && id == own_id)
+            .then(|| self.established.supersedes())
+            .flatten();
+        self.rib_backlog
+            .push_back((late_session_end(update), OnRibAdmission::Nothing));
+        if let Some(session_id) = predecessor {
+            self.rib_backlog.push_back((
+                late_session_end(RibUpdate::PeerDown { peer, session_id }),
+                OnRibAdmission::Nothing,
+            ));
+        }
     }
 
     /// The RIB manager is gone: like a failed blocking send, the held
@@ -4917,6 +4941,15 @@ pub(super) enum OnRibAdmission {
     BeginRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     /// A peer `EoRR` or a local refresh timeout: close and sweep the window.
     EndRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
+}
+
+/// Whether an update is a plain peer-down end, looking through the late wrapper.
+fn is_peer_down_end(update: &RibUpdate) -> bool {
+    match update {
+        RibUpdate::PeerDown { .. } => true,
+        RibUpdate::LateSessionEnd(end) => matches!(end.as_ref(), RibUpdate::PeerDown { .. }),
+        _ => false,
+    }
 }
 
 /// The session id an end update names, looking through the late wrapper.
