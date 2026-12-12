@@ -236,7 +236,7 @@ mod tests {
         query.reply.send(Ok(vec![aged(1), aged(2)])).unwrap();
         assert!(resync.ready(true).await);
         resync.restart();
-        assert_eq!(resync.next_changes(), Vec::new());
+        assert_eq!(resync.changes, Vec::new());
 
         // Host 1 was touched before the restart, which no longer counts.
         start(&mut resync);
