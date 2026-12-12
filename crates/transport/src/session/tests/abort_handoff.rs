@@ -1277,7 +1277,7 @@ async fn replacement_after_a_held_registration_tail(queue_room: bool) {
         rib.release().await;
     }
     let mark = rib.forwarded.len();
-    let (replacement, _remote) =
+    let (_replacement, _remote) =
         replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
     rib.release().await;
     let registered = rib
@@ -1313,7 +1313,7 @@ async fn replacement_registers_after_a_held_tail_when_the_queue_drains() {
 /// is gone still shuts down instead of hanging.
 #[tokio::test(start_paused = true)]
 async fn replacement_does_not_hang_when_the_rib_is_gone_behind_the_tail() {
-    let mut rib = GatedRib::spawn();
+    let rib = GatedRib::spawn();
     rib.hold_full();
     let (s1, s1_commands, _s1_peer) = established(&rib, 1).await;
     let peer = s1.rib_peer();
@@ -1324,7 +1324,7 @@ async fn replacement_does_not_hang_when_the_rib_is_gone_behind_the_tail() {
     let (replacement, _remote) =
         replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
     drop(rib);
-    tokio::time::timeout(Duration::from_secs(1), replacement.shutdown())
+    let _ = tokio::time::timeout(Duration::from_secs(1), replacement.shutdown())
         .await
         .expect("the replacement must not wait forever for a vanished RIB");
 }

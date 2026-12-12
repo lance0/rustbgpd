@@ -263,3 +263,43 @@ async fn a_registered_newer_session_keeps_its_registration() {
     ));
     rib.abort();
 }
+
+/// An old session's late end removes only its own staged context, never a
+/// newer session's context staged before the end was processed.
+#[tokio::test]
+async fn a_newer_staged_context_survives_an_old_end_after_it() {
+    let (rib_tx, rib_rx) = mpsc::channel(16);
+    let (_query_tx, query_rx) = mpsc::channel(4);
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+        "127.0.0.1".parse().unwrap(),
+        None,
+    ));
+    for session_id in [1, 2] {
+        rib_tx
+            .send(RibUpdate::SetPeerExportContext {
+                peer,
+                session_id,
+                local_role: None,
+            })
+            .await
+            .unwrap();
+    }
+    rib_tx
+        .send(RibUpdate::LateSessionEnd(Box::new(RibUpdate::PeerDown {
+            peer,
+            session_id: 1,
+        })))
+        .await
+        .unwrap();
+    assert!(matches!(
+        confirm(&rib_tx, peer, 2).await,
+        ImportRollbackTeardown::StagingPresent {
+            requested_session_id: 2,
+            ..
+        }
+    ));
+    rib.abort();
+}
