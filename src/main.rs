@@ -7329,6 +7329,7 @@ async fn run<T>(
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
             restore_max_prefix_countdown: None,
+            restore_deleted_incidents: None,
             hold_time: Some(transport_config.peer.hold_time),
             min_hold_time: transport_config.peer.min_hold_time,
             send_hold_time: Some(transport_config.peer.send_hold_time),

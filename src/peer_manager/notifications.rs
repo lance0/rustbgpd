@@ -57,6 +57,22 @@ impl SessionCrashes {
         self.current(Instant::now())
             .then_some((self.last_error.as_str(), self.latched))
     }
+
+    pub(super) fn into_restore(self) -> rustbgpd_api::peer_types::RestoreSessionCrashes {
+        rustbgpd_api::peer_types::RestoreSessionCrashes {
+            recent: self.recent.into(),
+            last_error: self.last_error,
+            latched: self.latched,
+        }
+    }
+
+    pub(super) fn from_restore(crashes: rustbgpd_api::peer_types::RestoreSessionCrashes) -> Self {
+        Self {
+            recent: crashes.recent.into(),
+            last_error: crashes.last_error,
+            latched: crashes.latched,
+        }
+    }
 }
 
 struct RetiringNotificationSession {
@@ -338,7 +354,11 @@ impl PeerManager {
     /// Record one crash of `peer_key`'s session task and set its
     /// `last_error`. Returns the crashes within the window, whether this one
     /// latches the peer, and the error. `cause` is already scrubbed.
-    fn record_session_crash(&mut self, peer_key: &PeerKey, cause: &str) -> (usize, bool, String) {
+    pub(super) fn record_session_crash(
+        &mut self,
+        peer_key: &PeerKey,
+        cause: &str,
+    ) -> (usize, bool, String) {
         let now = Instant::now();
         // Records outlive their peers (a dynamic peer reconnects under the
         // same key), so lapsed ones are dropped here, where records are made.

@@ -2256,3 +2256,94 @@ async fn unrelated_ebgp_add_after_a_pending_sighup_is_allowed() {
         "unrelated add after a pending SIGHUP: {result:?}"
     );
 }
+
+/// Path 3: a rolled-back peer-group hot change that toggles `admin_down`
+/// (clearing it or setting it) and edits `max_prefix_restart_seconds` on a
+/// max-prefix-latched member preserves the latch's original generation and
+/// deadline and restarts once after the deadline.
+#[tokio::test(start_paused = true)]
+async fn peer_group_hot_rollback_preserves_latched_members_countdown_across_admin_down_change() {
+    let config = load_test_config(&format!(
+        "{}\n[policy.definitions.deny-import]\ndefault_action = \"deny\"\n",
+        EDGE_GROUP_TOML.replace(
+            "hold_time = 90",
+            "hold_time = 90\nmax_prefixes = 1000\nmax_prefix_restart_seconds = 30\nadmin_down = true"
+        )
+    ));
+    let mut mgr = peer_group_reshape_manager(config.clone());
+    for resolved in config.resolved_neighbors().unwrap() {
+        mgr.add_peer(
+            PeerManager::peer_manager_config_from_resolved(resolved, false),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let earlier = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let failing = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    for (addr, route_refresh) in [(earlier, true), (failing, false)] {
+        let session_id = mgr.peers[&key(addr)].session_id();
+        let _replaced = mgr.peers.replace_handle(
+            &key(addr),
+            import_recording_handle(
+                addr,
+                route_refresh,
+                0,
+                false,
+                None,
+                InstalledImports::default(),
+                Arc::new(AtomicUsize::new(0)),
+                ResetLog::default(),
+            ),
+            session_id,
+        );
+    }
+    let (generation, deadline) = mgr.test_install_max_prefix_latch(
+        &key(earlier),
+        "max-prefix limit exceeded".to_string(),
+        Some(30),
+    );
+    let deadline = deadline.expect("restart_seconds = 30 arms deadline");
+
+    // Remove max_prefix_restart_seconds (canceling the countdown) while adding
+    // a policy that the second member refuses -> FullyCompensated.
+    let mut definition = edge_group_definition(Some(90));
+    definition.max_prefixes = Some(1_000);
+    definition.max_prefix_restart_seconds = None;
+    definition.import_policy_chain = vec!["deny-import".to_string()];
+    let outcome = mgr
+        .apply_peer_group_change_owned(
+            rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+                name: "edge".to_string(),
+                definition,
+                ack: None,
+            },
+            keys([earlier, failing]),
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            OwnedCatalogMutationOutcome::FullyCompensated(
+                CatalogMutationError::FailedPrecondition(_)
+            )
+        ),
+        "{outcome:?}"
+    );
+
+    let managed = &mgr.peers[&key(earlier)];
+    assert!(managed.admin_down.is_some());
+    assert!(!managed.enabled);
+    let latch = &mgr.max_prefix_latches[&key(earlier)];
+    assert_eq!(latch.generation, generation);
+    assert_eq!(latch.deadline, Some(deadline));
+    assert_eq!(mgr.next_max_prefix_restart_deadline, Some(deadline));
+
+    tokio::time::advance(deadline - Duration::from_millis(1) - tokio::time::Instant::now()).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(earlier)].enabled, "fired before deadline");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(mgr.peers[&key(earlier)].enabled);
+    assert!(!mgr.max_prefix_latches.contains_key(&key(earlier)));
+}

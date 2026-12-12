@@ -878,27 +878,7 @@ impl ManagedPeerState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct MaxPrefixLatch {
-    error: String,
-    generation: u64,
-    source_session_id: u64,
-    deadline: Option<tokio::time::Instant>,
-}
-
-impl MaxPrefixLatch {
-    /// An indefinite or consumed hold-down never gains a new automatic attempt.
-    fn reschedule(&mut self, generation: u64, seconds: Option<u32>) -> bool {
-        if self.deadline.is_none() {
-            return false;
-        }
-        self.generation = generation;
-        self.deadline = seconds.map(|seconds| {
-            tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
-        });
-        true
-    }
-}
+use rustbgpd_api::peer_types::MaxPrefixLatch;
 
 /// Exact global inventory bound to an in-progress or failed TCP-AO
 /// generation. Retained until commit so a same-generation retry cannot change
