@@ -1136,19 +1136,116 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
 
     let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
     eprintln!("=== kernel L3VXLAN FDB after 2 periodic drift ticks ===\n{fdb_after}");
-
-    shutdown.cancel();
-    tokio::time::timeout(std::time::Duration::from_secs(2), actor_join)
-        .await
-        .expect("actor shutdown timeout")
-        .expect("actor join");
-
     assert_eq!(
         repaired_total, 2,
         "both deleted Router-MAC FDB rows must be counted in l3_fdb_repaired"
     );
     assert_fdb_present(&fdb_after, &single_mac_str, nh_a);
     assert_fdb_nhid_present(&fdb_after, &group_mac_str, L3_AA_GROUP_NHID);
+
+    // Kind-mismatch proof on the real Linux kernel:
+    // - Replace single_router_mac with an L3-tagged nexthop-group FDB row
+    //   (NLM_F_REPLACE with NDA_DST returns 0 without converting it).
+    // - Replace group_router_mac with a marked scalar dst row
+    //   (NLM_F_REPLACE with NDA_NH_ID is refused until deleted first).
+    let group_nhid_str = L3_AA_GROUP_NHID.to_string();
+    for mac in [&single_mac_str, &group_mac_str] {
+        assert!(
+            run(
+                "bridge",
+                &["fdb", "del", mac, "dev", "l3vxlan-test", "self"]
+            )
+            .status
+            .success()
+        );
+    }
+    assert!(
+        run(
+            "bridge",
+            &[
+                "fdb",
+                "add",
+                &single_mac_str,
+                "dev",
+                "l3vxlan-test",
+                "self",
+                "extern_learn",
+                "nhid",
+                &group_nhid_str,
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            "bridge",
+            &[
+                "fdb",
+                "add",
+                &group_mac_str,
+                "dev",
+                "l3vxlan-test",
+                "self",
+                "extern_learn",
+                "dst",
+                "10.9.9.9",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    while report_rx.try_recv().is_ok() {}
+    let mut kind_reports = 0u32;
+    let mut kind_repaired_total = 0u64;
+    let kind_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while kind_reports < 2 {
+        let report = tokio::time::timeout_at(kind_deadline, report_rx.recv())
+            .await
+            .expect("kind-mismatch periodic drift tick timed out")
+            .expect("report channel open");
+        assert_eq!(report.ip_vrf_installed_routes.get(&vrf_id), Some(&2));
+        kind_repaired_total += report.fdb_nhg_drift_counters.l3_fdb_repaired;
+        kind_reports += 1;
+    }
+
+    let fdb_after_kind = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    eprintln!("=== kernel L3VXLAN FDB after kind-mismatch repair ===\n{fdb_after_kind}");
+    assert_eq!(
+        kind_repaired_total, 2,
+        "both kind-mismatched rows must be repaired once (and stay quiet on the next tick)"
+    );
+    assert_fdb_present(&fdb_after_kind, &single_mac_str, nh_a);
+    assert_fdb_nhid_present(&fdb_after_kind, &group_mac_str, L3_AA_GROUP_NHID);
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, single_router_mac)
+            .await
+            .expect("keyed lookup repaired single-dst row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
+            rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::SingleDst {
+                dst: Some(nh_a.parse().unwrap()),
+            }
+        )
+    );
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
+            .await
+            .expect("keyed lookup repaired group row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
+            rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::NexthopGroup {
+                nh_id: L3_AA_GROUP_NHID,
+            }
+        )
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), actor_join)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor join");
 }
 
 /// Slice 6a kernel-event wake: an `ip route add` / `ip route del`

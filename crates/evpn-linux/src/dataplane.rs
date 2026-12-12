@@ -862,7 +862,9 @@ pub trait Dataplane: Send {
         _l3vxlan_ifindex: u32,
         _router_mac: MacAddress,
     ) -> impl Future<Output = Result<L3VxlanFdbLookup, DataplaneError>> + Send {
-        std::future::ready(Ok(L3VxlanFdbLookup::Absent))
+        std::future::ready(Err(DataplaneError::Other(
+            "L3VXLAN FDB keyed lookup is not implemented by this dataplane".to_owned(),
+        )))
     }
 }
 

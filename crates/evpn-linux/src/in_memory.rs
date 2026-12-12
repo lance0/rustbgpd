@@ -497,19 +497,24 @@ impl Dataplane for InMemoryDataplane {
             match state.l3_vxlan_fdb.get(&(l3vxlan_ifindex, router_mac)) {
                 None => Ok(crate::dataplane::L3VxlanFdbLookup::Absent),
                 Some(row) if !row.marked => Ok(crate::dataplane::L3VxlanFdbLookup::Foreign),
-                Some(row) => {
-                    let target = match row.target {
-                        InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
+                Some(row) => match row.target {
+                    InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
+                        Ok(crate::dataplane::L3VxlanFdbLookup::Owned(
                             AdoptedL3VxlanFdbTarget::SingleDst {
                                 dst: Some(next_hop),
-                            }
+                            },
+                        ))
+                    }
+                    InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
+                        if crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(nh_id) {
+                            Ok(crate::dataplane::L3VxlanFdbLookup::Owned(
+                                AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id },
+                            ))
+                        } else {
+                            Ok(crate::dataplane::L3VxlanFdbLookup::Foreign)
                         }
-                        InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
-                            AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
-                        }
-                    };
-                    Ok(crate::dataplane::L3VxlanFdbLookup::Owned(target))
-                }
+                    }
+                },
             }
         };
         async move { result }
@@ -1362,15 +1367,26 @@ impl InMemoryDataplane {
                 next_hop,
                 ..
             } => {
-                state.l3_vxlan_fdb.insert(
-                    (*l3vxlan_ifindex, *router_mac),
-                    InMemoryL3VxlanFdb {
-                        target: InMemoryL3VxlanFdbTarget::SingleDst {
-                            next_hop: *next_hop,
+                // Mirror Linux vxlan_fdb_add: NLM_F_REPLACE with NDA_DST over
+                // an existing NDA_NH_ID entry returns 0 without converting
+                // the row to a scalar destination.
+                if !matches!(
+                    state.l3_vxlan_fdb.get(&(*l3vxlan_ifindex, *router_mac)),
+                    Some(InMemoryL3VxlanFdb {
+                        target: InMemoryL3VxlanFdbTarget::Nhg { .. },
+                        ..
+                    })
+                ) {
+                    state.l3_vxlan_fdb.insert(
+                        (*l3vxlan_ifindex, *router_mac),
+                        InMemoryL3VxlanFdb {
+                            target: InMemoryL3VxlanFdbTarget::SingleDst {
+                                next_hop: *next_hop,
+                            },
+                            marked: true,
                         },
-                        marked: true,
-                    },
-                );
+                    );
+                }
                 state.l3_op_log.push(op.clone());
             }
             DataplaneOp::RemoveL3VxlanFdb {
@@ -1512,6 +1528,10 @@ impl InMemoryDataplane {
                     }
                 }
                 InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
+                    if !crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(nh_id) {
+                        out.foreign_fdb.insert((ifindex, router_mac));
+                        continue;
+                    }
                     AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
                 }
             };
@@ -1804,6 +1824,21 @@ impl NexthopOps for InMemoryDataplane {
         state.install_l3_fdb_nhg_row_calls += 1;
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
+        }
+        // Mirror Linux vxlan_fdb_add: NLM_F_REPLACE with NDA_NH_ID over an
+        // existing scalar destination row is rejected until the scalar row is
+        // deleted first.
+        if matches!(
+            state.l3_vxlan_fdb.get(&(l3vxlan_ifindex, router_mac)),
+            Some(InMemoryL3VxlanFdb {
+                target: InMemoryL3VxlanFdbTarget::SingleDst { .. },
+                ..
+            })
+        ) {
+            return Err(DataplaneError::InvalidArgument(
+                "vxlan FDB replace cannot convert a dst entry into a nexthop-group entry"
+                    .to_owned(),
+            ));
         }
         state.l3_vxlan_fdb.insert(
             (l3vxlan_ifindex, router_mac),
