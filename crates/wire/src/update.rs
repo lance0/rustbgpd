@@ -138,10 +138,7 @@ impl UpdateMessage {
         let withdrawn = if add_path_ipv4 {
             crate::nlri::decode_nlri_addpath(&self.withdrawn_routes)?
         } else {
-            crate::nlri::decode_nlri(&self.withdrawn_routes)?
-                .into_iter()
-                .map(|prefix| Ipv4NlriEntry { path_id: 0, prefix })
-                .collect()
+            crate::nlri::decode_nlri_entries(&self.withdrawn_routes)?
         };
         let (attributes, bgpls_nlri_discarded) = crate::attribute::decode_path_attributes_counted(
             &self.path_attributes,
@@ -151,10 +148,7 @@ impl UpdateMessage {
         let announced = if add_path_ipv4 {
             crate::nlri::decode_nlri_addpath(&self.nlri)?
         } else {
-            crate::nlri::decode_nlri(&self.nlri)?
-                .into_iter()
-                .map(|prefix| Ipv4NlriEntry { path_id: 0, prefix })
-                .collect()
+            crate::nlri::decode_nlri_entries(&self.nlri)?
         };
         Ok(ParsedUpdate {
             withdrawn,
@@ -248,10 +242,7 @@ impl UpdateMessage {
         let withdrawn = if add_path_ipv4 {
             crate::nlri::decode_nlri_addpath(&self.withdrawn_routes)?
         } else {
-            crate::nlri::decode_nlri(&self.withdrawn_routes)?
-                .into_iter()
-                .map(|prefix| Ipv4NlriEntry { path_id: 0, prefix })
-                .collect()
+            crate::nlri::decode_nlri_entries(&self.withdrawn_routes)?
         };
         let (decoded, evpn_discarded) = crate::attribute::decode_path_attributes_revised_observed(
             &self.path_attributes,
@@ -262,10 +253,7 @@ impl UpdateMessage {
         let announced = if add_path_ipv4 {
             crate::nlri::decode_nlri_addpath(&self.nlri)?
         } else {
-            crate::nlri::decode_nlri(&self.nlri)?
-                .into_iter()
-                .map(|prefix| Ipv4NlriEntry { path_id: 0, prefix })
-                .collect()
+            crate::nlri::decode_nlri_entries(&self.nlri)?
         };
         Ok((
             RevisedParsedUpdate {
