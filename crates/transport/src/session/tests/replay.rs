@@ -1428,3 +1428,44 @@ fn post_reset_failure_names_the_empty_collector_view() {
     assert!(message.contains("collector's view"), "{message}");
     assert!(message.contains("repeat the replay"), "{message}");
 }
+
+/// A manager that refuses enrollment after Begin must say the collector view
+/// is already empty; ignoring the refusal would leave the operator guessing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_enrollment_after_reset_names_the_empty_collector_view() {
+    use rustbgpd_bmp::BmpManager;
+
+    let (mut session, _rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_out = true;
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    read_single_bgp_message(&mut server).await;
+    read_single_bgp_message(&mut server).await;
+
+    let (events, event_rx) = mpsc::channel(8);
+    let (_control, control_rx) = mpsc::channel(8);
+    let manager = BmpManager::new(event_rx, control_rx, Vec::new(), BgpMetrics::new());
+    let manager = tokio::spawn(manager.run());
+    session.bmp_tx = Some(events);
+
+    let (reply, response) = oneshot::channel();
+    {
+        let command = session.handle_command(PeerCommand::ReplayOutbound { reply });
+        tokio::pin!(command);
+        let _ = tokio::time::timeout(Duration::from_secs(2), command)
+            .await
+            .expect("refusal settles");
+    }
+    let error = response
+        .await
+        .expect("replay answers")
+        .expect_err("enrollment was refused");
+    let PeerCommandError::ReplayUnavailable(message) = error else {
+        panic!("refusal keeps the replay status");
+    };
+    assert!(message.contains("no eligible"), "{message}");
+    assert!(message.contains("collector's view"), "{message}");
+    assert!(session.replay_eor_suppressed);
+    manager.abort();
+}
