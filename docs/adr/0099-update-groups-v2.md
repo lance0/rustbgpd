@@ -508,6 +508,9 @@ parity instead of identical per-key event sequences:
 
 **Amendment (slice 1b): private-family owed keys.**
 
+[ADR-0145](0145-flowspec-outbound-credit.md) changes how much of that
+credit a large FlowSpec rule spends, including on withdrawal.
+
 When a receiver's outbound credit is exhausted, the RIB records an owed key for
 a private (per-peer Adj-RIB-Out) family instead of staging it. It later stages
 that key once, from current state. The owed key is the prefix or NLRI identity,

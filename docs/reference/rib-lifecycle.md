@@ -658,11 +658,12 @@ private-receiver waits remain on main.
   a work count in a unit test and no timing.
 
 **Credit and channel.** An update toward a private receiver is admitted
-only while the receiver's unsent private rows are under its row credit: a
-daemon-wide 16,777,216 rows divided among registered peers, between 8,192
-and 1,048,576 each. A refused or full channel never blocks the RIB. The
-receiver is marked as owing and the resync tick retries it
-([Receiver falls behind](#receiver-falls-behind)).
+only while the receiver's unsent private rows are under its credit: a
+daemon-wide 16,777,216 units divided among registered peers, between 8,192
+and 1,048,576 each. A row costs one unit; a FlowSpec rule costs more as its
+match grows ([ADR-0145](../adr/0145-flowspec-outbound-credit.md)). A refused
+or full channel never blocks the RIB. The receiver is marked as owing and
+the resync tick retries it ([Receiver falls behind](#receiver-falls-behind)).
 
 **Wire.** The session builds UPDATEs from the handed-over routes
 (AS_PATH, NEXT_HOP, the negotiated encodings) and its writer sends them.

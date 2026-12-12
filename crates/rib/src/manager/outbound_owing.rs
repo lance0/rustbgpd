@@ -1587,12 +1587,12 @@ impl RibManager {
             }
         }
         let limit = self.outbound_row_credit();
-        let rows = self.outbound_credit[&peer].credit.rows();
-        if rows >= limit || self.outbound_channel_full(peer) {
+        let units = self.outbound_credit[&peer].credit.units();
+        if units >= limit || self.outbound_channel_full(peer) {
             OwingGate::Owe
         } else {
             OwingGate::Stream {
-                row_budget: limit - rows,
+                row_budget: limit - units,
             }
         }
     }
@@ -2112,7 +2112,7 @@ impl RibManager {
                 && self
                     .outbound_credit
                     .get(&peer)
-                    .is_some_and(|entry| entry.credit.rows() < limit)
+                    .is_some_and(|entry| entry.credit.units() < limit)
                 && !self.outbound_channel_full(peer)
         })
     }
@@ -2186,11 +2186,11 @@ impl RibManager {
         // would stage waits for the receiver to read, and only this
         // receiver's own End-of-RIB waits with it.
         let limit = self.outbound_row_credit();
-        let rows = self
+        let units = self
             .outbound_credit
             .get(&peer)
-            .map_or(limit, |entry| entry.credit.rows());
-        if rows >= limit || self.outbound_channel_full(peer) {
+            .map_or(limit, |entry| entry.credit.units());
+        if units >= limit || self.outbound_channel_full(peer) {
             return false;
         }
         // One family per step: a waiting marker's family (a cursor family
@@ -2208,17 +2208,18 @@ impl RibManager {
         }
         // An absorption that did not send its marker may still have used
         // credit.
-        let rows = self
+        let units = self
             .outbound_credit
             .get(&peer)
-            .map_or(limit, |entry| entry.credit.rows());
-        if rows >= limit || self.outbound_channel_full(peer) {
+            .map_or(limit, |entry| entry.credit.units());
+        if units >= limit || self.outbound_channel_full(peer) {
             return false;
         }
         let Some((family, scope)) = self.next_owed_family(peer) else {
             return false;
         };
-        self.owing_drain_step(peer, family, scope, limit - rows)
+        // Cursor families spend one unit per row. FlowSpec drains whole.
+        self.owing_drain_step(peer, family, scope, limit - units)
     }
 
     /// One drain step of `family`'s `scope` toward `peer` within `budget`
