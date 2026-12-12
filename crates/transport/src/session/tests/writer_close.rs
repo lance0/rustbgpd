@@ -627,3 +627,69 @@ async fn ignored_send_hold_exit_counts_the_expiration_only() {
     assert!(session.last_down_reason.is_none());
     assert_eq!(session.fsm.state(), SessionState::Connect);
 }
+
+/// A peer that stops reading wedges the real writer, sends Cease/4, and then
+/// resets the connection. The late writer error must not replace the received
+/// NOTIFICATION reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_peer_reset_after_notification_keeps_the_reason() {
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, mut peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    wedge_writer(&mut session).await;
+    let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+    session.writer_exit_observed = Some(observed_tx);
+    let run = tokio::spawn(async move { session.run().await });
+
+    let notif = rustbgpd_wire::encode_message(&Message::Notification(NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::new(),
+    )))
+    .unwrap();
+    peer.write_all(&notif).await.unwrap();
+
+    let state = |expected: SessionState| {
+        let tx = cmd_tx.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let (reply, rx) = oneshot::channel();
+                tx.send(PeerCommand::QueryState { reply }).await.unwrap();
+                let state = rx.await.unwrap();
+                if state.fsm_state == expected {
+                    return state;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "session never reached {expected:?}"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let idle = state(SessionState::Idle).await;
+    assert_eq!(
+        idle.last_error,
+        "received NOTIFICATION 6/4 (Administrative Reset)"
+    );
+
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    let was_io = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+        .await
+        .expect("the wedged writer exit is observed")
+        .expect("observation channel stays open");
+    assert!(was_io, "the wedged writer must end with an I/O error");
+
+    let after = state(SessionState::Idle).await;
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
+    assert_eq!(
+        after.last_error, "received NOTIFICATION 6/4 (Administrative Reset)",
+        "reset after the notification replaced the reason"
+    );
+}
