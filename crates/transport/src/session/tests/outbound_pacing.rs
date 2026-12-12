@@ -4059,12 +4059,22 @@ async fn send_hold_expiry_after_stop_does_not_label_the_next_remote_close() {
         .send(PeerCommand::Stop { reason: None })
         .await
         .unwrap();
+    // Idle alone does not prove the old writer's expiry was handled; if
+    // Start ran first, the Connect/Active discard would count it too.
+    let mut expiry_handled = false;
     for _ in 0..40 {
         tokio::time::advance(Duration::from_millis(50)).await;
-        if settle(&cmd_tx).await == SessionState::Idle {
+        if settle(&cmd_tx).await == SessionState::Idle
+            && counter_value(&metrics, "bgp_send_hold_expirations_total", &label) >= 1.0
+        {
+            expiry_handled = true;
             break;
         }
     }
+    assert!(
+        expiry_handled,
+        "the stopped connection's expiry was observed"
+    );
     assert_eq!(settle(&cmd_tx).await, SessionState::Idle);
 
     // The next session connects for real, then the peer closes without a
