@@ -648,7 +648,7 @@ async fn a_static_row_also_blocks_a_mac_that_was_ours() {
             for generation in 2..=6 {
                 if left.len() == 2 {
                     h.handle.edit_next_dump(|snapshot| {
-                        snapshot.vlan_copies.insert((vni(100), Some(1), mac(1)));
+                        snapshot.vlan_copies.insert((vni(100), mac(1), 1));
                     });
                 }
                 let (blocked, given_up) = want(&mut h, generation, wanted.clone()).await;

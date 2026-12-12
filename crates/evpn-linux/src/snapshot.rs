@@ -758,6 +758,9 @@ impl ForeignFdbEntries {
     }
 }
 
+/// All-zero MAC: the VXLAN driver's default-destination (flood) entry.
+pub(crate) const ZERO_MAC: MacAddress = MacAddress::new([0; 6]);
+
 /// One instance's all-zero-MAC ingress-replication entry on its VXLAN
 /// port, as observed in the kernel.
 ///
@@ -933,11 +936,11 @@ pub struct KernelSnapshot {
     /// Kept separate so remote mobility retains its existing takeover behavior.
     pub local_fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
     fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry>,
-    /// Keys in `fdb` that only a bridge without VLAN filtering makes, as
-    /// copies of an entry without a VLAN. They are here if this read did not
-    /// show that entry, or if the copy is static and the entry has no VXLAN
-    /// row.
-    pub vlan_copies: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Rows in `fdb`, by `(VNI, MAC, VLAN)`, that only a bridge without VLAN
+    /// filtering makes, as copies of an entry without a VLAN. They are here if
+    /// this read did not show that entry, or if the copy is static and the
+    /// entry has no VXLAN row.
+    pub vlan_copies: BTreeSet<(EvpnInstanceId, MacAddress, u16)>,
     /// All-zero-MAC ingress-replication entries per VNI. Kept apart from
     /// `fdb`: one zero-MAC entry holds many destinations, which the
     /// `(VNI, VLAN, MAC)` map would collapse into one.
@@ -1000,25 +1003,25 @@ impl KernelSnapshot {
     /// Remove the VLAN copies of one entry from the FDB rows. A static copy
     /// next to a lone bridge entry stays, because it blocks the MAC.
     pub(crate) fn remove_vlan_copies(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
-        let first = (vni, None, MacAddress::new([0; 6]));
-        let last = (vni, Some(u16::MAX), MacAddress::new([0xff; 6]));
         let lone = self
             .find_fdb(vni, mac)
             .is_some_and(|row| row.self_target().is_none());
-        let pinned = |key| {
-            let row: Option<&KernelFdbEntry> = self.fdb.get(key);
-            lone && row.is_some_and(|row| row.flags.is_static_or_permanent())
-        };
-        let copies: Vec<_> = self
-            .vlan_copies
-            .range(first..=last)
-            .filter(|key| key.2 == mac && !pinned(key))
-            .copied()
-            .collect();
-        for key in copies {
-            self.vlan_copies.remove(&key);
-            self.fdb.remove(&key);
+        for vlan in self.copied_vlans(vni, mac).collect::<Vec<_>>() {
+            let row = self.find_fdb_in_vlan(vni, mac, Some(vlan));
+            if lone && row.is_some_and(|row| row.flags.is_static_or_permanent()) {
+                continue;
+            }
+            self.vlan_copies.remove(&(vni, mac, vlan));
+            self.remove_fdb_in_vlan(vni, mac, Some(vlan));
         }
+    }
+
+    /// VLANs with a copy of this one entry. Every confirmed MAC asks, so this
+    /// must not visit the copies of other MACs.
+    fn copied_vlans(&self, vni: EvpnInstanceId, mac: MacAddress) -> impl Iterator<Item = u16> {
+        self.vlan_copies
+            .range((vni, mac, 0)..=(vni, mac, u16::MAX))
+            .map(|&(_, _, vlan)| vlan)
     }
 
     /// Look up a legacy non-VLAN-aware FDB entry.
@@ -1064,6 +1067,13 @@ impl KernelSnapshot {
         });
         entry.dsts.insert(dst);
         entry.owned &= owned;
+    }
+
+    /// Add the flood row that a keyed lookup returned.
+    pub(crate) fn insert_flood_answer(&mut self, vni: EvpnInstanceId, row: &KernelFdbEntry) {
+        if let Some(dst) = row.dst {
+            self.insert_flood_row(vni, dst, row.is_extern_learned());
+        }
     }
 
     /// Remove one zero-MAC flood destination, dropping the entry with
@@ -1722,6 +1732,22 @@ mod tests {
             bridge.port_vlan_inventory[0].vlans = invalid;
             assert_eq!(peer_sync_vlan_members(&bridge, 12), None);
         }
+    }
+
+    /// The work for one MAC does not grow with the copies of other MACs.
+    #[test]
+    fn vlan_copies_of_one_mac_are_found_without_visiting_others() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mut snapshot = KernelSnapshot::default();
+        for m in 1..=200 {
+            snapshot
+                .vlan_copies
+                .extend([(vni, mac(m), 1), (vni, mac(m), 7)]);
+        }
+        assert_eq!(snapshot.copied_vlans(vni, mac(9)).count(), 2);
+        snapshot.remove_vlan_copies(vni, mac(9));
+        assert_eq!(snapshot.copied_vlans(vni, mac(9)).count(), 0);
+        assert_eq!(snapshot.vlan_copies.len(), 398);
     }
 
     #[test]

@@ -70,7 +70,7 @@ use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
     ForeignFdbEntries, InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo,
     KernelSnapshot, KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, OwnedEntry,
-    OwnedEntryKind, OwnedSet, peer_sync_vlan_members, svd_vlan_bindings_present,
+    OwnedEntryKind, OwnedSet, ZERO_MAC, peer_sync_vlan_members, svd_vlan_bindings_present,
 };
 use crate::worker_progress::{WorkerProgress, WorkerProgressState};
 
@@ -516,6 +516,11 @@ type FdbKeySet = BTreeSet<(EvpnInstanceId, MacAddress)>;
 type FdbVlanKey = (EvpnInstanceId, Option<u16>, MacAddress);
 /// The real row and the planner's view of it (see `self_only_rows`).
 type SelfOnlyRows = BTreeMap<FdbVlanKey, (KernelFdbEntry, Option<KernelFdbEntry>)>;
+
+/// Key of an instance's flood entry.
+const fn flood_key(vni: EvpnInstanceId) -> FdbVlanKey {
+    (vni, None, ZERO_MAC)
+}
 
 /// Maximum keyed `RTM_GETNEIGH` confirmation lookups issued per normal
 /// reconcile pass when a full `AF_BRIDGE` dump returns partial or suspect
@@ -2306,8 +2311,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // be promoted back to full-pair ownership.
         plan.foreign_blocked_keys
             .retain(|(vni, mac)| !scoped_self.contains(&(*vni, *mac)));
-        plan.ops.retain(|op| {
-            remote_fdb_key(op).is_none_or(|(vni, _, mac)| !suppressed_self.contains(&(vni, mac)))
+        plan.ops.retain(|op| match op {
+            DataplaneOp::RemoveFloodFdb { vni, .. } => !unconfirmed.contains(&flood_key(*vni)),
+            _ => remote_fdb_key(op)
+                .is_none_or(|(vni, _, mac)| !suppressed_self.contains(&(vni, mac))),
         });
         self.prune_stale_fdb_permanent_failures(intent.remote_macs.as_ref());
 
@@ -5649,7 +5656,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Confirm owned and eligible adopted remote MACs whose full-dump entry in
     /// `snapshot` would cause ownership retirement or a foreign-takeover
-    /// relinquish, and wanted MACs that seem to have only a bridge row.
+    /// relinquish, and wanted MACs that seem to have only a bridge row. Also
+    /// confirm missing flood entries that are about to lose a destination.
     ///
     /// Completely missing non-`repaired_self` owned rows are NOT looked up in
     /// a normal pass: wanted rows re-install via `compute_diff` (so a
@@ -5692,16 +5700,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // of one pass (`MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS`) bounds it.
         suspects.extend(self.lone_bridge_rows(snapshot, desired, instances, probes));
 
-        // A VLAN copy belongs to an entry without a VLAN that this read left
-        // out. Ask once for that entry before this pass reports the copy as
-        // another program's. A copy of an entry of ours is never static.
-        for &(vni, vlan, mac) in &snapshot.vlan_copies {
-            let dynamic = snapshot
-                .find_fdb_in_vlan(vni, mac, vlan)
-                .is_some_and(|row| {
-                    unproven_master_only(row) && !row.flags.is_static_or_permanent()
-                });
-            if !dynamic || self.state.warned_foreign_fdb.contains(&(vni, mac)) {
+        // A VLAN copy belongs to an entry without a VLAN. If this read left
+        // out the bridge half of that entry, ask once before this pass reports
+        // the copy as another program's. A static copy is another program's,
+        // but it blocks the MAC only next to a lone bridge entry.
+        for &(vni, mac, _) in &snapshot.vlan_copies {
+            let shown = snapshot
+                .find_fdb(vni, mac)
+                .is_some_and(|row| row.flags.master);
+            if shown || self.state.warned_foreign_fdb.contains(&(vni, mac)) {
                 continue;
             }
             let owned = self.state.owned.get(vni, mac);
@@ -5739,6 +5746,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 {
                     suspects.insert(key);
                 }
+            }
+        }
+
+        // Before a destination of a flood entry that this read left out is
+        // removed, the kernel must say that the entry is still ours. Adopted
+        // ones are asked for early, as the deadline can pass during this pass.
+        let adopted = self.state.adopted_flood.iter().copied();
+        let adopted = adopted.filter(|(vni, _)| instances.get(*vni).is_some());
+        for (vni, dst) in self.state.owned.iter_flood().chain(adopted) {
+            let wanted = probes.is_ready(vni)
+                && desired
+                    .flood_vteps(vni)
+                    .is_some_and(|vteps| vteps.contains(&dst));
+            if !wanted && snapshot.flood(vni).is_none() {
+                suspects.insert(flood_key(vni));
             }
         }
 
@@ -5811,6 +5833,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             let lookup = self.dataplane.lookup_remote_fdb(vni, mac, vlan);
             match self.state.lookup_budget.spend(lookup).await {
+                Ok(Some(entry)) if mac == ZERO_MAC => {
+                    snapshot.insert_flood_answer(vni, &entry);
+                    self.state.confirm_remote_fdb_failed.remove(&key);
+                }
                 Ok(Some(entry)) => {
                     let native = vlan.is_none() && entry.flags.master && entry.is_extern_learned();
                     snapshot.insert_fdb(vni, entry);
@@ -5834,7 +5860,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
                 // Every retry gets the same answer, so the dump has to decide.
+                // A flood entry waits for one that shows it.
                 Err(error) if error.is_unsupported_read() => {
+                    if mac == ZERO_MAC {
+                        unconfirmed.insert(key);
+                    }
                     self.state.confirm_remote_fdb_failed.remove(&key);
                 }
                 Err(DataplaneError::InvalidArgument(reason)) => {
@@ -5877,6 +5907,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+
+        // A flood entry goes with its device; the delete then drops the record.
+        unconfirmed.retain(|&(vni, _, mac)| mac != ZERO_MAC || !missing_target_vnis.contains(&vni));
 
         if !stopped_early {
             self.state.confirm_remote_fdb_cursor = None;
@@ -6358,6 +6391,64 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Remove our flood destinations of every VNI in `of` at shutdown. An
+    /// entry that turned foreign keeps every destination.
+    async fn drain_flood(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        of: impl Fn(EvpnInstanceId) -> bool,
+    ) {
+        let rows = self.state.owned.iter_flood();
+        let rows: Vec<_> = rows.filter(|&(vni, _)| of(vni)).collect();
+        for (vni, dst) in rows {
+            if snapshot.flood(vni).is_some_and(|entry| !entry.owned) {
+                self.state.owned.record_flood_withdrawn(vni, dst);
+                self.state.foreign_since_report.deletes_skipped += 1;
+                tracing::warn!(
+                    ?vni,
+                    %dst,
+                    "foreign zero-MAC flood entry at shutdown; drain skips it"
+                );
+                continue;
+            }
+            let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+            if let Err(e) = self.dataplane.apply(&op).await {
+                if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                    tracing::warn!(error = %e, ?op, "drain reply lost; stopping FDB drain");
+                    break;
+                }
+                tracing::debug!(error = %e, ?op, "drain apply failed");
+            } else {
+                self.state.owned.record_flood_withdrawn(vni, dst);
+            }
+        }
+    }
+
+    /// The same for the entries that the dump left out. Without an answer they
+    /// stay, and the next startup adopts them.
+    async fn drain_skipped_flood(&mut self, snapshot: &mut KernelSnapshot) {
+        let rows = self.state.owned.iter_flood();
+        let vnis: BTreeSet<_> = rows
+            .map(|(vni, _)| vni)
+            .filter(|&vni| snapshot.flood(vni).is_none())
+            .collect();
+        for vni in vnis {
+            match self.dataplane.lookup_remote_fdb(vni, ZERO_MAC, None).await {
+                Ok(row) => {
+                    if let Some(row) = &row {
+                        snapshot.insert_flood_answer(vni, row);
+                    }
+                    self.drain_flood(snapshot, |of| of == vni).await;
+                }
+                Err(DataplaneError::LinkNotFound { .. } | DataplaneError::InvalidArgument(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%error, ?vni, "shutdown flood lookup failed; leaving the rest");
+                    break;
+                }
+            }
+        }
+    }
+
     async fn reap_adopted_fdb(
         &mut self,
         snapshot: &KernelSnapshot,
@@ -6372,7 +6463,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             tracing::debug!("adopted FDB reaps withheld until the unconfirmed FDB write settles");
             return;
         }
-        self.reap_adopted_flood(snapshot, desired, instances, pass_had_failures)
+        self.reap_adopted_flood(snapshot, desired, instances, pass_had_failures, unconfirmed)
             .await;
         // A flood reap whose reply was lost leaves the row unknown;
         // no later FDB delete may aim from that stale view.
@@ -6481,6 +6572,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
         pass_had_failures: bool,
+        unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
         let owned = &self.state.owned;
         self.state
@@ -6500,6 +6592,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         for (vni, dst) in candidates {
             self.state.progress.checkpoint();
             if instances.get(vni).is_none()
+                || unconfirmed.contains(&flood_key(vni))
                 || desired
                     .flood_vteps(vni)
                     .is_some_and(|vteps| vteps.contains(&dst))
@@ -6507,9 +6600,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 continue;
             }
             if snapshot.flood(vni).is_some_and(|entry| !entry.owned) {
-                // Taken over since adoption: not ours to reap. A destination
-                // that the read lacks can still exist, and the delete names
-                // it, so it removes no other one.
+                // Taken over since adoption: not ours to reap. Otherwise the
+                // entry is ours or gone, as the read or a lookup showed, and
+                // the delete names its destination.
                 self.state.adopted_flood.remove(&(vni, dst));
                 continue;
             }
@@ -8174,39 +8267,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 )
                 .await;
             }
-            // Flood rows drain under the same revalidation: a VNI whose
-            // zero-MAC entry turned foreign keeps every destination.
-            let flood_drain: Vec<(EvpnInstanceId, IpAddr)> =
-                if drain_snapshot.is_some() && !fdb_drain_stopped {
-                    self.state.owned.iter_flood().collect()
-                } else {
-                    Vec::new()
-                };
-            for (vni, dst) in flood_drain {
-                if drain_snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.flood(vni))
-                    .is_some_and(|entry| !entry.owned)
-                {
-                    self.state.owned.record_flood_withdrawn(vni, dst);
-                    self.state.foreign_since_report.deletes_skipped += 1;
-                    tracing::warn!(
-                        ?vni,
-                        %dst,
-                        "foreign zero-MAC flood entry at shutdown; drain skips it"
-                    );
-                    continue;
-                }
-                let op = DataplaneOp::RemoveFloodFdb { vni, dst };
-                if let Err(e) = self.dataplane.apply(&op).await {
-                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
-                        tracing::warn!(error = %e, ?op, "drain reply lost; stopping FDB drain");
-                        break;
-                    }
-                    tracing::debug!(error = %e, ?op, "drain apply failed");
-                } else {
-                    self.state.owned.record_flood_withdrawn(vni, dst);
-                }
+            // Entries that the dump left out need a lookup and wait too.
+            if let Some(snapshot) = &drain_snapshot
+                && !fdb_drain_stopped
+            {
+                self.drain_flood(snapshot, |vni| snapshot.flood(vni).is_some())
+                    .await;
             }
 
             // Gate 9 slice 6c L3 drain. Withdraw every owned route
@@ -8410,6 +8476,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if !self.state.repaired_self.contains(&(vni, entry.vlan, mac)) {
                         suspect_drain.push((vni, mac, entry.vlan, entry.kind.clone()));
                     }
+                }
+                if !fdb_drain_stopped {
+                    self.drain_skipped_flood(snapshot).await;
                 }
             }
             let mut missing_target_vnis: BTreeSet<EvpnInstanceId> = BTreeSet::new();

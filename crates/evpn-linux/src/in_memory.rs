@@ -664,7 +664,22 @@ impl Dataplane for InMemoryDataplane {
                 "injected remote FDB keyed lookup failure",
             )))
         } else {
-            Ok(state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned())
+            Ok(match state.kernel.flood(vni) {
+                Some(entry) if mac == crate::snapshot::ZERO_MAC => Some(KernelFdbEntry {
+                    mac,
+                    vlan,
+                    dst: entry.dsts.first().copied(),
+                    nh_id: None,
+                    protocol: None,
+                    flags: KernelFdbFlags {
+                        extern_learn: entry.owned,
+                        permanent: true,
+                        self_flag: true,
+                        ..KernelFdbFlags::default()
+                    },
+                }),
+                _ => state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned(),
+            })
         };
         async move {
             if let Some(d) = delay {

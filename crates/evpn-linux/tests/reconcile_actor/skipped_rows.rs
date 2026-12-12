@@ -694,26 +694,25 @@ async fn old_remote_mac_missing_from_the_first_read_is_removed() {
 
 // False reports of another program's entry
 
-/// The next read shows the bridge's VLAN 1 copy and the VXLAN half of `m`, but
-/// not the bridge entry itself. With a static copy, it is the VXLAN half that
-/// is missing.
-fn skip_half_entry(h: &Harness, m: MacAddress, fixed: bool) {
+/// The next read shows the bridge's VLAN 1 copy of `m`, static if `fixed`, and
+/// only one half of the entry itself: the bridge's if `bridge_half`.
+fn skip_half_entry(h: &Harness, m: MacAddress, fixed: bool, bridge_half: bool) {
     h.handle.edit_next_dump(move |snapshot| {
         let mut own = snapshot.find_fdb(vni(100), m).unwrap().clone();
         own.flags.master = false;
         own.flags.self_flag = true;
-        snapshot.insert_fdb(vni(100), if fixed { master_only_row(m) } else { own });
+        snapshot.insert_fdb(vni(100), if bridge_half { master_only_row(m) } else { own });
         let mut copy = master_only_row(m);
         copy.vlan = Some(1);
         copy.flags.noarp = fixed;
         snapshot.insert_fdb(vni(100), copy);
-        snapshot.vlan_copies.insert((vni(100), Some(1), m));
+        snapshot.vlan_copies.insert((vni(100), m, 1));
     });
 }
 
 #[tokio::test(start_paused = true)]
 async fn vlan_copy_of_our_own_entry_is_not_reported() {
-    for fixed in [false, true] {
+    for (fixed, bridge_half) in [(false, false), (true, true), (true, false)] {
         let mut h = Harness::spawn(config());
         h.handle.set_probe(vni(100), InstanceProbe::Ready);
         let desired = |dst| {
@@ -725,7 +724,7 @@ async fn vlan_copy_of_our_own_entry_is_not_reported() {
             .send(intent(1, bridge_100(), desired("10.0.0.2")))
             .unwrap();
         wait_for_generation(&mut h, 1).await;
-        skip_half_entry(&h, mac(1), fixed);
+        skip_half_entry(&h, mac(1), fixed, bridge_half);
         h.intent_tx
             .send(intent(2, bridge_100(), desired("10.0.0.3")))
             .unwrap();
@@ -738,7 +737,7 @@ async fn vlan_copy_of_our_own_entry_is_not_reported() {
                 .and_then(|row| row.dst)
         };
         assert_eq!(dst(&h), Some(ipa("10.0.0.3")));
-        skip_half_entry(&h, mac(1), fixed);
+        skip_half_entry(&h, mac(1), fixed, bridge_half);
         let report = withdraw_l2(&mut h, 3).await.remove(0);
         assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
         assert_eq!(dst(&h), None);
@@ -783,7 +782,7 @@ async fn old_mac_wanted_from_the_start_is_claimed_without_a_report() {
 }
 
 /// Another program's entry for VLAN 1 blocks the MAC. It is reported once,
-/// and looked up once before that unless it is static and so never ours.
+/// and looked up once before that.
 #[tokio::test(start_paused = true)]
 async fn a_foreign_vlan_entry_is_looked_up_once_and_reported() {
     for noarp in [false, true] {
@@ -796,7 +795,7 @@ async fn a_foreign_vlan_entry_is_looked_up_once_and_reported() {
         let mut reports = 0;
         for generation in 1..=5 {
             h.handle.edit_next_dump(|snapshot| {
-                snapshot.vlan_copies.insert((vni(100), Some(1), mac(1)));
+                snapshot.vlan_copies.insert((vni(100), mac(1), 1));
             });
             let mut macs = RemoteMacTable::builder();
             macs.insert(vni(100), mac(1), entry("10.0.0.3", None))
@@ -808,7 +807,7 @@ async fn a_foreign_vlan_entry_is_looked_up_once_and_reported() {
             reports += report.foreign_state_counters.replaces_blocked;
         }
         let lookups = h.handle.remote_fdb_lookup_calls();
-        assert_eq!((reports, lookups), (1, u64::from(!noarp)));
+        assert_eq!((reports, lookups), (1, 1));
         assert_eq!(h.handle.kernel_snapshot().fdb_len(), 1);
         h.shutdown().await;
     }
@@ -1178,20 +1177,142 @@ async fn a_late_peer_sync_write_without_a_reply_is_removed_after_a_skipping_read
 /// later device with the same VNI is not the previous daemon's.
 #[tokio::test(start_paused = true)]
 async fn a_flood_reap_without_a_device_is_not_repeated() {
-    let mut h = Harness::spawn(config());
     let dst = ipa("10.0.0.2");
-    h.handle.pre_load_flood_row(vni(100), dst, true);
+    for gone_before_read in [false, true] {
+        let mut h = Harness::spawn(config());
+        h.handle.pre_load_flood_row(vni(100), dst, true);
+        withdraw_l2(&mut h, 1).await;
+        if gone_before_read {
+            h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+            skip_local_and_flood(&h);
+        } else {
+            h.handle
+                .inject_failure_link_not_found(DataplaneOp::RemoveFloodFdb { vni: vni(100), dst });
+        }
+        tokio::time::advance(GRACE).await;
+        withdraw_l2(&mut h, 2).await;
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), false);
+        h.handle.pre_load_flood_row(vni(100), dst, true);
+        run_for(&mut h, Duration::from_mins(3)).await;
+        assert_eq!(
+            h.handle.kernel_flood_dsts(vni(100)),
+            flood_set(&["10.0.0.2"]),
+            "{gone_before_read}"
+        );
+        h.shutdown().await;
+    }
+}
+
+/// Another program's append takes over the whole flood entry. A read that
+/// leaves the entry out must not lead to a delete from it.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_flood_entry_missing_from_the_read_is_kept() {
+    let both = flood_set(&["10.0.0.2", "10.0.0.9"]);
+    for (adopted, shutdown) in [(true, false), (false, false), (false, true)] {
+        let mut h = Harness::spawn(config());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        if adopted {
+            h.handle.pre_load_flood_row(vni(100), ipa("10.0.0.2"), true);
+            withdraw_l2(&mut h, 1).await;
+            tokio::time::advance(GRACE).await;
+        } else {
+            let desired = flood_table(&["10.0.0.2"]);
+            h.intent_tx.send(intent(1, bridge_100(), desired)).unwrap();
+            wait_for_generation(&mut h, 1).await;
+        }
+        h.handle
+            .pre_load_flood_row(vni(100), ipa("10.0.0.9"), false);
+        h.handle.edit_next_dump(|snapshot| {
+            snapshot.remove_flood_row(vni(100), ipa("10.0.0.2"));
+            snapshot.remove_flood_row(vni(100), ipa("10.0.0.9"));
+        });
+        let handle = h.handle.clone();
+        if !shutdown {
+            withdraw_l2(&mut h, 2).await;
+            assert_eq!(handle.remote_fdb_lookup_calls(), 1);
+            run_for(&mut h, Duration::from_mins(3)).await;
+            assert_eq!(handle.kernel_flood_dsts(vni(100)), both, "{adopted}");
+        }
+        h.shutdown().await;
+        let left = handle.kernel_flood_dsts(vni(100));
+        assert_eq!(left, both, "{adopted} {shutdown}");
+    }
+}
+
+/// The cleanup deadline passes while the same pass waits for another lookup.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_flood_entry_is_kept_when_the_deadline_passes_during_lookups() {
+    let mut h = Harness::spawn(config());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle.pre_load_flood_row(vni(100), ipa("10.0.0.2"), true);
     withdraw_l2(&mut h, 1).await;
+    tokio::time::advance(GRACE - Duration::from_secs(1)).await;
     h.handle
-        .inject_failure_link_not_found(DataplaneOp::RemoveFloodFdb { vni: vni(100), dst });
-    tokio::time::advance(GRACE).await;
-    withdraw_l2(&mut h, 2).await;
+        .pre_load_flood_row(vni(100), ipa("10.0.0.9"), false);
+    h.handle.edit_next_dump(|snapshot| {
+        snapshot.remove_flood_row(vni(100), ipa("10.0.0.2"));
+        snapshot.remove_flood_row(vni(100), ipa("10.0.0.9"));
+        let mut copy = master_only_row(mac(1));
+        copy.vlan = Some(1);
+        snapshot.insert_fdb(vni(100), copy);
+        snapshot.vlan_copies.insert((vni(100), mac(1), 1));
+    });
+    h.handle
+        .set_remote_fdb_lookup_delay(Some(Duration::from_secs(2)));
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.3", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(2, bridge_100(), macs.build()))
+        .unwrap();
     run_for(&mut h, Duration::from_mins(3)).await;
     assert_eq!(
         h.handle.kernel_flood_dsts(vni(100)),
-        flood_set(&["10.0.0.2"])
+        flood_set(&["10.0.0.2", "10.0.0.9"])
     );
     h.shutdown().await;
+}
+
+/// Without an answer, neither the destinations nor their records go away.
+#[tokio::test(start_paused = true)]
+async fn a_failed_flood_lookup_delays_the_removal() {
+    // ENOTSUP: a kernel without single-entry reads.
+    for (adopted, errno) in [
+        (true, None),
+        (false, None),
+        (true, Some(95)),
+        (false, Some(95)),
+    ] {
+        let mut h = Harness::spawn(config());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let wanted = ["10.0.0.2", "10.0.0.3"];
+        if adopted {
+            for dst in wanted {
+                h.handle.pre_load_flood_row(vni(100), ipa(dst), true);
+            }
+            withdraw_l2(&mut h, 1).await;
+            tokio::time::advance(GRACE).await;
+        } else {
+            let desired = flood_table(&wanted);
+            h.intent_tx.send(intent(1, bridge_100(), desired)).unwrap();
+            wait_for_generation(&mut h, 1).await;
+        }
+        h.handle.set_remote_fdb_lookup_errno(errno);
+        if errno.is_none() {
+            h.handle.inject_remote_fdb_lookup_failure();
+        }
+        h.handle.edit_next_dump(move |snapshot| {
+            for dst in wanted {
+                snapshot.remove_flood_row(vni(100), ipa(dst));
+            }
+        });
+        withdraw_l2(&mut h, 2).await;
+        assert_eq!(h.handle.kernel_flood_dsts(vni(100)), flood_set(&wanted));
+        // The next reads are complete.
+        run_for(&mut h, Duration::from_mins(3)).await;
+        assert!(h.handle.kernel_flood_dsts(vni(100)).is_empty());
+        h.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
