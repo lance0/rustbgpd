@@ -661,9 +661,9 @@ fn tail_file(path: &Path, n: usize, max_bytes: u64) -> std::io::Result<(String, 
         // with the partial first line.
         text.find('\n').map_or("", |index| &text[index + 1..])
     };
-    let tail = tail_lines(text, n);
-    let short = start > 0 && tail.lines().count() < n;
-    Ok((tail, short))
+    // Count the window's lines before joining: joining drops a final empty line.
+    let short = start > 0 && text.lines().count() < n;
+    Ok((tail_lines(text, n), short))
 }
 
 /// `[global] runtime_state_dir` from the daemon's effective-config TOML.
@@ -7652,6 +7652,14 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         let (_dir, path) = write_log("boundary.log", b"head\none\ntwo\n");
         let (tail, short) = tail_file(&path, 2, 8).unwrap();
         assert_eq!(tail, "one\ntwo");
+        assert!(!short, "the window holds both requested lines");
+    }
+
+    #[test]
+    fn tail_file_counts_a_final_empty_line_in_the_window() {
+        let (_dir, path) = write_log("empty-last.log", b"head\none\n\n");
+        let (tail, short) = tail_file(&path, 2, 5).unwrap();
+        assert_eq!(tail, "one\n");
         assert!(!short, "the window holds both requested lines");
     }
 
