@@ -5760,6 +5760,16 @@ Two complementary origination paths exist:
    sequencing is automatic. Withdraws fire on FDB age-out / `bridge
    fdb del` and on coordinated shutdown.
 
+Ownership between the two paths: while the daemon originates a route at a key,
+`AddEvpnRoute` and `DeleteEvpnRoute` return `FAILED_PRECONDITION` and change
+nothing. If the daemon later originates a route at a key that a client added
+earlier via the API, the daemon's route replaces the API route and logs a
+warning naming the route. When the daemon later withdraws its route, the
+replaced API route does not come back; the client must add it again. Note one
+limit: the daemon treats an API-injected route carrying a different next hop
+like a route from a remote device, so while that route exists the daemon may
+not advertise that MAC itself.
+
 #### Common operational signals
 
 - **EVPN routes counted toward `max_prefixes`.** A peer flooding EVPN

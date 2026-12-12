@@ -414,11 +414,25 @@ impl ScriptedRib {
                         RibUpdate::QueryEvpnRoutes { reply, .. } => {
                             let _ = reply.send(vec![]);
                         }
-                        RibUpdate::InjectEvpn { route, reply } => {
+                        RibUpdate::InjectEvpn {
+                            route,
+                            origin,
+                            reply,
+                        } => {
+                            assert_eq!(
+                                origin,
+                                rustbgpd_rib::LocalEvpnOrigin::Native,
+                                "daemon EVPN originator must inject with Native origin"
+                            );
                             injects.lock().unwrap().push(route.key());
                             respond(*mode.lock().unwrap(), reply, &held);
                         }
-                        RibUpdate::WithdrawEvpn { key, reply } => {
+                        RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                            assert_eq!(
+                                origin,
+                                rustbgpd_rib::LocalEvpnOrigin::Native,
+                                "daemon EVPN originator must withdraw with Native origin"
+                            );
                             withdraws.lock().unwrap().push(key);
                             respond(*mode.lock().unwrap(), reply, &held);
                         }
