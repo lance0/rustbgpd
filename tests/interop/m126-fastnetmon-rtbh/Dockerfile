@@ -20,16 +20,16 @@ ARG FNM_URL=https://storage.googleapis.com/community_packages/1.2.9/debian/12/fa
 ARG FNM_SHA256=108585308b91b8478a06741dbae179164467cc5ca5e0e45143ac5ed70c032448
 
 RUN set -eux; \
-    timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update; \
-    timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ca-certificates curl libnsl2 tcpreplay; \
+    timeout -k 10 300 apt-get update; \
+    timeout -k 10 300 apt-get install -y --no-install-recommends ca-certificates curl libnsl2 tcpreplay; \
     curl --fail --location --silent --show-error --connect-timeout 10 \
         --max-time 600 -o /tmp/fastnetmon.deb "${FNM_URL}"; \
     echo "${FNM_SHA256}  /tmp/fastnetmon.deb" | sha256sum -c -; \
     dpkg-deb --field /tmp/fastnetmon.deb Version | grep -qx "${FNM_VERSION}"; \
     dpkg-deb --fsys-tarfile /tmp/fastnetmon.deb | tar -x -C / ./opt/fastnetmon-community; \
     rm /tmp/fastnetmon.deb; \
-    timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 purge -y curl; \
-    timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 autoremove -y; \
+    apt-get purge -y curl; \
+    apt-get autoremove -y; \
     rm -rf /var/lib/apt/lists/*; \
     /opt/fastnetmon-community/app/bin/fastnetmon --version
 

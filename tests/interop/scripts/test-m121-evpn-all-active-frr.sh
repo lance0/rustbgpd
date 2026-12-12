@@ -53,7 +53,7 @@ PY
 docker exec "$CONTROLLER" mkdir -p /receipt
 # Install only in the owned controller. No changes to the pinned FRR image.
 timeout 240 docker exec -e DEBIAN_FRONTEND=noninteractive "$CONTROLLER" sh -ec \
-    'timeout 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends python3 tcpdump tshark procps util-linux' \
+    'timeout 300 apt-get update && timeout 300 apt-get install -y --no-install-recommends python3 tcpdump tshark procps util-linux' \
     > "$OUT/setup.log" 2>&1
 M121_COMPARE_HISTORICAL="$COMPARE_HISTORICAL" M121_HOST_OUT="$OUT" FRR_PIDS="$pids" python3 "$SCRIPT_DIR/m121_all_active_frr.py" --host-run \
     > "$OUT/run.log" 2>&1

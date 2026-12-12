@@ -40,7 +40,7 @@ FROM rust:1.95-trixie@sha256:f49565f188ee00bc2a18dd418183f2c5f23ef7d6e691890517e
 #     and `tc filter ... flower l2_miss` (ADR-0094)
 #   - iputils-ping: broadcast pings (`ping -b`)
 #   - procps: `sysctl` (used by the spike to enable broadcast pings)
-RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
+RUN timeout -k 10 300 apt-get update && timeout -k 10 300 apt-get install -y --no-install-recommends \
         iproute2 \
         iputils-ping \
         procps \
@@ -48,7 +48,7 @@ RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30
 
 # Same protobuf-compiler the workspace's main Dockerfile installs, so
 # tonic-build doesn't try to fetch one at test-compile time.
-RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
+RUN timeout -k 10 300 apt-get update && timeout -k 10 300 apt-get install -y --no-install-recommends \
         protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 

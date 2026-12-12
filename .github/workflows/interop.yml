@@ -2429,7 +2429,7 @@ jobs:
             echo "::warning::M122 image build attempt ${attempt}/${attempts} failed"
             sleep $((attempt * 5))
           done
-          echo "::error::M122 image build failed in bounded time; the package archive is unreachable"
+          echo "::error::M122 image build failed after 2 attempts; see the build output above"
           exit 1
       - name: Check M122 oracle and driver with capture tools
         run: |
