@@ -3975,11 +3975,15 @@ impl PeerManager {
     /// neighbor this edit gave a first IPv6 next hop. Only then does the next
     /// neighbor queue its own, so other sessions' messages get in between, as
     /// with the outbound refresher. The RIB may send part of a large table
-    /// after its unlock; that part is not awaited. The query only marks the place
-    /// in the RIB's queue; its answer is not used. This is pacing alone: a
-    /// closed RIB, a neighbor without a session and the limit all mean "go
-    /// on". The whole edit shares one [`super::RIB_BATCH_REPLY_TIMEOUT`] from
-    /// its first wait; past it, the remaining tables queue at once.
+    /// after its unlock; that part is not awaited. The query only marks the
+    /// place in the RIB's queue; its answer is not used. This is pacing alone:
+    /// a closed RIB, a neighbor without a session and the limit all mean "go
+    /// on". It is best effort while the RIB's queue is full: an unlock that
+    /// waits behind peer input its session holds can be passed by the query.
+    ///
+    /// The whole edit shares one [`super::RIB_BATCH_REPLY_TIMEOUT`] of wall
+    /// time from its first wait, reads served meanwhile included; past it, the
+    /// remaining tables queue at once.
     async fn pace_ipv6_unlock(
         &mut self,
         peer: PeerId,
@@ -3989,6 +3993,9 @@ impl PeerManager {
         let ends = *window
             .unlock_pacing_ends
             .get_or_insert(now + super::RIB_BATCH_REPLY_TIMEOUT);
+        if now >= ends {
+            return;
+        }
         let rib_tx = self.rib_tx.clone();
         let turn = async move {
             let (reply, done) = oneshot::channel();
@@ -3997,12 +4004,18 @@ impl PeerManager {
                 let _ = done.await;
             }
         };
-        let left = ends.saturating_duration_since(now);
-        if !left.is_zero()
-            && self
-                .await_with_readiness_budget(turn, left, OperatorReadAdmission::Served)
-                .await
-                .is_none()
+        // The limit is polled first, so nothing is sent after a read that
+        // outlasted it.
+        let bounded = async {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(ends) => false,
+                () = turn => true,
+            }
+        };
+        if !self
+            .await_with_readiness(bounded, OperatorReadAdmission::Served)
+            .await
         {
             warn!(
                 "the RIB is slow: the edit's remaining neighbors no longer wait for each other's \

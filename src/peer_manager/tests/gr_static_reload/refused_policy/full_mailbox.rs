@@ -6,6 +6,7 @@
 use super::*;
 
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+use crate::peer_manager::PeerManagerOperatorQuery;
 use crate::peer_manager::generation::ReloadGenerationOutcome;
 use rustbgpd_wire::{AsPath, Ipv6Prefix, Origin, PathAttribute};
 
@@ -1532,27 +1533,55 @@ async fn another_session_gets_in_between_two_members_ipv6_tables() {
 }
 
 /// A stuck RIB holds the whole edit for one shared limit, not one per member,
-/// and the edit still applies.
+/// and the edit still applies. Operator reads answered meanwhile count too,
+/// even when there is always another slow one waiting.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_rib_delays_a_group_ipv6_edit_once() {
-    let (mut mgr, _rib_rx, event, members) = group_unlock_edit();
-    let _seen = members.map(|member| unlocking(&mut mgr, member));
-    let started = tokio::time::Instant::now();
-    let edit = mgr.apply_peer_group_change_owned(event, keys(members));
-    let outcome = Box::pin(bounded(edit)).await;
-    assert!(
-        matches!(outcome, OwnedCatalogMutationOutcome::Success),
-        "{outcome:?}"
-    );
-    let waited = started.elapsed();
-    let limit = crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT;
-    assert!(
-        waited >= limit && waited < limit + Duration::from_secs(1),
-        "{waited:?}"
-    );
-    for member in members {
-        let held = mgr.peers[&key(member)].transport_config.local_ipv6_nexthop;
-        assert_eq!(held, Some("2001:db8::1".parse().unwrap()));
+    for slow_reads in [false, true] {
+        let (mut mgr, _rib_rx, event, members) = group_unlock_edit();
+        let _seen = members.map(|member| unlocking(&mut mgr, member));
+        let silent = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 13));
+        let (commands, _unread) = mpsc::channel(1024);
+        let handle = PeerHandle::from_parts(commands, tokio::spawn(std::future::pending()));
+        insert_test_managed_peer(&mut mgr, silent, handle, false);
+        let (operator, reads) = mpsc::channel(1);
+        mgr = mgr.with_operator_queries(reads);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        let readers = tokio::spawn(async move {
+            if !slow_reads {
+                return;
+            }
+            loop {
+                let (reply, row) = oneshot::channel();
+                let peer = key(silent);
+                let read = PeerManagerOperatorQuery::GetPeerState { peer, reply };
+                if operator.send(read.into()).await.is_err() || row.await.is_err() {
+                    break;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let edit = mgr.apply_peer_group_change_owned(event, keys(members));
+        let outcome = Box::pin(bounded(edit)).await;
+        let waited = started.elapsed();
+        readers.abort();
+        assert!(
+            matches!(outcome, OwnedCatalogMutationOutcome::Success),
+            "{outcome:?}"
+        );
+        assert_eq!(answered.load(Ordering::SeqCst) > 10, slow_reads);
+        // One read can be under way when the limit comes.
+        let limit = crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT;
+        assert!(
+            waited >= limit && waited < limit + Duration::from_secs(3),
+            "slow reads {slow_reads}: {waited:?}"
+        );
+        for member in members {
+            let held = mgr.peers[&key(member)].transport_config.local_ipv6_nexthop;
+            assert_eq!(held, Some("2001:db8::1".parse().unwrap()));
+        }
     }
 }
 

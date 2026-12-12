@@ -1677,6 +1677,50 @@ async fn wrapped_session_end_keeps_its_credit_and_precedes_the_next_primary_read
     assert_eq!(observed_group.try_recv().unwrap(), "");
 }
 
+/// The peer manager reads a peer's chain on the primary lane to learn that the
+/// RIB has handled that peer's earlier family unlock. While a build holds the
+/// unlock, only that read waits: other peers' input and the API's read pass.
+#[tokio::test]
+async fn primary_chain_read_follows_its_peers_held_family_unlock() {
+    let ipv6 = (Afi::Ipv6, Safi::Unicast);
+    let (mut manager, primary, _receivers) = cold_build_with_policy_members(2048, 2);
+    let (peer, other) = (receiver(1), receiver(2));
+    let chain = |peer| {
+        let (reply, response) = oneshot::channel();
+        (
+            RibUpdate::QueryInstalledExportChain { peer, reply },
+            response,
+        )
+    };
+    manager.reserve_first_group_writer(RibUpdate::PeerFamilySendable {
+        peer,
+        session_id: 1,
+        family: ipv6,
+        add_path_send_limit: None,
+    });
+    let (read, mut after_unlock) = chain(peer);
+    primary.try_send(read).unwrap();
+    let (read, mut others) = chain(other);
+    primary.try_send(read).unwrap();
+    let (marker, update) = other_marker();
+    primary.try_send(update).unwrap();
+    assert_eq!(build_turns_until_installed(&mut manager, marker).await, 0);
+    assert!(others.try_recv().is_ok(), "another peer's read waited");
+    let (read, mut api) = chain(peer);
+    manager.serve_general_query(read);
+    assert!(api.try_recv().is_ok(), "the API's read waited");
+    assert!(matches!(
+        after_unlock.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    commit_claimed_writer(&mut manager);
+    assert!(manager.peer_sendable_families[&peer].contains(&ipv6));
+    let read = manager.take_first_group_deferred_intent().unwrap();
+    manager.handle_update(read);
+    assert!(after_unlock.try_recv().is_ok());
+}
+
 type Answered = Box<dyn FnMut(&RibManager) -> bool>;
 
 // `message` reaches the primary FIFO behind a retained session end. It holds

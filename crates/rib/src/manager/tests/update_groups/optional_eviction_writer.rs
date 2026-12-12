@@ -305,6 +305,23 @@ async fn family_unlock_holds_the_head_behind_a_session_end_during_optional_evict
             manager.first_group_primary_intake(&state()),
             Intake::Retain
         ));
+        // A chain read behind the retained change replays after it. The API's
+        // read, on the general lane, does not wait.
+        let read = RibUpdate::QueryInstalledExportChain {
+            peer,
+            reply: oneshot::channel().0,
+        };
+        assert!(matches!(
+            manager.first_group_primary_intake(&read),
+            Intake::Apply
+        ));
+        manager.retain_first_group_intent(state());
+        assert!(matches!(
+            manager.first_group_primary_intake(&read),
+            Intake::Retain
+        ));
+        assert!(matches!(manager.first_group_intake(&read), Intake::Apply));
+        manager.first_group_deferred_intents.pop_back();
 
         primary
             .try_send(RibUpdate::PeerDown {

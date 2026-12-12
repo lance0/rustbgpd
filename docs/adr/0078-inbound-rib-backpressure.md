@@ -508,12 +508,16 @@ That confirmation also kept a peer-group edit from queuing every member's IPv6
 table at once, ahead of all other sessions' routes. A group edit or a reload
 generation therefore still waits for the RIB to handle one neighbor's unlock
 before it gives the next neighbor its first IPv6 next hop. The RIB may send
-part of a large table after that. The wait cannot fail the edit. All waits of one edit share two minutes, the budget of the other
-policy walks over many neighbors; after that the remaining tables queue at
-once, so a stuck RIB holds the edit once and not once per neighbor. A neighbor
-that waited takes its limits even if it has come to hold peer input meanwhile.
-Not paced are edits of single neighbors, and neighbors whose IPv4 routes use
-Extended Next Hop: their sessions report only that a full refresh is due.
+part of a large table after that. The wait cannot fail the edit. All waits of
+one edit share two minutes of wall time, the budget of the other policy walks
+over many neighbors; after that the remaining tables queue at once, so a stuck
+RIB holds the edit once and not once per neighbor. The wait is best effort
+while the RIB's queue is full: if a session's unlock waits behind peer input
+it holds, the next neighbor may queue its own before the RIB has handled that
+one. A neighbor that waited takes its limits even if it has come to hold peer
+input meanwhile. Not paced are edits of single neighbors, and neighbors whose
+IPv4 routes use Extended Next Hop: their sessions report only that a full
+refresh is due.
 
 A session that holds only its own export-policy report or IPv6 unlock holds no
 peer input, so it refuses no change. New peer input stays unread meanwhile, as
