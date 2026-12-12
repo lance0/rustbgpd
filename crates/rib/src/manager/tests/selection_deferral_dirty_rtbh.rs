@@ -4626,13 +4626,10 @@ fn proof_refused_in_the_last_release_page_still_delivers_the_whole_table() {
         }
         assert!(ended, "{rows} rows: End-of-RIB is sent");
         assert_eq!(wire.len(), rows as usize);
-        #[expect(clippy::float_cmp, reason = "the gauge holds a small integer")]
-        {
-            assert_eq!(
-                adj_out_gauge(&manager, observer, "ipv4_unicast"),
-                f64::from(rows)
-            );
-        }
+        assert_eq!(
+            adj_out_gauge(&manager, observer, "ipv4_unicast"),
+            f64::from(rows)
+        );
         assert!(!manager.dirty_peers.contains(&observer));
         assert!(manager.group_recovery_fallback(observer).is_none());
         // The waiter joined in the hold too.
