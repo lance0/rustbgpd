@@ -3832,6 +3832,8 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_fdb_nhg_drift_groups_replaced_total` | FDB nexthop groups re-created or replaced after kernel drift. Investigate sustained increases alongside member repairs for competing kernel writers. |
 | `evpn_fdb_nhg_orphans_cleaned_total` | Unreferenced rustbgpd-tagged FDB nexthops removed by ownership-aware garbage collection. Sustained growth outside restart recovery indicates unstable group membership or cleanup churn. |
 | `evpn_fdb_nhg_drift_disabled_total` | Permanent dump failures that disabled FDB-NHG drift recovery for this daemon lifetime. Any increase means automatic repair is unavailable; use the accompanying error to correct kernel support, privilege, or netlink-message failures, then restart the daemon. |
+| `evpn_fdb_nhg_pending_deletes{layer,reason}` | Retired rustbgpd-tagged FDB nexthop IDs waiting for garbage collection, split by `layer` (`l2` or `l3`) and `reason` (`held_by_reference` for IDs still named by a live kernel FDB row or surviving group and re-checked on the drift cadence, `delete_failed` for transient kernel delete failures retried on drain passes, and `pending` for newly retired IDs not yet checked by a census). Lets operators separate foreign-held groups from stuck kernel deletes. |
+| `evpn_fdb_nhg_census_deferred_total` | Nexthop garbage-collection passes deferred because the namespace-wide kernel reference census failed or timed out (nothing is deleted without a complete same-pass census). |
 | `evpn_single_active_backup_active` | Distinct (VNI, ESI, Ethernet Tag) single-active groups currently retargeted to a backup PE during the post-failover window |
 
 For an instance with `duplicate_ip_detection.enabled = true`, investigate an

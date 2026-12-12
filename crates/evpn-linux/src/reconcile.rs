@@ -742,6 +742,27 @@ enum InventoryRead {
     L3Nexthops,
 }
 
+/// Why a retired tagged nexthop ID is still waiting in `pending_deletes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingDeleteState {
+    /// Newly retired; checked on the next drain pass immediately.
+    Fresh,
+    /// Census showed no reference, but `del_nexthop` returned a transient or
+    /// conflict error; retried on subsequent drain passes.
+    DeleteFailed,
+    /// Census confirmed a live FDB or nexthop-group reference; skipped on
+    /// ordinary drains and re-checked on the `periodic_dump` drift cadence.
+    HeldByReference,
+}
+
+/// Result of one [`ReconcileActor::collect_unreferenced_nexthops`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CollectOutcome {
+    all_deleted: bool,
+    census_ran: bool,
+    census_failed: bool,
+}
+
 /// Internal mutable state — separated so [`ReconcileActor::reconcile_once`]
 /// borrows it disjointly from `dataplane`.
 #[derive(Debug)]
@@ -849,7 +870,10 @@ struct ActorState {
     managed_permanent_failures: BTreeMap<ManagedNetdevOpKey, ManagedFailure>,
     /// Locally unreferenced nexthops awaiting kernel reference checks and deletion.
     /// Keep their allocator slots reserved until a delete is acknowledged.
-    pending_deletes: BTreeSet<u32>,
+    pending_deletes: BTreeMap<u32, PendingDeleteState>,
+    /// Timestamp of the last completed census that left at least one
+    /// `HeldByReference` pending delete; gates re-checks to `periodic_dump`.
+    last_held_delete_check: Option<Instant>,
     /// `(VNI, MAC)` keys we've already warned about for the
     /// ADR-0059 IPv6-alias fallback. The diff pass emits the set of
     /// keys *currently* in fallback on every reconcile; the actor
@@ -1116,7 +1140,8 @@ impl ActorState {
             managed_retry: RetrySchedule::new(),
             managed_permanent_failures: BTreeMap::new(),
             l3_retry: RetrySchedule::new(),
-            pending_deletes: BTreeSet::new(),
+            pending_deletes: BTreeMap::new(),
+            last_held_delete_check: None,
             warned_ipv6_fallback: BTreeSet::new(),
             warned_foreign_fdb: BTreeSet::new(),
             warned_foreign_l3: BTreeSet::new(),
@@ -2115,7 +2140,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         };
 
         // Batch nexthop retirement after this pass's L2 FDB writes.
-        self.drain_pending_deletes().await;
+        let l2_drain = self.drain_pending_deletes().await;
 
         // ADR-0059 slice 3b: one-shot stale-NHID cleanup. Anything
         // still in `adopted_unreferenced` after the first reconcile's
@@ -2977,7 +3002,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
             // L3 FDB-NHG GC runs after this pass's first drain, so
             // retry anything it just queued now, as the L2 GC gets.
-            self.drain_pending_deletes().await;
+            // Avoid a second namespace-wide census in the same turn when
+            // the L2 drain already ran (or failed) and L3 queued no fresh IDs.
+            let l3_queued_fresh = self
+                .state
+                .pending_deletes
+                .values()
+                .any(|state| *state == PendingDeleteState::Fresh);
+            if !l2_drain.census_failed && (!l2_drain.census_ran || l3_queued_fresh) {
+                let _ = self.drain_pending_deletes().await;
+            }
         } else {
             self.state.last_l3_drop_counts.clear();
             self.state.l3_permanent_failures.clear();
@@ -3400,34 +3434,95 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         (applied, failed)
     }
 
-    async fn drain_pending_deletes(&mut self) {
-        let candidates = self.state.pending_deletes.iter().copied().collect();
-        self.collect_unreferenced_nexthops(candidates, false).await;
+    /// Drain retired nexthop IDs in `pending_deletes`.
+    ///
+    /// Newly retired IDs (`Fresh`) and transient delete failures
+    /// (`DeleteFailed`) run a fresh reference census immediately. IDs already
+    /// confirmed as referenced (`HeldByReference`) are skipped on ordinary
+    /// drains and re-checked on the `periodic_dump` drift cadence (or
+    /// piggybacked when a `Fresh`/`DeleteFailed` ID already runs a census in
+    /// the same pass).
+    async fn drain_pending_deletes(&mut self) -> CollectOutcome {
+        if self.state.pending_deletes.is_empty() {
+            self.state.last_held_delete_check = None;
+            return CollectOutcome {
+                all_deleted: true,
+                census_ran: false,
+                census_failed: false,
+            };
+        }
+        let has_immediate = self
+            .state
+            .pending_deletes
+            .values()
+            .any(|state| *state != PendingDeleteState::HeldByReference);
+        let held_due = self
+            .state
+            .last_held_delete_check
+            .is_none_or(|t| t.elapsed() >= self.config.periodic_dump);
+        if !has_immediate && !held_due {
+            return CollectOutcome {
+                all_deleted: false,
+                census_ran: false,
+                census_failed: false,
+            };
+        }
+        let candidates = self.state.pending_deletes.keys().copied().collect();
+        let outcome = self.collect_unreferenced_nexthops(candidates, false).await;
+        if outcome.census_ran {
+            if self
+                .state
+                .pending_deletes
+                .values()
+                .any(|state| *state == PendingDeleteState::HeldByReference)
+            {
+                self.state.last_held_delete_check = Some(Instant::now());
+            } else {
+                self.state.last_held_delete_check = None;
+            }
+        }
+        outcome
     }
 
     /// Local ownership decides which IDs we may retire, not whether the kernel
     /// still uses them. In particular, deleting a referenced group removes the
     /// VXLAN self rows that name it. Work from a complete namespace-wide dump,
     /// not the subset of bridge rows attributable to configured VNIs.
+    ///
+    /// Safety: no ID is ever deleted without a census from this same call
+    /// proving no FDB row or surviving nexthop group references it.
     async fn collect_unreferenced_nexthops(
         &mut self,
         candidates: Vec<u32>,
         adoption: bool,
-    ) -> bool {
+    ) -> CollectOutcome {
         // The unknown row may still reference a tagged NHID that a
         // refcount already released; settle before deleting any.
         if self.state.pending_fdb_attempt.is_some() {
             tracing::debug!("pending NHID deletes withheld until the FDB attempt settles");
-            return false;
+            return CollectOutcome {
+                all_deleted: false,
+                census_ran: false,
+                census_failed: false,
+            };
         }
         if candidates.is_empty() {
-            return true;
+            return CollectOutcome {
+                all_deleted: true,
+                census_ran: false,
+                census_failed: false,
+            };
         }
         let mut refs = match self.dataplane.fdb_nexthop_references().await {
             Ok(refs) => refs,
             Err(error) => {
+                self.state.fdb_nhg_drift_since_report.census_deferred += 1;
                 tracing::warn!(%error, "nexthop GC deferred: incomplete kernel reference dump");
-                return false;
+                return CollectOutcome {
+                    all_deleted: false,
+                    census_ran: false,
+                    census_failed: true,
+                };
             }
         };
         let (groups, members): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|&id| {
@@ -3437,12 +3532,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut ok = true;
         for id in groups {
             self.state.progress.checkpoint();
-            if !refs.fdb_ids.contains(&id) {
-                if self.delete_retired_nexthop(id, adoption).await {
-                    refs.groups.remove(&id);
-                } else {
-                    ok = false;
+            if refs.fdb_ids.contains(&id) {
+                if !adoption && let Some(entry) = self.state.pending_deletes.get_mut(&id) {
+                    *entry = PendingDeleteState::HeldByReference;
                 }
+            } else if self.delete_retired_nexthop(id, adoption).await {
+                refs.groups.remove(&id);
+            } else {
+                ok = false;
             }
         }
         if !members.is_empty() {
@@ -3454,12 +3551,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             for id in members {
                 self.state.progress.checkpoint();
-                if !refs.fdb_ids.contains(&id) {
+                if refs.fdb_ids.contains(&id) {
+                    if !adoption && let Some(entry) = self.state.pending_deletes.get_mut(&id) {
+                        *entry = PendingDeleteState::HeldByReference;
+                    }
+                } else {
                     ok &= self.delete_retired_nexthop(id, adoption).await;
                 }
             }
         }
-        ok
+        CollectOutcome {
+            all_deleted: ok,
+            census_ran: true,
+            census_failed: false,
+        }
     }
 
     async fn delete_retired_nexthop(&mut self, id: u32, adoption: bool) -> bool {
@@ -3472,8 +3577,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 true
             }
             Err(error) => {
-                if !adoption && error.class() == FailureClass::Permanent {
-                    self.state.pending_deletes.remove(&id);
+                if !adoption {
+                    if error.class() == FailureClass::Permanent {
+                        self.state.pending_deletes.remove(&id);
+                    } else if let Some(entry) = self.state.pending_deletes.get_mut(&id) {
+                        *entry = PendingDeleteState::DeleteFailed;
+                    }
                 }
                 tracing::warn!(id, %error, "nexthop GC: delete failed; keeping ID reserved");
                 false
@@ -3605,7 +3714,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .copied()
             .filter(|id| !retain.contains(id))
             .collect();
-        self.collect_unreferenced_nexthops(candidates, true).await
+        self.collect_unreferenced_nexthops(candidates, true)
+            .await
+            .all_deleted
     }
 
     /// Rebuild the in-memory L3 FDB-NHG ownership map for an adopted
@@ -3776,7 +3887,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .copied()
             .filter(|id| !retain.contains(id))
             .collect();
-        self.collect_unreferenced_nexthops(candidates, true).await
+        self.collect_unreferenced_nexthops(candidates, true)
+            .await
+            .all_deleted
     }
 
     /// Release only the reconstructed group for this receipt. Raw NHIDs
@@ -6635,7 +6748,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // view. Never claim a clean drain: leave the GC and report
             // the remaining rows for the next startup's adoption sweep.
             if !fdb_drain_stopped && !l3_drain_withheld {
-                self.drain_pending_deletes().await;
+                self.state.last_held_delete_check = None;
+                let _ = self.drain_pending_deletes().await;
             }
             if l3_drain_withheld || !self.state.l3_owned.is_empty() {
                 tracing::warn!(
@@ -8849,24 +8963,43 @@ fn build_fdb_nexthop_status(state: &ActorState) -> FdbNexthopDataplaneStatus {
     groups.sort_by_key(|g| (g.vni, g.esi, g.ethernet_tag, g.group_id));
 
     // The retry queue is shared by L2 and L3 IDs; report each layer
-    // in its own field.
-    let pending = |is_layer: fn(u32) -> bool| {
-        u32::try_from(
-            state
-                .pending_deletes
-                .iter()
-                .filter(|id| is_layer(**id))
-                .count(),
+    // in its own fields, splitting held-by-reference from failed deletes.
+    let pending_counts = |is_layer: fn(u32) -> bool| {
+        let mut total = 0usize;
+        let mut held = 0usize;
+        let mut failed = 0usize;
+        for (&id, &reason) in &state.pending_deletes {
+            if !is_layer(id) {
+                continue;
+            }
+            total += 1;
+            match reason {
+                PendingDeleteState::HeldByReference => held += 1,
+                PendingDeleteState::DeleteFailed => failed += 1,
+                PendingDeleteState::Fresh => {}
+            }
+        }
+        (
+            u32::try_from(total).unwrap_or(u32::MAX),
+            u32::try_from(held).unwrap_or(u32::MAX),
+            u32::try_from(failed).unwrap_or(u32::MAX),
         )
-        .unwrap_or(u32::MAX)
     };
+    let (pending_delete_count, pending_delete_held_count, pending_delete_failed_count) =
+        pending_counts(crate::nh_id_alloc::NhIdAllocator::is_l2_ours);
+    let (l3_pending_delete_count, l3_pending_delete_held_count, l3_pending_delete_failed_count) =
+        pending_counts(crate::nh_id_alloc::NhIdAllocator::is_l3_ours);
     FdbNexthopDataplaneStatus {
         groups,
         orphan_nexthops_count: u32::try_from(state.adopted_unreferenced.len()).unwrap_or(u32::MAX),
-        pending_delete_count: pending(crate::nh_id_alloc::NhIdAllocator::is_l2_ours),
+        pending_delete_count,
+        pending_delete_held_count,
+        pending_delete_failed_count,
         l3_orphan_nexthops_count: u32::try_from(state.adopted_l3_unreferenced.len())
             .unwrap_or(u32::MAX),
-        l3_pending_delete_count: pending(crate::nh_id_alloc::NhIdAllocator::is_l3_ours),
+        l3_pending_delete_count,
+        l3_pending_delete_held_count,
+        l3_pending_delete_failed_count,
         drift_recovery_disabled: state.drift_disabled,
     }
 }
@@ -9085,7 +9218,7 @@ where
                 if state.l3_groups.vtep_nh_is_orphan(&ip)
                     && let Some(member_id) = state.l3_groups.drop_vtep_nh(&ip)
                 {
-                    state.pending_deletes.insert(member_id);
+                    queue_pending_delete(state, member_id);
                 }
             }
         }
@@ -9174,13 +9307,13 @@ fn cleanup_l3_ref_delta(state: &mut ActorState, delta: crate::group_state::L3Ref
     };
     // A withdrawal (or a retired displaced row) released the group's
     // last route. GC rechecks kernel FDB references before deleting it.
-    state.pending_deletes.insert(id);
+    queue_pending_delete(state, id);
     for ip in members {
         state.progress.checkpoint();
         if state.l3_groups.vtep_nh_is_orphan(&ip)
             && let Some(id) = state.l3_groups.drop_vtep_nh(&ip)
         {
-            state.pending_deletes.insert(id);
+            queue_pending_delete(state, id);
         }
     }
 }
@@ -9194,13 +9327,13 @@ fn rollback_l3_partial_install(
         && let Some((tracked_id, _members)) = state.l3_groups.drop_unreferenced_group(&group_key)
     {
         debug_assert_eq!(tracked_id, expected_id, "L3 rollback ID mismatch");
-        state.pending_deletes.insert(tracked_id);
+        queue_pending_delete(state, tracked_id);
     }
     for (ip, id) in new_members.iter().rev() {
         state.progress.checkpoint();
         if state.l3_groups.vtep_nh_is_orphan(ip) {
             state.l3_groups.drop_vtep_nh(ip);
-            state.pending_deletes.insert(*id);
+            queue_pending_delete(state, *id);
         }
     }
 }
@@ -9294,7 +9427,7 @@ where
             if let Some(old_ip) = old_standby
                 && let Some(vtep_id) = state.groups.record_standby_unref(old_ip, group_key)
             {
-                state.pending_deletes.insert(vtep_id);
+                queue_pending_delete(state, vtep_id);
             }
         } else {
             // Member set drifted (e.g., re-install after
@@ -9325,13 +9458,13 @@ where
             for ip in removed {
                 state.progress.checkpoint();
                 if let Some(vtep_id) = state.groups.record_member_unref(ip, group_key) {
-                    state.pending_deletes.insert(vtep_id);
+                    queue_pending_delete(state, vtep_id);
                 }
             }
             if let Some(old_ip) = old_standby
                 && let Some(vtep_id) = state.groups.record_standby_unref(old_ip, group_key)
             {
-                state.pending_deletes.insert(vtep_id);
+                queue_pending_delete(state, vtep_id);
             }
         }
         g_id
@@ -9480,14 +9613,14 @@ where
     for ip in removed {
         state.progress.checkpoint();
         if let Some(vtep_id) = state.groups.record_member_unref(ip, group_key) {
-            state.pending_deletes.insert(vtep_id);
+            queue_pending_delete(state, vtep_id);
         }
     }
     // GC the old standby if the change unpinned its last reference.
     if let Some(old_ip) = old_standby
         && let Some(vtep_id) = state.groups.record_standby_unref(old_ip, group_key)
     {
-        state.pending_deletes.insert(vtep_id);
+        queue_pending_delete(state, vtep_id);
     }
     Ok(())
 }
@@ -9550,11 +9683,11 @@ fn release_fdb_nhg_group_refs(
                      group intent"
                 );
             }
-            state.pending_deletes.insert(id);
+            queue_pending_delete(state, id);
             for ip in members {
                 state.progress.checkpoint();
                 if let Some(vtep_id) = state.groups.record_member_unref(ip, group_key) {
-                    state.pending_deletes.insert(vtep_id);
+                    queue_pending_delete(state, vtep_id);
                 }
             }
             // ADR-0083: the group's standby pin died with the group's
@@ -9563,7 +9696,7 @@ fn release_fdb_nhg_group_refs(
             if let Some(ip) = standby
                 && let Some(vtep_id) = state.groups.record_standby_unref(ip, group_key)
             {
-                state.pending_deletes.insert(vtep_id);
+                queue_pending_delete(state, vtep_id);
             }
         }
     }
@@ -10330,7 +10463,7 @@ fn rollback_partial_install(
             state.groups.drop_unreferenced_group(&group_key)
     {
         debug_assert_eq!(tracked_id, expected_id, "rollback ID mismatch");
-        state.pending_deletes.insert(tracked_id);
+        queue_pending_delete(state, tracked_id);
     }
     // Members in reverse-creation order (the ADR-0083 standby NH, if
     // newly created this op, rides this list too — the orphan check
@@ -10347,7 +10480,7 @@ fn rollback_partial_install(
         state.progress.checkpoint();
         if state.groups.vtep_nh_is_orphan(ip) {
             state.groups.drop_vtep_nh(ip);
-            state.pending_deletes.insert(*id);
+            queue_pending_delete(state, *id);
         } else {
             tracing::debug!(
                 ?ip,
@@ -10357,6 +10490,12 @@ fn rollback_partial_install(
             );
         }
     }
+}
+
+/// Enqueue a newly retired tagged nexthop ID so the next drain pass checks
+/// kernel references immediately.
+fn queue_pending_delete(state: &mut ActorState, id: u32) {
+    state.pending_deletes.insert(id, PendingDeleteState::Fresh);
 }
 
 /// Bookkeeping once the kernel confirms tagged nexthop `id` is gone:
@@ -12434,10 +12573,10 @@ mod l3_delete_bookkeeping_tests {
             },
         };
         state.pending_deletes.extend([
-            NHG_TAG | 1,
-            L3_NHG_TAG | 1,
-            L3_VTEP_NH_TAG | 1,
-            L3_VTEP_NH_TAG | 2,
+            (NHG_TAG | 1, PendingDeleteState::HeldByReference),
+            (L3_NHG_TAG | 1, PendingDeleteState::DeleteFailed),
+            (L3_VTEP_NH_TAG | 1, PendingDeleteState::HeldByReference),
+            (L3_VTEP_NH_TAG | 2, PendingDeleteState::Fresh),
         ]);
         for id in [VTEP_NH_TAG | 7, VTEP_NH_TAG | 8] {
             state.adopted_unreferenced.insert(id, member(id));
@@ -12448,7 +12587,11 @@ mod l3_delete_bookkeeping_tests {
 
         let status = build_fdb_nexthop_status(&state);
         assert_eq!(status.pending_delete_count, 1);
+        assert_eq!(status.pending_delete_held_count, 1);
+        assert_eq!(status.pending_delete_failed_count, 0);
         assert_eq!(status.l3_pending_delete_count, 3);
+        assert_eq!(status.l3_pending_delete_held_count, 1);
+        assert_eq!(status.l3_pending_delete_failed_count, 1);
         assert_eq!(status.orphan_nexthops_count, 2);
         assert_eq!(status.l3_orphan_nexthops_count, 3);
     }
@@ -12480,7 +12623,7 @@ mod l3_delete_bookkeeping_tests {
     async fn l3_group_last_unref_clears_retry_bookkeeping() {
         let mut f = fixture();
         let id = install(&mut f).await;
-        f.actor.state.pending_deletes.insert(id);
+        queue_pending_delete(&mut f.actor.state, id);
 
         apply_remove_l3_fdb_nhg(
             &mut f.actor.dataplane,
@@ -12497,7 +12640,7 @@ mod l3_delete_bookkeeping_tests {
         f.actor.drain_pending_deletes().await;
         assert!(!f.handle.nexthop_ops().contains_key(&id));
         assert!(
-            !f.actor.state.pending_deletes.contains(&id),
+            !f.actor.state.pending_deletes.contains_key(&id),
             "confirmed delete must leave the retry queue"
         );
         assert_reused_id_survives(&mut f, id).await;
@@ -12531,7 +12674,7 @@ mod l3_delete_bookkeeping_tests {
             .state
             .l3_groups
             .record_group_install(key(), id, members().into_iter().collect());
-        f.actor.state.pending_deletes.insert(id);
+        queue_pending_delete(&mut f.actor.state, id);
         f.actor.state.adopted_l3_unreferenced.insert(
             id,
             KernelNexthop {
@@ -12552,7 +12695,7 @@ mod l3_delete_bookkeeping_tests {
             f.handle.nexthop_ops()
         );
         assert!(
-            !f.actor.state.pending_deletes.contains(&id),
+            !f.actor.state.pending_deletes.contains_key(&id),
             "confirmed delete must leave the retry queue"
         );
         assert!(

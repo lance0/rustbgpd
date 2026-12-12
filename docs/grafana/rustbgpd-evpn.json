@@ -337,7 +337,7 @@
       "id": 17,
       "type": "timeseries",
       "title": "FDB-NHG repair and cleanup",
-      "description": "Rates of repaired members, replaced groups, cleaned orphan nexthops, and permanent dump failures that disabled drift recovery. No generic installed-NHG total is exported.",
+      "description": "Rates of repaired members, replaced groups, cleaned orphan nexthops, permanent dump failures, and deferred reference censuses, plus current pending-delete counts by layer and reason. No generic installed-NHG total is exported.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 8, "w": 6, "x": 6, "y": 33},
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
@@ -345,7 +345,9 @@
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_members_repaired_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} members repaired/s", "refId": "A"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_groups_replaced_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} groups replaced/s", "refId": "B"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_orphans_cleaned_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} orphans cleaned/s", "refId": "C"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} drift disabled/s", "refId": "D"}
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} drift disabled/s", "refId": "D"},
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} census deferred/s", "refId": "E"},
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~\"$instance\"})", "legendFormat": "{{instance}} {{layer}} {{reason}} pending deletes", "refId": "F"}
       ]
     },
     {

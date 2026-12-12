@@ -141,6 +141,10 @@ struct State {
     /// leaves the latch unset" path.
     l3_adoption_dump_failures: u32,
     l3_adoption_dump_calls: u64,
+    /// Number of `fdb_nexthop_references` census calls issued.
+    fdb_nexthop_references_calls: u64,
+    /// Pending `fdb_nexthop_references` failures, consumed FIFO.
+    fdb_nexthop_references_failures: VecDeque<DataplaneError>,
     /// Nexthop IDs whose next `del_nexthop` fails with a transient
     /// I/O error. Each entry is consumed by one call for that ID.
     del_nexthop_failures: Vec<u32>,
@@ -282,6 +286,8 @@ impl InMemoryDataplane {
                 l3_devices: BTreeSet::new(),
                 l3_adoption_dump_failures: 0,
                 l3_adoption_dump_calls: 0,
+                fdb_nexthop_references_calls: 0,
+                fdb_nexthop_references_failures: VecDeque::new(),
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
                 l3_op_log: Vec::new(),
@@ -1796,6 +1802,10 @@ impl NexthopOps for InMemoryDataplane {
 
     async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
+        state.fdb_nexthop_references_calls += 1;
+        if let Some(e) = state.fdb_nexthop_references_failures.pop_front() {
+            return Err(e);
+        }
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -1859,6 +1869,15 @@ impl InMemoryHandle {
             .expect("poisoned")
             .kernel
             .insert_fdb(vni, entry);
+    }
+
+    /// Simulate an external FDB entry disappearing outside the actor.
+    pub fn force_remove_fdb(&self, vni: EvpnInstanceId, vlan: Option<u16>, mac: MacAddress) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .kernel
+            .remove_fdb_in_vlan(vni, mac, vlan);
     }
 
     /// Pre-load a local bridge master row, including external ownership markers.
@@ -2173,6 +2192,24 @@ impl InMemoryHandle {
             .expect("poisoned")
             .del_nexthop_failures
             .push(id);
+    }
+
+    /// Fail the next `fdb_nexthop_references` census with `error`.
+    pub fn inject_fdb_nexthop_references_failure(&self, error: DataplaneError) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_failures
+            .push_back(error);
+    }
+
+    /// Count of `fdb_nexthop_references` census calls issued so far.
+    #[must_use]
+    pub fn fdb_nexthop_references_calls(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_calls
     }
 
     /// Out-of-band kernel-side group-member-set mutation. Replaces
