@@ -197,6 +197,8 @@ fn clean_end_of(manager: &mut RibManager, address: Ipv4Addr, session_id: u64) {
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
+    // The actor finishes private retirement before it admits the next session.
+    drain_source_departure(manager);
 }
 
 /// `stuck_withdraw`: the delete happens before the session ends, behind a

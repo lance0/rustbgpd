@@ -147,6 +147,12 @@ pub(super) struct SourceDeparture {
     progress: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PrivateRetirement {
+    Teardown { had_input: bool },
+    GracefulRestart,
+}
+
 impl SourceDeparture {
     fn private_only(source: PeerId, private: PrivateTables, had_input: bool) -> Self {
         Self {
@@ -607,15 +613,20 @@ impl RibManager {
         &mut self,
         source: PeerId,
         mut tables: PrivateTables,
-        had_input: bool,
+        reason: PrivateRetirement,
     ) {
-        // A live job frees rows only after delivery. A table without entries
-        // owns only storage, so it adds a page only if that storage outlasts
-        // this poll's allowance.
-        let inline_entries = if self.source_departure.is_some() {
-            0
-        } else {
-            crate::loc_rib::REGISTRATION_PAGE_SIZE
+        // GR entry already walked the input for retention. Leave every
+        // outbound row for a later poll; the retained input has not departed.
+        // Empty tables can still release storage within the shared allowance.
+        let (inline_entries, had_input) = match reason {
+            PrivateRetirement::GracefulRestart => (0, false),
+            // A live job frees rows only after delivery.
+            PrivateRetirement::Teardown { had_input } if self.source_departure.is_some() => {
+                (0, had_input)
+            }
+            PrivateRetirement::Teardown { had_input } => {
+                (crate::loc_rib::REGISTRATION_PAGE_SIZE, had_input)
+            }
         };
         if tables.visible_entries() <= inline_entries {
             tables.retire_page(self);

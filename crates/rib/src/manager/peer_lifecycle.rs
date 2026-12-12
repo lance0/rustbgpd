@@ -14,6 +14,7 @@ use super::distribution::OutboundCommitBatch;
 use super::eor_hold::{EorHold, EorTrigger};
 use super::helpers::prefix_family;
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
+use super::source_departure::PrivateRetirement;
 use super::{
     ExactExportKey, LiveSessionRecord, MAX_LIVE_SESSIONS_PER_PEER, PolicyFilteredRouteKey,
     RibManager,
@@ -764,7 +765,7 @@ impl RibManager {
             if let Some(history) = self.policy_filtered_routes.remove(&peer) {
                 private.add_denials(history);
             }
-            self.attach_private_departure(peer, private, had_input);
+            self.attach_private_departure(peer, private, PrivateRetirement::Teardown { had_input });
             if had_input
                 && self
                     .source_departure
@@ -818,7 +819,11 @@ impl RibManager {
     ) -> bool {
         self.clear_outbound_peer_state_inner(peer, private.as_mut());
         if let Some(private) = private {
-            self.attach_private_departure(peer, private, true);
+            self.attach_private_departure(
+                peer,
+                private,
+                PrivateRetirement::Teardown { had_input: true },
+            );
             self.source_departure
                 .as_mut()
                 .expect("detached reset input")
@@ -2150,7 +2155,9 @@ impl RibManager {
     /// classification (`peer_is_rr_client`) stay out: GR keeps them for stale
     /// routes and the returning peer; terminal `PeerDown` removes them.
     pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
-        self.clear_outbound_peer_state_inner(peer, None);
+        let mut private = super::private_departure::PrivateTables::default();
+        self.clear_outbound_peer_state_inner(peer, Some(&mut private));
+        self.attach_private_departure(peer, private, PrivateRetirement::GracefulRestart);
     }
 
     #[expect(

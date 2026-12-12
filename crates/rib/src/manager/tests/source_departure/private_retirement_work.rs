@@ -31,6 +31,65 @@ pub(super) fn fill_private(
     attrs
 }
 
+#[tokio::test(start_paused = true)]
+async fn gr_entry_defers_private_rows_and_keeps_the_stale_source() {
+    for (receivers, rows) in [(8, 4_096), (32, 8_192), (8, 1)] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let _outputs: Vec<_> = (0..receivers)
+            .map(|index| join(&mut manager, index, Shape::Private))
+            .collect();
+        let peer = member(0);
+        manager.handle_update(
+            crate::manager::tests::lifecycle::test_session_routes_received(
+                peer,
+                1,
+                vec![make_route(probe_prefix(), member_addr(0))],
+            ),
+        );
+        drain_route_chunks(&mut manager);
+        let old = fill_private(&mut manager, peer, rows);
+        manager.handle_update(RibUpdate::PeerGracefulRestart {
+            session_id: 1,
+            peer,
+            restart_time: 120,
+            stale_routes_time: 360,
+            gr_families: vec![V4],
+            peer_notification_gr: false,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        });
+        assert!(!manager.adj_ribs_out.contains_key(&peer));
+        assert!(!manager.outbound_peers.contains_key(&peer));
+        assert_eq!(
+            old.strong_count(),
+            rows as usize,
+            "GR entry freed private rows"
+        );
+        let mut peak = 0;
+        for _ in 0..32 {
+            if manager.source_departure.is_none() {
+                break;
+            }
+            let before = old.strong_count();
+            manager.advance_source_departure();
+            peak = peak.max(before - old.strong_count());
+        }
+        assert!(manager.source_departure.is_none());
+        assert_eq!(old.strong_count(), 0);
+        assert_eq!(peak, REGISTRATION_PAGE_SIZE.min(rows as usize));
+        assert!(manager.gr_peers[&peer].contains(&V4));
+        assert!(
+            manager
+                .loc_rib
+                .get(&Prefix::V4(probe_prefix()))
+                .unwrap()
+                .is_stale
+        );
+    }
+}
+
 /// Recorded pages of each kind: source input, then detached private tables.
 pub(super) fn recorded_pages(metrics: &BgpMetrics) -> [u64; 2] {
     let counts = histogram_sample_counts_by_label(
