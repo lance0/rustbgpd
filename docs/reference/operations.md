@@ -3822,13 +3822,6 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_ip_vrf_origination_suppressed_total{vrf,reason}` | Type 5 candidates withheld because the IP-VRF is not ready, the address family does not match, or the overlay index (interface-less, GW-IP or ESI form) is invalid |
 | `evpn_ip_vrf_originated_routes{vrf}` | Locally originated Type 5 routes currently advertised from each IP-VRF |
 | `evpn_ip_vrf_installed_routes{vrf}` | Remote Type 5 routes currently owned in each IP-VRF kernel table |
-
-These series use the live operator-facing IP-VRF name, so a runtime add
-appears under its configured name rather than the L3VNI. The observed and
-installed gauges are removed when the IP-VRF leaves the configuration;
-`evpn_ip_vrf_observed_routes_filtered_total` is a counter and keeps its last
-value, so a deleted VRF's old label remains until restart and a re-add under
-a new name starts a new series.
 | `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |
 | `evpn_l2_remote_route_drops{vni,reason}` | Current remote Type 1 EAD-per-EVI, Type 2 and Type 3 IMET routes that select a local L2VNI but that the VTEP does not program, by local VNI and reason. A route selects an instance by VNI (the IMET PMSI label) and route target, or a VLAN-aware bundle member by route target and Ethernet Tag. `ethernet_tag_mismatch` means the route carries another Ethernet Tag than the instance (`0` for `vlan_based` rows). `vni_mismatch` means a bundle member's route target and Ethernet Tag select the route but its VNI differs (locally assigned VNIs are unsupported). `multihoming_unsupported` counts multi-homed Type 2 and EAD-per-EVI routes for a bundle member. The routes stay in Adj-RIB-In and are still reflected. `rbgp evpn instances` shows the same counts per instance. |
 | `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. No MAC or interface name is a label. |
@@ -3840,6 +3833,13 @@ a new name starts a new series.
 | `evpn_fdb_nhg_orphans_cleaned_total` | Unreferenced rustbgpd-tagged FDB nexthops removed by ownership-aware garbage collection. Sustained growth outside restart recovery indicates unstable group membership or cleanup churn. |
 | `evpn_fdb_nhg_drift_disabled_total` | Permanent dump failures that disabled FDB-NHG drift recovery for this daemon lifetime. Any increase means automatic repair is unavailable; use the accompanying error to correct kernel support, privilege, or netlink-message failures, then restart the daemon. |
 | `evpn_single_active_backup_active` | Distinct (VNI, ESI, Ethernet Tag) single-active groups currently retargeted to a backup PE during the post-failover window |
+
+These series use the live operator-facing IP-VRF name, so a runtime add
+appears under its configured name rather than the L3VNI. The observed and
+installed gauges are removed when the IP-VRF leaves the configuration;
+`evpn_ip_vrf_observed_routes_filtered_total` is a counter and keeps its last
+value, so a deleted VRF's old label remains until restart and a re-add under
+a new name starts a new series.
 
 For an instance with `duplicate_ip_detection.enabled = true`, investigate an
 increase in `evpn_duplicate_ip_threshold_exceeded_total` alongside the
