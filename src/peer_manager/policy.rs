@@ -414,7 +414,7 @@ pub(super) struct PolicyApplyFailure {
 
 impl PolicyApplyFailure {
     /// Whether the failure was a refusal raised before anything changed: a
-    /// qualification, or a session that refused the import install.
+    /// qualification, or a session that refused the first install sent to it.
     pub(super) fn refused_without_effect(&self) -> bool {
         self.code == RuntimeConfigPolicyFailureCode::PreflightRejected
     }
@@ -501,15 +501,6 @@ impl PolicySnapshotFailure {
             kind: PolicySnapshotFailureKind::RejectedNoEffect,
             rejection_class: PolicySnapshotRejectionClass::FailedPrecondition,
             code,
-            message: message.into(),
-        }
-    }
-
-    fn compensated(message: impl Into<String>) -> Self {
-        Self {
-            kind: PolicySnapshotFailureKind::FullyCompensated,
-            rejection_class: PolicySnapshotRejectionClass::Internal,
-            code: RuntimeConfigPolicyFailureCode::SessionApplyRejected,
             message: message.into(),
         }
     }
@@ -651,8 +642,8 @@ struct PolicySnapshotContext {
     operator_reads: OperatorReadAdmission,
     /// `Restore` when the snapshot replays chains captured as running
     /// (a generation or API rollback): it skips the forward qualification,
-    /// sends every import as a restore the session never refuses, and is not
-    /// itself unwound on failure, since unwinding a restore would reinstall
+    /// sends every import as a restore, never refused for missing Route
+    /// Refresh, and is not itself unwound on failure, since unwinding a restore would reinstall
     /// the candidate it is removing.
     install: rustbgpd_transport::ImportPolicyInstall,
     /// Sessions this transaction reset because a restored import chain could
@@ -861,6 +852,32 @@ fn import_refresh_refusal(peer_key: &PeerKey) -> String {
          withdraws its routes, apply the change, then enable it so the peer resends them under \
          the new chain"
     )
+}
+
+/// Whether the session answered an install of a chain it does not run by
+/// refusing it before any change, so it still runs the chain it had. The
+/// refusal of a restore is never one of these: there the session keeps the
+/// chain that was to be removed.
+fn refused_unchanged(
+    install: rustbgpd_transport::ImportPolicyInstall,
+    result: &Result<(), rustbgpd_transport::PeerCommandError>,
+) -> bool {
+    use rustbgpd_transport::PeerCommandError;
+    install == rustbgpd_transport::ImportPolicyInstall::Change
+        && matches!(
+            result,
+            Err(PeerCommandError::RouteRefreshUnsupported | PeerCommandError::PendingRibAdmission)
+        )
+}
+
+/// The operator-facing text of an install that [`refused_unchanged`] reports.
+fn install_refusal(peer_key: &PeerKey, error: &rustbgpd_transport::PeerCommandError) -> String {
+    match error {
+        rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported => {
+            import_refresh_refusal(peer_key)
+        }
+        error => format!("{peer_key}: {error}"),
+    }
 }
 
 /// The RFC 9003 shutdown communication of a session reset because its peer
@@ -1968,8 +1985,8 @@ impl PeerManager {
 
     /// Replay chains captured as running (`priors` of an earlier snapshot)
     /// after a later step of the same transaction failed. Unlike a forward
-    /// apply it is not qualified and never refused: a peer that reconnected
-    /// without Route Refresh while holding the candidate still gets its prior
+    /// apply it is not qualified, and never refused for missing Route Refresh:
+    /// a peer that reconnected without it while holding the candidate still gets its prior
     /// chain back, and since it cannot be asked to resend its routes under
     /// that chain, its session is reset instead
     /// ([`Self::reset_unrefreshable_restore`]). Returns the chains the
@@ -2730,8 +2747,10 @@ impl PeerManager {
         address: IpAddr,
         apply_error: &PolicyApplyFailure,
     ) -> PolicySnapshotFailure {
-        // A restore is never refused and never unwound, so its failure is
-        // ambiguous whatever the failing step.
+        // A restore is never refused for missing Route Refresh and never
+        // unwound, so its failure is ambiguous whatever the failing step. That
+        // includes the refusal of a session busy with a full RIB mailbox: it
+        // keeps the chain the restore was to remove.
         if context.install == rustbgpd_transport::ImportPolicyInstall::Restore {
             return PolicySnapshotFailure::ambiguous_code(
                 apply_error.code,
@@ -3315,6 +3334,7 @@ impl PeerManager {
                         "update_import_policy",
                     )
                     .await;
+                let refused = refused_unchanged(context.install, &import_result);
                 if let Err(error) = import_result {
                     if prestaged {
                         self.discard_prepared_export_destination(targets[0], None)
@@ -3323,10 +3343,6 @@ impl PeerManager {
                     // The session refused the change outright: nothing was
                     // installed, so no retry intent is owed and the unwind
                     // below is exact.
-                    let refused = matches!(
-                        error,
-                        rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported
-                    );
                     // Mirror the authoritative forward-import bail: bookkeeping
                     // retains the prior chain so the next call still sees the
                     // delta and retries, and `pending_refresh` carries the
@@ -3351,7 +3367,7 @@ impl PeerManager {
                                 format!(
                                     "failed to apply resolved policy to {}: import: {}",
                                     target.address,
-                                    import_refresh_refusal(peer_key)
+                                    install_refusal(peer_key, &error)
                                 ),
                             )
                         }
@@ -3361,7 +3377,7 @@ impl PeerManager {
                                 "failed to apply resolved policy to {}: import: {}; \
                                  already-applied peers restored",
                                 target.address,
-                                import_refresh_refusal(peer_key)
+                                install_refusal(peer_key, &error)
                             ),
                         ),
                         Ok(()) => PolicySnapshotFailure::ambiguous_code(
@@ -3410,6 +3426,7 @@ impl PeerManager {
                 )
                 .await
             };
+            let refused = refused_unchanged(context.install, &apply_result);
             if let Err(error) = apply_result {
                 if prestaged {
                     self.discard_prepared_export_destination(targets[0], None)
@@ -3422,6 +3439,10 @@ impl PeerManager {
                 // A restore's prior chains are the candidate it is removing,
                 // so a failed restore reasserts neither: the failing member's
                 // export install stays unknown and the outcome is ambiguous.
+                //
+                // A refused forward change left the prior chain installed, so
+                // there is nothing to reassert. Asking the same busy session
+                // again would only add a second refusal.
                 let restoring = context.install == rustbgpd_transport::ImportPolicyInstall::Restore;
                 let include_in_restore = !restoring
                     && !import_changed
@@ -3435,7 +3456,7 @@ impl PeerManager {
                         "{} export restore failed and is not unwound",
                         target.address
                     ))
-                } else if include_in_restore {
+                } else if include_in_restore || refused {
                     Ok(())
                 } else {
                     let restore_commands = self
@@ -3579,20 +3600,38 @@ impl PeerManager {
                 if include_in_restore {
                     captured.push(prior);
                 }
+                let nothing_applied = captured.is_empty() && !import_changed;
                 let prior_restore = self
                     .restore_resolved_policies(captured, context, require_clean_convergence)
                     .await;
                 let prior_restore_code = prior_restore.as_ref().err().map(|error| error.code);
                 let prior_restore = prior_restore.map_err(|error| error.to_string());
+                let code = if refused {
+                    RuntimeConfigPolicyFailureCode::PreflightRejected
+                } else {
+                    RuntimeConfigPolicyFailureCode::SessionApplyRejected
+                };
                 let restore_error = [failing_restore, failing_import_restore, prior_restore]
                     .into_iter()
                     .filter_map(Result::err)
                     .reduce(|folded, error| format!("{folded}; {error}"));
                 return Some(Err(match restore_error {
-                    None => PolicySnapshotFailure::compensated(format!(
-                        "failed to apply resolved policy to {}: export: {error}; already-applied peers restored",
-                        target.address
-                    )),
+                    // The first member refused before any chain changed.
+                    None if refused && nothing_applied => PolicySnapshotFailure::rejected_code(
+                        code,
+                        format!(
+                            "failed to apply resolved policy to {}: export: {}",
+                            target.address,
+                            install_refusal(peer_key, &error)
+                        ),
+                    ),
+                    None => PolicySnapshotFailure::compensated_code(
+                        code,
+                        format!(
+                            "failed to apply resolved policy to {}: export: {error}; already-applied peers restored",
+                            target.address
+                        ),
+                    ),
                     Some(restore_error) => PolicySnapshotFailure::ambiguous_code(
                         prior_restore_code
                             .unwrap_or(RuntimeConfigPolicyFailureCode::RollbackSessionRejected),
@@ -6486,11 +6525,8 @@ impl PeerManager {
         } else {
             Ok(())
         };
-        if install == rustbgpd_transport::ImportPolicyInstall::Change
-            && matches!(
-                import_apply_result,
-                Err(rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported)
-            )
+        if let Err(error) = &import_apply_result
+            && refused_unchanged(install, &import_apply_result)
         {
             // The session refused the change outright, so nothing moved:
             // restore the retry intent taken above and touch nothing else.
@@ -6498,7 +6534,7 @@ impl PeerManager {
             managed.pending_export_apply = had_pending_export_apply;
             return Err(PolicyApplyFailure {
                 code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                message: import_refresh_refusal(&peer_key),
+                message: install_refusal(&peer_key, error),
                 refresh_delivery_began: false,
             });
         }
@@ -6535,22 +6571,41 @@ impl PeerManager {
         let installed_peer = managed.transport_config.rib_peer.current(address);
 
         let export_apply_result = if export_changed {
-            if let Some(w) = work.as_deref_mut() {
-                w.export.unchanged = false;
-            }
             handle
                 .update_export_policy_timeout(export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
                 .await
         } else {
             Ok(())
         };
+        let export_refused = refused_unchanged(install, &export_apply_result);
+        if let Err(error) = &export_apply_result
+            && export_refused
+            && !import_changed
+        {
+            // As for a refused import: neither chain moved.
+            managed.pending_refresh = had_pending_refresh;
+            managed.pending_export_apply = had_pending_export_apply;
+            return Err(PolicyApplyFailure {
+                code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+                message: install_refusal(&peer_key, error),
+                refresh_delivery_began: false,
+            });
+        }
+        if export_changed
+            && !export_refused
+            && let Some(w) = work.as_deref_mut()
+        {
+            w.export.unchanged = false;
+        }
         let export_apply_failed = if let Err(error) = &export_apply_result {
             warn!(
                 peer = %address,
                 error = %error,
                 "failed to hot-apply export policy to peer session; retaining prior policy in daemon bookkeeping for retry"
             );
-            managed.export_install_unknown = true;
+            // A refusal proves the installed chain is the one recorded, if
+            // that was known before.
+            managed.export_install_unknown |= !export_refused;
             true
         } else {
             if export_changed {
@@ -6657,9 +6712,13 @@ impl PeerManager {
                 if needs_refresh {
                     managed.pending_refresh = true;
                 }
-                if needs_export_apply {
-                    managed.pending_export_apply = true;
-                }
+                // A refused export change left its side as it was, so only an
+                // older debt remains: the import alone is owed a restore.
+                managed.pending_export_apply = if export_refused {
+                    had_pending_export_apply
+                } else {
+                    managed.pending_export_apply || needs_export_apply
+                };
             }
             let mut detail = String::new();
             if import_bail {
@@ -8410,9 +8469,9 @@ impl PeerManager {
             }
             let refused = format!("failed to hot-apply the peer-group change to {peer}: {error}");
             let message = format!("{refused}; prior peers restored");
-            // As in the single-peer wrapper, only a refused policy step is
-            // proven to have left the failing member untouched; any other
-            // error may have applied part of its update.
+            // As in the single-peer wrapper, only a refusal of the member's
+            // first step is proven to have left it untouched; any other error
+            // may have applied part of its update.
             return match error {
                 PeerLifecycleError::Precondition(_) if total == 0 => {
                     OwnedCatalogMutationOutcome::RejectedNoEffect(
