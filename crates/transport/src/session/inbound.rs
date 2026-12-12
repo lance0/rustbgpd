@@ -1770,23 +1770,7 @@ impl PeerSession {
                 let Some(id) = session_end_id(&update) else {
                     continue;
                 };
-                // An own end behind the own restart end is a purge of the
-                // retained routes. The RIB never saw this session's PeerUp, so
-                // a predecessor may still own them: name it as well.
-                let predecessor = if kept_own_end && id == own_id {
-                    self.established.supersedes()
-                } else {
-                    None
-                };
-                kept_own_end |= id == own_id;
-                self.rib_backlog
-                    .push_back((late_session_end(update), OnRibAdmission::Nothing));
-                if let Some(session_id) = predecessor {
-                    self.rib_backlog.push_back((
-                        late_session_end(RibUpdate::PeerDown { peer, session_id }),
-                        OnRibAdmission::Nothing,
-                    ));
-                }
+                self.queue_session_end(peer, update, id, own_id, &mut kept_own_end);
             }
             if !kept_own_end {
                 self.rib_backlog.push_back((
@@ -1863,6 +1847,31 @@ impl PeerSession {
                 read.finish(&mut reserve).await;
             }
         });
+    }
+
+    /// Queue one end still behind the held `PeerUp`. An own end behind the
+    /// own restart end is a purge of the retained routes; the RIB never saw
+    /// this session's `PeerUp`, so also name the predecessor that may own them.
+    fn queue_session_end(
+        &mut self,
+        peer: rustbgpd_rib::PeerId,
+        update: RibUpdate,
+        id: u64,
+        own_id: u64,
+        kept_own_end: &mut bool,
+    ) {
+        let predecessor = (*kept_own_end && id == own_id)
+            .then(|| self.established.supersedes())
+            .flatten();
+        *kept_own_end |= id == own_id;
+        self.rib_backlog
+            .push_back((late_session_end(update), OnRibAdmission::Nothing));
+        if let Some(session_id) = predecessor {
+            self.rib_backlog.push_back((
+                late_session_end(RibUpdate::PeerDown { peer, session_id }),
+                OnRibAdmission::Nothing,
+            ));
+        }
     }
 
     /// The RIB manager is gone: like a failed blocking send, the held
