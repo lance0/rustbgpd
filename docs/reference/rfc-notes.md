@@ -666,14 +666,18 @@ negotiated the RFC 8538 N bit is sent as Cease / Hard Reset carrying 6/8 (RFC
 RFC 4271 §4.1 defines a 4096-byte maximum unless Extended Messages
 (RFC 8654) are negotiated. rustbgpd enforces negotiated limits:
 
-- **Inbound:** Message length > negotiated max is rejected with
-  NOTIFICATION (1, 2) — Bad Message Length. The raw length value is
-  included in the NOTIFICATION data field.
-- **Outbound:** Encode attempts beyond the negotiated max return an
-  internal encode error and the message is not sent.
-- **Negotiation behavior:** Sessions start at 4096-byte framing. If both
-  peers advertise capability code 6, max message length is raised to
-  65535 for that session; on session-down it resets to 4096.
+- **Inbound:** rustbgpd advertises capability code 6, so RFC 8654 §4
+  requires it to accept messages up to 65535 octets even when the peer did
+  not advertise the capability. A longer message is rejected with
+  NOTIFICATION (1, 2) — Bad Message Length, with the raw length value in
+  the data field.
+- **Outbound:** A message may exceed 4096 octets only when the peer
+  advertised capability code 6 (RFC 8654 §4). Otherwise encode fails and
+  the message is not sent.
+- **Negotiation behavior:** Sessions start at 4096-byte framing. Our
+  advertised capability raises the inbound receive limit to 65535 for the
+  session; the outbound limit follows the peer's capability. On session-down
+  both reset to 4096.
 
 ### Hold Time Floor
 
@@ -1738,8 +1742,9 @@ separate from control-plane-only families advertising F=1.
 ## RFC 8654 — Extended Message Support
 
 - Capability code 6, unconditionally advertised.
-- When both peers advertise, max message length is raised from 4096 to
-  65535 bytes for that session. Resets to 4096 on session-down.
+- Advertising it commits us to receive messages up to 65535 octets even if
+  the peer did not advertise it (RFC 8654 §3–§4). Sending above 4096 still
+  requires the peer's capability. Both limits reset to 4096 on session-down.
 - `ReadBuffer.set_max_message_len()` dynamically resizes on negotiation.
 - See ADR-0032.
 
