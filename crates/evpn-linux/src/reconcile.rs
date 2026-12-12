@@ -117,6 +117,40 @@ struct ManagedNetdevOpKey {
     name: [u8; rustbgpd_evpn::MAX_IFNAME_LEN],
 }
 
+#[derive(Debug)]
+struct ManagedFailure {
+    op: DataplaneOp,
+    blocker: Option<crate::snapshot::LinkIdentity>,
+}
+
+impl std::borrow::Borrow<DataplaneOp> for ManagedFailure {
+    fn borrow(&self) -> &DataplaneOp {
+        &self.op
+    }
+}
+
+fn managed_parent_blocker<'a>(
+    op: &DataplaneOp,
+    snapshot: &'a KernelSnapshot,
+) -> Option<&'a crate::snapshot::LinkIdentity> {
+    let bridge = match op {
+        DataplaneOp::CreateManagedVxlan { spec, .. } => &spec.bridge,
+        DataplaneOp::CreateManagedSvdVxlan { spec, .. } => &spec.bridge,
+        DataplaneOp::CreateManagedVlanUpper { spec, .. } => &spec.bridge,
+        DataplaneOp::CreateManagedL3Vxlan { spec, .. } => {
+            return snapshot
+                .link_names
+                .get(&spec.vrf)
+                .filter(|_| !snapshot.vrfs.contains_key(&spec.vrf));
+        }
+        _ => return None,
+    };
+    snapshot
+        .link_names
+        .get(bridge)
+        .filter(|_| !snapshot.links.contains_key(bridge))
+}
+
 /// The same independent key spaces used by L2 retry and permanent suppression.
 /// FDB operations also carry a phase: conversions can contain both a remove
 /// and an add for one `(VNI, MAC)` in the same complete plan.
@@ -799,11 +833,8 @@ struct ActorState {
     /// backoff, hammering netlink and blocking the ADR-0079 reap on
     /// each pass.
     l3_retry: RetrySchedule<L3OpKey>,
-    /// Per-bridge permanent-failure suppression for managed-netdev
-    /// bridge ops. Same fingerprint-equality semantics as the FDB /
-    /// BUM maps: changing the desired bridge shape clears the
-    /// suppression.
-    managed_permanent_failures: BTreeMap<ManagedNetdevOpKey, DataplaneOp>,
+    /// Managed creates also depend on the identity of a wrong-kind parent.
+    managed_permanent_failures: BTreeMap<ManagedNetdevOpKey, ManagedFailure>,
     /// Locally unreferenced nexthops awaiting kernel reference checks and deletion.
     /// Keep their allocator slots reserved until a delete is acknowledged.
     pending_deletes: BTreeSet<u32>,
@@ -2010,7 +2041,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     | DataplaneOp::RemoveManagedVlanUpper { .. }
             )
         });
-        let (applied, failed) = self.apply_plan(&plan, intent.remote_macs.as_ref()).await;
+        let (applied, failed) = self
+            .apply_plan(&plan, intent.remote_macs.as_ref(), &snapshot)
+            .await;
         // Runs after apply so a group torn down this pass (intent
         // withdrawal → RemoveFdbNhg) is already gone from owned state
         // and its stale suppression record is pruned in the same pass.
@@ -2950,6 +2983,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         &mut self,
         plan: &Plan,
         desired: &RemoteMacTable,
+        snapshot: &KernelSnapshot,
     ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
@@ -3279,9 +3313,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 | DataplaneOp::RemoveManagedVlanUpper { .. } => {
                                     let key = managed_op_key(op).expect("managed op has a key");
                                     self.state.managed_retry.record_success(key);
-                                    self.state
-                                        .managed_permanent_failures
-                                        .insert(key, op.clone());
+                                    let blocker = match &err {
+                                        DataplaneError::InvalidArgument(_) => {
+                                            managed_parent_blocker(op, snapshot).cloned()
+                                        }
+                                        _ => None,
+                                    };
+                                    self.state.managed_permanent_failures.insert(
+                                        key,
+                                        ManagedFailure {
+                                            op: op.clone(),
+                                            blocker,
+                                        },
+                                    );
                                 }
                                 _ => {
                                     self.state.retry.record_success(fdb_key_for_failed);
@@ -5611,9 +5655,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let vlan_uppers: BTreeSet<&str> = managed.vlan_uppers().map(|n| n.name.as_str()).collect();
 
         let before = self.state.managed_permanent_failures.len();
-        self.state
-            .managed_permanent_failures
-            .retain(|_, op| match op {
+        self.state.managed_permanent_failures.retain(|_, failure| {
+            if let Some(blocker) = &failure.blocker
+                && managed_parent_blocker(&failure.op, snapshot) != Some(blocker)
+            {
+                return false;
+            }
+            match &failure.op {
                 DataplaneOp::CreateManagedBridge { name, .. } => bridges.contains(name.as_str()),
                 DataplaneOp::RemoveManagedBridge { name, .. } => {
                     !bridges.contains(name.as_str()) && snapshot.links.contains_key(name)
@@ -5643,12 +5691,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     !vlan_uppers.contains(name.as_str()) && snapshot.vlan_uppers.contains_key(name)
                 }
                 _ => true,
-            });
+            }
+        });
         let removed = before.saturating_sub(self.state.managed_permanent_failures.len());
         if removed > 0 {
             tracing::debug!(
                 removed,
-                "pruned stale managed-netdev permanent-failure suppressions for withdrawn intent"
+                "pruned stale managed-netdev permanent-failure suppressions"
             );
         }
     }
@@ -6684,12 +6733,47 @@ fn desired_managed_netdev_statuses(
     desired
 }
 
+/// Index a single named reason per bridge only if there is an orphan to
+/// consider. A child scheduled for removal is still attached until a later
+/// dump proves otherwise. Desired children count even before their create.
+fn bridge_dependents<'a>(
+    managed: &'a ManagedNetdevTable,
+    snapshot: &'a KernelSnapshot,
+) -> BTreeMap<&'a str, &'a str> {
+    let mut users = BTreeMap::new();
+    for (parent, child) in managed
+        .vxlans()
+        .map(|v| (&v.spec.bridge, &v.name))
+        .chain(managed.svd_vxlans().map(|v| (&v.spec.bridge, &v.name)))
+        .chain(managed.vlan_uppers().map(|v| (&v.spec.bridge, &v.name)))
+    {
+        users.entry(parent.as_str()).or_insert(child.as_str());
+    }
+    for (parent, names) in snapshot.master_slaves.iter() {
+        if let Some(name) = names.first() {
+            users.entry(parent.as_str()).or_insert(name.as_str());
+        }
+    }
+    for (name, link) in &snapshot.vxlans {
+        if let Some(parent) = link.bridge.as_deref().or(link.master.as_deref()) {
+            users.entry(parent).or_insert(name);
+        }
+    }
+    for (name, upper) in &snapshot.vlan_uppers {
+        if let Some(parent) = upper.bridge.as_deref() {
+            users.entry(parent).or_insert(name);
+        }
+    }
+    users
+}
+
 fn unconfigured_managed_netdev_statuses(
     managed: &ManagedNetdevTable,
     snapshot: &KernelSnapshot,
     desired: &DesiredManagedNetdevNames,
     rows: &mut Vec<ManagedNetdevStatus>,
 ) {
+    let dependents = std::cell::LazyCell::new(|| bridge_dependents(managed, snapshot));
     for (name, link) in &snapshot.links {
         if desired.bridges.contains(name) {
             continue;
@@ -6708,6 +6792,7 @@ fn unconfigured_managed_netdev_statuses(
                 link,
                 stamps,
                 managed.owner_token(),
+                dependents.get(name.as_str()).copied(),
             ));
         }
     }
@@ -6833,7 +6918,7 @@ fn compute_managed_netdev_ops(
         return ops;
     };
 
-    compute_managed_netdev_orphan_reap_ops(snapshot, &desired, owner_token, &mut ops);
+    compute_managed_netdev_orphan_reap_ops(managed, snapshot, &desired, owner_token, &mut ops);
     ops
 }
 
@@ -7040,6 +7125,7 @@ fn vlan_upper_stamped_ours_incomplete(
 }
 
 fn compute_managed_netdev_orphan_reap_ops(
+    managed: &ManagedNetdevTable,
     snapshot: &KernelSnapshot,
     desired: &DesiredManagedNetdevNames,
     owner_token: &str,
@@ -7056,11 +7142,14 @@ fn compute_managed_netdev_orphan_reap_ops(
             });
         }
     }
+    let dependents = std::cell::LazyCell::new(|| bridge_dependents(managed, snapshot));
     for (name, link) in &snapshot.links {
         if desired.bridges.contains(name) {
             continue;
         }
-        if let Some(ownership_stamp) = safe_orphan_bridge_stamp_for_owner(link, owner_token) {
+        if let Some(ownership_stamp) = safe_orphan_bridge_stamp_for_owner(link, owner_token)
+            && !dependents.contains_key(name.as_str())
+        {
             ops.push(DataplaneOp::RemoveManagedBridge {
                 name: name.clone(),
                 ownership_stamp,
@@ -7107,7 +7196,14 @@ fn compute_managed_netdev_orphan_reap_ops(
         let Some(ownership_stamp) = safe_orphan_vrf_stamp_for_owner(link, owner_token) else {
             continue;
         };
-        if vrf_has_unremovable_vxlan_slave(snapshot, name, owner_token, &desired.l3vxlans) {
+        // Even a scheduled L3VXLAN removal can fail. Reap the VRF only
+        // once a later dump confirms every slave is gone.
+        if snapshot.master_slaves.contains_key(name)
+            || snapshot
+                .vxlans
+                .values()
+                .any(|link| link.master.as_deref() == Some(name))
+        {
             continue;
         }
         ops.push(DataplaneOp::RemoveManagedVrf {
@@ -7115,19 +7211,6 @@ fn compute_managed_netdev_orphan_reap_ops(
             ownership_stamp,
         });
     }
-}
-
-fn vrf_has_unremovable_vxlan_slave(
-    snapshot: &KernelSnapshot,
-    vrf_name: &str,
-    owner_token: &str,
-    desired_l3vxlan_names: &BTreeSet<String>,
-) -> bool {
-    snapshot.vxlans.iter().any(|(name, link)| {
-        link.master.as_deref() == Some(vrf_name)
-            && (desired_l3vxlan_names.contains(name)
-                || safe_orphan_l3vxlan_stamp_for_owner(link, owner_token).is_none())
-    })
 }
 
 fn desired_managed_bridge_status(
@@ -7273,13 +7356,19 @@ fn unconfigured_managed_bridge_status(
     link: &KernelLinkInfo,
     observed_stamps: Vec<String>,
     owner_token: Option<&str>,
+    dependent: Option<&str>,
 ) -> ManagedNetdevStatus {
     let safe_orphan =
         owner_token.is_none_or(|owner| safe_orphan_bridge_stamp_for_owner(link, owner).is_some());
     let (state, reason) = if safe_orphan {
         (
             ManagedNetdevState::Orphaned,
-            "rustbgpd-stamped bridge is not configured".to_string(),
+            dependent.map_or_else(
+                || "rustbgpd-stamped bridge is not configured".to_string(),
+                |child| {
+                    format!("rustbgpd-stamped bridge is not configured; reap blocked by {child}")
+                },
+            ),
         )
     } else {
         (
@@ -9438,8 +9527,8 @@ fn release_fdb_nhg_group_refs(
 /// op should be skipped (recorded shape unchanged), `false` if it
 /// should run (no record, or the shape changed since the failure
 /// — in which case the suppression is cleared as a side effect).
-fn check_permanent_suppression<K: Ord>(
-    map: &mut BTreeMap<K, DataplaneOp>,
+fn check_permanent_suppression<K: Ord, V: std::borrow::Borrow<DataplaneOp>>(
+    map: &mut BTreeMap<K, V>,
     key: &K,
     op: &DataplaneOp,
     surface: &'static str,
@@ -9447,6 +9536,7 @@ fn check_permanent_suppression<K: Ord>(
     let Some(recorded) = map.get(key) else {
         return false;
     };
+    let recorded = recorded.borrow();
     if recorded == op {
         tracing::trace!(
             ?op,
@@ -11403,17 +11493,19 @@ mod managed_netdev_tests {
         }));
         assert_eq!(
             compute_managed_netdev_ops(&table, &snapshot),
-            vec![
-                DataplaneOp::RemoveManagedL3Vxlan {
-                    name: "l3vxlan200".to_string(),
-                    ownership_stamp: "rustbgpd:l3vxlan:leaf-1:l3vxlan200".to_string(),
-                },
-                DataplaneOp::RemoveManagedVrf {
-                    name: "vrf200".to_string(),
-                    ownership_stamp: "rustbgpd:vrf:leaf-1:vrf200".to_string(),
-                },
-            ],
-            "L3VXLAN orphans must be reaped before their VRF"
+            vec![DataplaneOp::RemoveManagedL3Vxlan {
+                name: "l3vxlan200".to_string(),
+                ownership_stamp: "rustbgpd:l3vxlan:leaf-1:l3vxlan200".to_string(),
+            }],
+            "an L3VXLAN removal plan is not proof of detachment"
+        );
+        snapshot.vxlans.clear();
+        assert_eq!(
+            compute_managed_netdev_ops(&table, &snapshot),
+            vec![DataplaneOp::RemoveManagedVrf {
+                name: "vrf200".to_string(),
+                ownership_stamp: "rustbgpd:vrf:leaf-1:vrf200".to_string(),
+            }]
         );
     }
 
@@ -11998,6 +12090,54 @@ mod managed_netdev_tests {
     }
 
     #[test]
+    fn managed_bridge_reap_spares_desired_and_observed_dependents() {
+        let mut snapshot = KernelSnapshot::new();
+        snapshot.insert_link(link(
+            "br100",
+            10,
+            true,
+            vec!["rustbgpd:bridge:leaf-1:br100"],
+        ));
+        let empty = ManagedNetdevTable::from_bridge_map("leaf-1".into(), BTreeMap::new());
+        let held = |table: &ManagedNetdevTable, kernel: &KernelSnapshot, child: &str| {
+            let ops = compute_managed_netdev_ops(table, kernel);
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op, DataplaneOp::RemoveManagedBridge { .. })),
+                "{child}: {ops:?}"
+            );
+            let rows = build_managed_netdev_status(table, Some(kernel));
+            let bridge = rows.iter().find(|r| r.name == "br100").unwrap();
+            assert_eq!(bridge.state, ManagedNetdevState::Orphaned);
+            assert!(bridge.reason.contains(child), "{bridge:?}");
+        };
+        // A desired child may not be attached yet (including an in-pass create).
+        held(&vxlan_table(), &snapshot, "vxlan100");
+        held(&vlan_upper_table(), &snapshot, "br100.10");
+        std::sync::Arc::make_mut(&mut snapshot.master_slaves)
+            .insert("br100".into(), vec!["ce0".into()]);
+        held(&empty, &snapshot, "ce0");
+        std::sync::Arc::make_mut(&mut snapshot.master_slaves).clear();
+        snapshot.insert_vxlan(vxlan_link("other", 20, vec![], 200));
+        held(&empty, &snapshot, "other");
+        snapshot.remove_vxlan("other");
+        snapshot.insert_vlan_upper(vlan_upper_link(
+            "foreign.10",
+            21,
+            vec![],
+            Some("br100"),
+            Some(10),
+            true,
+        ));
+        held(&empty, &snapshot, "foreign.10");
+        snapshot.remove_vlan_upper("foreign.10");
+        assert!(matches!(
+            compute_managed_netdev_ops(&empty, &snapshot).as_slice(),
+            [DataplaneOp::RemoveManagedBridge { .. }]
+        ));
+    }
+
+    #[test]
     fn managed_netdev_ops_reap_only_exact_owner_orphans() {
         let table = ManagedNetdevTable::from_bridge_map("leaf-1".to_string(), BTreeMap::new());
         let mut snapshot = KernelSnapshot::new();
@@ -12059,10 +12199,7 @@ mod managed_netdev_tests {
         assert_eq!(
             ops,
             vec![
-                DataplaneOp::RemoveManagedBridge {
-                    name: "br100".to_string(),
-                    ownership_stamp: "rustbgpd:bridge:leaf-1:br100".to_string(),
-                },
+                // The orphaned VXLAN and foreign siblings still use br100.
                 DataplaneOp::RemoveManagedVxlan {
                     name: "vxlan100".to_string(),
                     ownership_stamp: "rustbgpd:vxlan:leaf-1:vxlan100".to_string(),

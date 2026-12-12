@@ -722,6 +722,14 @@ async fn managed_bridge_and_vxlan_make_instance_ready_round_trip_inner() {
     // every frame while the probe below still reported Ready.
     assert!(bridge.up, "managed bridge must be created up");
     assert!(vxlan.up, "managed VXLAN must be created up");
+    let busy = dp
+        .apply(&DataplaneOp::RemoveManagedBridge {
+            name: "brready".to_string(),
+            ownership_stamp: "rustbgpd:bridge:leaf-1:brready".to_string(),
+        })
+        .await
+        .expect_err("VXLAN must prevent bridge removal");
+    assert!(busy.to_string().contains("vxready100"), "{busy}");
 
     let after = dp.probe(&instances).await.expect("probe");
     assert_eq!(after.get(vni), Some(&InstanceProbe::Ready));
@@ -1072,13 +1080,14 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
         Some(l3vxlan_ifindex)
     );
 
-    restarted
+    let busy = restarted
         .apply(&DataplaneOp::RemoveManagedVrf {
             name: "vrf5000".to_string(),
             ownership_stamp: "rustbgpd:vrf:leaf-1:vrf5000".to_string(),
         })
         .await
         .expect_err("VRF remove must refuse while L3VXLAN is still enslaved");
+    assert_eq!(busy.class(), FailureClass::Transient);
 
     restarted
         .apply(&DataplaneOp::RemoveManagedL3Vxlan {
@@ -1279,11 +1288,50 @@ async fn managed_bridge_create_adopt_and_reap_round_trip_inner() {
         "unexpected error: {err}"
     );
 
+    // An operator can attach either kind of link after the last plan.
+    let remove = DataplaneOp::RemoveManagedBridge {
+        name: "brmgd".to_string(),
+        ownership_stamp: "rustbgpd:bridge:leaf-1:brmgd".to_string(),
+    };
+    run("ip", &["link", "add", "ce0", "type", "dummy"]);
+    run("ip", &["link", "set", "ce0", "master", "brmgd"]);
+    let err = restarted
+        .apply(&remove)
+        .await
+        .expect_err("CE port must prevent deletion");
+    assert!(err.to_string().contains("ce0"), "{err}");
+    let held = restarted.dump_snapshot().await.unwrap();
+    assert_eq!(held.links["brmgd"].ifindex, ifindex);
+    assert!(held.bridge_ports.contains_key("ce0"));
+    run("ip", &["link", "set", "ce0", "nomaster"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "link", "brmgd", "name", "svi10", "type", "vlan", "id", "10",
+        ],
+    );
+    let err = restarted
+        .apply(&remove)
+        .await
+        .expect_err("VLAN upper must prevent deletion");
+    assert!(err.to_string().contains("svi10"), "{err}");
+    let held = restarted.dump_snapshot().await.unwrap();
+    assert_eq!(held.vlan_uppers["svi10"].lower_ifindex, Some(ifindex));
+    run("ip", &["link", "del", "svi10"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "link", "brmgd", "name", "mv0", "type", "macvlan",
+        ],
+    );
+    let err = restarted
+        .apply(&remove)
+        .await
+        .expect_err("macvlan must prevent deletion");
+    assert!(err.to_string().contains("mv0"), "{err}");
+    run("ip", &["link", "del", "mv0"]);
     restarted
-        .apply(&DataplaneOp::RemoveManagedBridge {
-            name: "brmgd".to_string(),
-            ownership_stamp: "rustbgpd:bridge:leaf-1:brmgd".to_string(),
-        })
+        .apply(&remove)
         .await
         .expect("remove managed bridge");
     let removed = restarted.dump_snapshot().await.expect("dump after remove");
@@ -1325,6 +1373,33 @@ async fn managed_bridge_create_adopt_and_reap_round_trip_inner() {
     assert!(link.altnames.is_empty());
 
     run("ip", &["link", "add", "name", "brdummy", "type", "dummy"]);
+    let child = DataplaneOp::CreateManagedVxlan {
+        name: "vxblocked".into(),
+        spec: ManagedVxlanNetdevSpec {
+            bridge: "brdummy".into(),
+            local_ip: "10.0.0.1".parse().unwrap(),
+            dstport: 4789,
+            vni: 100,
+        },
+        ownership_stamp: "rustbgpd:vxlan:leaf-1:vxblocked".into(),
+    };
+    // A collision arriving between plan and apply needs another snapshot
+    // before the actor can suppress a specific parent identity.
+    assert_eq!(
+        restarted.apply(&child).await.unwrap_err().class(),
+        FailureClass::Transient
+    );
+    restarted.dump_snapshot().await.unwrap();
+    assert_eq!(
+        restarted.apply(&child).await.unwrap_err().class(),
+        FailureClass::Permanent
+    );
+    run("ip", &["link", "del", "brdummy"]);
+    run("ip", &["link", "add", "name", "brdummy", "type", "dummy"]);
+    assert_eq!(
+        restarted.apply(&child).await.unwrap_err().class(),
+        FailureClass::Transient
+    );
     let err = restarted
         .apply(&DataplaneOp::CreateManagedBridge {
             name: "brdummy".to_string(),
@@ -1333,7 +1408,7 @@ async fn managed_bridge_create_adopt_and_reap_round_trip_inner() {
         })
         .await
         .expect_err("same-name non-bridge link is foreign");
-    assert_eq!(err.class(), FailureClass::Permanent);
+    assert_eq!(err.class(), FailureClass::Transient);
     assert!(
         err.to_string().contains("non-bridge link"),
         "unexpected error: {err}"

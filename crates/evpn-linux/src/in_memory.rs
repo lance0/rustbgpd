@@ -739,7 +739,7 @@ impl InMemoryDataplane {
                 }
                 None => {
                     if state.kernel.link_name_exists(name) {
-                        return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                        return Err(crate::error::DataplaneError::Other(format!(
                             "managed bridge {name} cannot be created: desired name is occupied by a non-bridge link"
                         )));
                     }
@@ -767,6 +767,38 @@ impl InMemoryDataplane {
             } => match state.kernel.links.get(name) {
                 Some(link) if managed_bridge_has_exact_stamp(link, name, ownership_stamp) => {
                     let ifindex = link.ifindex;
+                    if let Some(child) = state
+                        .kernel
+                        .master_slaves
+                        .get(name)
+                        .and_then(|slaves| slaves.first())
+                        .or_else(|| {
+                            state
+                                .kernel
+                                .vxlans
+                                .values()
+                                .find(|v| {
+                                    v.master.as_ref() == Some(name)
+                                        || v.bridge.as_ref() == Some(name)
+                                })
+                                .map(|v| &v.name)
+                        })
+                        .or_else(|| {
+                            state
+                                .kernel
+                                .vlan_uppers
+                                .values()
+                                .find(|v| {
+                                    v.lower_ifindex == Some(ifindex)
+                                        || v.bridge.as_ref() == Some(name)
+                                })
+                                .map(|v| &v.name)
+                        })
+                    {
+                        return Err(crate::error::DataplaneError::Other(format!(
+                            "managed bridge {name} still in use by {child}"
+                        )));
+                    }
                     state.kernel.remove_link(name);
                     destroy_netdev(state, ifindex);
                 }
@@ -792,7 +824,7 @@ impl InMemoryDataplane {
                 }
                 None => {
                     if state.kernel.link_name_exists(name) {
-                        return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                        return Err(crate::error::DataplaneError::Other(format!(
                             "managed VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
                         )));
                     }
@@ -879,7 +911,7 @@ impl InMemoryDataplane {
                     }
                     None => {
                         if state.kernel.link_name_exists(name) {
-                            return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                            return Err(crate::error::DataplaneError::Other(format!(
                                 "managed SVD VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
                             )));
                         }
@@ -964,7 +996,7 @@ impl InMemoryDataplane {
                 }
                 None => {
                     if state.kernel.link_name_exists(name) {
-                        return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                        return Err(crate::error::DataplaneError::Other(format!(
                             "managed VRF {name} cannot be created: desired name is occupied by a non-VRF link"
                         )));
                     }
@@ -1003,9 +1035,12 @@ impl InMemoryDataplane {
                         .filter(|vxlan| vxlan.master.as_deref() == Some(name.as_str()))
                         .map(|vxlan| vxlan.name.as_str())
                         .collect();
+                    if let Some(extra) = state.kernel.master_slaves.get(name) {
+                        slaves.extend(extra.iter().map(String::as_str));
+                    }
                     if !slaves.is_empty() {
                         slaves.sort_unstable();
-                        return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                        return Err(crate::error::DataplaneError::Other(format!(
                             "managed VRF {name} cannot be removed while slave link(s) remain attached: {slaves:?}"
                         )));
                     }
@@ -1035,7 +1070,7 @@ impl InMemoryDataplane {
                 }
                 None => {
                     if state.kernel.link_name_exists(name) {
-                        return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                        return Err(crate::error::DataplaneError::Other(format!(
                             "managed L3VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
                         )));
                     }
@@ -1111,7 +1146,7 @@ impl InMemoryDataplane {
                 }
                 None => {
                     if state.kernel.link_name_exists(name) {
-                        return Err(crate::error::DataplaneError::InvalidArgument(format!(
+                        return Err(crate::error::DataplaneError::Other(format!(
                             "managed VLAN upper {name} cannot be created: desired name is occupied by a non-VLAN-upper link"
                         )));
                     }
@@ -1853,6 +1888,20 @@ impl InMemoryHandle {
     /// Replace the fake link inventory wholesale.
     pub fn set_links(&self, links: BTreeMap<String, KernelLinkInfo>) {
         self.state.lock().expect("poisoned").kernel.set_links(links);
+    }
+
+    /// Supply slaves of kinds not modelled as VXLAN links.
+    pub fn set_master_slaves(&self, master: &str, slaves: &[&str]) {
+        let mut state = self.state.lock().expect("poisoned");
+        let by_master = std::sync::Arc::make_mut(&mut state.kernel.master_slaves);
+        if slaves.is_empty() {
+            by_master.remove(master);
+        } else {
+            by_master.insert(
+                master.to_owned(),
+                slaves.iter().map(|s| (*s).to_owned()).collect(),
+            );
+        }
     }
 
     /// Replace the fake raw link-name inventory wholesale.
@@ -2754,7 +2803,7 @@ mod tests {
         .expect("L3VXLAN create must succeed");
 
         // The L3VXLAN is now enslaved to the VRF: removal must refuse
-        // permanently and leave the VRF in place (matches prod
+        // transiently and leave the VRF in place (matches prod
         // `remove_vrf`).
         let err = dp
             .apply(&DataplaneOp::RemoveManagedVrf {
@@ -2763,7 +2812,7 @@ mod tests {
             })
             .await
             .expect_err("VRF remove must refuse while a slave is attached");
-        assert_eq!(err.class(), crate::error::FailureClass::Permanent);
+        assert_eq!(err.class(), crate::error::FailureClass::Transient);
         assert!(
             err.to_string().contains("slave link(s) remain attached"),
             "unexpected error: {err}"

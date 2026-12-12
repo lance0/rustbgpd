@@ -588,28 +588,25 @@ impl Dataplane for LinuxDataplane {
         for (vni, dst, owned) in fdb_entries.flood {
             snap.insert_flood_row(vni, dst, owned);
         }
-        snap.set_link_names(cache.all_link_names.iter().cloned().collect());
-        snap.set_vxlans(
-            cache
-                .vxlan_links
-                .iter()
-                .map(|(name, link)| (name.clone(), link.clone()))
-                .collect(),
-        );
-        snap.set_vrfs(
-            cache
-                .vrfs
-                .iter()
-                .map(|(name, link)| (name.clone(), link.clone()))
-                .collect(),
-        );
-        snap.set_vlan_uppers(
-            cache
-                .vlan_upper_link_infos
-                .iter()
-                .map(|(name, link)| (name.clone(), link.clone()))
-                .collect(),
-        );
+        // Share the exact link identities and master index from this dump.
+        // The typed subsets alone omit collisions and unmodelled CE ports.
+        snap.link_names = Arc::clone(&cache.all_link_names);
+        snap.master_slaves = Arc::clone(&cache.master_slaves_by_name);
+        snap.vxlans = cache
+            .vxlan_links
+            .iter()
+            .map(|(n, l)| (n.clone(), l.clone()))
+            .collect();
+        snap.vrfs = cache
+            .vrfs
+            .iter()
+            .map(|(n, l)| (n.clone(), l.clone()))
+            .collect();
+        snap.vlan_uppers = cache
+            .vlan_upper_link_infos
+            .iter()
+            .map(|(n, l)| (n.clone(), l.clone()))
+            .collect();
         for (name, link) in &cache.bridges {
             // Only surface bridges with exactly one VXLAN port so
             // the diff loop's NotReady inference matches the probe
@@ -620,19 +617,22 @@ impl Dataplane for LinuxDataplane {
             } else {
                 None
             };
-            snap.insert_link(crate::snapshot::KernelLinkInfo {
-                ifindex: link.ifindex,
-                up: link.up,
-                bridge_name: name.clone(),
-                vlan_filtering: link.vlan_filtering,
-                altnames: link.altnames.clone(),
-                vxlan,
-                svd_vxlan_ports: link.svd_vxlan_ports.clone(),
-                ce_port_ifindexes: link.ce_port_ifindexes.clone(),
-                vlans: link.vlans.clone(),
-                vlan_tunnels: link.vlan_tunnels.clone(),
-                port_vlan_inventory: link.port_vlan_inventory.clone(),
-            });
+            snap.links.insert(
+                name.clone(),
+                crate::snapshot::KernelLinkInfo {
+                    ifindex: link.ifindex,
+                    up: link.up,
+                    bridge_name: name.clone(),
+                    vlan_filtering: link.vlan_filtering,
+                    altnames: link.altnames.clone(),
+                    vxlan,
+                    svd_vxlan_ports: link.svd_vxlan_ports.clone(),
+                    ce_port_ifindexes: link.ce_port_ifindexes.clone(),
+                    vlans: link.vlans.clone(),
+                    vlan_tunnels: link.vlan_tunnels.clone(),
+                    port_vlan_inventory: link.port_vlan_inventory.clone(),
+                },
+            );
         }
         for (name, port) in &cache.bridge_ports_by_name {
             snap.insert_bridge_port(name, port.ifindex, port.state);
@@ -760,7 +760,7 @@ impl Dataplane for LinuxDataplane {
         if let Some(result) = apply_l3_op(&self.handle, op).await {
             return result;
         }
-        if let Some(result) = managed_netdev::apply_managed_netdev_op(&self.handle, op).await {
+        if let Some(result) = managed_netdev::apply_managed_netdev_op(self, op).await {
             return result;
         }
         match op {

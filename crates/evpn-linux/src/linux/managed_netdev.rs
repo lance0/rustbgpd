@@ -34,9 +34,10 @@ const ERRNO_ENODEV: i32 = libc::ENODEV;
 const ERRNO_ENOENT: i32 = libc::ENOENT;
 
 pub(super) async fn apply_managed_netdev_op(
-    handle: &Handle,
+    dp: &mut super::LinuxDataplane,
     op: &DataplaneOp,
 ) -> Option<Result<(), DataplaneError>> {
+    let handle = &dp.handle;
     match op {
         DataplaneOp::CreateManagedBridge {
             name,
@@ -46,12 +47,12 @@ pub(super) async fn apply_managed_netdev_op(
         DataplaneOp::RemoveManagedBridge {
             name,
             ownership_stamp,
-        } => Some(remove_bridge(handle, name, ownership_stamp).await),
+        } => Some(remove_bridge(handle, &mut dp.fdb_request, name, ownership_stamp).await),
         DataplaneOp::CreateManagedVxlan {
             name,
             spec,
             ownership_stamp,
-        } => Some(create_vxlan(handle, name, spec, ownership_stamp).await),
+        } => Some(create_vxlan(handle, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedVxlan {
             name,
             ownership_stamp,
@@ -60,7 +61,7 @@ pub(super) async fn apply_managed_netdev_op(
             name,
             spec,
             ownership_stamp,
-        } => Some(create_svd_vxlan(handle, name, spec, ownership_stamp).await),
+        } => Some(create_svd_vxlan(handle, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedSvdVxlan {
             name,
             ownership_stamp,
@@ -78,7 +79,7 @@ pub(super) async fn apply_managed_netdev_op(
             name,
             spec,
             ownership_stamp,
-        } => Some(create_l3vxlan(handle, name, spec, ownership_stamp).await),
+        } => Some(create_l3vxlan(handle, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedL3Vxlan {
             name,
             ownership_stamp,
@@ -87,7 +88,7 @@ pub(super) async fn apply_managed_netdev_op(
             name,
             spec,
             ownership_stamp,
-        } => Some(create_vlan_upper(handle, name, spec, ownership_stamp).await),
+        } => Some(create_vlan_upper(handle, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedVlanUpper {
             name,
             ownership_stamp,
@@ -205,13 +206,26 @@ async fn adopt_existing_bridge(
 
 async fn remove_bridge(
     handle: &Handle,
+    request: &mut super::request::FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let Some(bridge) = fresh_bridge_state(handle, name).await?.bridge else {
+    let fresh = links::bridge_reap_inventory(request).await?;
+    let Some(bridge) = fresh.bridges.get(name) else {
         return Ok(());
     };
-    ensure_exact_stamp(name, &bridge, ownership_stamp)?;
+    ensure_exact_stamp(name, bridge, ownership_stamp)?;
+    // A late attachment invalidates the plan, not the removal forever.
+    // DELLINK has no atomic "if empty" predicate; keep this the last read.
+    if let Some(child) = fresh
+        .master_slaves_by_name
+        .get(name)
+        .and_then(|names| names.first())
+    {
+        return Err(transient_link_race(format!(
+            "managed bridge {name} still in use by {child}"
+        )));
+    }
 
     match handle.link().del(bridge.ifindex).execute().await {
         Ok(()) => Ok(()),
@@ -222,6 +236,7 @@ async fn remove_bridge(
 
 async fn create_vxlan(
     handle: &Handle,
+    planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedVxlanNetdevSpec,
     ownership_stamp: &str,
@@ -234,17 +249,17 @@ async fn create_vxlan(
         return Err(foreign_vxlan_collision(name));
     }
 
-    let bridge_ifindex = fresh
-        .bridges
-        .get(&spec.bridge)
-        .map(|bridge| bridge.ifindex)
-        .ok_or_else(|| {
-            missing_vxlan_bridge(
-                name,
-                &spec.bridge,
-                fresh.all_link_names.contains(&spec.bridge),
-            )
-        })?;
+    let Some(bridge_ifindex) = fresh.bridges.get(&spec.bridge).map(|b| b.ifindex) else {
+        return Err(missing_parent(
+            planned,
+            &fresh.all_link_names,
+            "VXLAN",
+            name,
+            "bridge",
+            &spec.bridge,
+        )
+        .await);
+    };
 
     let mut builder = LinkVxlan::new(name, spec.vni)
         .port(spec.dstport)
@@ -366,6 +381,7 @@ async fn remove_vxlan(
 )]
 async fn create_svd_vxlan(
     handle: &Handle,
+    planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedSvdVxlanNetdevSpec,
     ownership_stamp: &str,
@@ -386,17 +402,17 @@ async fn create_svd_vxlan(
         return Err(foreign_svd_vxlan_collision(name));
     }
 
-    let bridge_ifindex = fresh
-        .bridges
-        .get(&spec.bridge)
-        .map(|bridge| bridge.ifindex)
-        .ok_or_else(|| {
-            missing_svd_vxlan_bridge(
-                name,
-                &spec.bridge,
-                fresh.all_link_names.contains(&spec.bridge),
-            )
-        })?;
+    let Some(bridge_ifindex) = fresh.bridges.get(&spec.bridge).map(|b| b.ifindex) else {
+        return Err(missing_parent(
+            planned,
+            &fresh.all_link_names,
+            "SVD VXLAN",
+            name,
+            "bridge",
+            &spec.bridge,
+        )
+        .await);
+    };
 
     let mut builder = LinkMessageBuilder::<LinkVxlan>::new(name)
         .port(spec.dstport)
@@ -820,7 +836,7 @@ async fn remove_vrf(
     };
     ensure_exact_vrf_stamp(name, &vrf, ownership_stamp)?;
     if !fresh.slave_names.is_empty() {
-        return Err(unsafe_managed_vrf(format!(
+        return Err(transient_link_race(format!(
             "managed VRF {name} cannot be removed while slave link(s) remain attached: {:?}",
             fresh.slave_names
         )));
@@ -862,6 +878,7 @@ async fn adopt_existing_vrf(
 
 async fn create_l3vxlan(
     handle: &Handle,
+    planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedL3VxlanNetdevSpec,
     ownership_stamp: &str,
@@ -874,13 +891,17 @@ async fn create_l3vxlan(
         return Err(foreign_l3vxlan_collision(name));
     }
 
-    let vrf_ifindex = fresh
-        .vrfs
-        .get(&spec.vrf)
-        .map(|vrf| vrf.ifindex)
-        .ok_or_else(|| {
-            missing_l3vxlan_vrf(name, &spec.vrf, fresh.all_link_names.contains(&spec.vrf))
-        })?;
+    let Some(vrf_ifindex) = fresh.vrfs.get(&spec.vrf).map(|v| v.ifindex) else {
+        return Err(missing_parent(
+            planned,
+            &fresh.all_link_names,
+            "L3VXLAN",
+            name,
+            "VRF",
+            &spec.vrf,
+        )
+        .await);
+    };
 
     let mut builder = LinkVxlan::new(name, spec.vni)
         .port(spec.dstport)
@@ -1003,6 +1024,7 @@ async fn adopt_existing_l3vxlan(
 
 async fn create_vlan_upper(
     handle: &Handle,
+    planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedVlanUpperNetdevSpec,
     ownership_stamp: &str,
@@ -1015,17 +1037,17 @@ async fn create_vlan_upper(
         return Err(foreign_vlan_upper_collision(name));
     }
 
-    let bridge_ifindex = fresh
-        .bridges
-        .get(&spec.bridge)
-        .map(|bridge| bridge.ifindex)
-        .ok_or_else(|| {
-            missing_vlan_upper_bridge(
-                name,
-                &spec.bridge,
-                fresh.all_link_names.contains(&spec.bridge),
-            )
-        })?;
+    let Some(bridge_ifindex) = fresh.bridges.get(&spec.bridge).map(|b| b.ifindex) else {
+        return Err(missing_parent(
+            planned,
+            &fresh.all_link_names,
+            "VLAN upper",
+            name,
+            "bridge",
+            &spec.bridge,
+        )
+        .await);
+    };
 
     let create_result = handle
         .link()
@@ -1175,7 +1197,7 @@ struct FreshBridgeState {
 struct FreshVxlanState {
     vxlan: Option<KernelVxlanLinkInfo>,
     bridges: std::collections::HashMap<String, BridgeLink>,
-    all_link_names: std::collections::HashSet<String>,
+    all_link_names: crate::snapshot::LinkInventory,
     name_exists: bool,
 }
 
@@ -1188,14 +1210,14 @@ struct FreshVrfState {
 struct FreshL3VxlanState {
     vxlan: Option<KernelVxlanLinkInfo>,
     vrfs: std::collections::HashMap<String, KernelVrfLinkInfo>,
-    all_link_names: std::collections::HashSet<String>,
+    all_link_names: crate::snapshot::LinkInventory,
     name_exists: bool,
 }
 
 struct FreshVlanUpperState {
     vlan_upper: Option<KernelVlanUpperLinkInfo>,
     bridges: std::collections::HashMap<String, BridgeLink>,
-    all_link_names: std::collections::HashSet<String>,
+    all_link_names: crate::snapshot::LinkInventory,
     name_exists: bool,
 }
 
@@ -1206,7 +1228,7 @@ async fn fresh_bridge_state(
     let cache = links::dump_links(handle).await?;
     Ok(FreshBridgeState {
         bridge: cache.bridges.get(name).cloned(),
-        name_exists: cache.all_link_names.contains(name),
+        name_exists: cache.all_link_names.contains_key(name),
     })
 }
 
@@ -1216,7 +1238,7 @@ async fn fresh_vxlan_state(handle: &Handle, name: &str) -> Result<FreshVxlanStat
         vxlan: cache.vxlan_links.get(name).cloned(),
         bridges: cache.bridges,
         all_link_names: cache.all_link_names.clone(),
-        name_exists: cache.all_link_names.contains(name),
+        name_exists: cache.all_link_names.contains_key(name),
     })
 }
 
@@ -1229,7 +1251,7 @@ async fn fresh_vrf_state(handle: &Handle, name: &str) -> Result<FreshVrfState, D
             .get(name)
             .cloned()
             .unwrap_or_default(),
-        name_exists: cache.all_link_names.contains(name),
+        name_exists: cache.all_link_names.contains_key(name),
     })
 }
 
@@ -1242,7 +1264,7 @@ async fn fresh_l3vxlan_state(
         vxlan: cache.vxlan_links.get(name).cloned(),
         vrfs: cache.vrfs,
         all_link_names: cache.all_link_names.clone(),
-        name_exists: cache.all_link_names.contains(name),
+        name_exists: cache.all_link_names.contains_key(name),
     })
 }
 
@@ -1255,7 +1277,7 @@ async fn fresh_vlan_upper_state(
         vlan_upper: cache.vlan_upper_link_infos.get(name).cloned(),
         bridges: cache.bridges,
         all_link_names: cache.all_link_names.clone(),
-        name_exists: cache.all_link_names.contains(name),
+        name_exists: cache.all_link_names.contains_key(name),
     })
 }
 
@@ -1812,8 +1834,11 @@ fn transient_link_race(message: String) -> DataplaneError {
     DataplaneError::Other(message)
 }
 
+// Create is planned only for a vacant name or an exactly owned device.
+// A different kind at apply time raced the plan. The next dump suppresses
+// create while the name stays occupied; don't suppress it after removal.
 fn foreign_link_collision(name: &str) -> DataplaneError {
-    unsafe_managed_bridge(format!(
+    transient_link_race(format!(
         "managed bridge {name} cannot be created: desired name is occupied by a non-bridge link"
     ))
 }
@@ -1823,19 +1848,33 @@ fn unsafe_managed_bridge(message: String) -> DataplaneError {
 }
 
 fn foreign_vxlan_collision(name: &str) -> DataplaneError {
-    unsafe_managed_vxlan(format!(
+    transient_link_race(format!(
         "managed VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
     ))
 }
 
-fn missing_vxlan_bridge(name: &str, bridge: &str, bridge_name_exists: bool) -> DataplaneError {
-    if bridge_name_exists {
-        return unsafe_managed_vxlan(format!(
-            "managed VXLAN {name} cannot be created: desired bridge name {bridge} is occupied by a non-bridge link"
+/// Only suppress on the occupant the actor saw. A blocker that first
+/// arrived after planning has no matching identity in that snapshot.
+async fn missing_parent(
+    planned: &super::SharedLinkCache,
+    fresh: &crate::snapshot::LinkInventory,
+    kind: &str,
+    name: &str,
+    parent_kind: &str,
+    parent: &str,
+) -> DataplaneError {
+    let Some(blocker) = fresh.get(parent) else {
+        return transient_link_race(format!(
+            "managed {kind} {name} cannot be created: desired {parent_kind} {parent} is absent"
+        ));
+    };
+    if planned.lock().await.all_link_names.get(parent) != Some(blocker) {
+        return transient_link_race(format!(
+            "managed {kind} {name} cannot be created: {parent_kind} {parent} changed during apply"
         ));
     }
-    transient_link_race(format!(
-        "managed VXLAN {name} cannot be created: desired bridge {bridge} is absent"
+    DataplaneError::InvalidArgument(format!(
+        "managed {kind} {name} cannot be created: desired {parent_kind} name {parent} is occupied by a non-{parent_kind} link"
     ))
 }
 
@@ -1844,19 +1883,8 @@ fn unsafe_managed_vxlan(message: String) -> DataplaneError {
 }
 
 fn foreign_svd_vxlan_collision(name: &str) -> DataplaneError {
-    unsafe_managed_svd_vxlan(format!(
-        "managed SVD VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
-    ))
-}
-
-fn missing_svd_vxlan_bridge(name: &str, bridge: &str, bridge_name_exists: bool) -> DataplaneError {
-    if bridge_name_exists {
-        return unsafe_managed_svd_vxlan(format!(
-            "managed SVD VXLAN {name} cannot be created: desired bridge name {bridge} is occupied by a non-bridge link"
-        ));
-    }
     transient_link_race(format!(
-        "managed SVD VXLAN {name} cannot be created: desired bridge {bridge} is absent"
+        "managed SVD VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
     ))
 }
 
@@ -1865,7 +1893,7 @@ fn unsafe_managed_svd_vxlan(message: String) -> DataplaneError {
 }
 
 fn foreign_vrf_collision(name: &str) -> DataplaneError {
-    unsafe_managed_vrf(format!(
+    transient_link_race(format!(
         "managed VRF {name} cannot be created: desired name is occupied by a non-VRF link"
     ))
 }
@@ -1875,19 +1903,8 @@ fn unsafe_managed_vrf(message: String) -> DataplaneError {
 }
 
 fn foreign_l3vxlan_collision(name: &str) -> DataplaneError {
-    unsafe_managed_l3vxlan(format!(
-        "managed L3VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
-    ))
-}
-
-fn missing_l3vxlan_vrf(name: &str, vrf: &str, vrf_name_exists: bool) -> DataplaneError {
-    if vrf_name_exists {
-        return unsafe_managed_l3vxlan(format!(
-            "managed L3VXLAN {name} cannot be created: desired VRF name {vrf} is occupied by a non-VRF link"
-        ));
-    }
     transient_link_race(format!(
-        "managed L3VXLAN {name} cannot be created: desired VRF {vrf} is absent"
+        "managed L3VXLAN {name} cannot be created: desired name is occupied by a non-VXLAN link"
     ))
 }
 
@@ -1896,19 +1913,8 @@ fn unsafe_managed_l3vxlan(message: String) -> DataplaneError {
 }
 
 fn foreign_vlan_upper_collision(name: &str) -> DataplaneError {
-    unsafe_managed_vlan_upper(format!(
-        "managed VLAN upper {name} cannot be created: desired name is occupied by a non-VLAN-upper link"
-    ))
-}
-
-fn missing_vlan_upper_bridge(name: &str, bridge: &str, bridge_name_exists: bool) -> DataplaneError {
-    if bridge_name_exists {
-        return unsafe_managed_vlan_upper(format!(
-            "managed VLAN upper {name} cannot be created: desired bridge name {bridge} is occupied by a non-bridge link"
-        ));
-    }
     transient_link_race(format!(
-        "managed VLAN upper {name} cannot be created: desired bridge {bridge} is absent"
+        "managed VLAN upper {name} cannot be created: desired name is occupied by a non-VLAN-upper link"
     ))
 }
 

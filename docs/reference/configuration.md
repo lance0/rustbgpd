@@ -6436,6 +6436,7 @@ upper row needs an instance whose `bridge` and `bridge_vlan` equal its
 `bridge` and `vlan`. The example therefore includes that instance. Its VNI
 (`100`) is the L2VNI the SVD row maps VLAN `10` to, so the fixed-VNI VXLAN and
 the L3VXLAN rows use different VNIs.
+For a fixed-VNI VXLAN on a VLAN-aware bridge, the operator configures bridge VLAN membership, including on the VXLAN port.
 
 ```toml
 [[evpn_instances]]
@@ -6587,6 +6588,14 @@ an exact same-owner stamped orphan for that class is reaped. A de-configured
 rustbgpd-stamped fixed-VNI VXLAN or L3VXLAN that has drifted into a
 collect-metadata or vnifilter mode — modes the fixed-VNI lifecycles never
 create — is preserved (`owned-unsafe`), not reaped.
+A bridge stays `orphaned` while a configured VXLAN or VLAN upper needs it,
+or while any port or local upper (such as a VLAN or macvlan) remains attached.
+`rbgp evpn managed-netdevs` names a blocking device. The daemon cannot see
+an upper moved to another network namespace. A VRF stays `orphaned` while
+any slave remains attached. A later pass can remove the bridge or VRF once
+the last dependent is gone.
+If a non-bridge or non-VRF link blocks a child device's creation, removing
+or replacing that link allows another attempt without restarting the daemon.
 
 Status states:
 
