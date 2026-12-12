@@ -620,16 +620,18 @@ mod tests {
         };
         let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
         for rules_readable in [false, true] {
-            let mut request = scripted_socket::request(move |request| match &request.payload {
-                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetRoute(_)) => {
-                    refuse(libc::ENETUNREACH)
+            let mut request = FdbRequest::from_handle(scripted_socket::handle(move |request| {
+                match &request.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetRoute(_)) => {
+                        refuse(libc::ENETUNREACH)
+                    }
+                    _ if rules_readable => vec![(
+                        NetlinkPayload::Done(DoneMessage::default()),
+                        NLM_F_MULTIPART,
+                    )],
+                    _ => refuse(libc::EIO),
                 }
-                _ if rules_readable => vec![(
-                    NetlinkPayload::Done(DoneMessage::default()),
-                    NLM_F_MULTIPART,
-                )],
-                _ => refuse(libc::EIO),
-            });
+            }));
             let mut known = [None; 2];
             let answer = find_route(&mut request, &mut known, 7, 100, prefix).await;
             if rules_readable {

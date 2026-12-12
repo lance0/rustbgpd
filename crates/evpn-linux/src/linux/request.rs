@@ -33,7 +33,7 @@ use crate::error::DataplaneError;
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Deadline for one multipart dump or preflight read.
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for one exact `RTM_GETNEIGH` key lookup.
+/// Deadline for one exact `RTM_GETNEIGH` key lookup, or one link by index.
 pub(super) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Deadline for all requests about one L3 row that a full read left out.
 pub(super) const SKIPPED_L3_ROW_TIMEOUT: Duration = Duration::from_secs(1);

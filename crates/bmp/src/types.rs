@@ -24,6 +24,7 @@ pub struct BmpRpkiValidationCounts {
 pub struct BmpReplay {
     deadline: std::time::Instant,
     canceled: std::sync::atomic::AtomicBool,
+    view_reset: std::sync::atomic::AtomicBool,
     enrollment: std::sync::Mutex<Option<oneshot::Sender<bool>>>,
 }
 
@@ -36,6 +37,7 @@ impl BmpReplay {
             std::sync::Arc::new(Self {
                 deadline: std::time::Instant::now() + timeout,
                 canceled: std::sync::atomic::AtomicBool::new(false),
+                view_reset: std::sync::atomic::AtomicBool::new(false),
                 enrollment: std::sync::Mutex::new(Some(reply)),
             }),
             enrolled,
@@ -51,8 +53,46 @@ impl BmpReplay {
     /// Whether this operation may still certify completion.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        !self.canceled.load(std::sync::atomic::Ordering::SeqCst)
-            && std::time::Instant::now() < self.deadline
+        !self.canceled.load(std::sync::atomic::Ordering::SeqCst) && !self.is_expired()
+    }
+
+    /// Whether the operation's time budget is spent, canceled or not.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
+    }
+
+    /// Cancel a failed operation, then report whether a collector's view may
+    /// have been cleared for it.
+    ///
+    /// The manager marks the reset before it rechecks the token, so a clear
+    /// that follows this call is impossible and an earlier one is reported. A
+    /// cancellation between its two steps reports a reset that never happens.
+    #[must_use]
+    pub fn cancel_and_check_view_reset(&self) -> bool {
+        self.cancel_and_check_view_reset_around(|| {})
+    }
+
+    /// `between` runs between the two steps, so a test can fix the order.
+    fn cancel_and_check_view_reset_around(&self, between: impl FnOnce()) -> bool {
+        self.cancel();
+        between();
+        self.view_reset.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Mark the reset, then report whether the manager may still clear views.
+    /// Only the BMP manager starts a reset; transport tests set the mark.
+    #[must_use]
+    pub fn begin_view_reset(&self) -> bool {
+        self.begin_view_reset_around(|| {})
+    }
+
+    /// `between` runs between the two steps, so a test can fix the order.
+    fn begin_view_reset_around(&self, between: impl FnOnce()) -> bool {
+        self.view_reset
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        between();
+        self.is_valid()
     }
 
     pub(crate) fn acknowledge(&self, accepted: bool) {
@@ -468,4 +508,36 @@ pub struct BmpClientConfig {
     pub reconnect_interval: u64,
     /// BMP wire version framed for this collector (default: v3).
     pub version: BmpVersion,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whichever side runs inside the other's two steps, a cleared view must
+    /// not go unreported to the caller of the failed replay.
+    #[test]
+    fn a_cleared_view_is_never_unreported_to_a_canceled_replay() {
+        let timeout = std::time::Duration::from_mins(1);
+
+        let (replay, _enrolled) = BmpReplay::new(timeout);
+        let mut reported = false;
+        let cleared =
+            replay.begin_view_reset_around(|| reported = replay.cancel_and_check_view_reset());
+        assert!(!cleared, "a canceled replay must not clear the view");
+        assert!(reported, "the manager already announced the reset");
+
+        let (replay, _enrolled) = BmpReplay::new(timeout);
+        let mut cleared = true;
+        let _ = replay.cancel_and_check_view_reset_around(|| cleared = replay.begin_view_reset());
+        assert!(!cleared, "a canceled replay must not clear the view");
+
+        let (replay, _enrolled) = BmpReplay::new(timeout);
+        assert!(replay.begin_view_reset());
+        assert!(replay.cancel_and_check_view_reset());
+
+        let (replay, _enrolled) = BmpReplay::new(timeout);
+        assert!(!replay.cancel_and_check_view_reset());
+        assert!(!replay.is_valid());
+    }
 }

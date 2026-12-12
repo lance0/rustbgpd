@@ -2,13 +2,17 @@ use super::*;
 use crate::update::PeerExportPolicyReplacement;
 
 #[test]
-fn authoritative_destination_requires_one_single_best_unicast_family() {
+fn authoritative_destination_requires_only_single_best_unicast() {
     let v6 = [(Afi::Ipv6, Safi::Unicast)];
     let evpn = [(Afi::L2Vpn, Safi::Evpn)];
     let mixed = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)];
+    let labeled = [DUAL[0], (Afi::Ipv4, Safi::LabeledUnicast)];
+    let flowspec = [DUAL[0], (Afi::Ipv6, Safi::FlowSpec)];
     for (families, per_client_best, paged) in [
         (&v6[..], false, true),
-        (&DUAL[..], false, false),
+        (&DUAL[..], false, true),
+        (&labeled[..], false, false),
+        (&flowspec[..], false, false),
         (&evpn[..], false, false),
         (&mixed[..], false, false),
         (&v6[..], true, false),
@@ -68,7 +72,7 @@ fn authoritative_destination_requires_one_single_best_unicast_family() {
         // batch cannot share a delta with a receiver of a private family.
         let expected: &[_] = if paged {
             &[]
-        } else if families == evpn || families == mixed {
+        } else if !per_client_best {
             &[
                 ("reload_build", "ineligible_shape", 1.0),
                 ("authoritative_cohort", "ineligible_shape", 1.0),

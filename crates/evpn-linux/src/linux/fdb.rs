@@ -1662,16 +1662,12 @@ pub(super) fn classify_apply_error(err: &rtnetlink::Error) -> DataplaneError {
     DataplaneError::Other(format!("rtnetlink: {err:?}"))
 }
 
-/// `true` when the netlink error is the kernel's `EINVAL` reply.
+/// `true` when the netlink error is the kernel's reply `errno`.
 /// Used by the L3 neighbor install path's ADR-0082 retry-once shape
 /// (a strict-validation kernel without the `NDA_PROTOCOL` neighbor
 /// attribute rejects the stamped message with `EINVAL`).
-pub(super) fn is_einval(err: &rtnetlink::Error) -> bool {
-    if let rtnetlink::Error::NetlinkError(msg) = err {
-        i32::try_from(msg.raw_code().unsigned_abs()).unwrap_or(0) == libc::EINVAL
-    } else {
-        false
-    }
+pub(super) fn is_errno(err: &rtnetlink::Error, errno: i32) -> bool {
+    matches!(err, rtnetlink::Error::NetlinkError(msg) if msg.raw_code() == -errno)
 }
 
 /// Variant of [`classify_apply_error`] for **remove** ops:
@@ -2992,7 +2988,9 @@ mod tests {
     impl ScriptedFdbDataplane {
         fn make_request(&self) -> FdbRequest {
             let answer = std::sync::Arc::clone(&self.answer);
-            crate::linux::scripted_socket::request(move |msg| answer(msg))
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(move |msg| {
+                answer(msg)
+            }))
         }
     }
 
@@ -3080,6 +3078,13 @@ mod tests {
         ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
             let mut req = self.make_request();
             lookup_remote_fdb(&mut req, &self.cache, vni, mac, vlan).await
+        }
+
+        async fn add_missing_ip_route(
+            &mut self,
+            op: &crate::DataplaneOp,
+        ) -> Result<bool, DataplaneError> {
+            self.inner.add_missing_ip_route(op).await
         }
 
         async fn lookup_l3_row(
@@ -3560,13 +3565,15 @@ mod tests {
             learning_disabled: Some(true),
             svd_binding: None,
         };
-        let mut gone =
-            crate::linux::scripted_socket::request(|_| vec![netlink_errno_reply(libc::ENODEV)]);
+        let mut gone = FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| {
+            vec![netlink_errno_reply(libc::ENODEV)]
+        }));
         let gone_err = gone.confirm_target(target, vni).await.unwrap_err();
         assert!(matches!(gone_err, DataplaneError::Other(_)), "{gone_err:?}");
         assert!(!gone_err.stops_fdb_pass());
 
-        let mut silent = crate::linux::scripted_socket::request(|_| Vec::new());
+        let mut silent =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| Vec::new()));
         let timeout_err = silent.confirm_target(target, vni).await.unwrap_err();
         assert!(
             matches!(timeout_err, DataplaneError::Unanswered(_)),
@@ -3722,7 +3729,8 @@ mod tests {
         let mac = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
 
         // 1. Keyed lookup timeout (`lookup_remote_fdb`) -> Unanswered.
-        let mut silent_lookup = crate::linux::scripted_socket::request(|_| Vec::new());
+        let mut silent_lookup =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| Vec::new()));
         let lookup_err = lookup_remote_fdb(&mut silent_lookup, &cache, vni, mac, Some(10))
             .await
             .unwrap_err();
@@ -3734,14 +3742,17 @@ mod tests {
 
         // 2. Fallback guard dump timeout (`load_guard_dump` after EOPNOTSUPP
         //    on the single-row lookup) -> Unanswered.
-        let mut silent_dump = crate::linux::scripted_socket::request(|msg| match &msg.payload {
-            netlink_packet_core::NetlinkPayload::InnerMessage(
-                RouteNetlinkMessage::GetNeighbour(_),
-            ) if msg.header.flags & netlink_packet_core::NLM_F_DUMP == 0 => {
-                vec![netlink_errno_reply(libc::EOPNOTSUPP)]
-            }
-            _ => Vec::new(),
-        });
+        let mut silent_dump =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(|msg| {
+                match &msg.payload {
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetNeighbour(_),
+                    ) if msg.header.flags & netlink_packet_core::NLM_F_DUMP == 0 => {
+                        vec![netlink_errno_reply(libc::EOPNOTSUPP)]
+                    }
+                    _ => Vec::new(),
+                }
+            }));
         let target = crate::linux::links::FdbVxlanTarget {
             ifindex: 11,
             bridge_ifindex: 10,
@@ -3763,8 +3774,9 @@ mod tests {
         assert!(guard_err.stops_fdb_pass());
 
         // 3. Kernel NACK on `dump_fdb` -> Other (the kernel answered; not Unanswered).
-        let mut nack_dump =
-            crate::linux::scripted_socket::request(|_| vec![netlink_errno_reply(libc::EPERM)]);
+        let mut nack_dump = FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| {
+            vec![netlink_errno_reply(libc::EPERM)]
+        }));
         let nack_err = dump_fdb(&mut nack_dump, &cache).await.unwrap_err();
         assert!(
             matches!(nack_err, DataplaneError::Other(_)),
