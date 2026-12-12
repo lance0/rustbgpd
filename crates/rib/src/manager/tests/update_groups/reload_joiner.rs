@@ -48,6 +48,8 @@ enum Event {
     JoinerFallsBack,
     JoinerReplaced,
     JoinerDeleted,
+    ReadyGone,
+    ReadyDeparts,
     ReadyReplaced,
     /// The ready member at this place missed a change. The resync tick moves
     /// it into a paced reconcile, which its full writer then parks.
@@ -73,8 +75,8 @@ enum Event {
 }
 use Event::{
     Burst, JoinerDeleted, JoinerFallsBack, JoinerReplaced, LimitChange, MarkerWithheld,
-    PrivateDeparts, Quiet, ReadyReconciles, ReadyReplaced, ReplayEnds, ReplyClosed, Routes,
-    SourceDeparts, Validation,
+    PrivateDeparts, Quiet, ReadyDeparts, ReadyGone, ReadyReconciles, ReadyReplaced, ReplayEnds,
+    ReplyClosed, Routes, SourceDeparts, Validation,
 };
 
 /// How a joiner waits, other than for its held replay page.
@@ -646,6 +648,10 @@ impl Run {
                     self.send(message);
                 }
             }
+            ReadyGone | ReadyDeparts => {
+                drop(self.feeds.remove(place));
+                self.send(down);
+            }
             JoinerDeleted => {
                 drop(self.feeds.remove(place));
                 self.send(down);
@@ -847,6 +853,27 @@ async fn run(case: Case) -> Outcome {
     let [old, new] = &table.policies;
     let mut wire = table.wire(if rollback { OLD } else { NEW }, rs);
     let (mut manager, mut feeds) = fleet(table, ready.max(1), rs);
+    // The first ready member also originates a route. Every surviving
+    // writer must see exactly one withdrawal, including after a group move.
+    let leaves = matches!(event, ReadyGone | ReadyDeparts | ReadyReplaced);
+    if leaves {
+        let peer = feeds[0].peer;
+        let IpAddr::V4(addr) = peer.addr() else {
+            unreachable!()
+        };
+        let prefix = row(table.rows + 1);
+        manager.handle_update(test_routes_received(
+            peer,
+            vec![make_route_with_lp(prefix, addr, 100)],
+        ));
+        while manager.process_next_route_chunk() {}
+        feeds.iter_mut().for_each(Feed::read);
+        assert!(
+            feeds[1..]
+                .iter()
+                .all(|f| f.wire.contains_key(&Prefix::V4(prefix)))
+        );
+    }
     if event == MarkerWithheld {
         manager = manager.with_eor_grace(grace(&[joiner(0)]));
     }
@@ -986,17 +1013,21 @@ async fn run(case: Case) -> Outcome {
     check("unfinished", run.feeds.iter().all(partial));
 
     let pages = || work()[0] - before[0];
+    if event == ReadyGone {
+        run.apply(&case, 0, &mut wire);
+    }
+    let during = !matches!(event, Quiet | ReadyGone);
     let mut response = Some(run.batch(new, restore));
     // An event waits for the first page. A synchronous batch replies first.
     let build = run.until("build", |_| match response.as_mut().unwrap().poll() {
-        None => (event != Quiet && pages() > 0).then_some(None),
+        None => (during && pages() > 0).then_some(None),
         reply => Some(reply),
     });
     let mut reply = build.await;
     let (mut landed, mut queued, mut restoring) = (false, 0, None);
-    if event != Quiet {
+    if during {
         let affected = match event {
-            ReadyReplaced => others[0],
+            ReadyDeparts | ReadyReplaced => others[0],
             ReadyReconciles(place) => run.targets[place],
             _ => joined[0],
         };
@@ -1011,6 +1042,7 @@ async fn run(case: Case) -> Outcome {
             event,
             JoinerReplaced
                 | JoinerDeleted
+                | ReadyDeparts
                 | ReadyReplaced
                 | ReplyClosed
                 | LimitChange
@@ -1165,6 +1197,15 @@ async fn run(case: Case) -> Outcome {
         group.is_some() && (group == source) == rollback && manager.dirty_peers.is_empty(),
     );
     check("deleted", joined.iter().all(|t| registered(t) != deleted));
+    if leaves {
+        check(
+            "session replaced or removed",
+            registered(&others[0]) == (event == ReadyReplaced),
+        );
+        for feed in run.feeds.iter().filter(|f| others[1..].contains(&f.peer)) {
+            check("one source withdrawal", feed.sent[1] == 1);
+        }
+    }
     let policy = if rollback { old } else { new };
     for feed in &mut run.feeds {
         feed.read();
@@ -1400,28 +1441,46 @@ async fn held_events_wait_for_the_commit() {
     judge(&cases);
 }
 
-/// Replacing a ready member aborts the build to the one-turn batch, as it
-/// does without a joiner (`reload_build/source_changed`). The fallback
-/// commit hands the joiner back as the paged one does. A burst of new routes
-/// does not abort it: the build repairs them.
+/// The exemplar departs before admission or closes between pages. Its
+/// queued session end runs after the commit, ahead of its own command.
 #[tokio::test(start_paused = true)]
-async fn a_fallback_commit_hands_the_joiner_back() {
-    let all_ready = run(case(8, &[], ReadyReplaced)).await;
-    let joined = run(case(8, &[4], ReadyReplaced)).await;
-    let same = joined.built == all_ready.built && joined.reload == all_ready.reload;
-    let mut cases: Vec<_> = [all_ready, joined]
-        .into_iter()
-        .map(|o| {
-            let canceled = o.pages > 0 && o.counted("source_changed/reload_build");
-            let rules = vec![
-                ("canceled", canceled),
-                ("landed", o.landed),
-                ("same result", same),
-                ("split", o.split(&o.joined)),
-            ];
-            (o, rules)
-        })
-        .collect();
+async fn a_departing_exemplar_preserves_the_other_members_pages() {
+    let mut cases = Vec::new();
+    for k in [8, 32] {
+        for restore in [false, true] {
+            for event in [ReadyGone, ReadyDeparts, ReadyReplaced] {
+                let o = run(Case {
+                    restore,
+                    ..case(k + 1, &[], event)
+                })
+                .await;
+                let back = if event == ReadyGone {
+                    &[]
+                } else {
+                    &o.others[..1]
+                };
+                let rules = vec![
+                    ("between pages", event == ReadyGone || o.landed),
+                    ("paged", o.paged() && o.built == [0, 0]),
+                    ("survivors", o.shared == k && o.deferred == back),
+                ];
+                cases.push((o, rules));
+            }
+        }
+    }
+    judge(&cases);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_ready_member_or_repairing_a_burst_hands_the_joiner_back() {
+    let mut cases = Vec::new();
+    let o = run(case(8, &[4], ReadyReplaced)).await;
+    let rules = vec![
+        ("paged", o.paged()),
+        ("landed", o.landed),
+        ("split", o.split(&[o.others[0], o.joined[0]])),
+    ];
+    cases.push((o, rules));
     let o = run(case(8, &[4], Burst)).await;
     let rules = vec![
         ("paged", o.paged()),

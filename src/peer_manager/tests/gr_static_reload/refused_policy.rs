@@ -738,3 +738,83 @@ async fn a_compensated_refusal_has_one_code_on_every_path() {
         }
     }
 }
+
+/// A cohort commits, then the one-peer remainder refuses first thing.
+#[tokio::test]
+async fn a_remainder_refusal_restores_the_committed_cohort() {
+    let third = IpAddr::V4(Ipv4Addr::new(10, 46, 0, 3));
+    for import in [false, true] {
+        for restore in [Accept, Refuse] {
+            let shape = format!("import={import} restore={restore:?}");
+            let (mut mgr, _rib, rib_task) = manager_with_rib();
+            let first = scripted(&mut mgr, FIRST, &[], &[Accept, restore]);
+            let second = scripted(&mut mgr, SECOND, &[], &[]);
+            let refusing = if import {
+                scripted(&mut mgr, third, &[Refuse], &[])
+            } else {
+                scripted(&mut mgr, third, &[], &[Refuse])
+            };
+            let mut targets = two_members(true, false);
+            targets.push(policy(
+                third,
+                import.then(deny_policy_chain),
+                Some(distinct_deny_policy_chain(2)),
+            ));
+            let (class, reply) = Box::pin(apply_snapshot(&mut mgr, targets)).await;
+            assert_eq!(refusing.lock().unwrap().len(), 1, "{shape}");
+            assert_eq!(first.lock().unwrap().len(), 2, "{shape}: there and back");
+            assert_eq!(second.lock().unwrap().len(), 2, "{shape}: there and back");
+            let expected = if restore == Accept {
+                Class::Compensated
+            } else {
+                Class::Fences
+            };
+            assert_eq!(class, expected, "{shape}: {reply}");
+            assert!(mgr.peers[&key(third)].policy_settled(None, None), "{shape}");
+            assert_eq!(export_unknown(&mgr, FIRST), restore == Refuse, "{shape}");
+            // Every restored member is back on its old policies; a refused
+            // restore leaves that member unsettled and no other.
+            assert!(
+                mgr.peers[&key(SECOND)].policy_settled(None, None),
+                "{shape}"
+            );
+            assert_eq!(
+                mgr.peers[&key(FIRST)].policy_settled(None, None),
+                restore == Accept,
+                "{shape}"
+            );
+            rib_task.abort();
+        }
+    }
+}
+
+/// A refused change keeps every older debt on the peer, for either chain.
+#[tokio::test]
+async fn a_refusal_keeps_older_debts_for_either_chain() {
+    for import in [false, true] {
+        let (mut mgr, _rib, rib_task) = manager_with_rib();
+        let _ = if import {
+            scripted(&mut mgr, FIRST, &[Refuse], &[])
+        } else {
+            scripted(&mut mgr, FIRST, &[], &[Refuse])
+        };
+        let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
+        managed.pending_refresh = true;
+        managed.pending_export_apply = true;
+        let mut config = make_config(FIRST, 65002);
+        if import {
+            config.import_policy = Some(deny_policy_chain());
+        } else {
+            config.export_policy = Some(deny_policy_chain());
+        }
+        let outcome = mgr.hot_update_peer_owned(config).await;
+        assert!(
+            matches!(outcome, OwnedHotUpdatePeerOutcome::RejectedNoEffect(_)),
+            "import={import}: {outcome:?}"
+        );
+        let managed = &mgr.peers[&key(FIRST)];
+        assert!(managed.pending_refresh, "import={import}");
+        assert!(managed.pending_export_apply, "import={import}");
+        rib_task.abort();
+    }
+}

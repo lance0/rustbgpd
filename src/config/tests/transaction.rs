@@ -66,7 +66,8 @@ description = "{description}"
 fn transaction_v1_rejects_a_plan_that_adds_or_removes_a_bfd_dynamic_range() {
     let base = format!(
         "{}\n[[bfd_profiles]]\nname = \"fast\"\n\
-         \n[peer_groups.dyn-members]\nhold_time = 90\n",
+         \n[peer_groups.dyn-members]\nhold_time = 90\n\
+         \n[peer_groups.other-members]\nhold_time = 90\n",
         valid_toml()
     );
     let prior = parse(&base).unwrap();
@@ -140,24 +141,30 @@ fn transaction_v1_rejects_a_plan_that_adds_or_removes_a_bfd_dynamic_range() {
     assert!(!diff.dynamic_range_bfd_member_changed);
     assert!(classify_config_transaction_v1(&diff).is_committable());
 
-    // Changing a BFD range's prefix is a removal plus an addition.
-    let changed_prefix = parse(&format!(
-        "{base}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/25\"\n\
-         peer_group = \"dyn-members\"\nremote_asn = 65010\n\
-         bfd = {{ profile = \"fast\" }}\n"
-    ))
-    .unwrap();
-    let diff = diff_config(&with_range, &changed_prefix);
-    assert!(diff.dynamic_range_bfd_member_changed);
-    let class = classify_config_transaction_v1(&diff);
-    assert!(!class.is_committable(), "{class:?}");
-    assert!(
-        class
-            .unsupported_sections
-            .iter()
-            .any(|s| s == "[[dynamic_neighbors]] bfd (apply via SIGHUP reload)"),
-        "{class:?}"
-    );
+    // Changing a BFD range's prefix or peer group is a removal plus an
+    // addition.
+    for (prefix, group) in [
+        ("192.0.2.0/25", "dyn-members"),
+        ("192.0.2.0/24", "other-members"),
+    ] {
+        let moved = parse(&format!(
+            "{base}\n[[dynamic_neighbors]]\nprefix = \"{prefix}\"\n\
+             peer_group = \"{group}\"\nremote_asn = 65010\n\
+             bfd = {{ profile = \"fast\" }}\n"
+        ))
+        .unwrap();
+        let diff = diff_config(&with_range, &moved);
+        assert!(diff.dynamic_range_bfd_member_changed, "{prefix} {group}");
+        let class = classify_config_transaction_v1(&diff);
+        assert!(!class.is_committable(), "{prefix} {group}: {class:?}");
+        assert!(
+            class
+                .unsupported_sections
+                .iter()
+                .any(|s| s == "[[dynamic_neighbors]] bfd (apply via SIGHUP reload)"),
+            "{prefix} {group}: {class:?}"
+        );
+    }
 }
 
 #[test]

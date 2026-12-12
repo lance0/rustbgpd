@@ -9,6 +9,8 @@ enum Reply {
     Ok,
     Err(PeerCommandError),
     Drop,
+    /// The session ends without answering.
+    End,
 }
 
 fn manager_with_session(replies: Vec<Reply>) -> (PeerManager, PeerKey) {
@@ -24,6 +26,10 @@ fn manager_with_session(replies: Vec<Reply>) -> (PeerManager, PeerKey) {
                     Reply::Ok => reply.send(Ok(())).unwrap(),
                     Reply::Err(error) => reply.send(Err(error)).unwrap(),
                     Reply::Drop => drop(reply),
+                    Reply::End => {
+                        rx.close();
+                        drop(reply);
+                    }
                 }
             }
         }
@@ -105,6 +111,18 @@ async fn a_named_family_not_negotiated_is_failed_precondition() {
 #[tokio::test]
 async fn a_lost_reply_is_deadline_exceeded() {
     let (mut mgr, peer) = manager_with_session(vec![Reply::Drop]);
+    let status = reset_status(&mut mgr, peer, family()).await;
+    assert!(
+        matches!(status, PeerLifecycleError::DeadlineExceeded(_)),
+        "{status}"
+    );
+}
+
+/// The session took the request, so its end does not prove that nothing was
+/// sent.
+#[tokio::test]
+async fn a_session_that_ends_without_answering_is_deadline_exceeded() {
+    let (mut mgr, peer) = manager_with_session(vec![Reply::End]);
     let status = reset_status(&mut mgr, peer, family()).await;
     assert!(
         matches!(status, PeerLifecycleError::DeadlineExceeded(_)),

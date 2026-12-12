@@ -39,14 +39,30 @@
 //! 2. Drop if `NTF_EXT_LEARNED` on a non-VXLAN port — programmed
 //!    rows never land there from us, so these are a foreign
 //!    controller's entries, not kernel local learns.
-//! 3. Resolve `header.ifindex` → VNI. Legacy single-VXLAN bridges use
+//! 3. Drop if `NTF_SELF` on a non-VXLAN port — a device unicast
+//!    filter (`dev->uc`), not a bridge FDB entry; it can coexist with
+//!    a live bridge-master host for the same MAC.
+//! 4. Resolve `header.ifindex` → VNI. Legacy single-VXLAN bridges use
 //!    `LinkCache::bridge_port_to_vni`; ADR-0089 VLAN-aware bridges use
 //!    `(ifindex, NDA_VLAN)` attribution and fail closed when the VLAN is
 //!    missing or ambiguous.
-//! 4. Extract MAC from the `LinkLayerAddress` attribute
+//! 5. Extract MAC from the `LinkLayerAddress` attribute
 //!    (`NDA_LLADDR`).
-//! 5. Emit `Learned { vni, mac, ifindex }` (or `Aged` on
-//!    `RTM_DELNEIGH`).
+//! 6. Check `NUD_PERMANENT` (via the shared bitmask helper, so
+//!    `NUD_NOARP | NUD_PERMANENT` never slips through as `static`):
+//!    - On `RTM_NEWNEIGH`: a permanent row on a bridge port is a
+//!      local interface address (`BR_FDB_LOCAL`), never a learned host.
+//!      If a VLAN-unaware bridge port (`vlan_filtering = 0`) carries a
+//!      VLAN tag on the row, ignore it because that bridge forwards
+//!      only on the no-VLAN key; otherwise emit `Aged { vni, mac }` so
+//!      turning a learned entry permanent withdraws it (harmless when
+//!      the originator does not hold the MAC).
+//!    - On `RTM_DELNEIGH`: ignore permanent rows (never advertised as
+//!      learned hosts).
+//! 7. For all remaining non-permanent rows (dynamically learned hosts
+//!    and `NUD_NOARP` `master static` entries), emit
+//!    `Learned { vni, mac, ifindex }` on `RTM_NEWNEIGH` and
+//!    `Aged { vni, mac }` on `RTM_DELNEIGH`.
 //!
 //! `AF_INET` / `AF_INET6`:
 //!
@@ -248,6 +264,14 @@ fn classify_bridge_fdb(
         return None;
     }
 
+    // `NTF_SELF` (`NeighbourFlags::Own`) on a non-VXLAN bridge port is a
+    // device unicast filter (`dev->uc`), not a bridge FDB entry. It can
+    // coexist with a live bridge-master learned host for the same MAC, so
+    // it must neither advertise nor withdraw a host.
+    if msg.header.flags.contains(NeighbourFlags::Own) {
+        return None;
+    }
+
     // Resolve ifindex → VNI via the bridge-port map. Misses indicate
     // either the port isn't enslaved to an EVPN-managed bridge (drop
     // is correct) or the cache hasn't been primed yet (race window
@@ -265,11 +289,31 @@ fn classify_bridge_fdb(
     };
     let vni = EvpnInstanceId::new(vni_raw).ok()?;
     let mac = extract_mac(msg)?;
+    let permanent = super::fdb::is_nud_permanent(msg.header.state);
 
-    Some(match kind {
-        NeighEventKind::New => LocalMacObservation::Learned { vni, mac, ifindex },
-        NeighEventKind::Del => LocalMacObservation::Aged { vni, mac },
-    })
+    match kind {
+        // `NUD_PERMANENT` on a bridge port is a local bridge/port address
+        // (`BR_FDB_LOCAL`), never a learned host behind the port. A `NEW`
+        // event turning an existing learned entry permanent (e.g.
+        // `bridge fdb replace ... master`) means the host is no longer
+        // learned on that key, so emit `Aged` (harmless when the originator
+        // does not hold the MAC). On a VLAN-unaware bridge (`vlan_filtering=0`),
+        // forwarding uses only the no-VLAN key, so a permanent row carrying a
+        // VLAN tag says nothing about a learned host and is ignored.
+        NeighEventKind::New if permanent => {
+            let unused_vlan_key = vlan.is_some()
+                && cache.bridges.values().any(|bridge| {
+                    !bridge.vlan_filtering && bridge.ce_port_ifindexes.contains(&ifindex)
+                });
+            (!unused_vlan_key).then_some(LocalMacObservation::Aged { vni, mac })
+        }
+        NeighEventKind::New => Some(LocalMacObservation::Learned { vni, mac, ifindex }),
+        // A deleted `NUD_PERMANENT` entry was never advertised as a learned
+        // host, and on VLAN-unaware bridges deleting a permanent entry on
+        // another VLAN must not withdraw a live learned host.
+        NeighEventKind::Del if permanent => None,
+        NeighEventKind::Del => Some(LocalMacObservation::Aged { vni, mac }),
+    }
 }
 
 fn resolve_vxlan_observation_vni(
@@ -763,6 +807,7 @@ pub(super) mod tests {
 
     fn vlan_upper_cache() -> LinkCache {
         let mut cache = cache_for(100, /* vxlan */ 11, /* swp */ 22);
+        cache.bridges.get_mut("br100").unwrap().vlan_filtering = true;
         cache.vxlan_ifindex_to_vni.insert(33, 200);
         cache.bridge_port_to_vni.clear();
         cache.bridge_port_vlan_to_vni.insert((22, 10), 100);
@@ -777,7 +822,7 @@ pub(super) mod tests {
         cache
     }
 
-    fn neigh_msg(
+    pub(crate) fn neigh_msg(
         family: AddressFamily,
         ifindex: u32,
         flags: NeighbourFlags,
@@ -787,7 +832,7 @@ pub(super) mod tests {
         msg.header = NeighbourHeader {
             family,
             ifindex,
-            state: NeighbourState::Permanent,
+            state: NeighbourState::Reachable,
             flags,
             kind: netlink_packet_route::route::RouteType::Unspec,
         };
@@ -798,7 +843,7 @@ pub(super) mod tests {
         msg
     }
 
-    fn with_vlan(mut msg: NeighbourMessage, vlan: u16) -> NeighbourMessage {
+    pub(crate) fn with_vlan(mut msg: NeighbourMessage, vlan: u16) -> NeighbourMessage {
         msg.attributes.push(NeighbourAttribute::Vlan(vlan));
         msg
     }
@@ -1897,5 +1942,157 @@ pub(super) mod tests {
             &link_msg(61, None, Some(InfoKind::Bridge)),
             &cache
         ));
+    }
+
+    #[test]
+    fn classify_bridge_permanent_new_emits_aged_never_learned() {
+        let cache = cache_for(100, /* vxlan */ 11, /* eth0 */ 22);
+        let mac = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01];
+        for state in [
+            NeighbourState::Permanent,
+            NeighbourState::Other(super::super::fdb::NUD_NOARP_PERMANENT),
+        ] {
+            let mut msg = neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(mac.to_vec()),
+            );
+            msg.header.state = state;
+            let obs = classify_neigh(NeighEventKind::New, &msg, &cache);
+            assert_eq!(
+                obs,
+                Some(LocalMacObservation::Aged {
+                    vni: EvpnInstanceId::new(100).unwrap(),
+                    mac: MacAddress::new(mac),
+                }),
+                "state {state:?} on a bridge port must never emit Learned; must withdraw as Aged"
+            );
+            // On a VLAN-unaware bridge, a permanent row carrying a VLAN tag
+            // says nothing about the no-VLAN learned key and is ignored.
+            let vlan1 = with_vlan(msg.clone(), 1);
+            assert_eq!(
+                classify_neigh(NeighEventKind::New, &vlan1, &cache),
+                None,
+                "state {state:?} with VLAN on a vlan_filtering=0 port must say nothing"
+            );
+        }
+
+        // On a VLAN-aware bridge, a permanent row on the mapped VLAN DOES
+        // withdraw the learned host on that VLAN as Aged.
+        let vlan_cache = vlan_upper_cache();
+        let mut vlan10 = with_vlan(
+            neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(mac.to_vec()),
+            ),
+            10,
+        );
+        vlan10.header.state = NeighbourState::Permanent;
+        assert_eq!(
+            classify_neigh(NeighEventKind::New, &vlan10, &vlan_cache),
+            Some(LocalMacObservation::Aged {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: MacAddress::new(mac),
+            })
+        );
+    }
+
+    #[test]
+    fn classify_bridge_permanent_del_emits_nothing() {
+        let cache = cache_for(100, 11, 22);
+        let mac = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x02];
+        for state in [
+            NeighbourState::Permanent,
+            NeighbourState::Other(super::super::fdb::NUD_NOARP_PERMANENT),
+        ] {
+            let mut msg = neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(mac.to_vec()),
+            );
+            msg.header.state = state;
+            assert_eq!(
+                classify_neigh(NeighEventKind::Del, &msg, &cache),
+                None,
+                "DELNEIGH with permanent state {state:?} must emit nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_bridge_noarp_static_new_and_del_still_emit_learned_and_aged() {
+        let cache = cache_for(100, 11, 22);
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut msg = neigh_msg(
+            AddressFamily::Bridge,
+            22,
+            NeighbourFlags::empty(),
+            Some(mac.to_vec()),
+        );
+        msg.header.state = NeighbourState::Noarp;
+        assert_eq!(
+            classify_neigh(NeighEventKind::New, &msg, &cache),
+            Some(LocalMacObservation::Learned {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: MacAddress::new(mac),
+                ifindex: 22,
+            })
+        );
+        assert_eq!(
+            classify_neigh(NeighEventKind::Del, &msg, &cache),
+            Some(LocalMacObservation::Aged {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: MacAddress::new(mac),
+            })
+        );
+    }
+
+    #[test]
+    fn classify_bridge_self_flag_on_port_emits_nothing() {
+        let cache = cache_for(100, 11, 22);
+        let mac = [0x02, 0x55, 0x00, 0x00, 0x00, 0x01];
+        for kind in [NeighEventKind::New, NeighEventKind::Del] {
+            let mut msg = neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::Own,
+                Some(mac.to_vec()),
+            );
+            msg.header.state = NeighbourState::Other(super::super::fdb::NUD_NOARP_PERMANENT);
+            assert_eq!(
+                classify_neigh(kind, &msg, &cache),
+                None,
+                "NTF_SELF ({kind:?}) on an enslaved bridge port must neither learn nor withdraw"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_vxlan_port_permanent_new_still_emits_observed_on_vxlan_port() {
+        let cache = cache_for(100, /* vxlan */ 11, /* eth0 */ 22);
+        let mac = [0x02, 0x77, 0x00, 0x00, 0x00, 0x01];
+        for state in [
+            NeighbourState::Permanent,
+            NeighbourState::Other(super::super::fdb::NUD_NOARP_PERMANENT),
+        ] {
+            let mut msg = neigh_msg(
+                AddressFamily::Bridge,
+                11,
+                NeighbourFlags::ExtLearned,
+                Some(mac.to_vec()),
+            );
+            msg.header.state = state;
+            assert_eq!(
+                classify_neigh(NeighEventKind::New, &msg, &cache),
+                Some(LocalMacObservation::ObservedOnVxlanPort {
+                    vni: EvpnInstanceId::new(100).unwrap(),
+                    mac: MacAddress::new(mac),
+                })
+            );
+        }
     }
 }
