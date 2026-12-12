@@ -413,7 +413,9 @@ fn fdb_attempt_outcome(
             group_key,
             ..
         } => match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
-            None => Retry,
+            // A dump can miss a live row. Own the key until a write or
+            // delete with a confirmed reply proves its state.
+            None => Applied,
             Some(row) if row_names_group(row, *group_key, state) => Applied,
             // The plain row a conversion replaces still stands.
             Some(row)
@@ -424,7 +426,6 @@ fn fdb_attempt_outcome(
             {
                 Retry
             }
-            Some(row) if unproven_master_only(row) => Retry,
             Some(_) => Replaced,
         },
         DataplaneOp::RemoveFdbNhg {
@@ -433,10 +434,10 @@ fn fdb_attempt_outcome(
             vlan,
             group_key,
         } => match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
-            None => Applied,
-            Some(row) if row_names_group(row, *group_key, state) || unproven_master_only(row) => {
-                Retry
-            }
+            // The diff repeats the delete even without a row; only its
+            // reply releases the group.
+            None => Retry,
+            Some(row) if row_names_group(row, *group_key, state) => Retry,
             Some(_) => Replaced,
         },
         DataplaneOp::AddPeerSyncFdb {
@@ -5500,18 +5501,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .record_success((fdb_op_vni(&op), fdb_op_mac(&op))),
         }
         match fdb_attempt_outcome(&op, snapshot, &self.state) {
-            FdbSettlement::Applied => {
-                if let DataplaneOp::RemoveFdbNhg {
-                    vni,
-                    mac,
-                    group_key,
-                    ..
-                } = &op
-                {
-                    release_fdb_nhg_group_refs(&mut self.state, *vni, *mac, *group_key);
-                }
-                self.record_success(&op, desired);
-            }
+            FdbSettlement::Applied => self.record_success(&op, desired),
             FdbSettlement::Retry => {
                 self.release_attempted_group_ref(&op);
                 // A partially installed scalar row still needs a reap on withdrawal.

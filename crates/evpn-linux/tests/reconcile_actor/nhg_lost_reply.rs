@@ -80,6 +80,32 @@ async fn publish(
     wait_for_generation(h, generation).await
 }
 
+/// Publish while the kernel leaves this MAC's live row out of the next
+/// FDB dump.
+async fn publish_with_skipped_row(
+    h: &mut Harness,
+    generation: u64,
+    macs: RemoteMacTable,
+    id: u8,
+) -> rustbgpd_evpn::DataplaneReport {
+    let row = h
+        .handle
+        .kernel_snapshot()
+        .iter_fdb()
+        .find(|((_, row_mac), _)| *row_mac == mac(id))
+        .map(|(_, row)| row.clone())
+        .expect("the row is live");
+    h.handle.force_remove_fdb(vni(100), None, mac(id));
+    let (dumped, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(generation, instances(), macs))
+        .unwrap();
+    dumped.await.unwrap();
+    h.handle.pre_load_fdb(vni(100), row);
+    resume.send(()).unwrap();
+    wait_for_generation(h, generation).await
+}
+
 fn spawn() -> Harness {
     let h = Harness::spawn(ReconcileActorConfig::for_tests());
     h.handle.set_probe(vni(100), InstanceProbe::Ready);
@@ -272,5 +298,85 @@ async fn remove_replaced_by_another_owner_spares_its_row() {
         "the retry deleted another owner's row"
     );
     assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_row_after_a_lost_remove_is_still_deleted() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1, 2])).await;
+    let group = h.handle.kernel_fdb_nh_id(vni(100), mac(2));
+    h.handle.inject_lost_reply(remove(1), false);
+    let report = publish(&mut h, 2, grouped(&[2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    publish_with_skipped_row(&mut h, 3, grouped(&[2]), 1).await;
+    publish(&mut h, 4, grouped(&[2])).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "one incomplete dump ended the delete of a live row"
+    );
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(2)), group);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_row_after_a_lost_install_is_still_owned() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[2])).await;
+    let group = h.handle.kernel_fdb_nh_id(vni(100), mac(2));
+    h.handle.inject_lost_reply(install(1, false), true);
+    let report = publish(&mut h, 2, grouped(&[1, 2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    publish_with_skipped_row(&mut h, 3, grouped(&[2]), 1).await;
+    publish(&mut h, 4, grouped(&[2])).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "one incomplete dump ended the claim on a live row"
+    );
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(2)), group);
+    h.shutdown().await;
+}
+
+/// The claim that a lost install leaves behind keeps its group, so every
+/// retry uses the same nexthop IDs.
+#[tokio::test(start_paused = true)]
+async fn repeated_lost_installs_reuse_their_group() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[])).await;
+    for generation in 2..12 {
+        h.handle.inject_lost_reply(install(1, false), false);
+        let report = publish(&mut h, generation, grouped(&[1])).await;
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    }
+    assert_eq!(h.handle.nexthop_ops().len(), 3, "two members, one group");
+    let report = publish(&mut h, 12, grouped(&[1])).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    h.shutdown().await;
+}
+
+/// The plain row a lost conversion left in place keeps its own claim.
+#[tokio::test(start_paused = true)]
+async fn plain_row_kept_by_a_lost_conversion_is_removed_on_withdrawal() {
+    let mut h = spawn();
+    let mut plain = RemoteMacTable::builder();
+    plain
+        .insert(vni(100), mac(1), entry(VTEPS[0], None))
+        .unwrap();
+    publish(&mut h, 1, plain.build()).await;
+    h.handle.inject_lost_reply(remove(1), false);
+    let report = publish(&mut h, 2, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "the plain row lost its claim"
+    );
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "{:?}",
+        h.handle.nexthop_ops()
+    );
     h.shutdown().await;
 }
