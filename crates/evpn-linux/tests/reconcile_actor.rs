@@ -10715,63 +10715,6 @@ mod l3_removed_vrf_cleanup {
     }
 }
 
-/// A host learned before anyone subscribed has no event. The reader finds
-/// it, reports it gone once the kernel drops it, and ignores a controller's
-/// row.
-#[tokio::test]
-async fn prelearned_local_host_surfaces_through_the_reader() {
-    use rustbgpd_evpn::LocalMacObservation;
-    use rustbgpd_evpn_linux::{Dataplane, LocalHosts};
-
-    let mut dp = InMemoryDataplane::new();
-    let handle = dp.handle();
-    let reader = dp.take_local_host_reader().expect("reader");
-    let (host, controller) = (mac(0x41), mac(0x42));
-    for (mac, extern_learn) in [(host, false), (controller, true)] {
-        let entry = KernelFdbEntry {
-            mac,
-            vlan: None,
-            dst: None,
-            nh_id: None,
-            protocol: None,
-            flags: KernelFdbFlags {
-                master: true,
-                extern_learn,
-                ..Default::default()
-            },
-        };
-        handle.pre_load_local_fdb(vni(100), 22, entry);
-    }
-    let instances = Arc::new(one_instance_table(instance(100, Some("br100"), "10.0.0.1")));
-    let compare = async |held: LocalHosts| {
-        reader
-            .request(Arc::clone(&instances), held)
-            .expect("reader is idle")
-            .await
-            .expect("reader replies")
-            .expect("read succeeds")
-    };
-    let held = LocalHosts::from([(vni(100), BTreeMap::from([(host, 22)]))]);
-
-    assert_eq!(
-        compare(LocalHosts::new()).await,
-        vec![LocalMacObservation::Learned {
-            vni: vni(100),
-            mac: host,
-            ifindex: 22,
-        }]
-    );
-    assert!(compare(held.clone()).await.is_empty());
-    handle.force_remove_local_fdb(vni(100), None, host);
-    assert_eq!(
-        compare(held).await,
-        vec![LocalMacObservation::Aged {
-            vni: vni(100),
-            mac: host,
-        }]
-    );
-}
-
 async fn spawn_l3_ready(
     prefixes: RemoteIpPrefixTable,
 ) -> (Harness, rustbgpd_evpn::DataplaneReport) {

@@ -1,14 +1,11 @@
 //! Local-host comparison, driven through the whole originator actor.
 //!
-//! Most tests play the kernel reader by hand, so each one decides what
+//! The tests play the kernel reader by hand, so each one decides what
 //! happens between a request and its reply. Tokio's paused clock advances
 //! only when every task is idle, so `settle` is not a race.
 
 use super::*;
-use rustbgpd_evpn_linux::{
-    Dataplane, DataplaneError, InMemoryDataplane, InMemoryHandle, KernelFdbEntry, KernelFdbFlags,
-    LocalHostQuery, LocalHostReader,
-};
+use rustbgpd_evpn_linux::{DataplaneError, LocalHostQuery, LocalHostReader};
 use std::sync::Mutex as StdMutex;
 use tokio::sync::{Notify, broadcast};
 
@@ -186,32 +183,13 @@ fn many_mac(host: u16) -> MacAddress {
     MacAddress::new([0x02, 0xe0, 0, 0, high, low])
 }
 
-fn add_kernel_host(handle: &InMemoryHandle, mac: MacAddress) {
-    let entry = KernelFdbEntry {
-        mac,
-        vlan: None,
-        dst: None,
-        nh_id: None,
-        protocol: None,
-        flags: KernelFdbFlags {
-            master: true,
-            ..Default::default()
-        },
-    };
-    handle.pre_load_local_fdb(vni(100), 22, entry);
-}
-
 /// A host the bridge learned before the daemon started produces no event.
 #[tokio::test(start_paused = true)]
 async fn originator_advertises_prelearned_local_host_on_startup() {
-    let mut dp = InMemoryDataplane::new();
-    add_kernel_host(&dp.handle(), mac(0x51));
-    let observations = dp.take_local_mac_rx().unwrap();
-    let reader = dp.take_local_host_reader().unwrap();
-    let h = Harness::spawn(&instance_table(100), observations, reader, true);
-    settle().await;
-    assert_eq!(h.advertised(), vec![key(0x51)]);
-    h.originator.shutdown().await;
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[(0x51, 22)]).await;
+    assert_eq!(r.h.advertised(), vec![key(0x51)]);
+    r.h.originator.shutdown().await;
 }
 
 /// Withdrawals dropped by the full channel must not leave routes behind,
@@ -219,47 +197,43 @@ async fn originator_advertises_prelearned_local_host_on_startup() {
 #[tokio::test(start_paused = true)]
 async fn originator_recovers_dropped_withdrawals_after_channel_overflow() {
     let total = 1_200;
-    let mut dp = InMemoryDataplane::new();
-    let kernel = dp.handle();
-    let observations = dp.take_local_mac_rx().unwrap();
-    let reader = dp.take_local_host_reader().unwrap();
-    let h = Harness::spawn(&instance_table(100), observations, reader, true);
+    let vni = vni(100);
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[]).await;
     for host in 0..total {
-        let mac = many_mac(host);
-        add_kernel_host(&kernel, mac);
-        kernel
-            .inject_local_mac_observation(LocalMacObservation::Learned {
-                vni: vni(100),
-                mac,
-                ifindex: 22,
-            })
-            .await;
+        let (mac, ifindex) = (many_mac(host), 22);
+        let learned = LocalMacObservation::Learned { vni, mac, ifindex };
+        r.live.send(learned).await.unwrap();
     }
     settle().await;
-    assert_eq!(h.advertised().len(), usize::from(total));
+    assert_eq!(r.h.advertised().len(), usize::from(total));
 
     // Stall the originator in a RIB write while every host goes away.
-    h.paused.send_replace(true);
+    r.h.paused.send_replace(true);
     let mut dropped = 0;
     for host in 0..total {
         let mac = many_mac(host);
-        kernel.force_remove_local_fdb(vni(100), None, mac);
-        let gone = LocalMacObservation::Aged { vni: vni(100), mac };
-        if kernel.try_inject_local_mac_observation(gone).is_err() {
+        let gone = LocalMacObservation::Aged { vni, mac };
+        if r.live.try_send(gone).is_err() {
             dropped += 1;
+            r.needed.notify_one();
         }
     }
     assert!(dropped > 0, "the burst must overflow the channel");
-    add_kernel_host(&kernel, mac(0x51));
-    h.paused.send_replace(false);
+    r.h.paused.send_replace(false);
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        h.advertised(),
-        vec![key(0x51)],
-        "{dropped} dropped withdrawals"
-    );
-    h.originator.shutdown().await;
+    let (query, waited) = r.query().await;
+    assert!(waited <= Duration::from_secs(1), "{waited:?}");
+    let mut changes: Vec<_> = query.held[&vni]
+        .keys()
+        .map(|&mac| LocalMacObservation::Aged { vni, mac })
+        .collect();
+    assert_eq!(changes.len(), dropped);
+    changes.push(learned(0x51, 22));
+    query.reply.send(Ok(changes)).unwrap();
+    settle().await;
+    assert_eq!(r.h.advertised(), vec![key(0x51)]);
+    r.h.originator.shutdown().await;
 }
 
 /// A live observation handled while the read was open is newer than the

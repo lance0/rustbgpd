@@ -13,7 +13,7 @@
 //! does not show on its port is moved or removed only by what exact key
 //! lookups return.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress};
@@ -42,7 +42,7 @@ pub struct LocalHostQuery {
 }
 
 /// Originator-side handle of the local-host reader task, taken once from
-/// [`crate::Dataplane::take_local_host_reader`].
+/// `LinuxDataplane::take_local_host_reader`.
 #[derive(Debug)]
 pub struct LocalHostReader {
     queries: mpsc::Sender<LocalHostQuery>,
@@ -66,9 +66,10 @@ impl LocalHostReader {
     }
 
     /// Compare `held` with the kernel for the VNIs in `instances`. The
-    /// reply is an error, with nothing to apply, unless the whole read
-    /// completed. Returns `None` while an abandoned read is still running
-    /// or after the reader has stopped.
+    /// reply is an error, with nothing to apply, when a kernel read failed.
+    /// A read that ran out of time returns what it proved. Returns `None`
+    /// while an abandoned read is still running or after the reader has
+    /// stopped.
     #[must_use]
     pub fn request(
         &self,
@@ -84,99 +85,5 @@ impl LocalHostReader {
             })
             .ok()?;
         Some(rx)
-    }
-}
-
-pub(crate) type HostId = (EvpnInstanceId, MacAddress);
-
-/// Held hosts checked off against the live rows of one dump.
-pub(crate) struct HostComparison {
-    /// Port, and whether the dump showed the host on it.
-    held: BTreeMap<HostId, (u32, bool)>,
-    elsewhere: BTreeMap<HostId, u32>,
-    /// MACs a row gives to something other than a local host.
-    not_local: BTreeSet<HostId>,
-}
-
-/// A host the dump alone does not decide.
-pub(crate) struct UnseenHost {
-    pub(crate) vni: EvpnInstanceId,
-    pub(crate) mac: MacAddress,
-    pub(crate) held_on: Option<u32>,
-    /// Port the dump showed it on, other than `held_on`.
-    pub(crate) elsewhere: Option<u32>,
-}
-
-impl HostComparison {
-    pub(crate) fn new(held: &LocalHosts) -> Self {
-        Self {
-            held: held
-                .iter()
-                .flat_map(|(&vni, hosts)| {
-                    hosts
-                        .iter()
-                        .map(move |(&mac, &ifindex)| ((vni, mac), (ifindex, false)))
-                })
-                .collect(),
-            elsewhere: BTreeMap::new(),
-            not_local: BTreeSet::new(),
-        }
-    }
-
-    /// Record one live host row. One host can have several rows, because a
-    /// VLAN-unaware bridge keeps static entries per VLAN.
-    pub(crate) fn live(&mut self, vni: EvpnInstanceId, mac: MacAddress, ifindex: u32) {
-        match self.held.get_mut(&(vni, mac)) {
-            Some((port, seen)) if *port == ifindex => *seen = true,
-            _ => {
-                self.elsewhere.insert((vni, mac), ifindex);
-            }
-        }
-    }
-
-    /// Record a row that gives the MAC to something other than a local host.
-    /// Another row of the same MAC may still be live: a host that moved here
-    /// from a remote VTEP leaves the VTEP's per-VLAN rows behind.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only Linux reads rows")
-    )]
-    pub(crate) fn not_local(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
-        self.not_local.insert((vni, mac));
-    }
-
-    /// Hosts that are new beyond doubt, then the hosts that need a lookup:
-    /// held ones the dump did not show on their port, and any with rows
-    /// that contradict each other.
-    pub(crate) fn finish(mut self) -> (Vec<LocalMacObservation>, Vec<UnseenHost>) {
-        let mut unseen: Vec<_> = self
-            .held
-            .iter()
-            .filter(|(id, (_, seen))| !seen || self.not_local.contains(id))
-            .map(|(id, &(held_on, _))| UnseenHost {
-                vni: id.0,
-                mac: id.1,
-                held_on: Some(held_on),
-                elsewhere: self.elsewhere.get(id).copied(),
-            })
-            .collect();
-        self.elsewhere.retain(|id, _| !self.held.contains_key(id));
-        let disputed = |id: &HostId, _: &mut u32| self.not_local.contains(id);
-        unseen.extend(
-            self.elsewhere
-                .extract_if(.., disputed)
-                .map(|((vni, mac), port)| UnseenHost {
-                    vni,
-                    mac,
-                    held_on: None,
-                    elsewhere: Some(port),
-                }),
-        );
-        let new = self
-            .elsewhere
-            .into_iter()
-            .map(|((vni, mac), ifindex)| LocalMacObservation::Learned { vni, mac, ifindex })
-            .collect();
-        (new, unseen)
     }
 }

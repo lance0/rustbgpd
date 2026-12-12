@@ -114,7 +114,7 @@ pub struct LinuxDataplane {
     /// background notify task spawned in [`Self::connect`].
     local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
     /// Handle of the local-host reader task, taken once via
-    /// [`Dataplane::take_local_host_reader`].
+    /// [`Self::take_local_host_reader`].
     local_host_reader: Option<LocalHostReader>,
     /// Raised when the originator must compare its local hosts with the
     /// kernel; the originator waits on it through `local_host_reader`.
@@ -160,6 +160,15 @@ impl LinuxDataplane {
     #[must_use]
     pub fn fdb_request_counts(&self) -> request::FdbRequestCounts {
         self.fdb_request.counts()
+    }
+
+    /// Handle that compares the originator's local hosts with the kernel,
+    /// taken **once** like the receiver of [`Dataplane::take_local_mac_rx`].
+    /// That channel carries changes only; the comparison recovers hosts the
+    /// kernel learned before the subscription and observations that were
+    /// lost.
+    pub fn take_local_host_reader(&mut self) -> Option<LocalHostReader> {
+        self.local_host_reader.take()
     }
 
     /// Open a netlink socket and spawn the rtnetlink connection task.
@@ -877,10 +886,6 @@ impl Dataplane for LinuxDataplane {
 
     fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
         self.local_mac_rx.take()
-    }
-
-    fn take_local_host_reader(&mut self) -> Option<LocalHostReader> {
-        self.local_host_reader.take()
     }
 }
 

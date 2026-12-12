@@ -99,6 +99,7 @@ Expected signals:
    bindings are not compared: a MAC+IP route can stay stale or missing until
    the next neighbor event for that IP. A repeated
    `local host read failed` warning means the comparison cannot complete.
+   `local host read ran out of time` needs no action: the next read continues.
 
 4. Check RIB handoff failures:
 

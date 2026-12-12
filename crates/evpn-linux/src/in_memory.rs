@@ -26,7 +26,7 @@ use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
     parse_ownership_stamp,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
@@ -37,7 +37,6 @@ use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
     PriorTableRoute,
 };
-use crate::local_hosts::{HostComparison, LocalHostQuery, LocalHostReader};
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
     InstanceProbe, InstanceProbes, KernelBridgePortVlanInfo, KernelBridgeVlanFlags,
@@ -67,9 +66,6 @@ pub struct InMemoryDataplane {
     /// `inject_local_mac_observation` can publish even after the
     /// originator has taken the receiver.
     local_mac_tx: mpsc::Sender<LocalMacObservation>,
-    /// Raised when an injected observation is dropped, like the Linux
-    /// notify loop does.
-    resync_needed: Arc<Notify>,
 }
 
 #[derive(Debug)]
@@ -325,7 +321,6 @@ impl InMemoryDataplane {
             events_tx,
             local_mac_rx: Some(local_mac_rx),
             local_mac_tx,
-            resync_needed: Arc::new(Notify::new()),
         }
     }
 
@@ -360,7 +355,6 @@ impl InMemoryDataplane {
             state: Arc::clone(&self.state),
             events_tx: self.events_tx.clone(),
             local_mac_tx: self.local_mac_tx.clone(),
-            resync_needed: Arc::clone(&self.resync_needed),
         }
     }
 }
@@ -547,19 +541,6 @@ impl Dataplane for InMemoryDataplane {
 
     fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
         self.local_mac_rx.take()
-    }
-
-    /// Spawns the reader, so it must be called inside a Tokio runtime.
-    fn take_local_host_reader(&mut self) -> Option<LocalHostReader> {
-        let (reader, mut queries) = LocalHostReader::channel(Arc::clone(&self.resync_needed));
-        let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
-            while let Some(query) = queries.recv().await {
-                let changes = compare_local_hosts(&state, &query);
-                let _ = query.reply.send(Ok(changes));
-            }
-        });
-        Some(reader)
     }
 
     fn apply_remote_self(
@@ -2056,30 +2037,6 @@ pub struct InMemoryHandle {
     state: Arc<Mutex<State>>,
     events_tx: mpsc::Sender<KernelEvent>,
     local_mac_tx: mpsc::Sender<LocalMacObservation>,
-    resync_needed: Arc<Notify>,
-}
-
-/// Compare held hosts with the fake's local FDB rows, which are never
-/// missing from a dump.
-fn compare_local_hosts(state: &Mutex<State>, query: &LocalHostQuery) -> Vec<LocalMacObservation> {
-    let state = state.lock().expect("poisoned");
-    let mut hosts = HostComparison::new(&query.held);
-    for (&(vni, _, mac), (ifindex, row)) in &state.kernel.local_fdb {
-        if query.instances.get(vni).is_some()
-            && !(row.flags.permanent || row.flags.extern_learn || row.flags.self_flag)
-        {
-            hosts.live(vni, mac, *ifindex);
-        }
-    }
-    let (mut changes, unseen) = hosts.finish();
-    changes.extend(unseen.into_iter().map(|host| {
-        let (vni, mac) = (host.vni, host.mac);
-        match host.elsewhere {
-            Some(ifindex) => LocalMacObservation::Learned { vni, mac, ifindex },
-            None => LocalMacObservation::Aged { vni, mac },
-        }
-    }));
-    changes
 }
 
 // Every method panics only on Mutex lock-poisoning, which is
@@ -2319,9 +2276,7 @@ impl InMemoryHandle {
         &self,
         obs: LocalMacObservation,
     ) -> Result<(), mpsc::error::TrySendError<LocalMacObservation>> {
-        self.local_mac_tx
-            .try_send(obs)
-            .inspect_err(|_| self.resync_needed.notify_one())
+        self.local_mac_tx.try_send(obs)
     }
 
     /// Total apply attempts recorded so far.

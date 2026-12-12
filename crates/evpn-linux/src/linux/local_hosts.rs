@@ -1,13 +1,13 @@
 //! Kernel side of [`crate::local_hosts`]: one bridge FDB dump, then an
 //! exact key lookup for every held host it did not show on its port.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use netlink_packet_route::neighbour::NeighbourMessage;
-use rustbgpd_evpn::{EvpnInstance, LocalMacObservation, MacAddress};
+use rustbgpd_evpn::{EvpnInstance, EvpnInstanceId, LocalMacObservation, MacAddress};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -19,7 +19,7 @@ use super::links::LinkCache;
 use super::notify::{self, HostRow};
 use super::request::FdbRequest;
 use crate::error::DataplaneError;
-use crate::local_hosts::{HostComparison, HostId, LocalHostChanges, LocalHostQuery};
+use crate::local_hosts::{LocalHostChanges, LocalHostQuery, LocalHosts};
 use crate::snapshot::vlan_rows_contain;
 
 /// Longest one comparison may take, so a bridge with very many VLAN keys
@@ -75,7 +75,7 @@ pub(super) async fn serve(
         }
         let cache = link_cache_snapshot(&link_cache).await;
         let mut result = read(&mut source, &cache, &query, &mut resume).await;
-        if resume.is_some() {
+        if result.is_ok() && resume.is_some() {
             resync_needed.notify_one();
         }
         // Rows attributed through a port map that has changed since may
@@ -136,10 +136,7 @@ async fn read(
         }
         let mut keep = keys[&vni].is_none();
         let mut moved_to = None;
-        // The dump saw this host live on another port. If no key finds it,
-        // it went away since, which is a live event, or its VLAN has left
-        // the port. Neither proves a held host gone.
-        let mut gone = host.elsewhere.is_none();
+        let mut gone = false;
         for &key in keys[&vni].iter().flatten() {
             let Some(row) = source.lookup(key, mac).await? else {
                 continue;
@@ -151,8 +148,8 @@ async fn read(
                         break;
                     }
                 }
-                // Only the first key decides this: it is the one the bridge
-                // forwards by.
+                // A live row found by an earlier key wins: the first key is
+                // the one the bridge forwards by.
                 HostRow::Elsewhere { .. } => {
                     gone = true;
                     break;
@@ -169,9 +166,15 @@ async fn read(
         if keep {
             continue;
         }
+        // A static row outlives its VLAN on the port, and then no key here
+        // finds it. The dump showed it, like the rows of new hosts. If it
+        // was deleted since, its live event wins over this difference.
+        if !gone {
+            moved_to = moved_to.or(host.elsewhere);
+        }
         if let Some(ifindex) = moved_to {
             changes.push(LocalMacObservation::Learned { vni, mac, ifindex });
-        } else if gone && host.held_on.is_some() {
+        } else if host.held_on.is_some() {
             changes.push(LocalMacObservation::Aged { vni, mac });
         }
     }
@@ -181,6 +184,96 @@ async fn read(
         "compared local hosts with the kernel bridge FDB"
     );
     Ok(changes)
+}
+
+type HostId = (EvpnInstanceId, MacAddress);
+
+/// Held hosts checked off against the live rows of one dump.
+struct HostComparison {
+    /// Port, and whether the dump showed the host on it.
+    held: BTreeMap<HostId, (u32, bool)>,
+    elsewhere: BTreeMap<HostId, u32>,
+    /// MACs a row gives to something other than a local host.
+    not_local: BTreeSet<HostId>,
+}
+
+/// A host the dump alone does not decide.
+struct UnseenHost {
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    held_on: Option<u32>,
+    /// Port the dump showed it on, other than `held_on`.
+    elsewhere: Option<u32>,
+}
+
+impl HostComparison {
+    fn new(held: &LocalHosts) -> Self {
+        Self {
+            held: held
+                .iter()
+                .flat_map(|(&vni, hosts)| {
+                    hosts
+                        .iter()
+                        .map(move |(&mac, &ifindex)| ((vni, mac), (ifindex, false)))
+                })
+                .collect(),
+            elsewhere: BTreeMap::new(),
+            not_local: BTreeSet::new(),
+        }
+    }
+
+    /// Record one live host row. One host can have several rows, because a
+    /// VLAN-unaware bridge keeps static entries per VLAN.
+    fn live(&mut self, vni: EvpnInstanceId, mac: MacAddress, ifindex: u32) {
+        match self.held.get_mut(&(vni, mac)) {
+            Some((port, seen)) if *port == ifindex => *seen = true,
+            _ => {
+                self.elsewhere.insert((vni, mac), ifindex);
+            }
+        }
+    }
+
+    /// Record a row that gives the MAC to something other than a local host.
+    /// Another row of the same MAC may still be live: a host that moved here
+    /// from a remote VTEP leaves the VTEP's per-VLAN rows behind.
+    fn not_local(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
+        self.not_local.insert((vni, mac));
+    }
+
+    /// Hosts that are new beyond doubt, then the hosts that need a lookup:
+    /// held ones the dump did not show on their port, and any with rows
+    /// that contradict each other.
+    fn finish(mut self) -> (Vec<LocalMacObservation>, Vec<UnseenHost>) {
+        let mut unseen: Vec<_> = self
+            .held
+            .iter()
+            .filter(|(id, (_, seen))| !seen || self.not_local.contains(id))
+            .map(|(id, &(held_on, _))| UnseenHost {
+                vni: id.0,
+                mac: id.1,
+                held_on: Some(held_on),
+                elsewhere: self.elsewhere.get(id).copied(),
+            })
+            .collect();
+        self.elsewhere.retain(|id, _| !self.held.contains_key(id));
+        let disputed = |id: &HostId, _: &mut u32| self.not_local.contains(id);
+        unseen.extend(
+            self.elsewhere
+                .extract_if(.., disputed)
+                .map(|((vni, mac), port)| UnseenHost {
+                    vni,
+                    mac,
+                    held_on: None,
+                    elsewhere: Some(port),
+                }),
+        );
+        let new = self
+            .elsewhere
+            .into_iter()
+            .map(|((vni, mac), ifindex)| LocalMacObservation::Learned { vni, mac, ifindex })
+            .collect();
+        (new, unseen)
+    }
 }
 
 /// Bridge FDB key: bridge ifindex and VLAN.
@@ -250,7 +343,7 @@ mod tests {
 
     use super::notify::tests::{cache_for, neigh_msg, with_vlan};
     use super::*;
-    use crate::local_hosts::{LocalHostReader, LocalHosts};
+    use crate::local_hosts::LocalHostReader;
     use crate::snapshot::{KernelBridgePortVlanInfo, KernelBridgeVlanFlags, KernelBridgeVlanInfo};
 
     const VXLAN: u32 = 11;
@@ -304,6 +397,7 @@ mod tests {
         deleted: Vec<NeighbourMessage>,
         lookup_time: Duration,
         dump_fails: bool,
+        dumps_before_failure: Option<u32>,
         lookup_fails: bool,
         bridge: Option<u32>,
         /// Inventory published while the dump runs.
@@ -318,6 +412,7 @@ mod tests {
                 deleted: Vec::new(),
                 lookup_time: Duration::ZERO,
                 dump_fails: false,
+                dumps_before_failure: None,
                 lookup_fails: false,
                 bridge: Some(BRIDGE),
                 publish: None,
@@ -348,6 +443,10 @@ mod tests {
             }
             if let Some((published, cache)) = self.publish.take() {
                 *published.lock().await = Arc::new(cache);
+            }
+            if let Some(left) = &mut self.dumps_before_failure {
+                self.dump_fails = *left == 0;
+                *left = left.saturating_sub(1);
             }
             if self.dump_fails {
                 return Err(DataplaneError::Other("interrupted".to_owned()));
@@ -625,14 +724,14 @@ mod tests {
         );
     }
 
-    /// The dump saw the host live on another port, so finding no key is a
-    /// contradiction, not proof. It does not hold back the other hosts.
+    /// A static row outlives its VLAN on the port, so no key finds it. The
+    /// host goes to the port the dump showed, as it would if it were new.
     #[tokio::test]
-    async fn host_the_dump_saw_elsewhere_is_not_gone_without_a_key() {
+    async fn host_only_the_dump_saw_moves_to_that_port() {
         let mut kernel = FakeKernel::new(Vec::new());
         kernel.deleted = vec![row(OTHER_PORT, 1)];
         let changes = compare(kernel, &[(1, PORT), (2, PORT)]).await.unwrap();
-        assert_eq!(changes, vec![aged(2)]);
+        assert_eq!(changes, vec![learned(1, OTHER_PORT), aged(2)]);
     }
 
     /// With more lookups than fit in one read, each read returns what it
@@ -711,5 +810,29 @@ mod tests {
         let mut kernel = FakeKernel::new(vec![row(PORT, 1)]);
         kernel.publish = Some((Arc::clone(&shared), moved));
         assert!(compare_in(shared, kernel, &[]).await.is_err());
+    }
+
+    /// A dump that fails after an unfinished read must leave the next start
+    /// to the originator's ten-second retry.
+    #[tokio::test(start_paused = true)]
+    async fn failed_read_after_an_unfinished_one_does_not_ask_for_another() {
+        let mut kernel = FakeKernel::new(Vec::new());
+        kernel.lookup_time = Duration::from_secs(31);
+        kernel.dumps_before_failure = Some(1);
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        tokio::spawn(serve(
+            kernel,
+            Arc::new(Mutex::new(Arc::new(cache()))),
+            queries,
+            needed,
+        ));
+        let held = LocalHosts::from([(vni(), (1..=3).map(|m| (mac(m), PORT)).collect())]);
+        for finished in [true, false, false] {
+            let result = request(&reader, instances(), &held).await;
+            assert_eq!(result.is_ok(), finished);
+            let again = tokio::time::timeout(Duration::ZERO, reader.resync_needed()).await;
+            assert_eq!(again.is_ok(), finished);
+        }
     }
 }

@@ -8,5 +8,6 @@
   EVPN instance changes, and once a minute. IP bindings are not compared
   ([EVPN VTEP setup](../docs/how-to/evpn-vtep-setup.md#local-mac-origination-and-static-host-fdb-entries)).
   **Operator-visible:** `bgp_netlink_subscription_overruns_total` gains the
-  `evpn` actor, counted once each time the kernel drops neighbor, link or
-  route notifications because the EVPN socket buffer is full.
+  `evpn` actor, counted once each time the kernel reports that it dropped
+  neighbor, link or route notifications because the EVPN socket buffer was
+  full.
