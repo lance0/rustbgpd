@@ -2436,3 +2436,55 @@ async fn gtsm_open_ack_gate_hold_expiry_tears_down_without_reading_pipelined_ope
     );
     drop(client);
 }
+
+/// A real installed connection whose NOTIFICATION reason is already in
+/// `last_error`; its later writer I/O error is secondary and must not replace
+/// the reason.
+#[tokio::test]
+async fn late_writer_error_keeps_the_notification_reason() {
+    use rustbgpd_wire::{NotificationCode, NotificationMessage};
+    for (direction, expected) in [
+        (
+            SessionNotificationDirection::Received,
+            "received NOTIFICATION 6/4 (Administrative Reset)",
+        ),
+        (
+            SessionNotificationDirection::Sent,
+            "sent NOTIFICATION 6/6 (Other Configuration Change)",
+        ),
+    ] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        let notification = NotificationMessage::new(
+            NotificationCode::Cease,
+            if direction == SessionNotificationDirection::Received {
+                4
+            } else {
+                6
+            },
+            Bytes::new(),
+        );
+        session.record_notification_cause(direction, &notification, None);
+        session
+            .handle_writer_exit(Ok(Err(super::writer::WriterExit::Io(
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+            ))))
+            .await;
+        assert_eq!(
+            session.last_error, expected,
+            "{direction:?}: late writer error replaced the notification reason"
+        );
+        let (reply, state) = oneshot::channel();
+        session.answer_state_query(reply);
+        assert_eq!(
+            state.await.unwrap().last_error,
+            expected,
+            "{direction:?}: neighbor state query lost the notification reason"
+        );
+        if let Some(writer) = session.writer_join.take() {
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
+}

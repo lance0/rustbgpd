@@ -382,6 +382,7 @@ impl PeerSession {
         });
         if !local_maintenance {
             self.set_last_error(cause);
+            self.last_error_is_notification = true;
         }
     }
 
@@ -395,7 +396,9 @@ impl PeerSession {
     /// loss lifecycle event.
     pub(super) fn record_transport_cause(&mut self, cause: String) {
         self.teardown_cause = Some(cause.clone());
-        self.set_last_error(cause);
+        if !self.last_error_is_notification {
+            self.set_last_error(cause);
+        }
     }
 
     /// The peer's ASN as far as this session knows it (negotiated OPEN first,
