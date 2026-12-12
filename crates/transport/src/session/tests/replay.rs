@@ -1549,7 +1549,7 @@ async fn fail_replay(failure: ReplayFailure) -> (PeerCommandError, Vec<u8>) {
     (error, types)
 }
 
-const EMPTY_VIEW: &str = "; the collector's view of this neighbor is empty until a replay \
+const EMPTY_VIEW: &str = "; the collector's view of this neighbor may be empty until a replay \
                           succeeds or a new session starts; repeat the replay";
 
 #[tokio::test(start_paused = true)]

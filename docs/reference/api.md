@@ -1637,9 +1637,9 @@ That includes a RIB queue that stays full for the whole budget, a collector
 that is not eligible, and another active replay. After the reset, the replay
 can still fail: the RIB can refuse it, for example while an End-of-RIB is
 withheld, or answer too late. The collector's view of this neighbor is then
-empty until a replay succeeds or a new BGP session starts, and the error says
-so. On a timeout the daemon cannot always tell which case applies, so the
-error says the view may be empty. Repeat the replay.
+empty until a replay succeeds or a new BGP session starts. The error says the
+view may be empty whenever the daemon cannot rule that out, which includes
+every timeout. Repeat the replay.
 
 Later writer, peer, or collector generation failures suppress terminal BMP
 completion for affected streams. Absence of terminal BMP EoRs is incomplete

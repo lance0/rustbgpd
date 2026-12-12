@@ -16,14 +16,15 @@ use crate::PeerCommandError;
 /// Same bounded operation window as the daemon's RIB scheduling request.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Name the collector consequence when BMP already cleared a view for `replay`.
-/// Both arms keep the gRPC status the bare error maps to.
-fn explain_view_reset(replay: &BmpReplay, error: PeerCommandError) -> PeerCommandError {
-    if !replay.view_reset() {
+/// Cancel the failed `replay`, then name the collector consequence if BMP may
+/// have cleared a view for it. Both arms keep the gRPC status the bare error
+/// maps to.
+fn cancel_and_explain(replay: &BmpReplay, error: PeerCommandError) -> PeerCommandError {
+    if !replay.cancel_and_check_view_reset() {
         return error;
     }
     let message = format!(
-        "{error}; the collector's view of this neighbor is empty until a replay succeeds \
+        "{error}; the collector's view of this neighbor may be empty until a replay succeeds \
          or a new session starts; repeat the replay"
     );
     match error {
@@ -46,7 +47,7 @@ pub(super) struct PendingReplay {
 impl Drop for PendingReplay {
     fn drop(&mut self) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send(Err(explain_view_reset(
+            let _ = reply.send(Err(cancel_and_explain(
                 &self.replay,
                 PeerCommandError::ReplayUnavailable("replay scheduling canceled".into()),
             )));
@@ -298,7 +299,7 @@ impl PeerSession {
                 }
             }
             Err(error) => {
-                let _ = response.send(Err(explain_view_reset(&replay, error)));
+                let _ = response.send(Err(cancel_and_explain(&replay, error)));
                 self.cancel_outbound_replay();
             }
         }
@@ -381,7 +382,7 @@ impl PeerSession {
                             "replay expired or was canceled before acknowledgement".into(),
                         ));
                     }
-                    result = result.map_err(|error| explain_view_reset(&pending.replay, error));
+                    result = result.map_err(|error| cancel_and_explain(&pending.replay, error));
                     pending.scheduling = None;
                     let failed = result.is_err();
                     let delivered = pending

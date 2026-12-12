@@ -157,9 +157,12 @@ async fn explicit_replay_mixed_only_or_expired_request_has_no_reset_or_terminal(
         begin(&mut manager, &replay).await;
         assert!(!enrolled.await.unwrap());
         assert!(!replay.is_valid());
-        assert!(!replay.view_reset(), "a refusal that resets nothing");
         complete(&mut manager, &replay).await;
         assert!(receivers[0].try_recv().is_err());
+        assert!(
+            !replay.cancel_and_check_view_reset(),
+            "a refusal that resets nothing"
+        );
     }
 }
 
@@ -262,7 +265,6 @@ async fn explicit_replay_reset_failure_rejects_without_survivors_and_keeps_healt
         let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
         begin(&mut manager, &replay).await;
         assert_eq!(enrolled.await.unwrap(), healthy);
-        assert!(replay.view_reset(), "Peer Down was sent before the refusal");
         assert!(failed.try_recv().is_ok());
         assert!(failed.try_recv().is_err());
         complete(&mut manager, &replay).await;
@@ -275,6 +277,10 @@ async fn explicit_replay_reset_failure_rejects_without_survivors_and_keeps_healt
         } else {
             assert!(!replay.is_valid());
         }
+        assert!(
+            replay.cancel_and_check_view_reset(),
+            "Peer Down was sent before the refusal"
+        );
     }
 }
 
