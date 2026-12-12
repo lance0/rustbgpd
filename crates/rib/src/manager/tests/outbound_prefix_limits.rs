@@ -5,6 +5,7 @@
 //! tests also pin the unlimited path that every peer takes today.
 
 mod clean_release;
+mod recovery;
 
 use crate::PeerId;
 use crate::test_support::peer_v4;
@@ -577,7 +578,7 @@ fn source_excluded_route_does_not_consume_grouped_capacity() {
         Some(peer),
         &mut announce,
         &mut next_hop_override,
-        &[],
+        &mut std::borrow::Cow::Borrowed(&[]),
         None,
     ));
     assert_eq!(announce.len(), 2);

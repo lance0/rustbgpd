@@ -1808,6 +1808,7 @@ impl RibManager {
     /// every family it enumerated. A selection hold hides rows, and an
     /// open producer can still append more; both retain the debt.
     pub(super) fn owing_resync_covered(&mut self, peer: PeerId) {
+        self.settle_limit_inventory(peer, None);
         let Some(mut owing) = self.take_owing(peer) else {
             return;
         };

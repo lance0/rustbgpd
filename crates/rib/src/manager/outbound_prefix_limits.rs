@@ -55,6 +55,9 @@ pub(in crate::manager) struct FamilyAdmission {
     /// clears it; ordinary updates can free capacity but cannot prove that
     /// no previously withheld prefix is still wanted.
     pub(in crate::manager) blocking: bool,
+    /// A first limit installed without the receiver's sent keys. Until a
+    /// complete replay, a blocked replacement can hide an old advertisement.
+    pub(in crate::manager) rebuilding: bool,
 }
 
 /// A peer's per-family outbound unicast admission state.
@@ -813,9 +816,11 @@ impl RibManager {
     /// rejected therefore consume no capacity, and a blocked prefix never
     /// reaches Adj-RIB-Out or the wire.
     ///
-    /// The session stays Established: excess announcements are dropped from
-    /// the outgoing vector, nothing already advertised is withdrawn, and no
-    /// NOTIFICATION is sent.
+    /// A proofless recovery may have suppressed a tombstone in favor of
+    /// a replacement announcement. If capacity now drops that replacement,
+    /// withdraw the key instead of leaving the old route on the receiver.
+    /// An old route frozen by selection deferral stays until the release,
+    /// whose replay then owes the withdrawal.
     ///
     /// Returns immediately for a peer with no configured limit.
     #[expect(
@@ -830,7 +835,7 @@ impl RibManager {
         announce_source_exclusion: Option<PeerId>,
         announce: &mut Arc<Vec<crate::route::Route>>,
         next_hop_override: &mut Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
-        withdraw: &[(Prefix, u32)],
+        withdraw: &mut std::borrow::Cow<'_, [(Prefix, u32)]>,
         proofless_freed: Option<&crate::fast_hash::FastSet<Prefix>>,
     ) -> bool {
         let mut verdicts = self.outbound_limit_verdicts(
@@ -876,12 +881,28 @@ impl RibManager {
             self.replacement_checkpoint(true);
             let mut kept_next_hops = Vec::with_capacity(kept);
             self.replacement_checkpoint(true);
+            let limits = &self.outbound_prefix_limits[&peer];
+            let mut frozen = false;
             for (route, next_hop) in announce.iter().zip(next_hop_override.iter()) {
                 self.replacement_checkpoint(false);
                 if keep(route) {
                     kept_routes.push(route.clone());
                     kept_next_hops.push(next_hop.clone());
+                } else if limits
+                    .family(prefix_family(&route.prefix).0)
+                    .is_some_and(|family| family.rebuilding)
+                {
+                    #[cfg(test)]
+                    crate::manager::tests::grouped_move_work::count("blocked recovery keys", 1);
+                    if self.frozen_unicast_withdraw(peer, &route.prefix, route.path_id) {
+                        frozen = true;
+                    } else {
+                        withdraw.to_mut().push((route.prefix, route.path_id));
+                    }
                 }
+            }
+            if frozen {
+                self.mark_selection_partial_recovery(peer);
             }
             self.replacement_checkpoint(true);
             let retired = std::mem::replace(announce, kept_routes.into());
@@ -1106,12 +1127,20 @@ impl RibManager {
         LIMITED_FAMILIES
             .into_iter()
             .map(|afi| {
-                let usage = self.outbound_family_usage(peer, afi, grouped);
                 let family = self
                     .outbound_prefix_limits
                     .get(&peer)
                     .and_then(|limits| limits.family(afi));
                 let limit = family.and_then(|family| family.limit).map(NonZeroU32::get);
+                // A selection receipt can still certify a count without the keys.
+                let usage = if family.is_some_and(|family| family.rebuilding) {
+                    self.initial_group_admitted_counts(peer)
+                        .map_or(usize::MAX, |counts| {
+                            counts[4 + usize::from(afi == Afi::Ipv6)]
+                        })
+                } else {
+                    self.outbound_family_usage(peer, afi, grouped)
+                };
                 OutboundPrefixLimitFamilyState {
                     family: family_label(afi).to_string(),
                     usage: if usage == usize::MAX {
@@ -1172,6 +1201,35 @@ impl RibManager {
                     family.is_some_and(|family| family.blocking),
                 )
             }));
+    }
+
+    /// A committed resync covers all visible families. A single-family replay
+    /// covers just that family, and only when no regroup withdrawals remain.
+    pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
+        let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
+            return;
+        };
+        let covered = LIMITED_FAMILIES.map(|afi| {
+            limits.family(afi).is_some_and(|family| family.rebuilding)
+                && replay.is_none_or(|only| only == afi)
+                // A global hold need not have kept anything from this
+                // writer. A complete resync then ends its last retry.
+                && (!self.selection_deferred((afi, Safi::Unicast))
+                    || (replay.is_none() && !self.selection_resync_held(peer)))
+        });
+        if !covered.contains(&true) {
+            return;
+        }
+        let limits = self
+            .outbound_prefix_limits
+            .get_mut(&peer)
+            .expect("installed limits");
+        for (afi, complete) in LIMITED_FAMILIES.into_iter().zip(covered) {
+            if complete {
+                limits.family_mut(afi).expect("limited family").rebuilding = false;
+            }
+        }
+        self.refresh_outbound_limit_gauges(peer);
     }
 
     /// Install this registration's effective limits before its initial feed
@@ -1759,8 +1817,8 @@ impl RibManager {
 
     /// The admission proof a first limit on `afi` seeds a set from, for a
     /// grouped member or for a peer that is still dirty on its private table.
-    /// `None` when there is no proof to read; install then seeds a grouped
-    /// member from the group's desired view.
+    /// `None` when there is no proof to read. Only a member without a
+    /// recovery fallback can then seed from the group's desired view.
     ///
     /// While a proof exists, distribution withdraws from the peer only the
     /// keys the proof holds, so the proof is what the member was sent. A
@@ -1879,6 +1937,32 @@ impl RibManager {
                 .is_some_and(|pending| pending.contains(&family))
     }
 
+    /// The group can be empty at the check and regain every baseline row
+    /// before resync. Recheck even unchanged routes against the new limit;
+    /// retain their keys so missing or blocked paths still get withdrawn.
+    fn begin_grouped_limit_recovery(&mut self, peer: PeerId) {
+        // A held join can be clean yet have sent none of the group
+        // table. Arrange a covering pass even without a missed send.
+        if !self.dirty_peers.contains(&peer) {
+            self.mark_outbound_dirty_inner(peer, false);
+        }
+        let Some(mut base) = self.pending_regroup_baseline.remove(&peer) else {
+            return;
+        };
+        if !base.unicast.is_empty() {
+            let mut extras = self
+                .pending_extra_withdraws
+                .remove(&peer)
+                .unwrap_or_default();
+            base.move_unicast_to_extras(&mut extras, |force| self.replacement_checkpoint(force));
+            self.pending_extra_withdraws.insert(peer, extras);
+            self.refresh_group_residue_gauge();
+        }
+        if !base.vpn.is_empty() {
+            self.pending_regroup_baseline.insert(peer, base);
+        }
+    }
+
     /// Move one live family to its new maximum. `seeded` is the family's
     /// [`Self::outbound_limit_install_usage`] from the apply-time recheck. It
     /// is above `limit` only for a session preparation did not preflight,
@@ -1917,9 +2001,16 @@ impl RibManager {
         // One above its limit holds everything the member was sent, so while
         // the member stays grouped a withdrawal of any of it still reaches
         // the peer; it can only shrink until it is back under the limit.
+        let mut rebuilding = false;
         let materialized = (limit.is_some() && previous.is_none()).then(|| {
             if let Some(admitted) = self.grouped_admitted_from_proof(peer, afi, grouped, seeded) {
                 return admitted;
+            }
+            rebuilding = (grouped || self.dirty_peers.contains(&peer))
+                && self.group_recovery_fallback(peer).is_some();
+            if grouped && rebuilding {
+                self.begin_grouped_limit_recovery(peer);
+                return TypedGroupedAdmitted::collect(afi, std::iter::empty());
             }
             if !grouped {
                 // A refused proof can leave only local provenance for
@@ -1978,6 +2069,7 @@ impl RibManager {
             return;
         };
         family.limit = limit;
+        family.rebuilding = limit.is_some() && (family.rebuilding || rebuilding);
         family.blocking = limit.is_some() && (family.blocking || over_limit);
         if let Some(materialized) = materialized {
             entry.replace_grouped_with_checkpoint(materialized, &mut checkpoint);
