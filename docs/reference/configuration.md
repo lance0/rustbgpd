@@ -1207,6 +1207,7 @@ When you add or lower a maximum, rustbgpd checks every affected live peer
 (static or accepted dynamic) against its new maximum after peer-group inheritance.
 An unknown count rejects the edit even for a large maximum, but while rustbgpd
 rebuilds a limited peer's inventory it checks only the prefixes counted so far.
+If an edit is rejected because the count is unknown, retry after recovery.
 An over-limit family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
 is not a pruning tool. An edit that keeps or raises a maximum has no usage

@@ -1927,28 +1927,30 @@ impl RibManager {
                 .is_some_and(|pending| pending.contains(&family))
     }
 
-    /// A private writer commits its baseline rows only after sending them.
-    /// Charge them now: regroup skips unchanged rows. They need not be
-    /// exhaustive after a dirty group departure (keys can also be owed as
-    /// extra withdrawals), so the resync still has to cover the family.
-    fn begin_grouped_limit_recovery(&mut self, peer: PeerId, afi: Afi) -> TypedGroupedAdmitted {
+    /// The group can be empty at the check and regain every baseline row
+    /// before resync. Recheck even unchanged routes against the new limit;
+    /// retain their keys so missing or blocked paths still get withdrawn.
+    fn begin_grouped_limit_recovery(&mut self, peer: PeerId) {
         // A held join can be clean yet have sent none of the group
         // table. Arrange a covering pass even without a missed send.
         if !self.dirty_peers.contains(&peer) {
             self.mark_outbound_dirty_inner(peer, false);
         }
-        let Some(base) = self.pending_regroup_baseline.get(&peer) else {
-            return TypedGroupedAdmitted::collect(afi, std::iter::empty());
+        let Some(mut base) = self.pending_regroup_baseline.remove(&peer) else {
+            return;
         };
-        let prefixes = base.unicast.keys().filter_map(|&(prefix, _)| {
-            self.replacement_checkpoint(false);
-            (prefix_family(&prefix).0 == afi).then_some(prefix)
-        });
-        let capacity = prefixes.clone().count();
-        self.replacement_checkpoint(true);
-        let seed = TypedGroupedAdmitted::collect_with_capacity(afi, prefixes, capacity);
-        self.replacement_checkpoint(true);
-        seed
+        if !base.unicast.is_empty() {
+            let mut extras = self
+                .pending_extra_withdraws
+                .remove(&peer)
+                .unwrap_or_default();
+            base.move_unicast_to_extras(&mut extras, |force| self.replacement_checkpoint(force));
+            self.pending_extra_withdraws.insert(peer, extras);
+            self.refresh_group_residue_gauge();
+        }
+        if !base.vpn.is_empty() {
+            self.pending_regroup_baseline.insert(peer, base);
+        }
     }
 
     /// Move one live family to its new maximum. `seeded` is the family's
@@ -1997,7 +1999,8 @@ impl RibManager {
             rebuilding = (grouped || self.dirty_peers.contains(&peer))
                 && self.group_recovery_fallback(peer).is_some();
             if grouped && rebuilding {
-                return self.begin_grouped_limit_recovery(peer, afi);
+                self.begin_grouped_limit_recovery(peer);
+                return TypedGroupedAdmitted::collect(afi, std::iter::empty());
             }
             if !grouped {
                 // A refused proof can leave only local provenance for
