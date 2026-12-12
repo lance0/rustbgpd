@@ -296,28 +296,32 @@ bridge ports are also ignored. On a VLAN-unaware bridge, deleting only a
 until the next comparison with the kernel advertises it again.
 
 Neighbor events are the fast path. The daemon also compares its local hosts
-with the bridge FDB at startup, after events were lost, when a bridge port or
-an EVPN instance changes, and once a minute. Hosts the bridge learned before
-the daemon started are therefore advertised without waiting for them to move,
-and hosts whose removal event was lost are withdrawn. A failed read changes
-nothing and is tried again after 10 seconds.
+and IP bindings with the bridge FDB and `AF_INET` / `AF_INET6` neighbor tables
+(on the bridge for VLAN-unaware instances, or on the validated VLAN upper
+device for VLAN-aware instances) at startup, after events were lost, when a
+bridge port or an EVPN instance changes, and once a minute. Hosts and IPs the
+kernel learned before the daemon started are therefore advertised directly as
+MAC+IP without waiting for new neighbor events, and hosts or IP bindings whose
+removal event was lost are withdrawn. A failed read changes nothing and is
+tried again after 10 seconds.
 
 Limits of the comparison:
 
-- It covers MAC addresses only. A host learned before startup is advertised
-  as a MAC-only route until the kernel reports a neighbor event for its IP,
-  and an IP binding whose removal event was lost stays advertised until a
-  later event for that IP or until the MAC goes away.
 - A host that the read no longer finds, or finds only under a VLAN on a
-  VLAN-unaware bridge, is confirmed with a single-entry FDB lookup, which
-  needs Linux 4.20. On an older kernel one such host makes the whole read
-  fail, so nothing is corrected while it exists.
-- On a VLAN-unaware bridge the lookup covers every VLAN configured on the
+  VLAN-unaware bridge, is confirmed with a single-entry bridge FDB lookup,
+  which needs Linux 4.20. On an older kernel one such host makes the whole
+  read fail, so nothing is corrected while it exists.
+- A held IP binding that the read no longer finds, or that moved to another
+  MAC, is confirmed with a single-entry `RTM_GETNEIGH` lookup, which needs
+  Linux 5.0. On an older kernel the daemon logs a warning once, keeps unseen
+  held IP bindings instead of withdrawing them, and still advertises newly
+  discovered IPs. Bindings in `DELAY` or `PROBE` stay advertised until the
+  kernel confirms them or transitions them to `FAILED`.
+- On a VLAN-unaware bridge the FDB lookup covers every VLAN configured on the
   host ports, and every VLAN under which a host entry has been seen. If many
-  hosts disappear at once from a bridge whose ports carry thousands of VLANs,
-  one read may not get through all of them in 60 seconds.
-  The hosts it checked are corrected, and the next read continues with the
-  rest.
+  hosts or IP bindings disappear at once, one read may not get through all of
+  them in 60 seconds. The entries it checked are corrected, and the next reads
+  continue with the rest, with hosts and IP bindings in turn.
 - On a VLAN-unaware bridge a `static` entry stays in the kernel after its VLAN
   is removed from the port, and its host stays advertised. Delete the entry
   with `bridge fdb del <mac> dev <port> master vlan <vid>`.

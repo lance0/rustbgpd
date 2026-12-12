@@ -40,7 +40,7 @@
 //!   kernel reported but that does not match the instance stays
 //!   `NotReady`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -88,7 +88,6 @@ pub use links::{read_addresses, read_links};
 pub use request::FdbRequestCounts;
 
 type ObservationDropHook = Arc<dyn Fn(&'static str) + Send + Sync + 'static>;
-const IP_NEIGHBOUR_MAC_CACHE_LIMIT: usize = 16_384;
 
 /// Linux-only dataplane impl backed by `rtnetlink`.
 ///
@@ -322,7 +321,7 @@ impl LinuxDataplane {
         let cache_for_notify = Arc::clone(&link_cache);
         let on_observation_drop: ObservationDropHook = Arc::new(on_observation_drop);
         let resync_needed = Arc::new(Notify::new());
-        let host_vlans = local_hosts::HostVlans::default();
+        let host_places = local_hosts::SharedHostPlaces::default();
         tokio::spawn(notify_loop(
             messages,
             cache_for_notify,
@@ -330,7 +329,7 @@ impl LinuxDataplane {
             kernel_event_tx,
             on_observation_drop,
             Arc::clone(&resync_needed),
-            Arc::clone(&host_vlans),
+            Arc::clone(&host_places),
         ));
         let (local_host_reader, queries) = LocalHostReader::channel(Arc::clone(&resync_needed));
         tokio::spawn(local_hosts::serve(
@@ -338,7 +337,7 @@ impl LinuxDataplane {
             Arc::clone(&link_cache),
             queries,
             Arc::clone(&resync_needed),
-            host_vlans,
+            host_places,
         ));
 
         // ADR-0059 slice 3b: open the dedicated NETLINK_ROUTE socket
@@ -409,7 +408,7 @@ async fn notify_loop(
     kernel_event_tx: mpsc::Sender<KernelEvent>,
     on_observation_drop: ObservationDropHook,
     resync_needed: Arc<Notify>,
-    host_vlans: local_hosts::HostVlans,
+    host_places: local_hosts::SharedHostPlaces,
 ) {
     // A lost observation leaves the originator's host list wrong until it
     // is compared with the kernel again.
@@ -417,8 +416,6 @@ async fn notify_loop(
         on_observation_drop(reason);
         resync_needed.notify_one();
     });
-    let mut ip_neighbour_macs: HashMap<(u32, IpAddr), MacAddress> = HashMap::new();
-    let mut ip_neighbour_mac_order: VecDeque<(u32, IpAddr)> = VecDeque::new();
 
     while let Some((msg, _src)) = messages.next().await {
         let payload = match msg.payload {
@@ -439,58 +436,19 @@ async fn notify_loop(
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::New, &neigh, &cache)
                 {
-                    if let LocalMacObservation::Learned { vni, .. } = obs {
-                        local_hosts::remember_vlan(&host_vlans, vni, &neigh);
-                    }
-                    if let LocalMacObservation::IpAdded { vni, mac, ip } = obs
-                        && let Some(key) = notify::ip_neighbour_cache_key(&neigh)
+                    if let LocalMacObservation::Learned { vni, .. }
+                    | LocalMacObservation::IpAdded { vni, .. } = obs
                     {
-                        debug_assert_eq!(key.1, ip);
-                        // An IP rebinding to a new MAC is one RTM_NEWNEIGH
-                        // that replaces the row in place; the kernel sends
-                        // no RTM_DELNEIGH for the old binding. Synthesise it
-                        // so the originator withdraws the old MAC+IP route
-                        // before the new one is injected.
-                        if let Some(displaced) = remember_ip_neighbour_mac(
-                            &mut ip_neighbour_macs,
-                            &mut ip_neighbour_mac_order,
-                            key,
-                            mac,
-                        ) {
-                            forward_observation_or_record_drop(
-                                &local_mac_tx,
-                                LocalMacObservation::IpRemoved {
-                                    vni,
-                                    mac: displaced,
-                                    ip,
-                                },
-                                &on_observation_drop,
-                            );
-                        }
+                        local_hosts::remember_place(&host_places, vni, &neigh);
                     }
                     forward_observation_or_record_drop(&local_mac_tx, obs, &on_observation_drop);
                 }
             }
             RouteNetlinkMessage::DelNeighbour(neigh) => {
                 let cache = link_cache_snapshot(&link_cache).await;
-                let key = notify::ip_neighbour_cache_key(&neigh);
-                let obs = notify::classify_neigh(notify::NeighEventKind::Del, &neigh, &cache)
-                    .or_else(|| {
-                        let cached_mac = key.and_then(|k| ip_neighbour_macs.get(&k).copied())?;
-                        notify::classify_ip_neighbour_delete_with_cached_mac(
-                            &neigh, &cache, cached_mac,
-                        )
-                    });
-                if let Some(obs) = obs {
-                    if matches!(obs, LocalMacObservation::IpRemoved { .. })
-                        && let Some(key) = key
-                    {
-                        forget_ip_neighbour_mac(
-                            &mut ip_neighbour_macs,
-                            &mut ip_neighbour_mac_order,
-                            key,
-                        );
-                    }
+                if let Some(obs) =
+                    notify::classify_neigh(notify::NeighEventKind::Del, &neigh, &cache)
+                {
                     forward_observation_or_record_drop(&local_mac_tx, obs, &on_observation_drop);
                 }
                 // Independent of the observation pipeline: a delete
@@ -556,53 +514,6 @@ fn forward_observation_or_record_drop(
             on_observation_drop("channel_closed");
             warn!("local-MAC observation originator gone; dropped event");
         }
-    }
-}
-
-/// Remember `mac` for `key`, returning the previously cached MAC when
-/// `key` was bound to a different one (an in-place rebind).
-fn remember_ip_neighbour_mac(
-    cache: &mut HashMap<(u32, IpAddr), MacAddress>,
-    order: &mut VecDeque<(u32, IpAddr)>,
-    key: (u32, IpAddr),
-    mac: MacAddress,
-) -> Option<MacAddress> {
-    remember_ip_neighbour_mac_with_limit(cache, order, key, mac, IP_NEIGHBOUR_MAC_CACHE_LIMIT)
-}
-
-fn remember_ip_neighbour_mac_with_limit(
-    cache: &mut HashMap<(u32, IpAddr), MacAddress>,
-    order: &mut VecDeque<(u32, IpAddr)>,
-    key: (u32, IpAddr),
-    mac: MacAddress,
-    limit: usize,
-) -> Option<MacAddress> {
-    let is_new = !cache.contains_key(&key);
-    if is_new && cache.len() >= limit {
-        while let Some(old_key) = order.pop_front() {
-            if cache.remove(&old_key).is_some() {
-                warn!(
-                    limit,
-                    "evicted oldest stale IP-neighbour MAC cache entry after reaching bounded capacity"
-                );
-                break;
-            }
-        }
-    }
-    if is_new {
-        order.push_back(key);
-    }
-    cache.insert(key, mac).filter(|previous| *previous != mac)
-}
-
-fn forget_ip_neighbour_mac(
-    cache: &mut HashMap<(u32, IpAddr), MacAddress>,
-    order: &mut VecDeque<(u32, IpAddr)>,
-    key: (u32, IpAddr),
-) {
-    cache.remove(&key);
-    if let Some(pos) = order.iter().position(|queued| *queued == key) {
-        order.remove(pos);
     }
 }
 
@@ -1315,54 +1226,6 @@ mod tests {
         assert_eq!(closed_drops.load(Ordering::Relaxed), 1);
     }
 
-    #[test]
-    fn ip_neighbour_mac_cache_reports_displaced_mac_only_on_rebind() {
-        let mut cache = HashMap::new();
-        let mut order = VecDeque::new();
-        let key = (7, "192.0.2.1".parse::<IpAddr>().unwrap());
-        let old = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
-        let new = MacAddress::new([0x02, 0, 0, 0, 0, 2]);
-
-        assert_eq!(
-            remember_ip_neighbour_mac_with_limit(&mut cache, &mut order, key, old, 4),
-            None
-        );
-        assert_eq!(
-            remember_ip_neighbour_mac_with_limit(&mut cache, &mut order, key, old, 4),
-            None,
-            "same-MAC re-announcement displaces nothing"
-        );
-        assert_eq!(
-            remember_ip_neighbour_mac_with_limit(&mut cache, &mut order, key, new, 4),
-            Some(old)
-        );
-        assert_eq!(cache.get(&key), Some(&new));
-        assert_eq!(order.len(), 1, "a rebind keeps one LRU slot for the key");
-    }
-
-    #[test]
-    fn ip_neighbour_mac_cache_is_bounded() {
-        let mut cache = HashMap::new();
-        let mut order = VecDeque::new();
-        let first_key = (7, "192.0.2.1".parse::<IpAddr>().unwrap());
-        let second_key = (7, "192.0.2.2".parse::<IpAddr>().unwrap());
-        let first_mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
-        let second_mac = MacAddress::new([0x02, 0, 0, 0, 0, 2]);
-
-        remember_ip_neighbour_mac_with_limit(&mut cache, &mut order, first_key, first_mac, 1);
-        assert_eq!(cache.get(&first_key), Some(&first_mac));
-
-        remember_ip_neighbour_mac_with_limit(&mut cache, &mut order, second_key, second_mac, 1);
-        assert_eq!(cache.len(), 1);
-        assert!(!cache.contains_key(&first_key));
-        assert_eq!(cache.get(&second_key), Some(&second_mac));
-
-        forget_ip_neighbour_mac(&mut cache, &mut order, second_key);
-        assert!(cache.is_empty());
-        assert!(order.is_empty());
-    }
-
-    /// An IP that rebinds to a new MAC arrives as one `RTM_NEWNEIGH`
     /// LAN-2909 L-E1: readers share the published inventory instead of
     /// deep-cloning it. Every neighbour event and every FDB op used to
     /// copy each map in the cache under the lock.
@@ -1378,12 +1241,11 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &*link_cache.lock().await));
     }
 
-    /// replacing the row in place; the kernel sends no `RTM_DELNEIGH`
-    /// for the old binding. The notify loop must deliver the change as
-    /// `IpRemoved` for the displaced MAC before `IpAdded` for the new
-    /// one, and add nothing on a same-MAC re-announcement.
+    /// `notify_loop` forwards `IpAdded` events directly (the originator owns
+    /// IP-to-MAC displacement) and emits `IpRemoved { mac: None }` on
+    /// `NUD_FAILED` without `NDA_LLADDR`.
     #[tokio::test]
-    async fn notify_loop_rebind_emits_ip_removed_before_ip_added() {
+    async fn notify_loop_forwards_rebind_and_failed_without_lladdr() {
         use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
         use netlink_packet_route::AddressFamily;
         use netlink_packet_route::neighbour::{NeighbourFlags, NeighbourState};
@@ -1398,13 +1260,17 @@ mod tests {
         let ip: IpAddr = "192.0.2.10".parse().unwrap();
         let old = [0x02, 0, 0, 0, 0, 0xAA];
         let new = [0x02, 0, 0, 0, 0, 0xBB];
-        for mac in [old, new, new] {
+        for (state, mac) in [
+            (NeighbourState::Reachable, Some(old)),
+            (NeighbourState::Reachable, Some(new)),
+            (NeighbourState::Failed, None),
+        ] {
             let neigh = notify::tests::ip_neigh_msg(
                 AddressFamily::Inet,
                 99,
-                NeighbourState::Reachable,
+                state,
                 NeighbourFlags::empty(),
-                Some(mac),
+                mac,
                 Some(ip),
             );
             let msg = NetlinkMessage::new(
@@ -1438,9 +1304,8 @@ mod tests {
             got,
             vec![
                 LocalMacObservation::IpAdded { vni, mac: old, ip },
-                LocalMacObservation::IpRemoved { vni, mac: old, ip },
                 LocalMacObservation::IpAdded { vni, mac: new, ip },
-                LocalMacObservation::IpAdded { vni, mac: new, ip },
+                LocalMacObservation::IpRemoved { vni, mac: None, ip },
             ]
         );
     }

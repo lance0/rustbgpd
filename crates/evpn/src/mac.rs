@@ -340,16 +340,20 @@ pub enum LocalMacObservation {
         /// IP half of the binding (IPv4 or IPv6).
         ip: IpAddr,
     },
-    /// Previously-observed `(IP, MAC)` binding aged out or was
-    /// deleted. Triggers withdrawal of the MAC+IP Type 2 origination
+    /// Previously-observed `(IP, MAC)` binding aged out, failed revalidation,
+    /// or was deleted. Triggers withdrawal of the MAC+IP Type 2 origination
     /// while leaving the MAC-only origination (if any) intact —
     /// per RFC 9135 §4.4 they're independent advertisements.
+    ///
+    /// `mac` is `None` when the kernel omitted `NDA_LLADDR` (for example on
+    /// `NUD_FAILED` or `RTM_DELNEIGH` of a failed entry); the originator
+    /// resolves the owning MAC from its own live/pending IP state.
     IpRemoved {
         /// VNI of the bridge whose neighbour table the binding was
         /// in.
         vni: EvpnInstanceId,
-        /// MAC half of the binding that disappeared.
-        mac: MacAddress,
+        /// MAC half of the binding that disappeared, if present on the event.
+        mac: Option<MacAddress>,
         /// IP half of the binding that disappeared.
         ip: IpAddr,
     },

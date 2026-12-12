@@ -12,7 +12,7 @@ BASE = (
     "fdb_nhg", "fib_runtime", "blackhole_discard", "bfd_runtime", "dataplane_vlan_fdb",
     "dataplane_port_churn", "peer_sync_local_fdb", "dataplane_remote_mac", "vlan_local_mac_attribution",
     "macip_vlan_attribution", "port_permanent_mac_filter",
-    "local_hosts_startup", "local_hosts_overflow", "svd_fdb_vni", "flood_list", "svd_flood_list",
+    "local_hosts_startup", "local_hosts_overflow", "local_hosts_ips_startup", "svd_fdb_vni", "flood_list", "svd_flood_list",
     "managed_bridge",
     "managed_vxlan", "managed_svd_vxlan", "managed_vlan_upper",
     "managed_ready", "link_carrier", "bond_lacp", "auto_lacp_daemon",

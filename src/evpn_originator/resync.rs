@@ -9,12 +9,13 @@
 //! so a difference for that MAC is discarded. One processed after the
 //! difference is applied corrects it in order.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress};
-use rustbgpd_evpn_linux::{LocalHostChanges, LocalHostReader, LocalHosts};
+use rustbgpd_evpn_linux::{LocalHostChanges, LocalHostIps, LocalHostReader, LocalHosts};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -37,11 +38,15 @@ pub(super) struct LocalHostResync {
     /// No read before this after one that failed.
     retry_at: Instant,
     reply: Option<oneshot::Receiver<LocalHostChanges>>,
-    /// Differences still to apply.
-    changes: Vec<LocalMacObservation>,
-    /// MACs with a live observation since the request, until the last
-    /// difference is applied.
-    touched: HashSet<(EvpnInstanceId, MacAddress)>,
+    /// Differences still to apply, in FIFO order.
+    changes: VecDeque<LocalMacObservation>,
+    /// MACs with a live MAC observation since the request.
+    touched_mac: HashSet<(EvpnInstanceId, MacAddress)>,
+    /// MACs removed live (`Aged` / `ObservedOnVxlanPort`) since the request;
+    /// also drops stale comparison IP diffs for that MAC.
+    touched_mac_gone: HashSet<(EvpnInstanceId, MacAddress)>,
+    /// `(VNI, IP)` pairs with a live IP observation since the request.
+    touched_ips: HashSet<(EvpnInstanceId, IpAddr)>,
 }
 
 impl LocalHostResync {
@@ -51,8 +56,10 @@ impl LocalHostResync {
             due: Instant::now(),
             retry_at: Instant::now(),
             reply: None,
-            changes: Vec::new(),
-            touched: HashSet::new(),
+            changes: VecDeque::new(),
+            touched_mac: HashSet::new(),
+            touched_mac_gone: HashSet::new(),
+            touched_ips: HashSet::new(),
         }
     }
 
@@ -76,7 +83,7 @@ impl LocalHostResync {
             result = reply => {
                 self.reply = None;
                 match result {
-                    Ok(Ok(changes)) => self.changes = changes,
+                    Ok(Ok(changes)) => self.changes = VecDeque::from(changes),
                     Ok(Err(error)) => {
                         warn!(%error, "EVPN originator: local host read failed; nothing changed");
                         self.retry();
@@ -103,7 +110,9 @@ impl LocalHostResync {
 
     fn forget_touched_when_idle(&mut self) {
         if self.reply.is_none() && self.changes.is_empty() {
-            self.touched.clear();
+            self.touched_mac.clear();
+            self.touched_mac_gone.clear();
+            self.touched_ips.clear();
         }
     }
 
@@ -112,23 +121,59 @@ impl LocalHostResync {
         if self.reply.is_none() && self.changes.is_empty() {
             return;
         }
-        self.touched
-            .extend(observations.iter().filter_map(host_key));
+        for obs in observations {
+            match *obs {
+                LocalMacObservation::Learned { vni, mac, .. } => {
+                    self.touched_mac.insert((vni, mac));
+                }
+                LocalMacObservation::Aged { vni, mac }
+                | LocalMacObservation::ObservedOnVxlanPort { vni, mac } => {
+                    self.touched_mac.insert((vni, mac));
+                    self.touched_mac_gone.insert((vni, mac));
+                }
+                LocalMacObservation::IpAdded { vni, ip, .. }
+                | LocalMacObservation::IpRemoved { vni, ip, .. } => {
+                    self.touched_ips.insert((vni, ip));
+                }
+            }
+        }
     }
 
-    /// Next differences to apply, without those a live observation has
-    /// overtaken.
+    /// Next differences to apply in FIFO order, without those a live
+    /// observation has overtaken.
     pub(super) fn next_changes(&mut self) -> Vec<LocalMacObservation> {
-        let rest = self.changes.len().saturating_sub(CHANGES_PER_TURN);
-        let mut batch = self.changes.split_off(rest);
-        batch.retain(|change| host_key(change).is_none_or(|key| !self.touched.contains(&key)));
+        // A turn can end between the IPs of a new host and its MAC. The IPs
+        // then wait for it like those of live events.
+        let take = self.changes.len().min(CHANGES_PER_TURN);
+        let mut batch: Vec<_> = self.changes.drain(..take).collect();
+        batch.retain(|change| match *change {
+            LocalMacObservation::Learned { vni, mac, .. }
+            | LocalMacObservation::Aged { vni, mac }
+            | LocalMacObservation::ObservedOnVxlanPort { vni, mac } => {
+                !self.touched_mac.contains(&(vni, mac))
+            }
+            LocalMacObservation::IpAdded { vni, mac, ip } => {
+                !self.touched_ips.contains(&(vni, ip))
+                    && !self.touched_mac_gone.contains(&(vni, mac))
+            }
+            LocalMacObservation::IpRemoved { vni, mac, ip } => {
+                !self.touched_ips.contains(&(vni, ip))
+                    && mac.is_none_or(|m| !self.touched_mac_gone.contains(&(vni, m)))
+            }
+        });
         self.forget_touched_when_idle();
         batch
     }
 
-    /// Start a read if one is due and none is open. `held` must include
-    /// every live observation received so far.
-    pub(super) fn start_if_due(&mut self, instances: &Arc<EvpnInstanceTable>, held: &LocalHosts) {
+    /// Start a read if one is due and none is open. `held` and `held_ips`
+    /// must include every live observation received so far, and IPs that
+    /// wait for their MAC.
+    pub(super) fn start_if_due(
+        &mut self,
+        instances: &Arc<EvpnInstanceTable>,
+        held: &LocalHosts,
+        held_ips: impl FnOnce() -> LocalHostIps,
+    ) {
         let Some(reader) = &self.reader else { return };
         let now = Instant::now();
         if self.reply.is_some() || !self.changes.is_empty() || now < self.due {
@@ -137,7 +182,7 @@ impl LocalHostResync {
         // Set the next due time before the read: a loss signaled while it
         // runs moves `due` forward again and causes another read.
         self.due = now + RESYNC_INTERVAL;
-        self.reply = reader.request(Arc::clone(instances), held.clone());
+        self.reply = reader.request(Arc::clone(instances), held.clone(), held_ips());
         if self.reply.is_none() {
             debug!("EVPN originator: local host reader is busy or stopped");
             self.due = now + MIN_READ_GAP;
@@ -149,17 +194,10 @@ impl LocalHostResync {
     pub(super) fn restart(&mut self) {
         self.reply = None;
         self.changes.clear();
-        self.touched.clear();
+        self.touched_mac.clear();
+        self.touched_mac_gone.clear();
+        self.touched_ips.clear();
         self.due = Instant::now();
-    }
-}
-
-fn host_key(observation: &LocalMacObservation) -> Option<(EvpnInstanceId, MacAddress)> {
-    match *observation {
-        LocalMacObservation::Learned { vni, mac, .. }
-        | LocalMacObservation::Aged { vni, mac }
-        | LocalMacObservation::ObservedOnVxlanPort { vni, mac } => Some((vni, mac)),
-        LocalMacObservation::IpAdded { .. } | LocalMacObservation::IpRemoved { .. } => None,
     }
 }
 
@@ -186,7 +224,11 @@ mod tests {
     }
 
     fn start(resync: &mut LocalHostResync) {
-        resync.start_if_due(&Arc::new(EvpnInstanceTable::new()), &LocalHosts::new());
+        resync.start_if_due(
+            &Arc::new(EvpnInstanceTable::new()),
+            &LocalHosts::new(),
+            LocalHostIps::new,
+        );
     }
 
     /// Run until a read starts, and return how long that took.
@@ -277,7 +319,7 @@ mod tests {
         query.reply.send(Ok(vec![aged(1), aged(2)])).unwrap();
         assert!(resync.ready(true).await);
         resync.restart();
-        assert_eq!(resync.changes, Vec::new());
+        assert!(resync.changes.is_empty());
 
         // Host 1 was touched before the restart, which no longer counts.
         start(&mut resync);
@@ -311,6 +353,43 @@ mod tests {
         }
         assert_eq!(applied.len(), usize::from(hosts) - 1);
         assert!(!applied.contains(&live));
-        assert!(resync.touched.is_empty(), "nothing is kept between reads");
+        assert!(
+            resync.touched_mac.is_empty()
+                && resync.touched_mac_gone.is_empty()
+                && resync.touched_ips.is_empty(),
+            "nothing is kept between reads"
+        );
+    }
+
+    /// One host can have thousands of IPs. They must not become one turn.
+    #[tokio::test(start_paused = true)]
+    async fn ips_of_one_host_are_applied_over_several_turns() {
+        let (mut resync, mut queries, _needed) = resync();
+        start(&mut resync);
+        let (vni, mac) = (vni(100), MacAddress::new([2, 0, 0, 0, 0, 1]));
+        let ips = (0..1000u32).map(|ip| LocalMacObservation::IpAdded {
+            vni,
+            mac,
+            ip: std::net::Ipv4Addr::from(0x0a00_0000 + ip).into(),
+        });
+        let mut changes: Vec<_> = ips.collect();
+        changes.insert(
+            16,
+            LocalMacObservation::Learned {
+                vni,
+                mac,
+                ifindex: 22,
+            },
+        );
+        let query = queries.recv().await.unwrap();
+        query.reply.send(Ok(changes.clone())).unwrap();
+        assert!(resync.ready(true).await);
+        let mut applied = Vec::new();
+        while !resync.changes.is_empty() {
+            let batch = resync.next_changes();
+            assert!(batch.len() <= CHANGES_PER_TURN, "{}", batch.len());
+            applied.extend(batch);
+        }
+        assert_eq!(applied, changes, "the order stays");
     }
 }
