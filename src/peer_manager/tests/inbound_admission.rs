@@ -806,7 +806,8 @@ async fn dynamic_peer_auto_removal_drains_pending_inbound_candidate() {
     })
     .await;
 
-    wait_counter(&pending.shutdown, 1).await;
+    wait_counter(&pending.collision_dump, 1).await;
+    assert_eq!(pending.shutdown.load(Ordering::SeqCst), 0);
     assert!(mgr.peers.is_empty());
     assert_eq!(mgr.dynamic_peer_count, 0);
     assert!(mgr.peer_key_for_session(1).is_none());
@@ -1471,7 +1472,8 @@ async fn back_to_idle_with_timed_out_primary_query_drops_pending_candidate() {
     );
     assert!(managed.pending_inbound.is_none());
     assert_eq!(candidate.activate.load(Ordering::SeqCst), 0);
-    assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(candidate.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(candidate.shutdown.load(Ordering::SeqCst), 0);
 }
 
 /// Inbound drops a remote can repeat at will log one line per interval:

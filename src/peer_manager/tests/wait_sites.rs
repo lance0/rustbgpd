@@ -2851,9 +2851,9 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     ("mod.rs::dispatch_command", 3, PREDATES_SESSION_INVENTORY),
     (
         "notifications.rs::wait",
-        1,
-        "an owned future: the notification round polls each retirement's Stop and joins \
-         under await_session_sweep",
+        2,
+        "an owned future: the notification round polls each retirement's Stop, optional \
+         collision dump, and join under await_session_sweep sharing one deadline",
     ),
     (
         "notifications.rs::replace_unstoppable_primary",
