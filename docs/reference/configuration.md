@@ -6017,9 +6017,14 @@ is running, each segment originates:
 
 - **Type 4 (ES route)** — one per `[[ethernet_segments]]` block, with
   ES-Import Route Target derived from the ESI per RFC 7432 §7.6.
-- **Type 1 EAD-per-ES** — one per ES with `ethernet_tag = MAX_ET` and
-  the ESI label (assigned by `EsiLabelAllocator`, ADR-0057 §6) in the
-  ESI Label extended community.
+- **Type 1 EAD-per-ES** — the routes for an ES cover the union of all
+  member VNIs' route targets. Each carries `ethernet_tag = MAX_ET`, a
+  zero NLRI label and the same ESI Label extended community. The first
+  route uses the lowest member VNI's RD. Above 480 distinct targets,
+  rustbgpd uses additional member RDs in VNI order to leave room in a
+  4,096-byte UPDATE. If the average exceeds 480 targets per member,
+  the set is spread across all available RDs. Large individual EVIs
+  and export policy additions can still require Extended Messages.
 - **Type 1 EAD-per-EVI** — one per `(ES, member_vni)` pair, with
   `ethernet_tag = 0` (RFC 7432 §6.1 VLAN-based service) and the member
   VNI in the route's label field (RFC 8365 §5.1.3). The per-VNI RD
