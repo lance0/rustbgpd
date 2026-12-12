@@ -1081,7 +1081,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefixes_rtc` | u32 | no | -- | RT-Constrain (AFI 1/SAFI 132) sibling of `max_prefixes_l3vpn_ipv4_unicast` |
 | `max_prefix_action`    | string   | no       | `"shutdown"` | What a crossed max-prefix bound does. `"shutdown"`: Cease/1 teardown and latch (plus the optional `max_prefix_restart_seconds` timed restart). `"block"`: net-new prefixes beyond a full bound are withheld (never installed; the episode is counted once in `bgp_max_prefix_blocked_total`) while the session stays Established; a prefix already accepted still takes attribute changes and new Add-Path identities. Usage falling below the bound, removing the bound, or leaving `block` ends the episode and requests one route refresh so the peer replays what was withheld. Without negotiated route refresh, peer reannouncement or a session reset is required. `"warning"`: warn once per crossing at the bound and keep accepting. `block` applies to the per-family bounds (unicast and the non-unicast `max_prefixes_<family>` keys) and requires the aggregate `max_prefixes` to be unset; `block` and `warning` exclude `max_prefix_restart_seconds`. Inherits from the peer group (ADR-0108 amendment) |
 | `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line, one `max_prefix_warning` session event, and one `bgp_max_prefix_warning_total` increment; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
-| `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess net-new prefixes are withheld while the session stays Established; nothing already advertised is withdrawn and no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
+| `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
 | `max_prefixes_out_ipv6_unicast` | non-zero u32 | no | -- | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast` (ADR-0113) |
 | `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Omit to retain the indefinite fail-closed latch until explicit enable; failure to deliver the timed session `Start` command consumes the attempt and stays latched off |
 | `md5_password`         | string   | no       | --      | TCP MD5 authentication password (RFC 2385, Linux only; 1..=80 bytes, the kernel `TCP_MD5SIG` key limit). Also accepted on a peer group with the same bound |
@@ -1173,8 +1173,11 @@ still uses one fails to load with an error naming the `_unicast` key.
 they bound what a bad export policy can grow one client's advertised table
 to. Only IPv4- and IPv6-unicast are in scope; VPN, labeled unicast, FlowSpec,
 EVPN, BGP-LS, and RT-Constrain are neither counted nor gated. There is one
-action — withhold excess net-new prefixes — and no warning-only, restart, or
-disable mode.
+action — withhold excess prefixes — and no warning-only, restart, or
+disable mode. Normally the peer keeps routes already advertised. During
+recovery, if rustbgpd cannot identify the routes the peer holds, it sends
+a withdrawal for each replacement the limit blocks. Otherwise the peer
+could keep the old route even after the source withdraws it.
 
 The same `rbgp neighbor <addr>` output reports one row per unicast family with
 its admitted prefix count, effective maximum, remaining headroom, and whether
@@ -1200,10 +1203,12 @@ sends nothing if the peer is up to date and the limit withheld no routes.
 Otherwise rustbgpd can resend the affected family to catch the peer up,
 including routes the peer already has. An edit does not cancel pending recovery.
 
-Adding or lowering a maximum is accepted only when every affected
-live peer — static or accepted dynamic, evaluated by effective value after
-peer-group inheritance — is already at or below the candidate. An over-limit
-family rejects the whole edit and names the peer, family, current usage, and
+When you add or lower a maximum, rustbgpd checks every affected live peer
+(static or accepted dynamic) against its new maximum after peer-group inheritance.
+An unknown count rejects the edit even for a large maximum, but while rustbgpd
+rebuilds a limited peer's inventory it checks only the prefixes counted so far.
+If an edit is rejected because the count is unknown, retry after recovery.
+An over-limit family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
 is not a pruning tool. An edit that keeps or raises a maximum has no usage
 condition. A session that establishes, or is still being sent its initial

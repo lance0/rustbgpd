@@ -529,7 +529,12 @@ pub(super) fn manager_with_dormant_waiter() -> RibManager {
     )
 }
 
-fn inject_aggregate(manager: &mut RibManager, prefix: Ipv4Prefix, path_id: u32, tagged: bool) {
+pub(super) fn inject_aggregate(
+    manager: &mut RibManager,
+    prefix: Ipv4Prefix,
+    path_id: u32,
+    tagged: bool,
+) {
     let mut route = make_route_with_lp(prefix, SOURCE, 50);
     set_peer(&mut route, crate::PeerId::LOCAL);
     route.origin_type = crate::route::RouteOrigin::Local;
