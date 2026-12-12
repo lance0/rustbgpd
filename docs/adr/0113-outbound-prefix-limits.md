@@ -499,3 +499,9 @@ fences. Sequential reloads and persisted transactions keep their own
 ordering. An up-to-date peer with nothing withheld skips that replay, as
 described in the "2026-12-12 amendment: skip recovery for an up-to-date
 family" section.
+
+### 2026-12-12 amendment — recovery without a record of sent routes
+
+When the RIB cannot identify a recovering client's advertised routes, the
+limit also withdraws each replacement it blocks, even if the client already
+had that prefix, so the old route cannot survive the rejected update.

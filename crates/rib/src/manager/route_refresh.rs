@@ -2677,6 +2677,12 @@ impl RibManager {
             self.replacement_checkpoint(true);
             return FamilyReplayOutcome::Failed(failure.paced_fallback_cause());
         }
+        if safi == Safi::Unicast
+            && self.outbound_prefix_limits.contains_key(&peer)
+            && !self.refresh_waits_for_group_withdrawals(peer, safi)
+        {
+            self.settle_limit_inventory(peer, Some(afi));
+        }
         self.update_policy_filtered_routes_for_prefixes(
             peer,
             &all_prefixes,
