@@ -5233,7 +5233,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Confirm owned and eligible adopted remote MACs whose full-dump entry in
     /// `snapshot` would cause ownership retirement or a foreign-takeover
-    /// relinquish, and wanted MACs that seem to have only a bridge row.
+    /// relinquish, and wanted single-VTEP MACs that seem to have only a bridge
+    /// row.
     ///
     /// Completely missing non-`repaired_self` owned rows are NOT looked up in
     /// a normal pass: wanted rows re-install via `compute_diff` (so a
@@ -5453,8 +5454,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         unconfirmed
     }
 
-    /// Wanted MACs without a receipt whose only row is a bridge row that a
-    /// VXLAN SELF leg of ours can complete.
+    /// Wanted single-VTEP MACs without a receipt whose only row is a bridge
+    /// row that a VXLAN SELF leg of ours can complete.
     ///
     /// The kernel does not say who wrote that row. It can be what our own
     /// withdrawal or shutdown left under a repaired SELF leg, or another
@@ -5477,7 +5478,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .filter(|&((vni, mac), row)| {
                 lone(vni, row)
                     && probes.is_ready(vni)
-                    && desired.get(vni, mac).is_some()
+                    && desired.get(vni, mac).is_some_and(|entry| {
+                        crate::diff::desired_programs_single_dst(entry, instances.get(vni))
+                    })
                     && !self.state.owned.contains(vni, mac)
             })
             .map(|((vni, mac), row)| (vni, row.vlan, mac))
@@ -5638,10 +5641,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // find its bridge row already there. It needs only our SELF leg.
         for key in self.wanted_lone_bridge_rows(snapshot, desired, instances, probes) {
             let (vni, _, mac) = key;
-            let Some(entry) = desired.get(vni, mac).filter(|entry| {
-                !unconfirmed.contains(&(vni, mac))
-                    && crate::diff::desired_programs_single_dst(entry, instances.get(vni))
-            }) else {
+            let Some(entry) = desired
+                .get(vni, mac)
+                .filter(|_| !unconfirmed.contains(&(vni, mac)))
+            else {
                 continue;
             };
             scoped.insert((vni, mac));
@@ -7287,6 +7290,53 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Repaired-SELF receipts are drained through the guarded SELF-only
+    /// path only: the unproven masters under them must survive shutdown
+    /// exactly as observed. The expected destination is the one this writer
+    /// recorded, so a mismatched replacement is left untouched. Returns
+    /// `true` when a lost reply must stop the FDB drain.
+    async fn drain_repaired_self(&mut self) -> bool {
+        let rows: Vec<(EvpnInstanceId, MacAddress, Option<u16>, IpAddr)> = self
+            .state
+            .repaired_self
+            .iter()
+            .filter_map(|&(vni, vlan, mac)| {
+                match self.state.owned.get(vni, mac).map(|entry| &entry.kind) {
+                    Some(OwnedEntryKind::SingleDst { dst, .. }) => Some((vni, mac, vlan, *dst)),
+                    Some(OwnedEntryKind::FdbNhg { .. }) | None => None,
+                }
+            })
+            .collect();
+        for (vni, mac, vlan, expected) in rows {
+            if let Err(e) = self
+                .dataplane
+                .apply_remote_self(vni, mac, vlan, Some(expected), None)
+                .await
+            {
+                if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                    tracing::warn!(
+                        error = %e,
+                        ?vni,
+                        %mac,
+                        ?vlan,
+                        "repaired SELF drain reply lost; stopping FDB drain"
+                    );
+                    return true;
+                }
+                tracing::debug!(
+                    error = %e,
+                    ?vni,
+                    %mac,
+                    ?vlan,
+                    "repaired SELF drain failed; leaving kernel row for the next startup"
+                );
+            }
+            self.state.owned.record_withdrawn(vni, mac);
+            self.state.repaired_self.remove(&(vni, vlan, mac));
+        }
+        false
+    }
+
     /// Shutdown drain (ADR-0054 §7). Restore every BUM-suppressed CE
     /// port to `allow_all` and withdraw every owned remote FDB entry
     /// within `drain_timeout`; if the timeout fires, exit without
@@ -7545,29 +7595,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // `RemoveRemoteFdb` for FdbNhg-owned MACs — which
             // `Dataplane::apply` rejects with `InvalidArgument` and
             // the kernel group/members stay orphaned across restart.
-            //
-            // Repaired-SELF receipts are drained through the guarded
-            // SELF-only path only: the unproven masters under them
-            // must survive shutdown exactly as observed. The expected
-            // destination is the one this writer recorded, so a
-            // mismatched replacement is left untouched.
-            let repaired_drain: Vec<(EvpnInstanceId, MacAddress, Option<u16>, IpAddr)> =
-                if drain_snapshot.is_some() && !fdb_drain_stopped {
-                    self.state
-                        .repaired_self
-                        .iter()
-                        .filter_map(|&(vni, vlan, mac)| {
-                            match self.state.owned.get(vni, mac).map(|entry| &entry.kind) {
-                                Some(OwnedEntryKind::SingleDst { dst, .. }) => {
-                                    Some((vni, mac, vlan, *dst))
-                                }
-                                Some(OwnedEntryKind::FdbNhg { .. }) | None => None,
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
             // Rows the dump already proves go first, with zero lookups. Rows
             // that are missing or incomplete in the dump need a lookup and
             // wait until everything else is gone, so a hanging lookup or a
@@ -7587,36 +7614,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                 }
             }
-            for (vni, mac, vlan, expected) in repaired_drain {
-                if fdb_drain_stopped {
-                    break;
-                }
-                if let Err(e) = self
-                    .dataplane
-                    .apply_remote_self(vni, mac, vlan, Some(expected), None)
-                    .await
-                {
-                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
-                        tracing::warn!(
-                            error = %e,
-                            ?vni,
-                            %mac,
-                            ?vlan,
-                            "repaired SELF drain reply lost; stopping FDB drain"
-                        );
-                        fdb_drain_stopped = true;
-                        break;
-                    }
-                    tracing::debug!(
-                        error = %e,
-                        ?vni,
-                        %mac,
-                        ?vlan,
-                        "repaired SELF drain failed; leaving kernel row for the next startup"
-                    );
-                }
-                self.state.owned.record_withdrawn(vni, mac);
-                self.state.repaired_self.remove(&(vni, vlan, mac));
+            if drain_snapshot.is_some() && !fdb_drain_stopped {
+                fdb_drain_stopped = self.drain_repaired_self().await;
             }
             for (vni, mac, vlan, kind) in proved_drain {
                 if fdb_drain_stopped {
@@ -7847,6 +7846,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 {
                     let desired = self.intent_rx.borrow().remote_macs.clone();
                     self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
+                    fdb_drain_stopped = self.drain_repaired_self().await;
                 }
                 for (&(vni, mac), entry) in self.state.owned.iter() {
                     if !self.state.repaired_self.contains(&(vni, entry.vlan, mac)) {
