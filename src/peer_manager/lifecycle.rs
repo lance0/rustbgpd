@@ -371,6 +371,19 @@ impl PeerManager {
         }
     }
 
+    /// Publish `bgp_session_crash_latched` from the manager's latch state for
+    /// an installed peer. An absent peer publishes nothing; a re-added name is
+    /// covered by the seeding path, and the delete reap owns the identity.
+    pub(super) fn publish_session_crash_latched_metric(&self, peer: &PeerKey) {
+        if self.peers.contains_key(peer) {
+            self.metrics.set_session_crash_latched(
+                &self.peer_metric_label(peer),
+                peer.interface.as_deref().unwrap_or(""),
+                self.session_crash_latched(peer),
+            );
+        }
+    }
+
     /// Publish the `bgp_peer_info` identity join series from the installed
     /// [`ManagedPeer`]. A peer that has gone away is skipped; its series are
     /// dropped by the identity and bare-address reaps on removal.
@@ -396,6 +409,11 @@ impl PeerManager {
             &peer_label,
             interface,
             self.max_prefix_latches.contains_key(peer),
+        );
+        self.metrics.set_session_crash_latched(
+            &peer_label,
+            interface,
+            self.session_crash_latched(peer),
         );
         // At 0 before the first crash, so `increase()` sees that one too.
         self.metrics
@@ -3597,6 +3615,7 @@ impl PeerManager {
             self.remove_max_prefix_latch(&peer);
             // Enable is also the recovery from a session-crash latch.
             self.clear_session_crashes(&peer);
+            self.publish_session_crash_latched_metric(&peer);
         }
         self.publish_peer_lifecycle_event(
             &peer,

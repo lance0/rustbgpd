@@ -607,6 +607,123 @@ tests:
                 is set, until the hold-down expires into a successful restart
                 or, under strict BFD, into the BFD withhold.
 
+  # ── BgpSessionCrashLatched ────────────────────────────────────
+  # Load-bearing: 192.0.2.60 is latched and pages at 2m through the identity
+  # join; 192.0.2.61 has no bgp_peer_info row and pages through the fallback;
+  # 192.0.2.62 is operator-disabled (admin_enabled 0) but never latched and
+  # must stay silent; 192.0.2.63 was latched and enabled at 3m, so it fires at
+  # 2m and not at 5m. At 2m BgpSessionNotEstablished stays silent for the
+  # latched peer even though it reads admin_enabled 0: no double page.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_session_crash_latched{peer="192.0.2.60", interface="", instance="edge1:9179"}'
+        values: "1x10"
+      - series: 'bgp_peer_admin_enabled{peer="192.0.2.60", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_peer_session_established{peer="192.0.2.60", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_peer_info{peer="192.0.2.60", interface="", remote_asn="64496", description="Example Member", peer_group="members", instance="edge1:9179"}'
+        values: "1x10"
+      - series: 'bgp_session_crash_latched{peer="192.0.2.61", interface="", instance="edge1:9179"}'
+        values: "1x10"
+      - series: 'bgp_peer_admin_enabled{peer="192.0.2.61", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_peer_session_established{peer="192.0.2.61", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_session_crash_latched{peer="192.0.2.62", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_peer_admin_enabled{peer="192.0.2.62", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_peer_session_established{peer="192.0.2.62", interface="", instance="edge1:9179"}'
+        values: "0x10"
+      - series: 'bgp_session_crash_latched{peer="192.0.2.63", interface="", instance="edge1:9179"}'
+        values: "1 1 1 0x7"
+      - series: 'bgp_peer_admin_enabled{peer="192.0.2.63", interface="", instance="edge1:9179"}'
+        values: "0 0 0 1x7"
+      - series: 'bgp_peer_session_established{peer="192.0.2.63", interface="", instance="edge1:9179"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BgpSessionCrashLatched
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              peer: 192.0.2.60
+              instance: edge1:9179
+              remote_asn: "64496"
+              description: Example Member
+              peer_group: members
+            exp_annotations:
+              summary: "Peer 192.0.2.60 is latched off after repeated session crashes"
+              description: >-
+                Peer 192.0.2.60 on interface "" at edge1:9179 is held down
+                after repeated session-task crashes. Find the crash cause in
+                the log first (the latch event carries the last error), then
+                run `rbgp neighbor <addr> enable` to restart it; for an
+                interface-only neighbor use its interface name, and enable is
+                refused until the neighbor has a bound address.
+          - exp_labels:
+              severity: critical
+              peer: 192.0.2.61
+              instance: edge1:9179
+            exp_annotations:
+              summary: "Peer 192.0.2.61 is latched off after repeated session crashes"
+              description: >-
+                Peer 192.0.2.61 on interface "" at edge1:9179 is held down
+                after repeated session-task crashes. Find the crash cause in
+                the log first (the latch event carries the last error), then
+                run `rbgp neighbor <addr> enable` to restart it; for an
+                interface-only neighbor use its interface name, and enable is
+                refused until the neighbor has a bound address.
+          - exp_labels:
+              severity: critical
+              peer: 192.0.2.63
+              instance: edge1:9179
+            exp_annotations:
+              summary: "Peer 192.0.2.63 is latched off after repeated session crashes"
+              description: >-
+                Peer 192.0.2.63 on interface "" at edge1:9179 is held down
+                after repeated session-task crashes. Find the crash cause in
+                the log first (the latch event carries the last error), then
+                run `rbgp neighbor <addr> enable` to restart it; for an
+                interface-only neighbor use its interface name, and enable is
+                refused until the neighbor has a bound address.
+      - eval_time: 2m
+        alertname: BgpSessionNotEstablished
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BgpSessionCrashLatched
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              peer: 192.0.2.60
+              instance: edge1:9179
+              remote_asn: "64496"
+              description: Example Member
+              peer_group: members
+            exp_annotations:
+              summary: "Peer 192.0.2.60 is latched off after repeated session crashes"
+              description: >-
+                Peer 192.0.2.60 on interface "" at edge1:9179 is held down
+                after repeated session-task crashes. Find the crash cause in
+                the log first (the latch event carries the last error), then
+                run `rbgp neighbor <addr> enable` to restart it; for an
+                interface-only neighbor use its interface name, and enable is
+                refused until the neighbor has a bound address.
+          - exp_labels:
+              severity: critical
+              peer: 192.0.2.61
+              instance: edge1:9179
+            exp_annotations:
+              summary: "Peer 192.0.2.61 is latched off after repeated session crashes"
+              description: >-
+                Peer 192.0.2.61 on interface "" at edge1:9179 is held down
+                after repeated session-task crashes. Find the crash cause in
+                the log first (the latch event carries the last error), then
+                run `rbgp neighbor <addr> enable` to restart it; for an
+                interface-only neighbor use its interface name, and enable is
+                refused until the neighbor has a bound address.
+
   # ── BgpMaxPrefixBlocking ──────────────────────────────────────
   # Load-bearing: pending at 4m30s and firing at 5m30s pins the 5-minute
   # hold. The finite nonblocking bound (gauge present at 0) and a transient

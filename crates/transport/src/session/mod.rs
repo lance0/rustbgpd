@@ -49,7 +49,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{MaxPrefixAction, PrefixLimitFamily, RemovePrivateAs, TransportConfig};
+use crate::config::{
+    MaxPrefixAction, NeighborCounters, PrefixLimitFamily, RemovePrivateAs, TransportConfig,
+};
 use crate::error::TransportError;
 use crate::framing::ReadBuffer;
 use crate::handle::{
@@ -111,6 +113,9 @@ struct SessionTelemetryMetricLease {
     metrics: BgpMetrics,
     peer: String,
     interface: String,
+    /// The neighbor's lifetime flap counter, the source of the operator's
+    /// `flap_count`; shared with the peer manager across session restarts.
+    flap_counter: NeighborCounters,
     active: bool,
     state: SessionState,
     established_epoch_open: bool,
@@ -118,11 +123,18 @@ struct SessionTelemetryMetricLease {
 }
 
 impl SessionTelemetryMetricLease {
-    fn new(metrics: BgpMetrics, peer: String, interface: String, active: bool) -> Self {
+    fn new(
+        metrics: BgpMetrics,
+        peer: String,
+        interface: String,
+        flap_counter: NeighborCounters,
+        active: bool,
+    ) -> Self {
         Self {
             metrics,
             peer,
             interface,
+            flap_counter,
             active,
             state: SessionState::Idle,
             established_epoch_open: false,
@@ -191,7 +203,20 @@ impl Drop for SessionTelemetryMetricLease {
             // An Established actor that disappears without its ordinary
             // SessionDown action is the sole defensive `unknown` path. A
             // preclassified cause survives here and remains truthful.
+            let crashed_established = self.established_epoch_open;
             self.record_down();
+            if crashed_established {
+                // The ordinary SessionDown path records this transition and
+                // flap in the FSM; a crashed task never gets there, so count
+                // the teardown here. A teardown that already recorded both
+                // closed the epoch first and is not counted twice.
+                self.metrics.record_state_transition(
+                    &self.peer,
+                    SessionState::Established.as_str(),
+                    SessionState::Idle.as_str(),
+                );
+                self.flap_counter.record_flap();
+            }
             self.state = SessionState::Idle;
             self.publish();
         }
@@ -2603,6 +2628,7 @@ impl PeerSession {
             metrics.clone(),
             peer_label.clone(),
             config.peer_interface.clone().unwrap_or_default(),
+            config.neighbor_counters.clone(),
             session_identity.role == SessionRole::Primary,
         );
         let export_encoder = Arc::new(SessionExportEncoder::new(SessionExportProfile::initial(
