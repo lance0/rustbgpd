@@ -339,7 +339,10 @@ rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv
 
 A listed match pastes back into `--match`: quote a value containing spaces,
 for example `--match "port>=1024 & <=65535"`, and repeat the flag for several
-components. `rbgp --json flowspec` includes `extended_communities` as
+components. The one gap is an IPv6 prefix component with a nonzero offset: the
+listing does not show the offset, so it cannot be pasted back unchanged. The
+legacy `components` JSON strings print numeric operators once (`port==80`
+instead of `port===80`); `component_details` is unchanged. `rbgp --json flowspec` includes `extended_communities` as
 [extended-community strings](#extended-communities-in-json) in response order,
 including duplicates and values without a curated action. The field is an empty array when the route has none; `actions` retains
 its formatted summaries. `components` retains its legacy formatted component summaries;

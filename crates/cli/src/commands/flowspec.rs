@@ -32,10 +32,12 @@ fn format_component(c: &FlowSpecComponent) -> String {
         format!("{type_name}={}", c.prefix)
     } else if type_name == "unknown" {
         format!("unknown={}", c.value)
-    } else {
-        // The daemon already renders the operator (`==80`, `>=6`, `!0x0004`),
-        // so the listed form pastes back without a second separator.
+    } else if c.value.starts_with(['=', '<', '>']) || c.value.starts_with("!=") {
+        // Numeric terms already carry their operator; a bitmask value keeps
+        // the separator (`tcp-flags=!0x0004`).
         format!("{type_name}{}", c.value)
+    } else {
+        format!("{type_name}={}", c.value)
     }
 }
 
@@ -295,7 +297,6 @@ pub async fn list(
     Ok(())
 }
 
-/// Parse a component like "dest=10.0.0.0/24" or "port==80".
 /// Component names the CLI accepts, with their API type codes. Longest name
 /// wins, so `src-port` is not read as `src`.
 const COMPONENT_TYPES: [(&str, u32); 14] = [
@@ -318,20 +319,38 @@ const COMPONENT_TYPES: [(&str, u32); 14] = [
 fn component_type(token: &str) -> Option<(&'static str, u32, &str)> {
     COMPONENT_TYPES
         .iter()
-        .filter_map(|(name, code)| token.strip_prefix(name).map(|rest| (*name, *code, rest)))
+        .filter_map(|(name, code)| {
+            let rest = token.strip_prefix(name)?;
+            let boundary = rest.is_empty()
+                || rest.starts_with(['=', '<', '>', '!'])
+                || rest.starts_with(char::is_whitespace);
+            boundary.then_some((*name, *code, rest))
+        })
         .max_by_key(|(name, _, _)| name.len())
 }
 
+/// Parse a component like "dest=10.0.0.0/24" or "port==80".
 fn parse_component(s: &str) -> Result<FlowSpecComponent, String> {
     let text = s.trim();
-    let (type_name, type_code, rest) = component_type(text)
-        .ok_or_else(|| format!("invalid component: {s} (expected type=value)"))?;
-    let rest = rest.trim();
-    let value = if type_code <= 2 {
-        rest.strip_prefix('=').unwrap_or(rest).trim()
+    let (type_name, type_code, rest) = component_type(text).ok_or_else(|| {
+        let candidate = text
+            .split(['=', '<', '>', '!'])
+            .next()
+            .unwrap_or(text)
+            .trim();
+        format!("unknown component type: {candidate}")
+    })?;
+    let value = rest.trim_start();
+    // A single `=` is the legacy separator; `==` is the operator the daemon
+    // renders. Dropping one `=` from `==80` would change `==` to a plain `=`
+    // (same meaning), but `=>80` must keep its `>`; only the legacy form loses
+    // its separator.
+    let value = if value.starts_with("==") {
+        value
     } else {
-        rest
-    };
+        value.strip_prefix('=').unwrap_or(value)
+    }
+    .trim();
     if value.is_empty() {
         return Err(format!("component {type_name} has no value"));
     }
@@ -673,6 +692,8 @@ mod tests {
             component(8, "", "==0"),
             component(9, "", "!0x0004"),
             component(9, "", "0x0002/match"),
+            component(9, "", "0x0002/match & 0x0004"),
+            component(3, "", "!=17"),
             component(10, "", "==1280"),
             component(11, "", "==46"),
             component(12, "", "0x0002/match"),
@@ -685,6 +706,45 @@ mod tests {
             let parsed = parse_component(&listed)
                 .unwrap_or_else(|error| panic!("{listed:?} does not paste back: {error}"));
             assert_eq!(parsed, case, "listed as {listed:?}");
+        }
+    }
+
+    /// The legacy `type=value` separator drops one `=`, so these inputs send
+    /// what they sent before the type-name parser; only `==` keeps both.
+    #[test]
+    fn legacy_separators_keep_their_meaning() {
+        let cases = [
+            ("port=80", "80"),
+            ("port=>80", ">80"),
+            ("port=<80", "<80"),
+            ("port=>=1024&<=65535", ">=1024&<=65535"),
+            ("port=!=80", "!=80"),
+            ("port==80", "==80"),
+            ("port>=6", ">=6"),
+            ("port!=80", "!=80"),
+            ("tcp-flags=0x02", "0x02"),
+            ("tcp-flags=!0x04", "!0x04"),
+        ];
+        let mut wrong = Vec::new();
+        for (text, sent) in cases {
+            let value = parse_component(text).unwrap().value;
+            if value != sent {
+                wrong.push(format!("{text}: main sent {sent:?}, now sends {value:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn component_names_need_a_boundary() {
+        for text in ["destination=10.0.0.0/8", "portfoo=80"] {
+            assert!(
+                parse_component(text)
+                    .unwrap_err()
+                    .contains("unknown component type"),
+                "{text}"
+            );
+            assert!(component_type(text).is_none(), "{text}");
         }
     }
 
