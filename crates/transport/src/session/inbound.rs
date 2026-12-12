@@ -3738,8 +3738,8 @@ impl PeerSession {
         };
         // MP-BGP NLRI from attributes. The MP families read the
         // body-NEXT_HOP-stripped variants from `attr_bundle` (`mp` for
-        // FlowSpec / EVPN, `mp_unicast` for unicast) — the stripping
-        // happens once in `RouteAttrBundle::new`.
+        // FlowSpec / EVPN, `mp_unicast` for unicast) — each is stripped
+        // once, when it is first read.
         let mut flowspec_announced: Vec<FlowSpecRoute> = Vec::new();
         let mut flowspec_withdrawn: Vec<FlowSpecKey> = Vec::new();
         let mut denied_flowspec: Vec<FlowSpecKey> = Vec::new();
@@ -4625,17 +4625,16 @@ impl PeerSession {
                 }
             }
             self.update_validation_retention(retention_forget, retention_evaluated, || {
-                AttrSet::new(
-                    retained_source
-                        .into_iter()
-                        .filter(|attr| {
-                            !matches!(
-                                attr,
-                                PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
-                            )
-                        })
-                        .collect(),
-                )
+                // The decoded vectors carry spare capacity, which would be held
+                // for as long as the route is. A clone allocates exactly.
+                let mut kept = retained_source;
+                kept.retain(|attr| {
+                    !matches!(
+                        attr,
+                        PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+                    )
+                });
+                AttrSet::new(kept.clone())
             });
         }
         // An accepted identity retires its rejected sibling so the
