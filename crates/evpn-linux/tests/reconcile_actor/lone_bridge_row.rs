@@ -644,11 +644,19 @@ async fn a_static_row_also_blocks_a_mac_that_was_ours() {
             for row in &left {
                 h.handle.pre_load_fdb(vni(100), row.clone());
             }
-            let first = want(&mut h, 2, wanted.clone()).await;
-            let second = want(&mut h, 3, wanted.clone()).await;
-            assert_eq!((first.0 + second.0, first.1 + second.1), (1, 1));
+            let mut reports = (0, 0);
+            for generation in 2..=6 {
+                if left.len() == 2 {
+                    h.handle.edit_next_dump(|snapshot| {
+                        snapshot.vlan_copies.insert((vni(100), Some(1), mac(1)));
+                    });
+                }
+                let (blocked, given_up) = want(&mut h, generation, wanted.clone()).await;
+                reports = (reports.0 + blocked, reports.1 + given_up);
+            }
+            assert_eq!(reports, (1, 1));
             assert_eq!(rows(&h), left);
-            assert_eq!(want(&mut h, 4, None).await, (0, 0));
+            assert_eq!(want(&mut h, 7, None).await, (0, 0));
             assert_eq!(rows(&h), left);
             h.shutdown().await;
         }

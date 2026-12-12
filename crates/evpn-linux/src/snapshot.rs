@@ -934,7 +934,9 @@ pub struct KernelSnapshot {
     pub local_fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
     fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry>,
     /// Keys in `fdb` that only a bridge without VLAN filtering makes, as
-    /// copies of an entry without a VLAN that this read did not show.
+    /// copies of an entry without a VLAN. They are here if this read did not
+    /// show that entry, or if the copy is static and the entry has no VXLAN
+    /// row.
     pub vlan_copies: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// All-zero-MAC ingress-replication entries per VNI. Kept apart from
     /// `fdb`: one zero-MAC entry holds many destinations, which the
@@ -995,14 +997,22 @@ impl KernelSnapshot {
         self.fdb.remove(&(vni, vlan, mac))
     }
 
-    /// Remove the VLAN copies of one entry from the FDB rows.
+    /// Remove the VLAN copies of one entry from the FDB rows. A static copy
+    /// next to a lone bridge entry stays, because it blocks the MAC.
     pub(crate) fn remove_vlan_copies(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
         let first = (vni, None, MacAddress::new([0; 6]));
         let last = (vni, Some(u16::MAX), MacAddress::new([0xff; 6]));
+        let lone = self
+            .find_fdb(vni, mac)
+            .is_some_and(|row| row.self_target().is_none());
+        let pinned = |key| {
+            let row: Option<&KernelFdbEntry> = self.fdb.get(key);
+            lone && row.is_some_and(|row| row.flags.is_static_or_permanent())
+        };
         let copies: Vec<_> = self
             .vlan_copies
             .range(first..=last)
-            .filter(|key| key.2 == mac)
+            .filter(|key| key.2 == mac && !pinned(key))
             .copied()
             .collect();
         for key in copies {

@@ -5739,10 +5739,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let lookup = self.dataplane.lookup_remote_fdb(vni, mac, vlan);
             match self.state.lookup_budget.spend(lookup).await {
                 Ok(Some(entry)) => {
-                    if vlan.is_none() && entry.flags.master && entry.is_extern_learned() {
+                    let native = vlan.is_none() && entry.flags.master && entry.is_extern_learned();
+                    snapshot.insert_fdb(vni, entry);
+                    if native {
                         snapshot.remove_vlan_copies(vni, mac);
                     }
-                    snapshot.insert_fdb(vni, entry);
                     self.state.confirm_remote_fdb_failed.remove(&key);
                 }
                 Ok(None) => {
@@ -6912,27 +6913,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         self.state.repaired_self.remove(&(*vni, *vlan, *mac));
                         self.state.owned.record_withdrawn(*vni, *mac).is_some()
                     }
-                    DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. } => {
+                    DataplaneOp::AddRemoteFdb { vni, mac, .. }
+                    | DataplaneOp::UpdateRemoteFdb { vni, mac, .. }
+                    | DataplaneOp::InstallFdbNhg { vni, mac, .. } => {
                         let on_group = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
                             matches!(entry.kind, OwnedEntryKind::FdbNhg { .. })
                         });
-                        let released =
-                            !on_group && self.state.owned.record_withdrawn(*vni, *mac).is_some();
-                        // Never leave the marker behind without a receipt. A
-                        // MAC that was on this group before keeps both: this
-                        // pass then sees from the marker that a full pair on
-                        // the row is not ours.
-                        if self
-                            .state
-                            .owned
-                            .get(*vni, *mac)
-                            .is_none_or(|entry| entry.vlan != *vlan)
-                        {
-                            self.state.repaired_self.remove(&(*vni, *vlan, *mac));
-                        }
-                        released
+                        // A MAC that was on this group before keeps its
+                        // receipt and its repair marker: this pass then sees
+                        // from the marker that a full pair on the row is not
+                        // ours.
+                        !on_group && self.state.owned.record_withdrawn(*vni, *mac).is_some()
                     }
                     DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
                         let single_dst = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
@@ -6960,6 +6951,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 );
             }
         }
+        debug_assert!(
+            self.state.repaired_self.iter().all(|&(vni, vlan, mac)| {
+                let receipt = self.state.owned.get(vni, mac);
+                receipt.is_some_and(|entry| entry.vlan == vlan)
+            }),
+            "repair marker without a receipt after {op:?}"
+        );
     }
 
     /// Drop the group reference an unconfirmed `InstallFdbNhg` held while

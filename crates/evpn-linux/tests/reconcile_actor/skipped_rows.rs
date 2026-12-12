@@ -630,52 +630,56 @@ async fn old_remote_mac_missing_from_the_first_read_is_removed() {
 
 // False reports of another program's entry
 
-/// The next read shows the VXLAN half of `m` and the bridge's VLAN 1 copy,
-/// but not the bridge entry itself.
-fn skip_bridge_entry(h: &Harness, m: MacAddress) {
+/// The next read shows the bridge's VLAN 1 copy and the VXLAN half of `m`, but
+/// not the bridge entry itself. With a static copy, it is the VXLAN half that
+/// is missing.
+fn skip_half_entry(h: &Harness, m: MacAddress, fixed: bool) {
     h.handle.edit_next_dump(move |snapshot| {
         let mut own = snapshot.find_fdb(vni(100), m).unwrap().clone();
         own.flags.master = false;
         own.flags.self_flag = true;
-        snapshot.insert_fdb(vni(100), own);
+        snapshot.insert_fdb(vni(100), if fixed { master_only_row(m) } else { own });
         let mut copy = master_only_row(m);
         copy.vlan = Some(1);
+        copy.flags.noarp = fixed;
         snapshot.insert_fdb(vni(100), copy);
         snapshot.vlan_copies.insert((vni(100), Some(1), m));
     });
 }
 
 #[tokio::test(start_paused = true)]
-async fn vlan_copy_without_its_bridge_entry_is_not_reported() {
-    let mut h = Harness::spawn(config());
-    h.handle.set_probe(vni(100), InstanceProbe::Ready);
-    let desired = |dst| {
-        let mut macs = RemoteMacTable::builder();
-        macs.insert(vni(100), mac(1), entry(dst, None)).unwrap();
-        macs.build()
-    };
-    h.intent_tx
-        .send(intent(1, bridge_100(), desired("10.0.0.2")))
-        .unwrap();
-    wait_for_generation(&mut h, 1).await;
-    skip_bridge_entry(&h, mac(1));
-    h.intent_tx
-        .send(intent(2, bridge_100(), desired("10.0.0.3")))
-        .unwrap();
-    let report = wait_for_generation(&mut h, 2).await;
-    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
-    let dst = |h: &Harness| {
-        h.handle
-            .kernel_snapshot()
-            .find_fdb(vni(100), mac(1))
-            .and_then(|row| row.dst)
-    };
-    assert_eq!(dst(&h), Some(ipa("10.0.0.3")));
-    skip_bridge_entry(&h, mac(1));
-    let report = withdraw_l2(&mut h, 3).await.remove(0);
-    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
-    assert_eq!(dst(&h), None);
-    h.shutdown().await;
+async fn vlan_copy_of_our_own_entry_is_not_reported() {
+    for fixed in [false, true] {
+        let mut h = Harness::spawn(config());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let desired = |dst| {
+            let mut macs = RemoteMacTable::builder();
+            macs.insert(vni(100), mac(1), entry(dst, None)).unwrap();
+            macs.build()
+        };
+        h.intent_tx
+            .send(intent(1, bridge_100(), desired("10.0.0.2")))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        skip_half_entry(&h, mac(1), fixed);
+        h.intent_tx
+            .send(intent(2, bridge_100(), desired("10.0.0.3")))
+            .unwrap();
+        let report = wait_for_generation(&mut h, 2).await;
+        assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+        let dst = |h: &Harness| {
+            h.handle
+                .kernel_snapshot()
+                .find_fdb(vni(100), mac(1))
+                .and_then(|row| row.dst)
+        };
+        assert_eq!(dst(&h), Some(ipa("10.0.0.3")));
+        skip_half_entry(&h, mac(1), fixed);
+        let report = withdraw_l2(&mut h, 3).await.remove(0);
+        assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+        assert_eq!(dst(&h), None);
+        h.shutdown().await;
+    }
 }
 
 /// `adopted`: the first read shows the whole old entry.

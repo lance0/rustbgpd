@@ -1456,6 +1456,26 @@ async fn flushed_group_mac(table: &EvpnInstanceTable, vlan: &str) {
     actor.want_entries([(ours, entry())]).await;
     assert_eq!(rows_of(theirs), before);
 
+    // Without VLAN filtering, a static VLAN 1 copy blocks the MAC once its
+    // VXLAN row is gone. It is given up and reported once.
+    if vlan.is_empty() {
+        let pinned = mac(0x63);
+        let wanted = || [(ours, entry()), (pinned, entry())];
+        actor.want_entries(wanted()).await;
+        assert!(nhid(pinned).is_some());
+        bridge(&format!(
+            "fdb replace {pinned} dev vxlan0 master static vlan 1"
+        ));
+        bridge("fdb flush dev vxlan0");
+        let before = rows_of(pinned);
+        for _ in 0..4 {
+            actor.want_entries(wanted()).await;
+        }
+        assert_eq!(rows_of(pinned), before);
+        assert_eq!((actor.blocked, actor.relinquished), (1, 1), "{before:?}");
+        assert!(nhid(ours).is_some());
+    }
+
     actor.stop().await;
     assert_eq!(rows_of(ours), leftover, "shutdown");
     assert!(nexthops().is_empty(), "shutdown");
