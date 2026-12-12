@@ -46,3 +46,12 @@ stores `max_message_len` for outbound encode and passes it to
 - Large UPDATEs are accepted from peers that negotiate Extended Messages
 - Non-Extended-Message peers continue with the 4096-byte limit
 - Buffer allocation grows only when capability is negotiated
+
+## 2026-12-12 Amendment
+
+RFC 8654 §4 makes our advertised Extended Message capability the authority
+for inbound framing. The receive limit is now raised to 65535 when our OPEN
+is sent, not only at Established, so a large Cease is accepted in OpenSent or
+OpenConfirm. The buffer still grows only as bytes arrive; the Open message
+and Keepalive retain their own type/length caps. Outbound sizing is unchanged
+and still follows the peer's capability.

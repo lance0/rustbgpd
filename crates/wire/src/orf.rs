@@ -467,7 +467,7 @@ fn decode_address_prefix_entries(
             orf::ACTION_ADD => OrfAction::Add,
             orf::ACTION_REMOVE => OrfAction::Remove,
             orf::ACTION_REMOVE_ALL => OrfAction::RemoveAll,
-            // The 0x40 bit pattern is undefined — a genuine framing error.
+            // The 0xC0 bit pattern (Action = 3) is undefined — a genuine framing error.
             _ => {
                 return Err(DecodeError::InvalidNetworkField {
                     detail: format!("ORF entry has undefined Action in header {header:#x}"),
@@ -926,7 +926,7 @@ mod tests {
         buf.put_u8(WhenToRefresh::Immediate.as_u8());
         buf.put_u8(OrfType::AddressPrefix.as_u8());
         buf.put_u16(1);
-        buf.put_u8(0x40); // undefined Action bit pattern
+        buf.put_u8(0xC0); // undefined Action bit pattern (Action = 3)
         let mut cursor = buf.freeze();
         let decoded =
             decode_route_refresh_orf(&mut cursor, Some((Afi::Ipv4, Safi::Unicast))).unwrap();
@@ -934,6 +934,135 @@ mod tests {
             decoded.groups[0].entries,
             OrfEntries::Malformed(_)
         ));
+    }
+
+    #[test]
+    fn rr_orf_rfc5291_action_codes_decode_and_encode_literal_bytes() {
+        // RFC 5291 §4 literal wire bytes:
+        //   0x00 = ADD | PERMIT
+        //   0x20 = ADD | DENY
+        //   0x40 = REMOVE | PERMIT
+        //   0x60 = REMOVE | DENY
+        //   0x80 = REMOVE-ALL (1 octet only)
+        #[rustfmt::skip]
+        let wire: &[u8] = &[
+            0x01, // When-to-refresh: IMMEDIATE
+            0x40, // ORF-Type: Address-Prefix (64)
+            0x00, 0x2d, // Length: 45 octets (4 * 11 + 1)
+            // ADD permit seq 10, min 0, max 0, 10.10.1.0/24
+            0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x18, 0x0a, 0x0a, 0x01,
+            // ADD deny seq 20, min 0, max 0, 10.10.2.0/24
+            0x20, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x18, 0x0a, 0x0a, 0x02,
+            // REMOVE permit seq 10, min 0, max 0, 10.10.1.0/24
+            0x40, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x18, 0x0a, 0x0a, 0x01,
+            // REMOVE deny seq 20, min 0, max 0, 10.10.2.0/24
+            0x60, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x18, 0x0a, 0x0a, 0x02,
+            // REMOVE-ALL
+            0x80,
+        ];
+        let mut cursor = Bytes::copy_from_slice(wire);
+        let decoded =
+            decode_route_refresh_orf(&mut cursor, Some((Afi::Ipv4, Safi::Unicast))).unwrap();
+        let expected = OrfPayload {
+            when_to_refresh: WhenToRefresh::Immediate,
+            groups: vec![OrfEntryGroup {
+                orf_type: OrfType::AddressPrefix,
+                entries: OrfEntries::AddressPrefix(vec![
+                    ap(
+                        OrfAction::Add,
+                        OrfMatch::Permit,
+                        10,
+                        0,
+                        0,
+                        Some(v4([10, 10, 1, 0], 24)),
+                    ),
+                    ap(
+                        OrfAction::Add,
+                        OrfMatch::Deny,
+                        20,
+                        0,
+                        0,
+                        Some(v4([10, 10, 2, 0], 24)),
+                    ),
+                    ap(
+                        OrfAction::Remove,
+                        OrfMatch::Permit,
+                        10,
+                        0,
+                        0,
+                        Some(v4([10, 10, 1, 0], 24)),
+                    ),
+                    ap(
+                        OrfAction::Remove,
+                        OrfMatch::Deny,
+                        20,
+                        0,
+                        0,
+                        Some(v4([10, 10, 2, 0], 24)),
+                    ),
+                    ap(OrfAction::RemoveAll, OrfMatch::Permit, 0, 0, 0, None),
+                ]),
+            }],
+        };
+        assert_eq!(decoded, expected);
+
+        let mut encoded = BytesMut::new();
+        encode_route_refresh_orf(&expected, &mut encoded).unwrap();
+        assert_eq!(&encoded[..], wire);
+    }
+
+    #[test]
+    fn rr_orf_remove_all_followed_by_add_in_one_message_literal_bytes() {
+        // Exact 11-byte entry payload: RFC 5291 REMOVE-ALL (0x80) followed by
+        // ADD permit seq 2560, min 0, max 24, 10.0.0.0/10.
+        #[rustfmt::skip]
+        let wire: &[u8] = &[
+            0x01, // When-to-refresh: IMMEDIATE
+            0x40, // ORF-Type: Address-Prefix (64)
+            0x00, 0x0b, // Length: 11 octets
+            0x80, // REMOVE-ALL
+            0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x18, 0x0a, 0x0a, 0x00,
+        ];
+        let mut cursor = Bytes::copy_from_slice(wire);
+        let decoded =
+            decode_route_refresh_orf(&mut cursor, Some((Afi::Ipv4, Safi::Unicast))).unwrap();
+        let expected = OrfPayload {
+            when_to_refresh: WhenToRefresh::Immediate,
+            groups: vec![OrfEntryGroup {
+                orf_type: OrfType::AddressPrefix,
+                entries: OrfEntries::AddressPrefix(vec![
+                    ap(OrfAction::RemoveAll, OrfMatch::Permit, 0, 0, 0, None),
+                    ap(
+                        OrfAction::Add,
+                        OrfMatch::Permit,
+                        2560,
+                        0,
+                        24,
+                        Some(v4([10, 0, 0, 0], 10)),
+                    ),
+                ]),
+            }],
+        };
+        assert_eq!(decoded, expected);
+
+        let mut encoded = BytesMut::new();
+        encode_route_refresh_orf(&expected, &mut encoded).unwrap();
+        assert_eq!(&encoded[..], wire);
+    }
+
+    #[test]
+    fn rr_orf_undefined_action_0xc0_and_0xe0_are_malformed_not_error() {
+        for bad_header in [0xC0_u8, 0xE0_u8] {
+            let wire = [0x01_u8, 0x40, 0x00, 0x01, bad_header];
+            let mut cursor = Bytes::copy_from_slice(&wire);
+            let decoded =
+                decode_route_refresh_orf(&mut cursor, Some((Afi::Ipv4, Safi::Unicast))).unwrap();
+            assert_eq!(
+                decoded.groups[0].entries,
+                OrfEntries::Malformed(Bytes::copy_from_slice(&[bad_header])),
+                "action header {bad_header:#x} (Action = 3) must decode as Malformed"
+            );
+        }
     }
 
     #[test]

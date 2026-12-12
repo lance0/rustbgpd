@@ -40,14 +40,12 @@ pub(super) enum InboundWarningClass {
     UnverifiedLinkLocalCompanion,
     UnscopedLinkLocal,
     OtcPolicy,
-    RefreshNotNegotiated,
     RefreshUnknownFamily,
     RefreshUnnegotiatedFamily,
     BorrNotNegotiated,
     EorrNotNegotiated,
     BorrBeforeEor,
     RefreshUnknownSubtype,
-    OrfRibReply,
     /// Must stay the last variant: `COUNT` derives from it.
     OrfNotNegotiated,
 }
@@ -1362,8 +1360,8 @@ impl PeerSession {
     /// Charge one route message to the session's budget and send it;
     /// `split_chunk` marks a chunk of a split UPDATE.
     fn deliver_route_message(&mut self, update: RibUpdate, split_chunk: bool) -> Result<(), ()> {
-        // Every route-bearing message of every family passes here, so none
-        // goes around the ingest budget.
+        // Every route-bearing message of every family, and every ORF update,
+        // passes here, so none goes around the ingest budget.
         let update = match &self.ingest_budget {
             Some(budget) => {
                 let mut update = update.metered(budget);

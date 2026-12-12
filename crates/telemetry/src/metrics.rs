@@ -2278,11 +2278,11 @@ impl BgpMetrics {
         let inbound_rib_backpressure = PeerCounterVec::new(
             Opts::new(
                 "bgp_inbound_rib_backpressure_total",
-                "Park episodes started by an inbound route batch the session had to hold: the \
-                 RIB channel was full (cause=channel_full, ADR-0078), or bulk route input queued \
-                 across all sessions had reached its bound (cause=fleet_budget). The session \
-                 stops reading its socket until the RIB admits it, and TCP receive-window \
-                 backpressure paces the sender.",
+                "Park episodes started by an inbound route message or prefix-filter (ORF) update \
+                 the session had to hold: the RIB channel was full (cause=channel_full, \
+                 ADR-0078), or bulk route input queued across all sessions had reached its bound \
+                 (cause=fleet_budget). The session stops reading its socket until the RIB admits \
+                 it, and TCP receive-window backpressure paces the sender.",
             ),
             &["peer", "cause"],
         )
@@ -6594,9 +6594,9 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record a park episode: an inbound route batch is held, for a full
-    /// RIB channel or the fleet-wide ingest bound (ADR-0078: the session
-    /// parks input instead of dropping).
+    /// Record a park episode: an inbound route message or ORF update is
+    /// held, for a full RIB channel or the fleet-wide ingest bound (ADR-0078:
+    /// the session parks input instead of dropping).
     pub fn record_inbound_rib_backpressure(
         &self,
         peer: &str,

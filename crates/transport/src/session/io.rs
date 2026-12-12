@@ -13,8 +13,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinError;
 use tracing::Instrument;
 
-const ORF_RIB_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
-
 impl PeerSession {
     pub(super) fn record_connect_failure(&mut self, error: &impl std::fmt::Display) {
         let error = error.to_string();
@@ -109,13 +107,10 @@ impl PeerSession {
     ///
     /// Returns `true` once a negotiated ORF is submitted or queued for ordered
     /// RIB admission. The RIB owns the filter, gate, resync and End-of-RIB.
-    /// A missing reply is not cancellation: a second, plain refresh would
-    /// make a new gate decision rather than finish the first request.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "ORF negotiation, one RIB command and its reply handling stay in wire order"
-    )]
-    pub(super) async fn process_inbound_orf(
+    /// The session does not wait for the outcome, which the RIB logs: the
+    /// update spends the session's ingest budget, so no further input is
+    /// processed until the RIB has finished it, while commands keep running.
+    pub(super) fn process_inbound_orf(
         &mut self,
         afi: rustbgpd_wire::Afi,
         safi: rustbgpd_wire::Safi,
@@ -142,9 +137,9 @@ impl PeerSession {
             return false;
         }
         // One message is one RIB command: its negotiated-type groups travel
-        // together in wire order, so a peer cannot multiply RIB work (and
-        // this reply wait) by splitting entries across groups. Groups are
-        // not capped at decode; the message length already bounds them.
+        // together in wire order, so a peer cannot multiply RIB work by
+        // splitting entries across groups. Groups are not capped at decode;
+        // the message length already bounds them.
         let mut groups = Vec::new();
         for group in &orf.groups {
             // rustbgpd only negotiates/advertises the standard type 64.
@@ -172,16 +167,15 @@ impl PeerSession {
         if groups.is_empty() {
             return false;
         }
-        let (reply, rx) = oneshot::channel();
         if self
-            .send_to_rib(RibUpdate::PeerOrfUpdate {
+            .deliver_routes_to_rib(RibUpdate::PeerOrfUpdate {
                 peer: self.rib_peer(),
                 session_id: self.session_identity.id,
                 afi,
                 safi,
                 when: orf.when_to_refresh,
                 groups,
-                reply,
+                reply: oneshot::channel().0,
             })
             .is_err()
         {
@@ -190,56 +184,9 @@ impl PeerSession {
             warn!(peer = %self.peer_label, "RIB manager unavailable — ORF update dropped");
             return false;
         }
-        if !self.rib_backlog.is_empty() {
-            // Held behind a full mailbox like peer input, so the run loop
-            // keeps reading commands. The RIB applies it in session order.
-            debug!(peer = %self.peer_label, ?afi, ?safi, "ORF update held for RIB admission");
-            return true;
-        }
-        match tokio::time::timeout(ORF_RIB_REPLY_TIMEOUT, rx).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => {
-                let (warn, warning_messages) =
-                    self.inbound_warning_due(InboundWarningClass::OrfRibReply);
-                if warn {
-                    warn!(
-                        warning_messages,
-                        peer = %self.peer_label,
-                        ?afi, ?safi,
-                        error = %err,
-                        plain_refresh_fallback = false,
-                        "RIB rejected ORF update"
-                    );
-                }
-            }
-            Ok(Err(_)) => {
-                let (warn, warning_messages) =
-                    self.inbound_warning_due(InboundWarningClass::OrfRibReply);
-                if warn {
-                    warn!(
-                        warning_messages,
-                        peer = %self.peer_label,
-                        ?afi, ?safi,
-                        plain_refresh_fallback = false,
-                        "RIB dropped ORF update reply"
-                    );
-                }
-            }
-            Err(_) => {
-                let (warn, warning_messages) =
-                    self.inbound_warning_due(InboundWarningClass::OrfRibReply);
-                if warn {
-                    warn!(
-                        warning_messages,
-                        peer = %self.peer_label,
-                        ?afi, ?safi,
-                        timeout_ms = %ORF_RIB_REPLY_TIMEOUT.as_millis(),
-                        plain_refresh_fallback = false,
-                        "RIB ORF update reply timed out"
-                    );
-                }
-            }
-        }
+        // A refresh queued ahead of this filter was replayed, or will be,
+        // without it, so it cannot answer one the peer sends from here on.
+        self.route_refresh_queued.remove(&(afi, safi));
         true
     }
 
@@ -982,15 +929,10 @@ impl PeerSession {
                     // Preserve the established hold-timer behavior of ignored
                     // subtypes with a complete, negotiated AFI/SAFI header.
                     // A three-byte body has no SAFI and cannot identify one.
-                    if self
-                        .negotiated
-                        .as_ref()
-                        .is_some_and(|n| n.peer_route_refresh)
-                        && let (Some(afi), Some(safi)) = (
-                            rustbgpd_wire::Afi::from_u16(afi_raw),
-                            safi_raw.and_then(rustbgpd_wire::Safi::from_u8),
-                        )
-                        && self.negotiated_families().contains(&(afi, safi))
+                    if let (Some(afi), Some(safi)) = (
+                        rustbgpd_wire::Afi::from_u16(afi_raw),
+                        safi_raw.and_then(rustbgpd_wire::Safi::from_u8),
+                    ) && self.negotiated_families().contains(&(afi, safi))
                     {
                         self.drive_fsm(Event::RouteRefreshReceived { afi, safi })
                             .await;
@@ -1155,23 +1097,6 @@ impl PeerSession {
                         Message::RouteRefresh(rr) => {
                             self.metrics
                                 .record_message_received(&self.peer_label, "route_refresh");
-                            // Check peer advertised Route Refresh capability
-                            let peer_rr = self
-                                .negotiated
-                                .as_ref()
-                                .is_some_and(|n| n.peer_route_refresh);
-                            if !peer_rr {
-                                let (warn, warning_messages) = self
-                                    .inbound_warning_due(InboundWarningClass::RefreshNotNegotiated);
-                                if warn {
-                                    warn!(
-                                        warning_messages,
-                                        peer = %self.peer_label,
-                                        "ignoring ROUTE-REFRESH from peer without capability"
-                                    );
-                                }
-                                continue;
-                            }
                             // Resolve typed AFI/SAFI — ignore unknown families
                             let (Some(afi), Some(safi)) = (rr.afi(), rr.safi()) else {
                                 let (warn, warning_messages) = self
@@ -1212,7 +1137,7 @@ impl PeerSession {
                                     );
                                     // Only a refresh not submitted as an ORF
                                     // takes the plain re-advertisement path.
-                                    if !self.process_inbound_orf(afi, safi, &rr).await {
+                                    if !self.process_inbound_orf(afi, safi, &rr) {
                                         self.queue_route_refresh_request(afi, safi);
                                     }
                                 }

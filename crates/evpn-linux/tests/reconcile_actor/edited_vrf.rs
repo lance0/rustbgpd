@@ -128,6 +128,22 @@ async fn install_p() -> Harness {
     h
 }
 
+/// The read leaves out the route in the former table, which no lookup reaches.
+/// The next reads show it.
+#[tokio::test(start_paused = true)]
+async fn skipped_route_of_the_former_table_is_removed_later() {
+    let mut h = install_p().await;
+    stage_ready(&h, IFINDEX_A, TABLE_301);
+    h.handle
+        .edit_next_l3_dump(|dump| dump.prior_table_routes.clear());
+    let migrated = edited_vrfs(|vrf| vrf.table_id = TABLE_301);
+    withdraw(&mut h, 2, migrated).await;
+    assert!(h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
+    h.shutdown().await;
+}
+
 /// Applied route-delete ops for `prefix`, as `(table, ifindex)`.
 fn route_removes(h: &InMemoryHandle, prefix: EvpnIpPrefixValue) -> Vec<(u32, u32)> {
     h.l3_op_log()
