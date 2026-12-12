@@ -1640,3 +1640,53 @@ async fn a_held_peer_up_keeps_graceful_restart_retention_for_its_own_session() {
 async fn a_held_peer_up_keeps_a_queued_owner_route_purge() {
     held_peer_up_retention(true).await;
 }
+
+/// A queued end that names another session is kept, and this session still
+/// sends its own end so its staged context is cleared.
+#[tokio::test(start_paused = true)]
+async fn a_held_peer_up_keeps_another_sessions_end_and_still_ends_itself() {
+    let mut rib = GatedRib::spawn();
+    rib.hold_full();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    let _ = s1.send_to_rib(crate::session::inbound::late_session_end(
+        RibUpdate::PeerDown {
+            peer,
+            session_id: 777,
+        },
+    ));
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+
+    let forwarded = rib.forwarded_since(mark);
+    assert!(
+        forwarded
+            .iter()
+            .any(|(kind, id)| *kind == "PeerDown" && *id == 777),
+        "the other session's end is kept: {forwarded:?}"
+    );
+    assert_eq!(
+        forwarded.last(),
+        Some(&("PeerDown", 1)),
+        "this session's own end follows: {forwarded:?}"
+    );
+    let (reply, response) = oneshot::channel();
+    rib.rib_tx
+        .send(RibUpdate::ConfirmImportRollbackTeardown {
+            peer,
+            session_id: 1,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        response.await.unwrap(),
+        rustbgpd_rib::update::ImportRollbackTeardown::Confirmed {
+            peer,
+            session_id: 1,
+        }
+    );
+}
