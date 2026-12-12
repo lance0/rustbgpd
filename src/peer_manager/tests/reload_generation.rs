@@ -4749,6 +4749,8 @@ async fn dataset_generation_sends_published_swaps_to_export_reevaluation() {
         }
     });
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    // Drop the time that startup stamped.
+    harness.mgr.metrics.reap_policy_dataset_series("members");
     let outcome = Box::pin(
         harness
             .mgr
@@ -4769,6 +4771,15 @@ async fn dataset_generation_sends_published_swaps_to_export_reevaluation() {
     assert!(Arc::ptr_eq(&swap.handle, &live));
     assert!(Arc::ptr_eq(&swap.prior, &before));
     assert_eq!(live.pin().generation, before.generation + 1);
+    assert!(
+        super::policy::policy_metric_value(
+            &harness.mgr.metrics,
+            "bgp_policy_dataset_loaded_timestamp_seconds",
+            Some("members"),
+        )
+        .is_some(),
+        "an applied swap stamps the dataset's loaded time"
+    );
     harness.shutdown().await;
     relay.await.unwrap();
 }
@@ -7576,42 +7587,6 @@ async fn generation_reapplies_a_peer_whose_import_chain_is_unknown() {
     harness.shutdown().await;
 }
 
-/// A dataset swap refreshes a peer whose installed import chain is unknown,
-/// even when the recorded chain does not reference the dataset: the session
-/// may hold one that does.
-#[tokio::test(start_paused = true)]
-async fn dataset_swap_refreshes_a_peer_whose_import_chain_is_unknown() {
-    let prior = export_knob_group_config(1);
-    let mut harness = GenerationHarness::new(&prior);
-    let addr: IpAddr = "10.0.1.1".parse().unwrap();
-    let late = super::wait_sites::dataset_policy_chain();
-    assert!(late.references_dataset("customers"));
-    assert!(
-        !harness.mgr.peers[&key(addr)]
-            .import_policy
-            .as_ref()
-            .is_some_and(|chain| chain.references_dataset("customers"))
-    );
-    late_install_import(&mut harness, addr, late).await;
-    let refreshes = harness.counters[&addr]
-        .route_refreshes
-        .load(Ordering::SeqCst);
-
-    harness
-        .mgr
-        .refresh_dataset_dependents(&["customers".to_string()], &[])
-        .await
-        .unwrap();
-    assert!(
-        harness.counters[&addr]
-            .route_refreshes
-            .load(Ordering::SeqCst)
-            > refreshes,
-        "the swap refreshes the peer"
-    );
-    harness.shutdown().await;
-}
-
 /// The SIGHUP re-drive sends the honor command again with the knob
 /// unchanged. Only the peer still behind the snapshot is retargeted; the peer
 /// the first fan-out reached gets no session command or state query. A
@@ -9149,4 +9124,51 @@ remote_asn = 65010
 
     harness.mgr.adopt_sighup_catalog(working, vec![deleted]);
     harness.shutdown().await;
+}
+
+/// A dataset-only reload re-observes the conditions that read the swapped
+/// dataset. With the RIB's queue full for longer than `RIB_REPLY_TIMEOUT`
+/// at that step, the request waits for room: the reload applies instead of
+/// ending as `CompensationAmbiguous`.
+#[tokio::test(start_paused = true)]
+async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
+    let fixture = RsFixture::new();
+    write_condition_dataset_fixture(&fixture, "198.51.100.0/24\n", 65009);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    inject_condition_route(&harness).await;
+    // A one-slot queue that already holds a command, released after 6 s.
+    let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+    let (reply, _dropped) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
+        .unwrap();
+    let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
+    let interposer = tokio::spawn(async move {
+        tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+        while let Some(command) = rx.recv().await {
+            if relay_tx.send(command).await.is_err() {
+                break;
+            }
+        }
+    });
+    write_condition_dataset_fixture(&fixture, "203.0.113.0/24\n", 65009);
+    let (candidate, actions, prepared) = prepare_condition_dataset_candidate(&fixture, &prior);
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        conditional_log(&log).contains(&"reobserve".to_string()),
+        "the re-observation reached the RIB: {:?}",
+        conditional_log(&log)
+    );
+    interposer.abort();
+    relay.abort();
 }

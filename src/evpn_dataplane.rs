@@ -66,6 +66,8 @@ use rustbgpd_evpn_linux::worker_progress::{WorkerProgress, WorkerProgressState};
 use rustbgpd_evpn_linux::{Dataplane, ReconcileActor, ReconcileActorConfig};
 use rustbgpd_rib::{RibUpdate, route::EvpnRibRoute};
 use rustbgpd_telemetry::BgpMetrics;
+#[cfg(target_os = "linux")]
+use rustbgpd_telemetry::metrics::NetlinkSubscriber;
 use rustbgpd_wire::{EvpnRoute, PathAttribute};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -221,6 +223,9 @@ pub struct EvpnDataplaneHandle {
     /// (e.g., during testing) it can drop the receiver and observations
     /// will fall on the floor.
     pub local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    /// Handle that compares the originator's local hosts with the kernel,
+    /// taken once from the dataplane like `local_mac_rx`.
+    pub local_host_reader: Option<rustbgpd_evpn_linux::LocalHostReader>,
     /// Broadcast handle for [`DataplaneReport`] subscribers. The
     /// log-only consumer attached at spawn time is one subscriber;
     /// the SVI-MAC origination task gated by `advertise_svi_mac` is
@@ -359,6 +364,7 @@ impl EvpnDataplaneHandle {
             supervisor_progress: _,
             reconciler_progress: _,
             local_mac_rx: _,
+            local_host_reader: _,
             report_tx: _,
             bum_enforcement_tx: _,
             same_esi_bias_tx: _,
@@ -377,6 +383,17 @@ impl EvpnDataplaneHandle {
             let _ = actor_join.await;
         })
         .await;
+    }
+}
+
+/// Count a loss the dataplane's drop hook reports. An overrun can lose
+/// messages of every subscribed group, so it is no local-MAC drop.
+#[cfg(target_os = "linux")]
+fn record_lost_observation(metrics: &BgpMetrics, reason: &str) {
+    if reason == "netlink_overrun" {
+        metrics.record_netlink_subscription_overrun(NetlinkSubscriber::Evpn);
+    } else {
+        metrics.record_evpn_local_observation_drop(reason);
     }
 }
 
@@ -411,14 +428,13 @@ pub async fn spawn_with_quarantine(
     {
         let observation_drop_metrics = metrics.clone();
         match rustbgpd_evpn_linux::LinuxDataplane::connect_with_observation_drop_hook(
-            move |reason| {
-                observation_drop_metrics.record_evpn_local_observation_drop(reason);
-            },
+            move |reason| record_lost_observation(&observation_drop_metrics, reason),
         )
         .await
         {
             Ok(mut dataplane) => {
                 let local_mac_rx = dataplane.take_local_mac_rx();
+                let local_host_reader = dataplane.take_local_host_reader();
                 let mut handle = spawn_with_dataplane_and_quarantine(
                     config,
                     evpn_instances,
@@ -431,6 +447,7 @@ pub async fn spawn_with_quarantine(
                     duplicate_mac_quarantine_rx,
                 );
                 handle.local_mac_rx = local_mac_rx;
+                handle.local_host_reader = local_host_reader;
                 Some(handle)
             }
             Err(e) => {
@@ -604,6 +621,7 @@ where
         supervisor_progress,
         reconciler_progress,
         local_mac_rx: None,
+        local_host_reader: None,
         report_tx: report_broadcast_tx,
         bum_enforcement_tx,
         same_esi_bias_tx,
@@ -2270,6 +2288,22 @@ mod tests {
 
     use crate::test_support::{evpn_instance, gather_metrics_text, ip as ipa, mac, rd, vni};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overrun_counts_as_a_subscription_overrun_not_a_local_mac_drop() {
+        let metrics = BgpMetrics::new();
+        record_lost_observation(&metrics, "netlink_overrun");
+        record_lost_observation(&metrics, "channel_full");
+        let text = gather_metrics_text(&metrics);
+        for line in [
+            "bgp_netlink_subscription_overruns_total{actor=\"evpn\"} 1",
+            "evpn_local_observations_dropped_total{reason=\"channel_full\"} 1",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        assert!(!text.contains("reason=\"netlink_overrun\""));
+    }
+
     /// Empty single-active index: `project_one`'s ADR-0083 swap arm
     /// never fires, so the mass-withdraw gate behaves exactly as it
     /// did pre-slice-3 (flush) in the tests that pin that baseline.
@@ -3035,6 +3069,7 @@ mod tests {
             supervisor_join: tokio::spawn(async {}),
             actor_join: tokio::spawn(async {}),
             local_mac_rx: None,
+            local_host_reader: None,
             report_tx,
             bum_enforcement_tx,
             same_esi_bias_tx,
