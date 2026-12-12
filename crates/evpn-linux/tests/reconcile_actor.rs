@@ -10375,3 +10375,6 @@ mod l3_nhg_withdrawal;
 
 #[path = "reconcile_actor/census_work_count.rs"]
 mod census_work_count;
+
+#[path = "reconcile_actor/held_delete_wakeup.rs"]
+mod held_delete_wakeup;

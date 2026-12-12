@@ -6,4 +6,5 @@
   reference checks on each reconcile pass. Newly retired IDs are still checked
   at once, transient kernel delete failures keep retrying on each reconcile
   pass, shutdown runs a final check on held IDs, and no ID is deleted without a
-  fresh same-pass reference check.
+  fresh same-pass reference check. A shutdown with only retired IDs left can
+  now take up to 5 seconds if the kernel check hangs; it used to be instant.

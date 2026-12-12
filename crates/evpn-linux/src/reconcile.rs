@@ -1467,6 +1467,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
         self.state.inventory_retry.defer_due(self.state.now_ms());
+        // The run loop wakes at the held-delete deadline. A pass that ends
+        // without a counted check (unreadable inventory, failed check next to
+        // an immediate retry) would leave it overdue, and the actor would
+        // loop without pause. Move it forward like the retry timers.
+        if self
+            .state
+            .last_held_delete_check
+            .is_some_and(|t| t.elapsed() >= self.config.periodic_dump)
+        {
+            self.state.last_held_delete_check = Some(Instant::now());
+        }
     }
 
     #[expect(

@@ -62,7 +62,7 @@ const NLM_F_DUMP_INTR: u16 = 0x10;
 /// Measured on an isolated Linux network namespace holding 100,000
 /// VXLAN FDB rows, 1,000 nexthop groups, and 100 member nexthops, a
 /// release-build reference check completes in 473–1,290 ms across 5
-/// runs (mean 819 ms; 473 ms unloaded), leaving ~4–10x headroom
+/// runs (mean 819 ms; 473 ms fastest run), leaving ~4–10x headroom
 /// under this 5 s bound.
 const CENSUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Size of the fixed `nlmsghdr` prefix on every netlink message.

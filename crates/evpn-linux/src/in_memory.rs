@@ -145,6 +145,8 @@ struct State {
     fdb_nexthop_references_calls: u64,
     /// Pending `fdb_nexthop_references` failures, consumed FIFO.
     fdb_nexthop_references_failures: VecDeque<DataplaneError>,
+    /// Time each `fdb_nexthop_references` call waits before it answers.
+    fdb_nexthop_references_delay: Option<std::time::Duration>,
     /// Nexthop IDs whose next `del_nexthop` fails with a scripted error.
     /// Each entry is consumed by one call for that ID.
     del_nexthop_failures: Vec<(u32, ErrorTemplate)>,
@@ -288,6 +290,7 @@ impl InMemoryDataplane {
                 l3_adoption_dump_calls: 0,
                 fdb_nexthop_references_calls: 0,
                 fdb_nexthop_references_failures: VecDeque::new(),
+                fdb_nexthop_references_delay: None,
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
                 l3_op_log: Vec::new(),
@@ -1805,6 +1808,14 @@ impl NexthopOps for InMemoryDataplane {
     }
 
     async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, DataplaneError> {
+        let delay = self
+            .state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.state.lock().expect("poisoned");
         state.fdb_nexthop_references_calls += 1;
         if let Some(e) = state.fdb_nexthop_references_failures.pop_front() {
@@ -2215,6 +2226,15 @@ impl InMemoryHandle {
             .expect("poisoned")
             .fdb_nexthop_references_failures
             .push_back(error);
+    }
+
+    /// Make every `fdb_nexthop_references` census wait `delay` before it
+    /// answers, as a kernel dump that runs into its time limit does.
+    pub fn delay_fdb_nexthop_references(&self, delay: std::time::Duration) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .fdb_nexthop_references_delay = Some(delay);
     }
 
     /// Count of `fdb_nexthop_references` census calls issued so far.
