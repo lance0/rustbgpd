@@ -13,7 +13,7 @@ use rustbgpd_transport::{PeerCommand, PeerCommandError};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::oneshot;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::policy_admin::apply_config_event;
 
@@ -2168,6 +2168,7 @@ impl PeerManager {
             policies_changed,
             restart_policy_changed,
             admin_enable,
+            unlocks_ipv6,
         ) = {
             let managed = self
                 .peers
@@ -2199,8 +2200,15 @@ impl PeerManager {
                 hot_update_changes_policies(managed, &config),
                 managed.max_prefix_restart_seconds != config.max_prefix_restart_seconds,
                 admin_enable,
+                tc.local_ipv6_nexthop.is_none() && config.local_ipv6_nexthop.is_some(),
             )
         };
+
+        // Before the first effect, so no half-applied neighbor waits.
+        let previous_unlock = window.ipv6_unlocked.take_if(|_| unlocks_ipv6);
+        if let Some(previous) = previous_unlock {
+            self.pace_ipv6_unlock(previous, window).await;
+        }
 
         // Policy first: the live-policy seam compensates its own failures.
         // A later knob or refresh failure can leave session effects applied
@@ -2248,9 +2256,12 @@ impl PeerManager {
                     config.remove_private_as,
                     // A refusal leaves the whole update without effect only
                     // when this is its first step. Once the session took the
-                    // policy step, its limits follow whatever it holds.
+                    // policy step, its limits follow whatever it holds. Nor
+                    // may routes that became held during a pacing wait fail
+                    // an edit the neighbors before this one already took.
                     !policies_changed
                         && !after_policy_step
+                        && previous_unlock.is_none()
                         && install == rustbgpd_transport::ImportPolicyInstall::Change,
                     PEER_POLICY_UPDATE_TIMEOUT,
                 )
@@ -2271,6 +2282,10 @@ impl PeerManager {
                 })?;
         }
 
+        if ipv6_unlock_only {
+            window.ipv6_unlocked = Some(self.rib_peer_of(&peer));
+        }
+
         // Force re-emission after an export-affecting knob swap. This is the
         // same reason the gshut toggle and live-policy apply refresh: routes
         // the exact-export preflight suppressed under the OLD knobs (e.g.
@@ -2285,46 +2300,10 @@ impl PeerManager {
         // only that member's wire update rather than failing the edit.
         //
         // When the session already queued the IPv6 family unlock's
-        // full-table resync and no other export knob changed, the RIB only
-        // confirms the unlock, which needs no replay. That check runs BEFORE
-        // bookkeeping: a failure returns Err with live knobs changed but
-        // stored transport config still old. Applying the stored prior
-        // through normal change detection cannot prove restoration; owned
-        // callers must fence this uncertainty.
-        if export_knobs_changed && ipv6_unlock_only && !remove_private_as_changed {
-            match self
-                .refresh_peer_outbound_in_rib(
-                    &peer,
-                    OperatorReadAdmission::Fenced {
-                        reason: "session knobs changed but manager metadata awaits unlock confirmation",
-                    },
-                    true,
-                    // Every production caller is settlement-owned, and a
-                    // miss here fences: wait for the RIB.
-                    None,
-                )
-                .await
-            {
-                Err(error) => {
-                    return Err(PeerLifecycleError::Internal(format!(
-                        "failed to confirm the IPv6 unlock after hot-applying export knobs to {peer}: {error}"
-                    )));
-                }
-                // "not registered for outbound updates" is expected for a
-                // peer not yet Established — the next PeerUp emits from the
-                // updated config.
-                Ok(Err(RibCommandError::NotFound(error))) => debug!(
-                    %peer, %error,
-                    "RIB declined IPv6 unlock confirmation (peer likely not yet Established)"
-                ),
-                Ok(Err(error)) => {
-                    return Err(PeerLifecycleError::Internal(format!(
-                        "RIB did not confirm IPv6 unlock for {peer}: {error}"
-                    )));
-                }
-                Ok(Ok(())) => {}
-            }
-        } else if export_knobs_changed {
+        // full-table resync and no other export knob changed, the unlock
+        // itself drives the IPv6 emission once admitted to the RIB, so no
+        // separate outbound refresh is queued.
+        if export_knobs_changed && (!ipv6_unlock_only || remove_private_as_changed) {
             let rib_peer = self.rib_peer_of(&peer);
             self.request_outbound_refresh(vec![rib_peer]);
         }
@@ -3937,6 +3916,8 @@ impl PeerManager {
         }
     }
 
+    /// [`Self::soft_reset_in_reporting_delivery`] without the delivery detail.
+    #[cfg(test)]
     pub(super) async fn soft_reset_in(
         &self,
         peer: PeerKey,
@@ -3947,32 +3928,21 @@ impl PeerManager {
             .map_err(|failure| failure.error)
     }
 
-    /// With `bound`, refresh admission and acknowledgement share one absolute
+    /// Refresh admission and acknowledgement share one `RIB_REPLY_TIMEOUT`
     /// deadline. Finish an already-admitted read before returning, even if
-    /// that deadline expires meanwhile. Without it, both halves wait for the
-    /// RIB: the caller's settlement owner bounds the operation, and a timer
-    /// here could only turn a slow but live RIB into a fence. Either way both
-    /// halves run under `await_with_readiness`, so readiness is served while
-    /// the mailbox is full or the reply is pending. Keep transport failures
-    /// separate from the RIB's result: callers retain their existing
-    /// partial-effect semantics.
+    /// that deadline expires meanwhile. Both halves run under
+    /// `await_with_readiness`, so readiness is served while the mailbox is
+    /// full or the reply is pending. Keep transport failures separate from
+    /// the RIB's result: callers retain their existing partial-effect
+    /// semantics.
     async fn refresh_peer_outbound_in_rib(
         &mut self,
         peer: &PeerKey,
-        admission: OperatorReadAdmission,
-        confirm_unlock: bool,
-        bound: Option<std::time::Duration>,
     ) -> Result<Result<(), RibCommandError>, String> {
-        let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
+        let bound = super::RIB_REPLY_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + bound;
         let rib_peer = self.rib_peer_of(peer);
-        let session_id = self.peers.get(peer).map_or(0, ManagedPeer::session_id);
-        // Only reachable with a bound.
-        let timed_out = || {
-            format!(
-                "outbound refresh for peer {peer} timed out after {:?}",
-                bound.unwrap_or_default()
-            )
-        };
+        let timed_out = || format!("outbound refresh for peer {peer} timed out after {bound:?}");
         let rib_tx = self.rib_tx.clone();
         let round_trip = async {
             let permit = rib_tx.reserve().await.map_err(|_| {
@@ -3980,37 +3950,80 @@ impl PeerManager {
             })?;
             // Never admit after the absolute deadline when capacity returns
             // during read servicing.
-            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(timed_out());
             }
             let (reply, response) = oneshot::channel();
-            permit.send(if confirm_unlock {
-                RibUpdate::ConfirmPeerOutbound {
-                    peer: rib_peer,
-                    session_id,
-                    reply,
-                }
-            } else {
-                RibUpdate::RefreshPeerOutbound {
-                    peer: rib_peer,
-                    reply,
-                }
+            permit.send(RibUpdate::RefreshPeerOutbound {
+                peer: rib_peer,
+                reply,
             });
             response
                 .await
                 .map_err(|_| format!("RIB dropped reply for outbound refresh of peer {peer}"))
         };
         let bounded = async {
-            let Some(deadline) = deadline else {
-                return round_trip.await;
-            };
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => Err(timed_out()),
                 result = round_trip => result,
             }
         };
-        self.await_with_readiness(bounded, admission).await
+        self.await_with_readiness(bounded, OperatorReadAdmission::Served)
+            .await
+    }
+
+    /// Wait until the RIB has handled the IPv6 unlock of `peer`, the last
+    /// neighbor this edit gave a first IPv6 next hop. Only then does the next
+    /// neighbor queue its own, so other sessions' messages get in between, as
+    /// with the outbound refresher. The RIB may send part of a large table
+    /// after its unlock; that part is not awaited. The query only marks the
+    /// place in the RIB's queue; its answer is not used. This is pacing alone:
+    /// a closed RIB, a neighbor without a session and the limit all mean "go
+    /// on". It is best effort while the RIB's queue is full: an unlock that
+    /// waits behind peer input its session holds can be passed by the query.
+    ///
+    /// The whole edit shares one [`super::RIB_BATCH_REPLY_TIMEOUT`] of wall
+    /// time from its first wait, reads served meanwhile included; past it, the
+    /// remaining tables queue at once.
+    async fn pace_ipv6_unlock(
+        &mut self,
+        peer: PeerId,
+        window: &mut super::policy::CleanStateQueryWindow,
+    ) {
+        let now = tokio::time::Instant::now();
+        let ends = *window
+            .unlock_pacing_ends
+            .get_or_insert(now + super::RIB_BATCH_REPLY_TIMEOUT);
+        if now >= ends {
+            return;
+        }
+        let rib_tx = self.rib_tx.clone();
+        let turn = async move {
+            let (reply, done) = oneshot::channel();
+            let query = RibUpdate::QueryInstalledExportChain { peer, reply };
+            if rib_tx.send(query).await.is_ok() {
+                let _ = done.await;
+            }
+        };
+        // The limit is polled first, so nothing is sent after a read that
+        // outlasted it.
+        let bounded = async {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(ends) => false,
+                () = turn => true,
+            }
+        };
+        if !self
+            .await_with_readiness(bounded, OperatorReadAdmission::Served)
+            .await
+        {
+            warn!(
+                "the RIB is slow: the edit's remaining neighbors no longer wait for each other's \
+                 IPv6 table"
+            );
+        }
     }
 
     /// Queue a forced outbound refresh for `peers` on the outbound refresher,
@@ -4036,12 +4049,7 @@ impl PeerManager {
         }
 
         match self
-            .refresh_peer_outbound_in_rib(
-                &peer,
-                OperatorReadAdmission::Served,
-                false,
-                Some(super::RIB_REPLY_TIMEOUT),
-            )
+            .refresh_peer_outbound_in_rib(&peer)
             .await
             .map_err(OutboundRefreshError::Internal)?
         {
@@ -4116,12 +4124,13 @@ impl PeerManager {
         }
     }
 
-    /// [`Self::soft_reset_in`], additionally reporting whether the peer's
-    /// `AdjRibIn` may already have started moving when the refresh failed.
+    /// Request a Route Refresh of `families`, or of every negotiated family if
+    /// empty. A failure reports whether the peer's `AdjRibIn` may already have
+    /// started moving.
     ///
     /// Families are requested sequentially, so a failure is not proof that
-    /// nothing was asked for; callers that must know the difference (policy
-    /// rollback, `SoftResetIn` status) use this instead of the plain error.
+    /// nothing was asked for. Policy rollback and the `SoftResetIn` status need
+    /// to know the difference.
     pub(super) async fn soft_reset_in_reporting_delivery(
         &self,
         peer: PeerKey,

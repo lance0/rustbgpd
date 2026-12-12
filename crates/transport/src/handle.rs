@@ -4193,8 +4193,8 @@ impl PeerHandle {
     /// [`Self::update_import_policy_timeout`]'s bounded shape for the
     /// same reason: the peer-manager actor calls this and must not park
     /// behind a wedged session task.
-    /// `Ok(true)` means an IPv6 unlock was queued and no other family needs
-    /// a forced refresh; the caller must still await the RIB's ordered reply.
+    /// `Ok(true)` means an IPv6 unlock was queued, which sends that family's
+    /// table once the RIB takes it, and no other family needs a forced refresh.
     ///
     /// # Errors
     ///

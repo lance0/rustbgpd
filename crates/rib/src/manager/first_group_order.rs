@@ -62,8 +62,7 @@ fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
         | RibUpdate::ReleasePeer { peer }
         | RibUpdate::RebindPeer { peer, .. }
         | RibUpdate::RefreshPeerOutbound { peer, .. }
-        | RibUpdate::ReplayPeerOutbound { peer, .. }
-        | RibUpdate::ConfirmPeerOutbound { peer, .. } => Some(*peer),
+        | RibUpdate::ReplayPeerOutbound { peer, .. } => Some(*peer),
         _ => next.session_peer(),
     }
 }
@@ -99,7 +98,20 @@ impl RibManager {
 
     pub(super) fn primary_intake_for(&self, input: &Input<'_>) -> Intake {
         let next = input.op;
-        let intake = self.intake_for(input);
+        let mut intake = self.intake_for(input);
+        // The peer manager asks here to learn that the RIB has handled an
+        // earlier family unlock of the same peer, so this read replays after
+        // it. The API asks on the general lane and waits for neither.
+        if matches!(intake, Intake::Apply)
+            && let RibUpdate::QueryInstalledExportChain { peer, .. } = next
+            && self.holds_earlier_input_of(*peer)
+        {
+            intake = if self.first_group_intent_has_room() {
+                Intake::Retain
+            } else {
+                Intake::Hold
+            };
+        }
         if !self.session_end_retained() || self.first_group_replay_due() {
             return intake;
         }
@@ -112,6 +124,15 @@ impl RibManager {
             Intake::Hold => true,
         };
         if passes { intake } else { Intake::Hold }
+    }
+
+    /// The pending writer or a retained intent came from `peer`'s session.
+    fn holds_earlier_input_of(&self, peer: PeerId) -> bool {
+        self.first_group_pending_writer()
+            .map(operation)
+            .into_iter()
+            .chain(&self.first_group_deferred_intents)
+            .any(|earlier| earlier.session_peer() == Some(peer))
     }
 
     fn first_group_intent_has_room(&self) -> bool {
@@ -260,13 +281,7 @@ impl RibManager {
         // Even a route receipt/EoR from this session follows its older
         // family activation or slow-state change. Other routes can enter the
         // normal old-policy distribution pass before commit.
-        if let Some(peer) = peer
-            && (writer.and_then(RibUpdate::session_peer) == Some(peer)
-                || self
-                    .first_group_deferred_intents
-                    .iter()
-                    .any(|intent| intent.session_peer() == Some(peer)))
-        {
+        if peer.is_some_and(|peer| self.holds_earlier_input_of(peer)) {
             return behind_writer;
         }
         if matches!(

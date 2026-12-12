@@ -86,6 +86,7 @@ pub mod group_state;
 pub mod in_memory;
 pub mod l3_adoption;
 pub mod l3_diff;
+pub mod local_hosts;
 pub mod nh_id_alloc;
 pub mod reconcile;
 pub mod snapshot;
@@ -121,7 +122,7 @@ pub use ac_gate::{AcGateManagedPort, AcGatePortPlan, AcGateResolution, resolve_a
 pub use backoff::{BACKOFF_CAP, BACKOFF_FACTOR, BACKOFF_INITIAL, FdbRetrySchedule, RetrySchedule};
 pub use bum_filter::{BumPortFlagPlan, BumPortFlags, compute_flag_plan, diff_flag_plans};
 pub use dataplane::{
-    Dataplane, DataplaneOp, KernelEvent, L3VxlanFdbLookup, ReapOutcome, RoutePresence,
+    Dataplane, DataplaneOp, KernelEvent, L3VxlanFdbLookup, ReapOutcome, RoutePresence, SelfTarget,
 };
 pub use diff::{Plan, compute_diff};
 pub use enforcement::build_bum_enforcement_status;
@@ -129,8 +130,9 @@ pub use error::{DataplaneError, FailureClass, ProbeError};
 pub use in_memory::{InMemoryDataplane, InMemoryHandle};
 pub use l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    PriorTableRoute,
+    L3RowKey, PriorTableRoute,
 };
+pub use local_hosts::{LocalHostChanges, LocalHostQuery, LocalHostReader, LocalHosts};
 pub use reconcile::{ReconcileActor, ReconcileActorConfig};
 pub use snapshot::{
     InstanceProbe, InstanceProbes, KernelBridgePortInfo, KernelFdbEntry, KernelFdbFlags,

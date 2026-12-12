@@ -3099,8 +3099,7 @@ counter: `warning_updates` shows them only to power-of-two resolution, and
 `rbgp rib received <peer> --rejected` lists retained next-hop rejections.
 
 Ignored ROUTE-REFRESH messages use the same schedule, with an independent
-per-connection count for each "ignoring …" class: a peer without the Route
-Refresh capability, an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
+per-connection count for each "ignoring …" class: an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
 from a peer without Enhanced Route Refresh, BoRR before End-of-RIB from a
 Graceful Restart peer, an unknown or unsupported subtype (one shared class),
 and ORF entries for a family where ORF was not negotiated. Each class logs at
@@ -3588,7 +3587,7 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_fib_consecutive_planning_failures` | Consecutive pre-kernel planning failures, capped at 3. A complete plan for the active tables clears the gauge, even if a later kernel operation fails. No configured tables and no owned routes also clears it. Cancellation, a failed receipt write or a rejected table edit cannot clear the streak |
 | `bgp_kernel_route_notify_dropped_total{actor,reason="channel_full"}` | Kernel route-event wake feed dropped an event before the FIB or BLACKHOLE reconciler could consume it; periodic reconcile remains the repair backstop |
 | `bgp_kernel_route_notify_subscription_failures_total{actor,group}` | The FIB or BLACKHOLE reconciler failed to subscribe to an IPv4/IPv6 route multicast group and is running with periodic-only kernel-drift repair |
-| `bgp_netlink_subscription_overruns_total{actor}` | The kernel reported a receive-buffer overrun to the `link_carrier`, `general_fib`, `blackhole_discard`, or `fast_external_failover` NETLINK_ROUTE actor. Each increment is one overrun notification—not a count of lost events—and proves only that one or more multicast events may have been lost |
+| `bgp_netlink_subscription_overruns_total{actor}` | The kernel reported a receive-buffer overrun to the `link_carrier`, `general_fib`, `blackhole_discard`, `fast_external_failover`, or `evpn` NETLINK_ROUTE actor. Each increment is one overrun notification—not a count of lost events—and proves only that one or more multicast events may have been lost. The `evpn` socket carries neighbor, link and route events, so its count alone does not show that a MAC event was lost |
 | `bgp_session_notification_outstanding` | Current lossless session notifications from sender entry through successful PeerManager dequeue. This includes synchronous in-flight reservations plus queued notifications; handling occurs after the value is decremented. |
 | `bgp_session_notification_outstanding_high_watermark` | Monotonic daemon-lifetime high-water mark of that outstanding population. It resets only when the daemon restarts and is not an exact per-flap or per-round peak. |
 

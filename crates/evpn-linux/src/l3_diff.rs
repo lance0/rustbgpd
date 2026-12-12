@@ -208,7 +208,7 @@ impl L3RouteTargetSet {
         }
     }
 
-    fn next_hops(&self) -> &[IpAddr] {
+    pub(crate) fn next_hops(&self) -> &[IpAddr] {
         match self {
             Self::Single { next_hop } => std::slice::from_ref(next_hop),
             Self::AllActive { next_hops } => next_hops,
