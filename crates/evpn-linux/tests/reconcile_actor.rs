@@ -1905,6 +1905,29 @@ async fn cold_route_observation_failure_retries() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unread_vrf_readiness_still_names_the_configured_vrf() {
+    let mut h = spawn_l3_harness();
+    h.handle.set_ip_vrf_probe_unknown(true);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = h.next_report().await;
+    assert!(report.ip_vrf_status.is_empty(), "verdict was not read");
+    assert!(
+        report.ip_vrf_routes.is_some(),
+        "the route dump still succeeded"
+    );
+    assert!(
+        report
+            .ip_vrf_definitions
+            .iter()
+            .any(|vrf| vrf.name == "vrf101"),
+        "the configured definition is still reported"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn persistent_probe_failure_backs_off_without_programming() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     for _ in 0..32 {
