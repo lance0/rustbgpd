@@ -667,7 +667,7 @@ mod tests {
         for ports in [[PORT, OTHER_PORT], [OTHER_PORT, PORT]] {
             let mut two_vlans = cache();
             let bridge = two_vlans.bridges.get_mut("br100").unwrap();
-            let mut vlan_2 = bridge.port_vlan_inventory[0].vlans[0].clone();
+            let mut vlan_2 = bridge.port_vlan_inventory[0].vlans[0];
             vlan_2.vid = 2;
             bridge.port_vlan_inventory[0].vlans.push(vlan_2);
             let kernel = FakeKernel::new(vec![
@@ -846,12 +846,9 @@ mod tests {
         for (lookup_ms, longest) in [(10, 61), (20, 83)] {
             let mut every_vlan = cache();
             let bridge = every_vlan.bridges.get_mut("br100").unwrap();
-            let vlan = bridge.port_vlan_inventory[0].vlans[0].clone();
+            let vlan = bridge.port_vlan_inventory[0].vlans[0];
             bridge.port_vlan_inventory[0].vlans = (1..=4094)
-                .map(|vid| KernelBridgeVlanInfo {
-                    vid,
-                    ..vlan.clone()
-                })
+                .map(|vid| KernelBridgeVlanInfo { vid, ..vlan })
                 .collect();
             let mut kernel = FakeKernel::new(Vec::new());
             kernel.lookup_time = Duration::from_millis(lookup_ms);
