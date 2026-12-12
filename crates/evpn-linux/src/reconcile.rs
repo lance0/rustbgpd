@@ -1585,6 +1585,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         ));
         let wrapped = missing.iter().take_while(|(key, _)| Some(**key) <= after);
         let mut open = false;
+        let mut reread = false;
         for (asked, (key, rows)) in next.chain(wrapped).enumerate() {
             let (vrf_id, prefix) = *key;
             // The originator withdraws every route of a VRF that is not
@@ -1608,7 +1609,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .await;
                 let missed = state.missed_reads.remove(key).unwrap_or(0) + 1;
                 match presence {
-                    RoutePresence::Present => {}
+                    RoutePresence::Present => reread = true,
                     RoutePresence::Unproven if missed < MAX_MISSED_READS => {
                         state.missed_reads.insert(*key, missed);
                         open = true;
@@ -1620,14 +1621,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         state.last_ip_vrf_routes.clone_from(routes);
 
-        // Read again soon while a route is open. Back off only if the
-        // lookups used up their time.
-        if !open || started.elapsed() < ROUTE_LOOKUP_BUDGET {
+        // Read again soon while a route is open, and back off only if the
+        // lookups used up their time. A route that the lookup found keeps
+        // its old gateway until a read shows it, so it needs another read
+        // too. That one always backs off: such a route is never withdrawn,
+        // and nothing else would end the reads.
+        let settled = !open && !reread;
+        if settled || (open && started.elapsed() < ROUTE_LOOKUP_BUDGET) {
             state
                 .inventory_retry
                 .record_success(InventoryRead::SkippedRoutes);
         }
-        if open {
+        if !settled {
             let now = state.now_ms();
             state
                 .inventory_retry

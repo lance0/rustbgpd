@@ -18,13 +18,17 @@ fn prefixes(count: u32) -> Vec<EvpnIpPrefixValue> {
 }
 
 fn kernel_has(h: &Harness, prefixes: &[EvpnIpPrefixValue]) {
+    kernel_has_via(h, prefixes, None);
+}
+
+fn kernel_has_via(h: &Harness, prefixes: &[EvpnIpPrefixValue], via: Option<IpAddr>) {
     let rows = prefixes
         .iter()
         .map(|&prefix| LocalIpRouteObservation {
             vrf_id: l3_vrf_id(),
             prefix,
             source: RouteSource::Static,
-            via: None,
+            via,
         })
         .collect();
     h.handle.set_ip_vrf_routes(IpVrfRouteDump {
@@ -141,6 +145,46 @@ async fn extra_reads_stop_when_the_route_is_back() {
     let reads = h.handle.route_observation_reads();
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(h.handle.route_observation_reads(), reads);
+    h.shutdown().await;
+}
+
+/// The route got another gateway while a read skipped it. The old gateway
+/// must not stay until the next event or periodic read.
+#[tokio::test(start_paused = true)]
+async fn a_route_found_by_a_lookup_is_read_again_soon() {
+    let all = prefixes(1);
+    let mut h = harness_with(&all).await;
+    h.handle.set_route_lookup_answer(Present, Duration::ZERO);
+    kernel_has(&h, &[]);
+    assert_eq!(read(&mut h, 2).await, Some(1));
+    let via = Some("192.0.2.9".parse().unwrap());
+    kernel_has_via(&h, &all, via);
+    let report = tokio::time::timeout(Duration::from_secs(1), h.report_rx.recv())
+        .await
+        .expect("no further read")
+        .unwrap();
+    let routes = report.ip_vrf_routes.unwrap();
+    assert_eq!(routes.observations[&l3_vrf_id()][0].via, via);
+    h.shutdown().await;
+}
+
+/// Every read skips a route that every lookup finds. It stays, and the
+/// extra reads back off.
+#[tokio::test(start_paused = true)]
+async fn a_route_that_no_read_shows_does_not_loop() {
+    let mut h = harness_with(&prefixes(1)).await;
+    h.handle.set_route_lookup_answer(Present, Duration::ZERO);
+    kernel_has(&h, &[]);
+    assert_eq!(read(&mut h, 2).await, Some(1));
+    let reads = h.handle.route_observation_reads();
+    let _ = tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            assert_eq!(reported(&h.report_rx.recv().await.unwrap()), Some(1));
+        }
+    })
+    .await;
+    let reads = h.handle.route_observation_reads() - reads;
+    assert!((10..40).contains(&reads), "{reads} reads in one minute");
     h.shutdown().await;
 }
 
