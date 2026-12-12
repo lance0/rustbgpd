@@ -534,3 +534,82 @@ async fn refresh_request_after_the_writer_died_reports_the_closed_writer() {
             .is_err()
     );
 }
+
+/// Enhanced Route Refresh is valid without a separate legacy Route Refresh
+/// capability; the peer's ERR capability is what authorizes BoRR/EoRR.
+#[tokio::test(start_paused = true)]
+async fn enhanced_only_peer_borr_and_eorr_reach_the_rib() {
+    let (mut session, _server, mut rib_rx, _bmp_rx) = refresh_session(true, false).await;
+    let mut negotiated = (*session.negotiated.clone().expect("negotiated")).clone();
+    negotiated.peer_route_refresh = false;
+    session.negotiated = Some(Arc::new(negotiated));
+    for (subtype, want_begin) in [
+        (RouteRefreshSubtype::BoRR, true),
+        (RouteRefreshSubtype::EoRR, false),
+    ] {
+        session.read_buf.buf.extend_from_slice(
+            &rustbgpd_wire::encode_message(&Message::RouteRefresh(
+                RouteRefreshMessage::new_with_subtype(Afi::Ipv4, Safi::Unicast, subtype),
+            ))
+            .unwrap(),
+        );
+        session.process_read_buffer().await;
+        let update = rib_rx.try_recv().expect("enhanced refresh reaches the RIB");
+        match (want_begin, update) {
+            (true, RibUpdate::BeginRouteRefresh { afi, safi, .. })
+            | (false, RibUpdate::EndRouteRefresh { afi, safi, .. }) => {
+                assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
+            }
+            (_, _) => panic!("unexpected RIB update"),
+        }
+    }
+}
+
+/// Our capability 2 authorizes a plain refresh even when the peer advertises
+/// neither basic nor enhanced Route Refresh.
+#[tokio::test]
+async fn plain_refresh_without_any_peer_refresh_capability_is_answered() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    enter_test_fsm_established(&mut session);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_route_refresh = false;
+    negotiated.peer_enhanced_route_refresh = false;
+    session.negotiated = Some(Arc::new(negotiated));
+    for _ in 0..3 {
+        session.read_buf.buf.extend_from_slice(
+            &rustbgpd_wire::encode_message(&Message::RouteRefresh(RouteRefreshMessage::new(
+                Afi::Ipv4,
+                Safi::Unicast,
+            )))
+            .unwrap(),
+        );
+    }
+    session.process_read_buffer().await;
+    let mut requests = 0;
+    while let Ok(update) = rib_rx.try_recv() {
+        if matches!(update, RibUpdate::RouteRefreshRequest { .. }) {
+            requests += 1;
+        }
+    }
+    assert_eq!(requests, 1, "the refresh is coalesced, not dropped");
+}
+
+/// An unknown refresh subtype still re-arms the hold timer when the peer
+/// advertises Enhanced Route Refresh but not basic Route Refresh.
+#[tokio::test(start_paused = true)]
+async fn enhanced_only_unknown_subtype_restarts_the_hold_timer() {
+    let (mut session, _server, _rib_rx, _bmp_rx) = refresh_session(true, false).await;
+    let mut negotiated = (*session.negotiated.clone().expect("negotiated")).clone();
+    negotiated.peer_route_refresh = false;
+    session.negotiated = Some(Arc::new(negotiated));
+    let before = session.timers.hold.as_ref().unwrap().deadline();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    session.read_buf.buf.extend_from_slice(&raw_refresh(4, 3));
+    session.process_read_buffer().await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    let after = session.timers.hold.as_ref().unwrap().deadline();
+    assert!(
+        after > before,
+        "unknown subtype must restart the hold timer"
+    );
+}

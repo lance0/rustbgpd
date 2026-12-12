@@ -791,7 +791,8 @@ mod tests {
         let neighbor = L3RowKey::Neighbor((42, Ipv4Addr::new(10, 0, 0, 2).into()));
         let router_mac = L3RowKey::Fdb((42, MacAddress::new([2, 0, 0, 0, 0, 1])));
         for row in [neighbor, router_mac] {
-            let mut request = super::super::scripted_socket::request(|_| vec![]);
+            let mut request =
+                FdbRequest::from_handle(super::super::scripted_socket::handle(|_| vec![]));
             let started = Instant::now();
             let mut live = L3AdoptionDump::default();
             lookup_l3_row(&mut request, &mut [None; 2], vrf_id(1), row, &mut live)

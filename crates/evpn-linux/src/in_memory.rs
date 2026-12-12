@@ -182,7 +182,9 @@ struct State {
     /// Answer of every `lookup_l3_row` instead of the simulated kernel's.
     /// `Err` holds an errno.
     l3_row_lookup_answer: Option<Result<bool, i32>>,
-    l3_row_lookup_hanging: Option<L3RowKey>,
+    l3_row_lookup_hanging: Vec<L3RowKey>,
+    /// Time each snapshot dump waits before it answers.
+    snapshot_delay: std::time::Duration,
     l3_route_cover: Option<L3RouteCover>,
     l3_row_lookups: Vec<L3RowKey>,
     l3_fdb_lookup_failing_mac: Option<MacAddress>,
@@ -381,7 +383,8 @@ impl InMemoryDataplane {
                 l3_fdb_lookup_calls: 0,
                 l3_fdb_lookup_failures: 0,
                 l3_row_lookup_answer: None,
-                l3_row_lookup_hanging: None,
+                l3_row_lookup_hanging: Vec::new(),
+                snapshot_delay: std::time::Duration::ZERO,
                 l3_route_cover: None,
                 l3_row_lookups: Vec::new(),
                 l3_fdb_lookup_failing_mac: None,
@@ -506,7 +509,11 @@ impl Dataplane for InMemoryDataplane {
             edit(&mut snap);
         }
         let gate = state.snapshot_gate.take();
+        let delay = state.snapshot_delay;
         async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             if let Some((started, resume)) = gate {
                 let _ = started.send(());
                 let _ = resume.await;
@@ -667,13 +674,40 @@ impl Dataplane for InMemoryDataplane {
         }
     }
 
+    fn add_missing_ip_route(
+        &mut self,
+        op: &DataplaneOp,
+    ) -> impl Future<Output = Result<bool, DataplaneError>> + Send {
+        let exists = match op {
+            DataplaneOp::AddRemoteIpRoute {
+                table_id, prefix, ..
+            }
+            | DataplaneOp::AddRemoteIpRouteEcmp {
+                table_id, prefix, ..
+            } => self
+                .state
+                .lock()
+                .expect("poisoned")
+                .l3_routes
+                .contains_key(&(*table_id, *prefix)),
+            _ => false,
+        };
+        std::future::ready(if exists {
+            Ok(false)
+        } else {
+            self.apply_inner(op).map(|()| true)
+        })
+    }
+
     fn lookup_l3_row(
         &mut self,
         vrf_id: IpVrfId,
         row: L3RowKey,
         live: &mut L3AdoptionDump,
     ) -> impl Future<Output = Result<bool, DataplaneError>> + Send {
-        let hangs = self.state.lock().expect("poisoned").l3_row_lookup_hanging == Some(row);
+        let state = self.state.lock().expect("poisoned");
+        let hangs = state.l3_row_lookup_hanging.contains(&row);
+        drop(state);
         let result = if hangs {
             Err(DataplaneError::Other(
                 "injected late L3 row lookup".to_owned(),
@@ -2579,6 +2613,11 @@ impl InMemoryHandle {
             });
     }
 
+    /// Forget the injected failures that no write has met yet.
+    pub fn clear_injected_failures(&self) {
+        self.state.lock().expect("poisoned").failures.clear();
+    }
+
     /// Push a kernel event to wake the actor's select! loop.
     pub async fn push_event(&self, event: KernelEvent) {
         // Sending to a closed channel just means the actor already
@@ -3231,6 +3270,18 @@ impl InMemoryHandle {
         state.l3_neighbors.clear();
     }
 
+    /// Drop one L3 route.
+    pub fn force_remove_l3_route(&self, table_id: u32, prefix: EvpnIpPrefixValue) {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_routes.remove(&(table_id, prefix));
+    }
+
+    /// Drop one L3 neighbor.
+    pub fn force_remove_l3_neighbor(&self, l3vxlan_ifindex: u32, next_hop: IpAddr) {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_neighbors.remove(&(l3vxlan_ifindex, next_hop));
+    }
+
     /// Give the VRF an `unreachable default` route: no lookup proves that
     /// another route is gone.
     pub fn set_l3_unreachable_default(&self) {
@@ -3244,9 +3295,16 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_route_cover = Some(L3RouteCover::Foreign);
     }
 
-    /// Let every `lookup_l3_row` for `row` fail after one second.
-    pub fn set_l3_row_lookup_hanging(&self, row: Option<L3RowKey>) {
-        self.state.lock().expect("poisoned").l3_row_lookup_hanging = row;
+    /// Let every `lookup_l3_row` for one of `rows` fail after one second.
+    pub fn set_l3_row_lookup_hanging(&self, rows: impl IntoIterator<Item = L3RowKey>) {
+        let rows = rows.into_iter().collect();
+        self.state.lock().expect("poisoned").l3_row_lookup_hanging = rows;
+    }
+
+    /// Make every snapshot dump take `delay`, as in a pass that waits for an
+    /// FDB check without an answer.
+    pub fn set_snapshot_delay(&self, delay: std::time::Duration) {
+        self.state.lock().expect("poisoned").snapshot_delay = delay;
     }
 
     /// Every `lookup_l3_row` so far.

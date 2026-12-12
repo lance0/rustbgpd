@@ -52,6 +52,8 @@ const NOT_MIRRORED: &[&str] = &[
     "ra_discovery",
     "reload",
     "runtime_probe",
+    // Test-only; its users, the link monitors, are not mirrored either.
+    "scripted_socket",
     "sd_notify",
 ];
 

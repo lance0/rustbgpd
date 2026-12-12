@@ -4116,6 +4116,15 @@ impl PeerManager {
                 PeerCommandError::ReplayUnavailable(message) => {
                     OutboundRefreshError::ReplayUnavailable(message)
                 }
+                // This deadline starts before the session's, so it usually wins
+                // and cannot tell whether BMP already cleared a view.
+                error @ PeerCommandError::TimedOut { .. } => {
+                    OutboundRefreshError::Internal(format!(
+                        "failed to schedule outbound replay for peer {peer}: {error}; the \
+                         collector's view of this neighbor may be empty until a replay \
+                         succeeds or a new session starts; repeat the replay"
+                    ))
+                }
                 error => OutboundRefreshError::Internal(format!(
                     "failed to schedule outbound replay for peer {peer}: {error}"
                 )),

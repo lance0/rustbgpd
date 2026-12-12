@@ -159,6 +159,10 @@ async fn explicit_replay_mixed_only_or_expired_request_has_no_reset_or_terminal(
         assert!(!replay.is_valid());
         complete(&mut manager, &replay).await;
         assert!(receivers[0].try_recv().is_err());
+        assert!(
+            !replay.cancel_and_check_view_reset(),
+            "a refusal that resets nothing"
+        );
     }
 }
 
@@ -273,6 +277,10 @@ async fn explicit_replay_reset_failure_rejects_without_survivors_and_keeps_healt
         } else {
             assert!(!replay.is_valid());
         }
+        assert!(
+            replay.cancel_and_check_view_reset(),
+            "Peer Down was sent before the refusal"
+        );
     }
 }
 

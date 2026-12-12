@@ -27,7 +27,7 @@ use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, OFlag, open, openat, renameat};
 use nix::sys::stat::{Mode, fchmod};
 use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
-use rustbgpd_evpn_linux::AdminLinkState;
+use rustbgpd_evpn_linux::{AdminLinkState, AdminLinks};
 use serde::{Deserialize, Serialize};
 
 /// Receipt file name inside `runtime_state_dir`.
@@ -192,11 +192,24 @@ pub(crate) fn classify(entry: &OwnedLink, host: &HostIdentity, links: &[AdminLin
 /// its recorded ifindex or name, or every such link is admin-up (the
 /// operator raised it). Dropping such an entry raises nothing. An entry
 /// whose link still exists and is admin-down is kept.
+///
+/// A list can leave out a live link, and dropping the entry is final: see
+/// [`link_is_gone_or_up`].
 pub(crate) fn ambiguous_entry_is_stale(entry: &OwnedLink, links: &[AdminLinkState]) -> bool {
     links
         .iter()
         .filter(|l| l.ifindex == entry.link.ifindex || l.name == entry.link.name)
         .all(|l| l.admin_up)
+}
+
+/// Ask the kernel for the recorded link alone. Without its entry, a link
+/// that is still down would stay down for good.
+pub(crate) async fn link_is_gone_or_up(
+    entry: &OwnedLink,
+    links: &AdminLinks,
+) -> Result<bool, String> {
+    let link = links.get(entry.link.ifindex).await;
+    Ok(link.map_err(|e| e.to_string())?.is_none_or(|l| l.admin_up))
 }
 
 fn describe_mismatch(recorded: &LinkIdentity, current: &LinkIdentity) -> String {

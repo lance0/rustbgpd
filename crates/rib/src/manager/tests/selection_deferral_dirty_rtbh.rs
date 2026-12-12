@@ -4573,3 +4573,161 @@ held_rs_change_tests! {
     held_suppress_single_unstripped: "suppress", 0, 0, false, false;
     held_suppress_per_client_unstripped: "suppress", 0, 0, true, false;
 }
+
+/// A client joins in the hold, so the release owes it the whole table. The
+/// last page's changed rows grow its record past the budget. No later page
+/// can notice that, so this one must arrange the resync that sends the
+/// unchanged rows, ahead of the client's End-of-RIB.
+#[test]
+fn proof_refused_in_the_last_release_page_still_delivers_the_whole_table() {
+    // One page, and two pages whose second one holds the refused growth.
+    for (rows, changed, budget) in [(240_u32, 0..100_u32, 2_000), (2_000, 1_995..2_000, 40_000)] {
+        let mut manager = manager_with_dormant_waiter();
+        let source = peer_v4(SOURCE);
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        let send = |manager: &mut RibManager, range: std::ops::Range<u32>, local_pref| {
+            let routes = range
+                .map(|n| {
+                    let address = Ipv4Addr::from(0x1400_0000 + (n << 8));
+                    make_route_with_lp(Ipv4Prefix::new(address, 24), SOURCE, local_pref)
+                })
+                .collect();
+            manager.handle_update(super::lifecycle::test_session_routes_received(
+                source, 81, routes,
+            ));
+            drain_route_chunks(manager);
+        };
+        send(&mut manager, 0..rows, 100);
+        let mut waiter = connect(&mut manager, WAITER, 64, true, false);
+        manager.pending_group_admitted.set_test_peer_limit(budget);
+        let observer = peer_v4(OBSERVER);
+        let mut rx = connect(&mut manager, OBSERVER, 64, false, false);
+        assert!(manager.grouped_member_of(observer).is_some());
+        assert!(rx.try_recv().is_err(), "the hold owes the whole table");
+        send(&mut manager, changed, 130);
+        assert!(!manager.dirty_peers.contains(&observer));
+
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(WAITER),
+            session_id: 83,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        drain_unicast_release(&mut manager);
+        drain_resync_ticks(&mut manager);
+        let mut waiter_wire = std::collections::HashMap::new();
+        apply_wire(&mut waiter, &mut waiter_wire);
+        assert_eq!(waiter_wire.len(), rows as usize);
+        let mut wire = std::collections::HashMap::new();
+        let mut ended = false;
+        for update in apply_wire(&mut rx, &mut wire) {
+            assert!(!ended, "{rows} rows: nothing follows End-of-RIB");
+            ended |= update.end_of_rib.contains(&FAMILY);
+        }
+        assert!(ended, "{rows} rows: End-of-RIB is sent");
+        assert_eq!(wire.len(), rows as usize);
+        assert_eq!(
+            adj_out_gauge(&manager, observer, "ipv4_unicast"),
+            f64::from(rows)
+        );
+        assert!(!manager.dirty_peers.contains(&observer));
+        assert!(manager.group_recovery_fallback(observer).is_none());
+        // The waiter joined in the hold too.
+        assert_paced_fallbacks(
+            &manager.metrics,
+            &[("release_fanout", "missing_proof", 2.0)],
+        );
+    }
+}
+
+/// The VPN release sends its changed rows first, then replays the rows the
+/// client's record lacks, then End-of-RIB. When those changed rows cost the
+/// client its record, the replay cannot name the missing rows. It must refuse
+/// and leave the table and the marker to a full resync.
+#[test]
+fn vpn_proof_refused_by_the_release_still_delivers_the_table_before_end_of_rib() {
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: peer_v4(WAITER).into(),
+                families: vec![vpn],
+            }],
+        });
+    let join = |manager: &mut RibManager, address, waits: bool| {
+        let peer = peer_v4(address);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_gr_families: if waits { vec![vpn] } else { vec![] },
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        let (writer, output) = mpsc::channel(64);
+        let mut up = super::update_groups_recovery::peer_up(peer, writer, None);
+        if let RibUpdate::PeerUp {
+            session_id,
+            sendable_families,
+            is_ebgp,
+            ..
+        } = &mut up
+        {
+            *session_id = 1;
+            sendable_families.push(vpn);
+            *is_ebgp = true;
+        }
+        manager.handle_update(up);
+        output
+    };
+    let rows = |range: std::ops::Range<u8>, local_pref| -> Vec<_> {
+        range
+            .map(|n| make_vpn_rib_route(SOURCE, n, 100, local_pref))
+            .collect()
+    };
+    let _source = join(&mut manager, SOURCE, false);
+    manager.handle_vpn_routes_received(peer_v4(SOURCE), rows(0..40, 100), vec![]);
+    let _waiter = join(&mut manager, WAITER, true);
+    assert!(manager.selection_deferred(vpn));
+    let observer = peer_v4(OBSERVER);
+    let mut output = join(&mut manager, OBSERVER, false);
+    assert!(manager.vpn_grouped_member_of(observer).is_some());
+    manager.handle_vpn_routes_received(peer_v4(SOURCE), rows(0..20, 130), vec![]);
+
+    // The record is valid before the release and has no room to grow in it.
+    let used = manager.pending_group_admitted.bytes();
+    manager.pending_group_admitted.set_test_peer_limit(used);
+    assert!(manager.pending_group_admitted.contains_key(&observer));
+    assert!(!manager.dirty_peers.contains(&observer));
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: 1,
+        afi: vpn.0,
+        safi: vpn.1,
+    });
+    drain_unicast_release(&mut manager);
+    drain_resync_ticks(&mut manager);
+    let mut held = HashSet::new();
+    let mut ended = false;
+    while let Ok(update) = output.try_recv().map(delivered) {
+        assert_eq!(update.vpn_withdraw.len(), 0);
+        held.extend(
+            update
+                .vpn_announce
+                .iter()
+                .map(crate::route::VpnRibRoute::key),
+        );
+        if update.end_of_rib.contains(&vpn) {
+            assert!(!ended, "one End-of-RIB");
+            assert_eq!(held.len(), 40, "End-of-RIB follows the whole table");
+            ended = true;
+        }
+    }
+    assert!(ended);
+    assert!(!manager.dirty_peers.contains(&observer));
+}

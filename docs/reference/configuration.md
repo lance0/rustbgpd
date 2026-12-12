@@ -3258,15 +3258,22 @@ including entries accumulated across `DEFER` updates. Replacing an existing
 sequence does not consume another entry. If any `ADD` would exceed the cap,
 the entire Address-Prefix ORF group is rejected and its previously installed
 filter stays unchanged, including any removals or replacements earlier in
-that group. The session stays up; the rejected update follows the ordinary
-route-refresh path using the retained filter. A subsequent `REMOVE-ALL` or
+that group. The session stays up. A message whose every group is rejected
+sends nothing, so a family still waiting for its first ROUTE-REFRESH keeps
+waiting. A subsequent `REMOVE-ALL` or
 `REMOVE` can free capacity. Overflow emits a warning and increments
 `bgp_orf_capacity_rejections_total{peer,family}` (`ipv4_unicast` or
 `ipv6_unicast`). This capacity rule is separate from malformed-entry handling,
 which still resets the list under RFC 5291 §6.
 
 rustbgpd implements the receive side only: it does not send ORF entries to its
-own upstreams. The knob is static TOML state, inherited through peer groups, and
+own upstreams. Entry Action codes follow RFC 5291 §4 (`0x00` `ADD`, `0x40`
+`REMOVE`, `0x80` `REMOVE-ALL`; `0xC0` is unassigned and triggers an RFC 5291 §6
+reset). Released FRR versions up to 10.7.1 send only `ADD` (`0x00`/`0x20`) and
+a one-byte `0xC0` `REMOVE-ALL` (never single-entry `0x80` `REMOVE`), so they
+keep working unchanged: `DEFER` + `0xC0` followed by `IMMEDIATE` + `ADD`
+replaces the filter in one resync, and `IMMEDIATE` + `0xC0` clears it to
+permit-all. The knob is static TOML state, inherited through peer groups, and
 is off by default.
 
 ### BGP Roles and Only-to-Customer (RFC 9234)
