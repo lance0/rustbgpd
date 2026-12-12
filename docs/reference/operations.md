@@ -2277,6 +2277,20 @@ deferral), nor a reload batch that leaves every member's policy unchanged. A
 selection-held session is excluded even when it is sent locally injected
 routes that are exempt from the hold.
 
+A new session can be `Established` with nothing advertised while it waits
+for its initial table. Check the peer and cause in the debug event
+`paced initial table waits for a replay slot`. `replay_cap` means all 64 slots are
+busy. For `proof_budget`, compare `bgp_update_group_recovery_bytes` with
+`bgp_update_group_recovery_limit_bytes{scope="daemon"}`. A smaller table
+can wait behind a larger one even if it would fit. Waiting is not a fallback.
+
+**The queue has no time limit.** When a replay finishes or its session
+ends, the RIB admits waiting peers in arrival order as room permits. A
+session or profile change can also end the wait. The default send hold
+time (480 seconds with the default hold time) applies to a stalled writer,
+not to a waiting peer. A slow reader can keep making progress and hold its
+slot longer.
+
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
 slots normally retires its input in pages. `slot_busy` means another
 departure owns the cursor. `selection_release` means selection deferral may
