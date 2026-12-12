@@ -30,8 +30,12 @@ fn format_component(c: &FlowSpecComponent) -> String {
     };
     if !c.prefix.is_empty() {
         format!("{type_name}={}", c.prefix)
+    } else if type_name == "unknown" {
+        format!("unknown={}", c.value)
     } else {
-        format!("{type_name}={}", c.value)
+        // The daemon already renders the operator (`==80`, `>=6`, `!0x0004`),
+        // so the listed form pastes back without a second separator.
+        format!("{type_name}{}", c.value)
     }
 }
 
@@ -292,27 +296,45 @@ pub async fn list(
 }
 
 /// Parse a component like "dest=10.0.0.0/24" or "port==80".
+/// Component names the CLI accepts, with their API type codes. Longest name
+/// wins, so `src-port` is not read as `src`.
+const COMPONENT_TYPES: [(&str, u32); 14] = [
+    ("dest", 1),
+    ("src", 2),
+    ("proto", 3),
+    ("protocol", 3),
+    ("port", 4),
+    ("dst-port", 5),
+    ("src-port", 6),
+    ("icmp-type", 7),
+    ("icmp-code", 8),
+    ("tcp-flags", 9),
+    ("pkt-len", 10),
+    ("dscp", 11),
+    ("fragment", 12),
+    ("flow-label", 13),
+];
+
+fn component_type(token: &str) -> Option<(&'static str, u32, &str)> {
+    COMPONENT_TYPES
+        .iter()
+        .filter_map(|(name, code)| token.strip_prefix(name).map(|rest| (*name, *code, rest)))
+        .max_by_key(|(name, _, _)| name.len())
+}
+
 fn parse_component(s: &str) -> Result<FlowSpecComponent, String> {
-    let (type_name, value) = s
-        .split_once('=')
+    let text = s.trim();
+    let (type_name, type_code, rest) = component_type(text)
         .ok_or_else(|| format!("invalid component: {s} (expected type=value)"))?;
-    let type_code = match type_name {
-        "dest" => 1,
-        "src" => 2,
-        "proto" | "protocol" => 3,
-        "port" => 4,
-        "dst-port" => 5,
-        "src-port" => 6,
-        "icmp-type" => 7,
-        "icmp-code" => 8,
-        "tcp-flags" => 9,
-        "pkt-len" => 10,
-        "dscp" => 11,
-        "fragment" => 12,
-        "flow-label" => 13,
-        _ => return Err(format!("unknown component type: {type_name}")),
+    let rest = rest.trim();
+    let value = if type_code <= 2 {
+        rest.strip_prefix('=').unwrap_or(rest).trim()
+    } else {
+        rest
     };
-    // Types 1 and 2 are prefix types
+    if value.is_empty() {
+        return Err(format!("component {type_name} has no value"));
+    }
     if type_code <= 2 {
         Ok(FlowSpecComponent {
             r#type: type_code,
@@ -328,6 +350,30 @@ fn parse_component(s: &str) -> Result<FlowSpecComponent, String> {
             offset: 0,
         })
     }
+}
+
+/// Split `--match` occurrences into one component each. Repeated flags are
+/// separate components; inside one flag, a token that starts with a component
+/// name begins the next component, so `dest=... port==80` and a quoted
+/// `port >=1024 & <=65535` both parse.
+fn split_components(raw: &[String]) -> Vec<String> {
+    let mut components = Vec::new();
+    for occurrence in raw {
+        let mut current = String::new();
+        for token in occurrence.split_whitespace() {
+            if component_type(token).is_some() && !current.is_empty() {
+                components.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(token);
+        }
+        if !current.is_empty() {
+            components.push(current);
+        }
+    }
+    components
 }
 
 /// Parse every `--action`. The daemon takes one rate, packet rate, DSCP
@@ -435,7 +481,7 @@ pub async fn add(
     json: bool,
 ) -> Result<(), CliError> {
     validate_vpn_scope(family, &rd, &route_targets)?;
-    let parsed_components: Vec<FlowSpecComponent> = components
+    let parsed_components: Vec<FlowSpecComponent> = split_components(components)
         .iter()
         .map(|s| parse_component(s))
         .collect::<Result<_, _>>()
@@ -486,7 +532,7 @@ pub async fn delete(
     json: bool,
 ) -> Result<(), CliError> {
     validate_vpn_scope(family, &rd, &[])?;
-    let parsed_components: Vec<FlowSpecComponent> = components
+    let parsed_components: Vec<FlowSpecComponent> = split_components(components)
         .iter()
         .map(|s| parse_component(s))
         .collect::<Result<_, _>>()
@@ -529,7 +575,7 @@ pub async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_action, parse_action, parse_actions};
+    use super::*;
 
     #[test]
     fn parse_actions_refuses_a_repeated_single_valued_type() {
@@ -601,5 +647,70 @@ mod tests {
             "rate-pps=1.5"
         );
         assert!(parse_action("rate-pps=fast").is_err());
+    }
+
+    fn component(kind: u32, prefix: &str, value: &str) -> FlowSpecComponent {
+        FlowSpecComponent {
+            r#type: kind,
+            prefix: prefix.into(),
+            value: value.into(),
+            offset: 0,
+        }
+    }
+
+    /// Every component the daemon formats lists in a form that parses back to
+    /// the same component.
+    #[test]
+    fn listed_components_paste_back() {
+        let cases = [
+            component(1, "203.0.113.0/24", ""),
+            component(2, "2001:db8::/32", ""),
+            component(3, "", "==6"),
+            component(4, "", "==80"),
+            component(5, "", "==443"),
+            component(6, "", "==1024"),
+            component(7, "", "==3"),
+            component(8, "", "==0"),
+            component(9, "", "!0x0004"),
+            component(9, "", "0x0002/match"),
+            component(10, "", "==1280"),
+            component(11, "", "==46"),
+            component(12, "", "0x0002/match"),
+            component(13, "", "==12345"),
+            component(4, "", ">=1024 & <=65535"),
+            component(4, "", "==80, ==443"),
+        ];
+        for case in cases {
+            let listed = format_component(&case);
+            let parsed = parse_component(&listed)
+                .unwrap_or_else(|error| panic!("{listed:?} does not paste back: {error}"));
+            assert_eq!(parsed, case, "listed as {listed:?}");
+        }
+    }
+
+    #[test]
+    fn match_values_split_into_components() {
+        assert_eq!(
+            split_components(&["dest=10.0.0.0/8 port==80".into()]),
+            vec!["dest=10.0.0.0/8", "port==80"]
+        );
+        assert_eq!(
+            split_components(&["port >=1024 & <=65535".into()]),
+            vec!["port >=1024 & <=65535"]
+        );
+        assert_eq!(
+            split_components(&["dest=10.0.0.0/8".into(), "port==80".into()]),
+            vec!["dest=10.0.0.0/8", "port==80"]
+        );
+        let listed = [
+            component(4, "", ">=1024 & <=65535"),
+            component(3, "", "==6"),
+        ]
+        .map(|c| format_component(&c))
+        .join(" ");
+        assert_eq!(
+            split_components(&[listed]),
+            vec!["port>=1024 & <=65535", "proto==6"]
+        );
     }
 }

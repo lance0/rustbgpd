@@ -38,7 +38,7 @@ async fn flowspec_json_covers_proto_fields() {
                     },
                     proto::FlowSpecComponent {
                         r#type: 4,
-                        value: "=443".into(),
+                        value: "==443".into(),
                         prefix: String::new(),
                         offset: 0,
                     },
@@ -150,7 +150,7 @@ async fn flowspec_json_covers_proto_fields() {
             "component_details": [
                 {"type": 1, "prefix": "2001:db8::/32", "value": "", "offset": 0},
                 {"type": 2, "prefix": "::1234:5678:9a00:0/104", "value": "", "offset": 64},
-                {"type": 4, "prefix": "", "value": "=443", "offset": 0},
+                {"type": 4, "prefix": "", "value": "==443", "offset": 0},
                 {"type": 99, "prefix": "", "value": "opaque", "offset": 17},
             ],
             // Curated action strings are intentional; raw communities preserve
