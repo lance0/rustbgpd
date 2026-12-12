@@ -998,7 +998,7 @@ fn blackhole_policy_is_rendered_without_global_implicit_behavior() {
         refusals(render(&to_yaml(&value), &rtr_options()))
             .iter()
             .any(|item| item
-                .contains("only blackhole_filtering.announce_to_client may be overridden"))
+                .contains("only blackhole_filtering.announce_to_client and client_community may"))
     );
     value["clients"][0]["cfg"]["blackhole_filtering"]["add_noexport"] = Value::Null;
     let rendered = render(&to_yaml(&value), &rtr_options()).expect("supported policy renders");
@@ -3332,4 +3332,546 @@ fn cli_output_write_failure_names_path_and_cause() {
     );
     assert!(stderr.contains("Permission denied"), "{stderr}");
     assert!(!stderr.contains("absent or empty"), "{stderr}");
+}
+
+/// Real arouteserver 1.27.0 dump of the M90 site, trimmed to one client. The
+/// image digest and the trimming are recorded in the file.
+const ARS_127: &str = include_str!("fixtures/context-arouteserver-1.27.yml");
+
+/// The 1.27.0 dump with each `(old, new)` applied; `old` must occur once, so a
+/// replacement cannot miss or hit both the general and the client value.
+fn ars_127(edits: &[(&str, &str)]) -> String {
+    edits.iter().fold(ARS_127.to_owned(), |text, (old, new)| {
+        assert_eq!(text.matches(old).count(), 1, "{old:?}");
+        text.replace(old, new)
+    })
+}
+
+const BLACKHOLE_V4: (&str, &str) = (
+    "    policy_ipv4: null\n",
+    "    policy_ipv4: propagate-unchanged\n",
+);
+const CLIENT_RTBH: (&str, &str) = (
+    "        lrg: null\n        peering_db: true\n        std: null\n",
+    "        lrg: 64500:666:0\n        peering_db: true\n        std: 64500:666\n",
+);
+
+/// The blackhole export statements of the first export policy, one per marker.
+fn blackhole_statements(rendered: &rs_config_render::Rendered) -> Vec<toml::Value> {
+    let config: toml::Table = toml::from_str(&rendered.files["config.toml"]).unwrap();
+    config["policy"]["definitions"]["rs-blackhole-export-1"]["statements"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+/// Load-bearing: the options arouteserver 1.24-1.27 added are all off or empty
+/// by default, so an upgraded site with unchanged input renders what the
+/// 1.23.2 dump of the same site does.
+fn arouteserver_127_defaults_render_the_same_policy_as_1232() {
+    let new = render(ARS_127, &Options::default()).expect("1.27.0 defaults render");
+    let old = render(SECTIONED, &Options::default()).expect("1.23.2 dump renders");
+    assert!(new.warnings.is_empty(), "{:?}", new.warnings);
+    for file in [
+        "policy/rs-hygiene.rpol",
+        "policy/client-as64500-1.rpol",
+        "datasets/client-as64500-1-origins.list",
+        "datasets/client-as64500-1-prefixes.list",
+    ] {
+        assert_eq!(
+            strip_fingerprint(&new.files[file]),
+            strip_fingerprint(&old.files[file]),
+            "{file}"
+        );
+    }
+    assert_eq!(neighbor(&new, "192.0.2.11"), neighbor(&old, "192.0.2.11"));
+}
+
+#[test]
+fn aspa_shape_keys_are_all_or_none() {
+    let mut value = healthy_value();
+    set_path(&mut value, &["rpki_aspas"], yaml("[]"));
+    match render(&to_yaml(&value), &rtr_options()) {
+        Err(RenderError::ShapeMismatch {
+            missing,
+            unexpected,
+            ..
+        }) => {
+            assert_eq!(missing, ["aspa_supported_by_target"]);
+            assert!(unexpected.is_empty(), "{unexpected:?}");
+        }
+        other => panic!("expected shape mismatch, got {other:?}"),
+    }
+    set_path(&mut value, &["aspa_supported_by_target"], false.into());
+    render(&to_yaml(&value), &rtr_options()).expect("the 1.25+ shape renders");
+}
+
+#[test]
+/// Load-bearing: the daemon withdraws every AS_SET route, so `allow_as_set:
+/// true` is refused at either level and the `false` default needs no term.
+fn allow_as_set_is_refused_at_both_levels() {
+    let general = ("\n    allow_as_set: false\n", "\n    allow_as_set: true\n");
+    let client = (
+        "\n      allow_as_set: false\n",
+        "\n      allow_as_set: true\n",
+    );
+    for (edits, scope) in [
+        (&[general][..], "filtering.allow_as_set=true"),
+        (&[client], "client AS64500_1: allow_as_set=true"),
+        // The dump copies a general value to every client: one refusal.
+        (&[general, client], "filtering.allow_as_set=true"),
+    ] {
+        let items = refusals(render(&ars_127(edits), &Options::default()));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].starts_with(scope), "{items:?}");
+        assert!(items[0].contains("set it to False"), "{items:?}");
+    }
+}
+
+#[test]
+fn aspa_verification_is_refused_at_both_levels() {
+    let general = (
+        "    rpki_aspa_verification:\n      enabled: false\n",
+        "    rpki_aspa_verification:\n      enabled: true\n",
+    );
+    let client = (
+        "      rpki_aspa_verification:\n        enabled: false\n",
+        "      rpki_aspa_verification:\n        enabled: true\n",
+    );
+    for (edits, scope) in [
+        (
+            &[general][..],
+            "filtering.rpki_aspa_verification is enabled",
+        ),
+        (
+            &[client],
+            "client AS64500_1: rpki_aspa_verification is enabled",
+        ),
+        (
+            &[general, client],
+            "filtering.rpki_aspa_verification is enabled",
+        ),
+    ] {
+        let items = refusals(render(&ars_127(edits), &rtr_options()));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].starts_with(scope), "{items:?}");
+        assert!(items[0].contains("set enabled to False"), "{items:?}");
+    }
+    // `reject_invalid` does nothing while verification is off.
+    let inert = ars_127(&[(
+        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: true\n",
+        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: false\n",
+    )]);
+    assert_eq!(
+        render(&inert, &Options::default()).unwrap().files,
+        render(ARS_127, &Options::default()).unwrap().files
+    );
+}
+
+#[test]
+/// Load-bearing: arouteserver scrubs its internal ASPA state communities on
+/// receipt even with verification off, and tags every route with the
+/// not-performed one. The first is rendered, the second refused.
+fn aspa_communities_are_scrubbed_or_refused() {
+    let unset = |name: &str| {
+        format!(
+            "    {name}:\n      ext: null\n      lrg: null\n      peer_as: false\n      std: null\n"
+        )
+    };
+    let set = |name: &str, lrg: &str, std: &str| {
+        format!(
+            "    {name}:\n      ext: null\n      lrg: {lrg}\n      peer_as: false\n      std: {std}\n"
+        )
+    };
+    let mut text = ARS_127.to_owned();
+    for (name, lrg, std) in [
+        ("rpki_aspa_verification_valid", "64496:40:1", "64512:41"),
+        ("rpki_aspa_verification_unknown", "64496:40:2", "64512:42"),
+        ("rpki_aspa_verification_invalid", "64496:40:3", "64512:43"),
+    ] {
+        assert!(text.contains(&unset(name)), "{name}");
+        text = text.replace(&unset(name), &set(name, lrg, std));
+    }
+    let rendered = render(&text, &Options::default()).expect("state communities render");
+    let hygiene = &rendered.files["policy/rs-hygiene.rpol"];
+    for term in [
+        "term scrub-rpki-aspa-valid { remove community 64512:41; remove large-community 64496:40:1 }",
+        "term scrub-rpki-aspa-unknown { remove community 64512:42; remove large-community 64496:40:2 }",
+        "term scrub-rpki-aspa-invalid { remove community 64512:43; remove large-community 64496:40:3 }",
+    ] {
+        assert!(hygiene.contains(term), "{term}\n{hygiene}");
+    }
+    let report = run_rpol_tests(hygiene).unwrap();
+    assert!(report.all_passed(), "{:?}", report.failures);
+
+    let name = "rpki_aspa_verification_not_performed";
+    let text = ARS_127.replace(&unset(name), &set(name, "null", "64512:40"));
+    let items = refusals(render(&text, &Options::default()));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].starts_with("communities.rpki_aspa_verification_not_performed is configured"),
+        "{items:?}"
+    );
+}
+
+#[test]
+/// Load-bearing: the client's RTBH community is added after the route server's
+/// own markers are removed, and `replace` drops BLACKHOLE.
+fn client_rtbh_community_is_rendered_on_blackhole_export() {
+    let adds = |edits: &[(&str, &str)]| {
+        let rendered = render(&ars_127(edits), &Options::default()).expect("renders");
+        let statements = blackhole_statements(&rendered);
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        (
+            statements[0]["set_community_add"].clone(),
+            statements[0].get("set_community_remove").cloned(),
+        )
+    };
+    let list =
+        |text: &str| toml::from_str::<toml::Table>(&format!("v = {text}")).unwrap()["v"].clone();
+    let general_replace = (
+        "      action: add\n      peering_db",
+        "      action: replace\n      peering_db",
+    );
+    let client_replace = (
+        "        action: add\n        lrg: null\n        peering_db: true\n        std: null\n",
+        "        action: replace\n        lrg: 64500:666:0\n        peering_db: true\n        std: 64500:666\n",
+    );
+    assert_eq!(
+        adds(&[BLACKHOLE_V4]),
+        (list("['BLACKHOLE', 'NO_EXPORT']"), None)
+    );
+    assert_eq!(
+        adds(&[BLACKHOLE_V4, CLIENT_RTBH]),
+        (
+            list("['BLACKHOLE', 'NO_EXPORT', '64500:666', 'LC:64500:666:0']"),
+            None
+        )
+    );
+    assert_eq!(
+        adds(&[BLACKHOLE_V4, client_replace]),
+        (
+            list("['NO_EXPORT', '64500:666', 'LC:64500:666:0']"),
+            Some(list("['BLACKHOLE']"))
+        )
+    );
+    // The resolved client action wins over the general one.
+    assert_eq!(adds(&[BLACKHOLE_V4, general_replace, CLIENT_RTBH]).1, None);
+    // `replace` without a community of the client's own changes nothing.
+    assert_eq!(
+        adds(&[
+            BLACKHOLE_V4,
+            (
+                "        action: add\n        lrg",
+                "        action: replace\n        lrg"
+            )
+        ]),
+        (list("['BLACKHOLE', 'NO_EXPORT']"), None)
+    );
+    // A client that itself uses BLACKHOLE keeps it under `replace`.
+    assert_eq!(
+        adds(&[
+            BLACKHOLE_V4,
+            (
+                client_replace.0,
+                "        action: replace\n        lrg: null\n        peering_db: true\n        std: 65535:666\n"
+            )
+        ])
+        .1,
+        None
+    );
+
+    // Not announced to the client, or no active policy: the community is
+    // never used, so the render is the one without it.
+    let silent = (
+        "      announce_to_client: true\n      client_community",
+        "      announce_to_client: false\n      client_community",
+    );
+    for edits in [&[BLACKHOLE_V4, silent][..], &[]] {
+        let with: Vec<_> = edits.iter().copied().chain([CLIENT_RTBH]).collect();
+        assert_eq!(
+            render(&ars_127(&with), &Options::default()).unwrap().files,
+            render(&ars_127(edits), &Options::default()).unwrap().files
+        );
+    }
+}
+
+#[test]
+/// A hand-authored context without client actions inherits the general one, and
+/// only clients with a community of their own leave the shared export policy.
+fn client_rtbh_community_inherits_the_general_action_per_client() {
+    let mut value = healthy_value();
+    set_blackhole_policy(&mut value, "policy_ipv4", Some("propagate-unchanged"));
+    set_path(
+        &mut value,
+        &["cfg", "communities", "blackholing", "std"],
+        "65500:666".into(),
+    );
+    set_path(
+        &mut value,
+        &["cfg", "blackhole_filtering", "client_community"],
+        yaml("{peering_db: true, action: replace}"),
+    );
+    let mut twin = value["clients"][0].clone();
+    twin["id"] = "AS4242_2".into();
+    twin["ip"] = "192.0.2.12".into();
+    value["clients"].as_sequence_mut().unwrap().push(twin);
+    // The client's own community is also the route server's marker.
+    set_client(
+        &mut value,
+        0,
+        &["cfg", "blackhole_filtering", "client_community"],
+        yaml("{std: '65500:666', lrg: null}"),
+    );
+    let rendered = render(&to_yaml(&value), &rtr_options()).unwrap();
+    let chain = |ip: &str| {
+        neighbor(&rendered, ip)["export_policy_chain"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(chain("192.0.2.11"), chain("192.0.2.12"));
+    let config: toml::Table = toml::from_str(&rendered.files["config.toml"]).unwrap();
+    let statements = |ip: &str| {
+        config["policy"]["definitions"][&chain(ip)]["statements"][0]
+            .as_table()
+            .unwrap()
+            .clone()
+    };
+    let tagged = statements("192.0.2.11");
+    assert_eq!(tagged["set_community_add"].to_string(), "[\"65500:666\"]");
+    assert_eq!(
+        tagged["set_community_remove"].to_string(),
+        "[\"65500:666\", \"BLACKHOLE\"]"
+    );
+    let plain = statements("192.0.2.12");
+    assert_eq!(plain["set_community_add"].to_string(), "[\"BLACKHOLE\"]");
+    assert_eq!(plain["set_community_remove"].to_string(), "[\"65500:666\"]");
+}
+
+#[test]
+/// Load-bearing: the daemon scrubs its control communities after export
+/// policy, so a client community in that range would never be delivered.
+fn client_rtbh_community_the_daemon_would_remove_is_refused() {
+    let mut base = healthy_value();
+    set_blackhole_policy(&mut base, "policy_ipv4", Some("propagate-unchanged"));
+    let with = |base: &serde_yaml::Value, community: &str| {
+        let mut value = base.clone();
+        set_client(
+            &mut value,
+            0,
+            &["cfg", "blackhole_filtering", "client_community"],
+            yaml(community),
+        );
+        render(&to_yaml(&value), &rtr_options())
+    };
+    for malformed in ["{std: '64500'}", "{std: '65536:1'}", "{lrg: '1:2'}"] {
+        let items = refusals(with(&base, malformed));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(
+            items[0].starts_with("client AS4242_1: blackhole_filtering.client_community.")
+                && items[0].contains("is malformed"),
+            "{items:?}"
+        );
+    }
+    let in_range = [
+        "{std: '0:666'}",
+        "{std: '65500:666'}",
+        "{lrg: '65500:0:666'}",
+        "{lrg: '65500:1:666'}",
+        "{lrg: '65500:102:0'}",
+    ];
+    for community in in_range {
+        with(&base, community).expect("without control communities nothing is scrubbed");
+    }
+    // The daemon withholds a route export policy tags NO_ADVERTISE. It
+    // delivers the other well-known values when policy adds them.
+    let well_known = |base: &serde_yaml::Value| {
+        let items = refusals(with(base, "{std: '65535:65282'}"));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(
+            items[0].starts_with("client AS4242_1: blackhole_filtering.client_community.std")
+                && items[0].contains("NO_ADVERTISE"),
+            "{items:?}"
+        );
+        for delivered in [
+            "{std: '65535:65281'}",
+            "{std: '65535:65283'}",
+            "{std: '65535:0'}",
+        ] {
+            with(base, delivered).expect("the daemon delivers it");
+        }
+    };
+    well_known(&base);
+    set_control_matrix(&mut base, 65500);
+    well_known(&base);
+    for community in in_range {
+        let items = refusals(with(&base, community));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(
+            items[0].starts_with("client AS4242_1: blackhole_filtering.client_community.")
+                && items[0].contains("control communities"),
+            "{items:?}"
+        );
+    }
+    for community in [
+        "{std: '65535:666'}",
+        "{std: '4242:666'}",
+        "{lrg: '65500:2:666'}",
+        "{lrg: '4242:0:666'}",
+    ] {
+        with(&base, community).expect("outside the control range");
+    }
+    // Blackhole routes are not announced to this client, so the value is unused.
+    let mut silent = base.clone();
+    set_client_announce(&mut silent, 0, false);
+    render(&to_yaml(&silent), &rtr_options()).expect("silent client renders");
+    let community = &mut silent["clients"][0]["cfg"]["blackhole_filtering"]["client_community"];
+    *community = yaml("{std: '0:666'}");
+    render(&to_yaml(&silent), &rtr_options()).expect("an unused community is not refused");
+
+    // Upstream has no general value to inherit.
+    set_path(
+        &mut base,
+        &["cfg", "blackhole_filtering", "client_community"],
+        yaml("{std: '4242:666'}"),
+    );
+    let items = refusals(render(&to_yaml(&base), &rtr_options()));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.contains("client_community.std and lrg can be set only on a client")),
+        "{items:?}"
+    );
+}
+
+#[test]
+/// Known general options with no rendering are refused at any value that
+/// changes what arouteserver does.
+fn general_options_without_a_rendering_are_refused() {
+    let mut value = healthy_value();
+    for (path, same) in [
+        (
+            &["cfg", "rfc1997_wellknown_communities"][..],
+            "{policy: pass}",
+        ),
+        (
+            &["cfg", "graceful_shutdown"],
+            "{enabled: false, local_pref: 10}",
+        ),
+        (
+            &["cfg", "graceful_shutdown"],
+            "{enabled: true, local_pref: 0}",
+        ),
+        (
+            &["cfg", "communities", "next_new_community"],
+            "{std: null, lrg: null, ext: null, peer_as: false, type: outbound}",
+        ),
+    ] {
+        set_path(&mut value, path, yaml(same));
+        render(&to_yaml(&value), &rtr_options()).expect("no effect, so it renders");
+    }
+    for (path, new, marker) in [
+        (
+            &["cfg", "rfc1997_wellknown_communities"][..],
+            "{policy: rfc1997}",
+            "rfc1997_wellknown_communities.policy `rfc1997`",
+        ),
+        (
+            &["cfg", "graceful_shutdown"],
+            "{enabled: true, local_pref: 10}",
+            "graceful_shutdown.local_pref=10",
+        ),
+        (
+            &["cfg", "communities", "next_new_community"],
+            "{std: '65500:1'}",
+            "communities.next_new_community is configured",
+        ),
+    ] {
+        let mut value = value.clone();
+        set_path(&mut value, path, yaml(new));
+        let items = refusals(render(&to_yaml(&value), &rtr_options()));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].starts_with(marker), "{items:?}");
+    }
+}
+
+#[test]
+/// Load-bearing: an option the model does not know fails the parse in every
+/// general map and in the client maps the test above does not cover.
+fn unknown_general_options_fail_the_parse() {
+    let strict = |value: &serde_yaml::Value, at: &str| match render(&to_yaml(value), &rtr_options())
+    {
+        Err(error @ RenderError::Parse(_)) => {
+            assert!(
+                error.to_string().contains("`next_new_option`"),
+                "{at}: {error}"
+            );
+            assert_eq!(error.exit_code(), Exit::InvalidInput);
+        }
+        Err(other) => panic!("{at}: expected a parse error, got {other}"),
+        Ok(_) => panic!("{at}: unknown key was dropped silently"),
+    };
+    let add = |value: &mut serde_yaml::Value| {
+        if !value.is_mapping() {
+            *value = yaml("{}");
+        }
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .insert("next_new_option".into(), true.into());
+    };
+    let mut base = healthy_value();
+    set_path(&mut base, &["cfg", "filtering", "roles"], yaml("{}"));
+    render(&to_yaml(&base), &rtr_options()).expect("renders without the unknown key");
+    for path in [
+        &["cfg"][..],
+        &["cfg", "graceful_shutdown"],
+        &["cfg", "rfc1997_wellknown_communities"],
+        &["cfg", "blackhole_filtering"],
+        &["cfg", "blackhole_filtering", "client_community"],
+        &["cfg", "communities", "blackholing"],
+        &["cfg", "custom_communities", "location_ams"],
+        &["cfg", "filtering"],
+        &["cfg", "filtering", "next_hop"],
+        &["cfg", "filtering", "ipv4_pref_len"],
+        &["cfg", "filtering", "ipv6_pref_len"],
+        &["cfg", "filtering", "transit_free"],
+        &["cfg", "filtering", "rpki_bgp_origin_validation"],
+        &["cfg", "filtering", "rpki_aspa_verification"],
+        &["cfg", "filtering", "max_prefix"],
+        &["cfg", "filtering", "reject_policy"],
+        &["cfg", "filtering", "roles"],
+    ] {
+        let mut value = base.clone();
+        let mut node = &mut value;
+        for key in path {
+            node = &mut node[*key];
+        }
+        add(node);
+        strict(&value, &path.join("."));
+    }
+    let mut value = base.clone();
+    add(&mut value["cfg"]["filtering"]["global_black_list_pref"][0]);
+    strict(&value, "global_black_list_pref[0]");
+    for path in [
+        &[][..],
+        &["cfg", "graceful_shutdown"],
+        &["cfg", "blackhole_filtering"],
+        &["cfg", "blackhole_filtering", "client_community"],
+        &["cfg", "filtering", "rpki_aspa_verification"],
+    ] {
+        let mut value = base.clone();
+        let mut node = &mut value["clients"][0];
+        for key in path {
+            node = &mut node[*key];
+        }
+        add(node);
+        strict(&value, &format!("client.{}", path.join(".")));
+    }
 }

@@ -192,6 +192,10 @@ fn emitted_blackhole_policy_passes_rpol_and_daemon_checks() {
     value["cfg"]["blackhole_filtering"]["policy_ipv4"] = "rewrite-next-hop".into();
     value["cfg"]["blackhole_filtering"]["rewrite_next_hop_ipv4"] = "192.0.2.66".into();
     value["cfg"]["blackhole_filtering"]["add_noexport"] = true.into();
+    value["clients"][0]["cfg"]["blackhole_filtering"] = serde_yaml::from_str(
+        "{client_community: {action: replace, std: '4242:666', lrg: '4242:666:0'}}",
+    )
+    .unwrap();
     value["cfg"]["communities"]["blackholing"]["std"] = "65500:666".into();
     value["cfg"]["communities"]["blackholing"]["lrg"] = "65500:666:1".into();
     value["cfg"]["communities"]["blackholing"]["ext"] = "RT:192.0.2.1:65535".into();
@@ -218,6 +222,10 @@ fn emitted_blackhole_policy_passes_rpol_and_daemon_checks() {
     )
     .unwrap();
     assert!(rendered.files["config.toml"].contains("set_next_hop = \"192.0.2.66\""));
+    assert!(
+        rendered.files["config.toml"]
+            .contains("set_community_add = [\"NO_EXPORT\", \"4242:666\", \"LC:4242:666:0\"]")
+    );
     assert!(
         rendered.files["config.toml"]
             .contains("export_policy_chain = [\"site-tag\", \"rs-blackhole-export-1\"]")
