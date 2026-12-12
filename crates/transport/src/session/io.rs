@@ -196,10 +196,11 @@ impl PeerSession {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ORF update held for RIB admission");
             return true;
         }
-        let (warn, warning_messages) = self.inbound_warning_due(InboundWarningClass::OrfRibReply);
         match tokio::time::timeout(ORF_RIB_REPLY_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(err))) => {
+                let (warn, warning_messages) =
+                    self.inbound_warning_due(InboundWarningClass::OrfRibReply);
                 if warn {
                     warn!(
                         warning_messages,
@@ -212,6 +213,8 @@ impl PeerSession {
                 }
             }
             Ok(Err(_)) => {
+                let (warn, warning_messages) =
+                    self.inbound_warning_due(InboundWarningClass::OrfRibReply);
                 if warn {
                     warn!(
                         warning_messages,
@@ -223,6 +226,8 @@ impl PeerSession {
                 }
             }
             Err(_) => {
+                let (warn, warning_messages) =
+                    self.inbound_warning_due(InboundWarningClass::OrfRibReply);
                 if warn {
                     warn!(
                         warning_messages,

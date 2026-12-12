@@ -368,3 +368,85 @@ async fn inbound_orf_defer_reply_timeout_takes_no_plain_refresh() {
         "an unanswered DEFER update must not fall back to a plain refresh"
     );
 }
+
+struct WarnCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for WarnCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        self.0.lock().unwrap().push(visitor.message);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[derive(Default)]
+struct MessageVisitor {
+    message: String,
+}
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        }
+    }
+}
+
+#[tokio::test]
+async fn orf_reply_warnings_count_only_failed_replies() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut neg = negotiated_session(65002, false);
+    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(neg));
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(WarnCapture(Arc::clone(&captured)));
+    let rr = orf_rr(OrfType::AddressPrefix, one_permit_entry());
+    // Warm the callsite under this subscriber.
+    let (mut warm, mut warm_rx) = make_test_session_with_rib(65001, 65002);
+    let mut warm_neg = negotiated_session(65002, false);
+    warm_neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
+    warm.negotiated = Some(Arc::new(warm_neg));
+    let _ = drive_inbound_orf_with_reply(&mut warm, &mut warm_rx, &rr, Err("warm".into())).await;
+    tracing::callsite::rebuild_interest_cache();
+    captured.lock().unwrap().clear();
+
+    for _ in 0..2 {
+        let (handled, _) =
+            drive_inbound_orf_with_reply(&mut session, &mut rib_rx, &rr, Ok(())).await;
+        assert!(handled);
+    }
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "accepted replies do not consume the failure schedule"
+    );
+    for _ in 0..3 {
+        let (handled, _) =
+            drive_inbound_orf_with_reply(&mut session, &mut rib_rx, &rr, Err("rejected".into()))
+                .await;
+        assert!(handled);
+    }
+    let messages = captured.lock().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.contains("RIB rejected ORF update"))
+            .count(),
+        2,
+        "first and second failed replies log; the third does not: {messages:?}"
+    );
+}

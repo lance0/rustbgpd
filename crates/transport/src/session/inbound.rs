@@ -893,7 +893,9 @@ impl PeerSession {
 
     /// Count each warning class separately without gating its metrics.
     pub(super) fn inbound_warning_due(&mut self, class: InboundWarningClass) -> (bool, u64) {
-        warning_due(&mut self.inbound_warning_updates[class as usize])
+        let count = &mut self.inbound_warning_updates[class as usize];
+        *count = count.saturating_add(1);
+        (count.is_power_of_two(), *count)
     }
 
     /// Count a malformed UPDATE under its applied disposition and say
@@ -5204,30 +5206,5 @@ mod next_hop_ownership_tests {
             .collect();
         assert_eq!(warned, [1, 2, 4, 8]);
         assert!(!should_warn_rejected_route_eviction(0));
-    }
-}
-
-/// First occurrence and then each power of two: a peer can repeat the same
-/// condition at will, so the WARN count follows the session's occurrence
-/// count, not its message rate. Session reset clears the counters.
-pub(super) fn warning_due(count: &mut u64) -> (bool, u64) {
-    *count = count.saturating_add(1);
-    (count.is_power_of_two(), *count)
-}
-
-#[cfg(test)]
-mod warning_schedule_tests {
-    use super::warning_due;
-
-    #[test]
-    fn warning_schedule_is_power_of_two_and_resets_with_a_new_count() {
-        let mut count = 0;
-        let due: Vec<bool> = (0..9).map(|_| warning_due(&mut count).0).collect();
-        assert_eq!(
-            due,
-            [true, true, false, true, false, false, false, true, false]
-        );
-        let mut reset = 0;
-        assert!(warning_due(&mut reset).0, "a reset session logs again");
     }
 }
