@@ -90,6 +90,22 @@ pub(super) enum CollisionHold {
     Claimed(Vec<Action>),
 }
 
+/// Fit a NOTIFICATION to the peer's advertised receive limit. RFC 8654 §5:
+/// to a peer that did not advertise Extended Messages, a NOTIFICATION MUST
+/// NOT exceed 4,096 octets. Keep the code and subcode; drop the diagnostic
+/// data when it does not fit.
+pub(super) fn fit_notification(
+    mut notification: rustbgpd_wire::NotificationMessage,
+    max_message_len: u16,
+) -> (rustbgpd_wire::NotificationMessage, usize) {
+    if notification.encoded_len() > usize::from(max_message_len) {
+        let omitted = std::mem::take(&mut notification.data).len();
+        (notification, omitted)
+    } else {
+        (notification, 0)
+    }
+}
+
 impl PeerSession {
     pub(super) fn collision_verdict_pending(&self) -> bool {
         matches!(
@@ -1001,9 +1017,10 @@ impl PeerSession {
         let notification_limit = self.outbound_max_message_len();
         let mut notification_pdu = actions.iter().find_map(|action| {
             if let Action::SendNotification(notification) = action {
+                let (notification, _) = fit_notification(notification.clone(), notification_limit);
                 Some(
                     rustbgpd_wire::encode_message_with_limit(
-                        &Message::Notification(notification.clone()),
+                        &Message::Notification(notification),
                         notification_limit,
                     )
                     .map(bytes::BytesMut::freeze),
@@ -1078,6 +1095,15 @@ impl PeerSession {
                         .record_message_sent(&self.peer_label, "keepalive");
                 }
                 Action::SendNotification(notif) => {
+                    let (notif, omitted) = fit_notification(notif, notification_limit);
+                    if omitted > 0 {
+                        warn!(
+                            peer = %self.peer_label,
+                            limit = notification_limit,
+                            omitted,
+                            "NOTIFICATION exceeds the peer's receive limit; omitting data"
+                        );
+                    }
                     let code = notif.code;
                     let subcode = notif.subcode;
                     let shutdown_reason =
@@ -1461,7 +1487,7 @@ impl PeerSession {
                             ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
                         ));
                     }
-                    // RFC 8654 §2: OUR advertised Extended Message capability
+                    // RFC 8654 §4: OUR advertised Extended Message capability
                     // governs what we accept INBOUND; the peer's capability
                     // (neg.peer_extended_message) only governs what we may
                     // SEND (see outbound_max_message_len). FsmConfig::
@@ -1917,7 +1943,7 @@ impl PeerSession {
                     if let Some(retention) = self.validation_retention.as_mut() {
                         retention.clear();
                     }
-                    // Reset framing limit for the next session (RFC 8654 §2:
+                    // Reset framing limit for the next session (RFC 8654 §4:
                     // extended messages are per-session, not persistent).
                     self.read_buf
                         .set_max_message_len(rustbgpd_wire::MAX_MESSAGE_LEN);
