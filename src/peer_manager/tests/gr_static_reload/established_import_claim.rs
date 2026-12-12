@@ -357,8 +357,12 @@ async fn cohort_rows() -> (
     let (mut mgr, real_tx, rib_task) = manager_with_rib();
     let (manager_tx, held, forward) = gated_rib(real_tx);
     mgr.rib_tx = manager_tx.clone();
-    let (mut fixture, source) = Box::pin(established_rows_on(mgr, manager_tx, rib_task)).await;
-    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(MEMBER), true, 0, None);
+    // Reserve the recording member's ID before the real inbound session
+    // allocates its own. Its exit notice must still resolve to SOURCE.
+    let member_id = mgr.allocate_session_id();
+    let _ = install_import_recording_peer_at(&mut mgr, &key(MEMBER), true, 0, None);
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), member_id);
+    let (fixture, source) = Box::pin(established_rows_on(mgr, manager_tx, rib_task)).await;
     (fixture, source, held, forward)
 }
 
@@ -379,6 +383,45 @@ fn cohort_targets() -> Vec<ResolvedPeerPolicy> {
     ]
 }
 
+/// The cohort serves task exits between the RIB commit and the deferred
+/// probe. A new static actor has the installed chain but no live rows yet.
+#[tokio::test]
+async fn replacement_between_install_and_refresh_does_not_inherit_an_ack() {
+    use rustbgpd_transport::{TransportError, handle::SessionTaskExitNotice};
+
+    let (mut fixture, _source, mut held, forward) = cohort_rows().await;
+    let original = &fixture.mgr.peers[&key(SOURCE)];
+    let id = original.session_id();
+    let commands = original.handle().commands_sender();
+    let notice = SessionTaskExitNotice::new(
+        Some(fixture.mgr.session_notify_tx.clone()),
+        SessionIdentity::primary(id),
+        SOURCE,
+    );
+    let mut walk = Box::pin(
+        fixture
+            .mgr
+            .apply_resolved_policy_snapshot_classified(cohort_targets(), false),
+    );
+    let transition = tokio::select! {
+        r = &mut walk => panic!("walk finished before the deferred refresh: {r:?}"),
+        t = held.recv() => t.expect("the install reached the RIB"),
+    };
+    // Stop the real actor, then report the failed writer through supervision.
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    commands.closed().await;
+    let _ = notice.finish(Err(TransportError::WriterClosed));
+    transition.reply.send(transition.outcome).unwrap();
+    walk.await
+        .expect("a replacement with no accepted rows may carry intent");
+    let next = &fixture.mgr.peers[&key(SOURCE)];
+    assert_ne!(next.session_id(), id);
+    assert_eq!(next.import_policy, Some(permit_chain()));
+    assert!(next.pending_refresh);
+    forward.abort();
+    fixture.rib_task.abort();
+}
+
 #[tokio::test]
 async fn committed_timed_out_state_probe_withdraws_on_drop() {
     let (mut fixture, source, mut held, forward) = cohort_rows().await;
@@ -394,16 +437,20 @@ async fn committed_timed_out_state_probe_withdraws_on_drop() {
     };
     // Reserve every command slot *after* the actor acknowledged installation.
     // The deferred query reaches its admission deadline, not SessionGone;
-    // the Established actor stays live and the non-clean walk may commit.
+    // the Established actor stays live and can accept the refresh itself.
     let permits = commands
         .reserve_many(commands.max_capacity())
         .await
         .unwrap();
     transition.reply.send(transition.outcome).unwrap();
-    walk.await
-        .expect("non-clean walk commits with refresh pending");
+    tokio::time::pause();
+    tokio::time::timeout(PEER_QUERY_TIMEOUT + Duration::from_millis(1), &mut walk)
+        .await
+        .expect_err("deferred refresh must still wait for admission");
     drop(permits);
-    assert!(fixture.mgr.peers[&key(SOURCE)].pending_refresh);
+    tokio::time::resume();
+    walk.await.expect("the deferred refresh was accepted");
+    assert!(!fixture.mgr.peers[&key(SOURCE)].pending_refresh);
     assert!(
         fixture.mgr.peers[&key(SOURCE)]
             .handle()

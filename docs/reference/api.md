@@ -1140,8 +1140,13 @@ the daemon cannot derive from its accepted config — fails the transaction with
 rename that fails after the stage is compensated and carries the
 fully-compensated marker described under the
 [error taxonomy](#error-taxonomy) when the runtime change reached a peer or
-the kernel; an ambiguous publication or lost acknowledgement fences as described
-under `RecoveryRequired`. FIB
+the kernel; an ambiguous publication or lost acknowledgement fences the daemon.
+The caller gets no status for that call: it sees its own deadline, or a closed
+connection when the daemon exits. The daemon then exits for supervised restart (see
+[the settlement watchdog](../how-to/settlement-watchdog.md)). After the restart,
+plan again and compare the live config before re-issuing the change; the
+mutation may already have applied
+([ADR-0127](../adr/0127-config-transaction-settlement-watchdog.md)). FIB
 transactions still require the FIB
 reconciler to already be running, so adding the first `[[fib_tables]]` entry to
 a daemon that started without any tables requires a restart.
@@ -1648,7 +1653,7 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 |-----|-------------|
 | `ListPolicies` | List named TOML policy definitions; excludes `.rpol` policies |
 | `GetPolicy` | Return one named TOML policy definition; does not look up `.rpol` policies |
-| `SetPolicy` | Create or replace a named policy definition |
+| `SetPolicy` | Create or replace a named policy definition (`FAILED_PRECONDITION` when the name belongs to an `.rpol` file; no change) |
 | `DeletePolicy` | Delete a named policy definition (`NOT_FOUND` if absent; `FAILED_PRECONDITION` listing blocking references while referenced) |
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
 | `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set (`DeleteNeighborSet` returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` while referenced) |
@@ -1893,8 +1898,13 @@ daemon recomputes effective per-neighbor config and reconciles only the peers
 that reference that group. Read responses redact `md5_password` and expose
 only the non-secret `has_md5_password` presence flag. `SetPeerGroup` preserves
 the existing stored MD5 password when the field is omitted or set to `true`
-without a new `md5_password`; set `has_md5_password = false` with no
-`md5_password` to clear it explicitly. Use the configuration file or write-side
+without a new `md5_password`. Setting `has_md5_password = false` with no
+`md5_password` creates a new group without a password; it can't remove the
+password of an existing group. On an existing group, any change to
+`md5_password`, `ttl_security`, or `ttl_security_hops` returns
+`FAILED_PRECONDITION`, even when the group has no password yet. Edit the
+configuration file and send SIGHUP (or restart the
+daemon) to change these fields. Use the configuration file or write-side
 source of truth to inspect credential material.
 
 `GetPeerGroup` and `SetPeerGroup` preserve an empty `families` list. A member
@@ -5146,7 +5156,7 @@ semantics used by both `ApplyEvpnRuntime` and SIGHUP reload.
 | `GetIpVrf`          | Detail view of a single IP-VRF including the seven readiness predicates (`not_ready_reasons`) when `readiness_state != Ready` and scoped remote Type 5 projection-drop counts |
 | `ListDuplicateMacQuarantines` | List at most 4096 active duplicate-MAC local-origin quarantine keys from one actor-published snapshot, ordered by VNI and raw MAC. `omitted` is exact and `complete` is true exactly when no rows were omitted. |
 | `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when no active quarantine exists; read-only listeners reject it. |
-| `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
+| `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. A binding-only or `[evpn_core_isolation]`-only change returns `COMMITTED` with the EVPN model generation unchanged, and plans report `bindings_changed`; a dry run names what would be updated after the shape or step verdict. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
 
 No per-instance create or delete RPC exists; instance changes go through
 `ApplyEvpnRuntime` as a full candidate. `GetEvpnRuntime` now reports the daemon-owned ADR-0063
@@ -5529,6 +5539,8 @@ JSON
 ```
 
 A non-`validate_only` request commits when the candidate is a no-op, a
+binding-only or `[evpn_core_isolation]`-only change (the plan's
+`bindings_changed` is true and the EVPN model generation does not advance), a
 single L2VNI add, a single L2VNI delete that is not an Ethernet Segment member,
 a single L2VNI redefine with unchanged `ip_vrf` link metadata, a single IP-VRF
 add, a single standalone

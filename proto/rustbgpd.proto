@@ -6229,6 +6229,11 @@ message EvpnRuntimePlanSummary {
   // A pure relink leaves every row changeset empty, so this is the only field
   // that signals the apply was not a no-op.
   bool ip_vrf_references_changed = 6;
+  // True when an Ethernet Segment link binding (`interface`,
+  // `recovery_delay_seconds`) or `[evpn_core_isolation]` changes. These live
+  // outside the rows above, so a change to them alone leaves every changeset
+  // empty.
+  bool bindings_changed = 7;
 }
 
 message EvpnRuntimeChangeSummary {

@@ -9,6 +9,7 @@
 //! that merely stayed empty.
 
 mod established_import_claim;
+mod import_probe;
 mod restart_reconnect;
 mod staged_commit;
 
