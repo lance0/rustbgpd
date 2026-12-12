@@ -626,6 +626,98 @@ async fn collision_dump_unless_established_keeps_an_established_session() {
     );
 }
 
+/// Both `PeerCommand::Shutdown` and `PeerCommand::ShutdownUnlessEstablished`
+/// must send Cease/2 (`ADMINISTRATIVE_SHUTDOWN`) before closing TCP in
+/// `OpenSent` and `OpenConfirm`, and send nothing in `Connect` and `Active`.
+#[tokio::test]
+async fn shutdown_commands_send_cease_in_open_sent_and_open_confirm_only() {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Shutdown,
+        ShutdownUnlessEstablished,
+    }
+    #[derive(Clone, Copy)]
+    enum State {
+        Connect,
+        Active,
+        OpenSent,
+        OpenConfirm,
+    }
+
+    for kind in [Kind::Shutdown, Kind::ShutdownUnlessEstablished] {
+        for state in [
+            State::Connect,
+            State::Active,
+            State::OpenSent,
+            State::OpenConfirm,
+        ] {
+            let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+            let mut server = match state {
+                State::Connect => {
+                    session.drive_fsm(Event::ManualStart).await;
+                    assert_eq!(session.fsm.state(), SessionState::Connect);
+                    None
+                }
+                State::Active => {
+                    session.drive_fsm(Event::ManualStart).await;
+                    session.drive_fsm(Event::TcpConnectionFails).await;
+                    assert_eq!(session.fsm.state(), SessionState::Active);
+                    None
+                }
+                State::OpenSent => {
+                    let (client, server) = connected_stream_pair().await;
+                    session.test_install_stream(client);
+                    session.drive_fsm(Event::ManualStart).await;
+                    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+                    Some(server)
+                }
+                State::OpenConfirm => {
+                    let (client, server) = connected_stream_pair().await;
+                    session.test_install_stream(client);
+                    session.drive_fsm(Event::ManualStart).await;
+                    session
+                        .drive_fsm(Event::OpenReceived(notification_gr_open(false)))
+                        .await;
+                    assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
+                    Some(server)
+                }
+            };
+
+            let flow = match kind {
+                Kind::Shutdown => session.handle_command(PeerCommand::Shutdown).await,
+                Kind::ShutdownUnlessEstablished => {
+                    let (reply, rx) = oneshot::channel();
+                    let flow = session
+                        .handle_command(PeerCommand::ShutdownUnlessEstablished {
+                            reply,
+                            ticket: crate::handle::CommandTicket::default(),
+                        })
+                        .await;
+                    assert!(rx.await.unwrap().unwrap());
+                    flow
+                }
+            };
+            assert_eq!(flow, std::ops::ControlFlow::Break(()));
+            session.join_closed_writer().await;
+
+            if let Some(server) = server.as_mut() {
+                let notif = read_until_notification(server).await;
+                assert_eq!(notif.code, NotificationCode::Cease);
+                assert_eq!(notif.subcode, cease_subcode::ADMINISTRATIVE_SHUTDOWN);
+            } else {
+                assert_eq!(
+                    session.fsm.state(),
+                    match state {
+                        State::Connect => SessionState::Connect,
+                        State::Active => SessionState::Active,
+                        _ => unreachable!(),
+                    }
+                );
+            }
+        }
+    }
+}
+
 /// A conditional retirement whose caller stopped waiting is withdrawn: the
 /// session reaching it later neither dumps nor shuts down, whatever its
 /// state, and keeps running.
