@@ -2012,6 +2012,27 @@ impl PeerSession {
                 self.answer_state_query(reply);
                 ControlFlow::Continue(())
             }
+            PeerCommand::ConfirmDownImport { reply } => {
+                // A read from the manager could overtake a held UPDATE or End.
+                // Wait for inherited delivery, not for our own PeerUp: the
+                // predecessor ID outlives its End. The RIB checks for any
+                // remaining registration, staged context or retained rows.
+                let session_id = self.session_identity.id;
+                if self.fsm.state() != SessionState::Established
+                    && self.rib_backlog.is_empty()
+                    && self.rib_reserve.is_none()
+                    && self.established.registration().pending_tail().is_none()
+                {
+                    let _ = self
+                        .rib_tx
+                        .try_send(RibUpdate::ConfirmImportRollbackTeardown {
+                            peer: self.rib_peer(),
+                            session_id,
+                            reply,
+                        });
+                }
+                ControlFlow::Continue(())
+            }
             PeerCommand::QueryWarmCheckpointState { reply } => {
                 let neg = self.fsm.negotiated().or(self.negotiated.as_deref());
                 let mut negotiated_families = neg
