@@ -4137,6 +4137,7 @@ impl RibManager {
     }
 
     pub(super) fn complete_initial_selection_replay(&mut self, peer: PeerId) {
+        let was_retained = self.retain_initial_group_admitted(peer);
         let still_held = self.eor.families(peer).any(|family| {
             matches!(
                 family,
@@ -4170,6 +4171,9 @@ impl RibManager {
             record.selection_partial_caught_up = false;
             record.selection_initial_admitted = [0; 8];
             record.selection_initial_admitted_valid = false;
+        }
+        if was_retained && !self.retain_initial_group_admitted(peer) {
+            self.publish_adj_out_after_retained(peer);
         }
     }
 
@@ -4224,6 +4228,31 @@ impl RibManager {
         {
             self.release_group_admitted_keys(peer);
         }
+    }
+
+    /// Publish the counts once the last initial-selection hold clears. This
+    /// is the common seam for every caller that completes the hold.
+    fn publish_adj_out_after_retained(&mut self, peer: PeerId) {
+        let private = self.adj_ribs_out.get(&peer).map(AdjRibOut::family_lens);
+        let unicast = self
+            .grouped_advertised_unicast_lens(peer)
+            .unwrap_or_else(|| private.map_or([0; 2], |lens| lens.unicast));
+        let vpn = self
+            .grouped_vpn_advertised_lens(peer)
+            .unwrap_or_else(|| private.map_or([0; 2], |lens| lens.vpn));
+        let series = self.peer_series(peer);
+        super::helpers::set_adj_rib_out_prefixes(
+            &series,
+            super::helpers::UNICAST_FAMILIES,
+            unicast,
+        );
+        super::helpers::set_adj_rib_out_prefixes(&series, super::helpers::L3VPN_FAMILIES, vpn);
+        if self.outbound_prefix_limits.contains_key(&peer) {
+            self.refresh_outbound_limit_gauges(peer);
+        } else {
+            self.refresh_outbound_usage_gauges(peer);
+        }
+        self.recover_outbound_limit_headroom(peer);
     }
 
     pub(in crate::manager) fn release_group_admitted_keys(&mut self, peer: PeerId) {
@@ -5075,29 +5104,10 @@ impl RibManager {
             });
         }
         self.refresh_group_residue_gauge();
-        // The gauges followed the retained receipt, or stood still once an
-        // uncounted send cleared it. The table describes the wire again.
+        // Republish after the member counters are exact again; the hold seam
+        // above may have published before this resync recomputed them.
         if was_retained && !self.retain_initial_group_admitted(peer) {
-            let private = self.adj_ribs_out.get(&peer).map(AdjRibOut::family_lens);
-            let unicast = self
-                .grouped_advertised_unicast_lens(peer)
-                .unwrap_or_else(|| private.map_or([0; 2], |lens| lens.unicast));
-            let vpn = self
-                .grouped_vpn_advertised_lens(peer)
-                .unwrap_or_else(|| private.map_or([0; 2], |lens| lens.vpn));
-            let series = self.peer_series(peer);
-            super::helpers::set_adj_rib_out_prefixes(
-                &series,
-                super::helpers::UNICAST_FAMILIES,
-                unicast,
-            );
-            super::helpers::set_adj_rib_out_prefixes(&series, super::helpers::L3VPN_FAMILIES, vpn);
-            if self.outbound_prefix_limits.contains_key(&peer) {
-                self.refresh_outbound_limit_gauges(peer);
-            } else {
-                self.refresh_outbound_usage_gauges(peer);
-            }
-            self.recover_outbound_limit_headroom(peer);
+            self.publish_adj_out_after_retained(peer);
         }
     }
 

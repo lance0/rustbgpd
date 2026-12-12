@@ -1999,3 +1999,5 @@ mod vpn_flowspec;
 mod work_scaling;
 
 mod llgr_add_path_retention;
+
+mod advertised_gauge_after_hold;
