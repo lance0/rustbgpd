@@ -4298,8 +4298,6 @@ fn received_flowspec_route_to_proto(
         validation: validation.into(),
         reason: row.reason.unwrap_or_default().into(),
         pending: row.pending,
-        stale: row.route.is_stale,
-        llgr_stale: row.route.is_llgr_stale,
     }
 }
 
@@ -9607,8 +9605,6 @@ mod tests {
                 validation: proto::FlowSpecValidationStatus::Infeasible as i32,
                 reason: "originator_mismatch".into(),
                 pending: true,
-                stale: false,
-                llgr_stale: false,
             }]
         );
     }
@@ -12672,14 +12668,6 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(fs_recv.received_routes.len(), 1, "{phase}: fs recv len");
-        assert_eq!(
-            (
-                fs_recv.received_routes[0].stale,
-                fs_recv.received_routes[0].llgr_stale
-            ),
-            expected,
-            "{phase}: fs recv outer flags"
-        );
         let nested = fs_recv.received_routes[0].route.as_ref().unwrap();
         assert_eq!(
             (nested.stale, nested.llgr_stale),

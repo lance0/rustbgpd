@@ -2622,11 +2622,17 @@ peer's retained, post-import-policy candidates instead, including nonselected
 and infeasible rules. `afi_safi` narrows all three views. Invalid peer addresses
 are rejected before the query reaches the RIB. The address `0.0.0.0` selects
 the rules injected through `InjectionService`; see the
-[FlowSpec injection contract](#flowspec-injection-contract). Both
-`FlowSpecRouteEntry` and `ReceivedFlowSpecRouteEntry` carry additive `stale`
-(RFC 4724 Graceful Restart) and `llgr_stale` (RFC 9494 Long-Lived Graceful
-Restart) booleans matching `Route`, `VpnRouteEntry`, `LabeledRouteEntry`, and
-`RtcRouteEntry`.
+[FlowSpec injection contract](#flowspec-injection-contract). Each
+`FlowSpecRouteEntry` (including the nested `route` inside
+`ReceivedFlowSpecRouteEntry`) reports `stale: true` while retained during a
+source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` while
+retained in the RFC 9494 Long-Lived Graceful Restart stale phase; both clear
+once the peer refreshes the rule. In the advertised view, FlowSpec distribution
+commits the updated best route without an identical-attribute skip, so an
+advertised FlowSpec row reports `stale: true` as soon as the source peer enters
+GR and `llgr_stale: true` after LLGR promotion (unlike an already-advertised
+EVPN row, which keeps what was sent on the wire during GR until `LLGR_STALE`
+triggers re-advertisement).
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -2984,14 +2990,15 @@ source and group as `"*"` or IP strings. Flags remain payload and do not form
 part of the key. Type 6 is alpha relay support; see the
 [SMET boundary](rfc-notes.md#type-6-smet-reflection).
 
-`EvpnRouteEntry` also carries additive `stale` (field 19, RFC 4724 Graceful
-Restart) and `llgr_stale` (field 20, RFC 9494 Long-Lived Graceful Restart)
-booleans across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
-`ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. As in
-unicast `ListAdvertisedRoutes`, an already-advertised row keeps what was sent
-on the wire during GR (when attributes do not change) and updates to
-`llgr_stale: true` on LLGR promotion when `LLGR_STALE` triggers a
-re-advertisement.
+`EvpnRouteEntry` reports `stale: true` (field 19) while retained during a
+source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` (field
+20) while retained in the RFC 9494 Long-Lived Graceful Restart stale phase
+across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
+`ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events; both
+clear once the peer refreshes the route. In `ListAdvertisedEvpnRoutes`, an
+already-advertised row keeps what was sent on the wire during GR (when
+attributes do not change) and updates to `llgr_stale: true` on LLGR promotion
+when `LLGR_STALE` triggers a re-advertisement.
 
 ### Explain an exact EVPN route
 

@@ -5007,12 +5007,6 @@ message ReceivedFlowSpecRouteEntry {
   // The last completed result above can coexist with pending revalidation.
   // A live status: a paged walk's page_version does not fence it.
   bool pending = 6;
-  // True while this route is retained as stale during a peer graceful
-  // restart (RFC 4724).
-  bool stale = 7;
-  // True while this route is in the RFC 9494 long-lived graceful
-  // restart stale phase.
-  bool llgr_stale = 8;
 }
 
 message ListFlowSpecResponse {

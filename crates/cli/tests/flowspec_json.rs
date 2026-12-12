@@ -229,8 +229,6 @@ async fn flowspec_json_covers_proto_fields() {
                 validation: proto::FlowSpecValidationStatus::Feasible.into(),
                 reason: String::new(),
                 pending: false,
-                stale: true,
-                llgr_stale: false,
             },
             proto::ReceivedFlowSpecRouteEntry {
                 route: Some(llgr_route),
@@ -239,8 +237,6 @@ async fn flowspec_json_covers_proto_fields() {
                 validation: proto::FlowSpecValidationStatus::Feasible.into(),
                 reason: String::new(),
                 pending: false,
-                stale: false,
-                llgr_stale: true,
             },
         ],
         ..Default::default()
@@ -254,12 +250,14 @@ async fn flowspec_json_covers_proto_fields() {
     let output = run(&["--json", "flowspec", "received", "192.0.2.1"]);
     assert!(output.status.success(), "{output:?}");
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows[0]["stale"], true);
-    assert_eq!(rows[0]["route"]["stale"], true);
+    assert!(rows[0].get("stale").is_none());
     assert!(rows[0].get("llgr_stale").is_none());
-    assert_eq!(rows[1]["llgr_stale"], true);
-    assert_eq!(rows[1]["route"]["llgr_stale"], true);
+    assert_eq!(rows[0]["route"]["stale"], true);
+    assert!(rows[0]["route"].get("llgr_stale").is_none());
     assert!(rows[1].get("stale").is_none());
+    assert!(rows[1].get("llgr_stale").is_none());
+    assert_eq!(rows[1]["route"]["llgr_stale"], true);
+    assert!(rows[1]["route"].get("stale").is_none());
     server
         .state
         .list_flowspec_response
@@ -559,8 +557,6 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
                     String::new()
                 },
                 pending: *pending,
-                stale: false,
-                llgr_stale: false,
             })
             .collect(),
         received_view: true,
@@ -669,8 +665,6 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
             validation: 99,
             reason: String::new(),
             pending: false,
-            stale: false,
-            llgr_stale: false,
         }],
         received_view: true,
         advertised_view: false,

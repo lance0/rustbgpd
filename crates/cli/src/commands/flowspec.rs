@@ -132,28 +132,17 @@ fn validation_name(validation: i32) -> &'static str {
 }
 
 fn received_route_to_json(row: &crate::proto::ReceivedFlowSpecRouteEntry) -> serde_json::Value {
-    let mut value = serde_json::json!({
+    serde_json::json!({
         "route": row.route.as_ref().map(route_to_json),
         "path_id": row.path_id,
         "selected": row.selected,
         "validation": validation_name(row.validation),
         "reason": row.reason,
         "pending": row.pending,
-    });
-    if row.stale {
-        value["stale"] = serde_json::json!(true);
-    }
-    if row.llgr_stale {
-        value["llgr_stale"] = serde_json::json!(true);
-    }
-    value
+    })
 }
 
-fn print_route(
-    route: &crate::proto::FlowSpecRouteEntry,
-    extra_stale: bool,
-    extra_llgr_stale: bool,
-) -> Result<(), CliError> {
+fn print_route(route: &crate::proto::FlowSpecRouteEntry) -> Result<(), CliError> {
     let components: Vec<String> = route.components.iter().map(format_component).collect();
     let actions: Vec<String> = route.actions.iter().map(format_action).collect();
     let scope = if route.rd.is_empty() {
@@ -169,9 +158,7 @@ fn print_route(
             output::lease_text(&route.injection_owner, route.lease_remaining_ms)
         )
     };
-    let stale = route.stale || extra_stale;
-    let llgr_stale = route.llgr_stale || extra_llgr_stale;
-    let marker = output::format_stale_marker(stale, llgr_stale);
+    let marker = output::format_stale_marker(route.stale, route.llgr_stale);
     outln!(
         "{marker} match [{}] action [{}] from {} ({}){scope}{lease}",
         components.join(", "),
@@ -275,7 +262,7 @@ pub async fn list(
         } else {
             for row in &resp.received_routes {
                 if let Some(route) = &row.route {
-                    print_route(route, row.stale, row.llgr_stale)?;
+                    print_route(route)?;
                 }
                 outln!(
                     "    path-id={} selected={} validation={} pending={} reason={}",
@@ -298,7 +285,7 @@ pub async fn list(
         outln!("No FlowSpec routes")?;
     } else {
         for route in &resp.routes {
-            print_route(route, false, false)?;
+            print_route(route)?;
         }
     }
     Ok(())

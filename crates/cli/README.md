@@ -376,9 +376,10 @@ the last completed result; a candidate with no completed result reports
 `validation: "pending"`. This command requires a daemon that acknowledges the
 received view and does not fall back to selected routes on older servers.
 Ordinary `rbgp flowspec` and its JSON shape remain the selected-route view.
-Rows retained under Graceful Restart or Long-Lived Graceful Restart show the
+Rules retained under Graceful Restart or Long-Lived Graceful Restart show the
 `S` (GR stale) or `L` (LLGR stale) marker in human output and include `"stale":
-true` or `"llgr_stale": true` in JSON when set (omitted when fresh).
+true` or `"llgr_stale": true` in JSON when set (under `route` in `rbgp flowspec
+received --json`, omitted when fresh).
 
 `rbgp flowspec advertised PEER` shows the committed post-export-policy rules
 toward one destination peer. Each row's `peer_address` is the source peer,
