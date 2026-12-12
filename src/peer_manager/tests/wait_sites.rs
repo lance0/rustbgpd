@@ -145,7 +145,6 @@ enum Drive {
     },
     MaxPrefixRestart,
     OutboundRefresh,
-    HotExportKnobs,
     GracefulShutdown,
     OutboundReplay,
     /// Reload settlement publishes the configured-owner catalogue to the RIB.
@@ -285,10 +284,6 @@ fn hold_first_replay(command: &PeerCommand, index: usize) -> SessionAction {
 
 fn is_outbound_refresh(update: &RibUpdate) -> bool {
     matches!(update, RibUpdate::RefreshPeerOutbound { .. })
-}
-
-fn is_outbound_confirm(update: &RibUpdate) -> bool {
-    matches!(update, RibUpdate::ConfirmPeerOutbound { .. })
 }
 
 fn is_prestage(update: &RibUpdate) -> bool {
@@ -909,20 +904,6 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "lifecycle.rs::refresh_peer_outbound_in_rib",
-        awaits: "RibUpdate::ConfirmPeerOutbound after the session acknowledged an IPv6 unlock",
-        drive: Drive::HotExportKnobs,
-        rib: RibHold::Reply(is_outbound_confirm),
-        session: answer_all,
-        additional_entry: Some("hot_update_peer_in_place"),
-        window: HELD_FOREVER,
-        contract: Contract::Fenced {
-            reason: "the session has candidate knobs while manager metadata retains prior \
-                     values until the RIB confirms the unlock; reads would mix the two",
-        },
-        completion: Completion::Finished,
-    },
-    WaitSite {
         site: "mod.rs::await_session_sweep",
         awaits: "per-peer session commands of a lifecycle sweep, all at once (here the \
                  graceful-shutdown toggles)",
@@ -1208,7 +1189,6 @@ fn answer_rib(
         }
         RibUpdate::ReplacePeerExportPolicy { reply, .. }
         | RibUpdate::RefreshPeerOutbound { reply, .. }
-        | RibUpdate::ConfirmPeerOutbound { reply, .. }
         | RibUpdate::ReevaluatePeerExportPolicies { reply, .. } => {
             let _ = reply.send(Ok(()));
         }
@@ -1644,7 +1624,6 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
-        | Drive::HotExportKnobs
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
         | Drive::MaxPrefixRestart
@@ -1823,15 +1802,6 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .refresh_outbound(key(peers[0]))
             .await
             .map_err(|error| error.to_string()),
-        Drive::HotExportKnobs => {
-            let peer = key(peers[0]);
-            let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
-            config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
-            manager
-                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change, &mut super::super::policy::CleanStateQueryWindow::default())
-                .await
-                .map_err(|error| error.to_string())
-        }
         Drive::GracefulShutdown => manager
             .set_graceful_shutdown(Some(key(peers[0])), true)
             .await
@@ -2216,7 +2186,6 @@ async fn run(row: &WaitSite) {
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
-        | Drive::HotExportKnobs
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
         | Drive::ConfiguredOwnerPublication

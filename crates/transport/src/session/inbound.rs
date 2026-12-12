@@ -1491,10 +1491,7 @@ impl PeerSession {
     /// family becoming sendable) ahead of held input when everything held
     /// is this session's own inbound route input; anything else held (a
     /// `PeerUp` carrying the old policy, a session end, a refresh marker,
-    /// session context) keeps the message in order behind it. A family
-    /// unlock is acknowledged on admission, which is then immediate while the
-    /// channel has room, so the peer manager's update deadline is met during
-    /// a burst.
+    /// session context) keeps the message in order behind it.
     ///
     /// The held routes are never sent back to this peer, but they can change
     /// the best path for a prefix the command re-exports to it. Going ahead
@@ -1531,13 +1528,26 @@ impl PeerSession {
         }
     }
 
-    /// Whether anything but this session's own export-policy report waits
-    /// for the RIB. The report only repeats what the peer manager's command
-    /// tells the RIB, so waiting with it is no overload.
+    /// Whether anything other than this session's own outbound control updates
+    /// (export-policy report or IPv6 family unlock) waits for the RIB. Neither
+    /// represents backed-up inbound traffic or session lifecycle, so waiting
+    /// with them is no overload and does not refuse follow-up edits (such as
+    /// undoing an IPv6 next-hop change while the RIB queue is still full).
     pub(super) fn holds_for_rib(&self) -> bool {
+        self.rib_backlog.iter().any(|(held, _)| {
+            !matches!(
+                held,
+                RibUpdate::SetPeerSessionExportPolicy { .. } | RibUpdate::PeerFamilySendable { .. }
+            )
+        })
+    }
+
+    /// Whether a `PeerFamilySendable` unlock is still waiting in `rib_backlog`
+    /// for RIB admission.
+    pub(super) fn has_pending_family_unlock(&self) -> bool {
         self.rib_backlog
             .iter()
-            .any(|(held, _)| !matches!(held, RibUpdate::SetPeerSessionExportPolicy { .. }))
+            .any(|(held, _)| matches!(held, RibUpdate::PeerFamilySendable { .. }))
     }
 
     /// Tell the RIB which export policy this session now holds. A message
@@ -1681,6 +1691,7 @@ impl PeerSession {
     fn on_rib_admission(&mut self, then: OnRibAdmission) {
         match then {
             OnRibAdmission::Nothing => {}
+            #[cfg(test)]
             OnRibAdmission::Acknowledge(reply) => reply(),
             OnRibAdmission::Registered(registration) => {
                 self.established.publish_registered();
@@ -4946,6 +4957,7 @@ pub(super) enum OnRibAdmission {
     Nothing,
     /// A command whose caller acts on the RIB next: reply once the RIB has
     /// admitted its message. Dropped unsent when the message is.
+    #[cfg(test)]
     Acknowledge(Box<dyn FnOnce() + Send>),
     /// The session's `PeerUp`: the RIB now knows this session.
     Registered(rustbgpd_rib::update::ExportRegistration),

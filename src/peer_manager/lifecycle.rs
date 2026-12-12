@@ -13,7 +13,7 @@ use rustbgpd_transport::{PeerCommand, PeerCommandError};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::oneshot;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::policy_admin::apply_config_event;
 
@@ -2276,46 +2276,10 @@ impl PeerManager {
         // only that member's wire update rather than failing the edit.
         //
         // When the session already queued the IPv6 family unlock's
-        // full-table resync and no other export knob changed, the RIB only
-        // confirms the unlock, which needs no replay. That check runs BEFORE
-        // bookkeeping: a failure returns Err with live knobs changed but
-        // stored transport config still old. Applying the stored prior
-        // through normal change detection cannot prove restoration; owned
-        // callers must fence this uncertainty.
-        if export_knobs_changed && ipv6_unlock_only && !remove_private_as_changed {
-            match self
-                .refresh_peer_outbound_in_rib(
-                    &peer,
-                    OperatorReadAdmission::Fenced {
-                        reason: "session knobs changed but manager metadata awaits unlock confirmation",
-                    },
-                    true,
-                    // Every production caller is settlement-owned, and a
-                    // miss here fences: wait for the RIB.
-                    None,
-                )
-                .await
-            {
-                Err(error) => {
-                    return Err(PeerLifecycleError::Internal(format!(
-                        "failed to confirm the IPv6 unlock after hot-applying export knobs to {peer}: {error}"
-                    )));
-                }
-                // "not registered for outbound updates" is expected for a
-                // peer not yet Established — the next PeerUp emits from the
-                // updated config.
-                Ok(Err(RibCommandError::NotFound(error))) => debug!(
-                    %peer, %error,
-                    "RIB declined IPv6 unlock confirmation (peer likely not yet Established)"
-                ),
-                Ok(Err(error)) => {
-                    return Err(PeerLifecycleError::Internal(format!(
-                        "RIB did not confirm IPv6 unlock for {peer}: {error}"
-                    )));
-                }
-                Ok(Ok(())) => {}
-            }
-        } else if export_knobs_changed {
+        // full-table resync and no other export knob changed, the unlock
+        // itself drives the IPv6 emission once admitted to the RIB, so no
+        // separate outbound refresh is queued.
+        if export_knobs_changed && (!ipv6_unlock_only || remove_private_as_changed) {
             let rib_peer = self.rib_peer_of(&peer);
             self.request_outbound_refresh(vec![rib_peer]);
         }
@@ -3951,12 +3915,10 @@ impl PeerManager {
         &mut self,
         peer: &PeerKey,
         admission: OperatorReadAdmission,
-        confirm_unlock: bool,
         bound: Option<std::time::Duration>,
     ) -> Result<Result<(), RibCommandError>, String> {
         let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
         let rib_peer = self.rib_peer_of(peer);
-        let session_id = self.peers.get(peer).map_or(0, ManagedPeer::session_id);
         // Only reachable with a bound.
         let timed_out = || {
             format!(
@@ -3975,17 +3937,9 @@ impl PeerManager {
                 return Err(timed_out());
             }
             let (reply, response) = oneshot::channel();
-            permit.send(if confirm_unlock {
-                RibUpdate::ConfirmPeerOutbound {
-                    peer: rib_peer,
-                    session_id,
-                    reply,
-                }
-            } else {
-                RibUpdate::RefreshPeerOutbound {
-                    peer: rib_peer,
-                    reply,
-                }
+            permit.send(RibUpdate::RefreshPeerOutbound {
+                peer: rib_peer,
+                reply,
             });
             response
                 .await
@@ -4030,7 +3984,6 @@ impl PeerManager {
             .refresh_peer_outbound_in_rib(
                 &peer,
                 OperatorReadAdmission::Served,
-                false,
                 Some(super::RIB_REPLY_TIMEOUT),
             )
             .await

@@ -62,8 +62,7 @@ fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
         | RibUpdate::ReleasePeer { peer }
         | RibUpdate::RebindPeer { peer, .. }
         | RibUpdate::RefreshPeerOutbound { peer, .. }
-        | RibUpdate::ReplayPeerOutbound { peer, .. }
-        | RibUpdate::ConfirmPeerOutbound { peer, .. } => Some(*peer),
+        | RibUpdate::ReplayPeerOutbound { peer, .. } => Some(*peer),
         _ => next.session_peer(),
     }
 }

@@ -1815,9 +1815,8 @@ async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() 
             },
             None,
         ),
-        command(|reply| RibUpdate::ConfirmPeerOutbound {
+        command(|reply| RibUpdate::RefreshPeerOutbound {
             peer: peer_v4(OTHER),
-            session_id: 0,
             reply,
         }),
         (
