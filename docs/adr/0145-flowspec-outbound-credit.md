@@ -44,6 +44,14 @@ as a destination prefix, a protocol and a port: about 208 bytes for one
 unit. With 150 peers that stop reading, that is a calculated 3.25 GiB of
 queued rules, the same as before this change.
 
+The credit does not cover recovery. A recovering peer can hold at most one
+whole-family FlowSpec message on top of its credit, as large as the rules
+that changed, up to the whole table. With the 32-term rules above, a peer
+that reads briefly and stops again held 24 MiB in a measured run with
+16,384 rules and 56 MiB with 65,536, against 12.8 MiB of credit. For 150
+such peers that is a calculated 3.5 GiB and 8.2 GiB, down from 12.3 GiB and
+17.1 GiB. The message itself is the same size as before this change.
+
 This limits ordinary queue growth, not process memory. A pass admitted
 below the limit may cross it. Earlier charges survive changes in peer count.
 The advertised table, shared attributes and spare batch capacity do not
