@@ -337,6 +337,9 @@ fn component_type(token: &str) -> Option<(&'static str, u32, &str)> {
 /// Parse a component like "dest=10.0.0.0/24" or "port==80".
 fn parse_component(s: &str) -> Result<FlowSpecComponent, String> {
     let text = s.trim();
+    if text.is_empty() {
+        return Err("--match value is empty".into());
+    }
     let (type_name, type_code, rest) = component_type(text).ok_or_else(|| {
         let candidate = text
             .split(['=', '<', '>', '!'])
@@ -387,8 +390,12 @@ fn split_components(raw: &[String]) -> Vec<String> {
         for token in occurrence.split_whitespace() {
             if component_type(token).is_some() && !current.is_empty() {
                 // The listing's ", " between components is not part of the
-                // value. Commas inside an expression (`==80, ==443`) stay.
-                if current.ends_with(',') {
+                // value. Commas inside an expression (`==80, ==443`) stay,
+                // and so does any comma that is not the single one glued to
+                // the value (`a , b`, `a,, b`): the daemon refuses those.
+                if let Some(value) = current.strip_suffix(',')
+                    && !value.ends_with(|c: char| c == ',' || c.is_whitespace())
+                {
                     current.pop();
                 }
                 components.push(std::mem::take(&mut current));
@@ -398,11 +405,21 @@ fn split_components(raw: &[String]) -> Vec<String> {
             }
             current.push_str(token);
         }
-        if !current.is_empty() {
+        // A blank occurrence stays as an empty component so parsing refuses
+        // it; dropping it would widen the rule.
+        if !current.is_empty() || occurrence.trim().is_empty() {
             components.push(current);
         }
     }
     components
+}
+
+/// Parse every `--match` of `add` and `delete` into components.
+fn parse_match(raw: &[String]) -> Result<Vec<FlowSpecComponent>, String> {
+    split_components(raw)
+        .iter()
+        .map(|text| parse_component(text))
+        .collect()
 }
 
 /// Parse every `--action`. The daemon takes one rate, packet rate, DSCP
@@ -510,11 +527,7 @@ pub async fn add(
     json: bool,
 ) -> Result<(), CliError> {
     validate_vpn_scope(family, &rd, &route_targets)?;
-    let parsed_components: Vec<FlowSpecComponent> = split_components(components)
-        .iter()
-        .map(|s| parse_component(s))
-        .collect::<Result<_, _>>()
-        .map_err(CliError::Argument)?;
+    let parsed_components = parse_match(components).map_err(CliError::Argument)?;
     let parsed_actions = parse_actions(actions).map_err(CliError::Argument)?;
 
     let mut client =
@@ -561,11 +574,7 @@ pub async fn delete(
     json: bool,
 ) -> Result<(), CliError> {
     validate_vpn_scope(family, &rd, &[])?;
-    let parsed_components: Vec<FlowSpecComponent> = split_components(components)
-        .iter()
-        .map(|s| parse_component(s))
-        .collect::<Result<_, _>>()
-        .map_err(CliError::Argument)?;
+    let parsed_components = parse_match(components).map_err(CliError::Argument)?;
 
     let mut client =
         InjectionServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -773,6 +782,36 @@ mod tests {
             .map(|text| parse_component(text).unwrap())
             .collect();
         assert_eq!(parsed, originals, "listed as {listed:?}");
+    }
+
+    #[test]
+    fn a_blank_match_is_refused_alone_and_beside_a_valid_one() {
+        // `add` and `delete` both parse through `parse_match`.
+        for blank in ["", "  ", "\t"] {
+            let alone = parse_match(&[blank.to_string()]).unwrap_err();
+            assert_eq!(alone, "--match value is empty", "{blank:?}");
+            for raw in [
+                [blank.to_string(), "port==80".to_string()],
+                ["port==80".to_string(), blank.to_string()],
+            ] {
+                assert_eq!(parse_match(&raw).unwrap_err(), alone, "{raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stray_commas_are_kept_for_the_daemon_to_refuse() {
+        for (text, kept) in [
+            ("dest=10.0.0.0/8 , port==80", "dest=10.0.0.0/8 ,"),
+            ("dest=10.0.0.0/8,, port==80", "dest=10.0.0.0/8,,"),
+            ("dest=10.0.0.0/8, port==80", "dest=10.0.0.0/8"),
+        ] {
+            assert_eq!(
+                split_components(&[text.to_string()]),
+                vec![kept, "port==80"],
+                "{text}"
+            );
+        }
     }
 
     #[test]
