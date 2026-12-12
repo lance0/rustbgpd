@@ -2335,7 +2335,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh or an ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, no member is both unlimited and past its initial replay or a paced reconcile, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: no member has an open session, members are ungrouped, in different groups, take different policies or send more than one family, no member is both unlimited and past its initial replay or a paced reconcile, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
@@ -2345,7 +2345,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
-| `source_changed` | A session or RPKI/ASPA snapshot the reload depends on changed |
+| `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed |
 | `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
@@ -2382,6 +2382,12 @@ run. A reconcile that falls back after it
 starts counts its own cause once, as an `initial_replay` does. A selection
 hold, an owed-row cap eviction and a table below the threshold are not
 counted.
+
+A paged export-policy reload or rollback skips peers that have already
+disconnected. If a writer closes during the build, the other ready members
+keep their pages. The batch returns that peer for a separate policy check.
+The session end and any reconnect wait behind the batch, so the surviving
+members receive withdrawals for routes the old session supplied.
 
 For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each
@@ -4010,7 +4016,8 @@ records for a later outage.
    daemon is waiting out the deferred reconnect that follows an unplanned
    teardown. Each consecutive NOTIFICATION teardown (sent or received,
    including an OPEN exchange that ends in one, such as an ASN mismatch or
-   a repeated hold-timer expiry), and each time the peer drops TCP without a
+   a repeated hold-timer expiry, as well as automated EVPN recovery resets
+   on provenance exhaustion), and each time the peer drops TCP without a
    NOTIFICATION in `OpenConfirm` or `Established`, doubles that wait, starting from
    `connect_retry_secs` (default 5 s) and capped at 300 s. The wait is also
    `reconnect_in_seconds` in the JSON output and in `NeighborState`. The API
@@ -4028,7 +4035,7 @@ records for a later outage.
    one restarting with graceful restart, is not refused.
    The streak clears after the session stays Established for five minutes, on
    `rbgp neighbor <addr> enable` while the session is in Idle, or on an
-   administrative reset. In `Connect` or `Active`, a refused dial gets two
+   operator administrative reset (`rbgp neighbor <addr> reset`). In `Connect` or `Active`, a refused dial gets two
    1 s retries and then the same doubling curve; a dial that gets no answer
    doubles the interval from `connect_retry_secs` on each miss, up to 300 s.
    A dial that times out first (the 30 s connect timeout or the kernel's SYN

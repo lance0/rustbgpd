@@ -4,6 +4,8 @@
 //! feeds it. Nothing outside these tests configures a limit, so the seam
 //! tests also pin the unlimited path that every peer takes today.
 
+mod clean_release;
+
 use crate::PeerId;
 use crate::test_support::peer_v4;
 use std::collections::HashSet;

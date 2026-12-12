@@ -187,6 +187,7 @@ case "${1:-all}" in
     dataplane_remote_mac) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_programs_remote_mac_with_extern_learn" ;;
     vlan_local_mac_attribution) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_attributes_vlan_local_mac_observations" ;;
     macip_vlan_attribution) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_attributes_vlan_mac_ip_observations" ;;
+    port_permanent_mac_filter) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_ignores_port_permanent_macs_in_vlan_unaware_and_aware_bridges" ;;
     svd_fdb_vni)        TEST_BIN="netns_svd"; FILTER="" ;;
     flood_list)         TEST_BIN="netns_flood"; FILTER="linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry" ;;
     svd_flood_list)     TEST_BIN="netns_flood"; FILTER="linux_reconcile_programs_svd_flood_rows_per_vni" ;;
@@ -201,7 +202,7 @@ case "${1:-all}" in
     l3_single_path_cycle) TEST_BIN="netns_l3_install"; FILTER="linux_dataplane_installs_and_withdraws_l3_triple" ;;
     l3_foreign_route_cycle) TEST_BIN="netns_l3_install"; FILTER="linux_dataplane_foreign_route_survives_l3_cycle" ;;
     *)
-        echo "ERROR: unknown filter '$1' — pick one of: spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle" >&2
+        echo "ERROR: unknown filter '$1' — pick one of: spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle" >&2
         exit 2
         ;;
 esac
