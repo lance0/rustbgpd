@@ -665,6 +665,7 @@ impl Dataplane for InMemoryDataplane {
         mac: MacAddress,
         vlan: Option<u16>,
     ) -> impl Future<Output = Result<Option<KernelFdbEntry>, DataplaneError>> + Send {
+        let silent = self.silent_removal(vni);
         let mut state = self.state.lock().expect("poisoned");
         state.remote_fdb_lookup_calls += 1;
         let delay = state.remote_fdb_lookup_delay;
@@ -687,6 +688,9 @@ impl Dataplane for InMemoryDataplane {
             Ok(state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned())
         };
         async move {
+            if let Some(wait) = silent {
+                return Err(wait.await);
+            }
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
@@ -1250,8 +1254,22 @@ impl InMemoryDataplane {
             } => match state.kernel.vxlans.get(name) {
                 Some(link) if managed_vxlan_has_exact_stamp(link, name, ownership_stamp) => {
                     let ifindex = link.ifindex;
+                    let vni = link.vni.and_then(|vni| EvpnInstanceId::new(vni).ok());
                     state.kernel.remove_vxlan(name);
                     destroy_netdev(state, ifindex);
+                    if let Some(vni) = vni {
+                        // Its rows go with it, and later calls miss the device.
+                        let rows: Vec<_> = state
+                            .kernel
+                            .iter_fdb()
+                            .filter(|((row_vni, _), _)| *row_vni == vni)
+                            .map(|((_, mac), row)| (mac, row.vlan))
+                            .collect();
+                        for (mac, vlan) in rows {
+                            state.kernel.remove_fdb_in_vlan(vni, mac, vlan);
+                        }
+                        state.remote_fdb_lookup_missing_vnis.insert(vni);
+                    }
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -2218,6 +2236,11 @@ impl NexthopOps for InMemoryDataplane {
         if !lands {
             return reply;
         }
+        if state.remote_fdb_lookup_missing_vnis.contains(&vni) {
+            return Err(DataplaneError::LinkNotFound {
+                name: format!("VXLAN target for VNI {vni}"),
+            });
+        }
         if state
             .kernel
             .find_fdb_in_vlan(vni, mac, vlan)
@@ -2642,9 +2665,9 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").self_unanswered_mac = mac;
     }
 
-    /// Let each removal of a leftover FDB row on this VNI wait 30 s and fail
-    /// without an answer: to the write if the flag is set, to the check before
-    /// it otherwise. Nothing reaches the kernel.
+    /// Let each removal of a leftover FDB row and each single-row lookup on
+    /// this VNI wait 30 s and fail without an answer: to the write if the flag
+    /// is set, to the check before it otherwise. Nothing reaches the kernel.
     pub fn set_silent_removals(&self, silent: Option<(EvpnInstanceId, bool)>) {
         self.state.lock().expect("poisoned").silent_removals = silent;
     }

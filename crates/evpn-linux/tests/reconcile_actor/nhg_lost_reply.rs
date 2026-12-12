@@ -761,3 +761,126 @@ async fn unsupported_lookup_does_not_keep_the_lost_write_pending() {
         h.shutdown().await;
     }
 }
+
+/// `macs` on a VXLAN device that this daemon manages, or removes if `device`
+/// is false.
+fn on_managed_device(generation: u64, macs: RemoteMacTable, device: bool) -> Arc<DataplaneIntent> {
+    let mut vxlans = BTreeMap::new();
+    if device {
+        let spec = rustbgpd_evpn::ManagedVxlanNetdevSpec {
+            vni: 100,
+            local_ip: ipa("10.0.0.1"),
+            dstport: 4789,
+            bridge: "br100".to_string(),
+        };
+        vxlans.insert("vxlan100".to_string(), spec);
+    }
+    let table = ManagedNetdevTable::from_maps("leaf-1".to_string(), BTreeMap::new(), vxlans);
+    let mut intent = Arc::unwrap_or_clone(intent(generation, instances(), macs));
+    intent.managed_netdevs = Arc::new(table);
+    Arc::new(intent)
+}
+
+/// The withdrawal of a group row fails once and the VXLAN device goes away,
+/// in the retry pass or already in the same one. The group is released
+/// either way, and a retry that is due runs before the device is removed.
+#[tokio::test(start_paused = true)]
+async fn failed_withdrawal_releases_its_group_when_the_device_is_removed() {
+    use rustbgpd_evpn::DataplaneOpKind::{RemoveFdbNhg, RemoveManagedVxlan};
+    for in_retry_pass in [true, false] {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            // Longer than the first backoff, so that the retry comes first.
+            coalesce_window: Duration::from_secs(1),
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.handle.set_links(BTreeMap::from([(
+            "br100".to_string(),
+            managed_link("br100", 10, true, Vec::new()),
+        )]));
+        h.intent_tx
+            .send(on_managed_device(1, grouped(&[1]), true))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(h.handle.kernel_snapshot().vxlans.contains_key("vxlan100"));
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        h.try_drain_reports().await;
+
+        h.handle
+            .inject_failure_unanswered(Some(remove(1)), "silent");
+        h.intent_tx
+            .send(on_managed_device(2, grouped(&[]), in_retry_pass))
+            .unwrap();
+        while h.report_rx.recv().await.unwrap().failed.is_empty() {}
+        h.intent_tx
+            .send(on_managed_device(3, grouped(&[]), false))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let reports = h.try_drain_reports().await;
+        assert!(!h.handle.kernel_snapshot().vxlans.contains_key("vxlan100"));
+        assert!(
+            h.handle.nexthop_ops().is_empty(),
+            "in_retry_pass={in_retry_pass}: {reports:?}"
+        );
+        if in_retry_pass {
+            let applied: Vec<_> = reports.iter().flat_map(|r| &r.applied).collect();
+            assert!(
+                matches!(applied[0].kind, RemoveFdbNhg { .. })
+                    && matches!(applied[1].kind, RemoveManagedVxlan { .. }),
+                "{applied:?}"
+            );
+        }
+        h.shutdown().await;
+    }
+}
+
+/// A single-row lookup without an answer ends the FDB cleanup at shutdown:
+/// the rows and nexthops that are left must not cost another wait.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_once_for_a_silent_lookup() {
+    for lost_write in [false, true] {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            drain_timeout: Duration::from_secs(600),
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let table = |group: bool| {
+            let mut macs = RemoteMacTable::builder();
+            let plain = entry(VTEPS[0], None);
+            let shared = entry_multi_homed(VTEPS[0], &[VTEPS[1]], 7);
+            for (id, entry) in [(1, plain.clone()), (2, plain), (3, shared)] {
+                if id != 3 || group {
+                    macs.insert(vni(100), mac(id), entry).unwrap();
+                }
+            }
+            macs.build()
+        };
+        publish(&mut h, 1, table(true)).await;
+        if lost_write {
+            h.handle.inject_lost_reply(remove(3), false);
+            h.handle.omit_remote_self_persistent(vni(100), None, mac(3));
+        } else {
+            h.handle.inject_fdb_nexthop_references_failure(
+                rustbgpd_evpn_linux::DataplaneError::Other("busy".into()),
+            );
+        }
+        publish(&mut h, 2, table(false)).await;
+        assert!(!h.handle.nexthop_ops().is_empty());
+
+        for id in [1, 2] {
+            h.handle
+                .omit_remote_self_persistent(vni(100), None, mac(id));
+        }
+        h.handle.set_silent_removals(Some((vni(100), false)));
+        let references = h.handle.fdb_nexthop_references_calls();
+        h.shutdown.cancel();
+        h.actor_join.await.unwrap();
+        assert_eq!(h.handle.silent_waits().len(), 1, "lost_write={lost_write}");
+        assert_eq!(
+            h.handle.fdb_nexthop_references_calls(),
+            references,
+            "the nexthop cleanup read the kernel again"
+        );
+    }
+}

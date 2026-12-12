@@ -3874,9 +3874,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .retain(|key| planned_managed.contains(key));
 
         // The sort is stable and all operations of one MAC share a retry
-        // entry, so a Remove stays directly before its Add.
+        // entry, so a Remove stays directly before its Add. Only the FDB part
+        // at the start of the plan is sorted, group member updates included:
+        // the removal of a managed device comes after it and must not
+        // overtake the withdrawal of a row on that device.
         let mut ops: Vec<&DataplaneOp> = plan.ops.iter().collect();
-        sort_failed_last(&mut ops, |op| match op {
+        let is_fdb_work = |op: &&&DataplaneOp| {
+            is_fdb_write(op) || matches!(op, DataplaneOp::UpdateFdbNhgMembers { .. })
+        };
+        let fdb_end = ops.iter().take_while(is_fdb_work).count();
+        sort_failed_last(&mut ops[..fdb_end], |op| match op {
             DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
                 Some((*vni, self.state.flood_retry.next_due_for((*vni, *dst))))
             }
@@ -4746,8 +4753,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///    create-from-missing and replace-on-drift.
     /// 3. **Stale tagged FDB rows from a prior daemon.** A kernel
     ///    FDB row's `nh_id` is in our tag space but neither tracked
-    ///    in `GroupOwnedMap` nor recorded in `OwnedSet`. Emits
-    ///    `remove_fdb_nhg_row` — but only when the `(VNI, MAC)` is
+    ///    in `GroupOwnedMap` nor recorded in `OwnedSet`. Collected for
+    ///    `remove_leftover_fdb` — but only when the `(VNI, MAC)` is
     ///    *also not in the current desired intent*: an apply
     ///    failure on a desired MAC must not cause the row to
     ///    disappear underneath the eventual install. Closes the
@@ -4756,8 +4763,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// 4. **Untracked tagged NHIDs in the kernel.** Folded into
     ///    `adopted_unreferenced`, then `cleanup_unreferenced_adoptions`
     ///    runs **in-line** against the snapshot we already have.
-    ///    The cleanup may retain the orphan this pass (the snapshot
-    ///    pre-dates step (3) FDB-row removals); the next drift
+    ///    The cleanup may retain the orphan this pass (the rows from
+    ///    step (3) are still there and removed later); the next drift
     ///    cycle deletes it cleanly with a fresh snapshot. Keeping
     ///    `adoption_done` sticky avoids reopening the startup
     ///    adoption-dump path on the next reconcile pass, which
@@ -6398,7 +6405,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         stale_vni: EvpnInstanceId,
         stale_rows: &[(FdbVlanKey, u32)],
     ) -> bool {
-        for &((vni, vlan, mac), nh_id) in stale_rows.iter().filter(|(key, _)| key.0 == stale_vni) {
+        // The rows come from the snapshot, which sorts them by VNI.
+        let start = stale_rows.partition_point(|(key, _)| key.0 < stale_vni);
+        let rows = stale_rows[start..].iter();
+        for &((vni, vlan, mac), nh_id) in rows.take_while(|(key, _)| key.0 == stale_vni) {
             self.state.progress.checkpoint();
             match self
                 .dataplane
@@ -8450,12 +8460,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if let Some(snapshot) = drain_snapshot.as_mut()
                 && !fdb_drain_stopped
             {
-                if self.state.pending_fdb_attempt.is_some()
-                    && self.confirm_pending_fdb_attempt(snapshot).await.is_ok()
-                {
-                    let desired = self.intent_rx.borrow().remote_macs.clone();
-                    self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
-                    fdb_drain_stopped = self.drain_repaired_self().await;
+                if self.state.pending_fdb_attempt.is_some() {
+                    match self.confirm_pending_fdb_attempt(snapshot).await {
+                        Ok(()) => {
+                            let desired = self.intent_rx.borrow().remote_macs.clone();
+                            self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
+                            fdb_drain_stopped = self.drain_repaired_self().await;
+                        }
+                        Err(error) => fdb_drain_stopped = error.stops_fdb_pass(),
+                    }
                 }
                 for (&(vni, mac), entry) in self.state.owned.iter() {
                     if !self.state.repaired_self.contains(&(vni, entry.vlan, mac)) {
@@ -8488,6 +8501,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     Err(DataplaneError::InvalidArgument(_)) => {}
                     Err(error) => {
+                        fdb_drain_stopped = error.stops_fdb_pass();
                         tracing::warn!(
                             %error,
                             ?vni,
@@ -11674,14 +11688,19 @@ where
     // FDB row first (ADR §5 invariant 2). The claim can outlive the row:
     // another controller's row at the key uses a different nexthop.
     if let Some(nh_id) = state.groups.group(&group_key).map(|group| group.id) {
-        if self_only {
+        let removed = if self_only {
             dataplane
                 .apply_remote_self(vni, mac, vlan, Some(SelfTarget::Group(nh_id)), None)
-                .await?;
+                .await
         } else {
             dataplane
                 .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
-                .await?;
+                .await
+        };
+        // Without its VXLAN device the row is gone too. The nexthop cleanup
+        // still checks for references before it deletes the group.
+        if !matches!(removed, Err(DataplaneError::LinkNotFound { .. })) {
+            removed?;
         }
     }
     release_fdb_nhg_group_refs(state, vni, mac, group_key);

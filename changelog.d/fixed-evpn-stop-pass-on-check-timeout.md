@@ -6,3 +6,6 @@
   again for every MAC. The cleanup of rows left by an earlier run follows the
   same order. Shutdown also stops its forwarding table cleanup after
   the first unanswered call.
+- **EVPN Linux dataplane:** A nexthop group is now released when the VXLAN
+  device goes away before the MAC's row could be withdrawn. Before, the
+  withdrawal failed for good and the group could stay until a restart.
