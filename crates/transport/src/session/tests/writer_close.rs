@@ -322,15 +322,13 @@ async fn a_discarded_writer_exit_clears_the_saved_teardown_cause() {
         .await;
     assert_eq!(session.pending_outbound_teardown_cause, None);
 
-    // The new dial fails by itself: its reason must reach last_error.
+    // The new dial fails by itself: its direct failure must reach last_error.
     session.connect_task = None;
     session
-        .handle_tcp_read_result(Err(std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset,
-        )))
+        .handle_connect_error(&std::io::Error::from(std::io::ErrorKind::ConnectionReset))
         .await;
     assert!(
-        session.last_error.contains("TCP reader I/O failure"),
+        session.last_error.contains("connection reset"),
         "{}",
         session.last_error
     );
