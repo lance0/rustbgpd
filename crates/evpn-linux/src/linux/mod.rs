@@ -51,12 +51,13 @@ use netlink_sys::AsyncSocket;
 use rtnetlink::Handle;
 use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable, probe as probe_ip_vrf};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::Instant;
 use tracing::warn;
 
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence};
 use crate::error::{DataplaneError, ProbeError};
+use crate::local_hosts::LocalHostReader;
 use crate::snapshot::{InstanceProbes, KernelSnapshot};
 
 mod ac_gate;
@@ -70,6 +71,7 @@ mod l3;
 mod l3_adoption;
 pub mod link_carrier;
 mod links;
+mod local_hosts;
 mod managed_netdev;
 pub mod netlink_request;
 pub mod nexthop_raw;
@@ -116,6 +118,12 @@ pub struct LinuxDataplane {
     /// the daemon takes ownership. The matching sender is held by the
     /// background notify task spawned in [`Self::connect`].
     local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    /// Handle of the local-host reader task, taken once via
+    /// [`Self::take_local_host_reader`].
+    local_host_reader: Option<LocalHostReader>,
+    /// Raised when the originator must compare its local hosts with the
+    /// kernel; the originator waits on it through `local_host_reader`.
+    resync_needed: Arc<Notify>,
     /// Upward `KernelEvent` channel for the reconcile actor's
     /// [`Dataplane::next_event`]. The notify task pushes
     /// [`KernelEvent::KernelStateChanged`] here when:
@@ -159,6 +167,15 @@ impl LinuxDataplane {
         self.fdb_request.counts()
     }
 
+    /// Handle that compares the originator's local hosts with the kernel,
+    /// taken **once** like the receiver of [`Dataplane::take_local_mac_rx`].
+    /// That channel carries changes only; the comparison recovers hosts the
+    /// kernel learned before the subscription and observations that were
+    /// lost.
+    pub fn take_local_host_reader(&mut self) -> Option<LocalHostReader> {
+        self.local_host_reader.take()
+    }
+
     /// Open a netlink socket and spawn the rtnetlink connection task.
     /// Returns `Err` if the kernel rejects the socket (no
     /// `CAP_NET_ADMIN`, `AF_NETLINK` unavailable, etc.). The daemon's
@@ -174,7 +191,8 @@ impl LinuxDataplane {
 
     /// Open a netlink socket and install a hook called whenever a
     /// classified local-MAC observation cannot be forwarded to the
-    /// daemon originator.
+    /// daemon originator, and with `netlink_overrun` when the kernel
+    /// dropped messages of any subscribed group.
     ///
     /// The hook keeps `rustbgpd-evpn-linux` independent of the
     /// daemon's telemetry crate while still allowing the binary to
@@ -289,25 +307,35 @@ impl LinuxDataplane {
         }
 
         // 1024-slot upward channel — matches the bound the daemon
-        // originator advertises in its module docs. Overflow is
-        // treated as harmless drop because the level-triggered
-        // reconcile model recovers via the periodic dump cadence.
+        // originator advertises in its module docs. The reconcile pass
+        // does not feed this channel, so an overflow raises
+        // `resync_needed` and the originator compares its local hosts
+        // with the kernel.
         let (local_mac_tx, local_mac_rx) = mpsc::channel(1024);
-        // Smaller (64-slot) channel for the kernel-event wake feed.
-        // The reconcile actor's coalesce window folds bursts into a
-        // single pass, so back-pressure here is irrelevant — what
-        // matters is the next reconcile pass running, not the queue
-        // depth. Overflow drops silently and the next periodic dump
-        // recovers regardless.
-        let (kernel_event_tx, kernel_event_rx) = mpsc::channel(64);
+        // One slot for the kernel-event wake feed. Every wake asks for
+        // the same full pass, so one that is waiting covers all that come
+        // before it is taken, and a burst cannot queue up passes.
+        let (kernel_event_tx, kernel_event_rx) = mpsc::channel(1);
         let cache_for_notify = Arc::clone(&link_cache);
         let on_observation_drop: ObservationDropHook = Arc::new(on_observation_drop);
+        let resync_needed = Arc::new(Notify::new());
+        let host_vlans = local_hosts::HostVlans::default();
         tokio::spawn(notify_loop(
             messages,
             cache_for_notify,
             local_mac_tx,
             kernel_event_tx,
             on_observation_drop,
+            Arc::clone(&resync_needed),
+            Arc::clone(&host_vlans),
+        ));
+        let (local_host_reader, queries) = LocalHostReader::channel(Arc::clone(&resync_needed));
+        tokio::spawn(local_hosts::serve(
+            request::FdbRequest::connect()?,
+            Arc::clone(&link_cache),
+            queries,
+            Arc::clone(&resync_needed),
+            host_vlans,
         ));
 
         // ADR-0059 slice 3b: open the dedicated NETLINK_ROUTE socket
@@ -331,6 +359,8 @@ impl LinuxDataplane {
             unreachable_means_gone: [None; 2],
             link_cache,
             local_mac_rx: Some(local_mac_rx),
+            local_host_reader: Some(local_host_reader),
+            resync_needed,
             kernel_event_rx,
             nexthop_socket,
             vlan_inventory_required: false,
@@ -349,6 +379,20 @@ async fn link_cache_snapshot(link_cache: &Mutex<Arc<links::LinkCache>>) -> Arc<l
     Arc::clone(&*link_cache.lock().await)
 }
 
+/// Publish a new link inventory. A port that now belongs to another VNI
+/// may already hold hosts whose events could not be attributed.
+fn publish_link_cache(
+    published: &mut Arc<links::LinkCache>,
+    cache: Arc<links::LinkCache>,
+    resync_needed: &Notify,
+) {
+    let changed = !published.attributes_hosts_like(&cache);
+    *published = cache;
+    if changed {
+        resync_needed.notify_one();
+    }
+}
+
 /// Drain the unsolicited multicast message stream and forward
 /// classified observations to the daemon. Exits when the upstream
 /// connection task closes the stream.
@@ -361,13 +405,30 @@ async fn notify_loop(
     local_mac_tx: mpsc::Sender<LocalMacObservation>,
     kernel_event_tx: mpsc::Sender<KernelEvent>,
     on_observation_drop: ObservationDropHook,
+    resync_needed: Arc<Notify>,
+    host_vlans: local_hosts::HostVlans,
 ) {
+    // A lost observation leaves the originator's host list wrong until it
+    // is compared with the kernel again.
+    let on_observation_drop: ObservationDropHook = Arc::new(move |reason| {
+        on_observation_drop(reason);
+        resync_needed.notify_one();
+    });
     let mut ip_neighbour_macs: HashMap<(u32, IpAddr), MacAddress> = HashMap::new();
     let mut ip_neighbour_mac_order: VecDeque<(u32, IpAddr)> = VecDeque::new();
 
     while let Some((msg, _src)) = messages.next().await {
-        let NetlinkPayload::InnerMessage(payload) = msg.payload else {
-            continue;
+        let payload = match msg.payload {
+            NetlinkPayload::InnerMessage(payload) => payload,
+            // The kernel dropped events because the socket buffer was
+            // full (`ENOBUFS`). They can be of any subscribed group, so
+            // the reconcile actor re-reads its state too.
+            NetlinkPayload::Overrun(_) => {
+                on_observation_drop("netlink_overrun");
+                let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
+                continue;
+            }
+            _ => continue,
         };
         match payload {
             RouteNetlinkMessage::NewNeighbour(neigh) => {
@@ -375,6 +436,9 @@ async fn notify_loop(
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::New, &neigh, &cache)
                 {
+                    if let LocalMacObservation::Learned { vni, .. } = obs {
+                        local_hosts::remember_vlan(&host_vlans, vni, &neigh);
+                    }
                     if let LocalMacObservation::IpAdded { vni, mac, ip } = obs
                         && let Some(key) = notify::ip_neighbour_cache_key(&neigh)
                     {
@@ -556,7 +620,11 @@ impl Dataplane for LinuxDataplane {
         // missing evidence, not a VLAN-less bridge.
         self.vlan_inventory_required = probe::check_vlan_evidence(instances, &cache)?;
         let cache = Arc::new(cache);
-        *self.link_cache.lock().await = Arc::clone(&cache);
+        publish_link_cache(
+            &mut *self.link_cache.lock().await,
+            Arc::clone(&cache),
+            &self.resync_needed,
+        );
         Ok(probe::probe_instances(instances, &cache))
     }
 
@@ -577,7 +645,7 @@ impl Dataplane for LinuxDataplane {
             let mut guard = self.link_cache.lock().await;
             cache.inherit_local_mac_vlan_attribution_from(&guard);
             let cache = Arc::new(cache);
-            *guard = Arc::clone(&cache);
+            publish_link_cache(&mut guard, Arc::clone(&cache), &self.resync_needed);
             cache
         };
         let fdb_entries = fdb::dump_fdb(&mut self.fdb_request, &cache).await?;
@@ -1336,7 +1404,16 @@ mod tests {
                 .unwrap();
         }
         drop(msg_tx);
-        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook).await;
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
@@ -1441,7 +1518,16 @@ mod tests {
         send_new(perm_no_vlan);
 
         drop(msg_tx);
-        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook).await;
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
@@ -1467,7 +1553,6 @@ mod tests {
     /// learn and age on VLAN 30 must still emit `Aged` cleanly.
     #[tokio::test]
     async fn notify_loop_vlan_reload_does_not_block_later_withdrawal() {
-        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
         use netlink_packet_route::AddressFamily;
         use netlink_packet_route::neighbour::NeighbourFlags;
 
@@ -1493,16 +1578,15 @@ mod tests {
             obs_tx,
             event_tx,
             hook,
+            Arc::default(),
+            Arc::default(),
         ));
 
         let host_mac = [0x02, 0xee, 0x00, 0x00, 0x00, 0x10];
         let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
         let mac = MacAddress::new(host_mac);
         let send = |payload| {
-            let msg = NetlinkMessage::new(
-                NetlinkHeader::default(),
-                NetlinkPayload::InnerMessage(payload),
-            );
+            let msg = netlink_packet_core::NetlinkMessage::from(payload);
             msg_tx
                 .unbounded_send((msg, netlink_sys::SocketAddr::new(0, 0)))
                 .unwrap();
@@ -1625,7 +1709,16 @@ mod tests {
         send(RouteNetlinkMessage::DelNeighbour(static_no_vlan));
 
         drop(msg_tx);
-        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook).await;
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
@@ -1637,6 +1730,133 @@ mod tests {
             got.last() == Some(&LocalMacObservation::Aged { vni, mac }),
             "deleting the no-VLAN static row must emit Aged even with an orphaned VLAN-1 copy; got={got:?}"
         );
+    }
+
+    /// Kernel `ENOBUFS` on the multicast notification socket arrives as
+    /// `NetlinkPayload::Overrun`. `notify_loop` must count it through the
+    /// observation-drop hook, ask the originator to compare its local hosts,
+    /// and wake the reconcile actor for the other lost event groups.
+    #[tokio::test]
+    async fn notify_loop_records_netlink_overrun_and_wakes_reconcile() {
+        use futures::FutureExt;
+        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
+        use std::sync::Mutex as StdMutex;
+
+        let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+        let (obs_tx, _obs_rx) = mpsc::channel(16);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let link_cache = Arc::new(Mutex::new(Arc::new(notify::tests::cache_for(100, 11, 22))));
+        let resync_needed = Arc::new(Notify::new());
+        let drops = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+        let drops_for_hook = Arc::clone(&drops);
+        let hook: ObservationDropHook = Arc::new(move |reason: &'static str| {
+            drops_for_hook.lock().unwrap().push(reason);
+        });
+
+        let overrun = NetlinkMessage::new(
+            NetlinkHeader::default(),
+            NetlinkPayload::Overrun(Vec::new()),
+        );
+        msg_tx
+            .unbounded_send((overrun, netlink_sys::SocketAddr::new(0, 0)))
+            .unwrap();
+        drop(msg_tx);
+
+        notify_loop(
+            msg_rx,
+            link_cache,
+            obs_tx,
+            event_tx,
+            hook,
+            Arc::clone(&resync_needed),
+            Arc::default(),
+        )
+        .await;
+
+        assert!(
+            resync_needed.notified().now_or_never().is_some(),
+            "NetlinkPayload::Overrun must ask for a local-host comparison"
+        );
+        let recorded = drops.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec!["netlink_overrun"],
+            "NetlinkPayload::Overrun must be reported through the observation-drop hook"
+        );
+        assert!(
+            matches!(event_rx.try_recv(), Ok(KernelEvent::KernelStateChanged)),
+            "NetlinkPayload::Overrun must wake the reconcile actor"
+        );
+    }
+
+    /// An observation the originator never received leaves its host list
+    /// wrong, so the drop must ask for a comparison.
+    #[tokio::test]
+    async fn notify_loop_asks_for_a_comparison_after_a_full_channel() {
+        use futures::FutureExt;
+        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::neighbour::NeighbourFlags;
+
+        for (hosts, expected) in [(1u8, false), (2, true)] {
+            let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+            let (obs_tx, _obs_rx) = mpsc::channel(1);
+            let (event_tx, _event_rx) = mpsc::channel(1);
+            let link_cache = Arc::new(Mutex::new(Arc::new(notify::tests::cache_for(100, 11, 22))));
+            let resync_needed = Arc::new(Notify::new());
+            for host in 0..hosts {
+                let learned = notify::tests::neigh_msg(
+                    AddressFamily::Bridge,
+                    22,
+                    NeighbourFlags::empty(),
+                    Some(vec![2, 0, 0, 0, 0, host]),
+                );
+                msg_tx
+                    .unbounded_send((
+                        NetlinkMessage::new(
+                            NetlinkHeader::default(),
+                            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(
+                                learned,
+                            )),
+                        ),
+                        netlink_sys::SocketAddr::new(0, 0),
+                    ))
+                    .unwrap();
+            }
+            drop(msg_tx);
+            notify_loop(
+                msg_rx,
+                link_cache,
+                obs_tx,
+                event_tx,
+                Arc::new(|_| {}),
+                Arc::clone(&resync_needed),
+                Arc::default(),
+            )
+            .await;
+            assert_eq!(resync_needed.notified().now_or_never().is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn link_inventory_asks_for_a_comparison_only_when_port_attribution_changes() {
+        use futures::FutureExt;
+
+        let before = Arc::new(notify::tests::cache_for(100, 11, 22));
+        let mut published = Arc::clone(&before);
+        let resync_needed = Notify::new();
+        publish_link_cache(&mut published, before, &resync_needed);
+        assert!(resync_needed.notified().now_or_never().is_none());
+
+        let mut changed = notify::tests::cache_for(100, 11, 22);
+        changed.bridge_port_to_vni.insert(23, 100);
+        publish_link_cache(&mut published, Arc::new(changed.clone()), &resync_needed);
+        assert!(resync_needed.notified().now_or_never().is_some());
+        assert_eq!(published.bridge_port_to_vni.get(&23), Some(&100));
+
+        changed.bridge_port_vlan_to_vni.insert((24, 10), 100);
+        publish_link_cache(&mut published, Arc::new(changed), &resync_needed);
+        assert!(resync_needed.notified().now_or_never().is_some());
     }
 
     #[test]

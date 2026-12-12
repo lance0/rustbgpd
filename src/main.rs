@@ -4887,7 +4887,7 @@ fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> Str
         "reload.preflight" => trace.rejection_target.as_deref().unwrap_or("[config]"),
         "evpn_runtime.apply" => "[[evpn_instances]]",
         "fib_tables.apply" => "[[fib_tables]]",
-        "policy.dataset.refresh" | "policy.rpol.sync" => "[policy]",
+        "policy.rpol.sync" => "[policy]",
         "grpc_credentials.reload" => "[global.telemetry]",
         "listener_auth.apply"
         | "listener_auth.withdraw"
@@ -6367,6 +6367,7 @@ async fn run<T>(
             &evpn_instances,
             rib_tx.clone(),
             handle.local_mac_rx.take(),
+            handle.local_host_reader.take(),
             metrics.clone(),
             evpn_originated_local_mac_counts.clone(),
             evpn_originator_shutdown.clone(),

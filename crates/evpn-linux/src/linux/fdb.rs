@@ -119,22 +119,36 @@ pub(crate) async fn dump_fdb(
     cache: &LinkCache,
 ) -> Result<FdbDump, DataplaneError> {
     let mut rows = DumpRows::new(cache);
+    dump_bridge_rows(fdb_request, &mut rows, |msg, rows| rows.absorb(msg)).await?;
+    Ok(rows.finish())
+}
+
+/// Run one complete bridge FDB dump, passing every row to `ingest`.
+pub(super) async fn dump_bridge_rows<T>(
+    fdb_request: &mut FdbRequest,
+    out: &mut T,
+    mut ingest: impl FnMut(&NeighbourMessage, &mut T),
+) -> Result<(), DataplaneError> {
     fdb_request
         .dump(
             "FDB",
             request::neighbour_dump(AddressFamily::Bridge),
             |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
             Instant::now() + DUMP_TIMEOUT,
-            &mut rows,
-            |message, rows| {
+            out,
+            |message, out| {
                 if let RouteNetlinkMessage::NewNeighbour(msg) = message {
-                    rows.absorb(msg);
+                    ingest(msg, out);
                 }
             },
         )
         .await
-        .map_err(|err| DataplaneError::Other(format!("FDB dump: {err}")))?;
-    Ok(rows.finish())
+        .map_err(|err| DataplaneError::Other(format!("FDB dump: {err}")))
+}
+
+/// Lookup body for one local host key on the bridge `ifindex`.
+pub(super) fn host_lookup(ifindex: u32, mac: MacAddress, vlan: Option<u16>) -> NeighbourMessage {
+    bridge_lookup_message(GuardRoot::Bridge(ifindex), mac, vlan)
 }
 
 /// Accumulated rows for one bridge FDB dump.

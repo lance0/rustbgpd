@@ -88,6 +88,19 @@ Expected signals:
    `reason="channel_closed"` means the dataplane notify loop is still
    classifying events after the originator receiver is gone.
 
+   Also check `bgp_netlink_subscription_overruns_total{actor="evpn"}`. It
+   counts the times the kernel dropped notifications because the daemon read
+   them too slowly, for example when a port with thousands of hosts went
+   down. Link and route changes use the same socket, so a burst of those
+   raises it even when no MAC event was lost.
+
+   After a full channel or an overrun the daemon compares its local hosts
+   with the kernel, so missing or stale MAC routes correct themselves. IP
+   bindings are not compared: a MAC+IP route can stay stale or missing until
+   the next neighbor event for that IP. A repeated
+   `local host read failed` warning means the comparison cannot complete.
+   `local host read ran out of time` needs no action: the next read continues.
+
 4. Check RIB handoff failures:
 
    ```bash
