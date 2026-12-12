@@ -144,6 +144,8 @@ struct State {
     install_l3_fdb_nhg_row_calls: u64,
     l3_fdb_lookup_calls: u64,
     l3_fdb_lookup_failures: u32,
+    remove_l3_fdb_nhg_row_failures: u32,
+    add_nexthop_group_failures: u32,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
     /// Number of `dump_owned_nexthops` calls issued.
     owned_nexthops_dump_calls: u64,
@@ -299,6 +301,8 @@ impl InMemoryDataplane {
                 install_l3_fdb_nhg_row_calls: 0,
                 l3_fdb_lookup_calls: 0,
                 l3_fdb_lookup_failures: 0,
+                remove_l3_fdb_nhg_row_failures: 0,
+                add_nexthop_group_failures: 0,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
                 owned_nexthops_dump_calls: 0,
                 owned_nexthops_dump_delay: None,
@@ -1731,6 +1735,12 @@ impl NexthopOps for InMemoryDataplane {
         member_ids: &[u32],
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
+        if state.add_nexthop_group_failures > 0 {
+            state.add_nexthop_group_failures -= 1;
+            return Err(DataplaneError::Io(std::io::Error::other(
+                "injected add_nexthop_group failure",
+            )));
+        }
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -1856,6 +1866,12 @@ impl NexthopOps for InMemoryDataplane {
         router_mac: MacAddress,
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
+        if state.remove_l3_fdb_nhg_row_failures > 0 {
+            state.remove_l3_fdb_nhg_row_failures -= 1;
+            return Err(DataplaneError::Io(std::io::Error::other(
+                "injected remove_l3_fdb_nhg_row failure",
+            )));
+        }
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -2674,6 +2690,22 @@ impl InMemoryHandle {
     /// Queue one keyed `lookup_l3_vxlan_fdb` failure.
     pub fn inject_l3_fdb_lookup_failure(&self) {
         self.state.lock().expect("poisoned").l3_fdb_lookup_failures += 1;
+    }
+
+    /// Queue one `remove_l3_fdb_nhg_row` failure.
+    pub fn inject_remove_l3_fdb_nhg_row_failure(&self) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .remove_l3_fdb_nhg_row_failures += 1;
+    }
+
+    /// Queue one `add_nexthop_group` failure.
+    pub fn inject_add_nexthop_group_failure(&self) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .add_nexthop_group_failures += 1;
     }
 
     /// Queue one `dump_l3_adoption_candidates` failure — the next

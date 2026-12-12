@@ -858,14 +858,10 @@ pub trait Dataplane: Send {
     /// or reporting a row that looked missing or mismatched in the dump.
     fn lookup_l3_vxlan_fdb(
         &mut self,
-        _vrf_id: IpVrfId,
-        _l3vxlan_ifindex: u32,
-        _router_mac: MacAddress,
-    ) -> impl Future<Output = Result<L3VxlanFdbLookup, DataplaneError>> + Send {
-        std::future::ready(Err(DataplaneError::Other(
-            "L3VXLAN FDB keyed lookup is not implemented by this dataplane".to_owned(),
-        )))
-    }
+        vrf_id: IpVrfId,
+        l3vxlan_ifindex: u32,
+        router_mac: MacAddress,
+    ) -> impl Future<Output = Result<L3VxlanFdbLookup, DataplaneError>> + Send;
 }
 
 /// Result of one keyed `RTM_GETNEIGH` lookup on an L3VXLAN device for
