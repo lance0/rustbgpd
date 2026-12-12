@@ -515,6 +515,11 @@ pub(super) fn build_remote_views(
                     label1: macip.label1,
                     next_hop: r.next_hop,
                     mobility_sequence: seq,
+                    // Originator views must keep the highest sequence across RDs
+                    // so `mac_contender_seq`, `remote_ip_owners`, and `remote_seq + 1`
+                    // bumps are never hidden behind a lower-sequence sticky route;
+                    // the winner's actual `sticky` bit rides in the tuple alongside.
+                    sticky: false,
                     esi: macip.esi,
                     ethernet_tag: macip.ethernet_tag,
                 },
@@ -812,6 +817,63 @@ mod partial_extended_community_tests {
                 assert_eq!(sequence, None);
                 assert!(!sticky);
                 assert_eq!(esi, EthernetSegmentIdentifier::new([7; 10]));
+            }
+        }
+    }
+
+    #[test]
+    fn remote_views_keep_highest_sequence_over_lower_seq_sticky_across_rds() {
+        let rt = rustbgpd_evpn::RouteTarget::TwoOctetAs {
+            asn: 65_000,
+            value: 100,
+        }
+        .to_extended_community();
+        let mut sticky = contender(PathAttribute::ExtendedCommunities(vec![
+            rt,
+            ExtendedCommunity::mac_mobility(true, 0),
+        ]));
+        if let EvpnRoute::MacIp(macip) = &mut sticky.route {
+            macip.rd = rd(1, 100);
+        }
+        sticky.next_hop = ipa("10.0.0.4");
+
+        let mut non_sticky = contender(PathAttribute::ExtendedCommunities(vec![
+            rt,
+            ExtendedCommunity::mac_mobility(false, 7),
+        ]));
+        if let EvpnRoute::MacIp(macip) = &mut non_sticky.route {
+            macip.rd = rd(2, 100);
+        }
+        non_sticky.next_hop = ipa("10.0.0.3");
+
+        let mut instances = EvpnInstanceTable::new();
+        instances
+            .insert(evpn_instance(65_000, 100, 100, None, false))
+            .unwrap();
+        let no_segments = BTreeMap::new();
+
+        for routes in [
+            vec![sticky.clone(), non_sticky.clone()],
+            vec![non_sticky, sticky],
+        ] {
+            let (mac_views, mac_ip_views) = build_remote_views(&instances, &routes, &no_segments);
+            let mac_view = &mac_views[&(vni(100), mac(0xaa))];
+            let mac_ip_view = &mac_ip_views[&(vni(100), mac(0xaa), ipa("192.0.2.10"))];
+            for (next_hop, seq, is_sticky) in [
+                (
+                    mac_view.next_hop,
+                    mac_view.mobility_sequence,
+                    mac_view.sticky,
+                ),
+                (
+                    mac_ip_view.next_hop,
+                    mac_ip_view.mobility_sequence,
+                    mac_ip_view.sticky,
+                ),
+            ] {
+                assert_eq!(next_hop, ipa("10.0.0.3"));
+                assert_eq!(seq, Some(7));
+                assert!(!is_sticky);
             }
         }
     }

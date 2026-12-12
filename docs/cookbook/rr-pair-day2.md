@@ -53,6 +53,10 @@ returns. The static neighbor inherits RR-client, family, and GR settings from
 — the `RRC` column marks reflector clients. Uniform clients join the
 existing update group automatically; there is nothing to tune.
 
+Adding a neighbor whose address falls inside a range is refused with
+`FAILED_PRECONDITION` when the range's peer group sets `md5_password` or
+`ttl_security`; add it to the config file and SIGHUP instead.
+
 ## Config edits: hot vs session reset
 
 Before touching a live RR, classify the edit — the
@@ -62,6 +66,10 @@ oracle:
 ```bash
 rbgp config diff /etc/rustbgpd/candidate.toml
 ```
+
+`rbgp config diff` and the `plan`, `apply`, `confirm` and `abort` commands
+below are `operator_only`: use the local Unix socket or an operator
+credential.
 
 Not sure what a value on the live RR *currently* is (an inherited
 peer-group timer, a defaulted `hold_time`)? Dump the effective running

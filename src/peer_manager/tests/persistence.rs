@@ -137,6 +137,8 @@ impl PersistenceRig {
 asn = 65001
 router_id = "10.0.0.1"
 listen_port = 179
+# Startup RR mode: a runtime RR-client add must not derive a new mode.
+cluster_id = "10.0.0.1"
 
 [global.telemetry]
 log_format = "json"

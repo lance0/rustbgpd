@@ -215,6 +215,9 @@ each family it serves. Do not mix a wildcard-mode daemon with an exact-mode
 daemon on the same TCP port. Exact addresses must already exist locally at
 startup; there is no freebind or wildcard fallback.
 
+This is an excerpt; a complete file also needs
+[`[global.telemetry]`](#globaltelemetry):
+
 ```toml
 [global]
 asn = 65001
@@ -1196,7 +1199,12 @@ live peer — static or accepted dynamic, evaluated by effective value after
 peer-group inheritance — is already at or below the candidate. An over-limit
 family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
-is not a pruning tool. For a client whose table v0.61–v0.84 left wrong, see
+is not a pruning tool. An edit that keeps or raises a maximum has no usage
+condition. A session that establishes, or is still being sent its initial
+table, while the edit is being applied takes the new maximum too. If it was
+already sent more, the edit still succeeds: the session keeps those prefixes,
+net-new ones are withheld until usage drops below the maximum, and one warning
+per family names the peer, family, usage, and maximum. For a client whose table v0.61–v0.84 left wrong, see
 [Repair after v0.61–v0.84 export-policy reloads](#repair-after-v061v084-export-policy-reloads).
 Commit-confirmed transactions may only tighten, because
 their automatic undo can only loosen.
@@ -1427,10 +1435,13 @@ local RNext and mark its predecessor deprecated in one immutable generation.
 The reload must keep the exact owner union, MKT order, keys, IDs, and
 algorithms; adding and selecting in the same generation is rejected. Selection
 never sets Linux Current. The daemon captures the successor's per-key
-`pkt_good` immediately before setting RNext, performs one observation pass, and
-commits final deprecation metadata only after every affected protected session reports
-the successor as both Current and RNext with `pkt_good` strictly above that
-baseline and all authentication error counters still zero. If a peer is not
+`pkt_good` and `pkt_bad` immediately before setting RNext on an existing
+connection. A replacement connection opened with the pending selection
+counts from zero, including packets before the next SIGHUP. It observes each
+affected session once and commits deprecation only when all report the
+successor as both Current and RNext, with `pkt_good` higher and `pkt_bad`
+unchanged. Earlier failures and socket-wide counts of unsigned or unknown-key
+packets do not block this proof. If a peer is not
 ready, status remains `awaiting_peer` with `desired=N`, `applied=N-1`; a later
 SIGHUP must carry the identical full desired config and retries the same N.
 There is no actor-side polling. After that selection/deprecation generation
@@ -3380,10 +3391,14 @@ See the [Policy entries](#policy-entries) section below for field details.
 ### Route Reflector (RFC 4456)
 
 rustbgpd can act as a route reflector, relaxing the iBGP full-mesh requirement.
-An explicit `cluster_id`, or any valid static or dynamic iBGP client with
-`route_reflector_client = true`, enables route-reflector mode. Without an
-explicit cluster ID, rustbgpd uses `router_id`. iBGP-learned routes from clients
-are reflected to all iBGP peers, while routes from non-clients go to clients only.
+An explicit `cluster_id` enables route-reflector mode at boot. Without an
+explicit cluster ID, the first static or dynamic iBGP client with
+`route_reflector_client = true` derives the cluster id from `router_id`, but
+the RIB fixes its reflection mode at startup: a client added later by SIGHUP
+or gRPC does not start reflecting until rustbgpd restarts, and the SIGHUP
+reports `cluster_id (derived)` as restart-required until then. iBGP-learned
+routes from clients are reflected to all iBGP peers, while routes from
+non-clients go to clients only.
 
 ```toml
 [global]
@@ -6426,6 +6441,7 @@ upper row needs an instance whose `bridge` and `bridge_vlan` equal its
 `bridge` and `vlan`. The example therefore includes that instance. Its VNI
 (`100`) is the L2VNI the SVD row maps VLAN `10` to, so the fixed-VNI VXLAN and
 the L3VXLAN rows use different VNIs.
+For a fixed-VNI VXLAN on a VLAN-aware bridge, the operator configures bridge VLAN membership, including on the VXLAN port.
 
 ```toml
 [[evpn_instances]]
@@ -6490,6 +6506,13 @@ SVD VXLAN rows derive their bridge VLAN / VNI bindings from configured
 The lifecycle creates an `external` / `vnifilter` / `nolearning` VXLAN, enables
 bridge `vlan_tunnel` on the VXLAN port, and programs each bridge VLAN tunnel
 mapping (`bridge VLAN -> VNI`) from those EVPN instance rows.
+Changing that mapping requires a restart. SIGHUP keeps the **whole EVPN
+runtime model** at its committed values, even if the new file also removes
+the managed device. Independent changes such as neighbor additions can
+still apply. Check `rbgp config last-reload` for the SVD name and each
+VLAN-to-VNI addition or removal. `ApplyEvpnRuntime` rejects the change
+even with `validate_only`. Instance edits that leave the mappings intact
+still follow the [EVPN reload rules](reload-matrix.md#evpn_instances-evpn_ip_vrfs-ethernet_segments).
 
 The derived ownership stamps are:
 
@@ -6570,6 +6593,14 @@ an exact same-owner stamped orphan for that class is reaped. A de-configured
 rustbgpd-stamped fixed-VNI VXLAN or L3VXLAN that has drifted into a
 collect-metadata or vnifilter mode — modes the fixed-VNI lifecycles never
 create — is preserved (`owned-unsafe`), not reaped.
+A bridge stays `orphaned` while a configured VXLAN or VLAN upper needs it,
+or while any port or local upper (such as a VLAN or macvlan) remains attached.
+`rbgp evpn managed-netdevs` names a blocking device. The daemon cannot see
+an upper moved to another network namespace. A VRF stays `orphaned` while
+any slave remains attached. A later pass can remove the bridge or VRF once
+the last dependent is gone.
+If a non-bridge or non-VRF link blocks a child device's creation, removing
+or replacing that link allows another attempt without restarting the daemon.
 
 Status states:
 

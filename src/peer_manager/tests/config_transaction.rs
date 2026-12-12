@@ -678,7 +678,7 @@ async fn verified_plan_reattaches_live_external_state() {
     assert!(!Arc::ptr_eq(&fresh_handle, &live_handle));
 
     let plan = mgr
-        .plan_preloaded_config_transaction(&mut candidate, None)
+        .plan_preloaded_config_transaction(&mut candidate, None, false)
         .await
         .unwrap();
 
@@ -705,7 +705,7 @@ async fn verified_plan_reattaches_live_external_state() {
     // consumed one-load identity evidence.
     mgr.replace_current_config(candidate.clone());
     let post_commit = mgr
-        .plan_preloaded_config_transaction(&mut candidate, None)
+        .plan_preloaded_config_transaction(&mut candidate, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -715,7 +715,7 @@ async fn verified_plan_reattaches_live_external_state() {
 
     candidate.neighbors[0].description = Some("later".to_string());
     let replay = mgr
-        .plan_preloaded_config_transaction(&mut candidate, None)
+        .plan_preloaded_config_transaction(&mut candidate, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1037,7 +1037,7 @@ export_policy_chain = ["dataset-export"]
     mgr.current_config.fib_tables[0].metric = 201;
     let mut rollback_prior = raw_prior.clone();
     let rollback = mgr
-        .plan_preloaded_config_transaction(&mut rollback_prior, None)
+        .plan_preloaded_config_transaction(&mut rollback_prior, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1083,6 +1083,7 @@ export_policy_chain = ["dataset-export"]
             snapshot: accepted.clone(),
             expected_runtime_snapshot_token: None,
             read_coordinator: None,
+            restore: false,
             reply: reply_tx,
         })
         .await
@@ -1834,7 +1835,7 @@ log_format = "json"
     // Trusted preloaded/rollback seam: the same canonical tuple commits.
     let mut preloaded = fib_candidate.clone();
     let rollback = mgr
-        .plan_preloaded_config_transaction(&mut preloaded, None)
+        .plan_preloaded_config_transaction(&mut preloaded, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1854,4 +1855,361 @@ log_format = "json"
         "{committed}"
     );
     responder.await.unwrap();
+}
+
+const RR_TRANSACTION_TOML: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[policy.definitions.f]
+default_action = "permit"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+route_reflector_client = true
+import_policy_chain = ["f"]
+"#;
+
+fn rr_transaction_manager(enable: bool) -> PeerManager {
+    let mut config = load_test_config(RR_TRANSACTION_TOML);
+    if !enable {
+        config.neighbors[0].route_reflector_client = None;
+    }
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let mut mgr = PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    );
+    let mut rib_rx = {
+        let (tx, rx) = mpsc::channel(4);
+        mgr.rib_tx = tx;
+        rx
+    };
+    tokio::spawn(async move {
+        while let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await {
+            let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+        }
+    });
+    mgr
+}
+
+/// After a SIGHUP adds the first RR client, the published snapshot already
+/// derives the mode; an unchanged or policy-only transaction is not rejected.
+#[tokio::test]
+async fn transaction_after_a_pending_sighup_is_not_rejected() {
+    let mgr = rr_transaction_manager(true);
+    let mut mgr = mgr;
+    let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let candidate = initial.replace("default_action = \"permit\"", "default_action = \"deny\"");
+    for (name, text) in [("unchanged", &initial), ("policy-only", &candidate)] {
+        let plan = mgr.plan_config_transaction(text, None, true).await.unwrap();
+        assert_ne!(
+            plan.status,
+            rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected,
+            "{name} candidate from the running config was rejected"
+        );
+    }
+}
+
+/// A transaction that itself enables derived RR mode is rejected, like the
+/// same edit over gRPC.
+#[tokio::test]
+async fn transaction_enabling_derived_rr_mode_is_rejected() {
+    let mut mgr = rr_transaction_manager(false);
+    let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let candidate = initial.replace(
+        "remote_asn = 65001\n",
+        "remote_asn = 65001\nroute_reflector_client = true\n",
+    );
+    assert_ne!(initial, candidate, "the fixture must add the RR flag");
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected
+    );
+    assert!(
+        plan.unsupported_sections
+            .iter()
+            .any(|section| section.contains("route reflection")),
+        "{:?}",
+        plan.unsupported_sections
+    );
+}
+
+fn derived_rr_transaction_manager() -> PeerManager {
+    derived_rr_transaction_manager_with(load_test_config(RR_TRANSACTION_TOML))
+}
+
+fn derived_rr_transaction_manager_with(config: Config) -> PeerManager {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let mut mgr = PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        Some(Ipv4Addr::new(10, 0, 0, 1)),
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    );
+    let mut rib_rx = {
+        let (tx, rx) = mpsc::channel(4);
+        mgr.rib_tx = tx;
+        rx
+    };
+    tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::QueryUpdateGroupSnapshot { reply } = update {
+                let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+            }
+        }
+    });
+    mgr
+}
+
+/// A daemon started in derived RR mode keeps reflecting after a transaction
+/// deletes its last client; re-adding one is not a new mode and must not be
+/// reported as a restart-required derived change.
+#[tokio::test]
+async fn transaction_readd_after_deleting_the_last_rr_client_is_not_rejected() {
+    let baseline = load_test_config(RR_TRANSACTION_TOML);
+    let mut without_client = baseline.clone();
+    without_client
+        .neighbors
+        .retain(|neighbor| neighbor.address != "10.0.0.2");
+    let mut mgr = derived_rr_transaction_manager_with(without_client);
+    let candidate = toml::to_string_pretty(&baseline).unwrap();
+
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_ne!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected,
+        "the running RIB still reflects; the re-add is not a mode change: unsupported={:?} restart={:?}",
+        plan.unsupported_sections,
+        plan.restart_required_sections
+    );
+    assert!(
+        !plan
+            .restart_required_sections
+            .contains(&"[global]".to_string()),
+        "{:?}",
+        plan.restart_required_sections
+    );
+}
+
+/// A genuine explicit `[global].cluster_id` edit stays restart-required.
+#[tokio::test]
+async fn transaction_explicit_cluster_id_change_is_still_restart_required() {
+    let mut mgr = derived_rr_transaction_manager();
+    let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let candidate = initial.replace(
+        "router_id = \"10.0.0.1\"",
+        "router_id = \"10.0.0.1\"\ncluster_id = \"10.0.0.8\"",
+    );
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected
+    );
+    assert!(
+        plan.restart_required_sections
+            .contains(&"[global]".to_string()),
+        "{:?}",
+        plan.restart_required_sections
+    );
+}
+
+/// The sequence the guard's restore exception exists for: startup had no RR
+/// mode; a SIGHUP added the first client (the running RIB stays without
+/// reflection); a confirmed transaction then removed it; its rollback
+/// restores the snapshot the SIGHUP left. Planning that restore must not be
+/// refused by the derived-mode guard, while the same candidate as a forward
+/// edit still is.
+#[tokio::test]
+async fn commit_confirm_restore_of_the_sighup_snapshot_is_not_refused() {
+    let baseline = load_test_config(RR_TRANSACTION_TOML);
+    let mut after_sighup = baseline.clone();
+    after_sighup
+        .neighbors
+        .retain(|neighbor| neighbor.address != "10.0.0.2");
+    let mut mgr = derived_rr_transaction_manager_with(after_sighup);
+    // The manager above starts in RR mode; rebuild the pre-restart running
+    // state the sequence needs: no startup cluster id.
+    mgr.cluster_id = None;
+
+    let mut restore_candidate = baseline.clone();
+    let plan = mgr
+        .plan_preloaded_config_transaction(&mut restore_candidate, None, true)
+        .await
+        .expect("a restore plan must not be refused");
+    assert_ne!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected,
+        "unsupported={:?} restart={:?}",
+        plan.unsupported_sections,
+        plan.restart_required_sections
+    );
+    assert!(
+        !plan
+            .restart_required_sections
+            .contains(&"[global]".to_string()),
+        "the restored SIGHUP state is not a new mode: {:?}",
+        plan.restart_required_sections
+    );
+    assert!(
+        restore_candidate
+            .neighbors
+            .iter()
+            .any(|neighbor| neighbor.address == "10.0.0.2"
+                && neighbor.route_reflector_client == Some(true)),
+        "the restored candidate carries the client flag the SIGHUP left"
+    );
+
+    // The same candidate as a forward edit is still refused by the guard.
+    let mut forward_candidate = baseline.clone();
+    let rejected = mgr
+        .plan_preloaded_config_transaction(&mut forward_candidate, None, false)
+        .await
+        .expect("a forward plan returns a classification");
+    assert_eq!(
+        rejected.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected
+    );
+}
+
+/// A daemon running derived RR mode whose live config omits the RFC 8212
+/// representation pair: deleting the last client over gRPC and re-adding it
+/// by transaction from a rewritten file that makes the pair explicit must be
+/// Committable. The tuple pair must be materialized before the derived-mode
+/// entry is classified, or the re-add is rejected on the representation.
+#[tokio::test]
+async fn transaction_readd_from_rewritten_file_with_explicit_pair_is_committable() {
+    let mut mgr = derived_rr_transaction_manager();
+    // The gRPC delete path needs the peer registered, as the daemon has it.
+    for resolved in mgr.current_config.clone().resolved_neighbors().unwrap() {
+        mgr.add_peer(
+            PeerManager::peer_manager_config_from_resolved(resolved, false),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    mgr.delete_peer_runtime(key("10.0.0.2".parse().unwrap()), true)
+        .await
+        .unwrap();
+    assert!(
+        !mgr.current_config
+            .neighbors
+            .iter()
+            .any(|neighbor| neighbor.address == "10.0.0.2"),
+        "the gRPC delete removed the last client"
+    );
+    let posture = mgr.current_config.rfc8212_posture();
+    assert_eq!(posture.config_epoch_raw, None);
+    assert_eq!(posture.policy_raw, None);
+
+    // The rewritten file re-adds the client and makes the RFC 8212 pair
+    // explicit at the live effective values.
+    let candidate = format!(
+        "config_epoch = {}\n{}",
+        posture.config_epoch_effective.value(),
+        crate::test_support::tier_authorized_uds_test_config(RR_TRANSACTION_TOML).replacen(
+            "router_id = \"10.0.0.1\"",
+            &format!(
+                "router_id = \"10.0.0.1\"\nebgp_requires_policy = {}",
+                posture.policy_effective
+            ),
+            1,
+        )
+    );
+    assert!(
+        candidate.contains("ebgp_requires_policy ="),
+        "the rewritten file must make the policy half explicit"
+    );
+
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable,
+        "unsupported={:?} restart={:?}",
+        plan.unsupported_sections,
+        plan.restart_required_sections
+    );
+    assert!(plan.committed_candidate.is_some());
+}
+
+/// Deleting the last RR client while a dynamic range is configured is a
+/// transaction the running daemon can commit: the derived cluster id is not
+/// an "effective inheritance impact" on the range.
+#[tokio::test]
+async fn transaction_deleting_the_last_rr_client_with_a_dynamic_range_is_committable() {
+    let mut baseline = load_test_config(RR_TRANSACTION_TOML);
+    baseline.peer_groups.insert(
+        "dyn".to_string(),
+        crate::config::PeerGroupConfig {
+            hold_time: Some(90),
+            ..Default::default()
+        },
+    );
+    baseline
+        .dynamic_neighbors
+        .push(crate::config::DynamicNeighborConfig {
+            prefix: "192.0.2.0/24".to_string(),
+            peer_group: "dyn".to_string(),
+            remote_asn: 65010,
+            description: None,
+            tcp_ao: None,
+            bfd: None,
+        });
+    let mut mgr = derived_rr_transaction_manager_with(baseline.clone());
+    let mut candidate = baseline.clone();
+    candidate
+        .neighbors
+        .retain(|neighbor| neighbor.address != "10.0.0.2");
+    let candidate = toml::to_string_pretty(&candidate).unwrap();
+
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable,
+        "unsupported={:?} restart={:?}",
+        plan.unsupported_sections,
+        plan.restart_required_sections
+    );
 }

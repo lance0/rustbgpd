@@ -22,7 +22,7 @@ rustbgpd-vs-GoBGP comparison, which records the primary-source verification.
 | Primary interface | gRPC | CLI (vtysh) | CLI (birdc) | gRPC | CLI (bgpctl) |
 | First release | 2026 | 2017 | 1998 | 2014 | 2004 |
 | Multithreaded | Yes (tokio) | Partial (packet I/O + keepalive pthreads; route processing single-threaded) | Yes (BIRD 3) | Yes (goroutines) | Yes (3-process) |
-| Latest release (verified 2026-12-07)[^versions] | v0.86.0 (2026-12-07) | 10.7.1 (2026-08-31) | 3.4.1 (2026-11-30) | v4.12.0 (2026-12-01) | 9.3 (2026-09-30) |
+| Latest release (verified 2026-12-11)[^versions] | v0.87.0 (2026-12-11) | 10.7.1 (2026-08-31) | 3.4.1 (2026-11-30) | v4.12.0 (2026-12-01) | 9.3 (2026-09-30) |
 
 [^versions]: Dates are the upstream release announcements: FRR
     [frr-10.7.1](https://github.com/FRRouting/frr/releases/tag/frr-10.7.1),
@@ -31,11 +31,15 @@ rustbgpd-vs-GoBGP comparison, which records the primary-source verification.
     OpenBGPD [9.3](https://cdn.openbsd.org/pub/OpenBSD/OpenBGPD/openbgpd-9.3-relnotes.txt),
     and the rustbgpd [changelog](../../CHANGELOG.md). This row does not
     re-derive the dated footnotes below, which keep the exact version each
-    claim was verified against. Route-server config generation still pins
+    claim was verified against. Route-server config generation is tested
+    against a pinned
     [arouteserver 1.23.2](https://github.com/pierky/arouteserver/releases/tag/v1.23.2)
-    (2025-01-05), the latest release, whose
+    (2025-01-05), and the renderer also accepts contexts from the latest
+    release,
+    [1.27.0](https://github.com/pierky/arouteserver/releases/tag/v1.27.0)
+    (2026-10-06), whose
     [supported speakers](https://arouteserver.readthedocs.io/en/latest/SUPPORTED_SPEAKERS.html)
-    page still labels BIRD v3 support alpha.
+    page lists BIRD v3 as tested against 3.2.x and 3.3.x.
 
 ## Address Families
 

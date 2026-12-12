@@ -993,17 +993,21 @@ impl Config {
 
     /// Configuration comparison only: the placeholder scope must never be
     /// installed in a transport. Interface names remain part of peer identity.
+    /// The resolved cluster id is cleared: RFC 4456 reflection mode is fixed
+    /// at startup, so a config-derived change is not a session change.
     pub(super) fn resolve_neighbor_for_comparison(
         &self,
         neighbor: &Neighbor,
         store: &mut SetStore,
     ) -> Result<ResolvedNeighbor, ConfigError> {
-        self.resolve_neighbor_pinned_with_store(
+        let mut resolved = self.resolve_neighbor_pinned_with_store(
             neighbor,
             false,
             Some(store),
             LinkLocalScopeMode::Retain(Some(0)),
-        )
+        )?;
+        resolved.transport_config.cluster_id = None;
+        Ok(resolved)
     }
 
     /// Project fields for a `HotUpdatePeer` payload only. A hot update never
@@ -1561,7 +1565,14 @@ impl Config {
     pub(crate) fn resolved_neighbors_for_comparison(
         &self,
     ) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
-        self.resolved_neighbors_with_scope(LinkLocalScopeMode::Retain(Some(0)))
+        let mut resolved =
+            self.resolved_neighbors_with_scope(LinkLocalScopeMode::Retain(Some(0)))?;
+        for neighbor in &mut resolved {
+            // See `resolve_neighbor_for_comparison`: the startup-fixed
+            // reflection mode is not a session property to compare.
+            neighbor.transport_config.cluster_id = None;
+        }
+        Ok(resolved)
     }
 
     fn resolved_neighbors_with_scope(

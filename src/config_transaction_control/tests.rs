@@ -1689,6 +1689,8 @@ struct TypedTransactionFakeControl {
     stage_results: Arc<Mutex<VecDeque<Result<(), String>>>>,
     /// `StageTransactionConfig` commands received, answered or not.
     stage_calls: Arc<AtomicUsize>,
+    /// The `restore` flag of every `PlanAcceptedTransactionConfig` received.
+    accepted_plan_restores: Arc<Mutex<Vec<bool>>>,
     faults: Arc<TransactionFaultSchedule>,
 }
 
@@ -1900,8 +1902,12 @@ async fn fake_typed_transaction_manager_actor(
                 .await;
             }
             InternalCommand::PlanAcceptedTransactionConfig {
-                snapshot, reply, ..
+                snapshot,
+                restore,
+                reply,
+                ..
             } => {
+                control.accepted_plan_restores.lock().await.push(restore);
                 let candidate = Box::new(snapshot.config());
                 let candidate_toml = crate::config::persisted_config_document(&candidate)
                     .expect("typed fake retained candidate must serialize");
@@ -5092,6 +5098,76 @@ async fn confirmed_apply_post_persist_finalize_failure_retains_journal_and_fence
     ack_task.abort();
 }
 
+/// The candidate persisted, then the RIB refused to activate its outbound
+/// prefix maxima because a preflighted session had outgrown them (ADR-0113).
+/// The file and the live limits differ, so the journal must be retained and
+/// mutations fenced until a restart boot-reverts.
+#[tokio::test]
+async fn confirmed_apply_outbound_limit_drift_retains_journal_and_fences_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("commit-confirm-journal.json");
+    let previous_toml = base_toml("");
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        ),
+        snapshot_toml.clone(),
+        peers,
+    ));
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    let rib_task = tokio::spawn(async move {
+        let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
+            rib_rx.recv().await
+        else {
+            panic!("expected prefix-limit preparation");
+        };
+        reply.send(Ok(())).unwrap();
+        let Some(rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
+            activate: true,
+            reply,
+            ..
+        }) = rib_rx.recv().await
+        else {
+            panic!("expected prefix-limit activation");
+        };
+        reply.send(Err("admission drift".to_string())).unwrap();
+    });
+    let controller = with_test_preloaded_plan(
+        with_v3_test_authority(
+            FibTableControlDeps {
+                confirm_journal_path: Some(journal_path.clone()),
+                rib_tx: Some(rib_tx),
+                ..deps_value(None, peer_tx, Some(config_tx), Vec::new())
+            },
+            dir.path(),
+            &previous_toml,
+        ),
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        ),
+        snapshot_toml.clone(),
+    );
+
+    let err = assert_ambiguous_apply_failure_wedges(&controller, &dir, &previous_toml).await;
+    assert!(
+        matches!(err, ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::KnownDivergence,
+            ref message,
+        } if message.contains("could not be activated") && message.contains("admission drift")),
+        "{err:?}"
+    );
+    rib_task.await.unwrap();
+    ack_task.abort();
+}
+
 /// LAN-277 window (b): the persistence acknowledgement was lost — the
 /// caller never learns whether the config file now holds the candidate.
 /// Even though the runtime snapshot rollback succeeds, the journal must
@@ -5372,6 +5448,72 @@ remote_asn = 65010
     );
     assert_config_transaction_lifecycle_metric(&controller, "abort", "success", 1.0);
     assert_config_transaction_lifecycle_metric(&controller, "abort", "failure", 0.0);
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
+    ack_task.abort();
+}
+
+/// The abort rollback must plan the prior snapshot as a restore: the derived
+/// RR-mode guard and restart entry do not apply to a restored state.
+#[tokio::test]
+async fn confirmed_abort_plans_the_prior_snapshot_as_a_restore() {
+    let previous_toml = base_toml("");
+    let candidate_toml = base_toml(
+        r#"
+[peer_groups.ix-members]
+
+[[dynamic_neighbors]]
+prefix = "192.0.2.0/24"
+peer_group = "ix-members"
+remote_asn = 65010
+"#,
+    );
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        ),
+        snapshot_toml.clone(),
+        peers,
+    ));
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let control = TypedTransactionFakeControl::default();
+    let restores = Arc::clone(&control.accepted_plan_restores);
+    let controller = with_test_preloaded_plan_controlled(
+        ConfigTransactionController::new(
+            deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+        ),
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        ),
+        snapshot_toml.clone(),
+        control,
+    );
+
+    controller
+        .clone()
+        .apply(confirmed_dynamic_request(candidate_toml, "deploy-1", 1))
+        .await
+        .expect("confirmed apply must succeed");
+    controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        })
+        .await
+        .expect("abort must roll back");
+
+    assert_eq!(
+        *restores.lock().await,
+        vec![true],
+        "the abort rollback must plan the prior snapshot as a restore"
+    );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
     ack_task.abort();
 }
@@ -5779,7 +5921,9 @@ remote_asn = 65010
     ));
     let (config_tx, config_rx) = mpsc::channel(8);
     let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
-    let controller = with_test_preloaded_plan(
+    let control = TypedTransactionFakeControl::default();
+    let restores = Arc::clone(&control.accepted_plan_restores);
+    let controller = with_test_preloaded_plan_controlled(
         ConfigTransactionController::new(
             deps_value(None, peer_tx, Some(config_tx), Vec::new()),
             BgpMetrics::new(),
@@ -5789,6 +5933,7 @@ remote_asn = 65010
             vec!["[[dynamic_neighbors]]".to_string()],
         ),
         snapshot_toml.clone(),
+        control,
     );
 
     controller
@@ -5808,6 +5953,11 @@ remote_asn = 65010
     );
     assert_config_transaction_lifecycle_metric(&controller, "auto_revert", "success", 1.0);
     assert_config_transaction_lifecycle_metric(&controller, "auto_revert", "failure", 0.0);
+    assert_eq!(
+        *restores.lock().await,
+        vec![true],
+        "the timeout rollback must plan the prior snapshot as a restore"
+    );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
     ack_task.abort();
 }
@@ -11252,7 +11402,12 @@ async fn preloaded_plan_waits_for_public_barrier_and_carries_same_arc() {
     let planned_snapshot = snapshot.clone();
     let task = tokio::spawn(async move {
         controller
-            .plan_preloaded_snapshot(planned_snapshot, Some("expected-token".to_string()), None)
+            .plan_preloaded_snapshot(
+                planned_snapshot,
+                Some("expected-token".to_string()),
+                None,
+                false,
+            )
             .await
     });
 

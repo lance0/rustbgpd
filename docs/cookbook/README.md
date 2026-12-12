@@ -69,7 +69,7 @@ two instances of any mode are [paired route servers](paired-route-servers.md).
 | [Route-server shadow pilot](route-server-shadow-pilot.md) | Run rustbgpd for weeks as a receive-only, non-authoritative second route server beside production BIRD/OpenBGPD — the receive-only posture per provisioning mode (hand-written, arouteserver overlay, and what an IXP Manager site does instead), standing comparison loop, what a pilot cannot get yet, data-return contract, clean teardown | M83, M90, [IXP receipt matrix](../perf/ixp-matrix-2026-07.md); M96/M97 referenced for the cutover-shaped stack |
 | [IXP filter pipeline](ixp-filter-pipeline.md) | Keep your arouteserver `general.yml`/`clients.yml`: render member filters with `rs-config-render`, reload fail-stale, serve Alice-LG | M83, M90 |
 | [IXP Manager route server](ixp-manager-route-server.md) | IXP Manager v7.4 provisions the route server: Foil export → render → `--check --strict` receipt → atomic activation → lock/fetch/callback lifecycle, paired handles, IXP Manager looking glass through the Birdwatcher surface — with the boundary stated | M96, M97 (local), pinned v7.4 contract oracle |
-| [MANRS IXP Action 1](manrs-ixp-action1.md) | Document your MANRS IXP Programme participation: Action 1 mapped requirement-by-requirement to validated config and member-verifiable surfaces | M83, fragments pass `rustbgpd --check --strict` |
+| [MANRS IXP Action 1](manrs-ixp-action1.md) | Document your MANRS IXP Programme participation: Action 1 mapped requirement-by-requirement to validated config and member-verifiable surfaces | M83, complete example passes `rustbgpd --check --strict` |
 | [Controller / monitoring feed](monitoring-feed.md) | Streaming BMP, live events, and MRT into a controller or collector stack | M24, M81 |
 | [EVPN fabric route reflector](evpn-fabric-rr.md) | Control-plane-only RR for a VXLAN-EVPN leaf/spine fabric | M29, M30, M82, M33 |
 | [Policy quickstart (`.rpol`)](policy-quickstart.md) | First typed policy: tests, dry-run, hot swap, explain | M80, M34 |
@@ -89,9 +89,10 @@ Conventions:
 
 - Addresses are examples (RFC 5737 / private ranges) — substitute your
   own. No config here references a hostname.
-- Every config in this directory's recipes loads through the real
-  config loader: validated with `rustbgpd --check` and a daemon
-  startup on the same commit that shipped them.
+- Every complete config in this directory's recipes loads through the
+  real config loader: validated with `rustbgpd --check` and a daemon
+  startup on the same commit that shipped them. Shorter TOML fragments
+  are excerpts to merge into a complete config.
 - gRPC in the recipes stays on the default local Unix socket with tier
   authorization ([ADR-0064](../adr/0064-grpc-authorization.md)). For
   remote access, see the mTLS guidance in the [security reference](../reference/security.md).

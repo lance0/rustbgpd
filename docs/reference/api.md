@@ -183,7 +183,8 @@ without the mutating control plane.
 
 Each configured listener sets its own `max_tier`; omitting it serves every
 tier. A listener capped at `sensitive_read` allows query and watch RPCs but
-rejects all mutating RPCs with `PERMISSION_DENIED`. `read` is a liveness-only
+rejects every `mutating` and `operator_only` RPC with `PERMISSION_DENIED`.
+`read` is a liveness-only
 ceiling: the only `read`-tier method is `ControlService/CheckLiveness`, so
 monitoring clients that query or watch daemon state need `sensitive_read`.
 

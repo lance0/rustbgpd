@@ -391,7 +391,8 @@ mod tests {
             vxlan_to_vni.insert(v.ifindex, v.vni);
         }
         bridges.insert(name.to_string(), link);
-        let all_link_names = HashSet::from([name.to_string()]);
+        let all_link_names =
+            HashMap::from([(name.to_string(), crate::snapshot::LinkIdentity::Unspecified)]).into();
         LinkCache {
             all_link_names,
             bridges,
@@ -409,7 +410,7 @@ mod tests {
             vxlan_port_vlan_to_vni: HashMap::new(),
             vxlan_ports_requiring_vlan_attribution: HashSet::new(),
             bridge_ports_by_name: HashMap::new(),
-            master_slaves_by_name: HashMap::new(),
+            master_slaves_by_name: std::sync::Arc::default(),
             vlan_inventory_error: None,
         }
     }

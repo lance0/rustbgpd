@@ -7893,6 +7893,13 @@ impl PeerManager {
         if next_config == self.current_config {
             return OwnedCatalogMutationOutcome::Success;
         }
+        // RFC 4456: an RPC group edit cannot enable a derived RR mode; a
+        // SIGHUP group step (listener_converged) reports it instead.
+        if !listener_converged && let Some(message) = self.refuse_derived_rr_enable(&next_config) {
+            return OwnedCatalogMutationOutcome::RejectedNoEffect(
+                CatalogMutationError::FailedPrecondition(message),
+            );
+        }
         if let Err(error) = reject_peer_group_tcp_mss_change(
             crate::config::diff_config(&self.current_config, &next_config).tcp_mss_changed,
         ) {

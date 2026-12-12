@@ -3339,6 +3339,9 @@ pub struct ConfigDiff {
     /// that specific shape through the EVPN runtime coordinator or must
     /// leave it restart-required.
     pub evpn_runtime_change_class: EvpnRuntimeChangeClass,
+    /// Startup-owned bridge mappings changed by the candidate's instance rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    managed_svd_binding_changes: Vec<String>,
     /// The listener's authentication-bearing inbound inventory (MD5 keys or
     /// enforcing GTSM selectors) changed for a static neighbor present in both
     /// configs or for a dynamic range. Such an edit keeps a reload on the
@@ -3623,6 +3626,30 @@ impl ConfigDiff {
             || (self.fib_tables_changed && !self.fib_tables_requires_restart)
             || self.evpn_runtime_change_class.is_reload_applied()
             || self.interface_only_neighbors_changed
+    }
+
+    /// Drop the synthetic derived-cluster-id restart entry when the daemon
+    /// already runs route reflection. Reflection is fixed at startup, so a
+    /// transaction on a reflecting daemon is not a mode change; an explicit
+    /// `[global].cluster_id` edit keeps its own entry.
+    pub fn normalize_running_cluster_id(&mut self, running_cluster_id: Option<Ipv4Addr>) {
+        if running_cluster_id.is_some() {
+            self.clear_derived_cluster_id_entry();
+        }
+    }
+
+    /// Drop the synthetic derived-cluster-id restart entry. A commit-confirm
+    /// rollback restores a prior snapshot and is never a mode change.
+    pub fn clear_derived_cluster_id_entry(&mut self) {
+        if self
+            .global_changes
+            .iter()
+            .any(|change| change.field == DERIVED_CLUSTER_ID_FIELD)
+        {
+            self.global_changes
+                .retain(|change| change.field != DERIVED_CLUSTER_ID_FIELD);
+            self.global_changed = !self.global_changes.is_empty();
+        }
     }
 
     /// Changes that require a full daemon restart.
@@ -4544,10 +4571,11 @@ impl SighupReloadFamilies {
             datasets: false,
             dataset_bindings: diff.policy.datasets_changed,
             dynamic_ranges: diff.dynamic_neighbors_reload_applied_changed,
-            evpn_runtime: diff.evpn_instances_changed
-                || diff.evpn_ip_vrfs_changed
-                || diff.ethernet_segments_changed
-                || diff.evpn_core_isolation_changed,
+            evpn_runtime: diff.managed_svd_binding_changes.is_empty()
+                && (diff.evpn_instances_changed
+                    || diff.evpn_ip_vrfs_changed
+                    || diff.ethernet_segments_changed
+                    || diff.evpn_core_isolation_changed),
             fib_tables: diff.fib_tables_changed,
             honor_knobs: diff.honor_graceful_shutdown_changed || diff.honor_blackhole_changed,
             tcp_ao: (diff.neighbor_tcp_ao_changed && !diff.neighbor_tcp_ao_pinned)
@@ -5133,6 +5161,7 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     live: &Config,
     candidate: &mut Config,
     external_inputs: ExternalInputsIdentity,
+    running_cluster_id: Option<Ipv4Addr>,
 ) -> Option<ConfigDiff> {
     let live_posture = live.rfc8212_posture();
     let candidate_posture = candidate.rfc8212_posture();
@@ -5164,6 +5193,10 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     candidate.global.ebgp_requires_policy = live_raw.1;
     let mut operational_diff = diff_config(live, candidate);
     operational_diff.policy.external_inputs_identity = external_inputs;
+    // Normalize the derived RR-mode entry against the running mode before
+    // classifying: on a reflecting daemon, a client re-add is not a mode
+    // change, and this helper must not reject the candidate for it.
+    operational_diff.normalize_running_cluster_id(running_cluster_id);
     let mutation = classify_config_transaction_v1(&operational_diff);
     candidate.config_epoch = candidate_raw.0;
     candidate.global.ebgp_requires_policy = candidate_raw.1;
@@ -5372,10 +5405,18 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         "informational": serde_json::Value::Object(serde_json::Map::new()),
     });
+    add_restart_details(&mut document, diff);
+    document
+}
+
+fn add_restart_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
+    if !diff.managed_svd_binding_changes.is_empty() {
+        document["restart_required"]["managed_svd_binding_changes"] =
+            serde_json::json!(&diff.managed_svd_binding_changes);
+    }
     document["rpki_changes"] = serde_json::json!(&diff.rpki_changes);
     document["bmp_changes"] = serde_json::json!(&diff.bmp_changes);
     document["mrt_changes"] = serde_json::json!(&diff.mrt_changes);
-    document
 }
 
 /// Text styling hooks for config-diff renderers.
@@ -5741,6 +5782,11 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         }
         for section in &restart_sections {
             let _ = writeln!(out, "  {} {section} changed", style.restart_marker);
+            if *section == "[[evpn_instances]]" {
+                for change in &diff.managed_svd_binding_changes {
+                    let _ = writeln!(out, "      {change}");
+                }
+            }
             let fields: &[FieldChange] = match *section {
                 "[global]" => &diff.global_changes,
                 "[rpki]" => &diff.rpki_changes,
@@ -5926,6 +5972,11 @@ pub fn diff_config_with(
     }
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
+    let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
+    if !managed_svd_binding_changes.is_empty() {
+        copy_evpn_runtime_fields(&mut reload_new, old);
+    }
+    pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
     // `--diff` refuses exactly what the reload refuses.
     let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
@@ -5994,7 +6045,11 @@ pub fn diff_config_with(
         || old.global.blackhole_discard_install_burst != new.global.blackhole_discard_install_burst
         || ((old.global.install_blackhole_discard || new.global.install_blackhole_discard)
             && old.global.honor_blackhole != new.global.honor_blackhole);
-    let evpn_runtime_change_class = classify_evpn_runtime_change(old, new);
+    let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
+        classify_evpn_runtime_change(old, new)
+    } else {
+        EvpnRuntimeChangeClass::RestartRequired
+    };
 
     let listener_inbound_auth_changed = match (
         listener_inbound_auth_inventory(old),
@@ -6005,9 +6060,24 @@ pub fn diff_config_with(
         }
         _ => false,
     };
-    // Interface-only reporting follows the same post-pin candidate.
-    let interface_new = reload_new.clone();
-    let global_changes = global_restart_required_changes(&old.global, &new.global);
+    // Interface-only reporting follows SIGHUP's daemon-global pins as well:
+    // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
+    // rebinds nothing until restart.
+    let mut interface_new = reload_new.clone();
+    pin_unreconciled_daemon_runtime_fields(&mut interface_new, old);
+    pin_rfc8212_posture_startup_only(&mut interface_new, old);
+    let mut global_changes = global_restart_required_changes(&old.global, &new.global);
+    // RFC 4456: with no explicit `cluster_id`, enabling the first RR client
+    // derives a new identity, but the RIB's reflection mode is fixed at
+    // startup. Name only the enabling direction; removing clients is not a
+    // restart event.
+    if old.global.cluster_id.is_none()
+        && new.global.cluster_id.is_none()
+        && old.cluster_id().is_none()
+        && new.cluster_id().is_some()
+    {
+        global_changes.push(derived_cluster_id_change());
+    }
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
     let bmp_changes = bmp_restart_required_changes(old.bmp.as_ref(), new.bmp.as_ref());
     let mrt_changes = mrt_restart_required_changes(old.mrt.as_ref(), new.mrt.as_ref());
@@ -6065,6 +6135,7 @@ pub fn diff_config_with(
         policy_explain_changed: old.policy.explain != new.policy.explain,
         policy_reject_retention_changed: old.policy.reject_retention != new.policy.reject_retention,
         evpn_runtime_change_class,
+        managed_svd_binding_changes,
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
     };
@@ -6079,6 +6150,57 @@ pub fn diff_config_with(
         ),
     };
     diff
+}
+
+/// ADR-0140 core isolation is part of the EVPN runtime commit.
+pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
+    target.evpn_instances.clone_from(&source.evpn_instances);
+    target.evpn_ip_vrfs.clone_from(&source.evpn_ip_vrfs);
+    target
+        .ethernet_segments
+        .clone_from(&source.ethernet_segments);
+    target
+        .evpn_core_isolation
+        .clone_from(&source.evpn_core_isolation);
+}
+
+/// Managed devices remain owned by the startup inventory across reloads.
+pub(crate) fn pin_managed_netdevs(candidate: &mut Config, running: &Config) -> bool {
+    if candidate.managed_netdevs == running.managed_netdevs {
+        return false;
+    }
+    candidate
+        .managed_netdevs
+        .clone_from(&running.managed_netdevs);
+    true
+}
+
+/// Compare both projections on the *running* SVDs. The candidate may rename
+/// or omit a device, but cannot change which bridges the kernel worker owns.
+pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> Vec<String> {
+    let mut changes = Vec::new();
+    if live.managed_netdevs.svd_vxlans.is_empty() || live.evpn_instances == candidate.evpn_instances
+    {
+        return changes;
+    }
+    for svd in &live.managed_netdevs.svd_vxlans {
+        let bindings =
+            |config: &Config| validation::svd_binding_rows(config, svd).collect::<BTreeSet<_>>();
+        let old = bindings(live);
+        let new = bindings(candidate);
+        for (action, rows) in [
+            ("remove", old.difference(&new)),
+            ("add", new.difference(&old)),
+        ] {
+            for (vlan, vni) in rows {
+                changes.push(format!(
+                    "managed SVD {} ({}): {action} VLAN {vlan} -> VNI {vni}",
+                    svd.name, svd.bridge
+                ));
+            }
+        }
+    }
+    changes
 }
 
 fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
@@ -6965,6 +7087,15 @@ pub(crate) fn global_restart_required_changes(old: &Global, new: &Global) -> Vec
     global_leaf_changes(&json_config_value(old), &json_config_value(&new))
 }
 
+/// Field name of the restart-required entry for a derived RFC 4456
+/// cluster-id change.
+pub const DERIVED_CLUSTER_ID_FIELD: &str = "cluster_id (derived)";
+
+/// The restart-required entry for a derived RFC 4456 cluster-id change.
+pub(crate) fn derived_cluster_id_change() -> FieldChange {
+    FieldChange::withheld_restart_field(DERIVED_CLUSTER_ID_FIELD)
+}
+
 /// Field changes for two serialized `[global]` values whose structs differ.
 /// If the leaf walk names nothing (a field the serializer skips, or a
 /// serialization failure), one summarized `[global]` entry keeps the
@@ -7381,6 +7512,16 @@ fn attribute_rpol_term_changes(
     }
 }
 
+/// A copy of `transport` without the startup-fixed cluster id, for
+/// comparisons that must not report a reflection-mode change.
+fn transport_ignoring_cluster_id(
+    transport: &rustbgpd_transport::TransportConfig,
+) -> rustbgpd_transport::TransportConfig {
+    let mut transport = transport.clone();
+    transport.cluster_id = None;
+    transport
+}
+
 /// Surface `[[dynamic_neighbors]]` ranges whose resolved effective policy moves
 /// between `old` and `new`.
 ///
@@ -7461,7 +7602,10 @@ fn dynamic_range_effective_impact(
         prior_transport
             .local_forwarding_state
             .clone_from(&new_resolved.transport_config.local_forwarding_state);
-        let transport_changed = prior_transport != new_resolved.transport_config;
+        // The cluster id is the startup-fixed reflection mode, not an
+        // inheritable session setting this comparison reports.
+        let transport_changed = transport_ignoring_cluster_id(&prior_transport)
+            != transport_ignoring_cluster_id(&new_resolved.transport_config);
 
         let mut reasons: Vec<String> = Vec::new();
         if import_moved {

@@ -25,7 +25,7 @@ use rustbgpd_evpn::runtime_plan_shape::{
 use rustbgpd_rib::RibUpdate;
 use rustbgpd_telemetry::BgpMetrics;
 
-use crate::config::{AutoLacpEsis, Config};
+use crate::config::{AutoLacpEsis, Config, copy_evpn_runtime_fields};
 use crate::{
     evpn_dataplane, evpn_imet, evpn_l3_originator, evpn_originator, evpn_segment, evpn_svi,
 };
@@ -432,6 +432,16 @@ impl EvpnRuntimeReloadApply {
         self
     }
 
+    /// Generation reloads bypass the EVPN executor. Carry the committed
+    /// model, not a potentially older peer-manager snapshot, through a pin.
+    pub(crate) fn copy_committed_evpn_fields_to(&self, target: &mut Config) {
+        let committed = self
+            .committed_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        copy_evpn_runtime_fields(target, &committed);
+    }
+
     fn committed_config_locked(&self) -> Config {
         match self.committed_config.lock() {
             Ok(guard) => guard.clone(),
@@ -452,9 +462,16 @@ impl EvpnRuntimeReloadApply {
     }
 
     fn set_committed_config(&self, config: &Config) {
-        match self.committed_config.lock() {
-            Ok(mut guard) => *guard = config.clone(),
-            Err(poisoned) => *poisoned.into_inner() = config.clone(),
+        {
+            // An API candidate describes EVPN, not the startup device inventory.
+            // Keep the latter even across a successful commit that omits it.
+            let mut committed = self
+                .committed_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut next = config.clone();
+            std::mem::swap(&mut next.managed_netdevs, &mut committed.managed_netdevs);
+            *committed = next;
         }
         // A bond the config no longer names leaves the readiness table,
         // which ends the drain retention of its ESI.
@@ -797,6 +814,19 @@ impl EvpnRuntimeReloadApply {
                 "EVPN segment actor is closed for shutdown; Ethernet Segment changes are refused"
                     .to_string(),
             ));
+        }
+        let changes = crate::config::managed_svd_binding_changes(
+            &self
+                .committed_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            config,
+        );
+        if !changes.is_empty() {
+            return Err(GrpcEvpnRuntimeApplyError::FailedPrecondition(format!(
+                "EVPN instance changes require restart: {}",
+                changes.join("; ")
+            )));
         }
         let candidate = evpn_runtime_candidate_from_config(config, &self.auto_lacp_esis)?;
         // ADR-0085 fail-closed: the link coordinator first probes a new

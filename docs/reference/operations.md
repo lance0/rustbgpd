@@ -3530,7 +3530,7 @@ Alert on recent planning aborts without assuming the status RPC was refreshed:
 increase(bgp_dataplane_reconcile_planning_failures_total[10m]) > 0
 ```
 
-The example `BgpFibPlanningStalled` alert fires when Prometheus observes three
+The shipped `BgpFibPlanningStalled` alert fires when Prometheus observes three
 consecutive planning failures. A prefix withdrawn from the RIB may still be in
 the kernel. Compare `rbgp rib fib --json` with `ip route show table TABLE`;
 clearing the alert does not prove that a particular route was removed.
@@ -4325,6 +4325,12 @@ While awaiting,
 desired config and retries that same N. Selection never sets Linux Current,
 or commits predecessor deprecation before every affected session shows a
 generation-relative increase in the successor's verified-packet counter.
+A change in that key's failed-verification count since selection began fails
+the attempt. On a replacement socket opened with the pending selection,
+the check includes the handshake and traffic before the next SIGHUP.
+A session can finish rotation and still report `degraded`:
+socket-wide counters include earlier failures and packets with missing or
+unknown key IDs, which do not identify a failure of the successor.
 Deletion removes only deprecated MKTs that are neither Current nor RNext and
 preserves owner identity, survivor order, key definitions, and the selected
 MKT. If listener mutation may have started, affected protected passive accepts
@@ -4396,13 +4402,19 @@ unaffected by `--wide` and may omit optional false healthy-state fields.
 The same captured value appears as `Peer Source` in
 `rbgp neighbor <address>` and as `Source` in the TUI peer detail.
 
+A stale row, whose session did not answer in time or has just ended, still
+reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC and policy
+counters. Its total message counts read 0 until a session answers again.
+
 Neighbor detail includes an Effective Posture block for the resolved running
 NEXT_HOP ownership, RFC 1997 interpretation, route-server control-community
 handling, and ORR vantage. This is the quickest inheritance audit for both
 static and accepted dynamic peers. During a rolling CLI upgrade,
 `unknown (not exposed by daemon)` means the server predates this nested state;
 it must not be interpreted as an explicitly disabled posture. JSON preserves
-the distinction by omitting `effective_posture`.
+the distinction by omitting `effective_posture`. A retention-only row has no
+configuration to resolve, so it shows
+`none (retention-only row: no configuration)` instead.
 
 `rbgp neighbor <address>` reports actor-authoritative negotiation state only
 for the current Established session: negotiated hold time, remote router ID,
@@ -4413,7 +4425,8 @@ Time and the effective initial disconnected retention after
 helper is disabled. It does not substitute configured families or timers.
 
 Human output distinguishes `unknown (not exposed by daemon)` during a rolling
-CLI upgrade, `unknown (stale state)` after a timed-out actor query,
+CLI upgrade, `unavailable (retention-only row: no session)` for a row that only
+reports retained routes, `unknown (stale state)` after a timed-out actor query,
 `unavailable (session not Established)`, `unsupported for negotiated
 families`, `peer capable; disabled locally`, and active helper state. JSON and
 gRPC expose the same distinction with optional `negotiation_available`, an

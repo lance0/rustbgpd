@@ -731,6 +731,10 @@ pub(crate) enum InternalCommand {
         /// Preview reads must reject an unsettled baseline at actor entry.
         /// Owned mutation callers already retain this coordinator themselves.
         read_coordinator: Option<rustbgpd_api::server::RuntimeConfigCoordinator>,
+        /// A commit-confirm rollback restores a prior snapshot: it is not a
+        /// forward edit, so the derived RR-mode guard and its restart entry
+        /// do not apply.
+        restore: bool,
         reply: oneshot::Sender<Result<PlannedTransactionConfig, RuntimeConfigTransactionPlanError>>,
     },
     /// Plan an already loaded candidate and return that exact typed object.
@@ -2457,6 +2461,26 @@ impl PeerManager {
             .filter(|deadline| roster && config.graceful_restart && *deadline > Instant::now())
     }
 
+    /// RFC 4456: the RIB's reflection mode is fixed at startup. Refuse an edit
+    /// that would enable a derived RR mode from a non-reflecting start. A
+    /// snapshot that already derives the mode (an unmet SIGHUP, reported on
+    /// every reload), or a running RR mode (a re-add after a delete), is not
+    /// refused: only a candidate that newly enables it.
+    pub(super) fn refuse_derived_rr_enable(&self, candidate: &Config) -> Option<String> {
+        if self.cluster_id.is_none()
+            && self.current_config.cluster_id().is_none()
+            && candidate.global.cluster_id.is_none()
+            && candidate.cluster_id().is_some()
+        {
+            return Some(
+                "this edit would enable RFC 4456 route reflection; restart rustbgpd to enable \
+                 it, or set [global].cluster_id explicitly and restart"
+                    .to_string(),
+            );
+        }
+        None
+    }
+
     fn build_transport_config(&self, config: &PeerManagerNeighborConfig) -> TransportConfig {
         let families = if config.families.is_empty() {
             vec![(Afi::Ipv4, Safi::Unicast)]
@@ -3844,6 +3868,7 @@ impl PeerManager {
                             snapshot,
                             expected_runtime_snapshot_token,
                             read_coordinator,
+                            restore,
                             mut reply,
                         }) => {
                             if let Some(coordinator) = read_coordinator {
@@ -3871,6 +3896,7 @@ impl PeerManager {
                                 let planning = self.plan_preloaded_config_transaction(
                                     &mut candidate,
                                     expected_runtime_snapshot_token.as_deref(),
+                                    restore,
                                 );
                                 tokio::pin!(planning);
                                 tokio::select! {
@@ -3894,6 +3920,7 @@ impl PeerManager {
                                 let planning = self.plan_preloaded_config_transaction(
                                     &mut candidate,
                                     expected_runtime_snapshot_token.as_deref(),
+                                    false,
                                 );
                                 tokio::pin!(planning);
                                 tokio::select! {

@@ -637,6 +637,7 @@ fn build_transport_config_carries_tcp_ao_key() {
 /// `cluster_id` (a gRPC-added iBGP RR client ran without `CLUSTER_LIST`
 /// prepend or cluster-loop detection until restart). Pin full struct
 /// equality so the next added field cannot silently diverge.
+
 #[tokio::test]
 async fn resolved_transport_config_matches_build_transport_config() {
     let cluster = Ipv4Addr::new(10, 0, 0, 99);

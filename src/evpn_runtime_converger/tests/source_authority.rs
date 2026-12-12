@@ -105,6 +105,7 @@ async fn evpn_source_authority_follows_generation_bridge_adoption() {
         let (peer_tx, _peer_rx) = mpsc::channel(8);
         let result = Box::pin(crate::reload::reload_config_with_tcp_ao(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: old.config(),
                 desired,
                 honor_redrive: crate::reload::HonorRedrive::default(),

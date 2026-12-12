@@ -41,8 +41,8 @@ out of alpha.
   and the [guarded mutations](v1-stable-contract.md#guarded-flowspec-mutations)
   of [ADR-0144](../adr/0144-guarded-flowspec-mutations.md) fence a controller's
   late-committing adds and deletes with mutation windows and rule revisions.
-  Both pin the API shape only, with no forwarding guarantee. RFC 9117 feasibility validation of received rules remains alpha and
-  is opt-in (`[flowspec] validation = "rfc9117"`; the default is `"off"`); see
+  Both pin the API shape only, with no forwarding guarantee. RFC 9117
+  feasibility validation of received rules remains alpha and is opt-in (`[flowspec] validation = "rfc9117"`; the default is `"off"`); see
   [ADR-0135](../adr/0135-flowspec-feasibility.md). IPv4/IPv6 VPN FlowSpec
   (SAFI 134) supports opt-in controller origination with explicit RD/RT
   scope, outside v1; see the [VPN API contract](api.md#vpn-flowspec-controller-api).

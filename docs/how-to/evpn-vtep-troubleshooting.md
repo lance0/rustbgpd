@@ -113,13 +113,18 @@ Expected signals:
 The RIB selects one best path per EVPN route key, and the key includes the
 RD. When several best Type 2 routes still carry the same MAC in one VNI (for
 example the same MAC under two RDs, or from two VTEPs), the dataplane
-projection keeps one of them: the higher MAC Mobility sequence number wins,
-then the lower next hop (RFC 7432 §15.1), then the lowest RD, ESI, Ethernet
-Tag, host IP, and label, in that order. The remote-MAC FDB row and the MAC/IP
-view, including their sticky bit and ESI, come from that winner, whatever
-order the RIB returns the routes in. Separately, a remote PE that advertises
-one Ethernet Segment under several RDs contributes its DF candidate from the
-route with the lowest RD.
+projection keeps one of them: a fresh sticky route (RFC 7432 §15.2) outranks
+any non-sticky contender regardless of sequence (GR-stale, LLGR-stale, and
+received `LLGR_STALE` routes do not win on stickiness); otherwise the higher
+MAC Mobility sequence number wins, then the lower next hop (RFC 7432 §15.1),
+then the lowest RD, ESI, Ethernet Tag, host IP, and label, in that order.
+The remote-MAC FDB row, peer-sync FDB selection, and overlay-index gateway
+lookup all follow that order, whatever order the RIB returns the routes in.
+Separately, the originator's remote MAC/IP views continue to track the highest
+sequence across RDs so mobility sequence increments are not hidden behind a
+lower-sequence sticky route, and a remote PE that advertises one Ethernet
+Segment under several RDs contributes its DF candidate from the route with the
+lowest RD.
 
 1. Confirm the Type 2 is in the EVPN RIB:
 
@@ -723,7 +728,7 @@ or installs remote prefixes.
    through `[[evpn_instances]].ip_vrf`; `unresolved_overlay_index_gateway`
    means no eligible Type 2 MAC/IP route resolved the Gateway Address;
    `ambiguous_overlay_index_gateway` means the Gateway Address resolved
-   to multiple distinct MACs at the winning mobility sequence.
+   to multiple distinct MACs at the winning sticky/mobility rank.
    `l3vni_mismatch` means the route's label differs from the IP-VRF's
    L3VNI. An overlay-index route (non-zero ESI or Gateway Address) with
    label 0 is not a mismatch: RFC 9136 §3.1 lets the sender zero the label,

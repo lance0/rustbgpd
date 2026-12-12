@@ -747,7 +747,7 @@ impl PeerSession {
     {
         let plan = self.prepare_tcp_ao_selection(&desired)?;
         if self.tcp_ao_pending_selection.as_ref() == Some(&desired)
-            && (self.read_half.is_none() || self.tcp_ao_successor_pkt_good_baseline.is_some())
+            && (self.read_half.is_none() || self.tcp_ao_successor_baseline.is_some())
         {
             return Ok(());
         }
@@ -762,8 +762,18 @@ impl PeerSession {
             match applied {
                 Ok(applied) => {
                     self.tcp_ao_info = Some(applied.snapshot);
-                    self.tcp_ao_successor_pkt_good_baseline =
-                        Some(applied.successor_pkt_good_baseline);
+                    // Identical retries on the original socket returned above.
+                    // A replacement installed the staged key before SYN, or
+                    // the listener selected it before handing us this child.
+                    // Sampling now would erase failures since that selection.
+                    let already_selected = self.tcp_ao_pending_selection.is_some()
+                        || (self.tcp_ao_stream_was_accepted
+                            && self.tcp_ao_generation == desired.generation);
+                    self.tcp_ao_successor_baseline = Some(if already_selected {
+                        crate::socket_opts::TcpAoSuccessorBaseline::default()
+                    } else {
+                        applied.successor_baseline
+                    });
                 }
                 Err(error @ PeerCommandError::TcpAoMutationFailed(_)) => {
                     self.discard_connection_after_tcp_ao_mutation().await;
@@ -772,7 +782,7 @@ impl PeerSession {
                 Err(error) => return Err(error),
             }
         } else {
-            self.tcp_ao_successor_pkt_good_baseline = None;
+            self.tcp_ao_successor_baseline = None;
         }
         self.tcp_ao_key_metadata = plan.staged_metadata;
         if plan.staged_active_keyring.is_some() {
@@ -787,6 +797,23 @@ impl PeerSession {
         &mut self,
         desired: &crate::config::TcpAoSessionSelection,
     ) -> Result<(), PeerCommandError> {
+        self.observe_tcp_ao_selection_with(desired, crate::socket_opts::observe_tcp_ao_successor)
+    }
+
+    pub(super) fn observe_tcp_ao_selection_with(
+        &mut self,
+        desired: &crate::config::TcpAoSessionSelection,
+        observe: impl FnOnce(
+            &tokio::net::TcpStream,
+            &[crate::socket_opts::TcpAoMktOwner<'_>],
+            crate::listener::TcpAoSelectedOwner,
+            std::net::IpAddr,
+            crate::socket_opts::TcpAoSuccessorBaseline,
+        ) -> Result<
+            crate::TcpAoInfoSnapshot,
+            crate::socket_opts::TcpAoSuccessorObservationError,
+        >,
+    ) -> Result<(), PeerCommandError> {
         if self.tcp_ao_pending_selection.as_ref() != Some(desired) {
             return Err(PeerCommandError::CommandFailed(
                 "TCP-AO successor observation lacks its identical retained selection".to_string(),
@@ -799,12 +826,12 @@ impl PeerSession {
             ));
         };
         let owners = tcp_ao_owner_views(&plan.owners);
-        match crate::socket_opts::observe_tcp_ao_successor(
+        match observe(
             stream.as_ref(),
             &owners,
             plan.selected_owner,
             plan.connected_peer,
-            self.tcp_ao_successor_pkt_good_baseline.ok_or_else(|| {
+            self.tcp_ao_successor_baseline.ok_or_else(|| {
                 PeerCommandError::TcpAoAwaitingPeer(
                     "TCP-AO successor observation is awaiting a generation-relative baseline"
                         .to_string(),
@@ -847,7 +874,7 @@ impl PeerSession {
         }
         self.tcp_ao_generation = desired.generation;
         self.tcp_ao_pending_selection = None;
-        self.tcp_ao_successor_pkt_good_baseline = None;
+        self.tcp_ao_successor_baseline = None;
         self.tcp_ao_selection_observed = false;
         Ok(())
     }

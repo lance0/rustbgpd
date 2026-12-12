@@ -163,6 +163,7 @@ async fn reload_honors(
             baseline_runtime: config.clone(),
             desired,
             honor_redrive: HonorRedrive::default(),
+            running_cluster_id: None,
         },
         config.global.telemetry.grpc_tcp.as_ref(),
         config.global.telemetry.grpc_uds.as_ref(),
@@ -495,6 +496,7 @@ async fn partial_round(
         SighupReloadPlan {
             baseline_runtime: prior.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(desired.clone()),
+            running_cluster_id: None,
             honor_redrive: HonorRedrive {
                 graceful_shutdown: true,
                 blackhole: false,

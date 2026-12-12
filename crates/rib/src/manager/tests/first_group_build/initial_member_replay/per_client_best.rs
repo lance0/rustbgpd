@@ -708,6 +708,44 @@ fn outbound_prefix_limit_applied_mid_replay_caps_the_later_pages() {
     }
 }
 
+// Prepare counts only the pages a replaying session was sent so far. When the
+// rest of its table takes it past the new limit before Apply, the persisted
+// edit must not fail: the session takes the limit and blocks, like one that
+// registered after Prepare.
+#[test]
+fn outbound_prefix_limit_prepared_mid_replay_does_not_reject_the_full_table() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    const LIMIT: u32 = 2_000;
+    for shape in [PCB_RS, RS] {
+        let mut paced = Run::start(true, shape);
+        while paced.table.len() < 1024 {
+            paced.turn();
+        }
+        assert!(paced.replaying());
+        prepare(
+            &mut paced.manager,
+            1,
+            limit_config(&[(receiver(1), Some(LIMIT), None)], &[]),
+        )
+        .expect("the admitted pages fit the limit");
+        paced.churn(0, 0, 0);
+        assert_eq!(paced.markers, 1, "{shape:?}");
+        let sent = paced.table.len();
+        assert!(sent > LIMIT as usize, "{shape:?}: {sent}");
+        apply(&mut paced.manager, 1, true).expect("the full table must not fail the edit");
+        let row = paced
+            .manager
+            .outbound_prefix_limit_rows(receiver(1))
+            .swap_remove(0);
+        assert_eq!(
+            (row.usage, row.limit, row.blocking),
+            (sent as u64, Some(LIMIT), true),
+            "{shape:?}"
+        );
+    }
+}
+
 // A ROUTE-REFRESH at a partial page waits for the initial marker, then
 // answers with the member's whole current table.
 #[tokio::test(start_paused = true)]
