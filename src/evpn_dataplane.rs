@@ -617,6 +617,7 @@ where
 fn record_fdb_nhg_drift_metrics(metrics: &BgpMetrics, counters: FdbNhgDriftCounters) {
     metrics.add_evpn_fdb_nhg_drift_members_repaired(counters.members_repaired);
     metrics.add_evpn_fdb_nhg_drift_groups_replaced(counters.groups_replaced);
+    metrics.add_evpn_fdb_nhg_drift_l3_fdb_repaired(counters.l3_fdb_repaired);
     metrics.add_evpn_fdb_nhg_orphans_cleaned(counters.orphans_cleaned);
     metrics.add_evpn_fdb_nhg_drift_disabled(counters.drift_disabled);
     metrics.add_evpn_fdb_nhg_census_deferred(counters.census_deferred);
@@ -2571,6 +2572,7 @@ mod tests {
                 single_dst_adopted: 5,
                 single_dst_reaped: 6,
                 census_deferred: 7,
+                l3_fdb_repaired: 8,
             },
         );
         record_fdb_nhg_pending_delete_metrics(
@@ -2589,6 +2591,7 @@ mod tests {
         let text = gather_metrics_text(&metrics);
         assert!(text.contains("evpn_fdb_nhg_drift_members_repaired_total 2"));
         assert!(text.contains("evpn_fdb_nhg_drift_groups_replaced_total 3"));
+        assert!(text.contains("evpn_fdb_nhg_drift_l3_fdb_repaired_total 8"));
         assert!(text.contains("evpn_fdb_nhg_orphans_cleaned_total 4"));
         assert!(text.contains("evpn_fdb_nhg_drift_disabled_total 1"));
         assert!(text.contains("evpn_fdb_nhg_census_deferred_total 7"));

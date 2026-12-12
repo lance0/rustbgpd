@@ -346,7 +346,8 @@
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_groups_replaced_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} groups replaced/s", "refId": "B"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_orphans_cleaned_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} orphans cleaned/s", "refId": "C"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} drift disabled/s", "refId": "D"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} reference checks deferred/s", "refId": "E"}
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} reference checks deferred/s", "refId": "E"},
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_l3_fdb_repaired_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} L3 FDB rows repaired/s", "refId": "F"}
       ]
     },
     {

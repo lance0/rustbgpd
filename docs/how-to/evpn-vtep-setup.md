@@ -55,7 +55,8 @@ features and fixes.
 |---|---|---|
 | Fixed-VNI L2, single-destination remote MACs and ingress replication | **4.12** | User-space `NTF_EXT_LEARNED` bridge FDB installs and VXLAN externally learned entry handling |
 | Fixed-VNI with ARP/ND suppression | **4.15** | Bridge-port `IFLA_BRPORT_NEIGH_SUPPRESS` |
-| Fixed-VNI with FDB nexthop groups (all-active ECMP) | **5.8** | `NHA_FDB` nexthops and VXLAN `NDA_NH_ID` |
+| IP-VRF / L3VXLAN Router-MAC FDB writes | **5.0** | VXLAN single-entry `RTM_GETNEIGH` lookup (`ndo_fdb_get`) |
+| Fixed-VNI and L3VXLAN with FDB nexthop groups (all-active ECMP) | **5.8** | `NHA_FDB` nexthops and VXLAN `NDA_NH_ID` |
 | SVD / collect-metadata L2 | **5.18** | `IFLA_VXLAN_VNIFILTER`, plus VLAN-to-VNI tunnel mappings |
 
 The fixed-VNI L2 floor covers operator-provisioned interfaces, not every IRB
@@ -80,6 +81,7 @@ errors as well as the kernel's feature set.
 Upstream sources: Linux [4.12 bridge FDB](https://github.com/torvalds/linux/blob/v4.12/net/bridge/br_fdb.c)
 and [VXLAN](https://github.com/torvalds/linux/blob/v4.12/drivers/net/vxlan.c),
 [4.15 bridge-port attributes](https://github.com/torvalds/linux/blob/v4.15/include/uapi/linux/if_link.h),
+[5.0 VXLAN `ndo_fdb_get`](https://github.com/torvalds/linux/blob/v5.0/drivers/net/vxlan.c),
 [5.8 FDB nexthops](https://github.com/torvalds/linux/commit/38428d68719c),
 [5.6 VLAN database](https://github.com/torvalds/linux/blob/v5.6/net/bridge/br_vlan.c),
 [5.7 tunnel options](https://github.com/torvalds/linux/blob/v5.7/net/bridge/br_vlan_options.c),

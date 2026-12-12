@@ -3459,3 +3459,140 @@ async fn a_malformed_orf_capability_rejects_the_open_before_negotiation() {
         "the session never negotiated with the malformed OPEN"
     );
 }
+
+fn oversized_bad_mp_update_frame() -> Vec<u8> {
+    let mut value = vec![0u8, 1, 0, 1, 255];
+    value.resize(5_000, 0);
+    let mut attr = vec![0x90, 14];
+    attr.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+    attr.extend_from_slice(&value);
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&u16::try_from(attr.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&attr);
+    let mut frame = Vec::with_capacity(19 + body.len());
+    frame.extend_from_slice(&[0xff; 16]);
+    frame.extend_from_slice(&u16::try_from(19 + body.len()).unwrap().to_be_bytes());
+    frame.push(2);
+    frame.extend_from_slice(&body);
+    frame
+}
+
+async fn establish_with_extended(session: &mut PeerSession, extended: bool) {
+    session.drive_fsm(Event::ManualStart).await;
+    let mut capabilities = vec![
+        Capability::MultiProtocol {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        },
+        Capability::FourOctetAs { asn: 65002 },
+    ];
+    if extended {
+        capabilities.push(Capability::ExtendedMessage);
+    }
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities,
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+async fn receive_oversized_update(session: &mut PeerSession, server: &mut TcpStream) {
+    let frame = oversized_bad_mp_update_frame();
+    assert!(frame.len() > rustbgpd_wire::MAX_MESSAGE_LEN as usize);
+    let total = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    server.write_all(&frame).await.unwrap();
+    while session.read_buf.buf.len() < total {
+        crate::session::io::read_tcp(&mut session.read_half, &mut session.read_buf.buf)
+            .await
+            .unwrap();
+    }
+    session.process_read_buffer().await;
+}
+
+#[tokio::test]
+async fn oversized_notification_without_extended_message_drops_data() {
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_with_extended(&mut session, false).await;
+    while bmp_rx.try_recv().is_ok() {}
+    let (event_tx, mut event_rx) = mpsc::channel(2);
+    session.session_event_tx = Some(event_tx);
+    let before = session.config.neighbor_counters.notifications_sent();
+
+    receive_oversized_update(&mut session, &mut server).await;
+    let notification = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_until_notification(&mut server),
+    )
+    .await
+    .expect("NOTIFICATION on the socket");
+    assert_eq!(notification.code, NotificationCode::UpdateMessage);
+    assert_eq!(
+        notification.subcode,
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
+    );
+    assert!(
+        notification.data.is_empty(),
+        "data must be dropped, got {} bytes",
+        notification.data.len()
+    );
+    assert_eq!(
+        session.config.neighbor_counters.notifications_sent(),
+        before + 1
+    );
+    let event = event_rx.try_recv().expect("one sent-notification event");
+    assert_eq!(event.direction, SessionNotificationDirection::Sent);
+    assert_eq!(event.code, NotificationCode::UpdateMessage.as_u8());
+    assert_eq!(
+        event.subcode,
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
+    );
+
+    let mut peer_downs = 0;
+    while let Ok(event) = bmp_rx.try_recv() {
+        if let BmpEvent::PeerDown { reason, .. } = event {
+            peer_downs += 1;
+            match reason {
+                PeerDownReason::LocalNotification(pdu) => {
+                    assert_eq!(pdu.len(), 21, "19-byte header + code + subcode");
+                    assert_eq!(
+                        &pdu[19..21],
+                        &[3, 9],
+                        "Update Message / Optional Attribute Error"
+                    );
+                }
+                other => panic!("BMP must report the local NOTIFICATION, got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(peer_downs, 1, "exactly one BMP Peer Down");
+}
+
+#[tokio::test]
+async fn oversized_notification_with_extended_message_keeps_data() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_with_extended(&mut session, true).await;
+
+    receive_oversized_update(&mut session, &mut server).await;
+    let raw = loop {
+        let raw = read_single_raw_bgp_message(&mut server).await;
+        if raw[18] == 3 {
+            break raw;
+        }
+    };
+    assert_eq!(raw.len(), 19 + 2 + 5_004, "complete attribute is echoed");
+    assert_eq!(raw[19], NotificationCode::UpdateMessage.as_u8());
+    assert_eq!(
+        raw[20],
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
+    );
+}

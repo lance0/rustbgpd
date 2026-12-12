@@ -577,6 +577,9 @@ pub struct FdbNhgDriftCounters {
     /// Nexthop reference checks that failed or timed out; cleanup was
     /// put off until a complete check succeeds.
     pub census_deferred: u64,
+    /// L3VXLAN Router-MAC FDB rows (group-backed or single-destination)
+    /// repaired after kernel drift.
+    pub l3_fdb_repaired: u64,
 }
 
 /// Per-report deltas for the ADR-0079 EVPN L3 crash-restart adoption
