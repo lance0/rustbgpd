@@ -83,6 +83,12 @@ impl AdminLinks {
         Ok(Self { handle })
     }
 
+    /// Use the connection behind `handle`, which must forward `NLMSG_DONE`.
+    #[must_use]
+    pub fn from_handle(handle: Handle) -> Self {
+        Self { handle }
+    }
+
     /// Open a connection subscribed to `RTNLGRP_LINK`. The receiver's
     /// value is bumped on every `RTM_NEWLINK` / `RTM_DELLINK` (and on a
     /// receive-buffer overrun, which may hide one). The sender is

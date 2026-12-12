@@ -853,8 +853,24 @@ async fn stalled_rib_is_no_reading_and_cannot_pin_an_isolation_hold() {
 /// Startup reconcile drops an ambiguous entry once nothing is left to
 /// own (its link is gone, or the operator raised it) and keeps one whose
 /// link is still down. Dropping never raises a link.
-#[test]
-fn startup_reconcile_drops_ambiguous_entries_with_nothing_left_down() {
+#[tokio::test]
+async fn startup_reconcile_drops_ambiguous_entries_with_nothing_left_down() {
+    let mut controller = controller_with_three_members();
+    // m0 renamed and still down; m1 renamed and raised by the operator;
+    // m2 deleted.
+    let now = vec![
+        link(3, "bond0", None, true),
+        link(7, "m0x", Some(3), false),
+        link(8, "m1x", Some(3), true),
+    ];
+    controller.links = Some(kernel(vec![Ok(now.clone())]));
+    controller.reconcile_at_start(&now).await.unwrap();
+    assert_eq!(names(&controller.receipt), ["m0"]);
+}
+
+/// A controller that took the members `m0` (7), `m1` (8) and `m2` (9) of
+/// `bond0` (3) down.
+fn controller_with_three_members() -> Controller {
     let (rib_tx, _rib_rx) = mpsc::channel(1);
     let mut controller = Controller::new(CoreIsolationDeps {
         rib_tx,
@@ -863,34 +879,114 @@ fn startup_reconcile_drops_ambiguous_entries_with_nothing_left_down() {
         start: Instant::now(),
     });
     controller.host = Some(host());
-    let recorded = vec![
+    let links = [
         link(3, "bond0", None, true),
         link(7, "m0", Some(3), false),
         link(8, "m1", Some(3), false),
         link(9, "m2", Some(3), false),
     ];
-    let entry = |i: usize| OwnedLink {
-        boot_id: host().boot_id,
-        netns: host().netns,
-        esi: "auto-lacp".into(),
-        binding: "bond0".into(),
-        link: LinkIdentity::in_dump(&recorded[i], &recorded),
-    };
-    controller.receipt = vec![entry(1), entry(2), entry(3)];
-    // m0 renamed and still down; m1 renamed and raised by the operator;
-    // m2 deleted.
-    let now = vec![
-        link(3, "bond0", None, true),
-        link(7, "m0x", Some(3), false),
-        link(8, "m1x", Some(3), true),
-    ];
-    controller.reconcile_at_start(&now);
-    let names: Vec<&str> = controller
-        .receipt
+    controller.receipt = links[1..]
         .iter()
-        .map(|e| e.link.name.as_str())
+        .map(|member| OwnedLink {
+            boot_id: host().boot_id,
+            netns: host().netns,
+            esi: "auto-lacp".into(),
+            binding: "bond0".into(),
+            link: LinkIdentity::in_dump(member, &links),
+        })
         .collect();
-    assert_eq!(names, ["m0"]);
+    controller
+}
+
+fn names(receipt: &[OwnedLink]) -> Vec<&str> {
+    receipt.iter().map(|e| e.link.name.as_str()).collect()
+}
+
+/// A kernel that lists only `bond0`. Each request for a single link takes
+/// the next answer, an errno or the links that exist then; the last one
+/// repeats.
+fn kernel(mut answers: Vec<Result<Vec<AdminLinkState>, i32>>) -> AdminLinks {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+    use rtnetlink::packet_core::{ErrorMessage, NLM_F_DUMP, NetlinkPayload};
+
+    let row = |state: AdminLinkState| {
+        let mut link = LinkMessage::default();
+        link.header.index = state.ifindex;
+        if state.admin_up {
+            link.header.flags = LinkFlags::Up;
+        }
+        link.attributes.push(LinkAttribute::IfName(state.name));
+        RouteNetlinkMessage::NewLink(link)
+    };
+    AdminLinks::from_handle(crate::scripted_socket::handle(move |request| {
+        let NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(get)) = &request.payload
+        else {
+            panic!("unexpected request: {request:?}");
+        };
+        if request.header.flags & NLM_F_DUMP != 0 {
+            let bond = row(link(3, "bond0", None, true));
+            return crate::scripted_socket::dump((vec![bond], false));
+        }
+        let answer = if answers.len() > 1 {
+            answers.remove(0)
+        } else {
+            answers[0].clone()
+        };
+        let link = answer.and_then(|links| {
+            let found = links.into_iter().find(|l| l.ifindex == get.header.index);
+            found.ok_or(libc::ENODEV)
+        });
+        let payload = match link {
+            Ok(state) => NetlinkPayload::InnerMessage(row(state)),
+            Err(errno) => {
+                let mut error = ErrorMessage::default();
+                error.code = std::num::NonZeroI32::new(-errno);
+                NetlinkPayload::Error(error)
+            }
+        };
+        vec![(payload, 0)]
+    }))
+}
+
+/// A list can leave out a live link. Without its entry, the member would
+/// stay down for good.
+#[tokio::test]
+async fn startup_reconcile_keeps_a_member_that_only_the_list_lost() {
+    let mut controller = controller_with_three_members();
+    let listed = [link(3, "bond0", None, true), link(7, "m0", Some(3), false)];
+    let m1 = link(8, "m1", Some(3), false);
+    controller.links = Some(kernel(vec![Ok(vec![m1])]));
+    controller.reconcile_at_start(&listed).await.unwrap();
+    assert_eq!(names(&controller.receipt), ["m0", "m1"], "m2 is gone");
+}
+
+/// An error is no answer: the whole receipt stays, and the next poll asks
+/// again.
+#[tokio::test]
+async fn startup_reconcile_waits_until_the_kernel_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut controller = controller_with_three_members();
+    controller.receipt_loaded = true;
+    controller.store =
+        Some(receipt::ReceiptStore::lock(std::fs::File::open(dir.path()).unwrap()).unwrap());
+    controller.links = Some(kernel(vec![Ok(vec![]), Err(libc::ENOMEM), Ok(vec![])]));
+    controller.step(false).await;
+    assert_eq!(names(&controller.receipt), ["m0", "m1", "m2"]);
+    controller.step(false).await;
+    assert_eq!(names(&controller.receipt), [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn release_helper_drops_only_entries_whose_link_is_gone() {
+    let entries = controller_with_three_members().receipt;
+    let listed = [link(3, "bond0", None, true)];
+    let m1 = link(8, "m1", Some(3), false);
+    let links = kernel(vec![Err(libc::ENOMEM), Ok(vec![m1])]);
+    let kept = release_entries(&links, &host(), &listed, entries)
+        .await
+        .unwrap();
+    assert_eq!(names(&kept), ["m0", "m1"], "m0 unknown, m1 still down");
 }
 
 #[test]
