@@ -538,7 +538,7 @@ pub(crate) async fn delete_once(
             Some(&tx),
             &mut progress,
             working,
-            &mut SequentialRemovals::default(),
+            &mut Arc::default(),
             kind,
             name,
         )
@@ -608,7 +608,7 @@ async fn sequential_group_delete_names_the_referring_set_before_dispatch() {
         None,
         &mut progress,
         &mut working,
-        &mut SequentialRemovals::default(),
+        &mut Arc::default(),
         CatalogKind::Group,
         "G",
     )
@@ -653,7 +653,7 @@ async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack(
             reply.send((outcome, attempt)).unwrap();
         }
     });
-    let mut removed = SequentialRemovals::default();
+    let mut removed = Arc::default();
     let mut progress = SighupMutationProgress::new(None, false);
     let refusal = sequential_delete_step(
         Some(&tx),
@@ -761,7 +761,7 @@ async fn lost_sequential_catalog_receipt_never_returns_a_snapshot_to_publish() {
         drop(reply);
     });
     let mut progress = SighupMutationProgress::new(None, false);
-    let mut removed = SequentialRemovals::default();
+    let mut removed = Arc::default();
     assert!(
         sequential_delete_step(
             Some(&tx),

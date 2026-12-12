@@ -6884,12 +6884,12 @@ impl PeerManager {
         &mut self,
         input: super::SequentialDeleteInput,
     ) -> (OwnedCatalogMutationOutcome, usize) {
-        let (mut rows, removed_groups, removed_policies) = match input {
+        let (mut rows, removed_groups, removed_policy) = match input {
             super::SequentialDeleteInput::Policies {
                 rows,
                 removed_groups,
-                removed_policies,
-            } => (rows, removed_groups, removed_policies),
+                removed_policy,
+            } => (rows, removed_groups, removed_policy),
             super::SequentialDeleteInput::Group(name) => {
                 // An attachment on the group itself counts even without members.
                 if let Some(group) = self.current_config.peer_groups.get(&name)
@@ -6905,20 +6905,17 @@ impl PeerManager {
                 return (OwnedCatalogMutationOutcome::Success, 0);
             }
         };
-        // The working structure passed validation after this deletion and all
-        // earlier deletions. Strip removed TOML definitions when resolving so
-        // any same-name `.rpol` replacement synced earlier in the reload now
-        // takes effect on live peers and conditional advertisements instead of
-        // remaining shadowed by the retired TOML entry.
-        let candidate = (!removed_policies.is_empty()
-            && removed_policies
-                .iter()
-                .any(|name| self.current_config.policy.definitions.contains_key(name)))
-        .then(|| {
+        // Only build a candidate when this delete retires a TOML policy that
+        // shares its name with a synced `.rpol` policy; ordinary deletes take
+        // the zero-clone path and stay invisible in `current_config` until
+        // adoption.
+        let migrated_policy = removed_policy.filter(|name| {
+            self.current_config.policy.definitions.contains_key(name)
+                && self.current_config.policy.rpol.policies.contains_key(name)
+        });
+        let candidate = migrated_policy.as_deref().map(|name| {
             let mut next = self.current_config.clone();
-            for name in removed_policies.iter() {
-                next.policy.definitions.remove(name);
-            }
+            next.policy.definitions.remove(name);
             next
         });
         let resolve_config = candidate.as_ref().unwrap_or(&self.current_config);
@@ -6936,6 +6933,9 @@ impl PeerManager {
             .await
         {
             Ok(priors) => {
+                if let Some(name) = migrated_policy {
+                    self.current_config.policy.definitions.remove(&name);
+                }
                 self.metrics.record_policy_generation_loaded();
                 self.reap_retired_policy_routes(&prior);
                 (OwnedCatalogMutationOutcome::Success, priors.len())
