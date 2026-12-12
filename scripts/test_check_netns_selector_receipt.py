@@ -24,6 +24,7 @@ class ReceiptTest(unittest.TestCase):
                 "blackhole_discard",
                 "bfd_runtime",
                 "dataplane_vlan_fdb",
+                "dataplane_port_churn",
                 "peer_sync_local_fdb",
                 "dataplane_remote_mac",
                 "vlan_local_mac_attribution",

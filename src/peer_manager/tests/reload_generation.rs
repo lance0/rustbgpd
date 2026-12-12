@@ -37,11 +37,11 @@ struct GenerationSessionCounters {
     /// Runs once, with the chain of the first export-policy update this
     /// session installs, before that update is acknowledged.
     on_export_install: Mutex<Option<ExportInstallHook>>,
-    /// Once this many export updates are installed (0: never), refuse the
-    /// rest before any change, as a session does that holds a message for a
-    /// full RIB mailbox.
-    refuse_exports_after: AtomicU32,
-    /// Refuse this many runtime-config updates the same way.
+    /// Once this many export updates are installed (0: never), drop the rest
+    /// without installing or answering them.
+    drop_exports_after: AtomicU32,
+    /// Refuse this many runtime-config updates before any change, as a
+    /// session does that holds a message for a full RIB mailbox.
     refuse_runtime_updates: AtomicU32,
     runtime_config_updates: AtomicU32,
     runtime_knobs: Mutex<Vec<rustbgpd_transport::PeerRuntimeConfigUpdate>>,
@@ -100,7 +100,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     *in_task.installed_import.lock().unwrap() = policy.as_deref().cloned();
                     answer_policy_update(&in_task.late_import_acks, reply);
                 }
-                PeerCommand::UpdateExportPolicy { policy, reply } => {
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     if in_task.reject_export_updates.load(Ordering::SeqCst) > 0 {
                         in_task.reject_export_updates.fetch_sub(1, Ordering::SeqCst);
                         let _ =
@@ -109,13 +109,10 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                             )));
                         continue;
                     }
-                    let refuse_after = in_task.refuse_exports_after.load(Ordering::SeqCst);
-                    if refuse_after != 0
-                        && in_task.export_installs.load(Ordering::SeqCst) >= refuse_after
+                    let drop_after = in_task.drop_exports_after.load(Ordering::SeqCst);
+                    if drop_after != 0
+                        && in_task.export_installs.load(Ordering::SeqCst) >= drop_after
                     {
-                        let _ = reply.send(Err(
-                            rustbgpd_transport::PeerCommandError::PendingRibAdmission,
-                        ));
                         continue;
                     }
                     if let Some(owners) = policy.as_deref().and_then(PolicyOwners::observe) {
@@ -132,7 +129,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     }
                     answer_policy_update(&in_task.late_export_acks, reply);
                 }
-                PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     if in_task.refuse_runtime_updates.load(Ordering::SeqCst) > 0 {
                         in_task
                             .refuse_runtime_updates
@@ -2604,12 +2601,12 @@ async fn hot_update_failure_fences_after_policy_effects() {
 /// another peer's session, waiting on a full RIB mailbox, refuses its limit
 /// change. That refusal had no effect, so the unwind decides the outcome: it
 /// is exact if the moved peer takes its prior policy back, and fences if that
-/// session refuses too, since it still runs the candidate.
+/// session never answers, since it may still run the candidate.
 #[tokio::test]
 async fn refused_limit_after_policy_effects_unwinds_or_fences() {
     let moved: IpAddr = "10.0.0.9".parse().unwrap();
     let refusing: IpAddr = "10.0.0.2".parse().unwrap();
-    for restore_refused in [false, true] {
+    for restore_lost in [false, true] {
         let fixture = dataset_generation_fixture();
         std::fs::write(
             fixture.dir.path().join("members.rpol"),
@@ -2623,9 +2620,9 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
         harness.counters[&refusing]
             .refuse_runtime_updates
             .store(1, Ordering::SeqCst);
-        if restore_refused {
+        if restore_lost {
             harness.counters[&moved]
-                .refuse_exports_after
+                .drop_exports_after
                 .store(1, Ordering::SeqCst);
         }
         // Only the bystander's chain and the group's limit move.
@@ -2659,7 +2656,7 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
             .lock()
             .unwrap()
             .clone();
-        if restore_refused {
+        if restore_lost {
             let ReloadGenerationOutcome::CompensationAmbiguous(error) = outcome else {
                 panic!("{outcome:?}");
             };

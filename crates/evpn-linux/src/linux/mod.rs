@@ -77,6 +77,8 @@ mod notify;
 mod probe;
 mod request;
 mod routes;
+#[cfg(test)]
+mod scripted_socket;
 mod vlan_tunnel;
 
 #[cfg(debug_assertions)]
@@ -544,7 +546,7 @@ impl Dataplane for LinuxDataplane {
         // here is no evidence about any instance: report it as a typed
         // probe error so the actor skips the pass instead of treating
         // every owned row as absent and draining it.
-        let mut cache = links::dump_links(&self.handle)
+        let mut cache = links::dump_pass_links(&mut self.fdb_request)
             .await
             .map_err(ProbeError::LinkInventory)?;
         cache.bind_local_mac_vlan_attribution(instances);
@@ -559,7 +561,7 @@ impl Dataplane for LinuxDataplane {
     }
 
     async fn dump_snapshot(&mut self) -> Result<KernelSnapshot, DataplaneError> {
-        let mut cache = links::dump_links(&self.handle).await?;
+        let mut cache = links::dump_pass_links(&mut self.fdb_request).await?;
         // A snapshot without the VLAN/tunnel rows cannot attribute
         // VLAN-aware rows, so planning from it would be the same
         // missing-evidence failure the probe refuses. Legacy

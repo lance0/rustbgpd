@@ -934,7 +934,7 @@ impl AdmittedRecovery {
         clippy::too_many_lines,
         reason = "snapshot construction and all temporary header/capacity credits roll back at the same ownership boundary"
     )]
-    fn create_snapshot<A: Iterator<Item = Key>>(
+    fn create_snapshot<A: Iterator<Item = (u32, Key)>>(
         &mut self,
         peer: PeerId,
         count: usize,
@@ -1006,7 +1006,16 @@ impl AdmittedRecovery {
                 });
             }
         }
-        for key in keys {
+        // A unicast-only trie walk already emits unique keys in Key order.
+        // Write their inverse permutation as we go; holes stay EMPTY_SLOT.
+        let direct = slot_source.is_some_and(|table| table.vpn_len() == 0);
+        if direct {
+            for _ in 0..slot_count {
+                checkpoint(false);
+                slot_positions.push(EMPTY_SLOT);
+            }
+        }
+        for (slot, key) in keys {
             checkpoint(false);
             if owned.len() == count {
                 checkpoint(true);
@@ -1015,10 +1024,16 @@ impl AdmittedRecovery {
                 self.used -= temporary;
                 return Err(self.missing_proof(peer));
             }
+            if direct {
+                // The charged pool is bounded well below EMPTY_SLOT entries.
+                slot_positions[slot as usize] = u32::try_from(owned.len()).expect("bounded pool");
+            }
             owned.push(key);
         }
-        Self::sort_keys(&mut owned, checkpoint);
-        if let Some(table) = slot_source {
+        if !direct {
+            Self::sort_keys(&mut owned, checkpoint);
+        }
+        if let Some(table) = slot_source.filter(|_| !direct) {
             for slot in 0..slot_count {
                 checkpoint(false);
                 let position = if let Some(route) = table.unicast_slot(slot) {
@@ -1250,7 +1265,15 @@ impl AdmittedRecovery {
         shape: (usize, usize),
         checkpoint: &mut impl FnMut(bool),
     ) -> Result<Option<SnapshotHandle>, Failure> {
-        self.share_capture_inner(peer, hint, count, keys, shape, None, checkpoint)
+        self.share_capture_inner(
+            peer,
+            hint,
+            count,
+            keys.map(|key| (EMPTY_SLOT, key)),
+            shape,
+            None,
+            checkpoint,
+        )
     }
 
     /// Group pools receive their immutable unicast slot and VPN bucket index
@@ -1271,10 +1294,10 @@ impl AdmittedRecovery {
             // ordered trie walk only when a new snapshot needs its keys.
             std::iter::once_with(|| table.iter_unicast_in_key_order())
                 .flatten()
-                .map(|route| Key::Unicast(route.prefix, route.path_id))
+                .map(|(slot, route)| (slot, Key::Unicast(route.prefix, route.path_id)))
                 .chain(table.iter_vpn().map(|route| {
                     let key = route.key();
-                    Key::Vpn(key.nlri_key, key.path_id)
+                    (EMPTY_SLOT, Key::Vpn(key.nlri_key, key.path_id))
                 })),
             shape,
             Some(table),
@@ -1286,7 +1309,7 @@ impl AdmittedRecovery {
         clippy::too_many_arguments,
         reason = "optional sparse storage and indexed or key-only pool publication share one rollback boundary"
     )]
-    fn share_capture_inner<A: Iterator<Item = Key>>(
+    fn share_capture_inner<A: Iterator<Item = (u32, Key)>>(
         &mut self,
         peer: PeerId,
         hint: Option<SnapshotHandle>,
@@ -1353,7 +1376,7 @@ impl AdmittedRecovery {
         clippy::too_many_arguments,
         reason = "pool identity, sparse sizing and optional slab source are checked before shared ownership is published"
     )]
-    fn attach_snapshot_with_checkpoint<A: Iterator<Item = Key>>(
+    fn attach_snapshot_with_checkpoint<A: Iterator<Item = (u32, Key)>>(
         &mut self,
         index: usize,
         hint: Option<SnapshotHandle>,
@@ -6606,6 +6629,69 @@ mod tests {
         assert_retained_credit(&ledger);
         ledger.remove(&peer(3));
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
+    }
+
+    #[test]
+    fn group_snapshot_indexes_unicast_without_key_searches() {
+        let table = slot_table(37_000);
+        let mut ledger = AdmittedRecovery::new();
+        ledger.insert_empty(peer(1)).unwrap();
+        let before = KEY_COMPARISONS.get();
+        ledger
+            .share_group_capture_with_checkpoint(
+                peer(1),
+                None,
+                &table,
+                (table.len(), 0),
+                &mut |_| {},
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(KEY_COMPARISONS.get() - before, 0);
+        assert_retained_credit(&ledger);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn group_snapshot_positions_match_sorted_search(
+            edits in proptest::collection::vec((0_u8..32, 0_u8..5, 0_u32..8, 0_u8..4), 1..256)
+        ) {
+            let mut table = slot_table(3);
+            assert!(table.withdraw(&slot_route(1).prefix, 0));
+            table.insert(slot_route(4)); // Recycle the middle slot.
+            assert_eq!(table.unicast_slot_count(), 3);
+            for (n, shorten, path_id, op) in edits {
+                let mut route = slot_route(0);
+                route.prefix = if n < 16 {
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, n), 32 - shorten))
+                } else {
+                    Prefix::V6(Ipv6Prefix::new(Ipv6Addr::from(u128::from(n)), 128 - shorten))
+                };
+                route.path_id = path_id;
+                if op == 0 {
+                    table.withdraw(&route.prefix, path_id);
+                } else {
+                    table.insert(route);
+                }
+            }
+            assert!(table.withdraw(&slot_route(2).prefix, 0)); // Leave a hole.
+            let key = |r: &Route| Key::Unicast(r.prefix, r.path_id);
+            let mut sorted: Vec<_> = table.iter().map(key).collect();
+            sorted.sort_unstable();
+            let expected: Vec<_> = (0..table.unicast_slot_count())
+                .map(|slot| table.unicast_slot(slot).map_or(EMPTY_SLOT, |route| {
+                    u32::try_from(sorted.binary_search(&key(route)).unwrap()).unwrap()
+                }))
+                .collect();
+            let mut ledger = AdmittedRecovery::new();
+            ledger.insert_empty(peer(1)).unwrap();
+            ledger.share_group_capture_with_checkpoint(
+                peer(1), None, &table, (table.len(), 0), &mut |_| {},
+            ).unwrap().unwrap();
+            let snapshot = &ledger.snapshots[0];
+            assert_eq!(snapshot.keys.as_slice(), sorted.as_slice());
+            assert_eq!(snapshot.slot_positions.as_slice(), expected.as_slice());
+        }
     }
 
     #[test]

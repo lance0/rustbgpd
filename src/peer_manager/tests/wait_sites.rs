@@ -137,6 +137,8 @@ enum Drive {
         compensate: bool,
     },
     RetainedStaleCapacity,
+    /// An edit that changes an export policy checks the queue for room.
+    ExportRoomCheck,
     ExportReplacementCapacity,
     DatasetExportCapacity {
         failed_restore: bool,
@@ -859,6 +861,17 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
+        site: "policy.rs::require_rib_room",
+        awaits: "room in the RIB channel before an export edit's first effect",
+        drive: Drive::ExportRoomCheck,
+        rib: RibHold::Capacity,
+        session: answer_all,
+        additional_entry: None,
+        window: Duration::from_millis(200),
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
+    WaitSite {
         site: "policy.rs::replace_peer_export_policy_in_rib",
         awaits: "full RIB channel capacity before dispatch",
         drive: Drive::ExportReplacementCapacity,
@@ -1370,7 +1383,7 @@ fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: b
         | PeerCommand::SendRouteRefresh { reply, .. } => {
             let _ = reply.send(if fail { failed() } else { Ok(()) });
         }
-        PeerCommand::UpdateRuntimeConfig { config, reply } => {
+        PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
             // A newly configured IPv6 next hop unlocks the withheld family,
             // which the session itself re-emits.
             let _ = reply.send(if fail {
@@ -1627,6 +1640,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::DatasetImportProof
         | Drive::DatasetGeneration { .. }
         | Drive::RetainedStaleCapacity
+        | Drive::ExportRoomCheck
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
@@ -1789,6 +1803,12 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         }
         Drive::RetainedStaleCapacity => manager.query_peer_retained_stale(
             &key(peers[0]), None, OperatorReadAdmission::Served).await.map(drop).map_err(|e| e.to_string()),
+        Drive::ExportRoomCheck => {
+            manager.begin_import_retention_scope();
+            let room = manager.require_rib_room(OperatorReadAdmission::Served).await;
+            manager.end_import_retention_scope(false).await.unwrap();
+            room.map_err(|failure| failure.message)
+        }
         Drive::ExportReplacementCapacity => manager.replace_peer_export_policy_in_rib(
             manager.rib_peer_of(&key(peers[0])), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
         Drive::DatasetExportCapacity { failed_restore } => manager.reevaluate_dataset_exports(
@@ -1808,7 +1828,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
             config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
             manager
-                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change, &mut super::super::policy::CleanStateQueryWindow::default())
+                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change, false, &mut super::super::policy::CleanStateQueryWindow::default())
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -2192,6 +2212,7 @@ async fn run(row: &WaitSite) {
         | Drive::CompensatingReplay
         | Drive::DatasetGeneration { .. }
         | Drive::RetainedStaleCapacity
+        | Drive::ExportRoomCheck
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh

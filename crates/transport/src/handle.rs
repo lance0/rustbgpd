@@ -39,11 +39,13 @@ pub enum ImportPolicyInstall {
     /// accepted could never be re-evaluated, and every UPDATE judged under
     /// the new chain would stay accepted after a rollback. The check runs in
     /// the session, so no state change between a caller's probe and this
-    /// command can slip past it.
+    /// command can slip past it. A session that holds its peer's input
+    /// because the RIB has no room for it refuses a change with
+    /// [`PeerCommandError::PendingRibAdmission`].
     Change,
     /// Reinstating the chain the manager already records as running
     /// (rollback, compensation, adoption). Never refused for missing Route
-    /// Refresh.
+    /// Refresh or for held input.
     Restore,
 }
 
@@ -843,7 +845,9 @@ pub enum PeerCommand {
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
     /// Replace the export policy chain used on future `PeerUp` registration
-    /// and by the accepting live session during collision recovery.
+    /// and by the accepting live session during collision recovery. The
+    /// session answers at once; its report to the RIB may still wait for
+    /// room.
     UpdateExportPolicy {
         /// New effective export policy chain (`None` = permit-all).
         policy: Option<Box<PolicyChain>>,
@@ -860,6 +864,11 @@ pub enum PeerCommand {
     UpdateRuntimeConfig {
         /// Runtime configuration carried out of the inline command envelope.
         config: Box<PeerRuntimeConfigUpdate>,
+        /// Whether a session that holds its peer's input may refuse the
+        /// update. False for a restore, and for an update that follows a
+        /// policy step the session accepted in the same edit: refusing
+        /// either would leave the edit half applied.
+        refusable: bool,
         /// Whether this update queued an IPv6 family unlock and no other
         /// sendable family's wire form requires a refresh.
         reply: oneshot::Sender<Result<bool, PeerCommandError>>,
@@ -4091,7 +4100,8 @@ impl PeerHandle {
 
     /// Replace the effective export policy chain for future `PeerUp` messages.
     ///
-    /// The session's collision-recovery update is queued before acknowledgement.
+    /// The acknowledgement does not wait for the RIB: the session's
+    /// collision-recovery update may still be waiting for room there.
     /// The new chain is also used when the session next registers with the RIB.
     /// The caller must separately commit the current outbound export policy
     /// through the RIB.
@@ -4106,15 +4116,7 @@ impl PeerHandle {
         &self,
         policy: Option<PolicyChain>,
     ) -> Result<(), PeerCommandError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.commands
-            .send(PeerCommand::UpdateExportPolicy {
-                policy: policy.map(Box::new),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| PeerCommandError::SessionExited)?;
-        reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
+        Self::update_export_policy_via(self.commands.clone(), policy).await
     }
 
     /// Bounded variant of [`Self::update_export_policy`]. See
@@ -4216,6 +4218,7 @@ impl PeerHandle {
         gr_peer_restart_time_max: u16,
         local_ipv6_nexthop: Option<std::net::Ipv6Addr>,
         remove_private_as: crate::config::RemovePrivateAs,
+        refusable: bool,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
         let commands = self.commands.clone();
@@ -4237,6 +4240,7 @@ impl PeerHandle {
                         local_ipv6_nexthop,
                         remove_private_as,
                     }),
+                    refusable,
                     reply: reply_tx,
                 })
                 .await

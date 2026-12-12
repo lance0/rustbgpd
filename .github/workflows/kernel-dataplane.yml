@@ -1039,6 +1039,9 @@ jobs:
       - name: ADR-0089 VLAN-scoped FDB netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_vlan_fdb
 
+      - name: Live ports kept while others are replaced netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_port_churn
+
       - name: Peer-synchronized local FDB forwarding netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh peer_sync_local_fdb
 

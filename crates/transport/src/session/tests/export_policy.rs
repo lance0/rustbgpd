@@ -167,11 +167,11 @@ async fn accepted_export_policy_is_queued_before_ack_even_if_reply_dropped() {
     }
 }
 
-/// Another session queued on the full RIB mailbox must not fail this
-/// session's export update. The handler returns at once, so the run loop keeps
-/// reading commands, and the acknowledgement follows RIB admission.
+/// Another session queued on the full RIB mailbox neither fails nor delays
+/// this session's export update: the session answers at once, so the peer
+/// manager's deadline is met, and its report takes its turn for the mailbox.
 #[tokio::test]
-async fn export_policy_holds_for_a_contended_mailbox_and_acks_on_admission() {
+async fn export_policy_is_acked_at_once_while_its_report_waits_for_a_contended_mailbox() {
     let (mut session, _rx) =
         make_test_session_with_metrics_and_identity(BgpMetrics::new(), SessionIdentity::primary(7));
     session.export_policy = Some(export_chain(PolicyAction::Deny));
@@ -208,14 +208,9 @@ async fn export_policy_holds_for_a_contended_mailbox_and_acks_on_admission() {
         ),
         "the handler must not wait on the mailbox"
     );
-    assert!(
-        matches!(
-            accepted.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ),
-        "a contended mailbox neither refuses nor acknowledges early"
-    );
-    assert_eq!(session.rib_backlog.len(), 1);
+    assert_eq!(accepted.try_recv(), Ok(Ok(())));
+    assert_eq!(session.export_policy, None);
+    assert_eq!(session.rib_backlog.len(), 1, "only the report waits");
 
     assert!(matches!(
         rx.recv().await.unwrap(),
@@ -227,8 +222,6 @@ async fn export_policy_holds_for_a_contended_mailbox_and_acks_on_admission() {
         RibUpdate::PeerDown { session_id: 98, .. }
     ));
     session.flush_rib_backlog().await;
-    assert_eq!(accepted.await.unwrap(), Ok(()));
-    assert_eq!(session.export_policy, None);
     assert!(matches!(
         rx.try_recv().unwrap(),
         RibUpdate::SetPeerSessionExportPolicy {
@@ -239,20 +232,130 @@ async fn export_policy_holds_for_a_contended_mailbox_and_acks_on_admission() {
     ));
 }
 
+async fn answer_export_update(
+    session: &mut PeerSession,
+    policy: Option<PolicyChain>,
+) -> Result<(), PeerCommandError> {
+    let (reply, mut answer) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::UpdateExportPolicy {
+            policy: policy.map(Box::new),
+            reply,
+        })
+        .await;
+    answer.try_recv().expect("answered before the handler ends")
+}
+
+/// A report still waiting for room takes a newer policy in place, so updates
+/// over a full mailbox hold one message, and that report is not peer input:
+/// it makes the session refuse nothing.
+#[tokio::test]
+async fn a_waiting_export_policy_report_takes_later_policies_and_refuses_nothing() {
+    let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+        session_id: 99,
+    })
+    .unwrap();
+    session.rib_tx = tx;
+    for action in [PolicyAction::Deny, PolicyAction::Permit] {
+        assert_eq!(
+            answer_export_update(&mut session, Some(export_chain(action))).await,
+            Ok(())
+        );
+        assert_eq!(session.export_policy, Some(export_chain(action)));
+        assert_eq!(session.rib_backlog.len(), 1);
+    }
+    let (reply, mut answer) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::UpdateGracefulShutdown {
+            enabled: true,
+            reply,
+        })
+        .await;
+    assert!(matches!(answer.try_recv(), Ok(Ok(()))));
+
+    rx.recv().await.unwrap();
+    session.flush_rib_backlog().await;
+    let RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } = rx.try_recv().unwrap() else {
+        panic!("expected the session's report");
+    };
+    assert_eq!(export_policy, Some(export_chain(PolicyAction::Permit)));
+}
+
+/// The peer manager's command can reach the RIB ahead of everything the
+/// session still holds, and the RIB keeps the last policy it was told. So a
+/// new policy replaces the old one in every held message that names one, not
+/// only in the newest: none puts the old policy back.
+#[tokio::test]
+async fn no_held_message_puts_an_older_export_policy_back() {
+    let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+        session_id: 99,
+    })
+    .unwrap();
+    session.rib_tx = tx;
+    let old = Some(export_chain(PolicyAction::Deny));
+    let new = Some(export_chain(PolicyAction::Permit));
+    assert_eq!(
+        answer_export_update(&mut session, old.clone()).await,
+        Ok(())
+    );
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
+            negotiated_session(65002, false),
+        ))])
+        .await;
+    let named = |session: &PeerSession| {
+        session
+            .rib_backlog
+            .iter()
+            .filter_map(|(held, _)| match held {
+                RibUpdate::PeerUp { export_policy, .. }
+                | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } => {
+                    Some(export_policy.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named(&session), vec![old; 2], "a report and the PeerUp");
+    assert_eq!(
+        answer_export_update(&mut session, new.clone()).await,
+        Ok(())
+    );
+    assert_eq!(named(&session), vec![new.clone(); 2]);
+
+    // The peer manager's command for `new` is ahead of both.
+    let record = tokio::spawn(async move {
+        let mut told = vec![new];
+        while let Some(update) = rx.recv().await {
+            if let RibUpdate::PeerUp { export_policy, .. }
+            | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } = update
+            {
+                told.push(export_policy);
+            }
+        }
+        told
+    });
+    session.flush_rib_backlog().await;
+    drop(session);
+    let told = record.await.unwrap();
+    assert_eq!(told.len(), 3);
+    assert!(told.iter().all(|policy| *policy == told[0]));
+}
+
 /// With the RIB gone, an export update fails explicitly and leaves the
-/// session's policy unchanged: at once on a closed mailbox, and when the RIB
-/// closes while the update is held.
+/// session's policy unchanged, also when an earlier report is still held.
 #[tokio::test]
 async fn export_policy_fails_and_keeps_the_old_policy_when_the_rib_is_gone() {
-    async fn update(session: &mut PeerSession) -> oneshot::Receiver<Result<(), PeerCommandError>> {
-        let (reply, accepted) = oneshot::channel();
-        let _ = session
-            .handle_command(PeerCommand::UpdateExportPolicy {
-                policy: None,
-                reply,
-            })
-            .await;
-        accepted
+    async fn update(session: &mut PeerSession) -> Result<(), PeerCommandError> {
+        answer_export_update(session, None).await
     }
     let old = export_chain(PolicyAction::Deny);
 
@@ -260,13 +363,12 @@ async fn export_policy_fails_and_keeps_the_old_policy_when_the_rib_is_gone() {
     session.export_policy = Some(old.clone());
     drop(rx);
     assert!(matches!(
-        update(&mut session).await.await,
-        Ok(Err(PeerCommandError::CommandFailed(_)))
+        update(&mut session).await,
+        Err(PeerCommandError::CommandFailed(_))
     ));
     assert_eq!(session.export_policy, Some(old.clone()));
 
     let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
-    session.export_policy = Some(old.clone());
     let (tx, rx) = mpsc::channel(1);
     tx.try_send(RibUpdate::PeerDown {
         peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
@@ -274,16 +376,18 @@ async fn export_policy_fails_and_keeps_the_old_policy_when_the_rib_is_gone() {
     })
     .unwrap();
     session.rib_tx = tx;
-    let held = update(&mut session).await;
-    assert_eq!(session.rib_backlog.len(), 1, "the update is held");
-    assert_eq!(session.export_policy, None, "held updates apply locally");
+    assert_eq!(
+        answer_export_update(&mut session, Some(old.clone())).await,
+        Ok(())
+    );
+    assert_eq!(session.rib_backlog.len(), 1, "the report is held");
     drop(rx);
-    session.flush_rib_backlog().await;
     assert!(matches!(
-        held.await,
-        Ok(Err(PeerCommandError::CommandFailed(_)))
+        update(&mut session).await,
+        Err(PeerCommandError::CommandFailed(_))
     ));
     assert_eq!(session.export_policy, Some(old));
+    session.flush_rib_backlog().await;
     assert!(session.rib_backlog.is_empty());
 }
 
@@ -544,6 +648,48 @@ async fn export_policy_accepted_before_establishment_rides_peer_up() {
         unreachable!("the helper returns PeerUp");
     };
     assert_eq!(export_policy, Some(next));
+}
+
+/// A `PeerUp` still waiting for room would register the policy it was built
+/// with, after the peer manager's own command has passed it. It takes the
+/// new policy while it waits.
+#[tokio::test]
+async fn a_waiting_peer_up_takes_a_restored_export_policy() {
+    let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
+    session.export_policy = Some(export_chain(PolicyAction::Deny));
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+        session_id: 99,
+    })
+    .unwrap();
+    session.rib_tx = tx;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
+            negotiated_session(65002, false),
+        ))])
+        .await;
+    let held = session.rib_backlog.len();
+    let restored = Some(export_chain(PolicyAction::Permit));
+    assert_eq!(
+        answer_export_update(&mut session, restored.clone()).await,
+        Ok(())
+    );
+    assert_eq!(session.rib_backlog.len(), held, "no second message");
+
+    let (registered, peer_up) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut registered = Some(registered);
+        while let Some(update) = rx.recv().await {
+            if let RibUpdate::PeerUp { export_policy, .. } = update {
+                let _ = registered.take().expect("one PeerUp").send(export_policy);
+            }
+        }
+    });
+    session.flush_rib_backlog().await;
+    assert_eq!(peer_up.await.unwrap(), restored);
 }
 
 /// A dynamic neighbor gets its RIB handle only once its OPEN validates. An
