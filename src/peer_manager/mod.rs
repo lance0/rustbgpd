@@ -839,6 +839,8 @@ struct ManagedPeerState {
     /// permit→deny export edits would silently keep leaking routes,
     /// and the symmetry with the import side guarantees both halves
     /// of a `SetPolicy` carry the same all-or-nothing semantics.
+    /// It records an export policy command, never a dataset re-evaluation:
+    /// the RIB does nothing for an unchanged policy.
     pending_export_apply: bool,
     /// The session's installed import (export) chain is unknown: a policy
     /// update to it failed without an acknowledgement, and the session may

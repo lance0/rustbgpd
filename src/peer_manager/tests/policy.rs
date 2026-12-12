@@ -739,7 +739,7 @@ async fn dataset_refresh_stamps_swapped_and_freezes_failed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dataset_state_timeout_arms_import_and_export_replay() {
+async fn dataset_state_timeout_arms_import_replay_and_still_reevaluates_exports() {
     use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
     use rustbgpd_policy::rpol::RpolFile;
     use rustbgpd_policy::sets::{AsnSet, SetStore};
@@ -770,18 +770,28 @@ async fn dataset_state_timeout_arms_import_and_export_replay() {
     managed.import_policy = Some(chain.clone());
     managed.export_policy = Some(chain);
 
+    let (rib_tx, mut rib_rx) = mpsc::channel(1);
+    mgr.rib_tx = rib_tx;
+    let rib = async {
+        let Some(RibUpdate::ReevaluatePeerExportPolicies { peers, reply, .. }) =
+            rib_rx.recv().await
+        else {
+            panic!("the RIB decides whether the peer is registered");
+        };
+        reply.send(Ok(())).unwrap();
+        peers
+    };
+
     let swapped = ["customers".to_string()];
     let refresh = mgr.refresh_dataset_dependents(&swapped, &[]);
-    let advance = async {
-        tokio::time::advance(PEER_QUERY_TIMEOUT + Duration::from_millis(1)).await;
-    };
-    let (result, ()) = tokio::join!(refresh, advance);
+    let (result, reevaluated) = tokio::join!(refresh, rib);
 
-    let error = result.expect_err("an unknown session state must fail dataset refresh");
+    assert_eq!(reevaluated, [PeerId::from_addr(peer)]);
+    let error = result.expect_err("an unknown session state must fail the import refresh");
     assert!(error.contains("state query timed out"), "{error}");
     let managed = &mgr.peers[&key(peer)];
     assert!(managed.pending_refresh);
-    assert!(managed.pending_export_apply);
+    assert!(!managed.pending_export_apply);
 }
 
 #[tokio::test]

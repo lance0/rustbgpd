@@ -4,6 +4,7 @@
 //! the return it covers.
 use super::*;
 
+mod owed_export;
 mod unconfirmed_export;
 
 use std::fmt::Write as _;
@@ -1356,66 +1357,6 @@ async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() 
         replacements,
         "no chain replacement was owed"
     );
-    rig.shutdown().await;
-}
-
-/// A failed replacement, unlike a missed state probe followed by a real
-/// receipt, leaves export work owed. Reject a dataset publication until a
-/// policy retry reaches the registered peer.
-#[tokio::test(start_paused = true)]
-async fn real_rib_undelivered_export_replacement_blocks_dataset_publication() {
-    let target = PAIR[0];
-    let mut rig = RealRib::start_with(vec![member(target, MOVED, false, true)]).await;
-    let (candidate, _) = rig.candidate(20);
-    let new = candidate.resolved_neighbors().unwrap()[0]
-        .export_policy
-        .clone();
-    // Lose the manager's command lane, not its session or its RIB writer.
-    // The session accepts NEW; the replacement cannot be enqueued.
-    let (closed, inbox) = mpsc::channel(1);
-    drop(inbox);
-    let live = std::mem::replace(&mut rig.harness.mgr.rib_tx, closed);
-    let error = rig
-        .harness
-        .mgr
-        .update_runtime_policies(addr(target), None, new.clone())
-        .await
-        .expect_err("no RIB command can enter the closed lane");
-    rig.harness.mgr.rib_tx = live;
-    assert!(error.contains("RIB manager unavailable"), "{error}");
-    assert!(rig.marker(target));
-    let outcome = rig.reload(10, Failure::None).await;
-    assert!(
-        matches!(&outcome, ReloadGenerationOutcome::RejectedNoEffect(error)
-        if error.contains("has unsettled policy refresh work")),
-        "{outcome:?}"
-    );
-    let pin = rig.live.pin();
-    assert_eq!((pin.generation, pin.data.records()), (1, 1));
-    rig.read_clients().await;
-    assert_eq!(
-        rig.clients[&addr(target)].routes,
-        BTreeMap::from([(ALLOWED, Some(10))])
-    );
-    assert!(rig.marker(target));
-
-    rig.harness
-        .mgr
-        .update_runtime_policies(addr(target), None, new)
-        .await
-        .unwrap();
-    assert!(!rig.marker(target));
-    rig.read_clients().await;
-    assert_eq!(
-        rig.clients[&addr(target)].routes,
-        BTreeMap::from([(ALLOWED, Some(20))])
-    );
-    let outcome = rig.reload(20, Failure::None).await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(rig.live.pin().generation, 2);
     rig.shutdown().await;
 }
 

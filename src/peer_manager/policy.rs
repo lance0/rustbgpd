@@ -864,6 +864,10 @@ fn import_refresh_refusal(peer_key: &PeerKey) -> String {
     )
 }
 
+fn unsettled_export(peer: &PeerKey) -> String {
+    format!("dataset dependent {peer} has unsettled policy refresh work (export)")
+}
+
 /// Whether the session answered an install of a chain it does not run by
 /// refusing it before any change, so it still runs the chain it had. The
 /// refusal of a restore is never one of these: there the session keeps the
@@ -5844,17 +5848,22 @@ impl PeerManager {
                 }
                 StateQueryOutcome::TimedOut => {
                     skipped_state_unknown += 1;
-                    if let Some(managed) = self.peers.get_mut(peer_key) {
-                        if *import {
+                    // The RIB knows which peers are registered and skips the
+                    // rest, so the exports need no answer from the session.
+                    // `pending_export_apply` could not record them: an export
+                    // policy command settles it, and does nothing here, where
+                    // the installed policy is already the right one.
+                    if *export {
+                        export_peers.push(peer_key.clone());
+                    }
+                    if *import {
+                        if let Some(managed) = self.peers.get_mut(peer_key) {
                             managed.pending_refresh = true;
                         }
-                        if *export {
-                            managed.pending_export_apply = true;
-                        }
+                        failures.push(format!(
+                            "{peer_key}: state query timed out after {PEER_QUERY_TIMEOUT:?}"
+                        ));
                     }
-                    failures.push(format!(
-                        "{peer_key}: state query timed out after {PEER_QUERY_TIMEOUT:?}"
-                    ));
                     continue;
                 }
             }
@@ -5964,11 +5973,6 @@ impl PeerManager {
                 }
             }
             if import || export {
-                if export && managed.pending_export_apply {
-                    return Err(format!(
-                        "dataset dependent {peer} has unsettled policy refresh work (export)"
-                    ));
-                }
                 dependents.push(DatasetDependent {
                     peer: peer.clone(),
                     import,
@@ -5977,11 +5981,13 @@ impl PeerManager {
             }
         }
         dependents.sort_by(|left, right| left.peer.cmp(&right.peer));
-        self.qualify_dataset_imports(&dependents, targets).await?;
+        self.finish_owed_dependents(&dependents, targets).await?;
         Ok(dependents)
     }
 
-    async fn qualify_dataset_imports(
+    /// Qualify each dependent, then finish the import and export work it still
+    /// owes under its installed policies, before anything new takes effect.
+    async fn finish_owed_dependents(
         &mut self,
         dependents: &[DatasetDependent],
         targets: &mut Vec<ResolvedPeerPolicy>,
@@ -5991,9 +5997,15 @@ impl PeerManager {
         // primary lane one dependent at a time, so bound the fan-out in total.
         let mut rib_budget = LazyRibBudget::default();
         let mut repairs = Vec::new();
+        let mut owed_exports = Vec::new();
         for dependent in dependents {
             let key = &dependent.peer;
             let peer = &self.peers[key];
+            let export_owed = dependent.export && peer.pending_export_apply;
+            // Only a known installed policy of the sole session can be resent.
+            if export_owed && (peer.export_install_unknown || peer.pending_inbound.is_some()) {
+                return Err(unsettled_export(key));
+            }
             let owner = if dependent.import && peer.pending_refresh {
                 // Resolution visits sorted live keys, excluding removals,
                 // replacements and unresolved dynamic peers.
@@ -6028,21 +6040,66 @@ impl PeerManager {
             if let Some(owner) = owner {
                 repairs.push((key, owner, established));
             }
+            // A down peer exports nothing: its next registration takes the
+            // installed policy and the live contents. Its marker stays.
+            if export_owed && established {
+                owed_exports.push(key);
+            }
+        }
+        // Finish OLD before any candidate effect or rollback snapshot.
+        // A sibling's refusal must not undo an acknowledged repair.
+        let settled = !repairs.is_empty() || !owed_exports.is_empty();
+        if !owed_exports.is_empty() {
+            self.require_rib_room(OperatorReadAdmission::Served)
+                .await
+                .map_err(|failure| failure.message)?;
+            for key in owed_exports {
+                self.finish_owed_export(key, &mut rib_budget).await?;
+            }
         }
         if !repairs.is_empty() {
-            // Finish OLD before any candidate effect or rollback snapshot.
-            // A sibling's refusal must not undo an acknowledged repair.
             let deadline =
                 tokio::time::Instant::now() + window.remaining_retry_budget().unwrap_or_default();
             for (key, owner, established) in repairs {
                 self.finish_dataset_import(key, &owner, established, deadline)
                     .await?;
             }
+        }
+        if settled {
             targets.retain(|target| {
                 let key = PeerKey::new(target.address, target.interface.clone());
                 !self.peers[&key]
                     .policy_settled(target.import_policy.as_ref(), target.export_policy.as_ref())
             });
+        }
+        Ok(())
+    }
+
+    /// Resend `key`'s installed export policy and settle its marker on the
+    /// RIB's answer, for the registration that owes it and within `budget`.
+    async fn finish_owed_export(
+        &mut self,
+        key: &PeerKey,
+        budget: &mut LazyRibBudget,
+    ) -> Result<(), String> {
+        let refused = |reason: &str| format!("{}: {reason}", unsettled_export(key));
+        let peer = &self.peers[key];
+        let policy = peer.export_policy.clone();
+        let owner = peer
+            .handle()
+            .capture_export_registration(self.rib_peer_of(key), peer.session_id())
+            .ok_or_else(|| refused("the session has no RIB registration"))?;
+        self.replace_peer_export_policy_in_rib(
+            owner.peer,
+            policy,
+            Some(&owner),
+            Some(budget),
+            OperatorReadAdmission::Served,
+        )
+        .await
+        .map_err(|error| refused(&error.to_string()))?;
+        if let Some(peer) = self.peers.get_mut(key) {
+            peer.pending_export_apply = false;
         }
         Ok(())
     }
