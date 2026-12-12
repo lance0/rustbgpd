@@ -1583,237 +1583,215 @@ async fn as_trans_peer_without_as4_capability_still_refuses_wrong_received_first
     assert_single_malformed_disposition(&session, "treat_as_withdraw");
 }
 
-/// Boundary: a normal 4-octet-capable peer with a wrong first ASN is still refused.
-#[tokio::test]
-async fn four_octet_peer_with_wrong_first_as_is_still_refused() {
-    let peer_asn = 4_200_000_001;
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, peer_asn);
-    let (client, _server) = connected_stream_pair().await;
-    session.test_install_stream(client);
-    establish_test_session(&mut session, peer_asn).await;
-    while rib_rx.try_recv().is_ok() {}
-    install_test_negotiated_session(&mut session, negotiated_session(peer_asn, false));
-
-    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    session
-        .process_update(aspa_first_as_update(prefix, peer_asn, true))
-        .await;
-    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
-        panic!("expected initial RoutesReceived");
-    };
-    assert_eq!(announced.len(), 1);
-
-    session
-        .process_update(aspa_first_as_update(prefix, 4_200_000_002, true))
-        .await;
-    let RibUpdate::RoutesReceived {
-        announced,
-        withdrawn,
-        ..
-    } = rib_rx.try_recv().unwrap()
-    else {
-        panic!("expected withdraw RoutesReceived");
-    };
-    assert_eq!(announced.len(), 0);
-    assert_eq!(withdrawn, vec![(Prefix::V4(prefix), 0)]);
-    assert_single_malformed_disposition(&session, "treat_as_withdraw");
+/// The accepted `AS_PATH` of the only route in the next delivery, or `None`
+/// if nothing was announced.
+fn delivered_as_path(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<Vec<AsPathSegment>> {
+    let mut paths = Vec::new();
+    while let Ok(update) = rib_rx.try_recv() {
+        if let RibUpdate::RoutesReceived { announced, .. } = update {
+            paths.extend(
+                announced
+                    .iter()
+                    .map(|route| route.as_path().unwrap().segments.clone()),
+            );
+        }
+    }
+    assert!(paths.len() <= 1, "{paths:?}");
+    paths.pop()
 }
 
-/// Boundary: an OLD 2-byte speaker with its own 2-byte ASN accepts matching
-/// paths (with or without `AS4_PATH` for downstream 4-byte ASNs) and refuses
-/// mismatched first ASNs as before.
-#[tokio::test]
-async fn old_two_byte_peer_with_own_asn_accepts_matching_and_refuses_mismatch() {
-    use rustbgpd_wire::constants::AS_TRANS;
-
-    let (mut session, mut rib_rx) = established_old_session(65002, None).await;
-    assert_eq!(session.aspa_validation_context().neighbor_asn, Some(65002));
-    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-
-    session
-        .process_update(old_speaker_update(
-            prefix,
-            &[65002, AS_TRANS],
-            Some(&[4_200_000_001]),
-        ))
-        .await;
-    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
-        panic!("expected initial RoutesReceived");
-    };
-    assert_eq!(announced.len(), 1);
-    assert_eq!(
-        announced[0].attributes.iter().find_map(|a| match a {
-            PathAttribute::AsPath(p) => Some(p.segments.clone()),
-            _ => None,
-        }),
-        Some(vec![AsPathSegment::AsSequence(vec![65002, 4_200_000_001])])
-    );
-
-    session
-        .process_update(old_speaker_update(
-            prefix,
-            &[65099, AS_TRANS],
-            Some(&[4_200_000_001]),
-        ))
-        .await;
-    let RibUpdate::RoutesReceived {
-        announced,
-        withdrawn,
-        ..
-    } = rib_rx.try_recv().unwrap()
-    else {
-        panic!("expected withdraw RoutesReceived");
-    };
-    assert_eq!(announced.len(), 0);
-    assert_eq!(withdrawn, vec![(Prefix::V4(prefix), 0)]);
-    assert_single_malformed_disposition(&session, "treat_as_withdraw");
-}
-
-/// Boundary: an `AS_TRANS` peer without `AS4_PATH` accepts a path starting
-/// with `AS_TRANS` (23456) and still refuses one starting with another ASN.
-#[tokio::test]
-async fn as_trans_peer_missing_as4_path_and_longer_as4_path_boundaries() {
-    use rustbgpd_wire::constants::AS_TRANS;
-
-    let (mut session, mut rib_rx) = established_old_session(u32::from(AS_TRANS), None).await;
-    let p_missing = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 25);
-    let p_longer = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 128), 25);
-
-    // Missing AS4_PATH with matching AS_TRANS first AS => accepted as-is.
-    session
-        .process_update(old_speaker_update(p_missing, &[AS_TRANS, 65003], None))
-        .await;
-    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
-        panic!("expected RoutesReceived for missing AS4_PATH");
-    };
-    assert_eq!(announced.len(), 1);
-    assert_eq!(
-        announced[0].attributes.iter().find_map(|a| match a {
-            PathAttribute::AsPath(p) => Some(p.segments.clone()),
-            _ => None,
-        }),
-        Some(vec![AsPathSegment::AsSequence(vec![
-            u32::from(AS_TRANS),
-            65003
-        ])])
-    );
-
-    // AS4_PATH longer than AS_PATH => RFC 6793 §4.2.3 ignores AS4_PATH;
-    // wire first AS is AS_TRANS, so accepted with the 2-octet path intact.
-    session
-        .process_update(old_speaker_update(
-            p_longer,
-            &[AS_TRANS, 65003],
-            Some(&[4_200_000_001, 65003, 65004]),
-        ))
-        .await;
-    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
-        panic!("expected RoutesReceived for longer AS4_PATH");
-    };
-    assert_eq!(announced.len(), 1);
-    assert_eq!(
-        announced[0].attributes.iter().find_map(|a| match a {
-            PathAttribute::AsPath(p) => Some(p.segments.clone()),
-            _ => None,
-        }),
-        Some(vec![AsPathSegment::AsSequence(vec![
-            u32::from(AS_TRANS),
-            65003
-        ])])
-    );
-
-    // Local replay of an already-reconstructed route (RFC 9324) must also
-    // succeed instead of failing the first-AS check against AS_TRANS.
-    let replay_prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+/// RFC 9324 local replay of one retained route with its effective path.
+async fn replay_route(session: &mut PeerSession, prefix: Ipv4Prefix, as_path: Vec<u32>) {
     session
         .process_local_replay(rustbgpd_wire::ParsedUpdate {
-            announced: vec![Ipv4NlriEntry {
-                path_id: 0,
-                prefix: replay_prefix,
-            }],
+            announced: vec![Ipv4NlriEntry { path_id: 0, prefix }],
             withdrawn: vec![],
             attributes: vec![
                 PathAttribute::Origin(Origin::Igp),
                 PathAttribute::AsPath(AsPath {
-                    segments: vec![AsPathSegment::AsSequence(vec![4_200_000_001, 65003])],
+                    segments: vec![AsPathSegment::AsSequence(as_path)],
                 }),
                 PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
             ],
             bgpls_nlri_discarded: 0,
         })
         .await;
-    let RibUpdate::RoutesReceived { announced, .. } = rib_rx
-        .try_recv()
-        .expect("local replay of reconstructed route must reach the RIB")
-    else {
-        panic!("expected RoutesReceived on local replay");
-    };
-    assert_eq!(announced.len(), 1);
-    assert_eq!(announced[0].prefix, Prefix::V4(replay_prefix));
 }
 
-/// On a peer that negotiated the 4-octet AS capability, the first-AS check
-/// must use the decoded 4-octet `AS_PATH` and never read the raw 2-octet
-/// prefix of the attribute. Both UPDATEs below would invert their verdict if
-/// the first two wire bytes of the 4-octet ASN were inspected:
-/// - `[0x0000_FA56]` (64086) has high 16 bits `0x0000 != 64086`, yet must pass;
-/// - `[0xFA56_0001]` (4199940097) has high 16 bits `0xFA56 == 64086`, yet must fail.
+/// The first-AS check of an `AS_TRANS` peer on literal attribute bytes, and the
+/// path that reaches the RIB.
 #[tokio::test]
-async fn four_octet_capable_peer_ignores_raw_two_byte_as_path() {
-    let peer_asn: u32 = 0xFA56; // 64086
-    let spoofed_4byte_with_matching_high_u16: u32 = 0xFA56_0001; // 4_199_940_097
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, peer_asn);
-    let (client, _server) = connected_stream_pair().await;
-    session.test_install_stream(client);
-    establish_test_session(&mut session, peer_asn).await;
-    while rib_rx.try_recv().is_ok() {}
-    install_test_negotiated_session(&mut session, negotiated_session(peer_asn, false));
+async fn as_trans_peer_first_as_check_reads_the_received_as_path() {
+    use rustbgpd_wire::constants::AS_TRANS;
+
+    // Name, AS_PATH, AS4_PATH, accepted path.
+    type Case<'a> = (&'a str, &'a [u8], &'a [u8], &'a Option<Vec<u32>>);
+
+    const AS4: &[u8] = &[0xC0, 17, 10, 2, 2, 0xFA, 0x56, 0xEA, 1, 0, 0, 0xFD, 0xEB];
+    const AS4_LONGER: &[u8] = &[
+        0xC0, 17, 14, 2, 3, 0xFA, 0x56, 0xEA, 1, 0, 0, 0xFD, 0xEB, 0, 0, 0xFD, 0xEC,
+    ];
+    let merged = Some(vec![4_200_000_001, 65003]);
+    let as_received = Some(vec![u32::from(AS_TRANS), 65003]);
+    let cases: [Case; 8] = [
+        (
+            "no AS4_PATH",
+            &[0x40, 2, 6, 2, 2, 0x5B, 0xA0, 0xFD, 0xEB],
+            &[],
+            &as_received,
+        ),
+        (
+            // RFC 6793 section 4.2.3: the longer AS4_PATH is ignored.
+            "longer AS4_PATH",
+            &[0x40, 2, 6, 2, 2, 0x5B, 0xA0, 0xFD, 0xEB],
+            AS4_LONGER,
+            &as_received,
+        ),
+        (
+            "extended length",
+            &[0x50, 2, 0, 6, 2, 2, 0x5B, 0xA0, 0xFD, 0xEB],
+            AS4,
+            &merged,
+        ),
+        (
+            "extended length, wrong first AS",
+            &[0x50, 2, 0, 6, 2, 2, 0xFE, 0x4B, 0xFD, 0xEB],
+            AS4,
+            &None,
+        ),
+        (
+            "two segments",
+            &[0x40, 2, 8, 2, 1, 0x5B, 0xA0, 2, 1, 0xFD, 0xEB],
+            AS4,
+            &merged,
+        ),
+        ("empty AS_PATH", &[0x40, 2, 0], &[], &None),
+        ("empty AS_PATH with AS4_PATH", &[0x40, 2, 0], AS4, &None),
+        (
+            "empty first segment",
+            &[0x40, 2, 8, 2, 0, 2, 2, 0x5B, 0xA0, 0xFD, 0xEB],
+            AS4,
+            &None,
+        ),
+    ];
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    for (name, as_path, as4_path, expected) in cases {
+        let (mut session, mut rib_rx) = established_old_session(u32::from(AS_TRANS), None).await;
+        let attrs = [
+            &[0x40, 1, 1, 0][..],
+            as_path,
+            &[0x40, 3, 4, 10, 0, 0, 2],
+            as4_path,
+        ]
+        .concat();
+        session
+            .process_update(rfc7606_update(attrs, &[prefix]))
+            .await;
+        let delivered = delivered_as_path(&mut rib_rx)
+            .map(|segments| AsPath { segments }.asns().collect::<Vec<_>>());
+        assert_eq!(&delivered, expected, "{name}");
+        assert_eq!(session.fsm.state(), SessionState::Established, "{name}");
+        if expected.is_none() {
+            assert_single_malformed_disposition(&session, "treat_as_withdraw");
+        }
+    }
+
+    // Neither an empty first segment nor an AS_SET supplies a first AS.
+    let (mut session, mut rib_rx) = established_old_session(u32::from(AS_TRANS), None).await;
+    for raw in [
+        &[0x40, 2, 8, 2, 0, 2, 2, 0x5B, 0xA0, 0xFD, 0xEB][..],
+        &[0x40, 2, 4, 1, 1, 0x5B, 0xA0],
+    ] {
+        assert_eq!(
+            session.aspa_first_as_mismatch(true, true, &[], Some(raw)),
+            Some((None, u32::from(AS_TRANS))),
+            "{raw:02x?}"
+        );
+    }
+
+    // A retained route passed the check on arrival; its replay is not compared
+    // with AS_TRANS.
+    replay_route(&mut session, prefix, vec![4_200_000_001, 65003]).await;
+    assert!(delivered_as_path(&mut rib_rx).is_some());
+}
+
+/// `MP_REACH_NLRI` announcements take the same check.
+#[tokio::test]
+async fn as_trans_peer_first_as_check_covers_ipv6() {
+    use rustbgpd_wire::constants::AS_TRANS;
+
+    for (first_as, accepted) in [(AS_TRANS, true), (65099, false)] {
+        let (mut session, mut rib_rx) = established_old_session(u32::from(AS_TRANS), None).await;
+        let mut negotiated = negotiated_session(u32::from(AS_TRANS), false);
+        negotiated.four_octet_as = false;
+        negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+        install_test_negotiated_session(&mut session, negotiated);
+        let body = old_speaker_update(
+            Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
+            &[first_as, 65003],
+            Some(&[4_200_000_001, 65003]),
+        );
+        // 2001:db8::/32
+        let mp_reach = rfc7606_mp_reach(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+        session
+            .process_update(rfc7606_update(
+                [&body.path_attributes[..], &mp_reach].concat(),
+                &[],
+            ))
+            .await;
+        assert_eq!(
+            delivered_as_path(&mut rib_rx),
+            accepted.then(|| vec![AsPathSegment::AsSequence(vec![4_200_000_001, 65003])]),
+            "{first_as}"
+        );
+    }
+}
+
+/// An OLD peer with its own two-octet ASN is checked on the effective path: it
+/// cannot use `AS4_PATH` to remove its ASN. A live UPDATE and the replay of the
+/// same path get the same answer.
+#[tokio::test]
+async fn two_octet_peer_cannot_hide_its_asn_in_as4_path() {
+    use rustbgpd_wire::constants::AS_TRANS;
+
+    // AS_PATH, AS4_PATH, effective path, accepted.
+    type Case<'a> = (&'a [u16], &'a [u32], Vec<u32>, bool);
 
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    session
-        .process_update(aspa_first_as_update(prefix, peer_asn, true))
-        .await;
-    let RibUpdate::RoutesReceived { announced, .. } = rib_rx
-        .try_recv()
-        .expect("matching 4-octet AS_PATH must be accepted")
-    else {
-        panic!("expected initial RoutesReceived");
-    };
-    assert_eq!(announced.len(), 1);
-
-    session
-        .process_update(aspa_first_as_update(
-            prefix,
-            spoofed_4byte_with_matching_high_u16,
+    let cases: [Case; 4] = [
+        (
+            &[65002, AS_TRANS],
+            &[4_200_000_001],
+            vec![65002, 4_200_000_001],
             true,
-        ))
-        .await;
-    let RibUpdate::RoutesReceived {
-        announced,
-        withdrawn,
-        ..
-    } = rib_rx
-        .try_recv()
-        .expect("mismatched 4-octet AS_PATH whose upper 16 bits equal peer_asn must withdraw")
-    else {
-        panic!("expected withdraw RoutesReceived");
-    };
-    assert_eq!(announced.len(), 0);
-    assert_eq!(withdrawn, vec![(Prefix::V4(prefix), 0)]);
-    assert_single_malformed_disposition(&session, "treat_as_withdraw");
-
-    // Direct proof on a 4-byte-ASN peer with capability 65: even unparseable
-    // raw attribute bytes are ignored when four_octet_as is true.
-    let mut four_byte_session = make_test_session(65001, 4_200_000_001);
-    install_test_negotiated_session(
-        &mut four_byte_session,
-        negotiated_session(4_200_000_001, false),
-    );
-    let matching_attrs = [PathAttribute::AsPath(AsPath {
-        segments: vec![AsPathSegment::AsSequence(vec![4_200_000_001, 65003])],
-    })];
-    assert_eq!(
-        four_byte_session.aspa_first_as_mismatch(true, true, &matching_attrs, Some(&[])),
-        None
-    );
+        ),
+        (
+            &[65099, AS_TRANS],
+            &[4_200_000_001],
+            vec![65099, 4_200_000_001],
+            false,
+        ),
+        (&[65002], &[64999], vec![64999], false),
+        (
+            &[65002, AS_TRANS],
+            &[64999, 4_200_000_001],
+            vec![64999, 4_200_000_001],
+            false,
+        ),
+    ];
+    for (as_path, as4_path, effective, accepted) in cases {
+        let expected = accepted.then(|| vec![AsPathSegment::AsSequence(effective.clone())]);
+        let (mut session, mut rib_rx) = established_old_session(65002, None).await;
+        assert_eq!(session.aspa_validation_context().neighbor_asn, Some(65002));
+        session
+            .process_update(old_speaker_update(prefix, as_path, Some(as4_path)))
+            .await;
+        assert_eq!(delivered_as_path(&mut rib_rx), expected, "{effective:?}");
+        replay_route(&mut session, prefix, effective.clone()).await;
+        assert_eq!(
+            delivered_as_path(&mut rib_rx),
+            expected,
+            "replay of {effective:?}"
+        );
+    }
 }
