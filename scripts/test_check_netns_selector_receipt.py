@@ -28,6 +28,7 @@ class ReceiptTest(unittest.TestCase):
                 "dataplane_remote_mac",
                 "vlan_local_mac_attribution",
                 "macip_vlan_attribution",
+                "port_permanent_mac_filter",
                 "svd_fdb_vni",
                 "flood_list",
                 "svd_flood_list",

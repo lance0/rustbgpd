@@ -289,7 +289,8 @@ Entries marked `permanent` — including each bridge port's own hardware MAC and
 entries added with `bridge fdb add … master` without the `static` keyword
 (which Linux defaults to `permanent`) — are ignored as local interface
 addresses rather than learned hosts. Device-local `self` entries on non-VXLAN
-bridge ports are also ignored.
+bridge ports are also ignored. On a VLAN-unaware bridge, deleting only a
+`static` VLAN-1 row withdraws a host that is still live on the no-VLAN key.
 
 ### MAC+IP origination (ARP/ND suppression)
 

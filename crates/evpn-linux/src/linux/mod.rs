@@ -358,7 +358,6 @@ async fn notify_loop(
 ) {
     let mut ip_neighbour_macs: HashMap<(u32, IpAddr), MacAddress> = HashMap::new();
     let mut ip_neighbour_mac_order: VecDeque<(u32, IpAddr)> = VecDeque::new();
-    let mut bridge_fdb_tracker = notify::BridgeFdbObservationTracker::new();
 
     while let Some((msg, _src)) = messages.next().await {
         let NetlinkPayload::InnerMessage(payload) = msg.payload else {
@@ -369,7 +368,6 @@ async fn notify_loop(
                 let cache = link_cache_snapshot(&link_cache).await;
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::New, &neigh, &cache)
-                        .and_then(|obs| bridge_fdb_tracker.filter_observation(&neigh, obs))
                 {
                     if let LocalMacObservation::IpAdded { vni, mac, ip } = obs
                         && let Some(key) = notify::ip_neighbour_cache_key(&neigh)
@@ -404,7 +402,6 @@ async fn notify_loop(
                 let cache = link_cache_snapshot(&link_cache).await;
                 let key = notify::ip_neighbour_cache_key(&neigh);
                 let obs = notify::classify_neigh(notify::NeighEventKind::Del, &neigh, &cache)
-                    .and_then(|obs| bridge_fdb_tracker.filter_observation(&neigh, obs))
                     .or_else(|| {
                         let cached_mac = key.and_then(|k| ip_neighbour_macs.get(&k).copied())?;
                         notify::classify_ip_neighbour_delete_with_cached_mac(
@@ -1413,6 +1410,183 @@ mod tests {
                 },
                 LocalMacObservation::Aged { vni, mac },
             ]
+        );
+    }
+
+    /// Repro for stale-tracker bug 1: a `bridge_vlan` reload (10 -> 30) drops
+    /// mapping for the old VLAN before its `DELNEIGH` arrives; a subsequent
+    /// learn and age on VLAN 30 must still emit `Aged` cleanly.
+    #[tokio::test]
+    async fn notify_loop_vlan_reload_does_not_block_later_withdrawal() {
+        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::neighbour::NeighbourFlags;
+
+        let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+        let (obs_tx, mut obs_rx) = mpsc::channel(16);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+
+        let make_vlan_cache = |vid: u16| {
+            let mut c = notify::tests::cache_for(100, 11, 22);
+            c.bridges.get_mut("br100").unwrap().vlan_filtering = true;
+            c.bridge_port_to_vni.clear();
+            c.bridge_ports_requiring_vlan_attribution.insert(22);
+            c.bridge_port_vlan_to_vni.insert((22, vid), 100);
+            c
+        };
+
+        let link_cache = Arc::new(Mutex::new(Arc::new(make_vlan_cache(10))));
+        let hook: ObservationDropHook =
+            Arc::new(|reason: &'static str| panic!("unexpected observation drop: {reason}"));
+        let loop_task = tokio::spawn(notify_loop(
+            msg_rx,
+            Arc::clone(&link_cache),
+            obs_tx,
+            event_tx,
+            hook,
+        ));
+
+        let host_mac = [0x02, 0xee, 0x00, 0x00, 0x00, 0x10];
+        let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new(host_mac);
+        let send = |payload| {
+            let msg = NetlinkMessage::new(
+                NetlinkHeader::default(),
+                NetlinkPayload::InnerMessage(payload),
+            );
+            msg_tx
+                .unbounded_send((msg, netlink_sys::SocketAddr::new(0, 0)))
+                .unwrap();
+        };
+
+        // 1. Host learned on VLAN 10.
+        send(RouteNetlinkMessage::NewNeighbour(notify::tests::with_vlan(
+            notify::tests::neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(host_mac.to_vec()),
+            ),
+            10,
+        )));
+        assert_eq!(
+            obs_rx.recv().await,
+            Some(LocalMacObservation::Learned {
+                vni,
+                mac,
+                ifindex: 22,
+            })
+        );
+
+        // 2. SIGHUP reloads bridge_vlan 10 -> 30, then VLAN 10 row disappears.
+        *link_cache.lock().await = Arc::new(make_vlan_cache(30));
+        send(RouteNetlinkMessage::DelNeighbour(notify::tests::with_vlan(
+            notify::tests::neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(host_mac.to_vec()),
+            ),
+            10,
+        )));
+
+        // 3. Host learned on VLAN 30, then ages on VLAN 30.
+        send(RouteNetlinkMessage::NewNeighbour(notify::tests::with_vlan(
+            notify::tests::neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(host_mac.to_vec()),
+            ),
+            30,
+        )));
+        send(RouteNetlinkMessage::DelNeighbour(notify::tests::with_vlan(
+            notify::tests::neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(host_mac.to_vec()),
+            ),
+            30,
+        )));
+
+        drop(msg_tx);
+        loop_task.await.unwrap();
+
+        let mut tail = Vec::new();
+        while let Some(obs) = obs_rx.recv().await {
+            tail.push(obs);
+        }
+        assert_eq!(
+            tail,
+            vec![
+                LocalMacObservation::Learned {
+                    vni,
+                    mac,
+                    ifindex: 22,
+                },
+                LocalMacObservation::Aged { vni, mac },
+            ],
+            "aging on VLAN 30 after bridge_vlan reload must emit Aged"
+        );
+    }
+
+    /// Repro for stale-tracker bug 2: on a VLAN-unaware bridge, `fdb add ...
+    /// master static` notifies both no-VLAN and VLAN 1; if VLAN 1 is later
+    /// removed from the port and `fdb del ... master` deletes only the no-VLAN
+    /// row, the withdrawal must still emit `Aged`.
+    #[tokio::test]
+    async fn notify_loop_orphan_vlan1_static_does_not_block_later_withdrawal() {
+        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::neighbour::{NeighbourFlags, NeighbourState};
+
+        let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+        let (obs_tx, mut obs_rx) = mpsc::channel(16);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let link_cache = Arc::new(Mutex::new(Arc::new(notify::tests::cache_for(100, 11, 22))));
+        let hook: ObservationDropHook =
+            Arc::new(|reason: &'static str| panic!("unexpected observation drop: {reason}"));
+
+        let host_mac = [0x02, 0xee, 0x00, 0x00, 0x00, 0x11];
+        let mut static_no_vlan = notify::tests::neigh_msg(
+            AddressFamily::Bridge,
+            22,
+            NeighbourFlags::empty(),
+            Some(host_mac.to_vec()),
+        );
+        static_no_vlan.header.state = NeighbourState::Noarp;
+        let static_vlan1 = notify::tests::with_vlan(static_no_vlan.clone(), 1);
+
+        let send = |payload| {
+            let msg = NetlinkMessage::new(
+                NetlinkHeader::default(),
+                NetlinkPayload::InnerMessage(payload),
+            );
+            msg_tx
+                .unbounded_send((msg, netlink_sys::SocketAddr::new(0, 0)))
+                .unwrap();
+        };
+
+        // 1. `bridge fdb add H dev veth0 master static` emits both keys.
+        send(RouteNetlinkMessage::NewNeighbour(static_no_vlan.clone()));
+        send(RouteNetlinkMessage::NewNeighbour(static_vlan1));
+        // 2. Port drops VLAN 1, then `bridge fdb del H dev veth0 master`
+        //    deletes only the no-VLAN key (kernel leaves VLAN 1 orphaned).
+        send(RouteNetlinkMessage::DelNeighbour(static_no_vlan));
+
+        drop(msg_tx);
+        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook).await;
+
+        let mut got = Vec::new();
+        while let Some(obs) = obs_rx.recv().await {
+            got.push(obs);
+        }
+        let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new(host_mac);
+        assert!(
+            got.last() == Some(&LocalMacObservation::Aged { vni, mac }),
+            "deleting the no-VLAN static row must emit Aged even with an orphaned VLAN-1 copy; got={got:?}"
         );
     }
 
