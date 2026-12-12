@@ -1432,3 +1432,126 @@ async fn ipv6_unlock_then_address_change_while_held_sends_new_next_hop() {
     );
     assert_eq!(front.left(Class::Applied).await, undone(Class::Applied));
 }
+
+/// An Established session of group `edge` that withheld IPv6 and unlocks it
+/// when the edit brings a next hop. Returns whether each update was refusable.
+fn unlocking(mgr: &mut PeerManager, address: IpAddr) -> Arc<Mutex<Vec<bool>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (updates, rib_tx) = (Arc::clone(&seen), mgr.rib_tx.clone());
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        while let Some(command) = command_rx.recv().await {
+            if let PeerCommand::UpdateRuntimeConfig {
+                refusable, reply, ..
+            } = command
+            {
+                updates.lock().unwrap().push(refusable);
+                let unlock = RibUpdate::PeerFamilySendable {
+                    peer: PeerId::from_addr(address),
+                    session_id: 0,
+                    family: (Afi::Ipv6, Safi::Unicast),
+                    add_path_send_limit: None,
+                };
+                rib_tx.send(unlock).await.unwrap();
+                let _ = reply.send(Ok(true));
+            }
+        }
+        Ok(())
+    });
+    insert_test_managed_peer(mgr, address, PeerHandle::from_parts(commands, task), false);
+    mgr.peers.get_mut(&key(address)).unwrap().peer_group = Some("edge".to_string());
+    seen
+}
+
+/// `edge` gets its first IPv6 next hop: the manager, its RIB queue, the edit,
+/// and the members in the order the edit reaches them.
+fn group_unlock_edit() -> (
+    PeerManager,
+    mpsc::Receiver<RibUpdate>,
+    rustbgpd_api::peer_types::ConfigEvent,
+    [IpAddr; 3],
+) {
+    let third = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11));
+    let config = load_test_config(&format!(
+        "{GROUP_RELOAD_TOML}\n[[neighbors]]\naddress = \"{third}\"\nremote_asn = 65002\npeer_group = \"edge\"\n"
+    ));
+    let (mut mgr, _, rib_task) = manager_with_rib_for(config);
+    rib_task.abort();
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    mgr.rib_tx = rib_tx;
+    let mut event = edge_deny_all_event(&mgr);
+    let rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup { definition, .. } = &mut event else {
+        unreachable!("the helper builds a group edit")
+    };
+    definition.import_policy_chain.clear();
+    definition.local_ipv6_nexthop = Some("2001:db8::1".to_string());
+    (mgr, rib_rx, event, [SOURCE, SIBLING, third])
+}
+
+/// Each member's whole IPv6 table is one RIB turn. The edit queues them one at
+/// a time, so another session's message waits behind at most one, whether the
+/// RIB answers the pacing query or drops it.
+#[tokio::test(start_paused = true)]
+async fn another_session_gets_in_between_two_members_ipv6_tables() {
+    let (mut mgr, mut rib_rx, event, members) = group_unlock_edit();
+    let seen = members.map(|member| unlocking(&mut mgr, member));
+    let other = mgr.rib_tx.clone();
+    let order = async {
+        let mut order = Vec::new();
+        while order.len() < 6 {
+            match rib_rx.recv().await.unwrap() {
+                RibUpdate::PeerFamilySendable { .. } => {
+                    // While the RIB sends this table, the edit goes as far as
+                    // it can, and then another session sends a message.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    order.push("table");
+                    other.send(RibUpdate::BeginClose).await.unwrap();
+                }
+                RibUpdate::BeginClose => order.push("other session"),
+                RibUpdate::QueryInstalledExportChain { reply, .. } if order.len() == 1 => {
+                    let _ = reply.send(None);
+                }
+                _ => {}
+            }
+        }
+        order
+    };
+    let edit = mgr.apply_peer_group_change_owned(event, keys(members));
+    let (outcome, order) = tokio::join!(Box::pin(bounded(edit)), order);
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    assert_eq!(order, ["table", "other session"].repeat(3));
+    let refusable = seen.map(|updates| updates.lock().unwrap().clone());
+    assert_eq!(
+        refusable,
+        [[true], [false], [false]],
+        "routes held since the wait began do not fail the edit"
+    );
+}
+
+/// A stuck RIB holds the whole edit for one shared limit, not one per member,
+/// and the edit still applies.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_rib_delays_a_group_ipv6_edit_once() {
+    let (mut mgr, _rib_rx, event, members) = group_unlock_edit();
+    let _seen = members.map(|member| unlocking(&mut mgr, member));
+    let started = tokio::time::Instant::now();
+    let edit = mgr.apply_peer_group_change_owned(event, keys(members));
+    let outcome = Box::pin(bounded(edit)).await;
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    let waited = started.elapsed();
+    let limit = crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT;
+    assert!(
+        waited >= limit && waited < limit + Duration::from_secs(1),
+        "{waited:?}"
+    );
+    for member in members {
+        let held = mgr.peers[&key(member)].transport_config.local_ipv6_nexthop;
+        assert_eq!(held, Some("2001:db8::1".parse().unwrap()));
+    }
+}

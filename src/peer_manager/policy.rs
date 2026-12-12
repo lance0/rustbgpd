@@ -832,6 +832,12 @@ struct PolicyRollbackFailure {
 #[derive(Default)]
 pub(super) struct CleanStateQueryWindow {
     spent: std::time::Duration,
+    /// The neighbor this operation last gave its first IPv6 next hop, whose
+    /// whole IPv6 table the RIB then sends in one turn.
+    pub(super) ipv6_unlocked: Option<PeerId>,
+    /// When [`PeerManager::pace_ipv6_unlock`] stops waiting, set by the first
+    /// wait of the operation.
+    pub(super) unlock_pacing_ends: Option<tokio::time::Instant>,
 }
 
 impl CleanStateQueryWindow {

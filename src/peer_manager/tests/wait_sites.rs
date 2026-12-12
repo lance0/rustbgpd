@@ -145,6 +145,8 @@ enum Drive {
     },
     MaxPrefixRestart,
     OutboundRefresh,
+    /// A group edit gives its second member a first IPv6 next hop.
+    Ipv6UnlockPacing,
     GracefulShutdown,
     OutboundReplay,
     /// Reload settlement publishes the configured-owner catalogue to the RIB.
@@ -284,6 +286,10 @@ fn hold_first_replay(command: &PeerCommand, index: usize) -> SessionAction {
 
 fn is_outbound_refresh(update: &RibUpdate) -> bool {
     matches!(update, RibUpdate::RefreshPeerOutbound { .. })
+}
+
+fn is_installed_export_chain(update: &RibUpdate) -> bool {
+    matches!(update, RibUpdate::QueryInstalledExportChain { .. })
 }
 
 fn is_prestage(update: &RibUpdate) -> bool {
@@ -904,6 +910,17 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
+        site: "lifecycle.rs::pace_ipv6_unlock",
+        awaits: "the RIB's turn with the IPv6 table of the edit's last unlocked neighbor",
+        drive: Drive::Ipv6UnlockPacing,
+        rib: RibHold::Reply(is_installed_export_chain),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
+    WaitSite {
         site: "mod.rs::await_session_sweep",
         awaits: "per-peer session commands of a lifecycle sweep, all at once (here the \
                  graceful-shutdown toggles)",
@@ -1149,6 +1166,9 @@ fn answer_rib(
     capture: Option<&ConditionalAdvertisementCapture>,
 ) {
     match update {
+        RibUpdate::QueryInstalledExportChain { reply, .. } => {
+            let _ = reply.send(None);
+        }
         RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
             let _ = reply.send(Ok(()));
         }
@@ -1624,6 +1644,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
+        | Drive::Ipv6UnlockPacing
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
         | Drive::MaxPrefixRestart
@@ -1802,6 +1823,22 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .refresh_outbound(key(peers[0]))
             .await
             .map_err(|error| error.to_string()),
+        Drive::Ipv6UnlockPacing => {
+            let peer = key(peers[0]);
+            let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
+            config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+            let mut window = super::super::policy::CleanStateQueryWindow::default();
+            window.ipv6_unlocked = Some(PeerId::from_addr(peers[1]));
+            manager
+                .hot_update_peer_in_place(
+                    config,
+                    rustbgpd_transport::ImportPolicyInstall::Change,
+                    false,
+                    &mut window,
+                )
+                .await
+                .map_err(|error| error.to_string())
+        }
         Drive::GracefulShutdown => manager
             .set_graceful_shutdown(Some(key(peers[0])), true)
             .await
@@ -2186,6 +2223,7 @@ async fn run(row: &WaitSite) {
         | Drive::ExportReplacementCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
+        | Drive::Ipv6UnlockPacing
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
         | Drive::ConfiguredOwnerPublication

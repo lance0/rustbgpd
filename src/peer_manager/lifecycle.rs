@@ -2168,6 +2168,7 @@ impl PeerManager {
             policies_changed,
             restart_policy_changed,
             admin_enable,
+            unlocks_ipv6,
         ) = {
             let managed = self
                 .peers
@@ -2199,8 +2200,15 @@ impl PeerManager {
                 hot_update_changes_policies(managed, &config),
                 managed.max_prefix_restart_seconds != config.max_prefix_restart_seconds,
                 admin_enable,
+                tc.local_ipv6_nexthop.is_none() && config.local_ipv6_nexthop.is_some(),
             )
         };
+
+        // Before the first effect, so no half-applied neighbor waits.
+        let previous_unlock = window.ipv6_unlocked.take_if(|_| unlocks_ipv6);
+        if let Some(previous) = previous_unlock {
+            self.pace_ipv6_unlock(previous, window).await;
+        }
 
         // Policy first: the live-policy seam compensates its own failures.
         // A later knob or refresh failure can leave session effects applied
@@ -2248,9 +2256,12 @@ impl PeerManager {
                     config.remove_private_as,
                     // A refusal leaves the whole update without effect only
                     // when this is its first step. Once the session took the
-                    // policy step, its limits follow whatever it holds.
+                    // policy step, its limits follow whatever it holds. Nor
+                    // may routes that became held during a pacing wait fail
+                    // an edit the neighbors before this one already took.
                     !policies_changed
                         && !after_policy_step
+                        && previous_unlock.is_none()
                         && install == rustbgpd_transport::ImportPolicyInstall::Change,
                     PEER_POLICY_UPDATE_TIMEOUT,
                 )
@@ -2269,6 +2280,10 @@ impl PeerManager {
                         PeerLifecycleError::Internal(message)
                     }
                 })?;
+        }
+
+        if ipv6_unlock_only {
+            window.ipv6_unlocked = Some(self.rib_peer_of(&peer));
         }
 
         // Force re-emission after an export-affecting knob swap. This is the
@@ -3954,6 +3969,45 @@ impl PeerManager {
         };
         self.await_with_readiness(bounded, OperatorReadAdmission::Served)
             .await
+    }
+
+    /// Wait until the RIB has sent `peer`, the last neighbor this edit gave a
+    /// first IPv6 next hop, its whole IPv6 table. The next neighbor then asks
+    /// for its own, so other sessions' routes wait behind one such table at a
+    /// time, as behind the outbound refresher. The query only marks the place
+    /// in the RIB's queue; its answer is not used. This is pacing alone: a
+    /// closed RIB, a neighbor without a session and the limit all mean "go
+    /// on". The whole edit shares one [`super::RIB_BATCH_REPLY_TIMEOUT`] from
+    /// its first wait; past it, the remaining tables queue at once.
+    async fn pace_ipv6_unlock(
+        &mut self,
+        peer: PeerId,
+        window: &mut super::policy::CleanStateQueryWindow,
+    ) {
+        let now = tokio::time::Instant::now();
+        let ends = *window
+            .unlock_pacing_ends
+            .get_or_insert(now + super::RIB_BATCH_REPLY_TIMEOUT);
+        let rib_tx = self.rib_tx.clone();
+        let turn = async move {
+            let (reply, done) = oneshot::channel();
+            let query = RibUpdate::QueryInstalledExportChain { peer, reply };
+            if rib_tx.send(query).await.is_ok() {
+                let _ = done.await;
+            }
+        };
+        let left = ends.saturating_duration_since(now);
+        if !left.is_zero()
+            && self
+                .await_with_readiness_budget(turn, left, OperatorReadAdmission::Served)
+                .await
+                .is_none()
+        {
+            warn!(
+                "the RIB is slow: the edit's remaining neighbors no longer wait for each other's \
+                 IPv6 table"
+            );
+        }
     }
 
     /// Queue a forced outbound refresh for `peers` on the outbound refresher,
