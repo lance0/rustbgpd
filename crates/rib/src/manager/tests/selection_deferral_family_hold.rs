@@ -282,3 +282,45 @@ fn an_unreconcilable_partial_withdrawal_retires_the_receipt() {
     assert!(!wire.contains_key(&(received_v6, 0)));
     assert_eq!(manager.initial_group_admitted_counts(observer()), None);
 }
+
+/// A dual-stack session that registered private inside an IPv4-only hold
+/// joins a group whose capture is refused. Keeping a receipt would park its
+/// resync, and a parked resync cannot send the IPv6 body its full writer
+/// missed, so the join takes none and IPv6 goes out inside the hold.
+#[test]
+fn refused_group_join_does_not_park_a_family_outside_the_hold() {
+    let mut manager = manager_with_dormant_waiter();
+    let _source = register(&mut manager, SOURCE, 91, vec![]);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let slow = |manager: &mut RibManager, slow| {
+        manager.handle_update(RibUpdate::PeerSlowState {
+            peer: observer(),
+            session_id: 92,
+            slow,
+        });
+    };
+    let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY, FAMILY_V6]);
+    slow(&mut manager, true);
+    assert!(manager.grouped_member_of(observer()).is_none());
+    let mut wire = HashMap::new();
+    apply_wire(&mut writer, &mut wire);
+
+    let full = manager.outbound_peers[&observer()].clone();
+    let occupied: Vec<_> = std::iter::from_fn(|| full.clone().try_reserve_owned().ok()).collect();
+    let live = v6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0), 64);
+    routes(&mut manager, vec![received(live, 100)], vec![]);
+    drop(occupied);
+    apply_wire(&mut writer, &mut wire);
+    assert!(wire.is_empty(), "the full writer missed the IPv6 route");
+    manager.pending_group_admitted.set_test_peer_limit(0);
+    slow(&mut manager, false);
+    assert!(manager.grouped_member_of(observer()).is_some());
+    apply_wire(&mut writer, &mut wire);
+    assert!(manager.selection_deferred(FAMILY), "IPv4 is still held");
+    assert!(
+        wire.contains_key(&(live, 0)),
+        "the unheld family must not wait for the IPv4 release"
+    );
+    assert_eq!(manager.initial_group_admitted_counts(observer()), None);
+}

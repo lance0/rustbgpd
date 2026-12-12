@@ -95,22 +95,81 @@ fn receipt_after(setup: &[Op], hold: &[Op]) -> (Option<[usize; 8]>, usize, usize
             .is_some(),
         "the successor kept the refused-proof fallback"
     );
-    let current: Vec<_> = harness
-        .wire
-        .keys()
-        .filter(|key| !harness.stale.contains(*key))
-        .collect();
-    let hosts = current
-        .iter()
-        .filter(|key| crate::adj_rib_out::is_unicast_host(&key.0))
-        .count();
+    let (rows, hosts) = harness.current_rows();
     (
         harness
             .manager
             .initial_group_admitted_counts(peer_v4(OBSERVER)),
-        current.len(),
+        rows,
         hosts,
     )
+}
+
+fn per_peer_policy(on: bool) -> Op {
+    Op::Regroup {
+        kind: RegroupKind::PeerPolicy,
+        on,
+    }
+}
+
+/// The generated case: a session that registers private inside the hold has
+/// no receipt, then joins a group whose capture is refused. The wire holds
+/// only the ended session's GR-stale aggregate, so a new local host is
+/// provably absent and must not wait for the release.
+#[test]
+fn private_successor_joining_a_group_lets_a_new_exempt_host_through_the_hold() {
+    use RefusalCause::{DaemonLimit, PeerLimit};
+    for cause in [PeerLimit, DaemonLimit] {
+        for per_client_best in [false, true] {
+            let hold = [
+                per_peer_policy(true),
+                reconnect(false),
+                Op::RefuseProof {
+                    required: false,
+                    cause,
+                },
+                per_peer_policy(false),
+                injected(0, false),
+                Op::Drain,
+            ];
+            run(
+                refusal_config(per_client_best, false),
+                &[injected(2, false)],
+                &hold,
+            )
+            .unwrap_or_else(|reason| {
+                panic!("{cause:?}, per-client-best={per_client_best}: {reason}")
+            });
+        }
+    }
+}
+
+/// The receipt taken into the group counts what the private session sent,
+/// not zero: a host sent before the join is in it, and the host sent after
+/// the join moves it. An undercount could prove a row the peer holds absent.
+#[test]
+fn private_successor_takes_its_sent_rows_into_the_group_receipt() {
+    let join = [
+        per_peer_policy(true),
+        reconnect(true),
+        injected(1, false),
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::PeerLimit,
+        },
+        per_peer_policy(false),
+        Op::Drain,
+    ];
+    let setup = [injected(2, false)];
+    assert_eq!(
+        receipt_after(&setup, &join),
+        (Some([1, 0, 0, 0, 1, 0, 1, 0]), 1, 1)
+    );
+    let added = [&join[..], &[injected(0, false), Op::Drain]].concat();
+    assert_eq!(
+        receipt_after(&setup, &added),
+        (Some([2, 0, 0, 0, 2, 0, 2, 0]), 2, 2)
+    );
 }
 
 /// Both directions of the proofless receipt on a grouped successor: a

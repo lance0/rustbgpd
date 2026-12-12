@@ -7349,17 +7349,7 @@ impl RibManager {
             && self.pending_group_admitted.get(&peer).is_none()
             && let Some(rib) = self.adj_ribs_out.get(&peer)
         {
-            let lens = rib.family_lens();
-            initial_admitted_counts = Some([
-                lens.unicast[0],
-                lens.unicast[1],
-                lens.vpn[0],
-                lens.vpn[1],
-                rib.unicast_prefix_count(Afi::Ipv4),
-                rib.unicast_prefix_count(Afi::Ipv6),
-                rib.unicast_host_key_count(Afi::Ipv4),
-                rib.unicast_host_key_count(Afi::Ipv6),
-            ]);
+            initial_admitted_counts = Some(rib.admitted_counts());
         }
 
         let update_baseline = |base: &mut super::update_groups::RegroupBaseline, live| {

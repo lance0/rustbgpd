@@ -34,6 +34,10 @@
 //!   before its stale deadline, that deadline never expires
 //!   (`bgp_gr_timer_expired_total`), however long an earlier deadline's
 //!   drain runs past it.
+//! - I8, an honest receipt: whenever the manager offers the receiver's
+//!   admitted receipt in the hold, its unicast and host counts equal the
+//!   current session's wire. An undercount could prove a row the receiver
+//!   holds absent.
 //!
 //! Before the hold, a timer race restarts the source and a GR peer that
 //! never returns, then runs a segment through the real actor loop on a
@@ -2040,8 +2044,35 @@ impl Harness {
                 .is_some_and(|&id| self.injections[id].local)
     }
 
-    /// I1's liveness half after a clean drain in the hold, and I5.
+    /// I8: an admitted receipt, while the manager offers one, counts this
+    /// session's rows exactly. An unknown host slot is `usize::MAX`.
+    fn check_receipt(&self) -> Checked {
+        let Some(receipt) = self
+            .manager
+            .initial_group_admitted_counts(peer_v4(OBSERVER))
+        else {
+            return Ok(());
+        };
+        let (rows, hosts) = self.current_rows();
+        prop_assert!(
+            receipt[0] == rows && (receipt[6] == hosts || receipt[6] == usize::MAX),
+            "I8: receipt {receipt:?} does not count {rows} rows, {hosts} hosts; wire {}",
+            show(&self.wire)
+        );
+        Ok(())
+    }
+
+    /// This session's wire rows, and those that are host routes. GR-stale
+    /// rows belong to the ended session.
+    fn current_rows(&self) -> (usize, usize) {
+        let current = || self.wire.keys().filter(|key| !self.stale.contains(*key));
+        let host = |key: &&(Prefix, u32)| crate::adj_rib_out::is_unicast_host(&key.0);
+        (current().count(), current().filter(host).count())
+    }
+
+    /// I1's liveness half after a clean drain in the hold, I5 and I8.
     fn check_hold(&mut self, drained: bool) -> Checked {
+        self.check_receipt()?;
         if drained && self.occupied.is_empty() {
             self.check_deleted_blackholes()?;
         }
