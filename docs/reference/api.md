@@ -1630,11 +1630,15 @@ Unknown peers return `NOT_FOUND`. Unavailable sessions, another active replay,
 an empty or mixed-family session, a duplicate managed peer IP address,
 no eligible connected `rib_out_post` collector,
 or an export gate that prevents complete replay return `FAILED_PRECONDITION`.
-Dispatch, timeout, or lost acknowledgement failures return an error rather
-than a successful scheduling response. Later writer, peer, or collector
-generation failures suppress terminal BMP completion for affected streams.
-Absence of terminal BMP EoRs is incomplete evidence, even if scheduling
-succeeded.
+Failures before the monitoring reset leave the collector's view unchanged and
+return an error; retry the replay. Failures after the reset, including a full
+RIB queue that outlasts the five-second budget or a refused enrollment, leave
+the collector's view of this neighbor empty until a replay succeeds or a new
+BGP session starts. Retry the replay in both cases. Dispatch, timeout, or lost
+acknowledgement failures return an error rather than a successful scheduling
+response. Later writer, peer, or collector generation failures suppress
+terminal BMP completion for affected streams. Absence of terminal BMP EoRs is
+incomplete evidence, even if scheduling succeeded.
 
 This operation reannounces the selected peer's table on its live BGP session.
 Serialize full-table use and collect the complete BMP stream through its

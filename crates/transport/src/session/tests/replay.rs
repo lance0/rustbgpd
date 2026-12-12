@@ -382,6 +382,14 @@ async fn replay_admission_reads_keep_queue_position_and_original_deadline() {
         Duration::from_secs(5)
     );
     drop(admission);
+    assert!(
+        session.pending_replay.is_none(),
+        "a timed-out replay cancels its token"
+    );
+    assert!(
+        session.replay_eor_suppressed,
+        "terminal End-of-RIB stays suppressed after the reset"
+    );
     assert_eq!(
         rib_tx.capacity(),
         1,
@@ -906,6 +914,7 @@ fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingReplay {
         peer_info: session.build_bmp_peer_info(),
         end_of_rib: vec![],
         handed_off: false,
+        collector_reset: false,
         scheduling: None,
         reply: None,
     }
@@ -1405,4 +1414,17 @@ async fn replay_does_not_reset_bmp_before_rib_admission() {
     let _ = run.await;
     control.send(BmpControlEvent::Shutdown).await.unwrap();
     manager.await.unwrap();
+}
+
+#[test]
+fn post_reset_failure_names_the_empty_collector_view() {
+    let error = crate::session::replay::after_collector_reset(PeerCommandError::ReplayUnavailable(
+        "no eligible collector".into(),
+    ));
+    let PeerCommandError::ReplayUnavailable(message) = error else {
+        panic!("status changes only in the transport");
+    };
+    assert!(message.contains("no eligible collector"), "{message}");
+    assert!(message.contains("collector's view"), "{message}");
+    assert!(message.contains("repeat the replay"), "{message}");
 }
