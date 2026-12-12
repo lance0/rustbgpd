@@ -127,8 +127,9 @@ async fn a_filter_that_ended_never_leaves_the_session_unread() {
     }
 }
 
-/// A filter that met a full mailbox is delivered from the backlog with its
-/// charge, and the session reads on once the RIB has finished it.
+/// A filter that met a full mailbox counts as one hold, is delivered from
+/// the backlog with its charge, and the session reads on once the RIB has
+/// finished it.
 #[tokio::test]
 async fn a_filter_held_for_a_full_mailbox_returns_its_charge() {
     let Metered {
@@ -141,6 +142,12 @@ async fn a_filter_held_for_a_full_mailbox_returns_its_charge() {
     let fillers = fill_rib_channel(&session);
     buffer_and_process(&mut session, &[filter(1), keepalive_pdu()]).await;
     assert_eq!(session.rib_backlog.len(), 1);
+    let holds = rib_park::counter(
+        &session.metrics,
+        "bgp_inbound_rib_backpressure_total",
+        &[("peer", &session.peer_label), ("cause", "channel_full")],
+    );
+    assert_eq!(holds, 1.0);
     for _ in 0..fillers {
         drop(rib_rx.try_recv().unwrap());
     }

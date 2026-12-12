@@ -1,10 +1,10 @@
 ### Fixed
 
-- An import-policy or prefix-limit edit no longer makes the daemon exit (code
-  70) when the neighbor has just sent several prefix filters (ORF) and the RIB
-  is busy. The session waited up to 500 ms for the RIB after each filter and
-  could not answer the edit or its undo meanwhile. Only neighbors with
-  `prefix_orf_receive = true` were affected.
+- An import-policy, export-policy or prefix-limit edit no longer makes the
+  daemon exit (code 70) when the neighbor has just sent several prefix filters
+  (ORF) and the RIB is busy. The session waited up to 500 ms for the RIB after
+  each filter and could not answer the edit or its undo meanwhile. Only
+  neighbors with `prefix_orf_receive = true` were affected.
   **Operator-visible:** the session now processes one prefix filter at a time
   without waiting, and leaves the neighbor's later messages unread until the
   RIB has finished the filter. The session warnings `RIB rejected ORF update`,

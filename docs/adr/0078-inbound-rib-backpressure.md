@@ -514,7 +514,7 @@ once in every case.
 
 An ORF update was the one kind of peer input that waited inside its handler:
 up to 500 ms for the RIB's reply, once per message, while the session answered
-no command. Several in one read, with the RIB busy, outlasted both an import
+no command. Several in one read, with the RIB busy, outlasted both a policy
 edit and its undo, and the daemon exited. The reply only fed a warning, but the
 wait was also all that limited how many ORF updates a peer could queue: they
 carry no routes, so the ingest budget did not count them, and each IMMEDIATE

@@ -10,6 +10,11 @@ use rustbgpd_wire::orf::{
 };
 use rustbgpd_wire::{RouteRefreshMessage, encode_message};
 
+/// Longer than the 500 ms a session has to answer an edit, and again its
+/// undo, with the state reads that follow each. Shorter than the 2 s for
+/// which four filters used to keep a session waiting.
+const PAST_THE_UNDO: Duration = Duration::from_millis(1800);
+
 /// An Established source that may push filters, over `rib`.
 async fn filtering_source(
     mgr: PeerManager,
@@ -69,10 +74,11 @@ fn permit(sequence: u32, addr: [u8; 4]) -> AddressPrefixOrf {
 }
 
 /// The peer sends four filters in one write while the RIB is busy, its queue
-/// still with room, and an operator edits the neighbor or its group.
+/// still with room, and an operator edits the neighbor or its group. An
+/// export edit waits for the RIB itself, which is freed during that edit.
 ///
 /// Red proof: while the session waited up to 500 ms for the RIB's reply to
-/// each filter, an edit got no answer, and neither did the undo of an import
+/// each filter, an edit got no answer, and neither did the undo of a policy
 /// edit: it settled as a divergence that stops the daemon.
 async fn applies_while_filters_wait_for_a_busy_rib(change: Edit) {
     let (mut mgr, rib, task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
@@ -127,11 +133,27 @@ async fn applies_while_filters_wait_for_a_busy_rib(change: Edit) {
             .sum::<f64>()
     };
     until(|| refreshes() >= 1.0).await;
-    let (class, reply) = edit(&mut f.mgr, change).await;
+    let (class, reply) = if matches!(change, Edit::Export) {
+        tokio::time::pause();
+        let (outcome, ()) = tokio::join!(edit(&mut f.mgr, change), async {
+            tokio::time::sleep(PAST_THE_UNDO).await;
+            drop(busy);
+        });
+        tokio::time::resume();
+        outcome
+    } else {
+        let outcome = edit(&mut f.mgr, change).await;
+        drop(busy);
+        outcome
+    };
     assert_eq!(class, Class::Applied, "{change:?}: {reply}");
     drop(room);
-    drop(busy);
     f.rib_task.abort();
+}
+
+#[tokio::test]
+async fn an_export_edit_applies_while_filters_wait_for_a_busy_rib() {
+    applies_while_filters_wait_for_a_busy_rib(Edit::Export).await;
 }
 
 #[tokio::test]
