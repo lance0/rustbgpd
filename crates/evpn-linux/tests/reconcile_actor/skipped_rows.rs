@@ -459,6 +459,32 @@ async fn a_foreign_route_found_by_lookup_does_not_end_our_claim() {
     h.shutdown().await;
 }
 
+/// Only the route is missing from the read at shutdown, and its lookup fails.
+/// It stays, and so does everything it needs to forward.
+#[tokio::test(start_paused = true)]
+async fn the_rows_behind_an_unconfirmed_route_stay_at_shutdown() {
+    for all_active in [false, true] {
+        let mut h = spawn_l3();
+        let vrfs = l3_ip_vrfs();
+        let desired = if all_active {
+            l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")])
+        } else {
+            l3_desired_prefixes(&vrfs)
+        };
+        publish_l3(&mut h, 1, &vrfs, desired).await;
+        let nexthops = h.handle.nexthop_ops();
+        assert_eq!(nexthops.len(), if all_active { 3 } else { 0 });
+        h.handle.set_l3_row_lookup_answer(Some(Err(5)));
+        h.handle.edit_next_l3_dump(|dump| dump.routes.clear());
+        let handle = h.handle.clone();
+        let start = tokio::time::Instant::now();
+        h.shutdown().await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(l3_kernel_rows(&handle), (true, true, true), "{all_active}");
+        assert_eq!(handle.nexthop_ops(), nexthops);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_pass_looks_up_at_most_a_thousand_rows() {
     let mut h = spawn_l3();

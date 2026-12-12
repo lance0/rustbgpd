@@ -214,10 +214,7 @@ pub(super) fn withdrawn_l3_rows(ops: &[DataplaneOp]) -> Vec<L3RowKey> {
 
 /// Neighbors and router MACs of the routes that `ops` should have removed but
 /// that are still on record, without the rows that `ops` writes.
-pub(super) fn resolution_of_standing_routes(
-    ops: &[DataplaneOp],
-    owned: &L3OwnedState,
-) -> BTreeSet<L3RowKey> {
+fn resolution_of_standing_routes(ops: &[DataplaneOp], owned: &L3OwnedState) -> BTreeSet<L3RowKey> {
     let mut rows = BTreeSet::new();
     for row in withdrawn_l3_rows(ops) {
         let L3RowKey::Route(key) = row else { continue };
@@ -251,6 +248,27 @@ pub(super) struct L3Confirm {
     missed: BTreeMap<L3RowKey, u8>,
     /// `foreign_in_lookup` of the last lookups, for the passes that wait.
     foreign: BTreeSet<L3RowKey>,
+}
+
+/// Whether `op` removes a neighbor or router MAC that a route still needs:
+/// one that `ops` should have removed but that is still on record. `held`
+/// keeps those rows. Ask only after the route removals in `ops`.
+pub(super) fn resolves_standing_route(
+    op: &DataplaneOp,
+    ops: &[DataplaneOp],
+    owned: &L3OwnedState,
+    live: &L3AdoptionDump,
+    held: &mut Option<BTreeSet<L3RowKey>>,
+) -> bool {
+    let [row @ (L3RowKey::Neighbor(_) | L3RowKey::Fdb(_))] =
+        withdrawn_l3_rows(std::slice::from_ref(op))[..]
+    else {
+        return false;
+    };
+    live.has_resolution(row)
+        && held
+            .get_or_insert_with(|| resolution_of_standing_routes(ops, owned))
+            .contains(&row)
 }
 
 impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {

@@ -9,3 +9,6 @@
 - When the paths of a Type 5 route change, the daemon no longer overwrites
   another program's route that replaced ours and that a full read left out, if
   looking up the withdrawn route finds it.
+- If the daemon cannot confirm at shutdown that a Type 5 route is gone, the
+  route's neighbor and router MAC entries stay with it. The next start takes
+  them over together.

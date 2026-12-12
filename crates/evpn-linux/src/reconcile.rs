@@ -50,9 +50,7 @@ use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 mod l3_census;
-use l3_census::{
-    L3Confirm, ReceiptKey, ReceiptSource, resolution_of_standing_routes, withdrawn_l3_rows,
-};
+use l3_census::{L3Confirm, ReceiptKey, ReceiptSource, resolves_standing_route, withdrawn_l3_rows};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -3033,17 +3031,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
-                if let [row @ (L3RowKey::Neighbor(_) | L3RowKey::Fdb(_))] =
-                    withdrawn_l3_rows(std::slice::from_ref(op))[..]
-                    && l3_live
-                        .as_ref()
-                        .is_some_and(|live| live.has_resolution(row))
-                    && held_rows
-                        .get_or_insert_with(|| {
-                            resolution_of_standing_routes(l3_ops_to_apply, &self.state.l3_owned)
-                        })
-                        .contains(&row)
-                {
+                if l3_live.as_ref().is_some_and(|live| {
+                    let owned = &self.state.l3_owned;
+                    resolves_standing_route(op, l3_ops_to_apply, owned, live, &mut held_rows)
+                }) {
                     record_l3_prerequisite_failure(
                         op,
                         &mut failed_neighbor_keys,
@@ -7868,7 +7859,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             } else {
                 &l3_drain_plan.ops
             };
+            let mut held_rows = None;
             for op in l3_drain_ops {
+                if l3_drain_live.as_ref().is_some_and(|live| {
+                    let owned = &self.state.l3_owned;
+                    resolves_standing_route(op, l3_drain_ops, owned, live, &mut held_rows)
+                }) {
+                    l3_drain_withheld = true;
+                    tracing::warn!(
+                        ?op,
+                        "shutdown L3 delete withheld: a route that stays still needs this row"
+                    );
+                    continue;
+                }
                 if let Some(live) = &l3_drain_live
                     && let Some(withdrawal) = l3_withdrawal_revalidation(
                         op,
