@@ -2097,6 +2097,17 @@ mod tests {
         let err = run_capture(&capture).unwrap_err();
         assert!(err.contains("BMP message #3"), "{err}");
 
+        // Embedded UPDATE whose AS_PATH is one segment without ASNs.
+        let (mut capture, info) = v4_peer_capture();
+        let pdu = update_pdu(
+            &[],
+            &attr(rustbgpd_wire::constants::attr_type::AS_PATH, &[2, 0]),
+            &v4_nlri([10, 0, 0, 0], 24, None),
+        );
+        capture.extend(route_monitoring(&info, &pdu));
+        let err = run_capture(&capture).unwrap_err();
+        assert!(err.contains("zero-length AS_PATH segment"), "{err}");
+
         // Non-UPDATE PDU inside Route Monitoring.
         let (mut capture, info) = v4_peer_capture();
         let open = open_pdu(65500, vec![]);

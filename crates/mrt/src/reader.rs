@@ -1628,6 +1628,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_length_as_path_segment_is_refused() {
+        let peer = make_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 65001);
+        let mut data =
+            encode_snapshot(COLLECTOR, std::slice::from_ref(&peer), &[], &[], TS).unwrap();
+        // AS_PATH [65001], then a segment without ASNs.
+        append_v4_rib_with_attributes(&mut data, &[0x40, 2, 8, 2, 1, 0, 0, 0xFD, 0xE9, 2, 0]);
+        let mut reader = SnapshotReader::new(&data).unwrap();
+        let Some(Err(ReadError::AttributeDecode(error))) = reader.next() else {
+            panic!("expected a malformed AS_PATH");
+        };
+        assert!(
+            error.to_string().contains("zero-length AS_PATH segment"),
+            "{error}"
+        );
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
     fn duplicate_ordinary_attribute_keeps_first_and_counts_duplicate() {
         let peer = make_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 65001);
         let mut data =
