@@ -3363,6 +3363,11 @@ fn ignored_refresh_warnings_follow_schedule_and_reconnect_reset() {
         Class::OrfNotNegotiated,
     ];
     for (case, class) in classes.into_iter().enumerate() {
+        // Case 0 (a peer without Route Refresh capability) is now accepted:
+        // our own advertisement authorizes its inbound refresh.
+        if case == 0 {
+            continue;
+        }
         let mut fixture = PeerWarningFixture::new();
         let (frame, message) = ignored_refresh_frame(&mut fixture.session, case);
         for count in 1_u64..=16 {

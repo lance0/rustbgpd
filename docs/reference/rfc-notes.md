@@ -1619,7 +1619,9 @@ separate from control-plane-only families advertising F=1.
 
 - Capability code 2, unconditionally advertised.
 - Inbound: on receiving ROUTE-REFRESH, re-advertise the requested family
-  from Adj-RIB-Out.
+  from Adj-RIB-Out. Authorization comes from OUR advertisement, not the
+  peer's (RFC 2918 §4): a peer that does not advertise capability 2 may still
+  request a refresh.
 - Operator inbound refresh: `SoftResetIn` sends ROUTE-REFRESH to the peer.
 - Operator outbound refresh: `RefreshOutbound` re-emits rustbgpd's current
   exportable outbound inventory to one peer; it does not send ROUTE-REFRESH.
@@ -1632,7 +1634,9 @@ separate from control-plane-only families advertising F=1.
 - Capability code 3, Address-Prefix ORF-Type 64.
 - rustbgpd implements the receive side: per-neighbor / peer-group
   `prefix_orf_receive = true` advertises willingness to receive Address-Prefix
-  ORF entries and applies the peer-pushed filter before export policy.
+  ORF entries and applies the peer-pushed filter before export policy. An ORF
+  speaker need not advertise Route Refresh (RFC 5291 §6); its immediate refresh
+  is accepted because rustbgpd advertises capability 2.
 - ORF filters use prefix-list semantics: sequence order, first match wins,
   implicit deny on a non-empty list, permit-all when empty.
 - The initial advertisement for an ORF-negotiated family is gated until the
@@ -1674,6 +1678,9 @@ separate from control-plane-only families advertising F=1.
 ## RFC 7313 — Enhanced Route Refresh
 
 - Capability code 70, unconditionally advertised.
+- A peer that advertises only capability 70 (without capability 2) may still
+  send BoRR/EoRR; enhanced refresh authorization does not depend on the legacy
+  Route Refresh capability.
 - BoRR/EoRR markers demarcate the refresh window.
 - Inbound BoRR marks existing routes as refresh-stale; EoRR sweeps
   unreplaced routes. 5-minute timeout on the refresh window.

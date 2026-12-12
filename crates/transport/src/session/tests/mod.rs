@@ -2290,7 +2290,7 @@ async fn real_establishment_shares_fsm_arc_until_transport_finishes_teardown() {
 }
 
 #[tokio::test]
-async fn failback_refresh_context_requires_basic_and_enhanced_capabilities() {
+async fn failback_refresh_context_uses_only_the_enhanced_capability() {
     for basic in [false, true] {
         for enhanced in [false, true] {
             let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -2313,7 +2313,7 @@ async fn failback_refresh_context_requires_basic_and_enhanced_capabilities() {
             });
             assert_eq!(
                 context,
-                Some(basic && enhanced),
+                Some(enhanced),
                 "basic={basic}, enhanced={enhanced}"
             );
         }

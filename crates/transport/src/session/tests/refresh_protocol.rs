@@ -534,3 +534,35 @@ async fn refresh_request_after_the_writer_died_reports_the_closed_writer() {
             .is_err()
     );
 }
+
+/// Enhanced Route Refresh is valid without a separate legacy Route Refresh
+/// capability; the peer's ERR capability is what authorizes BoRR/EoRR.
+#[tokio::test(start_paused = true)]
+async fn enhanced_only_peer_borr_and_eorr_reach_the_rib() {
+    let (mut session, _server, mut rib_rx, _bmp_rx) = refresh_session(true, false).await;
+    let mut negotiated = (*session.negotiated.clone().expect("negotiated")).clone();
+    negotiated.peer_route_refresh = false;
+    session.negotiated = Some(Arc::new(negotiated));
+    for (subtype, want_begin) in [
+        (RouteRefreshSubtype::BoRR, true),
+        (RouteRefreshSubtype::EoRR, false),
+    ] {
+        session.read_buf.buf.extend_from_slice(
+            &rustbgpd_wire::encode_message(&Message::RouteRefresh(
+                RouteRefreshMessage::new_with_subtype(Afi::Ipv4, Safi::Unicast, subtype),
+            ))
+            .unwrap(),
+        );
+        session.process_read_buffer().await;
+        let update = rib_rx.try_recv().expect("enhanced refresh reaches the RIB");
+        match (want_begin, update) {
+            (true, RibUpdate::BeginRouteRefresh { afi, safi, .. }) => {
+                assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
+            }
+            (false, RibUpdate::EndRouteRefresh { afi, safi, .. }) => {
+                assert_eq!((afi, safi), (Afi::Ipv4, Safi::Unicast));
+            }
+            (_, _) => panic!("unexpected RIB update"),
+        }
+    }
+}
