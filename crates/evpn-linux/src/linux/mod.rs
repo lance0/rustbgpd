@@ -803,8 +803,8 @@ impl Dataplane for LinuxDataplane {
         vni: EvpnInstanceId,
         mac: MacAddress,
         vlan: Option<u16>,
-        expected: Option<IpAddr>,
-        desired: Option<IpAddr>,
+        expected: Option<crate::dataplane::SelfTarget>,
+        desired: Option<crate::dataplane::SelfTarget>,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
         fdb::apply_remote_self(
