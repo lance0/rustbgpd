@@ -5019,6 +5019,7 @@ fn shared_key_route(next_hop_octet: u8) -> EvpnRibRoute {
     route.peer = LOCAL_PEER;
     route.origin_type = crate::route::RouteOrigin::Local;
     route.next_hop = shared_key_next_hop(next_hop_octet);
+    route.attributes = AttrSet::new(vec![PathAttribute::LocalPref(next_hop_octet.into())]);
     route
 }
 
@@ -5224,5 +5225,43 @@ fn evpn_local_ownership_svi_and_originator_all_orders_and_api() {
             ));
         }
         assert_eq!(shared.withdraw(LocalEvpnOrigin::Api), Ok(()));
+    }
+}
+
+/// Dropping a saved route frees its attributes in the same step, whether its
+/// role replaces it or withdraws it.
+#[test]
+fn evpn_displaced_route_attributes_leave_the_intern_table() {
+    use crate::update::LocalEvpnOrigin;
+
+    for (first, second) in [
+        (LocalEvpnOrigin::Native, LocalEvpnOrigin::NativeSvi),
+        (LocalEvpnOrigin::NativeSvi, LocalEvpnOrigin::Native),
+    ] {
+        let mut shared = SharedEvpnKey::start(first, second);
+        let interned = |shared: &SharedEvpnKey| {
+            [10, 20, 30].map(|octet| {
+                let attributes = shared_key_route(octet).attributes;
+                shared.manager.attr_intern.get(&attributes).is_some()
+            })
+        };
+        assert_eq!(interned(&shared), [true, true, false]);
+
+        // The event history also holds recent best routes; leave it out.
+        shared.manager.evpn_route_event_history.clear();
+        assert_eq!(shared.inject(30, first), Ok(()));
+        assert_eq!(
+            interned(&shared),
+            [false, true, true],
+            "saved route replaced"
+        );
+
+        shared.manager.evpn_route_event_history.clear();
+        assert_eq!(shared.withdraw(second), Ok(()));
+        assert_eq!(
+            interned(&shared),
+            [false, false, true],
+            "saved route withdrawn"
+        );
     }
 }

@@ -245,8 +245,10 @@ impl RibManager {
 
         if origin != owner {
             self.set_local_evpn_owner(key, LocalEvpnOwner::sole(owner));
-            let _ = reply.send(if displaced.is_some() {
+            let _ = reply.send(if let Some(saved) = displaced {
                 debug!(?key, ?origin, "dropped displaced local EVPN route");
+                // Release the attributes first, so a sweep here can free them.
+                drop(saved);
                 self.defer_attr_gc(1);
                 Ok(())
             } else {
