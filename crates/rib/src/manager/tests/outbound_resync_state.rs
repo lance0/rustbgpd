@@ -113,3 +113,102 @@ async fn dirty_seconds_restart_with_each_episode() {
     );
     manager.peer_export_encoders.insert(member, encoder);
 }
+
+/// An unlimited client holds three unicast and ten VPN rows, misses a change
+/// because its writer is full, and then leaves its group. Its private tables
+/// are empty until the resync, which owes withdrawals for the held rows.
+fn leaver_with_full_writer(
+    refuse_proof: bool,
+) -> (
+    RibManager,
+    PeerId,
+    mpsc::Receiver<crate::update::OutboundRouteUpdate>,
+) {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    if refuse_proof {
+        manager.pending_group_admitted.set_test_peer_limit(0);
+    }
+    let peer = peer_v4(Ipv4Addr::new(10, 220, 9, 3));
+    let (writer, mut output) = mpsc::channel(16);
+    let mut up = peer_up(peer, writer, None);
+    if let RibUpdate::PeerUp {
+        sendable_families,
+        is_ebgp,
+        ..
+    } = &mut up
+    {
+        sendable_families.push((Afi::Ipv4, Safi::MplsVpn));
+        *is_ebgp = true;
+    }
+    manager.handle_update(up);
+    source_update(&mut manager, &[1, 2, 3]);
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let rows = (0..10)
+        .map(|n| make_vpn_rib_route(source, n, 100, 100))
+        .collect();
+    manager.handle_vpn_routes_received(peer_v4(source), rows, vec![]);
+    let (mut unicast, mut vpn) = (0, 0);
+    while let Ok(update) = output.try_recv().map(delivered) {
+        unicast += update.announce.len();
+        vpn += update.vpn_announce.len();
+    }
+    assert_eq!((unicast, vpn), (3, 10));
+
+    let full = super::outbound_prefix_limits::fill_writer(&manager, peer);
+    source_update(&mut manager, &[4]);
+    assert!(manager.dirty_peers.contains(&peer));
+    manager.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 0,
+        slow: true,
+    });
+    assert!(manager.grouped_member_of(peer).is_none());
+    drop(full);
+    (manager, peer, output)
+}
+
+#[test]
+fn leaver_with_full_writer_marks_its_advertised_count_pending() {
+    for refuse_proof in [false, true] {
+        let (mut manager, peer, _output) = leaver_with_full_writer(refuse_proof);
+        let snapshot = manager.neighbor_rib_snapshot(peer);
+        assert_eq!(snapshot.advertised_count, 0);
+        assert!(
+            snapshot.outbound_resync.advertised_count_pending,
+            "refuse_proof={refuse_proof}"
+        );
+        drain_resync_ticks(&mut manager);
+        let snapshot = manager.neighbor_rib_snapshot(peer);
+        assert_eq!(snapshot.advertised_count, 4);
+        assert_eq!(snapshot.outbound_resync, OutboundResyncState::default());
+    }
+}
+
+#[test]
+fn leaver_with_full_writer_refuses_its_vpn_list() {
+    let listed = |manager: &RibManager, peer| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_query_vpn_routes_page(
+            RouteQueryScope::Advertised { peer },
+            None,
+            None,
+            None,
+            16,
+            reply,
+        );
+        response.try_recv().unwrap().map(|page| page.routes.len())
+    };
+    for refuse_proof in [false, true] {
+        let (mut manager, peer, _output) = leaver_with_full_writer(refuse_proof);
+        assert!(
+            matches!(
+                listed(&manager, peer),
+                Err(crate::update::RoutePageError::ResyncInProgress)
+            ),
+            "refuse_proof={refuse_proof}"
+        );
+        drain_resync_ticks(&mut manager);
+        assert!(matches!(listed(&manager, peer), Ok(10)));
+    }
+}

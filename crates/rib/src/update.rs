@@ -2744,8 +2744,9 @@ pub struct OutboundResyncState {
     /// Whole seconds the current resync has been pending; `None` when not
     /// pending.
     pub dirty_secs: Option<u64>,
-    /// `advertised_count` is the update group's desired count for a member
-    /// whose delivery is unconfirmed, not routes the peer is known to hold.
+    /// `advertised_count` is not the routes the peer is known to hold: it is
+    /// the update group's desired count for a member whose delivery is
+    /// unconfirmed, or it leaves out routes whose withdrawal is still owed.
     pub advertised_count_pending: bool,
     /// Update-group recovery fallback cause label recorded for the current
     /// session (`bgp_update_group_recovery_fallback_total{cause}`).

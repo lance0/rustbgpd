@@ -1,8 +1,10 @@
 ### Fixed
 
-- The advertised-route list could show no routes for a client whose sent
-  routes were still being reconciled, for example after a first outbound
-  prefix limit on a client that also has VPN routes, or after a client with a
-  limit changed update groups. The list now answers that a resync is in
-  progress. Unicast export explain does the same when the daemon has no
-  record of what the client was sent.
+- The advertised-route list could show no routes for a client that still held
+  all of them. The most common case was a client that left its update group
+  while its outbound queue was full. The others were a first outbound prefix
+  limit set during a resync, on a client that also has VPN routes or changed
+  groups. The unicast and paged VPN lists now answer that a resync is in
+  progress, and neighbor output marks the sent-prefix count as pending.
+  Unicast export explain also refuses when the daemon has no record of what
+  the client was sent.

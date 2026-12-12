@@ -734,10 +734,12 @@ seconds that resync has been pending and is present only while it is.
 `update_group_recovery_fallback` names the update-group recovery fallback cause
 recorded for the current session (`peer_limit`, `daemon_limit`,
 `allocation_failure` or `missing_proof`) and is empty otherwise.
-`prefixes_sent_pending` is true while `prefixes_sent` is the update group's
-desired count for a grouped member awaiting resync rather than routes the peer
-is known to hold; `ListAdvertisedRoutes` for that peer reads its admitted
-baseline or returns `FAILED_PRECONDITION` during the same window. While a
+`prefixes_sent_pending` is true while `prefixes_sent` is not the number of
+routes the peer is known to hold. The peer is then a grouped member awaiting
+resync, and the count is the update group's desired count, or its resync still
+owes withdrawals for routes that the count leaves out. `ListAdvertisedRoutes`
+for that peer reads its admitted baseline or returns `FAILED_PRECONDITION`
+during the same window. While a
 paged export-policy reload is building, a member still in its initial replay
 reports the `prefixes_sent` it had when the build started, which can be lower
 than the routes already sent, with `prefixes_sent_pending` false. The two
@@ -2209,17 +2211,30 @@ identity returns `NOT_FOUND`; a source selector without negotiated unicast
 Add-Path send returns `FAILED_PRECONDITION`. `source` is mutually exclusive
 with `rd` and `labeled`.
 
-A grouped peer's unicast explain and `ListAdvertisedRoutes` read the same
-admitted state. If the peer missed an update because its outbound queue was
-full or its receiver closed before peer teardown, and no pre-regroup baseline
-exists, nothing records which group entries it missed. Both RPCs then return
-`FAILED_PRECONDITION` instead of reporting the group's desired routes as
-advertised. The listing's message is
+Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
+the daemon does not know which routes a peer holds. The listing's message is
 `advertised routes are unavailable until outbound resynchronization
-completes`. The refusal is transient and clears when the peer's next resync is
-admitted, so retry after its queue drains or a new session registers. A peer
-that retains a regroup baseline is answered from that baseline by both RPCs.
-VPN and labeled-unicast explain do not apply this refusal.
+completes`. There are two cases:
+
+- A grouped peer missed an update because its outbound queue was full or its
+  receiver closed before peer teardown, and no pre-regroup baseline exists.
+  Nothing records which group entries it missed, so neither RPC reports the
+  group's desired routes as advertised.
+- A peer's next resync still owes withdrawals for unicast routes that it may
+  hold but that no table lists. This follows a move out of an update group
+  while the peer's queue is full, or a first outbound prefix limit during a
+  resync. The peer can be grouped or not, and can retain a baseline. The
+  listing always refuses. Explain refuses only if the peer's update-group
+  recovery fallback is set (`update_group_recovery_fallback`). Otherwise it
+  still answers, and `already_advertised` can be false for a route the peer
+  holds.
+
+Otherwise both RPCs answer a grouped peer that retains a regroup baseline from
+that baseline. The refusal is transient and clears when the peer's next resync
+is admitted, so retry after its queue drains or a new session registers.
+`ListVpnRibRoutes` with `view = ADVERTISED` refuses in the same way while VPN
+withdrawals are owed. VPN and labeled-unicast explain do not apply the
+owed-withdrawals refusal.
 
 Best-path explain is also available via `ExplainBestPath` RPC — it returns all
 candidates for a prefix with the decisive comparison reason for each. Set

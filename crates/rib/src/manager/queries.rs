@@ -871,6 +871,10 @@ impl RibManager {
             }
             if let RouteQueryScope::Advertised { peer } = scope
                 && (self.private_vpn_admission_incomplete(peer)
+                    || self
+                        .pending_extra_withdraws
+                        .get(&peer)
+                        .is_some_and(|extras| !extras.vpn.is_empty())
                     || self.vpn_grouped_member_of(peer).is_some_and(|gid| {
                         self.outbound_channel_gone(peer)
                             || self.dirty_peers.contains(&peer)
@@ -4852,8 +4856,9 @@ impl RibManager {
         }
     }
 
-    /// The count is pending under the same rule the advertised listing uses
-    /// to leave the group view: an unsettled grouped member.
+    /// The count is pending under the same rules the advertised listing uses:
+    /// an unsettled grouped member, or any peer whose resync still owes
+    /// unicast withdrawals for rows it may hold.
     fn outbound_resync_state(
         &self,
         peer: PeerId,
@@ -4867,7 +4872,8 @@ impl RibManager {
                 .or_else(|| self.dirty_since.get(&peer).map(|episode| episode.since))
                 .filter(|_| pending)
                 .map(|since| since.elapsed().as_secs()),
-            advertised_count_pending: self.private_unicast_admission_incomplete(peer)
+            advertised_count_pending: self.owes_unicast_withdrawals(peer)
+                || self.private_unicast_admission_incomplete(peer)
                 || (self.grouped_member_of(peer).is_some()
                     && (pending
                         || self.outbound_channel_gone(peer)
