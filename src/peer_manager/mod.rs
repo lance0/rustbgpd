@@ -558,6 +558,17 @@ const RIB_BATCH_REPLY_TIMEOUT: Duration = Duration::from_mins(2);
 /// masquerading as a missing session.
 const EXPLAIN_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Whether the caller of `query` has dropped its reply.
+fn operator_query_abandoned(query: &PeerManagerOperatorQuery) -> bool {
+    match query {
+        PeerManagerOperatorQuery::ListPeers { reply } => reply.is_closed(),
+        PeerManagerOperatorQuery::GetPeerState { reply, .. } => reply.is_closed(),
+        PeerManagerOperatorQuery::HasPeerAddress { reply, .. } => reply.is_closed(),
+        PeerManagerOperatorQuery::SubscribeSessionEvents { reply } => reply.is_closed(),
+        PeerManagerOperatorQuery::SubscribePolicyEvents { reply } => reply.is_closed(),
+    }
+}
+
 /// Whether an actor-owned wait admits the bounded operator-read lane
 /// (`rbgp neighbor` and other peer snapshots) while it is driven.
 /// The dedicated readiness lane is always admitted; the ordinary command
@@ -1640,17 +1651,37 @@ impl PeerManager {
     /// Service queued reads when session policies and manager bookkeeping
     /// agree. Bound each seam so a read flood cannot
     /// prevent the owning transaction from advancing to its next step.
+    ///
+    /// A read whose caller gave up is discarded without spending that bound:
+    /// otherwise, once reads arrive faster than seams do, every seam answers
+    /// only a read that has already timed out. A seam looks only at the reads
+    /// waiting when it starts, at most the deferred queue and the lane, so
+    /// callers that keep adding and dropping reads cannot hold it.
     async fn drain_operator_queries(&mut self, admission: OperatorReadAdmission) {
         if !admission.admits() {
             return;
         }
-        for _ in 0..READINESS_QUERY_BUDGET_PER_POLICY_STEP {
+        let waiting = self.deferred_operator_queries.len()
+            + self.operator_rx.as_ref().map_or(0, mpsc::Receiver::len);
+        let mut answered = 0;
+        for _ in 0..waiting {
             let query = self
                 .deferred_operator_queries
                 .pop_front()
                 .or_else(|| self.operator_rx.as_mut().and_then(|rx| rx.try_recv().ok()));
             let Some(query) = query else { break };
+            if operator_query_abandoned(&query.query) {
+                self.observe_operator_query_wait(
+                    query.enqueued,
+                    self.admitted_operator_seam(query.enqueued),
+                );
+                continue;
+            }
             Box::pin(self.handle_operator_query(query, true)).await;
+            answered += 1;
+            if answered == READINESS_QUERY_BUDGET_PER_POLICY_STEP {
+                break;
+            }
         }
     }
 

@@ -5161,3 +5161,47 @@ async fn honor_walk_reads_after_failed_peers_do_not_exhaust_rib_budget() {
         rib.await.unwrap();
     }
 }
+
+/// Reads whose callers gave up are discarded without spending the one answer
+/// a seam allows, so a live read in the last slot of a full lane is still
+/// served at the next one. Each discarded read still reports its queue wait.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_abandoned_reads_do_not_delay_a_live_one() {
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let (mut manager, cmd_tx, operator_tx, _rib_rx) = honor_manager_with_operator_lane();
+        for index in 0..20 {
+            let addr = honor_walk_peer_ip(index);
+            let mode = Arc::new(std::sync::Mutex::new(Some(HonorMiddleMode::Silent)));
+            let session = spawn_honor_test_session(addr, mode);
+            insert_test_managed_peer(&mut manager, addr, session, false);
+        }
+        let metrics = manager.metrics.clone();
+        let manager_task = tokio::spawn(manager.run());
+        let (walk_cmd, walk_rx) = honor_walk_command(kind, true);
+        cmd_tx.send(walk_cmd).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let started = tokio::time::Instant::now();
+        let abandoned = operator_tx.max_capacity() - 1;
+        for index in 0..abandoned {
+            if index % 2 == 0 {
+                drop(list_peers(&operator_tx).await);
+            } else {
+                drop(has_peer_address(&operator_tx, honor_walk_peer_ip(0)).await);
+            }
+        }
+        let live = has_peer_address(&operator_tx, honor_walk_peer_ip(0)).await;
+        assert!(live.await.unwrap());
+        let waited = started.elapsed();
+        assert!(
+            waited <= Duration::from_millis(750),
+            "abandoned reads delayed a live one: {waited:?}"
+        );
+        let (observed, _, _) = super::operator_read_wait::wait_series(&metrics, "unfenced");
+        assert_eq!(observed, u64::try_from(abandoned + 1).unwrap());
+
+        walk_rx.await.unwrap().unwrap_err();
+        drop((cmd_tx, operator_tx));
+        manager_task.await.unwrap();
+    }
+}
