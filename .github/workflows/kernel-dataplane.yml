@@ -1143,6 +1143,10 @@ jobs:
         if: steps.vrf.outputs.vrf-available == 'true'
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_all_active_writer
 
+      - name: Skipped-route lookup netns test
+        if: steps.vrf.outputs.vrf-available == 'true'
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh route_dump_skip_decision
+
       - name: L3 foreign-takeover preservation netns test
         if: steps.vrf.outputs.vrf-available == 'true'
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_l3

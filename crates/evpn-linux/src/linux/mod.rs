@@ -55,7 +55,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
 use tracing::warn;
 
-use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
+use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence};
 use crate::error::{DataplaneError, ProbeError};
 use crate::snapshot::{InstanceProbes, KernelSnapshot};
 
@@ -95,6 +95,9 @@ const IP_NEIGHBOUR_MAC_CACHE_LIMIT: usize = 16_384;
 pub struct LinuxDataplane {
     handle: Handle,
     fdb_request: request::FdbRequest,
+    /// Per address family: whether `ENETUNREACH` proves that a VRF has no
+    /// route. Read from the policy rules at most once for each route read.
+    unreachable_means_gone: [Option<bool>; 2],
     /// Last full link inventory from a successful dump. `probe` reads
     /// this to resolve bridge names to ifindex without hammering
     /// netlink. Wrapped in `Mutex` because the trait methods take
@@ -325,6 +328,7 @@ impl LinuxDataplane {
         Ok(Self {
             handle,
             fdb_request,
+            unreachable_means_gone: [None; 2],
             link_cache,
             local_mac_rx: Some(local_mac_rx),
             kernel_event_rx,
@@ -644,6 +648,7 @@ impl Dataplane for LinuxDataplane {
         if ip_vrfs.is_empty() {
             return Ok(IpVrfRouteDump::default());
         }
+        self.unreachable_means_gone = [None; 2];
         // One read budget for the link inventory and both route families.
         let deadline = Instant::now() + request::DUMP_TIMEOUT;
         let observations =
@@ -653,6 +658,24 @@ impl Dataplane for LinuxDataplane {
             &observations.vxlan_name_to_ifindex(),
         );
         routes::dump_routes(&mut self.fdb_request, &resolution, deadline).await
+    }
+
+    async fn lookup_ip_vrf_route(
+        &mut self,
+        vrf_ifindex: u32,
+        l3vxlan_ifindex: u32,
+        table_id: u32,
+        prefix: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> RoutePresence {
+        routes::lookup_route(
+            &mut self.fdb_request,
+            &mut self.unreachable_means_gone,
+            vrf_ifindex,
+            l3vxlan_ifindex,
+            table_id,
+            prefix,
+        )
+        .await
     }
 
     async fn dump_l3_adoption_candidates(
@@ -665,6 +688,16 @@ impl Dataplane for LinuxDataplane {
         // (any sub-dump error → `None`, with the failing surface
         // logged) live in `linux::l3_adoption`.
         l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs, prior_tables).await
+    }
+
+    async fn lookup_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+    ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
+        let cache = self.link_cache.lock().await.clone();
+        fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan).await
     }
 
     async fn lookup_l3_vxlan_fdb(
