@@ -4077,6 +4077,7 @@ impl PeerManager {
             error: PeerLifecycleError::NotFound(peer.clone()),
             delivery_began: false,
             acknowledgement_lost: false,
+            refused: false,
             session: SoftResetSession::Live,
         })?;
         Ok(SoftResetTarget {
@@ -4146,6 +4147,12 @@ impl SoftResetTarget {
                         )),
                         delivery_began,
                         acknowledgement_lost,
+                        refused: matches!(
+                            e,
+                            PeerCommandError::NotEstablished
+                                | PeerCommandError::RouteRefreshUnsupported
+                                | PeerCommandError::FamilyNotNegotiated { .. }
+                        ),
                         session: match e {
                             PeerCommandError::RouteRefreshUnsupported => {
                                 SoftResetSession::Unsupported
@@ -4177,6 +4184,12 @@ pub(super) struct SoftResetFailure {
     /// A command may have been accepted without an authoritative reply. Keep
     /// this distinct from a definite rejection after earlier family delivery.
     pub(super) acknowledgement_lost: bool,
+    /// This family's request was definitely refused: not Established, no
+    /// Route Refresh, or the named family not negotiated. It may follow an
+    /// earlier family that was accepted; the mapper checks
+    /// [`Self::delivery_began`] for that. Distinct from [`Self::session`],
+    /// which also classifies a lost reply.
+    pub(super) refused: bool,
     /// What the failure says about the session.
     pub(super) session: SoftResetSession,
 }
@@ -4250,17 +4263,30 @@ fn admin_down_shutdown_communication(config: &PeerManagerNeighborConfig) -> Opti
         .map(rustbgpd_wire::notification::encode_shutdown_communication)
 }
 
-/// Map a SoftResetIn failure to the status its caller sees. Delivery began
-/// or its acknowledgement was lost is not proof that nothing happened; only a
-/// definite refusal before any family was accepted is a failed precondition.
+/// Map a `SoftResetIn` failure to the status its caller sees. A typed failure
+/// (unknown peer, bad input) keeps its own class; only an Internal one is
+/// classified further. A lost acknowledgement is not proof that nothing
+/// happened, and only a definite refusal before any family was accepted is a
+/// failed precondition.
 pub(super) fn soft_reset_in_status_error(failure: SoftResetFailure) -> PeerLifecycleError {
-    let detail = failure.error.to_string();
-    if failure.acknowledgement_lost {
-        PeerLifecycleError::DeadlineExceeded(detail)
-    } else if !failure.delivery_began && failure.session != SoftResetSession::Live {
-        PeerLifecycleError::Precondition(detail)
-    } else {
-        PeerLifecycleError::Internal(detail)
+    let SoftResetFailure {
+        error,
+        delivery_began,
+        acknowledgement_lost,
+        refused,
+        session,
+    } = failure;
+    match error {
+        PeerLifecycleError::Internal(detail) => {
+            if acknowledgement_lost {
+                PeerLifecycleError::DeadlineExceeded(detail)
+            } else if !delivery_began && (refused || session == SoftResetSession::Ending) {
+                PeerLifecycleError::Precondition(detail)
+            } else {
+                PeerLifecycleError::Internal(detail)
+            }
+        }
+        other => other,
     }
 }
 
@@ -4271,12 +4297,14 @@ mod soft_reset_status_tests {
     fn failure(
         delivery_began: bool,
         acknowledgement_lost: bool,
+        refused: bool,
         session: SoftResetSession,
     ) -> SoftResetFailure {
         SoftResetFailure {
             error: PeerLifecycleError::Internal("detail".to_string()),
             delivery_began,
             acknowledgement_lost,
+            refused,
             session,
         }
     }
@@ -4284,20 +4312,39 @@ mod soft_reset_status_tests {
     #[test]
     fn soft_reset_in_status_distinguishes_refusal_from_lost_reply() {
         assert!(matches!(
-            soft_reset_in_status_error(failure(false, false, SoftResetSession::Unsupported)),
+            soft_reset_in_status_error(failure(false, false, true, SoftResetSession::Unsupported)),
             PeerLifecycleError::Precondition(_)
         ));
         assert!(matches!(
-            soft_reset_in_status_error(failure(false, false, SoftResetSession::Ending)),
+            soft_reset_in_status_error(failure(false, false, false, SoftResetSession::Ending)),
             PeerLifecycleError::Precondition(_)
         ));
         assert!(matches!(
-            soft_reset_in_status_error(failure(true, true, SoftResetSession::Live)),
+            soft_reset_in_status_error(failure(true, true, false, SoftResetSession::Live)),
             PeerLifecycleError::DeadlineExceeded(_)
         ));
         assert!(matches!(
-            soft_reset_in_status_error(failure(true, false, SoftResetSession::Live)),
+            soft_reset_in_status_error(failure(true, false, false, SoftResetSession::Live)),
             PeerLifecycleError::Internal(_)
+        ));
+        // A named family not negotiated is refused before delivery.
+        assert!(matches!(
+            soft_reset_in_status_error(failure(false, false, true, SoftResetSession::Live)),
+            PeerLifecycleError::Precondition(_)
+        ));
+        // A typed error keeps its class: unknown peers stay NOT_FOUND.
+        assert!(matches!(
+            soft_reset_in_status_error(SoftResetFailure {
+                error: PeerLifecycleError::NotFound(PeerKey::new(
+                    "10.0.0.2".parse().unwrap(),
+                    None
+                )),
+                delivery_began: false,
+                acknowledgement_lost: false,
+                refused: false,
+                session: SoftResetSession::Live,
+            }),
+            PeerLifecycleError::NotFound(_)
         ));
     }
 }

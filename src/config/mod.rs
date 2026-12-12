@@ -3318,6 +3318,11 @@ pub struct ConfigDiff {
     /// cannot atomically settle the BFD actor with their peer mutations.
     #[serde(skip)]
     pub(crate) bfd_members_changed: bool,
+    /// An enabled-BFD dynamic range was added or removed. SIGHUP applies it
+    /// through the existing socket-family path; only a v1 transaction must
+    /// refuse it up front.
+    #[serde(skip)]
+    pub(crate) dynamic_range_bfd_member_changed: bool,
     /// A range's `bfd` changed: SIGHUP applies it with the generation.
     #[serde(skip)]
     pub(crate) dynamic_range_bfd_changed: bool,
@@ -5132,6 +5137,11 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .unsupported_sections
             .push("neighbor / peer-group BFD (apply via SIGHUP reload)".to_string());
     }
+    if diff.dynamic_range_bfd_member_changed {
+        class
+            .unsupported_sections
+            .push("[[dynamic_neighbors]] bfd (apply via SIGHUP reload)".to_string());
+    }
     if diff.bfd_changed {
         class
             .restart_required_sections
@@ -6131,6 +6141,8 @@ pub fn diff_config_with(
         unnumbered_changed: unnumbered_settings_changed(old, new),
         bfd_changed,
         bfd_members_changed,
+        dynamic_range_bfd_member_changed: dynamic_range_bfd_added(old, new)
+            || dynamic_range_bfd_added(new, old),
         dynamic_range_bfd_changed: dynamic_range_bfd_changed(old, new),
         policy_explain_changed: old.policy.explain != new.policy.explain,
         policy_reject_retention_changed: old.policy.reject_retention != new.policy.reject_retention,
@@ -6312,18 +6324,9 @@ pub(crate) fn bfd_member_attachments_changed(old: &Config, new: &Config) -> bool
             })
             .collect()
     };
-    let ranges = |config: &Config| dynamic_range_bfd(config);
-    let old_ranges = ranges(old);
-    let new_ranges = ranges(new);
-    let added_or_removed = new_ranges.iter().any(|(key, bfd)| {
-        bfd.as_ref().is_some_and(|bfd| bfd.enabled) && !old_ranges.contains_key(key)
-    }) || old_ranges.iter().any(|(key, bfd)| {
-        bfd.as_ref().is_some_and(|bfd| bfd.enabled) && !new_ranges.contains_key(key)
-    });
     groups(old) != groups(new)
         || members(old) != members(new)
         || dynamic_range_bfd_changed(old, new)
-        || added_or_removed
 }
 
 /// Whether a range present in both configs changed its `bfd`. That edit
