@@ -642,10 +642,12 @@ groups:
             on demand.
 
       - alert: BgpUpdateGroupResidueGrowing
-        # Residue is added while any update-group member is behind and is
-        # freed only when the last behind member catches up or its session
-        # ends; the resync timer does not free it. A climb sustained for a
-        # full hour means a slow or stuck member is not catching up.
+        # While any update-group member is behind, each newly withdrawn
+        # prefix adds an entry to the group's shared list, freed only when
+        # every member has caught up or its session ended. A member's own
+        # pending withdrawals are freed when that member catches up or its
+        # session ends. The resync timer frees neither. A climb sustained
+        # for a full hour means a slow or stuck member is not catching up.
         expr: delta(bgp_update_group_residue_entries[1h]) > 0
         for: 1h
         labels:
