@@ -1,7 +1,8 @@
 ### Fixed
-- A peer's large NOTIFICATION is accepted as soon as our OPEN is sent, so a
-  legal 5000-octet Cease in OpenSent/OpenConfirm is not answered with 1/2.
-- Inbound ROUTE-REFRESH is authorized by our advertised Route Refresh
-  capability, not the peer's, so ORF-only and enhanced-only peers can refresh.
-- An administrative Hard Reset keeps the prior actionable error instead of
-  replacing it with a generic Hard Reset message.
+- A large NOTIFICATION that a neighbor sends before the session is established
+  is now read completely, so its reason shows up in the neighbor's last error.
+- A neighbor that supports prefix filters (ORF) or enhanced refresh but does
+  not announce basic Route Refresh can now request a refresh. Before, such a
+  neighbor with `prefix_orf_receive = true` never got its routes.
+- Disabling or resetting a neighbor that uses Graceful Restart notifications
+  no longer hides the earlier error.

@@ -3608,12 +3608,12 @@ async fn oversized_notification_with_extended_message_keeps_data() {
 }
 
 /// RFC 8654 §4: our advertised Extended Message capability applies while the
-/// peer is still in `OpenConfirm`. A legal 5000-octet Cease must be decoded,
-/// not answered with 1/2 Bad Message Length.
-#[tokio::test]
+/// peer is still in `OpenConfirm`. A legal 5000-octet Cease must be read over
+/// the real TCP path, including when it arrives in two pieces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_confirm_accepts_a_large_cease_after_our_open() {
-    let mut session = make_test_session(65001, 65002);
-    let (client, _server) = connected_stream_pair().await;
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, mut peer) = connected_stream_pair().await;
     session.test_install_stream(client);
     session.drive_fsm(Event::ManualStart).await;
     session
@@ -3634,6 +3634,7 @@ async fn open_confirm_accepts_a_large_cease_after_our_open() {
         .await;
     assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
     let sent_before = session.config.neighbor_counters.notifications_sent();
+    let run = tokio::spawn(async move { session.run().await });
 
     let mut data = vec![0xAA; 5000 - 21];
     let notification = NotificationMessage::new(
@@ -3647,16 +3648,39 @@ async fn open_confirm_accepts_a_large_cease_after_our_open() {
     )
     .unwrap();
     assert_eq!(pdu.len(), 5000);
-    session.read_buf.buf.extend_from_slice(&pdu);
-    session.process_read_buffer().await;
-    assert_eq!(session.fsm.state(), SessionState::Idle);
+    let mid = pdu.len() / 2;
+    peer.write_all(&pdu[..mid]).await.unwrap();
+    peer.flush().await.unwrap();
+    tokio::task::yield_now().await;
+    peer.write_all(&pdu[mid..]).await.unwrap();
+
+    let state = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (reply, rx) = oneshot::channel();
+            cmd_tx
+                .send(PeerCommand::QueryState { reply })
+                .await
+                .unwrap();
+            let state = rx.await.unwrap();
+            if state.fsm_state == SessionState::Idle {
+                break state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session never reached Idle"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
     assert_eq!(
-        session.last_error,
+        state.last_error,
         "received NOTIFICATION 6/4 (Administrative Reset)"
     );
     assert_eq!(
-        session.config.neighbor_counters.notifications_sent(),
-        sent_before,
+        state.notifications_sent, sent_before,
         "must not answer a legal large Cease with 1/2"
     );
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
 }

@@ -1537,7 +1537,12 @@ impl PeerSession {
                         .iter()
                         .map(|family| (family.afi, family.safi))
                         .collect();
-                    let peer_enhanced_refresh = neg.peer_enhanced_route_refresh;
+                    // This value only tells the RIB whether to wait for
+                    // BoRR/EoRR after WE request a refresh; we request only
+                    // from peers with basic Route Refresh, so an enhanced-only
+                    // peer must carry false here.
+                    let peer_enhanced_refresh =
+                        neg.peer_route_refresh && neg.peer_enhanced_route_refresh;
                     let peer_llgr_families = if neg.peer_llgr_capable {
                         neg.peer_llgr_families.clone()
                     } else {

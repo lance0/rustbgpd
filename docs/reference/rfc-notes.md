@@ -1679,8 +1679,9 @@ separate from control-plane-only families advertising F=1.
 
 - Capability code 70, unconditionally advertised.
 - A peer that advertises only capability 70 (without capability 2) may still
-  send BoRR/EoRR; enhanced refresh authorization does not depend on the legacy
-  Route Refresh capability.
+  send BoRR/EoRR; RECEIVING those markers does not depend on the legacy Route
+  Refresh capability. Requiring the peer to wait for our requested refresh
+  still follows capability 2.
 - BoRR/EoRR markers demarcate the refresh window.
 - Inbound BoRR marks existing routes as refresh-stale; EoRR sweeps
   unreplaced routes. 5-minute timeout on the refresh window.
