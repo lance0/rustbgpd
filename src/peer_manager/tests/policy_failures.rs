@@ -1,4 +1,8 @@
 use super::*;
+use crate::peer_manager::policy::{
+    CleanStateQueryWindow, PolicySnapshotFailure, PolicySnapshotFailureKind,
+};
+use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_rib::PeerId;
 
 #[tokio::test(start_paused = true)]
@@ -1542,164 +1546,662 @@ async fn rib_failure_preserves_pending_refresh_for_retry() {
     let _ = rib_drainer.await;
 }
 
-/// Stale-state-query regression: when
-/// `query_state_timeout` returns None — because the session task
-/// is back-pressured past the deadline and missed answering
-/// `QueryState` — `is_established` reads false even for a peer
-/// that is genuinely Established. With a fresh
-/// `import_changed = true`, the prior code (`else if
-/// had_pending_refresh && !is_established`) wouldn't re-arm
-/// `pending_refresh` because nothing was inherited; the function
-/// would advance bookkeeping, return Ok, and the next call would
-/// see `import_changed = false` and silently never fire refresh.
-/// `AdjRibIn` routes accepted under the prior import policy
-/// would stay stuck against a session that now had the new
-/// policy.
-///
-/// Fix: re-arm `pending_refresh` whenever
-/// `needs_refresh && !is_established`, regardless of whether
-/// the intent was inherited or freshly generated. This subsumes
-/// the prior `had_pending_refresh && !is_established` branch and
-/// covers the stale-query case that's indistinguishable from
-/// genuine Idle from this side.
-///
-/// The "wasted refresh on truly-Idle peer" cost is real but
-/// small (Route Refresh against an empty `AdjRibIn` is a no-op
-/// on the wire) and is the right tradeoff against silent
-/// stale-routes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the stale-query regression keeps fencing and retry assertions together"
-)]
-#[tokio::test]
-async fn stale_query_state_re_arms_pending_refresh() {
-    use rustbgpd_policy::{Policy, PolicyAction};
-    use rustbgpd_transport::PeerCommand;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RefreshAnswer {
+    Accepted,
+    /// The session does nothing for this long, then serves its queue.
+    AfterStall(Duration),
+    Dropped,
+    Silent,
+    FirstFamilyOnly,
+    NotEstablished,
+    Exited,
+    WriterClosed,
+    Unsupported,
+    /// The session task ends with the request still queued.
+    TaskEnds,
+}
 
-    let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
-    let route_refresh_calls = Arc::new(AtomicU32::new(0));
-    let route_refresh_calls_in_task = route_refresh_calls.clone();
+/// A session that misses its state queries while `miss` holds, and then gives
+/// `answer` to a Route Refresh. `resets` counts administrative resets.
+#[derive(Clone, Default)]
+pub(super) struct ImportProbe {
+    pub(super) miss: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
+    resets: Arc<AtomicUsize>,
+}
+
+/// Keep the channel alive even when one reply is lost. Wait for the receiver
+/// to close to distinguish a real query timeout from a dropped reply.
+pub(super) fn import_probe_handle(
+    addr: IpAddr,
+    answer: RefreshAnswer,
+    probe: ImportProbe,
+) -> PeerHandle {
+    use rustbgpd_transport::PeerCommandError;
+
+    let (tx, mut rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
+        let mut installed = false;
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. } => {
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
+                    installed = true;
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::QueryState { mut reply }
+                    if installed && probe.miss.load(Ordering::Relaxed) =>
+                {
+                    match answer {
+                        RefreshAnswer::AfterStall(stall) => {
+                            tokio::time::sleep(stall).await;
+                            probe.miss.store(false, Ordering::Relaxed);
+                        }
+                        RefreshAnswer::TaskEnds => {
+                            tokio::time::sleep(PEER_QUERY_TIMEOUT * 2).await;
+                            return Ok(());
+                        }
+                        _ => reply.closed().await,
+                    }
                 }
                 PeerCommand::QueryState { reply } => {
-                    // Drop the reply — caller observes None,
-                    // simulating a back-pressured session that
-                    // missed the deadline. From `update_runtime_policies`'s
-                    // perspective this is indistinguishable from
-                    // a genuinely Idle peer; the fix must re-arm
-                    // pending_refresh regardless.
-                    drop(reply);
+                    let mut state = policy_test_peer_state(addr, SessionState::Established);
+                    state.negotiated_session = Some(test_negotiated_session(true));
+                    let _ = reply.send(state);
                 }
-                PeerCommand::SendRouteRefresh { reply, .. } => {
-                    route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                PeerCommand::SendRouteRefresh { mut reply, .. } => {
+                    let index = probe.requests.fetch_add(1, Ordering::Relaxed);
+                    let result = match answer {
+                        RefreshAnswer::Accepted | RefreshAnswer::AfterStall(_) => Ok(()),
+                        RefreshAnswer::FirstFamilyOnly if index == 0 => {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            Ok(())
+                        }
+                        RefreshAnswer::Silent | RefreshAnswer::FirstFamilyOnly => {
+                            reply.closed().await;
+                            continue;
+                        }
+                        RefreshAnswer::Dropped | RefreshAnswer::TaskEnds => continue,
+                        RefreshAnswer::NotEstablished => Err(PeerCommandError::NotEstablished),
+                        RefreshAnswer::Exited => Err(PeerCommandError::SessionExited),
+                        RefreshAnswer::WriterClosed => {
+                            Err(PeerCommandError::SendFailed("closed".into()))
+                        }
+                        RefreshAnswer::Unsupported => {
+                            Err(PeerCommandError::RouteRefreshUnsupported)
+                        }
+                    };
+                    let _ = reply.send(result);
                 }
-                PeerCommand::Shutdown => break,
+                PeerCommand::AdministrativeReset { .. } => {
+                    probe.resets.fetch_add(1, Ordering::Relaxed);
+                }
                 _ => {}
             }
         }
         Ok(())
     });
-    let handle = PeerHandle::from_parts(tx, task);
+    PeerHandle::from_parts(tx, task)
+}
 
-    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
-    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
-    let metrics = BgpMetrics::new();
-    let mut mgr = PeerManager::new(
-        cmd_rx,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
-        None,
-        None,
-        metrics,
-        rib_tx,
-        None,
-    );
-    let task_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let peer_config = make_config(task_addr, 65002);
-    let transport = mgr.build_transport_config(&peer_config);
-    let hold = transport.peer.hold_time;
-    mgr.peers.insert(
-        key(task_addr),
-        ManagedPeer::new(
-            handle,
+/// Where a policy walk asks for the Route Refresh of a changed import.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefreshStep {
+    /// Import only: right after the install.
+    Inline,
+    /// Import and export, one export pair per peer: after the peer's batch of
+    /// one. The session answered every query up to it.
+    AfterBatch,
+    /// Import and export, one shared pair: after the cohort's transition.
+    AfterCohort,
+}
+
+use RefreshStep::{AfterBatch, AfterCohort, Inline};
+use rustbgpd_transport::ImportPolicyInstall::{self, Change, Restore};
+
+struct ImportProbeWalk {
+    mgr: PeerManager,
+    probes: Vec<ImportProbe>,
+    targets: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
+}
+
+impl ImportProbeWalk {
+    fn addr(index: usize) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, u8::try_from(index).unwrap() + 1))
+    }
+
+    /// One peer per answer, each moving to a deny chain. A peer that is
+    /// `Accepted` answers its queries too; the others miss them from the
+    /// step under test on.
+    fn new(step: RefreshStep, answers: &[RefreshAnswer]) -> Self {
+        let mut mgr = test_peer_manager();
+        let mut probes = Vec::new();
+        let mut targets = Vec::new();
+        for (index, &answer) in answers.iter().enumerate() {
+            let address = Self::addr(index);
+            let probe = ImportProbe::default();
+            let miss = step == Inline && !matches!(answer, RefreshAnswer::Accepted);
+            probe.miss.store(miss, Ordering::Relaxed);
+            let handle = import_probe_handle(address, answer, probe.clone());
+            insert_test_managed_peer(&mut mgr, address, handle, false);
+            probes.push(probe);
+            targets.push(rustbgpd_api::peer_types::ResolvedPeerPolicy {
+                address,
+                interface: None,
+                import_policy: Some(deny_policy_chain()),
+                export_policy: match step {
+                    Inline => None,
+                    AfterBatch => Some(distinct_deny_policy_chain(index + 1)),
+                    AfterCohort => Some(deny_policy_chain()),
+                },
+            });
+        }
+        let mut walk = Self {
+            mgr,
+            probes,
+            targets,
+        };
+        if step != Inline {
+            walk.miss_after_the_rib_step(answers);
+        }
+        walk
+    }
+
+    /// Answer every RIB command. A slow session starts to miss its queries
+    /// with the RIB step that its deferred refresh follows.
+    fn miss_after_the_rib_step(&mut self, answers: &[RefreshAnswer]) {
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+        self.mgr.rib_tx = rib_tx;
+        let slow: BTreeMap<_, _> = answers
+            .iter()
+            .zip(&self.probes)
+            .enumerate()
+            .filter(|(_, (answer, _))| !matches!(answer, RefreshAnswer::Accepted))
+            .map(|(index, (_, probe))| {
+                (
+                    PeerId::from_addr(Self::addr(index)),
+                    Arc::clone(&probe.miss),
+                )
+            })
+            .collect();
+        let start_missing = move |replacements: &[rustbgpd_rib::PeerExportPolicyReplacement]| {
+            for replacement in replacements {
+                if let Some(miss) = slow.get(&replacement.peer) {
+                    miss.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    RibUpdate::ReplacePeerExportPolicies {
+                        replacements,
+                        reply,
+                        ..
+                    } => {
+                        start_missing(&replacements);
+                        let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
+                    }
+                    RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                        replacements,
+                        reply,
+                    } => {
+                        start_missing(&replacements);
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                        replacements,
+                        reply,
+                        ..
+                    } => {
+                        let _ = reply.send(Ok(replacements
+                            .iter()
+                            .map(|replacement| {
+                                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                    peer: replacement.peer,
+                                    original_matched: false,
+                                }
+                            })
+                            .collect()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    async fn run(
+        &mut self,
+        install: ImportPolicyInstall,
+    ) -> Result<Vec<PeerKey>, PolicySnapshotFailure> {
+        let targets = self.targets.clone();
+        if install == Restore {
+            self.mgr
+                .restore_resolved_policy_snapshot(targets, false, OperatorReadAdmission::Served)
+                .await
+                .map(|restored| restored.reset_sessions)
+        } else {
+            self.mgr
+                .apply_resolved_policy_snapshot_classified(targets, false)
+                .await
+                .map(|_| Vec::new())
+        }
+    }
+
+    fn requests(&self, index: usize) -> usize {
+        self.probes[index].requests.load(Ordering::Relaxed)
+    }
+
+    /// Whether the peer holds its target import chain, and owes a refresh.
+    fn import(&self, index: usize) -> (bool, bool) {
+        let managed = &self.mgr.peers[&key(Self::addr(index))];
+        (managed.import_policy.is_some(), managed.pending_refresh)
+    }
+}
+
+const WALKS: [(RefreshStep, ImportPolicyInstall); 6] = [
+    (Inline, Change),
+    (Inline, Restore),
+    (AfterBatch, Change),
+    (AfterBatch, Restore),
+    (AfterCohort, Change),
+    (AfterCohort, Restore),
+];
+
+/// After a missed state read the refresh answer decides. An ended session
+/// keeps its intent under the new chain; an answer a live session never gave
+/// is a failure, after the retry from the shared allowance.
+#[tokio::test(start_paused = true)]
+async fn missed_state_read_does_not_mask_a_lost_refresh_reply() {
+    for (answer, ending, requests) in [
+        (RefreshAnswer::Dropped, false, 2),
+        (RefreshAnswer::Silent, false, 2),
+        (RefreshAnswer::Unsupported, false, 1),
+        (RefreshAnswer::NotEstablished, true, 1),
+        (RefreshAnswer::Exited, true, 1),
+        (RefreshAnswer::WriterClosed, true, 1),
+        (RefreshAnswer::TaskEnds, true, 0),
+    ] {
+        let mut walk = ImportProbeWalk::new(Inline, &[answer]);
+        let start = tokio::time::Instant::now();
+        let result = walk
+            .mgr
+            .update_runtime_policies(ImportProbeWalk::addr(0), Some(deny_policy_chain()), None)
+            .await;
+        assert_eq!(result.is_ok(), ending, "{answer:?}: {result:?}");
+        assert_eq!(
+            walk.import(0),
+            (true, true),
+            "{answer:?}: the acknowledged chain advances and its refresh stays owed"
+        );
+        assert_eq!(walk.requests(0), requests, "{answer:?}");
+        if matches!(answer, RefreshAnswer::Silent) {
+            assert_eq!(
+                start.elapsed(),
+                PEER_QUERY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT + CLEAN_STATE_QUERY_WINDOW
+            );
+        }
+    }
+}
+
+/// The same outcomes in a walk, where the refresh is inline or deferred past
+/// the RIB step. Only an ended session is a success with the refresh owed.
+#[tokio::test(start_paused = true)]
+async fn missed_state_read_outcomes_match_on_the_inline_and_deferred_refresh() {
+    for (step, install) in WALKS {
+        for (answer, ending) in [
+            (RefreshAnswer::Dropped, false),
+            (RefreshAnswer::Silent, false),
+            (RefreshAnswer::NotEstablished, true),
+            (RefreshAnswer::Exited, true),
+            (RefreshAnswer::WriterClosed, true),
+            (RefreshAnswer::TaskEnds, true),
+        ] {
+            let mut walk = ImportProbeWalk::new(step, &[RefreshAnswer::Accepted, answer]);
+            let result = walk.run(install).await;
+            assert_eq!(
+                result.is_ok(),
+                ending,
+                "{step:?} {install:?} {answer:?}: {result:?}"
+            );
+            // A failed change is rolled back; a restore leaves its chain.
+            assert_eq!(
+                walk.import(1),
+                (ending || install == Restore, true),
+                "{step:?} {install:?} {answer:?}"
+            );
+        }
+    }
+}
+
+/// A session that answered Established and then refuses the refresh as down
+/// is a failure: only a missed read makes that answer the first evidence.
+#[tokio::test(start_paused = true)]
+async fn answered_state_read_keeps_a_down_refresh_answer_fatal() {
+    for (step, install) in WALKS {
+        let mut walk = ImportProbeWalk::new(
+            step,
+            &[RefreshAnswer::Accepted, RefreshAnswer::NotEstablished],
+        );
+        walk.probes[1].miss.store(false, Ordering::Relaxed);
+        if step != Inline {
+            walk.miss_after_the_rib_step(&[]);
+        }
+        let failure = walk.run(install).await.unwrap_err();
+        assert!(
+            failure.message.contains("session not Established"),
+            "{step:?} {install:?}: {failure:?}"
+        );
+    }
+}
+
+/// An RFC 8212 import presence change is complete only once its refresh is
+/// accepted, so a session that ended instead fails it.
+#[tokio::test(start_paused = true)]
+async fn missed_state_read_keeps_an_rfc8212_presence_change_fatal() {
+    for answer in [
+        RefreshAnswer::NotEstablished,
+        RefreshAnswer::Exited,
+        RefreshAnswer::WriterClosed,
+        RefreshAnswer::TaskEnds,
+    ] {
+        let mut walk = ImportProbeWalk::new(Inline, &[answer]);
+        let addr = ImportProbeWalk::addr(0);
+        walk.mgr.peers.get_mut(&key(addr)).unwrap().rfc8212_external = true;
+        let result = walk
+            .mgr
+            .update_runtime_policies(
+                addr,
+                Some(crate::config::reserved_rfc8212_deny_chain(
+                    crate::config::RFC8212_MISSING_IMPORT_POLICY,
+                )),
+                None,
+            )
+            .await;
+        assert!(result.is_err(), "{answer:?}: {result:?}");
+        assert_eq!(walk.import(0), (true, true), "{answer:?}");
+    }
+}
+
+/// A restored peer that cannot be asked for its routes is reset, whether or
+/// not its state was read first.
+#[tokio::test(start_paused = true)]
+async fn missed_state_read_resets_a_restored_peer_without_route_refresh() {
+    for step in [Inline, AfterBatch, AfterCohort] {
+        let mut walk =
+            ImportProbeWalk::new(step, &[RefreshAnswer::Unsupported, RefreshAnswer::Accepted]);
+        let reset = walk.run(Restore).await.unwrap();
+        assert_eq!(reset, [key(ImportProbeWalk::addr(0))], "{step:?}");
+        walk.probes[0].miss.store(false, Ordering::Relaxed);
+        session_drained(&walk.mgr, ImportProbeWalk::addr(0)).await;
+        assert_eq!(walk.probes[0].resets.load(Ordering::Relaxed), 1, "{step:?}");
+        assert_eq!(walk.import(0), (true, false), "{step:?}");
+        assert_eq!(walk.import(1), (true, false), "{step:?}");
+    }
+}
+
+/// A restore cannot be unwound, so a peer that never answers its refresh
+/// fails it, but the peers after it get their chains back first.
+#[tokio::test(start_paused = true)]
+async fn restore_reaches_the_peers_after_one_that_never_answers() {
+    for step in [Inline, AfterBatch, AfterCohort] {
+        let mut walk = ImportProbeWalk::new(
+            step,
+            &[
+                RefreshAnswer::Accepted,
+                RefreshAnswer::Silent,
+                RefreshAnswer::Accepted,
+            ],
+        );
+        let failure = walk.run(Restore).await.unwrap_err();
+        assert_eq!(
+            failure.kind,
+            PolicySnapshotFailureKind::CompensationAmbiguous,
+            "{step:?}"
+        );
+        assert_eq!(
+            failure.code,
+            RuntimeConfigPolicyFailureCode::RouteRefreshRejected
+        );
+        assert!(failure.message.contains("192.0.2.2"), "{}", failure.message);
+        assert_eq!(walk.import(0), (true, false), "{step:?}");
+        assert_eq!(walk.import(1), (true, true), "{step:?}");
+        assert_eq!(walk.import(2), (true, false), "{step:?}");
+        assert_eq!(walk.requests(2), 1, "{step:?}");
+    }
+}
+
+/// A strict restore also checks for work its walk left behind. The refresh a
+/// restored peer still owes is reported as the refresh that failed.
+#[tokio::test(start_paused = true)]
+async fn strict_restore_names_the_refresh_that_was_never_answered() {
+    for step in [Inline, AfterBatch, AfterCohort] {
+        let mut walk =
+            ImportProbeWalk::new(step, &[RefreshAnswer::Silent, RefreshAnswer::Accepted]);
+        // The session answers every state query as Established.
+        walk.probes[0].miss.store(false, Ordering::Relaxed);
+        if step != Inline {
+            walk.miss_after_the_rib_step(&[]);
+        }
+        let failure = walk
+            .mgr
+            .restore_resolved_policy_snapshot(
+                walk.targets.clone(),
+                true,
+                OperatorReadAdmission::Served,
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            (failure.kind, failure.code),
+            (
+                PolicySnapshotFailureKind::CompensationAmbiguous,
+                RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
+            ),
+            "{step:?}: {}",
+            failure.message
+        );
+        assert_eq!(
+            failure
+                .message
+                .matches("route refresh to 192.0.2.1:")
+                .count(),
             1,
-            ManagedPeerState {
-                admin_down: None,
-                policy_known_down: false,
-                import_install_unknown: false,
-                export_install_unknown: false,
-                remote_asn: 65002,
-                description: "test".to_string(),
-                peer_group: None,
-                enabled: true,
-                hold_time: Some(hold),
-                max_prefixes: None,
-                max_prefix_restart_seconds: None,
-                transport_config: transport,
-                import_policy: None,
-                export_policy: None,
-                pending_inbound: None,
-                is_dynamic: false,
-                rfc8212_external: false,
-                tcp_ao_protected: false,
-                accepted_dynamic_range: None,
-                pending_refresh: false,
-                pending_export_apply: false,
-                tcp_ao_rotation: TcpAoRotationStatus::default(),
-                advertise_graceful_shutdown: false,
-            },
-        ),
-    );
+            "{step:?}: {}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("192.0.2.2"),
+            "{step:?}: {}",
+            failure.message
+        );
+        assert_eq!(walk.import(0), (true, true), "{step:?}");
+        assert_eq!(walk.import(1), (true, false), "{step:?}");
+        assert_eq!(walk.requests(1), 1, "{step:?}");
+    }
+}
 
-    let chain = PolicyChain::new(vec![Policy {
-        entries: Vec::new(),
-        default_action: PolicyAction::Deny,
-    }]);
+/// A session task that ends with the request queued is an ended session, even
+/// when an earlier peer left nothing of the allowance to ask it again.
+#[tokio::test(start_paused = true)]
+async fn an_ended_task_is_not_a_lost_reply_once_the_allowance_is_spent() {
+    for step in [Inline, AfterBatch, AfterCohort] {
+        let mut walk =
+            ImportProbeWalk::new(step, &[RefreshAnswer::Silent, RefreshAnswer::TaskEnds]);
+        let failure = walk.run(Restore).await.unwrap_err();
+        assert!(failure.message.contains("192.0.2.1"), "{}", failure.message);
+        assert!(
+            !failure.message.contains("192.0.2.2"),
+            "{step:?}: {}",
+            failure.message
+        );
+        assert_eq!(walk.import(1), (true, true), "{step:?}");
+    }
+}
 
-    // Fresh import_changed=true; both apply paths succeed; query
-    // returns None (stale). Without the fix, this call returns
-    // Ok and silently loses refresh intent.
-    let result = mgr
-        .update_runtime_policies(task_addr, Some(chain), None)
-        .await;
+/// A live session that is slow after its install still gets its refresh
+/// requested, on the shared retry allowance a strict state check has.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_session_is_refreshed_within_the_shared_allowance() {
+    for stall in [300, 700, 1200, 1800].map(Duration::from_millis) {
+        let answers = [
+            RefreshAnswer::Accepted,
+            RefreshAnswer::AfterStall(stall),
+            RefreshAnswer::Accepted,
+        ];
+        for (step, install) in WALKS {
+            let mut walk = ImportProbeWalk::new(step, &answers);
+            let start = tokio::time::Instant::now();
+            let result = walk.run(install).await;
+            assert!(result.is_ok(), "{stall:?} {step:?} {install:?}: {result:?}");
+            assert_eq!(start.elapsed(), stall, "{step:?} {install:?}");
+            assert!(walk.requests(1) > 0, "{stall:?} {step:?} {install:?}");
+            for index in 0..answers.len() {
+                assert_eq!(walk.import(index), (true, false), "{stall:?} {step:?}");
+            }
+        }
+        for install in [Change, Restore] {
+            let mut walk = ImportProbeWalk::new(Inline, &answers);
+            let mut config = make_config(ImportProbeWalk::addr(1), 65002);
+            config.import_policy = Some(deny_policy_chain());
+            walk.mgr
+                .hot_update_peer_in_place(config, install, &mut CleanStateQueryWindow::default())
+                .await
+                .unwrap_or_else(|error| panic!("{stall:?} {install:?}: {error}"));
+            assert!(walk.requests(1) > 0, "{stall:?} {install:?}");
+            assert_eq!(walk.import(1), (true, false), "{stall:?} {install:?}");
+        }
+    }
+}
 
-    assert!(
-        result.is_ok(),
-        "Stale query state must NOT be treated as a failure — the call should \
-         succeed (apply paths did) and just defer the refresh via pending_refresh. \
-         Got: {result:?}"
-    );
+/// The allowance belongs to the operation, not to each slow peer.
+#[tokio::test(start_paused = true)]
+async fn slow_sessions_share_one_refresh_retry_allowance() {
+    const PEERS: u32 = 4;
+    let attempt = PEER_QUERY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT;
+    let bound = attempt * PEERS + CLEAN_STATE_QUERY_WINDOW;
+    let answers = [RefreshAnswer::Silent; PEERS as usize];
 
-    let managed = mgr.peers.get(&key(task_addr)).expect("peer present");
-    assert!(
-        managed.pending_refresh,
-        "pending_refresh MUST be re-armed when query_state_timeout returned None \
-         with a fresh import_changed=true. The prior code only re-armed when the \
-         pending flag was *inherited*; a fresh refresh intent under a stale query \
-         was silently lost. Without this re-arm, the retry would see \
-         import_changed=false (bookkeeping advanced) and never fire refresh, \
-         leaving AdjRibIn stuck on the prior import policy."
-    );
-    assert!(
-        managed.import_policy.is_some(),
-        "managed.import_policy correctly advanced — session ACKed the new policy. \
-         The query was stale, but the apply itself succeeded."
-    );
+    for step in [Inline, AfterBatch, AfterCohort] {
+        let mut walk = ImportProbeWalk::new(step, &answers);
+        let start = tokio::time::Instant::now();
+        walk.run(Restore).await.unwrap_err();
+        assert_eq!(start.elapsed(), bound, "{step:?}");
+        assert!((0..answers.len()).all(|index| walk.import(index) == (true, true)));
+    }
+
+    // The honor fan-out visits every eBGP peer and goes on past a failure.
+    let mut walk = ImportProbeWalk::new(Inline, &answers);
+    let mut config = make_dynamic_manager_config();
+    config.neighbors = (0..answers.len())
+        .map(|index| config_neighbor(ImportProbeWalk::addr(index), 65002))
+        .collect();
+    walk.mgr.replace_current_config(config);
+    let start = tokio::time::Instant::now();
+    walk.mgr
+        .set_honor_graceful_shutdown(true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(start.elapsed(), bound);
+}
+
+/// The wait for a slow session's refresh answer is not a readiness outage.
+#[tokio::test(start_paused = true)]
+async fn readiness_is_answered_while_a_stalled_session_is_refreshed() {
+    const READINESS_DEADLINE: Duration = Duration::from_millis(200);
+
+    for (step, install) in WALKS {
+        for stall in [580, 1800].map(Duration::from_millis) {
+            let mut walk = ImportProbeWalk::new(
+                step,
+                &[RefreshAnswer::AfterStall(stall), RefreshAnswer::Accepted],
+            );
+            let (readiness_tx, readiness_rx) = mpsc::channel(8);
+            walk.mgr = walk.mgr.with_readiness_queries(readiness_rx);
+            let start = tokio::time::Instant::now();
+            let pings = tokio::spawn(async move {
+                let mut answered = 0;
+                while start.elapsed() < stall {
+                    let (reply, answer) = oneshot::channel();
+                    readiness_tx
+                        .send(PeerManagerReadinessQuery::Ping { reply })
+                        .await
+                        .unwrap();
+                    tokio::time::timeout(READINESS_DEADLINE, answer)
+                        .await
+                        .expect("a ping during the stall missed its deadline")
+                        .unwrap();
+                    answered += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                answered
+            });
+            walk.run(install).await.unwrap();
+            assert_eq!(start.elapsed(), stall, "{step:?} {install:?}");
+            assert!(pings.await.unwrap() >= 11, "{step:?} {install:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_probe_shares_one_refresh_deadline_across_families() {
+    let mut walk = ImportProbeWalk::new(Inline, &[RefreshAnswer::FirstFamilyOnly]);
+    let addr = ImportProbeWalk::addr(0);
+    walk.mgr
+        .peers
+        .get_mut(&key(addr))
+        .unwrap()
+        .transport_config
+        .peer
+        .families
+        .push((Afi::Ipv6, Safi::Unicast));
+    let start = tokio::time::Instant::now();
+    walk.mgr
+        .update_runtime_policies(addr, Some(deny_policy_chain()), None)
+        .await
+        .unwrap_err();
+    // Both families once, then the retry, which starts with the first again.
+    assert_eq!(walk.requests(0), 3);
+    assert_eq!(walk.import(0), (true, true));
     assert_eq!(
-        route_refresh_calls.load(Ordering::SeqCst),
-        0,
-        "Route Refresh must NOT have fired in this call — soft_reset_in is gated \
-         on Established (via query_state_timeout result), and the query was stale. \
-         The retry-on-next-call path is what fires refresh once the query unblocks."
+        start.elapsed(),
+        PEER_QUERY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT + CLEAN_STATE_QUERY_WINDOW
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_import_probes_cost_one_refresh_per_changed_peer() {
+    for count in [8_u8, 32] {
+        for slow in [1, count] {
+            // The stall ends with the missed query, so one request is enough.
+            let answers: Vec<_> = (0..count)
+                .map(|index| {
+                    if index < slow {
+                        RefreshAnswer::AfterStall(PEER_QUERY_TIMEOUT)
+                    } else {
+                        RefreshAnswer::Accepted
+                    }
+                })
+                .collect();
+            let mut walk = ImportProbeWalk::new(Inline, &answers);
+            let start = tokio::time::Instant::now();
+            walk.run(Change).await.unwrap();
+            for index in 0..answers.len() {
+                assert_eq!(walk.requests(index), 1);
+            }
+            assert_eq!(start.elapsed(), PEER_QUERY_TIMEOUT * u32::from(slow));
+        }
+    }
 }
 
 /// A single scoped peer selects the exact managed handle and preserves refusals.

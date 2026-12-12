@@ -881,10 +881,24 @@ What happens:
    independently reloadable families in separate reloads.
 5. **Automatic Route Refresh on import-policy hot-apply** — when a
    peer's effective import chain changes (whether triggered by a
-   SIGHUP reload or a gRPC mutation), the peer manager issues
-   `soft_reset_in` (gated on Established) so routes already in
-   `AdjRibIn` get re-evaluated against the new policy. Operators no
-   longer need to run `refresh-in` manually after a chain swap.
+   SIGHUP reload or a gRPC mutation), the peer manager requests a
+   replay from Established peers. A missed state query alone no longer
+   skips that request during an edit or rollback. Reloads that require
+   a confirmed state still stop if they cannot obtain one. A successful
+   request means the session accepted it, not that the peer has finished
+   replaying its routes.
+
+   A session that missed its state query has 500 ms to accept the request,
+   then one retry from two seconds of retry time that all peers of the
+   operation share. Readiness is served during the wait. If the session has
+   ended, the change stands and the refresh stays owed. If a live session
+   never answers, a policy edit fails and is rolled back. A rollback gives
+   the remaining peers their prior policy back before it reports such a
+   failure. A rollback or an in-place neighbor update that ends this way is
+   `known_divergence`, because routes accepted under the other policy may
+   remain, and takes the
+   [recovery fence](../how-to/settlement-watchdog.md#the-fence-reasons).
+   An honor-knob change names the peer in its partial receipt instead.
 
 Outside configuration transactions, a pending neighbor inventory or detail
 snapshot allows a bounded batch of policy-statistics reads to proceed while
