@@ -1261,6 +1261,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .min()
             .map(|due_ms| self.state.epoch + Duration::from_millis(due_ms));
 
+            let held_delete_due = self
+                .state
+                .last_held_delete_check
+                .filter(|_| {
+                    self.state
+                        .pending_deletes
+                        .values()
+                        .any(|state| *state == PendingDeleteState::HeldByReference)
+                })
+                .map(|last| last + self.config.periodic_dump);
+            let retry_due = retry_due.into_iter().chain(held_delete_due).min();
+
             tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => {
@@ -3430,11 +3442,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// Drain retired nexthop IDs in `pending_deletes`.
     ///
     /// Newly retired IDs (`Fresh`) and transient delete failures
-    /// (`DeleteFailed`) run a fresh reference census immediately. IDs already
-    /// confirmed as referenced (`HeldByReference`) are skipped on ordinary
-    /// drains and re-checked on the `periodic_dump` drift cadence (or
-    /// piggybacked when a `Fresh`/`DeleteFailed` ID already runs a census in
-    /// the same pass).
+    /// (`DeleteFailed`) run a fresh kernel reference check immediately. IDs
+    /// already confirmed as referenced (`HeldByReference`) are skipped on
+    /// ordinary reconcile passes and checked again every `periodic_dump`
+    /// interval (60 s by default), or piggybacked when a `Fresh`/`DeleteFailed`
+    /// ID already runs a reference check in the same pass.
     async fn drain_pending_deletes(&mut self) -> CollectOutcome {
         if self.state.pending_deletes.is_empty() {
             self.state.last_held_delete_check = None;
@@ -3460,16 +3472,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 census_failed: false,
             };
         }
+        let check_started = Instant::now();
         let candidates = self.state.pending_deletes.keys().copied().collect();
         let outcome = self.collect_unreferenced_nexthops(candidates, false).await;
-        if outcome.census_ran {
+        if outcome.census_ran || (!has_immediate && outcome.census_failed) {
             if self
                 .state
                 .pending_deletes
                 .values()
                 .any(|state| *state == PendingDeleteState::HeldByReference)
             {
-                self.state.last_held_delete_check = Some(Instant::now());
+                self.state.last_held_delete_check = Some(check_started);
             } else {
                 self.state.last_held_delete_check = None;
             }
@@ -6217,6 +6230,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             && l3_drain_plan.ops.is_empty()
             // A retained attempt may settle into an owned row below.
             && self.state.pending_fdb_attempt.is_none()
+            && self.state.pending_deletes.is_empty()
         {
             return;
         }
@@ -12701,6 +12715,128 @@ mod l3_delete_bookkeeping_tests {
             "confirmed delete must leave the adoption set"
         );
         assert_reused_id_survives(&mut f, id).await;
+    }
+
+    /// Directly tests `drain_pending_deletes`'s own periodic re-check of a
+    /// `HeldByReference` ID without invoking drift recovery: skipped at 59 s,
+    /// checked and deleted at 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn drain_pending_deletes_rechecks_held_id_without_drift_sweep() {
+        let mut f = fixture();
+        let id = install(&mut f).await;
+        queue_pending_delete(&mut f.actor.state, id);
+
+        // First drain sees the live L3 FDB row referencing `id` -> HeldByReference.
+        let out = f.actor.drain_pending_deletes().await;
+        assert!(out.census_ran);
+        assert_eq!(
+            f.actor.state.pending_deletes.get(&id),
+            Some(&PendingDeleteState::HeldByReference)
+        );
+
+        // Remove the L3 FDB reference so `id` is now collectable.
+        apply_remove_l3_fdb_nhg(
+            &mut f.actor.dataplane,
+            &mut f.actor.state,
+            route(),
+            key(),
+            router_mac(),
+            IFINDEX,
+            false,
+        )
+        .await
+        .unwrap();
+        // `apply_remove_l3_fdb_nhg` re-queued `id` as Fresh; put it back to
+        // HeldByReference as if an external/foreign row disappeared instead.
+        f.actor
+            .state
+            .pending_deletes
+            .insert(id, PendingDeleteState::HeldByReference);
+        // Drop members so only `id` is tested here.
+        f.actor.state.pending_deletes.retain(|&k, _| k == id);
+
+        let calls_before = f.handle.fdb_nexthop_references_calls();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let out = f.actor.drain_pending_deletes().await;
+        assert!(!out.census_ran);
+        assert_eq!(f.handle.fdb_nexthop_references_calls(), calls_before);
+        assert!(f.handle.nexthop_ops().contains_key(&id));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let out = f.actor.drain_pending_deletes().await;
+        assert!(out.census_ran);
+        assert_eq!(f.handle.fdb_nexthop_references_calls(), calls_before + 1);
+        assert!(!f.handle.nexthop_ops().contains_key(&id));
+        assert!(!f.actor.state.pending_deletes.contains_key(&id));
+    }
+
+    /// Re-queuing a previously `HeldByReference` ID must reset it to `Fresh`
+    /// so the very next drain checks it immediately without waiting 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn requeueing_held_id_resets_state_to_fresh_for_immediate_drain() {
+        let mut f = fixture();
+        let id = install(&mut f).await;
+        queue_pending_delete(&mut f.actor.state, id);
+
+        let _ = f.actor.drain_pending_deletes().await;
+        assert_eq!(
+            f.actor.state.pending_deletes.get(&id),
+            Some(&PendingDeleteState::HeldByReference)
+        );
+        // Remove the kernel reference, then re-queue the ID as Fresh.
+        f.actor
+            .dataplane
+            .remove_l3_fdb_nhg_row(IFINDEX, router_mac())
+            .await
+            .unwrap();
+        queue_pending_delete(&mut f.actor.state, id);
+        assert_eq!(
+            f.actor.state.pending_deletes.get(&id),
+            Some(&PendingDeleteState::Fresh)
+        );
+
+        let out = f.actor.drain_pending_deletes().await;
+        assert!(out.census_ran);
+        assert!(!f.handle.nexthop_ops().contains_key(&id));
+        assert!(!f.actor.state.pending_deletes.contains_key(&id));
+    }
+
+    /// An empty `pending_deletes` queue must clear `last_held_delete_check` so
+    /// a stale timestamp from an earlier held ID does not linger.
+    #[tokio::test(start_paused = true)]
+    async fn empty_pending_deletes_clears_last_held_delete_check() {
+        let mut f = fixture();
+        f.actor.state.last_held_delete_check = Some(Instant::now());
+        let out = f.actor.drain_pending_deletes().await;
+        assert!(!out.census_ran);
+        assert!(f.actor.state.last_held_delete_check.is_none());
+    }
+
+    /// A permanent `del_nexthop` error must remove the ID from
+    /// `pending_deletes` so it does not spin every pass, while keeping its
+    /// allocator slot reserved.
+    #[tokio::test(start_paused = true)]
+    async fn permanent_delete_error_leaves_pending_deletes_and_keeps_slot_reserved() {
+        let mut f = fixture();
+        let id = install(&mut f).await;
+        f.actor
+            .dataplane
+            .remove_l3_fdb_nhg_row(IFINDEX, router_mac())
+            .await
+            .unwrap();
+        queue_pending_delete(&mut f.actor.state, id);
+        f.handle.inject_del_nexthop_failure_permanent(id);
+
+        let out = f.actor.drain_pending_deletes().await;
+        assert!(out.census_ran);
+        assert!(!out.all_deleted);
+        assert!(
+            !f.actor.state.pending_deletes.contains_key(&id),
+            "permanent delete error must leave pending_deletes"
+        );
+        // Allocator slot must remain reserved (a fresh alloc must not hand out `id`).
+        let next_id = f.actor.state.nh_id_alloc.alloc_l3_nhg().unwrap();
+        assert_ne!(next_id, id, "allocator slot must stay reserved");
     }
 }
 

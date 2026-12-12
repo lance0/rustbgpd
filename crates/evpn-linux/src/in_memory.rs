@@ -145,9 +145,9 @@ struct State {
     fdb_nexthop_references_calls: u64,
     /// Pending `fdb_nexthop_references` failures, consumed FIFO.
     fdb_nexthop_references_failures: VecDeque<DataplaneError>,
-    /// Nexthop IDs whose next `del_nexthop` fails with a transient
-    /// I/O error. Each entry is consumed by one call for that ID.
-    del_nexthop_failures: Vec<u32>,
+    /// Nexthop IDs whose next `del_nexthop` fails with a scripted error.
+    /// Each entry is consumed by one call for that ID.
+    del_nexthop_failures: Vec<(u32, ErrorTemplate)>,
     /// Pending lost replies for guarded SELF-leg writes. Each entry is
     /// consumed by the next write that changes the kernel; `true`
     /// applies it before reporting `Unconfirmed`, `false` leaves the
@@ -1674,9 +1674,13 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
-        if let Some(idx) = state.del_nexthop_failures.iter().position(|f| *f == id) {
-            state.del_nexthop_failures.remove(idx);
-            return Err(ErrorTemplate::Io.realize());
+        if let Some(idx) = state
+            .del_nexthop_failures
+            .iter()
+            .position(|(f, _)| *f == id)
+        {
+            let (_, template) = state.del_nexthop_failures.remove(idx);
+            return Err(template.realize());
         }
         // Idempotent: dropping a non-existent entry is fine, matching
         // the slice-2 `NexthopSocket::del` ENOENT-as-ACK contract.
@@ -2191,7 +2195,17 @@ impl InMemoryHandle {
             .lock()
             .expect("poisoned")
             .del_nexthop_failures
-            .push(id);
+            .push((id, ErrorTemplate::Io));
+    }
+
+    /// Fail the next `del_nexthop(id)` with a permanent error
+    /// (`FailureClass::Permanent`).
+    pub fn inject_del_nexthop_failure_permanent(&self, id: u32) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .del_nexthop_failures
+            .push((id, ErrorTemplate::KernelTooOld));
     }
 
     /// Fail the next `fdb_nexthop_references` census with `error`.

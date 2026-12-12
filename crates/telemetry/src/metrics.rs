@@ -3669,7 +3669,7 @@ impl BgpMetrics {
 
         let evpn_fdb_nhg_census_deferred = IntCounter::new(
             "evpn_fdb_nhg_census_deferred_total",
-            "Nexthop garbage-collection passes deferred because the kernel reference census failed or timed out.",
+            "Nexthop reference checks that failed or timed out; cleanup was put off.",
         )
         .expect("valid metric definition");
 

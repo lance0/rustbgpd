@@ -132,6 +132,8 @@ EVPN_REQUIRED_PANELS = {
         "evpn_fdb_nhg_orphans_cleaned_total",
         "evpn_fdb_nhg_drift_disabled_total",
         "evpn_fdb_nhg_census_deferred_total",
+    },
+    "FDB-NHG pending deletes": {
         "evpn_fdb_nhg_pending_deletes",
     },
     "Startup adoption and deferred reap": {
@@ -258,9 +260,9 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("FDB-NHG repair and cleanup", "E"): (
         'sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~"$instance"}[$__rate_interval]))',
-        "{{instance}} census deferred/s",
+        "{{instance}} reference checks deferred/s",
     ),
-    ("FDB-NHG repair and cleanup", "F"): (
+    ("FDB-NHG pending deletes", "A"): (
         'sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~"$instance"})',
         "{{instance}} {{layer}} {{reason}} pending deletes",
     ),

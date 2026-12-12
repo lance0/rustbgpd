@@ -574,8 +574,8 @@ pub struct FdbNhgDriftCounters {
     /// Adopted single-dst FDB rows reaped after the deferral because
     /// no EVPN route re-claimed them (ADR-0079).
     pub single_dst_reaped: u64,
-    /// Nexthop garbage-collection passes deferred because the kernel
-    /// reference census failed or timed out.
+    /// Nexthop reference checks that failed or timed out; cleanup was
+    /// put off until a complete check succeeds.
     pub census_deferred: u64,
 }
 
@@ -669,10 +669,10 @@ pub struct FdbNexthopDataplaneStatus {
     /// retired).
     pub pending_delete_count: u32,
     /// Subset of `pending_delete_count` confirmed held by a live kernel
-    /// reference and re-checked on the drift cadence.
+    /// reference and checked again every 60 seconds.
     pub pending_delete_held_count: u32,
     /// Subset of `pending_delete_count` whose kernel delete failed
-    /// transiently and retries on drain passes.
+    /// transiently and retries on each reconcile pass.
     pub pending_delete_failed_count: u32,
     /// L3 (all-active Type 5) counterpart of `orphan_nexthops_count`.
     pub l3_orphan_nexthops_count: u32,

@@ -767,6 +767,7 @@ async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner() {
     let stop = tokio_util::sync::CancellationToken::new();
     let cfg = ReconcileActorConfig {
         coalesce_window: Duration::ZERO,
+        periodic_dump: Duration::from_secs(4),
         ..ReconcileActorConfig::for_tests()
     };
     let actor = tokio::spawn(ReconcileActor::new(cfg, dp, rx, reports, stop.clone()).run());
@@ -882,12 +883,72 @@ async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner() {
         "control FDB legs not cleaned up: {rows}"
     );
     assert_nhg_survives("after withdraw", victim, &victim_ips, victim_group);
+    assert_eq!(
+        third.fdb_nexthops.pending_delete_held_count, 3,
+        "victim group + 2 members must report held_by_reference"
+    );
 
-    // Graceful shutdown drains owned state; the foreign victim's
-    // referenced dependencies must still survive.
+    // Stay referenced over several periodic intervals: nothing may be deleted.
+    let held_window = std::time::Instant::now();
+    while held_window.elapsed() < Duration::from_secs(9) {
+        let _ = tokio::time::timeout(Duration::from_millis(200), report_rx.recv()).await;
+    }
+    assert_nhg_survives("after several intervals", victim, &victim_ips, victim_group);
+
+    // Last step: once both foreign legs disappear, the next periodic reference
+    // check collects the held group and both members.
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "del",
+            &victim_key,
+            "dev",
+            "vxlan0",
+            "vlan",
+            "10",
+            "master",
+        ],
+    );
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "del",
+            &victim_key,
+            "dev",
+            "vxlan0",
+            "src_vni",
+            "100",
+            "self",
+        ],
+    );
+    let rows = raw_fdb_rows();
+    assert!(
+        rows_for(&rows, &victim).is_empty(),
+        "victim legs still present: {rows}"
+    );
+    assert!(nexthop_view().groups.contains_key(&victim_group));
+
+    let reclaim_window = std::time::Instant::now();
+    loop {
+        let _ = tokio::time::timeout(Duration::from_millis(50), report_rx.recv()).await;
+        let view = nexthop_view();
+        if !view.groups.contains_key(&victim_group) {
+            assert!(
+                view.members_by_ip.is_empty() && view.groups.is_empty(),
+                "held group and members must all be collected: {view:?}"
+            );
+            break;
+        }
+        assert!(
+            reclaim_window.elapsed() < Duration::from_secs(15),
+            "held group was never collected after foreign row removal: {view:?}"
+        );
+    }
+
     stop.cancel();
     actor.await.expect("actor task");
-    assert_nhg_survives("after shutdown", victim, &victim_ips, victim_group);
 }
 
 // Use rows from the real SVD dump; inject the missing ACK at the actor's

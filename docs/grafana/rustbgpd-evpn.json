@@ -322,7 +322,7 @@
       "title": "Managed netdev state",
       "description": "Current managed EVPN netdev state counts by class and state. Device name and desired tuple are aggregated away; detailed reasons remain in ListManagedNetdevs/rbgp.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 6, "x": 0, "y": 33},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
       "targets": [
         {
@@ -337,17 +337,28 @@
       "id": 17,
       "type": "timeseries",
       "title": "FDB-NHG repair and cleanup",
-      "description": "Rates of repaired members, replaced groups, cleaned orphan nexthops, permanent dump failures, and deferred reference censuses, plus current pending-delete counts by layer and reason. No generic installed-NHG total is exported.",
+      "description": "Rates of repaired members, replaced groups, cleaned orphan nexthops, permanent dump failures, and failed or timed-out nexthop reference checks. No generic installed-NHG total is exported.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 6, "x": 6, "y": 33},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "targets": [
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_members_repaired_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} members repaired/s", "refId": "A"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_groups_replaced_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} groups replaced/s", "refId": "B"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_orphans_cleaned_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} orphans cleaned/s", "refId": "C"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} drift disabled/s", "refId": "D"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} census deferred/s", "refId": "E"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~\"$instance\"})", "legendFormat": "{{instance}} {{layer}} {{reason}} pending deletes", "refId": "F"}
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} reference checks deferred/s", "refId": "E"}
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "FDB-NHG pending deletes",
+      "description": "Current retired rustbgpd-tagged FDB nexthop IDs waiting for cleanup, split by layer (l2 or l3) and reason (held_by_reference, delete_failed, pending).",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~\"$instance\"})", "legendFormat": "{{instance}} {{layer}} {{reason}} pending deletes", "refId": "A"}
       ]
     },
     {
@@ -356,7 +367,7 @@
       "title": "Startup adoption and deferred reap",
       "description": "Startup adoption and post-deferral reap rates for single-dst FDB rows, IP-VRF routes, L3 neighbors, and L3VXLAN FDB rows.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 7, "x": 12, "y": 33},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 41},
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "targets": [
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_single_dst_adopted_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} FDB adopted/s", "refId": "A"},
@@ -375,7 +386,7 @@
       "title": "Single-active failover state",
       "description": "Current backup-retargeted groups plus backup-swap and ordered-teardown event rates.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 5, "x": 19, "y": 33},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 41},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "targets": [
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (evpn_single_active_backup_active{instance=~\"$instance\"})", "legendFormat": "{{instance}} backup active", "refId": "A"},
@@ -388,7 +399,7 @@
       "type": "row",
       "title": "Ownership conflicts and fail-stops",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 41},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 49},
       "panels": []
     },
     {
@@ -397,7 +408,7 @@
       "title": "Foreign ownership conflicts",
       "description": "Rates of fail-closed replace blocks, spared deletes, relinquished keys, and foreign objects in the reserved NHID range.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 16, "x": 0, "y": 42},
+      "gridPos": {"h": 8, "w": 16, "x": 0, "y": 50},
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "targets": [
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_foreign_replaces_blocked_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} replace blocked/s", "refId": "A"},
@@ -412,7 +423,7 @@
       "title": "Runtime decomposed fail-stops",
       "description": "Mid-sequence decomposed runtime applies that pinned the coordinator in Failed during the last 15 minutes. This is the only source-backed EVPN fail-stop metric.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 42},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 50},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0}, "overrides": []},
       "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
       "targets": [
@@ -429,7 +440,7 @@
       "type": "row",
       "title": "Core isolation",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 50},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 58},
       "panels": []
     },
     {
@@ -438,7 +449,7 @@
       "title": "Core-isolation segment states",
       "description": "Bound Ethernet Segments by ADR-0140 core-isolation state, aggregated over interface. isolated, backstop_released, suppressed_no_peer and overridden warn; action_failed, ownership_ambiguous and uplink_overlap fail (rbgp doctor evpn.es.<interface>.core_isolation names the interface).",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 51},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 59},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
       "targets": [
         {
@@ -455,7 +466,7 @@
       "title": "Core-isolation signals",
       "description": "ADR-0140 core-isolation signals, 1 while held: sessions (no Established or GR/LLGR-stale L2VPN/EVPN session) and uplinks (every configured uplink without carrier). The PE is core-isolated while either is 1.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 51},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 59},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "max": 1, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
       "targets": [
         {
