@@ -780,6 +780,53 @@ fn refused_reconcile_retries_count_once_until_the_dirty_episode_ends() {
     );
 }
 
+// A clean private member rejoins with a full writer and no room for the
+// admitted proof. Only the regroup baseline records the size of OLD.
+#[test]
+fn a_large_regroup_baseline_counts_one_resync_after_the_live_table_shrinks() {
+    let rows = u16::try_from(REGISTRATION_PAGE_SIZE + 1).unwrap();
+    let mut lagged = Lagged::new(rows, 2, 0);
+    let peer = lagged.peer;
+    let slow = |slow| RibUpdate::PeerSlowState {
+        peer,
+        session_id: 7,
+        slow,
+    };
+    lagged.manager.initial_member_replays.min_routes = Some(usize::MAX);
+    lagged.settle(|_, _| {});
+    lagged.manager.handle_update(slow(true));
+    lagged.settle(|_, _| {});
+    assert!(lagged.manager.grouped_member_of(peer).is_none());
+    let writer = lagged.manager.outbound_peers[&peer].clone();
+    let blocked = writer.try_reserve_many(writer.max_capacity()).unwrap();
+    lagged
+        .manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    lagged.manager.handle_update(slow(false));
+    lagged.set(rows - 1, SOURCE, None);
+    lagged.manager.initial_member_replays.min_routes = Some(1);
+    let threshold = lagged.manager.initial_member_replay_min_routes();
+    assert!(lagged.manager.loc_rib.len() < threshold);
+    assert_eq!(
+        lagged.manager.pending_regroup_baseline[&peer].unicast.len(),
+        threshold
+    );
+    assert!(lagged.manager.pending_group_admitted.get(&peer).is_none());
+    lagged.before = whole_table_units(&lagged.manager);
+    lagged.tick();
+    assert_eq!(lagged.units()[0], 0);
+    crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
+    drop(blocked);
+    lagged.settle(|_, _| {});
+    lagged.assert_exact();
+    assert_eq!(lagged.units()[0], 1);
+    crate::manager::tests::assert_paced_fallbacks(
+        &lagged.manager.metrics,
+        &[("grouped_resync", "group_changed", 1.0)],
+    );
+}
+
 // The retained withdrawals cross the threshold despite a small live table.
 #[test]
 fn a_large_retained_proof_counts_ineligible_resync() {

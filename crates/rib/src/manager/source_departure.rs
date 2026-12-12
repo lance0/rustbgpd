@@ -609,9 +609,8 @@ impl RibManager {
         mut tables: PrivateTables,
         had_input: bool,
     ) {
-        // A live job frees rows only after delivery. A table without entries
-        // owns only storage, so it adds a page only if that storage outlasts
-        // this poll's allowance.
+        // A live job frees rows only after delivery. Otherwise small tables
+        // share this poll's retirement allowance, including on GR entry.
         let inline_entries = if self.source_departure.is_some() {
             0
         } else {

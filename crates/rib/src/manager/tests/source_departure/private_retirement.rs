@@ -1,7 +1,7 @@
 //! Interactions between private table retirement and RIB commands.
 
 use super::private_retirement_work::{
-    down_member, fill_private, member, member_addr, recorded_pages,
+    down_member, fill_private, member, member_addr, recorded_pages, restart_member,
 };
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
@@ -387,6 +387,15 @@ fn timed_actor(manager: RibManager) -> impl Future<Output = RibManager> {
 
 #[tokio::test(start_paused = true)]
 async fn private_departure_shares_inline_credit_across_small_sessions_in_one_poll() {
+    check_shared_credit(|index| down_member(index, 1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gr_entries_share_inline_credit_across_small_sessions_in_one_poll() {
+    check_shared_credit(restart_member).await;
+}
+
+async fn check_shared_credit(end_session: impl Fn(u16) -> RibUpdate) {
     let (tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.parked.strict_fifo = true;
@@ -400,7 +409,7 @@ async fn private_departure_shares_inline_credit_across_small_sessions_in_one_pol
         refs.push(fill_private(&mut manager, member(index), rows));
     }
     for index in 0..8 {
-        tx.try_send(down_member(index, 1)).unwrap();
+        tx.try_send(end_session(index)).unwrap();
     }
     drop(tx);
 
@@ -441,6 +450,45 @@ async fn private_departure_shares_inline_credit_across_small_sessions_in_one_pol
         assert!(end.current_session_id(member(index)).is_none());
         assert!(!end.adj_ribs_out.contains_key(&member(index)));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gr_entry_reports_no_departed_source() {
+    use tracing::instrument::WithSubscriber;
+
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let _writer = join(&mut manager, 0, Shape::Private);
+    manager.handle_update(
+        crate::manager::tests::lifecycle::test_session_routes_received(
+            member(0),
+            1,
+            vec![make_route(probe_prefix(), member_addr(0))],
+        ),
+    );
+    drain_route_chunks(&mut manager);
+    let old = fill_private(&mut manager, member(0), 2_048);
+    tx.try_send(restart_member(0)).unwrap();
+    drop(tx);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let end = async {
+        tracing::callsite::rebuild_interest_cache();
+        Box::pin(timed_actor(manager)).await
+    }
+    .with_subscriber(crate::manager::tests::CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&events),
+    })
+    .await;
+    assert_eq!(old.strong_count(), 0);
+    assert!(end.gr_peers[&member(0)].contains(&V4));
+    assert!(
+        !events.lock().unwrap().iter().any(|event| {
+            event.0.get("message").map(String::as_str)
+                == Some("physical source departure setup poll")
+        }),
+        "a retained source was reported as departed"
+    );
 }
 
 #[tokio::test(start_paused = true)]

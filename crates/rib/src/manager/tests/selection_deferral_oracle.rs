@@ -818,6 +818,7 @@ impl Harness {
                 session_id: self.session,
             });
         }
+        drain_source_departure(&mut self.manager);
         // The transport discards the dying session's queued updates.
         self.occupied.clear();
         while self.rx.try_recv().is_ok() {}
@@ -1242,6 +1243,7 @@ impl Harness {
             peer_llgr_families: vec![],
             llgr_stale_time: 0,
         });
+        drain_source_departure(&mut self.manager);
         self.source_session += 1000;
         self.source = connect_source(&mut self.manager, self.source_session, true);
         self.source_gr = Some(SourceGr {
@@ -1276,6 +1278,7 @@ impl Harness {
             peer_llgr_families: vec![],
             llgr_stale_time: 0,
         });
+        drain_source_departure(&mut self.manager);
         self.absent = Some(Absent {
             rx,
             deadline: self.manager.gr_stale_deadlines[&peer_v4(ABSENT)],
