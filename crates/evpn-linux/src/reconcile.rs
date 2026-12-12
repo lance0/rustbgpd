@@ -3002,14 +3002,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
             // L3 FDB-NHG GC runs after this pass's first drain, so
             // retry anything it just queued now, as the L2 GC gets.
-            // Avoid a second namespace-wide census in the same turn when
-            // the L2 drain already ran (or failed) and L3 queued no fresh IDs.
-            let l3_queued_fresh = self
-                .state
-                .pending_deletes
-                .values()
-                .any(|state| *state == PendingDeleteState::Fresh);
-            if !l2_drain.census_failed && (!l2_drain.census_ran || l3_queued_fresh) {
+            if !l2_drain.census_failed {
                 let _ = self.drain_pending_deletes().await;
             }
         } else {
