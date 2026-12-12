@@ -1,3 +1,4 @@
+use super::lifecycle::test_routes_received;
 use super::*;
 use crate::PeerId;
 use rustbgpd_policy::{NamedPolicy, Policy, PolicyAction};
@@ -298,4 +299,104 @@ async fn export_roster_entries_always_hold_the_evaluated_instance() {
         [(Some(peer()), global)],
         "an unaffected peer reads the counted global fallback"
     );
+}
+
+/// How the peer is missing from the RIB when a rollback reaches it.
+#[derive(Clone, Copy, Debug)]
+enum Absent {
+    /// Its registration waits behind queued work.
+    Deferred,
+    /// Its registered session is about to lose a connection collision, so
+    /// the surviving session's record is what gets installed next.
+    Survivor,
+}
+
+/// A rollback puts `old` back for a peer whose session already recorded
+/// `new`, and the session's own report of `old` is still on its way. What
+/// the RIB installs next must be `old`, whichever message names it first.
+async fn a_rollback_reaches_the_next_registration(absent: Absent) {
+    use crate::update::PeerExportPolicyRestoreReceipt as Receipt;
+    let (tx, rx) = mpsc::channel(16);
+    let old = chain(PolicyAction::Deny);
+    let new = chain(PolicyAction::Permit);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        Some(old.clone()),
+        None,
+        BgpMetrics::new(),
+    );
+    manager.initial_dump_defer_min_routes = 0;
+    let source = PeerId::from_addr(Ipv4Addr::new(10, 0, 0, 9).into());
+    register_test_peer(&mut manager, source, 0);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 9, 0), 24);
+    manager.handle_update(test_routes_received(
+        source,
+        vec![make_route(prefix, Ipv4Addr::new(10, 0, 0, 9))],
+    ));
+    drain_route_chunks(&mut manager);
+
+    if matches!(absent, Absent::Deferred) {
+        tx.try_send(test_routes_received(source, vec![])).unwrap();
+    }
+    register(&mut manager, 7);
+    if matches!(absent, Absent::Survivor) {
+        register(&mut manager, 8);
+    }
+    assert_eq!(
+        manager.pending_initial_registrations.len(),
+        usize::from(matches!(absent, Absent::Deferred))
+    );
+    record(&mut manager, 7, Some(new));
+
+    let (reply, response) = tokio::sync::oneshot::channel();
+    manager.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+        replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
+            peer: peer(),
+            export_policy: Some(old.clone()),
+        }],
+        reply,
+    });
+    // Either receipt tells the manager that the rollback is complete.
+    let receipts = response.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            (absent, receipts.as_slice()),
+            (Absent::Deferred, [Receipt::NotFound { .. }])
+                | (Absent::Survivor, [Receipt::Restored { .. }])
+        ),
+        "{absent:?}: {receipts:?}"
+    );
+
+    match absent {
+        Absent::Deferred => {
+            while manager.drain_ready_updates().await {}
+            manager.advance_pending_initial_registration();
+        }
+        Absent::Survivor => manager.handle_update(RibUpdate::PeerDown {
+            peer: peer(),
+            session_id: 8,
+        }),
+    }
+    assert!(manager.outbound_peers.contains_key(&peer()));
+    let installed = manager.export_chains[&peer()].clone();
+    // The late report changes only the record.
+    record(&mut manager, 7, Some(old.clone()));
+    assert_eq!(manager.export_chains[&peer()], installed);
+    assert_eq!(
+        installed,
+        Some(old),
+        "{absent:?}: the next registration installs the policy rolled back to"
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_reaches_a_deferred_registration() {
+    a_rollback_reaches_the_next_registration(Absent::Deferred).await;
+}
+
+#[tokio::test]
+async fn a_rollback_reaches_a_collision_survivor() {
+    a_rollback_reaches_the_next_registration(Absent::Survivor).await;
 }

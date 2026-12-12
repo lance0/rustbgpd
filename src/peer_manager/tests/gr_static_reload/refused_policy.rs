@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod full_mailbox;
+
 use std::collections::VecDeque;
 
 use rustbgpd_api::peer_types::{
@@ -50,7 +52,11 @@ fn announce(first: [u8; 4], count: u8) -> Message {
 }
 
 fn holds(mgr: &PeerManager, cause: &str) -> f64 {
-    mgr.metrics
+    holds_in(&mgr.metrics, cause)
+}
+
+fn holds_in(metrics: &BgpMetrics, cause: &str) -> f64 {
+    metrics
         .registry()
         .gather()
         .iter()
@@ -136,6 +142,14 @@ fn class_of<T: std::fmt::Debug>(result: &Result<T, PolicySnapshotApplyError>) ->
     }
 }
 
+fn hot_class(outcome: &OwnedHotUpdatePeerOutcome) -> Class {
+    match outcome {
+        OwnedHotUpdatePeerOutcome::Success => Class::Applied,
+        OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
+        OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
+    }
+}
+
 fn policy(
     address: IpAddr,
     import: Option<PolicyChain>,
@@ -216,12 +230,7 @@ async fn edit(mgr: &mut PeerManager, edit: Edit) -> (Class, String) {
                 Box::pin(mgr.dispatch_command(PeerManagerCommand::HotUpdatePeer { config, reply }))
                     .await;
             let outcome = result.await.unwrap();
-            let class = match &outcome {
-                OwnedHotUpdatePeerOutcome::Success => Class::Applied,
-                OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
-                OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
-            };
-            (class, format!("{outcome:?}"))
+            (hot_class(&outcome), format!("{outcome:?}"))
         }
     }
 }
@@ -638,12 +647,7 @@ async fn a_limit_refused_after_the_policy_step_still_fences() {
         config.export_policy = policy_changes.then(deny_policy_chain);
         config.max_prefixes = Some(5_000);
         let outcome = mgr.hot_update_peer_owned(config).await;
-        let got = match &outcome {
-            OwnedHotUpdatePeerOutcome::Success => Class::Applied,
-            OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
-            OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
-        };
-        assert_eq!(got, class, "{outcome:?}");
+        assert_eq!(hot_class(&outcome), class, "{outcome:?}");
         rib_task.abort();
     }
 }
