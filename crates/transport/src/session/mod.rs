@@ -785,9 +785,11 @@ pub(crate) struct PeerSession {
     flap_count: u64,
     established_at: Option<tokio::time::Instant>,
     last_error: String,
-    /// Whether `last_error` records a NOTIFICATION for the current connection.
-    /// A later write or read error from that same connection is secondary.
-    last_error_is_notification: bool,
+    /// Whether a NOTIFICATION ended the current connection. A later write or
+    /// read error from that same connection is secondary, including when the
+    /// NOTIFICATION was a local maintenance Cease that intentionally leaves
+    /// `last_error` alone.
+    notification_ended_connection: bool,
     /// Unix epoch milliseconds when `last_error` was last set (0 if never).
     last_error_unix_ms: i64,
     /// Bounded cause of the teardown in progress, captured where it happens
@@ -2886,7 +2888,7 @@ impl PeerSession {
             flap_count: 0,
             established_at: None,
             last_error: String::new(),
-            last_error_is_notification: false,
+            notification_ended_connection: false,
             last_error_unix_ms: 0,
             teardown_cause: None,
             pending_outbound_teardown_cause: None,
@@ -3391,7 +3393,7 @@ impl PeerSession {
                 );
             }
             if !self.writer_superseded
-                && !self.last_error_is_notification
+                && !self.notification_ended_connection
                 && let Ok(Err(writer::WriterExit::Io(error))) = &join_result
             {
                 let cause = crate::handle::SessionFailureCause::WriterIo(error.kind());
@@ -4005,7 +4007,7 @@ impl PeerSession {
         self.established.rollback().replace(None);
         self.rollback_read = None;
         self.reset_connect_failure_episode();
-        self.last_error_is_notification = false;
+        self.notification_ended_connection = false;
         info!(peer = %self.peer_label, "TCP connected");
         // Split the stream and spawn the writer task. Read half stays here for
         // the read_tcp arm; the write half lives inside the writer task,
@@ -4074,7 +4076,7 @@ impl PeerSession {
         self.writer_close_started = Some(handle.close_started);
         self.writer_join = Some(handle.join);
         self.writer_superseded = false;
-        self.last_error_is_notification = false;
+        self.notification_ended_connection = false;
     }
 }
 

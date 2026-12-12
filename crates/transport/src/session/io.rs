@@ -558,6 +558,9 @@ impl PeerSession {
         // old writer exits late (and is discarded) or its join is replaced unseen.
         self.pending_outbound_teardown_cause = None;
         self.writer_superseded = true;
+        // The previous connection's NOTIFICATION reason cannot describe this
+        // new attempt either; a real failure of the dial must become visible.
+        self.notification_ended_connection = false;
         // A scoped link-local peer dials its interface's *current* index, so
         // an interface deleted and recreated under the same name is followed.
         // No interface by that name now means "cannot dial yet": the attempt
