@@ -1980,6 +1980,57 @@ async fn restore_reaches_the_peers_after_one_that_never_answers() {
     }
 }
 
+/// A strict restore also checks for work its walk left behind. The refresh a
+/// restored peer still owes is reported as the refresh that failed.
+#[tokio::test(start_paused = true)]
+async fn strict_restore_names_the_refresh_that_was_never_answered() {
+    for step in [Inline, AfterBatch, AfterCohort] {
+        let mut walk =
+            ImportProbeWalk::new(step, &[RefreshAnswer::Silent, RefreshAnswer::Accepted]);
+        // The session answers every state query as Established.
+        walk.probes[0].miss.store(false, Ordering::Relaxed);
+        if step != Inline {
+            walk.miss_after_the_rib_step(&[]);
+        }
+        let failure = walk
+            .mgr
+            .restore_resolved_policy_snapshot(
+                walk.targets.clone(),
+                true,
+                OperatorReadAdmission::Served,
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            (failure.kind, failure.code),
+            (
+                PolicySnapshotFailureKind::CompensationAmbiguous,
+                RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
+            ),
+            "{step:?}: {}",
+            failure.message
+        );
+        assert_eq!(
+            failure
+                .message
+                .matches("route refresh to 192.0.2.1:")
+                .count(),
+            1,
+            "{step:?}: {}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("192.0.2.2"),
+            "{step:?}: {}",
+            failure.message
+        );
+        assert_eq!(walk.import(0), (true, true), "{step:?}");
+        assert_eq!(walk.import(1), (true, false), "{step:?}");
+        assert_eq!(walk.requests(1), 1, "{step:?}");
+    }
+}
+
 /// A session task that ends with the request queued is an ended session, even
 /// when an earlier peer left nothing of the allowance to ask it again.
 #[tokio::test(start_paused = true)]

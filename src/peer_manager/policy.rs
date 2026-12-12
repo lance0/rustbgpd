@@ -2505,7 +2505,11 @@ impl PeerManager {
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        // A restored peer still owes the refresh its session never accepted.
+        // The caller fails the walk with that cause
+        // (`PolicySnapshotContext::fail_unrefreshed_restores`).
         let convergence_debt = require_clean_convergence
+            && context.unrefreshed_restores.is_empty()
             && captured.iter().any(|captured| {
                 let peer_key =
                     PeerKey::new(captured.policy.address, captured.policy.interface.clone());
@@ -7188,12 +7192,12 @@ impl PeerManager {
         if let ConfigEvent::SetPolicy { name, .. } = &event
             && let Some(entry) = self.current_config.policy.rpol.policies.get(name)
         {
-            return OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::internal(
-                format!(
+            return OwnedCatalogMutationOutcome::RejectedNoEffect(
+                CatalogMutationError::FailedPrecondition(format!(
                     "policy {name:?} is defined by rpol file {:?}; rpol and TOML policies share one namespace",
                     entry.path
-                ),
-            ));
+                )),
+            );
         }
 
         let mut next_config = self.current_config.clone();
