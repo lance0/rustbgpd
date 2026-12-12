@@ -553,7 +553,7 @@ async fn l2_foreign_pvid_stale_operations_are_rechecked_before_apply() {
         .expect_err("NHG install must check the same scope before mutation");
     assert_eq!(error.class(), FailureClass::Conflict);
     let error = dp
-        .remove_fdb_nhg_row(vni, l2_mac(), None)
+        .remove_fdb_nhg_row(vni, l2_mac(), None, Some(0x4000_0001))
         .await
         .expect_err("NHG removal must check the same scope before mutation");
     assert_eq!(error.class(), FailureClass::Conflict);

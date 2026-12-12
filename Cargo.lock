@@ -3414,6 +3414,7 @@ dependencies = [
 name = "rustbgpd-evpn-linux"
 version = "0.87.0"
 dependencies = [
+ "bytes",
  "futures",
  "libc",
  "netlink-packet-core",
