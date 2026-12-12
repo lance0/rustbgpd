@@ -8,8 +8,7 @@ mod clocks;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -115,32 +114,71 @@ fn source_up(ip: Ipv4Addr, asn: u32, outbound_tx: mpsc::Sender<OutboundRouteUpda
     }
 }
 
+/// The cell's own deadline, from the driver's environment. The winner query
+/// must not give up before the outer cell timeout can; it uses the same
+/// budget so a slow actor turn is waited out rather than reported as a
+/// dropped reply.
+fn cell_timeout() -> Duration {
+    std::env::var("RRTRANSPORT_GROUPED_OLD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(Duration::from_secs(3600), Duration::from_secs)
+}
+
 /// A general query placed *on the primary FIFO*. A preceding RoutesReceived
 /// must finish its chunks and flush its window before this message dispatches.
 async fn barrier(tx: &mpsc::Sender<RibUpdate>) -> Result<usize> {
     let (reply, response) = oneshot::channel();
-    tx.send(RibUpdate::QueryLocRibCount { reply }).await?;
-    Ok(response.await?)
+    tx.send(RibUpdate::QueryLocRibCount { reply })
+        .await
+        .context("barrier query send")?;
+    response.await.context("barrier reply dropped")
 }
 
 async fn dirty(tx: &mpsc::Sender<RibUpdate>) -> Result<usize> {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::QueryOutboundConvergence { reply })
-        .await?;
-    Ok(response.await?.pending_peers)
+        .await
+        .context("dirty query send")?;
+    Ok(response.await.context("dirty reply dropped")?.pending_peers)
 }
 
 async fn verify_winner(tx: &mpsc::Sender<RibUpdate>, ip: Ipv4Addr, source: Ipv4Addr) -> Result<()> {
+    verify_winner_with_timeout(tx, ip, source, cell_timeout()).await
+}
+
+async fn verify_winner_with_timeout(
+    tx: &mpsc::Sender<RibUpdate>,
+    ip: Ipv4Addr,
+    source: Ipv4Addr,
+    timeout: Duration,
+) -> Result<()> {
     let (reply, response) = oneshot::channel();
+    let started = Instant::now();
     tx.send(RibUpdate::QueryBestRoutesExact {
         prefixes: vec![host(ip)],
-        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+        deadline: tokio::time::Instant::now() + timeout,
         reply,
     })
-    .await?;
-    let result = response
-        .await?
-        .map_err(|e| anyhow::anyhow!("winner query: {e:?}"))?;
+    .await
+    .context("winner query send")?;
+    let result = match tokio::time::timeout(timeout, response).await {
+        Err(_) => anyhow::bail!(
+            "winner query {ip}: no reply within {:.1}s (elapsed {:.1}s)",
+            timeout.as_secs_f64(),
+            started.elapsed().as_secs_f64()
+        ),
+        Ok(Err(error)) => anyhow::bail!(
+            "winner query {ip}: reply dropped after {:.1}s: {error}",
+            started.elapsed().as_secs_f64()
+        ),
+        Ok(Ok(Err(status))) => anyhow::bail!(
+            "winner query {ip}: {status:?} after {:.1}s",
+            started.elapsed().as_secs_f64()
+        ),
+        Ok(Ok(Ok(result))) => result,
+    };
     ensure!(
         matches!(result.routes.as_slice(), [Some(route)] if route.peer==PeerId::from_ipv4(source) && route.prefix==host(ip)),
         "wrong Loc-RIB winner for {ip}"
@@ -186,20 +224,70 @@ fn check(clients: &[Client], phase: Phase) -> Result<()> {
 
 /// Longest wait, beyond its 100 ms period, between two wakes of a ticker on
 /// the runtime that carries the sessions and their peers.
-fn stall_watch() -> Arc<AtomicU64> {
-    let longest = Arc::new(AtomicU64::new(0));
-    let seen = Arc::clone(&longest);
+struct StallState {
+    longest: Duration,
+    last: Instant,
+}
+
+struct StallWatch {
+    state: Mutex<StallState>,
+}
+
+impl StallWatch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StallState {
+                longest: Duration::ZERO,
+                last: Instant::now(),
+            }),
+        })
+    }
+
+    /// The recorded maximum, read from the same lock as the last wake: read
+    /// separately, a ticker update between them could pair an old maximum
+    /// with a new wake and hide a stall.
+    fn max_stall_ns(&self) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(state.longest.as_nanos()).unwrap()
+    }
+}
+
+fn stall_watch() -> Arc<StallWatch> {
+    let watch = StallWatch::new();
+    let seen = Arc::clone(&watch);
     tokio::spawn(async move {
-        let mut last = Instant::now();
         loop {
             tokio::time::sleep(STALL_TICK).await;
             let now = Instant::now();
-            let late = (now - last).saturating_sub(STALL_TICK);
-            seen.fetch_max(u64::try_from(late.as_nanos()).unwrap(), Ordering::Relaxed);
-            last = now;
+            let mut state = watch
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let late = now
+                .saturating_duration_since(state.last)
+                .saturating_sub(STALL_TICK);
+            state.longest = state.longest.max(late);
+            state.last = now;
         }
     });
-    longest
+    seen
+}
+
+/// The stall the error path may classify against. The ticker may not have
+/// run since the runtime stalled — the error can be handled first — so the
+/// wait since its last recorded wake counts too, not only the maximum it has
+/// stored. Without this, a stall that strands a keepalive is read as a wire
+/// failure.
+fn stalled(watch: &StallWatch) -> Duration {
+    let state = watch
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let since_wake = Instant::now().saturating_duration_since(state.last);
+    state.longest.max(since_wake.saturating_sub(STALL_TICK))
 }
 
 #[derive(Debug)]
@@ -211,6 +299,29 @@ impl std::fmt::Display for WireFailure {
     }
 }
 
+/// Only a receiver correctness failure is a verdict on the daemon (FAIL);
+/// anything else leaves the run unmeasured (INVALID), with its reason kept. A
+/// session reset, which also closes that session's writer, is the daemon's
+/// unless the runtime that carries the sessions went unscheduled for a
+/// keepalive interval: then this harness could not keep its side of the hold
+/// timer.
+fn cell_verdict(error: &anyhow::Error, stalled: Duration) -> (&'static str, Option<String>) {
+    let keepalive = Duration::from_secs(u64::from(HOLD_TIME_SECS / 3));
+    if stalled >= keepalive {
+        (
+            "harness_invalid",
+            Some(format!(
+                "session runtime stalled {:.1} s against a {HOLD_TIME_SECS} s hold time: {error:#}",
+                stalled.as_secs_f64()
+            )),
+        )
+    } else if error.is::<WireFailure>() {
+        ("wire_failure", None)
+    } else {
+        ("harness_invalid", Some(format!("{error:#}")))
+    }
+}
+
 pub async fn run(output: &Path, peers: usize, rows: usize) -> Result<()> {
     std::fs::create_dir_all(output)?;
     let path = output.join("grouped-old.json");
@@ -218,30 +329,7 @@ pub async fn run(output: &Path, peers: usize, rows: usize) -> Result<()> {
     let receipt = match cell(peers, rows, &stall).await {
         Ok(receipt) => receipt,
         Err(error) => {
-            // Only a receiver correctness failure is a verdict on the daemon
-            // (FAIL); anything else leaves the run unmeasured (INVALID), with
-            // its reason kept. A session reset, which also closes that
-            // session's writer, is the daemon's unless the
-            // runtime that carries the sessions went unscheduled for a
-            // keepalive interval: then this harness could not keep its side
-            // of the hold timer.
-            let stalled = Duration::from_nanos(stall.load(Ordering::Relaxed));
-            let keepalive = Duration::from_secs(u64::from(HOLD_TIME_SECS / 3));
-            let reason = if stalled >= keepalive {
-                Some(format!(
-                    "session runtime stalled {:.1} s against a {HOLD_TIME_SECS} s hold time: {error:#}",
-                    stalled.as_secs_f64()
-                ))
-            } else if error.is::<WireFailure>() {
-                None
-            } else {
-                Some(format!("{error:#}"))
-            };
-            let key = if reason.is_some() {
-                "harness_invalid"
-            } else {
-                "wire_failure"
-            };
+            let (key, reason) = cell_verdict(&error, stalled(&stall));
             let evidence = json!({"cell":"grouped-old-capture","peers":peers,"rows":rows,
                 key: reason.unwrap_or_else(|| format!("{error:#}"))});
             std::fs::write(path, serde_json::to_vec_pretty(&evidence)?)?;
@@ -256,7 +344,7 @@ pub async fn run(output: &Path, peers: usize, rows: usize) -> Result<()> {
     clippy::too_many_lines,
     reason = "one ordered scenario: seed, fill, refusal, dirty period, recovery"
 )]
-async fn cell(peers: usize, rows: usize, stall: &AtomicU64) -> Result<Value> {
+async fn cell(peers: usize, rows: usize, stall: &StallWatch) -> Result<Value> {
     ensure!(
         (1..=65_535).contains(&peers) && (2..=0x0100_0000).contains(&rows),
         "unsupported grouped capture shape"
@@ -324,9 +412,15 @@ async fn cell(peers: usize, rows: usize, stall: &AtomicU64) -> Result<Value> {
         let seed = (begin..rows.min(begin + CHUNK))
             .map(|i| row(seed_ip(i), SOURCE, &base))
             .collect();
-        tx.send(update(SOURCE, seed, vec![])).await?;
-        barrier(&tx).await?;
-        forward(&mut clients).await?;
+        tx.send(update(SOURCE, seed, vec![]))
+            .await
+            .with_context(|| format!("seed chunk {begin} send"))?;
+        barrier(&tx)
+            .await
+            .with_context(|| format!("seed chunk {begin} barrier"))?;
+        forward(&mut clients)
+            .await
+            .with_context(|| format!("seed chunk {begin} forward"))?;
     }
     check(&clients, Phase::Seed)?;
     fleet.verify_seed().await?;
@@ -444,11 +538,85 @@ async fn cell(peers: usize, rows: usize, stall: &AtomicU64) -> Result<Value> {
         "full_receivers_before_trigger":full,"first_refused_receivers":refused,
         "reset_count":transport["resets"],"wire_exact_receivers":transport["wire_exact_receivers"],"transport":transport,
         "hold_time_secs":HOLD_TIME_SECS,
-        "session_runtime_max_stall_ns":stall.load(Ordering::Relaxed)
+        "session_runtime_max_stall_ns":stall.max_stall_ns()
     });
     receipt
         .as_object_mut()
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn recv_winner(
+        rx: &mut mpsc::Receiver<RibUpdate>,
+    ) -> Option<
+        oneshot::Sender<
+            Result<
+                rustbgpd_rib::update::ExactBestRoutes,
+                rustbgpd_rib::update::DataplaneExactQueryError,
+            >,
+        >,
+    > {
+        match rx.recv().await? {
+            RibUpdate::QueryBestRoutesExact { reply, .. } => Some(reply),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn winner_query_names_a_dropped_reply() {
+        let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+        let task = tokio::spawn(async move {
+            if let Some(reply) = recv_winner(&mut rx).await {
+                drop(reply);
+            }
+        });
+        let error = verify_winner_with_timeout(&tx, DENIED, SOURCE, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        task.await.unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("winner query"), "{message}");
+        assert!(message.contains("reply dropped"), "{message}");
+        assert!(
+            message.contains("elapsed") || message.contains("after"),
+            "{message}"
+        );
+        assert_eq!(cell_verdict(&error, Duration::ZERO).0, "harness_invalid");
+    }
+
+    #[tokio::test]
+    async fn winner_query_names_an_elapsed_deadline() {
+        let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+        let task = tokio::spawn(async move {
+            // Hold the reply past the harness deadline.
+            let held = recv_winner(&mut rx).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(held);
+        });
+        let error = verify_winner_with_timeout(&tx, DENIED, SOURCE, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        task.abort();
+        let message = format!("{error:#}");
+        assert!(message.contains("winner query"), "{message}");
+        assert!(message.contains("no reply within"), "{message}");
+        assert!(message.contains("elapsed"), "{message}");
+        assert_eq!(cell_verdict(&error, Duration::ZERO).0, "harness_invalid");
+    }
+
+    #[test]
+    fn stall_watch_sees_a_ticker_that_has_not_run_since_the_stall() {
+        let watch = StallWatch::new();
+        watch
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last = Instant::now() - Duration::from_secs(3);
+        assert!(stalled(&watch) >= Duration::from_secs(2));
+    }
 }

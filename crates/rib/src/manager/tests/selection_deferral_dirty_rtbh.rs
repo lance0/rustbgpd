@@ -900,6 +900,98 @@ pub(super) fn private_policy(strip_blackhole: Option<u32>) -> rustbgpd_policy::P
 }
 
 #[test]
+fn limited_dirty_private_handoff_without_proof_settles_after_hold() {
+    use super::outbound_prefix_limits::{
+        advertised_prefixes, apply, fill_writer, limit_config, prepare,
+    };
+    for late in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        manager.pending_group_admitted =
+            crate::manager::update_groups::admitted_recovery::AdmittedRecovery::with_test_limits(
+                0,
+                512 * 1024 * 1024,
+            );
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        manager.handle_update(super::lifecycle::test_session_routes_received(
+            peer_v4(SOURCE),
+            81,
+            vec![make_route(
+                Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+                SOURCE,
+            )],
+        ));
+        drain_route_chunks(&mut manager);
+        let peer = peer_v4(OBSERVER);
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        let preflight = |manager: &mut RibManager| {
+            prepare(manager, 1, limit_config(&[(peer, Some(2), None)], &[])).unwrap();
+        };
+        if late {
+            preflight(&mut manager);
+        }
+        let mut rx = connect(&mut manager, OBSERVER, 8, false, false);
+        let mut wire = BTreeSet::new();
+        let hosts = (1..=9)
+            .map(|n| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, n), 32))
+            .collect::<Vec<_>>();
+        super::outbound_limit_install::replay_wire(&mut rx, &mut wire);
+        inject_host(&mut manager, hosts[0]);
+        super::outbound_limit_install::replay_wire(&mut rx, &mut wire);
+        let occupied = fill_writer(&manager, peer);
+        inject_host(&mut manager, hosts[1]);
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
+            peer,
+            export_policy: Some(private_policy(None)),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        assert!(manager.grouped_member_of(peer).is_none() && manager.dirty_peers.contains(&peer));
+        super::outbound_limit_install::replay_wire(&mut rx, &mut wire);
+        assert_eq!(wire, BTreeSet::from([Prefix::V4(hosts[0])]));
+        if !late {
+            preflight(&mut manager);
+        }
+        apply(&mut manager, 1, true).unwrap();
+        for &host in &hosts[2..] {
+            inject_host(&mut manager, host);
+        }
+        drop(occupied);
+        for release in [false, true] {
+            if release {
+                manager.handle_update(RibUpdate::EndOfRib {
+                    peer: peer_v4(WAITER),
+                    session_id: 83,
+                    afi: FAMILY.0,
+                    safi: FAMILY.1,
+                });
+            }
+            for _ in 0..8 {
+                manager.distribute_resync_request();
+                manager.resync_dirty_peers_bounded();
+                super::outbound_limit_install::replay_wire(&mut rx, &mut wire);
+            }
+            assert_eq!(
+                wire.len(),
+                2,
+                "late={late} release={release}, wire={wire:?}"
+            );
+            assert!(wire.contains(&Prefix::V4(hosts[0])));
+            if release {
+                assert!(!manager.dirty_peers.contains(&peer));
+                assert_eq!(
+                    wire,
+                    advertised_prefixes(&mut manager, peer)
+                        .into_iter()
+                        .collect()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn dirty_group_to_private_keeps_actual_counts_and_refuses_incomplete_listing() {
     assert_rtbh_dirty_recovery_preserves_frozen_ordinary(true, true);
 }
