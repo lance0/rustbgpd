@@ -2730,6 +2730,48 @@ mod tests {
     }
 
     #[test]
+    fn group_key_change_clears_a_live_plain_row() {
+        // The delete for the old group spares a plain row, and the kernel
+        // rejects a group install over it, so the install clears it first.
+        for live_plain in [false, true] {
+            let desired = desired_one(
+                vni(100),
+                mac(1),
+                entry_multi_homed("10.0.0.2", &["10.0.0.3"], 8),
+            );
+            let mut snapshot = KernelSnapshot::new();
+            if live_plain {
+                let mut row = ours("10.0.0.9");
+                row.mac = mac(1);
+                snapshot.insert_fdb(vni(100), row);
+            }
+            let mut applied = OwnedSet::new();
+            applied.record_applied(vni(100), mac(1), OwnedEntry::fdb_nhg(linux_key(100, 7)));
+            let plan = compute_diff(
+                &desired,
+                &snapshot,
+                &applied,
+                &ready_probes(&[vni(100)]),
+                &GroupOwnedMap::new(),
+                &EvpnInstanceTable::new(),
+            );
+            let [
+                DataplaneOp::RemoveFdbNhg { group_key: old, .. },
+                DataplaneOp::InstallFdbNhg {
+                    group_key: new,
+                    convert_from_dst,
+                    ..
+                },
+            ] = plan.ops.as_slice()
+            else {
+                panic!("unexpected plan: {:?}", plan.ops);
+            };
+            assert_eq!((*old, *new), (linux_key(100, 7), linux_key(100, 8)));
+            assert_eq!(*convert_from_dst, live_plain);
+        }
+    }
+
+    #[test]
     fn fdb_nhg_member_set_shrinks_stays_group_backed() {
         // last_applied says FdbNhg(esi=7) with members {10.0.0.2,
         // 10.0.0.3, 10.0.0.4}, groups map reflects same; desired

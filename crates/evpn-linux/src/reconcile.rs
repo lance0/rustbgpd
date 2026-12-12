@@ -414,7 +414,13 @@ fn fdb_attempt_outcome(
             ..
         } => match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
             // A dump can miss a live row. Own the key until a write or
-            // delete with a confirmed reply proves its state.
+            // delete with a confirmed reply proves its state. A plain claim
+            // stays plain: its delete goes by MAC and removes either shape.
+            None if prior(*vni, *mac, *vlan).is_some()
+                || state.adopted_fdb.contains_key(&(*vni, *vlan, *mac)) =>
+            {
+                Retry
+            }
             None => Applied,
             Some(row) if row_names_group(row, *group_key, state) => Applied,
             // The plain row a conversion replaces still stands.

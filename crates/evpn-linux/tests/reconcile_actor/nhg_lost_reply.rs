@@ -521,3 +521,50 @@ async fn conversion_to_plain_clears_a_row_on_another_nexthop() {
     );
     h.shutdown().await;
 }
+
+/// The plain row a lost conversion left in place is still ours, even when
+/// the settling dump misses it.
+#[tokio::test(start_paused = true)]
+async fn skipped_plain_row_after_a_lost_conversion_is_still_deleted() {
+    let mut h = spawn();
+    let mut plain = RemoteMacTable::builder();
+    plain
+        .insert(vni(100), mac(1), entry(VTEPS[0], None))
+        .unwrap();
+    publish(&mut h, 1, plain.build()).await;
+    h.handle.inject_lost_reply(remove(1), false);
+    let report = publish(&mut h, 2, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    publish_with_skipped_row(&mut h, 3, grouped(&[]), 1).await;
+    publish(&mut h, 4, grouped(&[])).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "one incomplete dump ended the claim on our plain row"
+    );
+    h.shutdown().await;
+}
+
+/// The same for a plain row that an earlier run left behind.
+#[tokio::test(start_paused = true)]
+async fn skipped_adopted_row_after_a_lost_conversion_is_still_reaped() {
+    let grace = Duration::from_secs(30);
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        fdb_adoption_reap_deferral: grace,
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle
+        .pre_load_fdb(vni(100), extern_learn_row(mac(1), VTEPS[0]));
+    h.handle.inject_lost_reply(remove(1), false);
+    let report = publish(&mut h, 1, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    publish_with_skipped_row(&mut h, 2, grouped(&[]), 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    tokio::time::advance(grace).await;
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "one incomplete dump ended the claim on the adopted row"
+    );
+    h.shutdown().await;
+}
