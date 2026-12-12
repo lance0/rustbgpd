@@ -5423,3 +5423,311 @@ async fn unspecified_or_link_local_only_next_hop_stays_invalid_outside_scoped_pa
         assert_single_malformed_disposition(&session, disposition);
     }
 }
+
+async fn connected_ipv6_stream_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    (client.unwrap(), server.unwrap().0)
+}
+
+#[tokio::test]
+async fn import_without_next_hop_self_skips_local_addr_lookup_and_keeps_original() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(negotiated));
+
+    let v4_nh = Ipv4Addr::new(192, 0, 2, 10);
+    let v4_prefixes: Vec<Ipv4NlriEntry> = (0u8..8)
+        .map(|octet| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, octet), 32),
+        })
+        .collect();
+    let v4_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(v4_nh),
+    ];
+    let v4_update = UpdateMessage::build(
+        &v4_prefixes,
+        &[],
+        &v4_attrs,
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+
+    let v6_nh: Ipv6Addr = "2001:db8::20".parse().unwrap();
+    let v6_prefixes: Vec<NlriEntry> = (0u16..4)
+        .map(|idx| NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0x100 + idx, 0, 0, 0, 0, 0),
+                48,
+            )),
+        })
+        .collect();
+    let v6_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            next_hop: IpAddr::V6(v6_nh),
+            link_local_next_hop: None,
+            announced: v6_prefixes,
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        })),
+    ];
+    let v6_update = UpdateMessage::build(&[], &[], &v6_attrs, true, false, Ipv4UnicastMode::Body);
+
+    reset_import_nexthop_local_addr_lookups();
+    session.process_update(v4_update).await;
+    session.process_update(v6_update).await;
+    assert_eq!(
+        import_nexthop_local_addr_lookups(),
+        0,
+        "routes without next-hop self must not call local_addr()"
+    );
+
+    let RibUpdate::RoutesReceived { announced: v4, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected IPv4 RoutesReceived");
+    };
+    assert_eq!(v4.len(), 8);
+    assert!(v4.iter().all(|route| route.next_hop == IpAddr::V4(v4_nh)));
+
+    let RibUpdate::RoutesReceived { announced: v6, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected IPv6 RoutesReceived");
+    };
+    assert_eq!(v6.len(), 4);
+    assert!(v6.iter().all(|route| route.next_hop == IpAddr::V6(v6_nh)));
+}
+
+#[tokio::test]
+async fn import_specific_next_hop_skips_local_addr_lookup() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let specific = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+    session.install_import_policy(Some(set_next_hop_import(
+        rustbgpd_policy::NextHopAction::Specific(specific),
+    )));
+
+    let attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 10)),
+    ];
+    let nlri = [
+        Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32),
+        },
+        Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32),
+        },
+    ];
+    let update = UpdateMessage::build(&nlri, &[], &attrs, true, false, Ipv4UnicastMode::Body);
+
+    reset_import_nexthop_local_addr_lookups();
+    session.process_update(update).await;
+    assert_eq!(
+        import_nexthop_local_addr_lookups(),
+        0,
+        "NextHopAction::Specific must not call local_addr()"
+    );
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 2);
+    assert!(announced.iter().all(|route| route.next_hop == specific));
+}
+
+#[tokio::test]
+async fn import_next_hop_self_resolves_once_per_update_for_ipv4_and_ipv6() {
+    // IPv4 prefixes over IPv4 TCP transport: local socket address, looked up once per UPDATE.
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    let expected_v4 = client.local_addr().unwrap().ip();
+    session.test_install_stream(client);
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    session.install_import_policy(Some(set_next_hop_import(
+        rustbgpd_policy::NextHopAction::Self_,
+    )));
+
+    let v4_prefixes: Vec<Ipv4NlriEntry> = (0u8..6)
+        .map(|octet| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, octet), 32),
+        })
+        .collect();
+    let v4_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 10)),
+    ];
+    let v4_update = UpdateMessage::build(
+        &v4_prefixes,
+        &[],
+        &v4_attrs,
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+
+    reset_import_nexthop_local_addr_lookups();
+    session.process_update(v4_update).await;
+    assert_eq!(
+        import_nexthop_local_addr_lookups(),
+        1,
+        "a multi-prefix next-hop-self UPDATE must call local_addr() at most once"
+    );
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected IPv4 RoutesReceived");
+    };
+    assert_eq!(announced.len(), 6);
+    assert!(announced.iter().all(|route| route.next_hop == expected_v4));
+
+    // IPv6 prefixes over IPv6 TCP transport: local IPv6 socket address, looked up once per UPDATE.
+    let (mut v6_session, mut v6_rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (v6_client, _v6_server) = connected_ipv6_stream_pair().await;
+    let expected_v6 = v6_client.local_addr().unwrap().ip();
+    assert!(expected_v6.is_ipv6());
+    v6_session.test_install_stream(v6_client);
+    let mut v6_neg = negotiated_session(65002, false);
+    v6_neg.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+    v6_session.negotiated = Some(Arc::new(v6_neg));
+    v6_session.install_import_policy(Some(set_next_hop_import(
+        rustbgpd_policy::NextHopAction::Self_,
+    )));
+
+    let v6_prefixes: Vec<NlriEntry> = (0u16..5)
+        .map(|idx| NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0x200 + idx, 0, 0, 0, 0, 0),
+                48,
+            )),
+        })
+        .collect();
+    let v6_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            next_hop: "2001:db8::2".parse().unwrap(),
+            link_local_next_hop: None,
+            announced: v6_prefixes,
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        })),
+    ];
+    let v6_update = UpdateMessage::build(&[], &[], &v6_attrs, true, false, Ipv4UnicastMode::Body);
+
+    reset_import_nexthop_local_addr_lookups();
+    v6_session.process_update(v6_update).await;
+    assert_eq!(
+        import_nexthop_local_addr_lookups(),
+        1,
+        "a multi-prefix IPv6 next-hop-self UPDATE must call local_addr() at most once"
+    );
+    let RibUpdate::RoutesReceived { announced, .. } = v6_rib_rx.try_recv().unwrap() else {
+        panic!("expected IPv6 RoutesReceived");
+    };
+    assert_eq!(announced.len(), 5);
+    assert!(announced.iter().all(|route| route.next_hop == expected_v6));
+}
+
+#[tokio::test]
+async fn import_next_hop_self_ipv6_over_ipv4_preserves_rfc2545_and_resolves_once() {
+    let received_v6_nh: IpAddr = "2001:db8::2".parse().unwrap();
+    let configured_v6_nh: Ipv6Addr = "2001:db8::99".parse().unwrap();
+    let v6_prefixes: Vec<NlriEntry> = (0u16..5)
+        .map(|idx| NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0x200 + idx, 0, 0, 0, 0, 0),
+                48,
+            )),
+        })
+        .collect();
+    let v6_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            next_hop: received_v6_nh,
+            link_local_next_hop: None,
+            announced: v6_prefixes,
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        })),
+    ];
+
+    for (local_ipv6_nexthop, expected_nh) in [
+        (Some(configured_v6_nh), IpAddr::V6(configured_v6_nh)),
+        (None, received_v6_nh),
+    ] {
+        let (mut mixed_session, mut mixed_rib_rx) = make_test_session_with_rib(65001, 65002);
+        mixed_session.config.local_ipv6_nexthop = local_ipv6_nexthop;
+        let (v4_client, _v4_server) = connected_stream_pair().await;
+        mixed_session.test_install_stream(v4_client);
+        let mut mixed_neg = negotiated_session(65002, false);
+        mixed_neg.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+        mixed_session.negotiated = Some(Arc::new(mixed_neg));
+        mixed_session.install_import_policy(Some(set_next_hop_import(
+            rustbgpd_policy::NextHopAction::Self_,
+        )));
+
+        let mixed_update =
+            UpdateMessage::build(&[], &[], &v6_attrs, true, false, Ipv4UnicastMode::Body);
+        reset_import_nexthop_local_addr_lookups();
+        mixed_session.process_update(mixed_update).await;
+        assert_eq!(
+            import_nexthop_local_addr_lookups(),
+            1,
+            "IPv6-over-IPv4 next-hop-self UPDATE must call local_addr() at most once"
+        );
+        let RibUpdate::RoutesReceived { announced, .. } = mixed_rib_rx.try_recv().unwrap() else {
+            panic!("expected IPv6 RoutesReceived");
+        };
+        assert_eq!(announced.len(), 5);
+        assert!(announced.iter().all(|route| route.next_hop == expected_nh));
+    }
+}

@@ -8,9 +8,10 @@ use super::validation_retention::{
 use super::{
     Afi, AsPath, BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, BgpRole, Event, EvpnRibRoute,
     EvpnRoute, EvpnRouteKey, FlowSpecKey, FlowSpecRoute, Instant, IpAddr, Ipv4Addr,
-    LabeledRibRoute, LabeledRibRouteKey, NextHopScope, NotificationCode, NotificationMessage,
-    PathAttribute, PeerSession, Prefix, RibUpdate, Route, RtcRibRoute, RtcRibRouteKey, Safi,
-    VpnRibRoute, VpnRibRouteKey, debug, info, is_ipv6_link_local, resolve_import_nexthop, warn,
+    LabeledRibRoute, LabeledRibRouteKey, LazyLocalAddr, NextHopScope, NotificationCode,
+    NotificationMessage, PathAttribute, PeerSession, Prefix, RibUpdate, Route, RtcRibRoute,
+    RtcRibRouteKey, Safi, VpnRibRoute, VpnRibRouteKey, debug, info, is_ipv6_link_local,
+    resolve_import_nexthop, warn,
 };
 use rustbgpd_policy::{
     NextHopAction, PolicyAction, PolicyEvaluation, RouteContext, RouteFamily, RouteModifications,
@@ -3475,6 +3476,7 @@ impl PeerSession {
         // A denied announcement replaces any prior accepted path under the
         // same wire identity; retire it after explicit withdrawals below.
         let mut denied_unicast: Vec<(Prefix, u32)> = Vec::new();
+        let mut import_local_addr = LazyLocalAddr::default();
         let mut announced: Vec<Route> = if !ipv4_body_eligible
             || otc_drop_unicast_announcements
             || ownership_drop_unicast_announcements
@@ -3591,6 +3593,7 @@ impl PeerSession {
                         body_next_hop,
                         prefix,
                         self.read_half.as_ref(),
+                        &mut import_local_addr,
                         &self.config,
                     );
                     // Without a next-hop action the stored NEXT_HOP is the
@@ -4217,6 +4220,7 @@ impl PeerSession {
                                 mp.next_hop,
                                 entry.prefix,
                                 self.read_half.as_ref(),
+                                &mut import_local_addr,
                                 &self.config,
                             );
                             let link_local_next_hop = if next_hop == mp.next_hop {
