@@ -17,10 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rustbgpd_evpn::ip_vrf::{
-    IpVrf, IpVrfId, IpVrfKernelSnapshot, IpVrfStatus, IpVrfTable, L3VxlanObservation,
-    VrfObservation,
+    IpVrf, IpVrfId, IpVrfKernelSnapshot, IpVrfRouteDump, IpVrfStatus, IpVrfTable,
+    L3VxlanObservation, VrfObservation,
 };
 use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
@@ -30,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
-    NexthopOps, SelfLegAction, SelfTarget, plan_self_leg,
+    NexthopOps, RoutePresence, SelfLegAction, SelfTarget, plan_self_leg,
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
@@ -78,7 +79,17 @@ struct State {
     /// probe call.
     probe_dump_failures: u32,
     l3_nexthop_dump_failure: bool,
-    route_observation_failure: bool,
+    /// Route reads still to fail.
+    route_observation_failures: u32,
+    /// What every route read returns.
+    ip_vrf_routes: IpVrfRouteDump,
+    route_observation_reads: usize,
+    /// Answer to every route lookup and how long it takes.
+    route_lookup_answer: (RoutePresence, Duration),
+    /// Prefixes that every lookup finds, whatever the answer above.
+    found_routes: BTreeSet<EvpnIpPrefixValue>,
+    /// Prefixes looked up, in order.
+    route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
@@ -310,7 +321,12 @@ impl InMemoryDataplane {
                 snapshot_dump_calls: 0,
                 probe_dump_failures: 0,
                 l3_nexthop_dump_failure: false,
-                route_observation_failure: false,
+                route_observation_failures: 0,
+                ip_vrf_routes: IpVrfRouteDump::default(),
+                route_observation_reads: 0,
+                route_lookup_answer: (RoutePresence::Unproven, Duration::ZERO),
+                found_routes: BTreeSet::new(),
+                route_lookups: Vec::new(),
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
@@ -529,13 +545,39 @@ impl Dataplane for InMemoryDataplane {
         _ip_vrfs: &IpVrfTable,
     ) -> impl Future<Output = Result<rustbgpd_evpn::IpVrfRouteDump, DataplaneError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
-        std::future::ready(if std::mem::take(&mut state.route_observation_failure) {
+        state.route_observation_reads += 1;
+        std::future::ready(if state.route_observation_failures > 0 {
+            state.route_observation_failures -= 1;
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected route observation failure",
             )))
         } else {
-            Ok(rustbgpd_evpn::IpVrfRouteDump::default())
+            Ok(state.ip_vrf_routes.clone())
         })
+    }
+
+    async fn lookup_ip_vrf_route(
+        &mut self,
+        _vrf_ifindex: u32,
+        _l3vxlan_ifindex: u32,
+        _table_id: u32,
+        prefix: EvpnIpPrefixValue,
+    ) -> RoutePresence {
+        let (presence, delay) = {
+            let mut state = self.state.lock().expect("poisoned");
+            state.route_lookups.push(prefix);
+            let (presence, delay) = state.route_lookup_answer;
+            if state.found_routes.contains(&prefix) {
+                (RoutePresence::Present, delay)
+            } else {
+                (presence, delay)
+            }
+        };
+        // Even a zero sleep takes a timer tick.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        presence
     }
 
     fn dump_l3_adoption_candidates(
@@ -2266,12 +2308,43 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_nexthop_dump_failure = true;
     }
 
+    /// Set what every later route read returns.
+    pub fn set_ip_vrf_routes(&self, routes: IpVrfRouteDump) {
+        self.state.lock().expect("poisoned").ip_vrf_routes = routes;
+    }
+
+    /// Set the answer to every later route lookup and how long it takes.
+    pub fn set_route_lookup_answer(&self, presence: RoutePresence, delay: Duration) {
+        self.state.lock().expect("poisoned").route_lookup_answer = (presence, delay);
+    }
+
+    /// Let every later lookup find `prefix`.
+    pub fn set_found_route(&self, prefix: EvpnIpPrefixValue) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .found_routes
+            .insert(prefix);
+    }
+
+    /// Prefixes looked up so far, in order.
+    #[must_use]
+    pub fn route_lookups(&self) -> Vec<EvpnIpPrefixValue> {
+        self.state.lock().expect("poisoned").route_lookups.clone()
+    }
+
+    /// Route reads so far, failed ones included.
+    #[must_use]
+    pub fn route_observation_reads(&self) -> usize {
+        self.state.lock().expect("poisoned").route_observation_reads
+    }
+
     /// Fail one route observation without changing the VRF readiness probe.
     pub fn inject_route_observation_failure(&self) {
         self.state
             .lock()
             .expect("poisoned")
-            .route_observation_failure = true;
+            .route_observation_failures += 1;
     }
 
     /// Fail the next complete snapshot dump, before a plan is available.

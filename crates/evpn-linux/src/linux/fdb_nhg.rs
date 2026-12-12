@@ -665,6 +665,47 @@ mod lost_reply_tests {
         (FdbRequest::from_handle(handle), wire)
     }
 
+    /// Two requests about one route share one deadline. The first answer, a
+    /// more specific route, comes late, and the second never comes.
+    #[tokio::test(start_paused = true)]
+    async fn both_requests_of_a_route_lookup_share_one_deadline() {
+        let (mut request, wire) = silent_writes();
+        let started = tokio::time::Instant::now();
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut wire = wire.lock().unwrap();
+            let mut reply = wire.writes[0].clone();
+            let NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetRoute(row)) = reply.payload
+            else {
+                panic!("unexpected request {reply:?}");
+            };
+            reply.payload = NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(row));
+            reply.header.flags = 0;
+            reply.finalize();
+            let mut bytes = vec![0; reply.buffer_len()];
+            reply.serialize(&mut bytes);
+            wire.replies.push_back(bytes);
+            wire.reader.take().unwrap().wake();
+        };
+        let prefix = rustbgpd_evpn::Ipv4Prefix::new("192.0.2.0".parse().unwrap(), 24);
+        let mut rules = [None; 2];
+        let (presence, ()) = tokio::join!(
+            crate::linux::routes::lookup_route(
+                &mut request,
+                &mut rules,
+                1,
+                2,
+                libc::RT_TABLE_MAIN.into(),
+                rustbgpd_evpn::EvpnIpPrefixValue::V4(prefix),
+            ),
+            answer
+        );
+        assert_eq!(presence, crate::dataplane::RoutePresence::Unproven);
+        assert_eq!(wire.lock().unwrap().writes.len(), 2);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(1_100), "took {elapsed:?}");
+    }
+
     fn cache() -> LinkCache {
         let mut cache = LinkCache::default();
         cache.bridges.insert(
