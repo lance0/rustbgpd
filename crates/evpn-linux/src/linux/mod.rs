@@ -358,6 +358,7 @@ async fn notify_loop(
 ) {
     let mut ip_neighbour_macs: HashMap<(u32, IpAddr), MacAddress> = HashMap::new();
     let mut ip_neighbour_mac_order: VecDeque<(u32, IpAddr)> = VecDeque::new();
+    let mut bridge_fdb_tracker = notify::BridgeFdbObservationTracker::new();
 
     while let Some((msg, _src)) = messages.next().await {
         let NetlinkPayload::InnerMessage(payload) = msg.payload else {
@@ -368,6 +369,7 @@ async fn notify_loop(
                 let cache = link_cache_snapshot(&link_cache).await;
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::New, &neigh, &cache)
+                        .and_then(|obs| bridge_fdb_tracker.filter_observation(&neigh, obs))
                 {
                     if let LocalMacObservation::IpAdded { vni, mac, ip } = obs
                         && let Some(key) = notify::ip_neighbour_cache_key(&neigh)
@@ -402,6 +404,7 @@ async fn notify_loop(
                 let cache = link_cache_snapshot(&link_cache).await;
                 let key = notify::ip_neighbour_cache_key(&neigh);
                 let obs = notify::classify_neigh(notify::NeighEventKind::Del, &neigh, &cache)
+                    .and_then(|obs| bridge_fdb_tracker.filter_observation(&neigh, obs))
                     .or_else(|| {
                         let cached_mac = key.and_then(|k| ip_neighbour_macs.get(&k).copied())?;
                         notify::classify_ip_neighbour_delete_with_cached_mac(
@@ -1303,6 +1306,112 @@ mod tests {
                 LocalMacObservation::IpRemoved { vni, mac: old, ip },
                 LocalMacObservation::IpAdded { vni, mac: new, ip },
                 LocalMacObservation::IpAdded { vni, mac: new, ip },
+            ]
+        );
+    }
+
+    /// On a VLAN-unaware bridge, Linux can hold a dynamically learned
+    /// `(mac, vlan=None)` row alongside a permanent `(mac, vlan=1)` row at
+    /// the same time. The permanent VLAN-1 notification must not withdraw
+    /// the live learned host, whereas turning the learned `vlan=None` key
+    /// itself permanent (e.g. `bridge fdb replace ... master`) must emit
+    /// `Aged`. A `self` NIC filter on the same port must neither learn nor
+    /// withdraw the bridge-master host.
+    #[tokio::test]
+    async fn notify_loop_vlan_unaware_permanent_on_other_vlan_keeps_learned_host() {
+        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::neighbour::{NeighbourFlags, NeighbourState};
+
+        let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+        let (obs_tx, mut obs_rx) = mpsc::channel(16);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let link_cache = Arc::new(Mutex::new(Arc::new(notify::tests::cache_for(100, 11, 22))));
+        let hook: ObservationDropHook =
+            Arc::new(|reason: &'static str| panic!("unexpected observation drop: {reason}"));
+
+        let host_mac = [0x02, 0xee, 0x00, 0x00, 0x00, 0x01];
+        let send_new = |neigh| {
+            let msg = NetlinkMessage::new(
+                NetlinkHeader::default(),
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(neigh)),
+            );
+            msg_tx
+                .unbounded_send((msg, netlink_sys::SocketAddr::new(0, 0)))
+                .unwrap();
+        };
+        let send_del = |neigh| {
+            let msg = NetlinkMessage::new(
+                NetlinkHeader::default(),
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelNeighbour(neigh)),
+            );
+            msg_tx
+                .unbounded_send((msg, netlink_sys::SocketAddr::new(0, 0)))
+                .unwrap();
+        };
+
+        // 1. Dynamic learn on vlan=None.
+        send_new(notify::tests::neigh_msg(
+            AddressFamily::Bridge,
+            22,
+            NeighbourFlags::empty(),
+            Some(host_mac.to_vec()),
+        ));
+
+        // 2. Permanent entry on vlan=1 (coexists on vlan_filtering=0): must NOT emit Aged.
+        let mut perm_vlan1 = notify::tests::with_vlan(
+            notify::tests::neigh_msg(
+                AddressFamily::Bridge,
+                22,
+                NeighbourFlags::empty(),
+                Some(host_mac.to_vec()),
+            ),
+            1,
+        );
+        perm_vlan1.header.state = NeighbourState::Permanent;
+        send_new(perm_vlan1.clone());
+        // Deleting that permanent vlan=1 entry also must NOT emit Aged.
+        send_del(perm_vlan1);
+
+        // 3. NTF_SELF NIC filter on the same port (New + Del): must NOT emit Aged.
+        let mut self_entry = notify::tests::neigh_msg(
+            AddressFamily::Bridge,
+            22,
+            NeighbourFlags::Own,
+            Some(host_mac.to_vec()),
+        );
+        self_entry.header.state = NeighbourState::Other(fdb::NUD_NOARP_PERMANENT);
+        send_new(self_entry.clone());
+        send_del(self_entry);
+
+        // 4. Replacing the learned vlan=None key with permanent MUST emit Aged.
+        let mut perm_no_vlan = notify::tests::neigh_msg(
+            AddressFamily::Bridge,
+            22,
+            NeighbourFlags::empty(),
+            Some(host_mac.to_vec()),
+        );
+        perm_no_vlan.header.state = NeighbourState::Permanent;
+        send_new(perm_no_vlan);
+
+        drop(msg_tx);
+        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook).await;
+
+        let mut got = Vec::new();
+        while let Some(obs) = obs_rx.recv().await {
+            got.push(obs);
+        }
+        let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new(host_mac);
+        assert_eq!(
+            got,
+            vec![
+                LocalMacObservation::Learned {
+                    vni,
+                    mac,
+                    ifindex: 22,
+                },
+                LocalMacObservation::Aged { vni, mac },
             ]
         );
     }

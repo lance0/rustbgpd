@@ -60,8 +60,12 @@ Expected signals:
    bridge link show
    ```
 
-   The originator ignores VXLAN-port observations because those are
-   remote-MAC echoes, not locally attached hosts.
+   The originator ignores VXLAN-port observations (remote-MAC echoes),
+   device-local `self` rows, and `permanent` entries (including each bridge
+   port's own MAC and entries added with `bridge fdb add <mac> dev <port>
+   master` without a keyword, which Linux marks `permanent` by default).
+   Dynamically learned hosts and static entries added with `bridge fdb add
+   <mac> dev <port> master static` are advertised.
 
 2. Confirm the EVI is active:
 

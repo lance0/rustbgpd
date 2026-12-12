@@ -275,6 +275,22 @@ backup selection. It leaves global EVPN retention and reflection unchanged.
 Before upgrading, correct explicitly incompatible advertisements: their local
 FDB, prefix, or next-hop state is removed when the updated daemon reconciles.
 
+### Local MAC origination and static host FDB entries
+
+The daemon originates EVPN Type 2 routes for dynamically learned MAC addresses
+on non-VXLAN bridge ports and for operator-added static host entries marked
+with `static`:
+
+```bash
+bridge fdb add 02:aa:bb:cc:dd:01 dev swp1 master static
+```
+
+Entries marked `permanent` — including each bridge port's own hardware MAC and
+entries added with `bridge fdb add … master` without the `static` keyword
+(which Linux defaults to `permanent`) — are ignored as local interface
+addresses rather than learned hosts. Device-local `self` entries on non-VXLAN
+bridge ports are also ignored.
+
 ### MAC+IP origination (ARP/ND suppression)
 
 To originate Type 2 routes carrying the host IP (MAC+IP), enable
