@@ -6811,6 +6811,7 @@ mod tests {
         let decoded = decode_path_attributes(&buf, true, &[]).unwrap();
         assert_eq!(decoded, vec![PathAttribute::LargeCommunities(vec![b, a])]);
     }
+
     #[test]
     fn encode_large_community_dedup_switches_to_a_set_above_sixteen() {
         let community = |id| LargeCommunity::new(65_000, id, 1);
@@ -6853,19 +6854,23 @@ mod tests {
         let one: Vec<_> = vec![c(1)];
         let sixteen: Vec<_> = (0..16).map(c).collect();
         let seventeen: Vec<_> = (0..17).map(c).collect();
+        // A duplicate inside the full linear range.
+        let mut sixteen_with_repeat = (0..15).map(c).collect::<Vec<_>>();
+        sixteen_with_repeat.push(sixteen_with_repeat[3]);
         // A duplicate whose first occurrence is inside the linear range and
         // whose repeat is past it still takes the set path.
         let mut long = sixteen.clone();
         long.extend((16..24).map(c));
         long.push(sixteen[7]);
-        let cases: [(&[LargeCommunity], u8); 5] = [
-            (&[], 0xC0),
-            (one.as_slice(), 0xC0),
-            (sixteen.as_slice(), 0xC0),
-            (seventeen.as_slice(), 0xC0),
-            (long.as_slice(), 0xC0),
+        let cases: [&[LargeCommunity]; 6] = [
+            &[],
+            one.as_slice(),
+            sixteen.as_slice(),
+            sixteen_with_repeat.as_slice(),
+            seventeen.as_slice(),
+            long.as_slice(),
         ];
-        for (communities, flags) in cases {
+        for communities in cases {
             // The expected bytes carry the first occurrence of each value.
             let mut deduped: Vec<LargeCommunity> = Vec::new();
             for community in communities {
@@ -6873,14 +6878,15 @@ mod tests {
                     deduped.push(*community);
                 }
             }
-            let attr = if flags & attr_flags::PARTIAL != 0 {
-                PathAttribute::LargeCommunitiesPartial(communities.to_vec())
-            } else {
-                PathAttribute::LargeCommunities(communities.to_vec())
-            };
             let mut encoded = Vec::new();
-            encode_path_attributes(&[attr], &mut encoded, true, false).unwrap();
-            assert_eq!(encoded, expected(flags, &deduped), "{communities:?}");
+            encode_path_attributes(
+                &[PathAttribute::LargeCommunities(communities.to_vec())],
+                &mut encoded,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(encoded, expected(0xC0, &deduped), "{communities:?}");
         }
 
         let mut partial = Vec::new();
