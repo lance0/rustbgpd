@@ -243,26 +243,36 @@ class GroupedOldReceipt(unittest.TestCase):
                 self.assertEqual(verdict, "INVALID", detail)
                 self.assertIn(f"{sent - 1} announcements besides the recovery probe, expected exactly {2 * rows + 3}", detail)
 
-    def test_only_the_recovery_probe_may_repeat_and_only_once(self):
-        rows = 64
-        for probes, total, verdict, why in (
-            (2, 2 * rows + 5, "PASS", "which 1 got twice"),  # A repair, then the scan.
-            (3, 2 * rows + 6, "INVALID", "3 recovery probe announcements"),
-            (0, 2 * rows + 3, "INVALID", "0 recovery probe announcements"),
-            (1, 2 * rows + 5, "INVALID", "besides the recovery probe"),  # Another key repeated.
-            (2, 3 * rows + 5, "INVALID", "besides the recovery probe"),  # The table replayed twice.
+    def test_only_the_recovery_probe_may_repeat_and_only_in_a_paged_table(self):
+        def sent(rows, probes, total, receivers=1, peers=4):
+            raw = {"transport": transport(peers, rows)}
+            for member in raw["transport"]["receivers"][-receivers:]:
+                member["wire"].update(recovery_probe_announcements=probes, announcements=total)
+            return cell.announcements(raw, rows)
+
+        for rows in (10_000, 12_000):  # A repair, then the scan.
+            self.assertEqual(sent(rows, 2, 2 * rows + 5), (2 * rows + 3, 1))
+        rows = 12_000
+        self.assertEqual(sent(rows, 2, 2 * rows + 5, receivers=64, peers=65), (2 * rows + 3, 64))
+        for rows, probes, total, receivers, why in (
+            (64, 2, 2 * 64 + 5, 1, "expected 1 below 10000 rows"),
+            (2_049, 2, 2 * 2_049 + 5, 1, "expected 1 below 10000 rows"),
+            (9_999, 2, 2 * 9_999 + 5, 1, "expected 1 below 10000 rows"),
+            (rows, 3, 2 * rows + 6, 1, "3 recovery probe announcements"),
+            (rows, 0, 2 * rows + 3, 1, "0 recovery probe announcements"),
+            (rows, 1, 2 * rows + 5, 1, "besides the recovery probe"),  # Another key repeated.
+            (rows, 2, 3 * rows + 5, 1, "besides the recovery probe"),  # The table replayed twice.
+            (rows, 2, 2 * rows + 5, 65, "65 receivers got the recovery probe twice"),
         ):
-            with self.subTest(probes=probes, total=total):
-                raw = copy.deepcopy(self.raw)
-                raw["transport"]["receivers"][3]["wire"].update(recovery_probe_announcements=probes, announcements=total)
-                got, detail = self.check(raw)
-                self.assertEqual(got, verdict, detail)
-                self.assertIn(why, detail)
-        raw = {"transport": transport(65, rows)}
-        for member in raw["transport"]["receivers"]:
-            member["wire"].update(recovery_probe_announcements=2, announcements=2 * rows + 5)
-        with self.assertRaisesRegex(ValueError, "65 receivers got the recovery probe twice"):
-            cell.announcements(raw, rows)
+            with self.subTest(rows=rows, probes=probes, total=total, receivers=receivers):
+                with self.assertRaisesRegex(ValueError, why):
+                    sent(rows, probes, total, receivers, peers=65)
+        # The same duplicate in a whole smoke receipt is a verdict, not only an exception.
+        raw = copy.deepcopy(self.raw)
+        raw["transport"]["receivers"][3]["wire"].update(recovery_probe_announcements=2, announcements=2 * 64 + 5)
+        verdict, detail = self.check(raw)
+        self.assertEqual(verdict, "INVALID")
+        self.assertIn("2 recovery probe announcements, expected 1", detail)
 
     def test_harness_starvation_is_not_a_daemon_reset(self):
         # A reset with a serviced session runtime is the daemon's.
