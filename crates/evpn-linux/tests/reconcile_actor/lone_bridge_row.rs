@@ -137,6 +137,20 @@ async fn a_failed_lookup_postpones_the_write() {
     h.shutdown().await;
 }
 
+/// Kernels before 4.20 cannot read one row, so the table read decides.
+#[tokio::test(start_paused = true)]
+async fn a_kernel_without_single_row_reads_gets_the_row() {
+    for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+        let mut h = harness(&[bridge_row(1, None)]);
+        h.handle.set_remote_fdb_lookup_errno(Some(errno));
+        assert_eq!(want(&mut h, 1, single()).await, (0, 0));
+        assert!(rows(&h)[0].is_repaired_self());
+        assert_eq!(want(&mut h, 2, None).await, (0, 0));
+        assert_eq!(rows(&h), [bridge_row(1, None)]);
+        h.shutdown().await;
+    }
+}
+
 /// A refused write leaves no receipt. The row is reported as blocking.
 #[tokio::test(start_paused = true)]
 async fn a_refused_write_is_reported_and_leaves_no_receipt() {
