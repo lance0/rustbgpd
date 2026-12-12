@@ -136,6 +136,10 @@ async fn read(
         }
         let mut keep = keys[&vni].is_none();
         let mut moved_to = None;
+        // The dump saw this host live on another port. If no key finds it,
+        // it went away since, which is a live event, or its VLAN has left
+        // the port. Neither proves a held host gone.
+        let mut gone = host.elsewhere.is_none();
         for &key in keys[&vni].iter().flatten() {
             let Some(row) = source.lookup(key, mac).await? else {
                 continue;
@@ -149,7 +153,10 @@ async fn read(
                 }
                 // Only the first key decides this: it is the one the bridge
                 // forwards by.
-                HostRow::Elsewhere { .. } => break,
+                HostRow::Elsewhere { .. } => {
+                    gone = true;
+                    break;
+                }
                 HostRow::NotLocal => {}
                 // A controller's row, or one this inventory cannot
                 // attribute, leaves the host as it is, like live events do.
@@ -164,12 +171,9 @@ async fn read(
         }
         if let Some(ifindex) = moved_to {
             changes.push(LocalMacObservation::Learned { vni, mac, ifindex });
-        } else if host.elsewhere.is_none() {
+        } else if gone && host.held_on.is_some() {
             changes.push(LocalMacObservation::Aged { vni, mac });
         }
-        // Otherwise the dump showed a live row that no key finds: it went
-        // away since, which is a live event, or its VLAN has left the port.
-        // Neither proves a held host gone.
     }
     debug!(
         changes = changes.len(),
@@ -553,12 +557,10 @@ mod tests {
             compare(FakeKernel::new(rows()), &[]).await.unwrap(),
             Vec::new()
         );
-        assert_eq!(
-            compare(FakeKernel::new(rows()), &[(1, PORT)])
-                .await
-                .unwrap(),
-            vec![aged(1)]
-        );
+        for held_on in [PORT, OTHER_PORT] {
+            let changes = compare(FakeKernel::new(rows()), &[(1, held_on)]).await;
+            assert_eq!(changes.unwrap(), vec![aged(1)]);
+        }
     }
 
     #[tokio::test]
