@@ -276,7 +276,6 @@ impl L3OwnedState {
     /// removed `InstallState` if one was present (parity with
     /// `BTreeMap::remove`).
     pub(crate) fn record_remove(&mut self, key: &(u32, EvpnIpPrefixValue)) -> Option<InstallState> {
-        self.missing.remove(&L3RowKey::Route(*key));
         let removed = self.installs.remove(key);
         if let Some(row) = removed.as_ref().filter(|row| row.route_installed) {
             self.decrement_count(row.vrf_id);

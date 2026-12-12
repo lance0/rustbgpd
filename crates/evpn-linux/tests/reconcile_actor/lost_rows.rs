@@ -176,6 +176,68 @@ async fn a_failed_repair_is_retried() {
     h.shutdown().await;
 }
 
+/// The kernel refuses the writes for now, for example while IPv6 is off on the
+/// device. That must neither give the rows up nor keep the actor busy.
+#[tokio::test(start_paused = true)]
+async fn a_refused_repair_is_tried_in_each_pass() {
+    let (log, _guards) = capture_logs("neighbors");
+    for all_active in [false, true] {
+        for neighbor in [true, false] {
+            let case = format!("all_active={all_active} neighbor={neighbor}");
+            log.lines.lock().unwrap().clear();
+            let mut h = spawn_l3();
+            let routes = routes_to(l3_prefix(), all_active);
+            pass(&mut h, 1, &routes).await;
+            let before = (h.handle.l3_routes(), h.handle.l3_neighbors());
+            let writes = h.handle.l3_op_log();
+            let refused: Vec<_> = writes
+                .into_iter()
+                .filter(|op| match op {
+                    DataplaneOp::AddL3Neighbor { .. } => neighbor,
+                    DataplaneOp::AddRemoteIpRoute { .. }
+                    | DataplaneOp::AddRemoteIpRouteEcmp { .. } => !neighbor,
+                    _ => false,
+                })
+                .collect();
+            h.handle.flush_l3_routes_and_neighbors();
+            for generation in 2..5 {
+                for op in &refused {
+                    h.handle.inject_failure_kernel_too_old(Some(op.clone()));
+                }
+                assert_eq!(installed(&pass(&mut h, generation, &routes).await), 0);
+            }
+            // No timer. The next pass finds the kernel willing.
+            let reads = h.handle.l3_adoption_dump_calls();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(h.handle.l3_adoption_dump_calls(), reads, "{case}");
+            assert_eq!(installed(&pass(&mut h, 5, &routes).await), 1, "{case}");
+            assert_eq!((h.handle.l3_routes(), h.handle.l3_neighbors()), before);
+            // The refusal once, and the repair. Neighbors come back first.
+            let lines = log.lines.lock().unwrap().clone();
+            let refusals = lines.iter().filter(|line| line.1.contains("error: "));
+            assert_eq!((refusals.count(), lines.len()), (1, 2), "{case}: {lines:?}");
+            h.shutdown().await;
+        }
+    }
+}
+
+/// The probe still finds the VRF ready, and the read right after it does not.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_written_to_a_device_that_just_went_down() {
+    let mut h = spawn_l3();
+    let routes = l3_desired_prefixes(&l3_ip_vrfs());
+    pass(&mut h, 1, &routes).await;
+    h.handle.flush_l3_routes_and_neighbors();
+    let writes = h.handle.apply_count();
+    h.handle
+        .edit_next_l3_dump(|dump| dump.verified_scopes.clear());
+    let report = pass(&mut h, 2, &routes).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(h.handle.apply_count(), writes);
+    assert_eq!(installed(&pass(&mut h, 3, &routes).await), 1);
+    h.shutdown().await;
+}
+
 /// The work of a pass that finds everything in place.
 #[tokio::test(start_paused = true)]
 async fn a_pass_without_losses_writes_nothing() {
@@ -205,6 +267,7 @@ async fn a_pass_without_losses_writes_nothing() {
 /// The rows are there, but no read shows them.
 #[tokio::test(start_paused = true)]
 async fn skipped_rows_are_neither_rewritten_nor_retried() {
+    let (log, _guards) = capture_logs("neighbors");
     for all_active in [false, true] {
         let mut h = spawn_l3();
         let routes = routes_to(l3_prefix(), all_active);
@@ -222,6 +285,7 @@ async fn skipped_rows_are_neither_rewritten_nor_retried() {
         assert_eq!(h.handle.l3_adoption_dump_calls(), reads + 1);
         h.shutdown().await;
     }
+    assert!(log.lines.lock().unwrap().is_empty());
 }
 
 /// Another program's rows take the place of ours, and reads skip them.
@@ -370,6 +434,7 @@ async fn one_hanging_neighbor_lookup_does_not_hold_up_the_others() {
 
 #[tokio::test(start_paused = true)]
 async fn one_pass_looks_up_at_most_a_thousand_neighbors() {
+    let (log, _guards) = capture_logs("neighbors");
     let mut h = spawn_l3();
     let routes = routes_with_own_hops(1_500);
     pass(&mut h, 1, &routes).await;
@@ -378,6 +443,12 @@ async fn one_pass_looks_up_at_most_a_thousand_neighbors() {
     assert_eq!(h.handle.l3_row_lookups().len(), 1_000);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(h.handle.l3_routes().len(), 1_500);
+    // Waiting for the next pass is no failure.
+    let lines = log.lines.lock().unwrap().clone();
+    assert!(
+        lines.iter().all(|line| line.1.contains("failed: 0")),
+        "{lines:?}"
+    );
     h.shutdown().await;
 }
 
@@ -419,4 +490,43 @@ async fn a_hanging_withdrawal_lookup_comes_last_at_shutdown() {
     let handle = h.handle.clone();
     h.shutdown().await;
     assert_eq!(handle.l3_routes().into_keys().collect::<Vec<_>>(), [stuck]);
+}
+
+/// The kernel refuses more neighbors than one pass looks up.
+#[tokio::test(start_paused = true)]
+async fn more_refused_repairs_than_lookups_do_not_keep_the_actor_busy() {
+    let mut h = spawn_l3();
+    let routes = routes_with_own_hops(1_500);
+    pass(&mut h, 1, &routes).await;
+    let refused: Vec<_> = h
+        .handle
+        .l3_op_log()
+        .into_iter()
+        .filter(|op| matches!(op, DataplaneOp::AddL3Neighbor { .. }))
+        .collect();
+    h.handle.flush_l3_routes_and_neighbors();
+    for op in refused.iter().flat_map(|op| [op; 2]) {
+        h.handle.inject_failure_kernel_too_old(Some(op.clone()));
+    }
+    // Each is tried once, in two passes.
+    let reads = h.handle.l3_adoption_dump_calls();
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), routes.clone()))
+        .unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    while let Ok(Some(_)) = tokio::time::timeout_at(end, h.report_rx.recv()).await {}
+    assert_eq!(h.handle.l3_adoption_dump_calls(), reads + 2);
+    assert_eq!(h.handle.l3_row_lookups().len(), 1_500);
+    // And once more after the next event.
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), routes.clone()))
+        .unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    while let Ok(Some(_)) = tokio::time::timeout_at(end, h.report_rx.recv()).await {}
+    assert_eq!(h.handle.l3_row_lookups().len(), 3_000);
+    // Now the kernel takes them.
+    pass(&mut h, 4, &routes).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.handle.l3_routes().len(), 1_500);
+    h.shutdown().await;
 }

@@ -417,44 +417,38 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
 impl ActorState {
     /// Note which recorded routes and neighbors the complete read `live`
-    /// does not show, in the VRFs' current tables and devices.
+    /// does not show.
     ///
     /// A missing route also counts while its VRF is not ready: it forwards
     /// nothing, and the report must not call it installed. A VRF that was
     /// ready in the probe but not in this read waits for the next pass, so
-    /// that nothing is written to a device that just went down.
+    /// that nothing is written to a device that just went down. Until then,
+    /// its lost routes still count as installed.
     pub(super) fn note_missing_l3(
         &mut self,
         live: &L3AdoptionDump,
         ready: &BTreeMap<IpVrfId, u32>,
         ip_vrfs: &IpVrfTable,
     ) {
-        let mut tables = BTreeMap::new();
-        let mut devices = BTreeMap::new();
-        for vrf in ip_vrfs.iter() {
-            match ready.get(&vrf.id) {
-                None => {}
-                Some(&device)
-                    if live.verified_scopes.get(&vrf.id) == Some(&(vrf.table_id, device)) =>
-                {
-                    devices.insert(vrf.id, device);
-                }
-                Some(_) => continue,
-            }
-            tables.insert(vrf.id, vrf.table_id);
-        }
+        let settled: BTreeSet<_> = ip_vrfs
+            .iter()
+            .filter(|vrf| {
+                ready.get(&vrf.id).is_none_or(|&device| {
+                    live.verified_scopes.get(&vrf.id) == Some(&(vrf.table_id, device))
+                })
+            })
+            .map(|vrf| vrf.id)
+            .collect();
         let owned = &mut self.l3_owned;
-        let routes = owned.installs.iter().filter_map(|(&key, install)| {
-            let row = L3RowKey::Route(key);
-            (tables.get(&install.vrf_id) == Some(&key.0) && !live.saw(install.vrf_id, row))
-                .then_some(row)
-        });
-        let neighbors = owned.kernel_neighbors.iter().filter_map(|(&key, receipt)| {
-            let row = L3RowKey::Neighbor(key);
-            (devices.get(&receipt.vrf_id) == Some(&key.0) && !live.saw(receipt.vrf_id, row))
-                .then_some(row)
-        });
-        owned.missing = routes.chain(neighbors).collect();
+        let routes = owned.installs.iter();
+        let routes = routes.map(|(&key, install)| (install.vrf_id, L3RowKey::Route(key)));
+        let neighbors = owned.kernel_neighbors.iter();
+        let neighbors = neighbors.map(|(&key, row)| (row.vrf_id, L3RowKey::Neighbor(key)));
+        owned.missing = routes
+            .chain(neighbors)
+            .filter(|&(vrf_id, row)| settled.contains(&vrf_id) && !live.saw(vrf_id, row))
+            .map(|(_, row)| row)
+            .collect();
     }
 
     pub(super) fn l3_receipt_scopes(

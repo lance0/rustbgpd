@@ -1857,6 +1857,11 @@ async fn l3_lost_routes_and_neighbors_come_back() {
             "link set l3vxlan-test master vrf-test",
         ]);
         cases.push(vec!["link set vrf-test down", "link set vrf-test up"]);
+        // Below an MTU of 1280 the device has no IPv6 and refuses our writes.
+        cases.push(vec![
+            "link set l3vxlan-test mtu 1200",
+            "link set l3vxlan-test mtu 1450",
+        ]);
         for case in cases {
             for line in &case {
                 ip_line(line);

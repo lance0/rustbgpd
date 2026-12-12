@@ -1769,49 +1769,60 @@ async fn cold_inventory_failure_retries_without_a_new_intent_or_kernel_event() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn inventory_outages_warn_and_recover_once_per_read() {
-    use std::sync::Mutex;
-    use tracing::{Event, Level, Metadata, Subscriber, span};
+/// Collects the log lines that have the field `self.field`.
+#[derive(Clone)]
+struct Capture {
+    field: &'static str,
+    lines: Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
+}
 
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
-    impl Subscriber for Capture {
-        fn register_callsite(
-            &self,
-            _: &'static Metadata<'static>,
-        ) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::sometimes()
-        }
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            span::Id::from_u64(1)
-        }
-        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-        fn enter(&self, _: &span::Id) {}
-        fn exit(&self, _: &span::Id) {}
-        fn event(&self, event: &Event<'_>) {
-            if event.metadata().fields().field("read").is_some() {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((*event.metadata().level(), format!("{event:?}")));
-            }
+impl tracing::Subscriber for Capture {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().fields().field(self.field).is_some() {
+            self.lines
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), format!("{event:?}")));
         }
     }
+}
 
-    let capture = Capture::default();
+/// Collect this thread's log lines with `field` while the guards live.
+fn capture_logs(field: &'static str) -> (Capture, impl Sized) {
+    let capture = Capture {
+        field,
+        lines: Arc::default(),
+    };
     // Tests in this binary run on parallel threads. With a single registered
     // dispatcher, tracing-core asks only the calling thread's default when it
     // caches a callsite, so a neighbor thread hitting the callsite first can
     // cache it as never-interested for everyone. A second live dispatcher makes
     // it consult every registered dispatcher, and registering one also
     // rebuilds callsites cached earlier.
-    let _second = tracing::Dispatch::new(capture.clone());
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let second = tracing::Dispatch::new(capture.clone());
+    let guard = tracing::subscriber::set_default(capture.clone());
+    (capture, (second, guard))
+}
+
+#[tokio::test(start_paused = true)]
+async fn inventory_outages_warn_and_recover_once_per_read() {
+    let (capture, _guards) = capture_logs("read");
     let mut h = spawn_l3_harness();
     // Keep the VRF outage open while a second failure stops the whole pass.
     h.handle.set_ip_vrf_probe_unknown(true);
@@ -1840,7 +1851,7 @@ async fn inventory_outages_warn_and_recover_once_per_read() {
         .unwrap();
     h.shutdown().await;
 
-    let events = capture.0.lock().unwrap();
+    let events = capture.lines.lock().unwrap();
     for read in [
         "Topology",
         "VrfReadiness",
@@ -1856,9 +1867,9 @@ async fn inventory_outages_warn_and_recover_once_per_read() {
         let [warning, recovered] = logs.as_slice() else {
             panic!("{read}: {events:?}")
         };
-        assert_eq!(warning.0, Level::WARN);
+        assert_eq!(warning.0, tracing::Level::WARN);
         assert!(warning.1.contains("injected"), "missing cause: {warning:?}");
-        assert_eq!(recovered.0, Level::INFO);
+        assert_eq!(recovered.0, tracing::Level::INFO);
         assert!(recovered.1.contains("recovered"));
     }
 }
