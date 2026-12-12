@@ -60,7 +60,7 @@ use rustbgpd_evpn::{
     Ipv4Prefix, MacAddress, RemoteMacTable, RouteDistinguisher, RouteTarget,
 };
 use rustbgpd_evpn_linux::{
-    Dataplane, DataplaneOp, LinuxDataplane, ReconcileActor, ReconcileActorConfig,
+    Dataplane, DataplaneOp, LinuxDataplane, ReconcileActor, ReconcileActorConfig, RoutePresence,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -2177,4 +2177,333 @@ async fn linux_reconcile_actor_rekeyed_successor_reap_waits_for_readiness() {
         .await
         .expect("actor shutdown timeout")
         .expect("actor join");
+}
+
+/// Run `ip` with a space-separated argument line.
+fn ip(line: &str) {
+    run("ip", &line.split_whitespace().collect::<Vec<_>>());
+}
+
+/// Addressed devices for local routes in the VRF of [`setup_topology`].
+fn add_vrf_ports() {
+    for (device, v4, v6) in [
+        ("d0", "192.0.2.1/25", "2001:db8:a::1/64"),
+        ("d1", "192.0.2.129/25", "2001:db8:b::1/64"),
+    ] {
+        ip(&format!("link add {device} type dummy"));
+        ip(&format!("link set {device} master vrf-test up"));
+        ip(&format!("addr add {v4} dev {device}"));
+        ip(&format!("-6 addr add {v6} dev {device} nodad"));
+    }
+}
+
+/// Read the IPv4 routes of `table` and call `during` after the first message.
+/// By then the kernel has filled two messages. It fills the next one only
+/// when the second is taken.
+fn dump_ipv4_table(table: u8, during: impl FnOnce()) -> Vec<rustbgpd_evpn::EvpnIpPrefixValue> {
+    use netlink_packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
+
+    let request = rtnetlink::RouteMessageBuilder::<Ipv4Addr>::new().build();
+    let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(request));
+    request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    request.finalize();
+    let mut bytes = vec![0; request.buffer_len()];
+    request.serialize(&mut bytes);
+    let socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_ROUTE).unwrap();
+    socket.send(&bytes, 0).unwrap();
+
+    let mut during = Some(during);
+    let mut routes = Vec::new();
+    loop {
+        let mut buffer = Vec::with_capacity(4096);
+        socket.recv(&mut buffer, 0).unwrap();
+        let mut rest = &buffer[..];
+        while !rest.is_empty() {
+            let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(rest).unwrap();
+            rest = &rest[message.header.length as usize..];
+            let route = match message.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => route,
+                NetlinkPayload::Done(_) => return routes,
+                other => panic!("unexpected reply {other:?}"),
+            };
+            for attribute in &route.attributes {
+                if route.header.table == table
+                    && let RouteAttribute::Destination(RouteAddress::Inet(address)) = attribute
+                {
+                    let length = route.header.destination_prefix_length;
+                    routes.push(v4_prefix(address.octets(), length));
+                }
+            }
+        }
+        if let Some(during) = during.take() {
+            during();
+        }
+    }
+}
+
+/// Every answer the kernel can give about a route that a read left out.
+#[tokio::test]
+async fn route_dump_skip_decision() {
+    use RoutePresence::{Gone, Present, Unproven};
+
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged route lookup test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("skip");
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 0xdd]);
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, mac);
+        run_inner(&ns, "route_dump_skip_decision");
+        return;
+    }
+    add_vrf_ports();
+    let vrf_ifindex = std::fs::read_to_string("/sys/class/net/vrf-test/ifindex")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let l3vxlan_ifindex = read_l3vxlan_ifindex();
+    let ip_vrfs = actor_ip_vrfs(MacAddress::new([0x02, 0, 0, 0, 0, 0xdd]));
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+
+    let v6 = rustbgpd_evpn::Ipv6Prefix::new("2001:db8:10::".parse().unwrap(), 64);
+    for (family, route, first, last, default, via, prefix) in [
+        (
+            "-4",
+            "198.51.100.0/24",
+            "198.51.100.0/32",
+            "198.51.100.255/32",
+            "0.0.0.0/0",
+            ["192.0.2.2", "192.0.2.130"],
+            v4_prefix([198, 51, 100, 0], 24),
+        ),
+        (
+            "-6",
+            "2001:db8:10::/64",
+            "2001:db8:10::/128",
+            "2001:db8:10:0:ffff:ffff:ffff:ffff/128",
+            "::/0",
+            ["2001:db8:a::2", "2001:db8:b::2"],
+            rustbgpd_evpn::EvpnIpPrefixValue::V6(v6),
+        ),
+    ] {
+        let table = |action: &str, spec: &str| {
+            ip(&format!("{family} route {action} table {TABLE_ID} {spec}"));
+        };
+        let mut expect = async |want: RoutePresence, case: &str| {
+            // As in the actor, a read comes before each lookup.
+            dp.dump_ip_vrf_routes(&ip_vrfs).await.unwrap();
+            let got = dp
+                .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, TABLE_ID, prefix)
+                .await;
+            assert_eq!(got, want, "{family} {case}");
+        };
+
+        expect(Gone, "no route at all").await;
+        table("add", &format!("{route} dev d0"));
+        expect(Present, "same prefix").await;
+
+        // A more specific route at the first address hides the prefix.
+        table("add", &format!("{first} dev d0"));
+        expect(Present, "host route at the first address").await;
+        table("add", &format!("{last} dev d0"));
+        expect(Unproven, "host routes at both ends").await;
+        table("del", last);
+        table("del", route);
+        expect(Gone, "host route only").await;
+        table("add", &format!("{default} dev d0"));
+        expect(Gone, "host route and default route").await;
+        table("add", &format!("{route} dev d0 proto bgp"));
+        expect(Unproven, "host route and filtered route").await;
+        table("del", route);
+        table("del", first);
+        expect(Gone, "default route").await;
+        table("add", &format!("{route} dev d0"));
+        expect(Present, "same prefix and default route").await;
+        table("del", route);
+        table("del", default);
+
+        table("add", &format!("{route} dev d0 metric 100"));
+        table("add", &format!("{route} dev d1 metric 200"));
+        expect(Present, "two metrics").await;
+        table("del", &format!("{route} metric 100"));
+        expect(Present, "one of two metrics deleted").await;
+
+        // The kernel names only the best metric. A route that the read
+        // filters out can hide one that counts, so it proves nothing.
+        table("add", &format!("{route} dev d0 proto bgp metric 20"));
+        expect(Unproven, "hidden by a filtered route").await;
+        table("del", &format!("{route} metric 200"));
+        expect(Unproven, "filtered route only").await;
+        table("del", route);
+        table("add", &format!("{route} dev l3vxlan-test"));
+        expect(Unproven, "route through the L3VXLAN device").await;
+        table("del", route);
+
+        ip(&format!("{family} nexthop add id 10 dev d0"));
+        table("add", &format!("{route} nhid 10"));
+        expect(Present, "nexthop object").await;
+        table("del", route);
+        expect(Gone, "nexthop object route deleted").await;
+        ip("nexthop del id 10");
+
+        table(
+            "add",
+            &format!("{route} nexthop via {} nexthop via {}", via[0], via[1]),
+        );
+        expect(Present, "multipath").await;
+        table("del", route);
+        expect(Gone, "multipath route deleted").await;
+
+        // Another table answers: a policy rule, or the main table after the
+        // VRF has no match.
+        table("add", &format!("{route} dev d0"));
+        ip(&format!("{family} route add {route} dev d0 table 300"));
+        ip(&format!("{family} rule add priority 100 lookup 300"));
+        expect(Unproven, "policy rule, route exists").await;
+        table("del", route);
+        expect(Unproven, "policy rule, route deleted").await;
+        ip(&format!("{family} rule del priority 100"));
+        expect(Gone, "policy rule removed").await;
+
+        // An `unreachable` rule gives the same error as a table without a
+        // match, and so does a `goto` past the rule that selects the VRF's
+        // table. An `unreachable` rule after that one is harmless.
+        table("add", &format!("{route} dev d0"));
+        for action in ["unreachable", "prohibit", "blackhole", "goto 32766"] {
+            ip(&format!(
+                "{family} rule add priority 100 to {route} {action}"
+            ));
+            expect(Unproven, &format!("{action} rule, route exists")).await;
+            ip(&format!("{family} rule del priority 100"));
+        }
+        expect(Present, "policy rules removed").await;
+        table("del", route);
+        ip(&format!("{family} rule add priority 2000 unreachable"));
+        expect(Gone, "unreachable rule after the VRF's table").await;
+        ip(&format!("{family} rule del priority 2000"));
+        ip("link add up0 type dummy");
+        ip("link set up0 up");
+        ip(&format!("{family} route add {default} dev up0"));
+        expect(Unproven, "default route in the main table").await;
+        ip("link del up0");
+
+        // Any other kernel error.
+        table("add", &format!("unreachable {default} metric 4278198272"));
+        expect(Unproven, "unreachable default route").await;
+        table("add", &format!("{route} dev d0"));
+        expect(Present, "same prefix and unreachable default route").await;
+        table("del", &format!("unreachable {default} metric 4278198272"));
+
+        ip("link set d0 down");
+        expect(Gone, "device down").await;
+        ip("link set d0 up");
+        ip("-6 addr replace 2001:db8:a::1/64 dev d0 nodad");
+    }
+
+    // Inside one address, an IPv4 read resumes by row number. If the rows
+    // before that point are deleted, it skips as many live ones.
+    for metric in 1..=200 {
+        ip(&format!(
+            "route add 10.1.50.0/25 dev d0 table {TABLE_ID} metric {metric}"
+        ));
+    }
+    ip(&format!("route add 10.1.50.0/24 dev d0 table {TABLE_ID}"));
+    let table = u8::try_from(TABLE_ID).unwrap();
+    let live = v4_prefix([10, 1, 50, 0], 24);
+    assert!(dump_ipv4_table(table, || ()).contains(&live));
+    let routes = dump_ipv4_table(table, || {
+        ip(&format!("route flush table {TABLE_ID} exact 10.1.50.0/25"));
+    });
+    assert!(!routes.contains(&live), "this kernel skips no IPv4 route");
+    let presence = dp
+        .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, TABLE_ID, live)
+        .await;
+    assert_eq!(presence, Present, "route skipped by an IPv4 read");
+}
+
+/// Whether `report` holds `prefix` as a local route of `vrf_id`. `None` if
+/// this pass has no route read.
+fn advertises(
+    report: &rustbgpd_evpn::DataplaneReport,
+    vrf_id: IpVrfId,
+    prefix: rustbgpd_evpn::EvpnIpPrefixValue,
+) -> Option<bool> {
+    let rows = report.ip_vrf_routes.as_ref()?.observations.get(&vrf_id)?;
+    Some(rows.iter().any(|row| row.prefix == prefix))
+}
+
+/// A route of another daemon for the same prefix hides a deleted local route
+/// from the lookup. The local route must still be withdrawn.
+#[tokio::test]
+async fn linux_reconcile_actor_withdraws_local_route_behind_filtered_route() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 actor proof");
+        return;
+    }
+    let mac = MacAddress::new([0x02, 0, 0, 0, 0, 0xdd]);
+    if !is_inner() {
+        let ns = NetnsFixture::create("actor-hidden");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, mac);
+        run_inner(
+            &ns,
+            "linux_reconcile_actor_withdraws_local_route_behind_filtered_route",
+        );
+        return;
+    }
+    add_vrf_ports();
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let v6 = rustbgpd_evpn::Ipv6Prefix::new("2001:db8:10::".parse().unwrap(), 64);
+    let routes = [
+        ("-4", "198.51.100.0/24", v4_prefix([198, 51, 100, 0], 24)),
+        (
+            "-6",
+            "2001:db8:10::/64",
+            rustbgpd_evpn::EvpnIpPrefixValue::V6(v6),
+        ),
+    ];
+    for (family, route, _) in routes {
+        ip(&format!(
+            "{family} route add {route} dev d0 table {TABLE_ID} metric 200"
+        ));
+        ip(&format!(
+            "{family} route add {route} dev d1 table {TABLE_ID} proto bgp metric 20"
+        ));
+    }
+    let (intent_tx, mut reports, shutdown, actor_join) =
+        spawn_reconcile_actor(ReconcileActorConfig::production()).await;
+    let mut generation = 0;
+    for (family, route, prefix) in routes {
+        // Five reads show the local route, so it stays.
+        for _ in 0..5 {
+            generation += 1;
+            let intent = actor_intent(generation, actor_ip_vrfs(mac), RemoteIpPrefixTable::new());
+            intent_tx.send(intent).unwrap();
+            let report = wait_for_report_generation(&mut reports, generation).await;
+            assert_eq!(advertises(&report, vrf_id, prefix), Some(true), "{family}");
+        }
+        ip(&format!(
+            "{family} route del {route} table {TABLE_ID} metric 200"
+        ));
+        let deleted = std::time::Instant::now();
+        let mut kept = 0;
+        loop {
+            let report = tokio::time::timeout(std::time::Duration::from_secs(5), reports.recv())
+                .await
+                .expect("the deleted route is still advertised")
+                .unwrap();
+            match advertises(&report, vrf_id, prefix) {
+                Some(true) => kept += 1,
+                Some(false) => break,
+                None => {}
+            }
+        }
+        eprintln!("{family}: withdrawn after {:?}", deleted.elapsed());
+        assert!(kept >= 2, "{family}: withdrawn before the third read");
+    }
+    shutdown.cancel();
+    actor_join.await.unwrap();
 }

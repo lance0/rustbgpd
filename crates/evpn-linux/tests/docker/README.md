@@ -48,6 +48,7 @@ bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_nhid # rese
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_l3 # L3 foreign takeover (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_route_event # route-event wake (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_vlan_fdb # ADR-0089 VLAN FDB proof
+bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_port_churn # live ports kept while others are replaced
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_remote_mac # remote MAC + foreign preservation
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh peer_sync_local_fdb # local ES peer MAC forwarding
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh vlan_local_mac_attribution # VLAN local MAC attribution
@@ -57,6 +58,7 @@ bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_all_active_writer # LA
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_single_path_cycle # route/neighbor/FDB lifecycle (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_foreign_route_cycle # foreign route preservation (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_router_mac_fdb_drift # L3 Router-MAC FDB drift repair (VRF)
+bash crates/evpn-linux/tests/docker/run-netns-tests.sh route_dump_skip_decision # lookup of a route missing from a full read (VRF)
 ```
 
 `--cap-add=NET_ADMIN` is required for `bridge link set ... flood off`
@@ -89,6 +91,7 @@ caches across runs.
 | `foreign_state_l2` / `foreign_state_l2_dst` / `foreign_state_nhid` | `netns_foreign_state` L2/NHID tests | foreign takeover, PVID-only sibling preservation and stale-plan checks, owned destination drift repair, and reserved-NHID non-clobber |
 | `foreign_state_l3` / `l3_route_event` | exact VRF-dependent tests | L3 foreign takeover and route-event wake latency |
 | `dataplane_vlan_fdb` | `linux_dataplane_programs_vlan_scoped_remote_mac_add_remove` | ADR-0089 VLAN-scoped single-dst FDB add/remove and scoped delete |
+| `dataplane_port_churn` | `linux_dataplane_keeps_live_ports_while_others_are_replaced` | Readiness and the port list keep every live port while about 300 others are deleted and recreated |
 | `peer_sync_local_fdb` | `linux_dataplane_peer_sync_local_fdb_forwards_with_flood_off` | Peer-sync local ES forwarding with flood off, VLAN isolation and foreign-row preservation |
 | `dataplane_remote_mac` | `linux_dataplane_programs_remote_mac_with_extern_learn` | Remote MAC install/remove shape plus foreign-entry preservation |
 | `vlan_local_mac_attribution` | `linux_dataplane_attributes_vlan_local_mac_observations` | Same-MAC observations attributed independently across two VLANs |
@@ -96,10 +99,11 @@ caches across runs.
 | `flood_list` | `linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry` | Reconcile actor programs one zero-MAC ingress-replication row per remote VTEP, removes exactly a withdrawn one, and never touches a foreign static zero-MAC entry |
 | `svd_flood_list` | `linux_reconcile_programs_svd_flood_rows_per_vni` | The same flood rows on an SVD port, scoped per VNI with `src_vni` |
 | `l3_multipath` | `l3vxlan_all_active_multipath_kernel_shape` | LAN-70 L3VNI route multipath acceptance, same-MAC FDB collapse, and FDB-NHG lifecycle |
-| `l3_all_active_writer` | `linux_reconcile_actor_installs_and_withdraws_all_active_l3_writer` | LAN-76 production actor all-active Type 5 writer install + withdraw proof |
+| `l3_all_active_writer` | `linux_reconcile_actor_installs_and_withdraws_all_active_l3_writer` | LAN-76 production actor all-active Type 5 writer install + withdraw proof. The selector is a prefix, `linux_reconcile_actor_`, so it also runs the other actor tests of this file, for example the withdrawal of a local route behind a filtered route |
 | `l3_single_path_cycle` | `linux_dataplane_installs_and_withdraws_l3_triple` | Single-path route, neighbor, and FDB install/withdraw lifecycle |
 | `l3_foreign_route_cycle` | `linux_dataplane_foreign_route_survives_l3_cycle` | Foreign route preserved through an independent L3 lifecycle |
 | `l3_router_mac_fdb_drift` | `linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows` | Keyed lookup confirmation and drift repair of deleted or kind-mismatched single-destination and group-backed L3 Router-MAC FDB rows |
+| `route_dump_skip_decision` | `route_dump_skip_decision` | Every kernel answer about a local route that a full route read left out, IPv4 and IPv6, and an IPv4 read that skips a live route |
 | `all` (default) | Gate 8b BUM tests                                    | both Gate 8b BUM tests                                             |
 
 The shell spike asserts the five load-bearing invariants (DF allows,

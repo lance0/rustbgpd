@@ -249,6 +249,18 @@ async fn svd_topology_is_ready_and_programs_vni_scoped_fdb_rows_inner() {
     );
 
     let snapshot = dp.dump_snapshot().await.expect("dump snapshot");
+    for ((row_vni, row_mac), row) in snapshot.iter_fdb() {
+        let looked = dp
+            .lookup_remote_fdb(row_vni, row_mac, row.vlan)
+            .await
+            .expect("SVD lookup_remote_fdb");
+        assert_eq!(
+            looked.as_ref(),
+            Some(row),
+            "SVD lookup_remote_fdb must match dump_snapshot for ({row_vni:?}, {:?}, {row_mac})",
+            row.vlan
+        );
+    }
     let steady = snapshot
         .find_fdb_in_vlan(vni(100), test_mac, Some(10))
         .unwrap_or_else(|| panic!("src_vni FDB row missing from parsed snapshot: {snapshot:?}"));
@@ -280,6 +292,18 @@ async fn svd_topology_is_ready_and_programs_vni_scoped_fdb_rows_inner() {
         .dump_snapshot()
         .await
         .expect("dump snapshot after partial remove");
+    for ((row_vni, row_mac), row) in snapshot.iter_fdb() {
+        let looked = dp
+            .lookup_remote_fdb(row_vni, row_mac, row.vlan)
+            .await
+            .expect("SVD lookup_remote_fdb after partial remove");
+        assert_eq!(
+            looked.as_ref(),
+            Some(row),
+            "SVD lookup_remote_fdb after partial remove must match dump_snapshot for ({row_vni:?}, {:?}, {row_mac})",
+            row.vlan
+        );
+    }
     let partial = snapshot.find_fdb_in_vlan(vni(200), test_mac, Some(20));
     assert!(
         steady.flags.master && steady.flags.self_flag,

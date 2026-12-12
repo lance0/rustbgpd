@@ -1643,9 +1643,9 @@ define_neighbor_and_peer_group_configs! {
         max_prefixes_out_ipv4_unicast: Option<NonZeroU32> {
             neighbor {
                 /// Maximum distinct IPv4-unicast prefixes advertised TO this peer
-                /// (ADR-0113). Excess net-new prefixes are withheld while the session
-                /// stays established; nothing already advertised is withdrawn. Unset =
-                /// unlimited.
+                /// (ADR-0113). Excess prefixes are withheld without resetting the
+                /// session. During recovery without a record of sent routes, a
+                /// blocked replacement withdraws the old route. Unset = unlimited.
             }
             peer_group {
                 /// Outbound IPv4-unicast prefix maximum inherited by neighbors in this
