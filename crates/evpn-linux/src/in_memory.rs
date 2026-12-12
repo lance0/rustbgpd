@@ -141,6 +141,10 @@ struct State {
     /// leaves the latch unset" path.
     l3_adoption_dump_failures: u32,
     l3_adoption_dump_calls: u64,
+    install_l3_fdb_nhg_row_calls: u64,
+    l3_fdb_lookup_calls: u64,
+    l3_fdb_lookup_failures: u32,
+    omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
     /// Number of `fdb_nexthop_references` census calls issued.
     fdb_nexthop_references_calls: u64,
     /// Pending `fdb_nexthop_references` failures, consumed FIFO.
@@ -288,6 +292,10 @@ impl InMemoryDataplane {
                 l3_devices: BTreeSet::new(),
                 l3_adoption_dump_failures: 0,
                 l3_adoption_dump_calls: 0,
+                install_l3_fdb_nhg_row_calls: 0,
+                l3_fdb_lookup_calls: 0,
+                l3_fdb_lookup_failures: 0,
+                omit_l3_fdb_in_next_dump: BTreeSet::new(),
                 fdb_nexthop_references_calls: 0,
                 fdb_nexthop_references_failures: VecDeque::new(),
                 fdb_nexthop_references_delay: None,
@@ -462,6 +470,42 @@ impl Dataplane for InMemoryDataplane {
         prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> impl Future<Output = Option<L3AdoptionDump>> + Send {
         let result = self.dump_l3_adoption_candidates_inner(ip_vrfs, prior_tables);
+        async move { result }
+    }
+
+    fn lookup_l3_vxlan_fdb(
+        &mut self,
+        _vrf_id: IpVrfId,
+        l3vxlan_ifindex: u32,
+        router_mac: MacAddress,
+    ) -> impl Future<Output = Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError>> + Send
+    {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_fdb_lookup_calls += 1;
+        let result = if state.l3_fdb_lookup_failures > 0 {
+            state.l3_fdb_lookup_failures -= 1;
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected L3VXLAN FDB keyed lookup failure",
+            )))
+        } else {
+            match state.l3_vxlan_fdb.get(&(l3vxlan_ifindex, router_mac)) {
+                None => Ok(crate::dataplane::L3VxlanFdbLookup::Absent),
+                Some(row) if !row.marked => Ok(crate::dataplane::L3VxlanFdbLookup::Foreign),
+                Some(row) => {
+                    let target = match row.target {
+                        InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
+                            AdoptedL3VxlanFdbTarget::SingleDst {
+                                dst: Some(next_hop),
+                            }
+                        }
+                        InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
+                            AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
+                        }
+                    };
+                    Ok(crate::dataplane::L3VxlanFdbLookup::Owned(target))
+                }
+            }
+        };
         async move { result }
     }
 
@@ -1443,7 +1487,11 @@ impl InMemoryDataplane {
                 },
             );
         }
+        let omitted = std::mem::take(&mut state.omit_l3_fdb_in_next_dump);
         for (&(ifindex, router_mac), row) in &state.l3_vxlan_fdb {
+            if omitted.contains(&(ifindex, router_mac)) {
+                continue;
+            }
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
                 continue;
             };
@@ -1747,6 +1795,7 @@ impl NexthopOps for InMemoryDataplane {
         nh_id: u32,
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
+        state.install_l3_fdb_nhg_row_calls += 1;
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -2458,6 +2507,7 @@ impl InMemoryHandle {
 
     /// Delete an L3VXLAN FDB row directly from the simulated kernel
     /// behind the actor's back (simulating an out-of-band `bridge fdb del`).
+    #[must_use]
     pub fn force_remove_l3_vxlan_fdb(
         &self,
         l3vxlan_ifindex: u32,
@@ -2525,6 +2575,37 @@ impl InMemoryHandle {
     #[must_use]
     pub fn l3_adoption_dump_calls(&self) -> u64 {
         self.state.lock().expect("poisoned").l3_adoption_dump_calls
+    }
+
+    /// Number of `install_l3_fdb_nhg_row` calls observed on this fake.
+    #[must_use]
+    pub fn install_l3_fdb_nhg_row_calls(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .install_l3_fdb_nhg_row_calls
+    }
+
+    /// Number of keyed `lookup_l3_vxlan_fdb` calls observed on this fake.
+    #[must_use]
+    pub fn l3_fdb_lookup_calls(&self) -> u64 {
+        self.state.lock().expect("poisoned").l3_fdb_lookup_calls
+    }
+
+    /// Omit `(l3vxlan_ifindex, router_mac)` from the next full L3 census dump
+    /// while leaving the row intact in the simulated kernel (modelling a Linux
+    /// `AF_BRIDGE` dump that silently skips a live row without `NLM_F_DUMP_INTR`).
+    pub fn omit_l3_vxlan_fdb_in_next_dump(&self, l3vxlan_ifindex: u32, router_mac: MacAddress) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .omit_l3_fdb_in_next_dump
+            .insert((l3vxlan_ifindex, router_mac));
+    }
+
+    /// Queue one keyed `lookup_l3_vxlan_fdb` failure.
+    pub fn inject_l3_fdb_lookup_failure(&self) {
+        self.state.lock().expect("poisoned").l3_fdb_lookup_failures += 1;
     }
 
     /// Queue one `dump_l3_adoption_candidates` failure — the next

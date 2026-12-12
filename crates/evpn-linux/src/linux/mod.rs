@@ -665,6 +665,16 @@ impl Dataplane for LinuxDataplane {
         l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs, prior_tables).await
     }
 
+    async fn lookup_l3_vxlan_fdb(
+        &mut self,
+        vrf_id: IpVrfId,
+        l3vxlan_ifindex: u32,
+        router_mac: MacAddress,
+    ) -> Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError> {
+        l3_adoption::lookup_l3_vxlan_fdb(&mut self.fdb_request, vrf_id, l3vxlan_ifindex, router_mac)
+            .await
+    }
+
     async fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,

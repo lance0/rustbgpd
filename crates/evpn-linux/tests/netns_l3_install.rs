@@ -1039,6 +1039,39 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
     assert_fdb_present(&fdb_before, &format_mac(single_router_mac), nh_a);
     assert_fdb_nhid_present(&fdb_before, &format_mac(group_router_mac), L3_AA_GROUP_NHID);
 
+    // Verify keyed RTM_GETNEIGH lookup against the real kernel for both live
+    // rows before deleting them, and Absent after deletion.
+    let mut probe_dp = LinuxDataplane::connect()
+        .await
+        .expect("probe netlink connect");
+    let l3vxlan_ifindex = std::fs::read_to_string("/sys/class/net/l3vxlan-test/ifindex")
+        .expect("read l3vxlan-test ifindex")
+        .trim()
+        .parse::<u32>()
+        .expect("parse l3vxlan-test ifindex");
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, single_router_mac)
+            .await
+            .expect("keyed lookup live single-dst row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
+            rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::SingleDst {
+                dst: Some(nh_a.parse().unwrap()),
+            }
+        )
+    );
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
+            .await
+            .expect("keyed lookup live group row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
+            rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::NexthopGroup {
+                nh_id: L3_AA_GROUP_NHID,
+            }
+        )
+    );
+
     // Delete both Router-MAC FDB rows behind the daemon's back while leaving
     // the VRF routes, L3 neighbors, and nexthop group IDs intact.
     let single_mac_str = format_mac(single_router_mac);
@@ -1065,12 +1098,27 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
     let fdb_deleted = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
     assert_fdb_absent(&fdb_deleted, &single_mac_str);
     assert_fdb_absent(&fdb_deleted, &group_mac_str);
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, single_router_mac)
+            .await
+            .expect("keyed lookup deleted single-dst row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Absent
+    );
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
+            .await
+            .expect("keyed lookup deleted group row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Absent
+    );
 
     // Drain any stale queued reports, then wait for two full periodic drift
     // ticks (> 2 * 500 ms) so at least one steady-state drift pass executes
     // after the deletions.
     while report_rx.try_recv().is_ok() {}
     let mut drift_reports = 0u32;
+    let mut repaired_total = 0u64;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     while drift_reports < 2 {
         let report = tokio::time::timeout_at(deadline, report_rx.recv())
@@ -1080,8 +1128,9 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         assert_eq!(
             report.ip_vrf_installed_routes.get(&vrf_id),
             Some(&2),
-            "installed route count stays 2 while Router-MAC FDB rows are gone"
+            "installed route count stays 2 while Router-MAC FDB rows are repaired"
         );
+        repaired_total += report.fdb_nhg_drift_counters.l3_fdb_repaired;
         drift_reports += 1;
     }
 
@@ -1094,6 +1143,10 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         .expect("actor shutdown timeout")
         .expect("actor join");
 
+    assert_eq!(
+        repaired_total, 2,
+        "both deleted Router-MAC FDB rows must be counted in l3_fdb_repaired"
+    );
     assert_fdb_present(&fdb_after, &single_mac_str, nh_a);
     assert_fdb_nhid_present(&fdb_after, &group_mac_str, L3_AA_GROUP_NHID);
 }

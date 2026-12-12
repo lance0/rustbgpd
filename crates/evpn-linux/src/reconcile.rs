@@ -892,6 +892,10 @@ struct ActorState {
     /// kernel row occupies the exact key (route / neighbor / L3VXLAN
     /// FDB). Same warn-once discipline as `warned_foreign_fdb`.
     warned_foreign_l3: BTreeSet<L3OpKey>,
+    /// L3VXLAN Router-MAC FDB keys that already logged a drift-repair warning
+    /// and must stay at `debug!` until one full census observes the expected
+    /// kernel row intact.
+    warned_l3_fdb_drift: BTreeSet<(u32, MacAddress)>,
     /// LAN-290: NHIDs inside rustbgpd's reserved ranges whose kernel
     /// object is shape-conflicting (written by a co-resident netlink
     /// agent in violation of the single-writer contract). Each ID is
@@ -1145,6 +1149,7 @@ impl ActorState {
             warned_ipv6_fallback: BTreeSet::new(),
             warned_foreign_fdb: BTreeSet::new(),
             warned_foreign_l3: BTreeSet::new(),
+            warned_l3_fdb_drift: BTreeSet::new(),
             foreign_nhids: BTreeSet::new(),
             foreign_since_report: ForeignStateCounters::default(),
             warned_managed_netdevs: BTreeSet::new(),
@@ -2563,9 +2568,95 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // its backoff state.
             let planned_l3_keys: BTreeSet<L3OpKey> =
                 l3_plan.ops.iter().filter_map(l3_op_key).collect();
-            self.state
-                .l3_retry
-                .retain(|key| planned_l3_keys.contains(key));
+            let touched_l3_fdb_keys: BTreeSet<(u32, MacAddress)> = l3_plan
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DataplaneOp::AddL3VxlanFdb {
+                        l3vxlan_ifindex,
+                        router_mac,
+                        ..
+                    }
+                    | DataplaneOp::RemoveL3VxlanFdb {
+                        l3vxlan_ifindex,
+                        router_mac,
+                        ..
+                    }
+                    | DataplaneOp::InstallL3FdbNhg {
+                        l3vxlan_ifindex,
+                        router_mac,
+                        ..
+                    }
+                    | DataplaneOp::RemoveL3FdbNhg {
+                        l3vxlan_ifindex,
+                        router_mac,
+                        ..
+                    } => Some((*l3vxlan_ifindex, *router_mac)),
+                    _ => None,
+                })
+                .collect();
+            // Retain backoff entries for planned ops AND for currently owned
+            // L3VXLAN FDB rows (single-dst or active group) whose drift repair
+            // failed transiently so retries follow backoff instead of running
+            // on every reconcile pass.
+            let l3_owned_ref = &self.state.l3_owned;
+            let l3_groups_ref = &self.state.l3_groups;
+            self.state.l3_retry.retain(|key| {
+                if planned_l3_keys.contains(key) {
+                    return true;
+                }
+                match *key {
+                    L3OpKey::Fdb {
+                        l3vxlan_ifindex,
+                        router_mac,
+                    } => {
+                        l3_owned_ref
+                            .kernel_fdb
+                            .contains_key(&(l3vxlan_ifindex, router_mac))
+                            || l3_groups_ref.iter_groups().any(|(gk, g)| {
+                                gk.l3vxlan_ifindex == l3vxlan_ifindex
+                                    && gk.router_mac == router_mac
+                                    && !g.ref_routes.is_empty()
+                                    && g.displaced.is_none()
+                            })
+                    }
+                    _ => false,
+                }
+            });
+            // If a single-destination Router-MAC FDB row carries our ownership
+            // markers with a drifted destination while its last prefix is being
+            // withdrawn in this pass, align the receipt value to the observed
+            // marked destination so withdrawal revalidation authorizes deletion
+            // instead of stranding the drifted row. Unmarked foreign rows stay
+            // in `live.foreign_fdb` and remain spared.
+            if !l3_guard_failed && let Some(live) = &l3_live {
+                for op in &l3_plan.ops {
+                    if let DataplaneOp::RemoveL3VxlanFdb {
+                        vrf_id,
+                        l3vxlan_ifindex,
+                        router_mac,
+                    } = op
+                    {
+                        let key = (*l3vxlan_ifindex, *router_mac);
+                        if live.foreign_fdb.contains(&key)
+                            || live.verified_scopes.get(vrf_id).map(|&(_, idx)| idx)
+                                != Some(*l3vxlan_ifindex)
+                        {
+                            continue;
+                        }
+                        if let Some(row) = live.l3vxlan_fdb.get(&key)
+                            && row.vrf_id == *vrf_id
+                            && let AdoptedL3VxlanFdbTarget::SingleDst {
+                                dst: Some(observed_dst),
+                            } = row.target
+                            && let Some(receipt) = self.state.l3_owned.kernel_fdb.get_mut(&key)
+                            && receipt.vrf_id == *vrf_id
+                        {
+                            receipt.value = observed_dst;
+                        }
+                    }
+                }
+            }
             let l3_now_ms = self.state.now_ms();
             // Apply-time fail-stop: an `AddRemoteIpRoute` whose
             // prerequisite `AddL3Neighbor` or `AddL3VxlanFdb` failed
@@ -3002,6 +3093,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
 
+            if !l3_guard_failed && let Some(live) = &l3_live {
+                self.reconcile_l3_fdb_drift(
+                    live,
+                    &ready_l3vxlan_ifindex,
+                    &touched_l3_fdb_keys,
+                    l3_now_ms,
+                    &mut blocked_l3_now,
+                    &mut l3_pass_had_failures,
+                )
+                .await;
+            }
+
             // LAN-283 warn-once sync: keys that left the blocked set
             // are pruned so a later re-block warns fresh. Only when
             // the guard actually ran — a failed / unscoped pass must
@@ -3032,6 +3135,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.last_l3_drop_counts.clear();
             self.state.l3_permanent_failures.clear();
             self.state.warned_foreign_l3.clear();
+            self.state.warned_l3_fdb_drift.clear();
             // No L3 intent — clear any leftover retry entries so a
             // removed VRF's stale deadlines cannot keep waking the
             // actor.
@@ -4409,6 +4513,331 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 "drift: preserving unreferenced L3 tagged NHIDs until IP-VRF adoption context is available"
             );
         }
+    }
+
+    /// Reconcile owned L3VXLAN Router-MAC FDB rows (both single-destination
+    /// and group-backed) against the complete L3 census already fetched for
+    /// this pass (`l3_live`). Zero extra netlink dumps are issued.
+    ///
+    /// Rules enforced here:
+    /// - Never compare any `(ifindex, router_mac)` key that this pass's plan
+    ///   installed, replaced, or removed (`touched_l3_fdb_keys`), because
+    ///   `live` was read before those writes executed.
+    /// - Check `live.foreign_fdb` first so an unmarked / foreign-tagged row is
+    ///   never overwritten.
+    /// - Require both a `Ready` VRF at `ifindex` and a verified census scope
+    ///   at `ifindex` so failed or partial reads perform zero repairs.
+    /// - Attempt at most one repair per key per read; failed repairs back off
+    ///   through `l3_retry`. Log `warn!` on the first repair of a key and
+    ///   `debug!` on subsequent repairs until one full read observes the
+    ///   expected row intact.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-destination and group Router-MAC FDB drift share one ordered census pass"
+    )]
+    async fn reconcile_l3_fdb_drift(
+        &mut self,
+        live: &crate::l3_adoption::L3AdoptionDump,
+        ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
+        touched_l3_fdb_keys: &BTreeSet<(u32, MacAddress)>,
+        l3_now_ms: u64,
+        blocked_l3_now: &mut BTreeSet<L3OpKey>,
+        l3_pass_had_failures: &mut bool,
+    ) {
+        let single_dst_entries: Vec<(
+            (u32, MacAddress),
+            crate::l3_diff::L3ResolutionReceipt<IpAddr>,
+        )> = self
+            .state
+            .l3_owned
+            .kernel_fdb
+            .iter()
+            .map(|(&k, &r)| (k, r))
+            .collect();
+        for (key @ (ifindex, router_mac), receipt) in single_dst_entries {
+            self.state.progress.checkpoint();
+            if touched_l3_fdb_keys.contains(&key) {
+                continue;
+            }
+            if ready_l3vxlan_ifindex.get(&receipt.vrf_id) != Some(&ifindex)
+                || live
+                    .verified_scopes
+                    .get(&receipt.vrf_id)
+                    .map(|&(_, idx)| idx)
+                    != Some(ifindex)
+            {
+                continue;
+            }
+            if live.foreign_fdb.contains(&key) {
+                continue;
+            }
+            let expected = AdoptedL3VxlanFdbTarget::SingleDst {
+                dst: Some(receipt.value),
+            };
+            let observed = live.l3vxlan_fdb.get(&key).map(|row| row.target);
+            let op_key = L3OpKey::Fdb {
+                l3vxlan_ifindex: ifindex,
+                router_mac,
+            };
+            if observed == Some(expected) {
+                self.state.warned_l3_fdb_drift.remove(&key);
+                self.state.l3_retry.record_success(op_key);
+                continue;
+            }
+            if self
+                .state
+                .l3_retry
+                .next_due_for(op_key)
+                .is_some_and(|due| due > l3_now_ms)
+            {
+                *l3_pass_had_failures = true;
+                continue;
+            }
+            // Confirm with one keyed lookup before repairing or reporting
+            // drift: a full `AF_BRIDGE` dump can silently omit a live row
+            // during concurrent deletes without setting `NLM_F_DUMP_INTR`.
+            let confirmed = match self
+                .dataplane
+                .lookup_l3_vxlan_fdb(receipt.vrf_id, ifindex, router_mac)
+                .await
+            {
+                Ok(crate::dataplane::L3VxlanFdbLookup::Owned(target)) if target == expected => {
+                    self.state.warned_l3_fdb_drift.remove(&key);
+                    self.state.l3_retry.record_success(op_key);
+                    continue;
+                }
+                Ok(crate::dataplane::L3VxlanFdbLookup::Foreign) => {
+                    if !self.state.warned_foreign_l3.contains(&op_key) {
+                        self.state.foreign_since_report.replaces_blocked += 1;
+                        tracing::warn!(
+                            vrf_id = receipt.vrf_id.as_u32(),
+                            l3vxlan_ifindex = ifindex,
+                            %router_mac,
+                            "drift: keyed lookup found a foreign L3VXLAN FDB row; repair withheld (fail-closed)"
+                        );
+                    }
+                    blocked_l3_now.insert(op_key);
+                    *l3_pass_had_failures = true;
+                    continue;
+                }
+                Ok(crate::dataplane::L3VxlanFdbLookup::Absent) => None,
+                Ok(crate::dataplane::L3VxlanFdbLookup::Owned(other)) => Some(other),
+                Err(e) => {
+                    *l3_pass_had_failures = true;
+                    tracing::debug!(
+                        error = %e,
+                        vrf_id = receipt.vrf_id.as_u32(),
+                        l3vxlan_ifindex = ifindex,
+                        %router_mac,
+                        "drift: keyed L3VXLAN FDB confirmation lookup failed; leaving row untouched until next read"
+                    );
+                    continue;
+                }
+            };
+            let repair_op = DataplaneOp::AddL3VxlanFdb {
+                vrf_id: receipt.vrf_id,
+                l3vxlan_ifindex: ifindex,
+                router_mac,
+                next_hop: receipt.value,
+            };
+            match self.dataplane.apply(&repair_op).await {
+                Ok(()) => {
+                    self.state.l3_retry.record_success(op_key);
+                    self.state.fdb_nhg_drift_since_report.l3_fdb_repaired += 1;
+                    if self.state.warned_l3_fdb_drift.insert(key) {
+                        tracing::warn!(
+                            vrf_id = receipt.vrf_id.as_u32(),
+                            l3vxlan_ifindex = ifindex,
+                            %router_mac,
+                            expected_dst = %receipt.value,
+                            observed = ?confirmed,
+                            "drift: repaired missing or mismatched single-destination L3VXLAN Router-MAC FDB row"
+                        );
+                    } else {
+                        tracing::debug!(
+                            vrf_id = receipt.vrf_id.as_u32(),
+                            l3vxlan_ifindex = ifindex,
+                            %router_mac,
+                            expected_dst = %receipt.value,
+                            observed = ?confirmed,
+                            "drift: repaired single-destination L3VXLAN Router-MAC FDB row again"
+                        );
+                    }
+                }
+                Err(e) => {
+                    *l3_pass_had_failures = true;
+                    let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
+                    let retry_in_ms =
+                        u32::try_from(next_due_ms.saturating_sub(l3_now_ms)).unwrap_or(u32::MAX);
+                    tracing::warn!(
+                        error = %e,
+                        retry_in_ms,
+                        vrf_id = receipt.vrf_id.as_u32(),
+                        l3vxlan_ifindex = ifindex,
+                        %router_mac,
+                        expected_dst = %receipt.value,
+                        "drift: failed to repair single-destination L3VXLAN Router-MAC FDB row; retrying on backoff"
+                    );
+                }
+            }
+        }
+
+        let active_groups: Vec<(crate::group_state::L3NhgKey, u32)> = self
+            .state
+            .l3_groups
+            .iter_groups()
+            .filter(|(_, g)| !g.ref_routes.is_empty() && g.displaced.is_none())
+            .map(|(&k, g)| (k, g.id))
+            .collect();
+        for (group_key, group_id) in active_groups {
+            self.state.progress.checkpoint();
+            let ifindex = group_key.l3vxlan_ifindex;
+            let router_mac = group_key.router_mac;
+            let key = (ifindex, router_mac);
+            if touched_l3_fdb_keys.contains(&key) {
+                continue;
+            }
+            if ready_l3vxlan_ifindex.get(&group_key.vrf_id) != Some(&ifindex)
+                || live
+                    .verified_scopes
+                    .get(&group_key.vrf_id)
+                    .map(|&(_, idx)| idx)
+                    != Some(ifindex)
+            {
+                continue;
+            }
+            let op_key = L3OpKey::Fdb {
+                l3vxlan_ifindex: ifindex,
+                router_mac,
+            };
+            if live.foreign_fdb.contains(&key) {
+                if !self.state.warned_foreign_l3.contains(&op_key) {
+                    self.state.foreign_since_report.replaces_blocked += 1;
+                    tracing::warn!(
+                        vrf_id = group_key.vrf_id.as_u32(),
+                        l3vxlan_ifindex = ifindex,
+                        %router_mac,
+                        nh_id = group_id,
+                        "drift: foreign L3VXLAN FDB row occupies Router-MAC key; repair withheld (fail-closed)"
+                    );
+                }
+                blocked_l3_now.insert(op_key);
+                *l3_pass_had_failures = true;
+                continue;
+            }
+            let expected = AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: group_id };
+            let observed = live.l3vxlan_fdb.get(&key).map(|row| row.target);
+            if observed == Some(expected) {
+                self.state.warned_l3_fdb_drift.remove(&key);
+                self.state.l3_retry.record_success(op_key);
+                continue;
+            }
+            if self
+                .state
+                .l3_retry
+                .next_due_for(op_key)
+                .is_some_and(|due| due > l3_now_ms)
+            {
+                *l3_pass_had_failures = true;
+                continue;
+            }
+            let confirmed = match self
+                .dataplane
+                .lookup_l3_vxlan_fdb(group_key.vrf_id, ifindex, router_mac)
+                .await
+            {
+                Ok(crate::dataplane::L3VxlanFdbLookup::Owned(target)) if target == expected => {
+                    self.state.warned_l3_fdb_drift.remove(&key);
+                    self.state.l3_retry.record_success(op_key);
+                    continue;
+                }
+                Ok(crate::dataplane::L3VxlanFdbLookup::Foreign) => {
+                    if !self.state.warned_foreign_l3.contains(&op_key) {
+                        self.state.foreign_since_report.replaces_blocked += 1;
+                        tracing::warn!(
+                            vrf_id = group_key.vrf_id.as_u32(),
+                            l3vxlan_ifindex = ifindex,
+                            %router_mac,
+                            nh_id = group_id,
+                            "drift: keyed lookup found a foreign L3VXLAN FDB row; repair withheld (fail-closed)"
+                        );
+                    }
+                    blocked_l3_now.insert(op_key);
+                    *l3_pass_had_failures = true;
+                    continue;
+                }
+                Ok(crate::dataplane::L3VxlanFdbLookup::Absent) => None,
+                Ok(crate::dataplane::L3VxlanFdbLookup::Owned(other)) => Some(other),
+                Err(e) => {
+                    *l3_pass_had_failures = true;
+                    tracing::debug!(
+                        error = %e,
+                        vrf_id = group_key.vrf_id.as_u32(),
+                        l3vxlan_ifindex = ifindex,
+                        %router_mac,
+                        nh_id = group_id,
+                        "drift: keyed L3VXLAN FDB confirmation lookup failed; leaving row untouched until next read"
+                    );
+                    continue;
+                }
+            };
+            match self
+                .dataplane
+                .install_l3_fdb_nhg_row(ifindex, router_mac, group_id)
+                .await
+            {
+                Ok(()) => {
+                    self.state.l3_retry.record_success(op_key);
+                    self.state.fdb_nhg_drift_since_report.l3_fdb_repaired += 1;
+                    if self.state.warned_l3_fdb_drift.insert(key) {
+                        tracing::warn!(
+                            vrf_id = group_key.vrf_id.as_u32(),
+                            l3vxlan_ifindex = ifindex,
+                            %router_mac,
+                            nh_id = group_id,
+                            observed = ?confirmed,
+                            "drift: repaired missing or mismatched group-backed L3VXLAN Router-MAC FDB row"
+                        );
+                    } else {
+                        tracing::debug!(
+                            vrf_id = group_key.vrf_id.as_u32(),
+                            l3vxlan_ifindex = ifindex,
+                            %router_mac,
+                            nh_id = group_id,
+                            observed = ?confirmed,
+                            "drift: repaired group-backed L3VXLAN Router-MAC FDB row again"
+                        );
+                    }
+                }
+                Err(e) => {
+                    *l3_pass_had_failures = true;
+                    let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
+                    let retry_in_ms =
+                        u32::try_from(next_due_ms.saturating_sub(l3_now_ms)).unwrap_or(u32::MAX);
+                    tracing::warn!(
+                        error = %e,
+                        retry_in_ms,
+                        vrf_id = group_key.vrf_id.as_u32(),
+                        l3vxlan_ifindex = ifindex,
+                        %router_mac,
+                        nh_id = group_id,
+                        "drift: failed to repair group-backed L3VXLAN Router-MAC FDB row; retrying on backoff"
+                    );
+                }
+            }
+        }
+
+        // Drop warn-once entries for Router-MAC keys no longer owned by either
+        // single-destination or active group state so a later re-advertised
+        // key warns fresh if it drifts.
+        self.state.warned_l3_fdb_drift.retain(|key| {
+            self.state.l3_owned.kernel_fdb.contains_key(key)
+                || self.state.l3_groups.iter_groups().any(|(gk, g)| {
+                    !g.ref_routes.is_empty()
+                        && g.displaced.is_none()
+                        && (gk.l3vxlan_ifindex, gk.router_mac) == *key
+                })
+        });
     }
 
     async fn repair_l3_nhg_members(

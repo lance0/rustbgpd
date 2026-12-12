@@ -10412,6 +10412,10 @@ async fn l3_fdb_drift_restores_deleted_group_router_mac_row() {
         "route stays installed while its Router-MAC FDB row is repaired"
     );
     assert_eq!(
+        drift_report.fdb_nhg_drift_counters.l3_fdb_repaired, 1,
+        "repaired group Router-MAC FDB row must increment l3_fdb_repaired"
+    );
+    assert_eq!(
         h.handle
             .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
         Some(group_id),
@@ -10469,6 +10473,10 @@ async fn l3_fdb_drift_restores_deleted_single_dst_router_mac_row() {
         Some(&1),
         "route stays installed while its Router-MAC FDB row is repaired"
     );
+    assert_eq!(
+        drift_report.fdb_nhg_drift_counters.l3_fdb_repaired, 1,
+        "repaired single-dst Router-MAC FDB row must increment l3_fdb_repaired"
+    );
     let restored = h.handle.l3_vxlan_fdb();
     let row = restored
         .get(&(L3_IFINDEX, l3_router_mac()))
@@ -10479,6 +10487,591 @@ async fn l3_fdb_drift_restores_deleted_single_dst_router_mac_row() {
             next_hop: ipa("10.0.0.2"),
         }
     );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_replaces_wrong_single_dst_when_still_wanted() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            l3_prefix(),
+            ipa("10.0.0.2"),
+            l3_vrf_id().as_u32(),
+            l3_router_mac(),
+        ),
+    );
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let initial = wait_for_generation(&mut h, 1).await;
+    assert_eq!(initial.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+
+    // Overwrite our marked row with a wrong destination while the prefix stays desired.
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac(), ipa("10.0.0.99"), true);
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let drift_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("periodic drift tick report")
+        .expect("report channel open");
+    assert_eq!(drift_report.fdb_nhg_drift_counters.l3_fdb_repaired, 1);
+    let row = h
+        .handle
+        .l3_vxlan_fdb()
+        .remove(&(L3_IFINDEX, l3_router_mac()))
+        .expect("row must remain present after replace");
+    assert_eq!(
+        row.target,
+        rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
+            next_hop: ipa("10.0.0.2"),
+        }
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_deletes_wrong_single_dst_when_withdrawn_in_same_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            l3_prefix(),
+            ipa("10.0.0.2"),
+            l3_vrf_id().as_u32(),
+            l3_router_mac(),
+        ),
+    );
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // Overwrite our marked row with a wrong destination AND withdraw the prefix
+    // in the same pass: the wrong-destination row must be deleted, not stranded.
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac(), ipa("10.0.0.99"), true);
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let withdraw = wait_for_generation(&mut h, 2).await;
+    assert_eq!(withdraw.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert!(
+        !h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac()),
+        "wrong-destination marked single-dst row must be deleted when withdrawn in the same pass"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_replaces_wrong_group_nhid_when_still_wanted() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    h.intent_tx
+        .send(l3_intent(
+            1,
+            l3_ip_vrfs(),
+            l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h
+        .handle
+        .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+        .unwrap();
+
+    // Point our marked FDB row at a different L3-tagged NHID.
+    h.handle
+        .pre_load_l3_vxlan_fdb_nhg(L3_IFINDEX, l3_router_mac(), group_id + 10, true);
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let drift_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("periodic drift tick report")
+        .expect("report channel open");
+    assert_eq!(drift_report.fdb_nhg_drift_counters.l3_fdb_repaired, 1);
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        Some(group_id)
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_repeated_delete_repairs_once_per_read() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    h.intent_tx
+        .send(l3_intent(
+            1,
+            l3_ip_vrfs(),
+            l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let calls_after_install = h.handle.install_l3_fdb_nhg_row_calls();
+    assert_eq!(calls_after_install, 1);
+
+    // Repeated external deletions: at most one repair per read, never a loop.
+    for round in 1..=2u64 {
+        let _ = h
+            .handle
+            .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+            .await
+            .expect("drift report")
+            .expect("report channel open");
+        assert_eq!(report.fdb_nhg_drift_counters.l3_fdb_repaired, 1);
+        assert_eq!(
+            h.handle.install_l3_fdb_nhg_row_calls(),
+            calls_after_install + round
+        );
+    }
+
+    // One full healthy read: zero repairs.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let healthy = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("healthy report")
+        .expect("report channel open");
+    assert_eq!(healthy.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert_eq!(
+        h.handle.install_l3_fdb_nhg_row_calls(),
+        calls_after_install + 2
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_failed_group_row_install_uses_retry_backoff() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let prefixes = l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")]);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h
+        .handle
+        .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+        .unwrap();
+    let calls_before = h.handle.install_l3_fdb_nhg_row_calls();
+
+    // Delete the group FDB row and fail the first repair attempt transiently.
+    let _ = h
+        .handle
+        .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac());
+    h.handle.inject_failure_io(None);
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), prefixes.clone()))
+        .unwrap();
+    let failed_report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(failed_report.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), calls_before + 1);
+    assert!(
+        !h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+    );
+
+    // Triggering another pass immediately (before backoff elapses) must NOT retry.
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let deferred_report = wait_for_generation(&mut h, 3).await;
+    assert_eq!(deferred_report.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert_eq!(
+        h.handle.install_l3_fdb_nhg_row_calls(),
+        calls_before + 1,
+        "failed group-row repair must honor l3_retry backoff, not retry every pass"
+    );
+
+    // Advance past the backoff window: the actor wakes on l3_retry and repairs it.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let retry_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("backoff retry report")
+        .expect("report channel open");
+    assert_eq!(retry_report.fdb_nhg_drift_counters.l3_fdb_repaired, 1);
+    assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), calls_before + 2);
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        Some(group_id)
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_skips_touched_keys_and_does_not_repair_fresh_install() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let single_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xc1]);
+    let group_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xc2]);
+    let single_prefix =
+        EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24));
+    let group_prefix = l3_prefix();
+
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            single_prefix,
+            ipa("10.0.0.4"),
+            l3_vrf_id().as_u32(),
+            single_mac,
+        ),
+    );
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::all_active(
+            group_prefix,
+            vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            l3_vrf_id().as_u32(),
+            group_mac,
+        )
+        .unwrap(),
+    );
+
+    // Pass 1 (install both): live read predates the writes, so touched keys must be skipped.
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let pass1 = wait_for_generation(&mut h, 1).await;
+    assert_eq!(pass1.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+
+    // Pass 2 (nothing deleted): neither freshly installed row is "repaired".
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let pass2 = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("pass 2 report")
+        .expect("report channel open");
+    assert_eq!(pass2.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+
+    // Pass 3 (replace single-dst next hop): touched key must not be counted as drift repair.
+    let mut updated = RemoteIpPrefixTable::new();
+    updated.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            single_prefix,
+            ipa("10.0.0.5"),
+            l3_vrf_id().as_u32(),
+            single_mac,
+        ),
+    );
+    updated.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::all_active(
+            group_prefix,
+            vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            l3_vrf_id().as_u32(),
+            group_mac,
+        )
+        .unwrap(),
+    );
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), updated))
+        .unwrap();
+    let pass3 = wait_for_generation(&mut h, 2).await;
+    assert_eq!(pass3.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+
+    // Pass 4 (withdraw both): removed keys must not trigger repair.
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let pass4 = wait_for_generation(&mut h, 3).await;
+    assert_eq!(pass4.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_preserves_foreign_row_and_fails_closed_on_bad_census() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let single_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xd1]);
+    let group_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xd2]);
+    let single_prefix =
+        EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24));
+    let group_prefix = l3_prefix();
+
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            single_prefix,
+            ipa("10.0.0.4"),
+            l3_vrf_id().as_u32(),
+            single_mac,
+        ),
+    );
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::all_active(
+            group_prefix,
+            vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            l3_vrf_id().as_u32(),
+            group_mac,
+        )
+        .unwrap(),
+    );
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h
+        .handle
+        .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, group_mac)
+        .unwrap();
+
+    // 1. Replace both with unmarked foreign rows: neither may be overwritten.
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, single_mac, ipa("10.9.9.1"), false);
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, group_mac, ipa("10.9.9.2"), false);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let foreign_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("foreign report")
+        .expect("report channel open");
+    assert_eq!(foreign_report.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert!(foreign_report.foreign_state_counters.owned_relinquished >= 1);
+    assert!(foreign_report.foreign_state_counters.replaces_blocked >= 1);
+    let fdb_after_foreign = h.handle.l3_vxlan_fdb();
+    assert!(!fdb_after_foreign[&(L3_IFINDEX, single_mac)].marked);
+    assert!(!fdb_after_foreign[&(L3_IFINDEX, group_mac)].marked);
+
+    // 2. Remove the foreign rows AND fail the census: fail closed (zero repairs).
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, single_mac);
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, group_mac);
+    h.handle.inject_l3_adoption_dump_failure();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let failed_census = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("failed census report")
+        .expect("report channel open");
+    assert_eq!(failed_census.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert!(!h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, single_mac));
+    assert!(!h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, group_mac));
+
+    // 3. Next healthy census restores the group row via drift repair (single-dst
+    //    was relinquished on foreign takeover and is restored via normal diff).
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let recovered = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("recovered report")
+        .expect("report channel open");
+    assert_eq!(recovered.fdb_nhg_drift_counters.l3_fdb_repaired, 1);
+    assert_eq!(
+        h.handle.kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, group_mac),
+        Some(group_id)
+    );
+    assert!(h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, single_mac));
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_adds_zero_extra_l3_census_reads_per_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let single_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe1]);
+    let group_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe2]);
+    let single_prefix =
+        EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24));
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            single_prefix,
+            ipa("10.0.0.4"),
+            l3_vrf_id().as_u32(),
+            single_mac,
+        ),
+    );
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::all_active(
+            l3_prefix(),
+            vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            l3_vrf_id().as_u32(),
+            group_mac,
+        )
+        .unwrap(),
+    );
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // Healthy pass: exactly 1 L3 census read and 0 keyed lookups.
+    let before_healthy = h.handle.l3_adoption_dump_calls();
+    let lookups_before_healthy = h.handle.l3_fdb_lookup_calls();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let healthy = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("healthy pass")
+        .expect("report channel open");
+    assert_eq!(healthy.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert_eq!(
+        h.handle.l3_adoption_dump_calls() - before_healthy,
+        1,
+        "healthy pass must issue exactly one L3 census read"
+    );
+    assert_eq!(
+        h.handle.l3_fdb_lookup_calls() - lookups_before_healthy,
+        0,
+        "healthy pass must issue zero keyed L3VXLAN FDB lookups"
+    );
+
+    // Repair pass (both single-dst and group rows deleted): still exactly 1 L3 census read.
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, single_mac);
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, group_mac);
+    let before_repair = h.handle.l3_adoption_dump_calls();
+    let lookups_before_repair = h.handle.l3_fdb_lookup_calls();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let repaired = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("repair pass")
+        .expect("report channel open");
+    assert_eq!(repaired.fdb_nhg_drift_counters.l3_fdb_repaired, 2);
+    assert_eq!(
+        h.handle.l3_adoption_dump_calls() - before_repair,
+        1,
+        "L3 Router-MAC FDB repair must reuse the pass's existing L3 census read (zero extra reads)"
+    );
+    assert_eq!(
+        h.handle.l3_fdb_lookup_calls() - lookups_before_repair,
+        2,
+        "each missing row must be confirmed once via keyed lookup before repair"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_omitted_live_row_is_confirmed_without_repair_or_drift() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let single_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xf1]);
+    let group_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xf2]);
+    let single_prefix =
+        EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24));
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            single_prefix,
+            ipa("10.0.0.4"),
+            l3_vrf_id().as_u32(),
+            single_mac,
+        ),
+    );
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::all_active(
+            l3_prefix(),
+            vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            l3_vrf_id().as_u32(),
+            group_mac,
+        )
+        .unwrap(),
+    );
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h
+        .handle
+        .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, group_mac)
+        .unwrap();
+
+    // 1. Simulate a clean-DONE AF_BRIDGE dump that silently omits both live
+    //    Router-MAC rows. The keyed lookup must confirm both are still intact
+    //    and neither rewrite anything nor report drift.
+    let ops_before = h.handle.apply_count();
+    let group_writes_before = h.handle.install_l3_fdb_nhg_row_calls();
+    let lookups_before = h.handle.l3_fdb_lookup_calls();
+    h.handle
+        .omit_l3_vxlan_fdb_in_next_dump(L3_IFINDEX, single_mac);
+    h.handle
+        .omit_l3_vxlan_fdb_in_next_dump(L3_IFINDEX, group_mac);
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let omitted_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("omitted dump report")
+        .expect("report channel open");
+    assert_eq!(
+        omitted_report.fdb_nhg_drift_counters.l3_fdb_repaired, 0,
+        "omitted-but-live rows must not report drift repair"
+    );
+    assert_eq!(
+        h.handle.l3_fdb_lookup_calls() - lookups_before,
+        2,
+        "both omitted rows must be confirmed via keyed lookup"
+    );
+    assert_eq!(
+        h.handle.apply_count(),
+        ops_before,
+        "confirmed live single-dst row must not trigger any dataplane write"
+    );
+    assert_eq!(
+        h.handle.install_l3_fdb_nhg_row_calls(),
+        group_writes_before,
+        "confirmed live group row must not trigger any dataplane write"
+    );
+    assert_eq!(
+        h.handle.kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, group_mac),
+        Some(group_id)
+    );
+    assert!(h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, single_mac));
+
+    // 2. If the keyed lookup itself fails while a dump omits a row, do not
+    //    drop ownership, write, or report drift; let the next read try again.
+    h.handle
+        .omit_l3_vxlan_fdb_in_next_dump(L3_IFINDEX, single_mac);
+    h.handle.inject_l3_fdb_lookup_failure();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let err_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("lookup error report")
+        .expect("report channel open");
+    assert_eq!(err_report.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+    assert_eq!(h.handle.apply_count(), ops_before);
+    assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), group_writes_before);
 
     h.shutdown().await;
 }
