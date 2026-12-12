@@ -426,11 +426,7 @@ async fn guard_or_legacy_dump(
     full: impl Future<Output = Result<FdbDump, DataplaneError>>,
 ) -> Result<FdbDump, DataplaneError> {
     match scoped {
-        Err(DataplaneError::Io(err))
-            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) =>
-        {
-            full.await
-        }
+        Err(error) if error.is_unsupported_read() => full.await,
         result => result,
     }
 }

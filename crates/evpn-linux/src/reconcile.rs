@@ -1208,8 +1208,9 @@ struct ActorState {
     confirm_remote_fdb_backoff: Option<Duration>,
     /// Resume position `(last_failed, key)` when a pass stops at the
     /// per-pass lookup count or time cap, so the next pass finishes the round
-    /// and stops instead of hot-looping over the first 1,000 keys.
-    confirm_remote_fdb_cursor: Option<(Option<Instant>, FdbVlanKey)>,
+    /// and stops instead of hot-looping over the first 1,000 keys. Stored
+    /// with the intent generation the round started with.
+    confirm_remote_fdb_cursor: Option<(u64, (Option<Instant>, FdbVlanKey))>,
     /// Keys whose keyed remote-FDB lookup hit a real error, with the time of
     /// the last error. They run after untried keys, longest wait first, so
     /// one key that always fails cannot starve another.
@@ -5330,10 +5331,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .collect();
         sorted.sort_unstable();
 
-        let mut start = self
-            .state
-            .confirm_remote_fdb_cursor
-            .map_or(0, |cursor| sorted.partition_point(|entry| *entry < cursor));
+        let generation = self.state.last_intent_generation;
+        let (round_generation, mut start) = match self.state.confirm_remote_fdb_cursor {
+            Some((started, cursor)) => (started, sorted.partition_point(|entry| *entry < cursor)),
+            None => (generation, 0),
+        };
         if start >= sorted.len() {
             self.state.confirm_remote_fdb_cursor = None;
             start = 0;
@@ -5359,7 +5361,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 for &(_, rem_key) in &sorted[idx..] {
                     unconfirmed.insert(rem_key);
                 }
-                self.state.confirm_remote_fdb_cursor = Some(sort_key);
+                self.state.confirm_remote_fdb_cursor = Some((round_generation, sort_key));
                 self.state.confirm_remote_fdb_followup =
                     Some(Instant::now() + self.config.coalesce_window);
                 stopped_early = true;
@@ -5384,6 +5386,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         ?vlan,
                         "remote FDB confirmation skipped: VXLAN target not found for VNI"
                     );
+                }
+                // Every retry gets the same answer, so the dump has to decide.
+                Err(error) if error.is_unsupported_read() => {
+                    self.state.confirm_remote_fdb_failed.remove(&key);
                 }
                 Err(DataplaneError::InvalidArgument(reason)) => {
                     unconfirmed.insert(key);
@@ -5429,7 +5435,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if !stopped_early {
             self.state.confirm_remote_fdb_cursor = None;
             self.state.confirm_remote_fdb_backoff = None;
-            self.state.confirm_remote_fdb_followup = None;
+            // This pass left out the keys before the cursor. If the intent
+            // changed during the round, one of them may be a new withdrawal:
+            // run one more round instead of waiting for the periodic read.
+            self.state.confirm_remote_fdb_followup = (start > 0 && round_generation != generation)
+                .then(|| Instant::now() + self.config.coalesce_window);
         }
 
         unconfirmed
@@ -6287,8 +6297,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // An ambiguous device, or a kernel without single-row reads:
             // a retry gets the same answer, so the dump has to decide.
             Err(DataplaneError::InvalidArgument(_)) => {}
-            Err(DataplaneError::Io(error))
-                if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) => {}
+            Err(error) if error.is_unsupported_read() => {}
             Err(error) => return Err(error),
         }
         Ok(())
@@ -7476,14 +7485,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 } else {
                     Vec::new()
                 };
-            // Split non-repaired owned entries into rows the dump already
-            // proves (deleted FIRST, with zero lookups) and suspect rows
-            // (missing or incomplete in the dump, confirmed via keyed lookup
-            // only AFTER every dump-proved row is gone so a hanging lookup or
-            // huge backlog of vanished records never strands healthy rows).
+            // Rows the dump already proves go first, with zero lookups. Rows
+            // that are missing or incomplete in the dump need a lookup and
+            // wait until everything else is gone, so a hanging lookup or a
+            // huge backlog of vanished records never strands healthy state.
             let mut proved_drain: Vec<(EvpnInstanceId, MacAddress, Option<u16>, OwnedEntryKind)> =
-                Vec::new();
-            let mut suspect_drain: Vec<(EvpnInstanceId, MacAddress, Option<u16>, OwnedEntryKind)> =
                 Vec::new();
             if let Some(snapshot) = &drain_snapshot
                 && !fdb_drain_stopped
@@ -7495,8 +7501,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let live = snapshot.find_fdb_in_vlan(vni, mac, entry.vlan);
                     if live.is_some_and(crate::snapshot::KernelFdbEntry::is_owned_remote) {
                         proved_drain.push((vni, mac, entry.vlan, entry.kind.clone()));
-                    } else {
-                        suspect_drain.push((vni, mac, entry.vlan, entry.kind.clone()));
                     }
                 }
             }
@@ -7549,43 +7553,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 )
                 .await;
             }
-            let mut missing_target_vnis: BTreeSet<EvpnInstanceId> = BTreeSet::new();
-            for (vni, mac, vlan, kind) in suspect_drain {
-                if fdb_drain_stopped {
-                    break;
-                }
-                if missing_target_vnis.contains(&vni) {
-                    continue;
-                }
-                match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
-                    Ok(live) => {
-                        self.drain_owned_fdb_entry(
-                            vni,
-                            mac,
-                            vlan,
-                            kind,
-                            live.as_ref(),
-                            &mut fdb_drain_stopped,
-                        )
-                        .await;
-                    }
-                    Err(DataplaneError::LinkNotFound { .. }) => {
-                        missing_target_vnis.insert(vni);
-                    }
-                    Err(DataplaneError::InvalidArgument(_)) => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            ?vni,
-                            %mac,
-                            ?vlan,
-                            "shutdown remote FDB lookup failed; stopping remaining suspect drain"
-                        );
-                        break;
-                    }
-                }
-            }
-
             // Flood rows drain under the same revalidation: a VNI whose
             // zero-MAC entry turned foreign keeps every destination.
             let flood_drain: Vec<(EvpnInstanceId, IpAddr)> =
@@ -7785,19 +7752,66 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                 }
             }
-            // A withheld delete, or one whose reply was lost, leaves a
-            // row that a later delete must not judge from this stale
-            // view. Never claim a clean drain: leave the GC and report
-            // the remaining rows for the next startup's adoption sweep.
-            if !fdb_drain_stopped && !l3_drain_withheld {
-                // An unsettled write holds back every nexthop delete.
-                if let Some(snapshot) = drain_snapshot.as_mut()
-                    && self.state.pending_fdb_attempt.is_some()
+            // Everything below needs lookups. Settle the unconfirmed write
+            // first: it may add an owned row, and while it is open it holds
+            // back every nexthop delete.
+            let mut suspect_drain = Vec::new();
+            if let Some(snapshot) = drain_snapshot.as_mut()
+                && !fdb_drain_stopped
+            {
+                if self.state.pending_fdb_attempt.is_some()
                     && self.confirm_pending_fdb_attempt(snapshot).await.is_ok()
                 {
                     let desired = self.intent_rx.borrow().remote_macs.clone();
                     self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
                 }
+                for (&(vni, mac), entry) in self.state.owned.iter() {
+                    if !self.state.repaired_self.contains(&(vni, entry.vlan, mac)) {
+                        suspect_drain.push((vni, mac, entry.vlan, entry.kind.clone()));
+                    }
+                }
+            }
+            let mut missing_target_vnis: BTreeSet<EvpnInstanceId> = BTreeSet::new();
+            for (vni, mac, vlan, kind) in suspect_drain {
+                if fdb_drain_stopped {
+                    break;
+                }
+                if missing_target_vnis.contains(&vni) {
+                    continue;
+                }
+                match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
+                    Ok(live) => {
+                        self.drain_owned_fdb_entry(
+                            vni,
+                            mac,
+                            vlan,
+                            kind,
+                            live.as_ref(),
+                            &mut fdb_drain_stopped,
+                        )
+                        .await;
+                    }
+                    Err(DataplaneError::LinkNotFound { .. }) => {
+                        missing_target_vnis.insert(vni);
+                    }
+                    Err(DataplaneError::InvalidArgument(_)) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            ?vni,
+                            %mac,
+                            ?vlan,
+                            "shutdown remote FDB lookup failed; stopping remaining suspect drain"
+                        );
+                        break;
+                    }
+                }
+            }
+            // A withheld delete, or one whose reply was lost, leaves a
+            // row that a later delete must not judge from this stale
+            // view. Never claim a clean drain: leave the GC and report
+            // the remaining rows for the next startup's adoption sweep.
+            if !fdb_drain_stopped && !l3_drain_withheld {
                 self.state.last_held_delete_check = None;
                 let _ = self.drain_pending_deletes().await;
             }

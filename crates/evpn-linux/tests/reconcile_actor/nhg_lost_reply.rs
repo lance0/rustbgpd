@@ -729,3 +729,35 @@ async fn shutdown_settles_a_lost_delete_before_the_nexthop_cleanup() {
     assert!(!handle.kernel_has_fdb(vni(100), mac(2)));
     assert!(handle.nexthop_ops().is_empty(), "nexthops left at shutdown");
 }
+
+/// The row of a lost install that the shutdown read shows only in part is
+/// deleted once its lookup has settled the write.
+#[tokio::test(start_paused = true)]
+async fn shutdown_deletes_a_lost_install_that_the_read_skipped() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[2])).await;
+    h.handle.inject_lost_reply(install(1, false), true);
+    let report = publish(&mut h, 2, grouped(&[1, 2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(!handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(handle.nexthop_ops().is_empty(), "nexthops left at shutdown");
+}
+
+/// A kernel without single-row reads gives the same answer every time, so
+/// the dump has to settle the lost write.
+#[tokio::test(start_paused = true)]
+async fn unsupported_lookup_does_not_keep_the_lost_write_pending() {
+    for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+        let mut h = spawn();
+        publish(&mut h, 1, grouped(&[1, 2])).await;
+        h.handle.inject_lost_reply(remove(1), true);
+        publish(&mut h, 2, grouped(&[2])).await;
+        h.handle.set_remote_fdb_lookup_errno(Some(errno));
+        publish(&mut h, 3, grouped(&[2, 3])).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(3)), "errno {errno}");
+        h.shutdown().await;
+    }
+}

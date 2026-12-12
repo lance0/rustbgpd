@@ -170,6 +170,8 @@ struct State {
     /// MAC whose `lookup_remote_fdb` always fails with a transient I/O error
     /// until cleared.
     remote_fdb_lookup_failing_mac: Option<MacAddress>,
+    /// Errno that every `lookup_remote_fdb` returns until cleared.
+    remote_fdb_lookup_errno: Option<i32>,
     /// Optional delay before each `lookup_remote_fdb` resolves.
     remote_fdb_lookup_delay: Option<std::time::Duration>,
     /// Number of `dump_owned_nexthops` calls issued.
@@ -339,6 +341,7 @@ impl InMemoryDataplane {
                 remote_fdb_lookup_failures: 0,
                 remote_fdb_lookup_missing_vnis: BTreeSet::new(),
                 remote_fdb_lookup_failing_mac: None,
+                remote_fdb_lookup_errno: None,
                 remote_fdb_lookup_delay: None,
                 owned_nexthops_dump_calls: 0,
                 owned_nexthops_dump_delay: None,
@@ -557,6 +560,8 @@ impl Dataplane for InMemoryDataplane {
             Err(DataplaneError::LinkNotFound {
                 name: format!("VXLAN target for VNI {vni}"),
             })
+        } else if let Some(errno) = state.remote_fdb_lookup_errno {
+            Err(DataplaneError::Io(std::io::Error::from_raw_os_error(errno)))
         } else if state.remote_fdb_lookup_failing_mac == Some(mac) {
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected per-MAC remote FDB keyed lookup failure",
@@ -2868,6 +2873,12 @@ impl InMemoryHandle {
             .lock()
             .expect("poisoned")
             .remote_fdb_lookup_failing_mac = mac;
+    }
+
+    /// Force every `lookup_remote_fdb` to fail with `errno` until cleared
+    /// (simulating a kernel without single-row reads).
+    pub fn set_remote_fdb_lookup_errno(&self, errno: Option<i32>) {
+        self.state.lock().expect("poisoned").remote_fdb_lookup_errno = errno;
     }
 
     /// Delay every `lookup_remote_fdb` by `delay` (for time-cap and shutdown
