@@ -628,3 +628,93 @@ async fn a_lost_delete_under_a_replacement_leaves_no_receipt() {
     assert_eq!(rows(&h), []);
     h.shutdown().await;
 }
+
+/// An operator makes a bridge row of our own pair static, then the VXLAN row
+/// is lost. The static row blocks this MAC like any other: it is given up and
+/// reported, not repaired.
+#[tokio::test(start_paused = true)]
+async fn a_static_row_also_blocks_a_mac_that_was_ours() {
+    for wanted in [single(), grouped()] {
+        for left in [
+            vec![static_row(1, None)],
+            vec![bridge_row(1, None), static_row(1, Some(1))],
+        ] {
+            let mut h = harness(&[]);
+            want(&mut h, 1, wanted.clone()).await;
+            for row in &left {
+                h.handle.pre_load_fdb(vni(100), row.clone());
+            }
+            let first = want(&mut h, 2, wanted.clone()).await;
+            let second = want(&mut h, 3, wanted.clone()).await;
+            assert_eq!((first.0 + second.0, first.1 + second.1), (1, 1));
+            assert_eq!(rows(&h), left);
+            assert_eq!(want(&mut h, 4, None).await, (0, 0));
+            assert_eq!(rows(&h), left);
+            h.shutdown().await;
+        }
+    }
+}
+
+/// Another program writes a full pair over our VXLAN row, with the same
+/// target. Its rows and the bridge row survive the withdrawal, also when the
+/// reply to our own write was lost before.
+#[tokio::test(start_paused = true)]
+async fn a_pair_over_our_vxlan_row_is_not_ours() {
+    for wanted in [single(), grouped()] {
+        // A lost reply is settled in the pass that withdraws the MAC.
+        for (lost, passes) in [(false, 0), (false, 1), (true, 0)] {
+            let mut h = harness(&[bridge_row(1, None)]);
+            if lost {
+                h.handle.inject_self_lost_reply(true);
+            }
+            want(&mut h, 1, wanted.clone()).await;
+            let mut theirs = rows(&h).remove(0);
+            theirs.flags.self_repair = false;
+            theirs.flags.permanent = true;
+            h.handle.pre_load_fdb(vni(100), theirs.clone());
+            for _ in 0..passes {
+                assert_eq!(want(&mut h, 2, wanted.clone()).await, (0, 1));
+            }
+            want(&mut h, 3, None).await;
+            let case = format!("{wanted:?}, lost {lost}, passes {passes}");
+            assert_eq!(rows(&h), [theirs], "{case}");
+            // The group goes once no row uses it.
+            h.handle.force_remove_fdb(vni(100), None, mac(1));
+            tokio::time::sleep(Duration::from_secs(1200)).await;
+            assert!(h.handle.nexthop_ops().is_empty(), "{case}");
+            h.shutdown().await;
+        }
+    }
+}
+
+/// A lost group install that left no row leaves no trace. The normal pair that
+/// follows is ours, also when its own reply gets lost.
+#[tokio::test(start_paused = true)]
+async fn a_lost_install_without_a_row_does_not_disown_the_next_pair() {
+    let mut h = harness(&[extern_learn_row(mac(1), DST)]);
+    want(&mut h, 1, None).await;
+    h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+    h.handle.inject_self_lost_reply(false);
+    want(&mut h, 2, grouped()).await;
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    want(&mut h, 3, None).await;
+    let lost = DataplaneOp::InstallFdbNhg {
+        vni: vni(100),
+        mac: mac(1),
+        vlan: None,
+        group_key: rustbgpd_evpn_linux::group_state::AliasGroupKey::new(
+            vni(100),
+            EthernetSegmentIdentifier::new([7; 10]),
+            EthernetTagId(0),
+        ),
+        members: vec![],
+        standby: None,
+        convert_from_dst: false,
+    };
+    h.handle.inject_lost_reply(lost, true);
+    want(&mut h, 4, grouped()).await;
+    assert!(rows(&h)[0].nh_id.is_some());
+    want(&mut h, 5, None).await;
+    assert_eq!(rows(&h), []);
+    h.shutdown().await;
+}

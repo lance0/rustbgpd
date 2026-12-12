@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
-    NexthopOps, RoutePresence, SelfLegAction, SelfTarget, plan_self_leg,
+    NexthopOps, RoutePresence, SelfLegAction, SelfTarget, bridge_row_blocks_self, plan_self_leg,
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
@@ -716,6 +716,13 @@ impl InMemoryDataplane {
         }
         let observed = state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned();
         let action = plan_self_leg(vni, mac, observed.as_ref(), expected, desired)?;
+        if matches!(action, SelfLegAction::Create(_)) {
+            let rows = state.kernel.iter_fdb();
+            let rows = rows.filter(|&(key, _)| key == (vni, mac));
+            if bridge_row_blocks_self(rows.map(|(_, row)| row), vlan) {
+                return Err(DataplaneError::LocalMacConflict { vni, mac });
+            }
+        }
         let lost_reply = if matches!(action, SelfLegAction::Done) {
             None
         } else {

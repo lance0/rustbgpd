@@ -423,7 +423,13 @@ fn fdb_attempt_outcome(
                 Retry
             }
             None => Applied,
-            Some(row) if row_names_group(row, *group_key, state) => Applied,
+            Some(row)
+                if row_names_group(row, *group_key, state)
+                    && (row.is_repaired_self()
+                        || !state.repaired_self.contains(&(*vni, *vlan, *mac))) =>
+            {
+                Applied
+            }
             // The plain row a conversion replaces still stands.
             Some(row)
                 if prior(*vni, *mac, *vlan)
@@ -1124,7 +1130,8 @@ struct ActorState {
     /// withdraw through [`Dataplane::apply_remote_self`]; ordinary owned
     /// keys carry no extra per-row state. It is always a subset of the
     /// [`OwnedSet`]'s receipts — a marker without a receipt is removed,
-    /// never left as a tombstone.
+    /// never left as a tombstone. The one exception is a group install
+    /// whose reply was lost: its marker waits with the pending attempt.
     repaired_self: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// When adopted-but-unclaimed single-dst rows become reapable.
     /// `None` until the one-shot sweep runs; `Some` doubles as the
@@ -3831,7 +3838,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                     want: Some(dst),
                                     receipt: SelfReceiptAction::Own,
                                 },
-                                _ => PendingFdbAttempt::Op(op.clone()),
+                                _ => {
+                                    // To settle a group install, the actor must
+                                    // know that only the SELF leg can be ours.
+                                    self.state.repaired_self.extend(self_key);
+                                    PendingFdbAttempt::Op(op.clone())
+                                }
                             });
                         }
                         fdb_outcome_unknown = true;
@@ -5787,15 +5799,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if unconfirmed.contains(&(vni, mac)) {
                 continue;
             }
+            let key = (vni, owned.vlan, mac);
+            let self_only = self.state.repaired_self.contains(&key);
+            let row = snapshot.find_fdb_in_vlan(vni, mac, owned.vlan);
             let OwnedEntryKind::SingleDst {
                 dst: receipt_dst, ..
             } = owned.kind
             else {
+                // The planner keeps group MACs. Only a full pair over our
+                // SELF leg, also on the same group, is not ours to keep.
+                if self_only && row.is_some_and(KernelFdbEntry::is_owned_remote) {
+                    scoped.insert((vni, mac));
+                    steps.push(Step::Retire { key, count: true });
+                }
                 continue;
             };
-            let key = (vni, owned.vlan, mac);
-            let self_only = self.state.repaired_self.contains(&key);
-            let row = snapshot.find_fdb_in_vlan(vni, mac, owned.vlan);
             let repair_shape = row.is_some_and(crate::snapshot::KernelFdbEntry::is_repaired_self);
             let live_repair = repair_shape && row.and_then(|row| row.dst) == Some(receipt_dst);
             let master_only = row.is_some_and(unproven_master_only);
@@ -5886,7 +5904,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             match step {
                 Step::Retire { key, count } => {
                     let (vni, vlan, mac) = key;
-                    self.state.owned.record_withdrawn(vni, mac);
+                    if let Some(OwnedEntryKind::FdbNhg { group_key }) = self
+                        .state
+                        .owned
+                        .record_withdrawn(vni, mac)
+                        .map(|entry| entry.kind)
+                    {
+                        release_fdb_nhg_group_refs(&mut self.state, vni, mac, group_key);
+                    }
                     self.state.repaired_self.remove(&key);
                     self.state.retry.record_success((vni, mac));
                     if count {
@@ -6751,6 +6776,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let DataplaneOp::InstallFdbNhg {
             vni,
             mac,
+            vlan,
             group_key,
             ..
         } = op
@@ -6761,6 +6787,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             matches!(entry.kind, OwnedEntryKind::FdbNhg { group_key: owned } if owned == *group_key)
         });
         if !still_owned {
+            self.state.repaired_self.remove(&(*vni, *vlan, *mac));
             release_fdb_nhg_group_refs(&mut self.state, *vni, *mac, *group_key);
         }
     }

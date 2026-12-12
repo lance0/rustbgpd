@@ -12352,8 +12352,9 @@ fn master_only_row(m: MacAddress) -> KernelFdbEntry {
         protocol: None,
         flags: KernelFdbFlags {
             extern_learn: true,
-            permanent: true,
-            noarp: true,
+            // Linux ignores the state of an externally learned write.
+            permanent: false,
+            noarp: false,
             master: true,
             self_flag: false,
             self_repair: false,

@@ -649,6 +649,19 @@ pub(crate) fn plan_self_leg(
     }
 }
 
+/// Whether one of the MAC's bridge rows blocks a new SELF leg: an operator made
+/// it static, or it is not a row that the leg may complete. `rows` are the
+/// MAC's rows from a fresh read. Without a VLAN, the write concerns them all.
+pub(crate) fn bridge_row_blocks_self<'a>(
+    mut rows: impl Iterator<Item = &'a KernelFdbEntry>,
+    vlan: Option<u16>,
+) -> bool {
+    rows.any(|row| {
+        (vlan.is_none() || row.vlan == vlan)
+            && (row.flags.is_static_or_permanent() || !row.is_extern_learned())
+    })
+}
+
 /// Kernel-side notifications the actor consumes through
 /// [`Dataplane::next_event`]. Phase 2 only emits a small subset; Phase 4
 /// extends with the full `RTNLGRP_LINK` / `RTNLGRP_NEIGH` event set.

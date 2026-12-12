@@ -1346,6 +1346,31 @@ async fn lone_bridge_row(table: &EvpnInstanceTable, vlan: &str) {
         assert_eq!(rows_of(alone), left);
         assert_eq!((actor.blocked, actor.relinquished), counts);
     }
+    // The same for a MAC that was ours when its VXLAN row got lost.
+    let pins: &[(u8, &str)] = if shared {
+        &[(0x5a, vlan)]
+    } else {
+        &[(0x5a, ""), (0x5b, "vlan 1")]
+    };
+    for &(id, scope) in pins {
+        let pinned = mac(id);
+        actor.want(&[(pinned, DST)]).await;
+        bridge(&format!(
+            "fdb replace {pinned} dev vxlan0 master static {scope}"
+        ));
+        bridge(&format!(
+            "fdb del {pinned} dev vxlan0 self dst {DST} {src_vni}"
+        ));
+        let before = rows_of(pinned);
+        let counts = (actor.blocked, actor.relinquished);
+        actor.want(&[(pinned, DST)]).await;
+        assert_eq!(rows_of(pinned), before);
+        assert_eq!(
+            (actor.blocked, actor.relinquished),
+            (counts.0 + 1, counts.1 + 1),
+            "{before:?}"
+        );
+    }
     for mac in blocking {
         let before = rows_of(mac);
         eprintln!("{before:?}");
@@ -1436,7 +1461,19 @@ async fn flushed_group_mac(table: &EvpnInstanceTable, vlan: &str) {
     assert!(nexthops().is_empty(), "shutdown");
     let mut actor = Actor::start(table).await;
     actor.want_entries([(ours, entry())]).await;
-    assert!(nhid(ours).is_some(), "not installed after a restart");
+    let (group, _) = nhid(ours).expect("not installed after a restart");
     assert_eq!(master_rows(ours), leftover);
+
+    // Another program makes a full pair of it, on the same group. A plain
+    // replace would leave the state of our row, and so its shape, as it is.
+    let src_vni = if vlan.is_empty() { "" } else { "src_vni 100" };
+    bridge(&format!("fdb del {ours} dev vxlan0 self {src_vni}"));
+    bridge(&format!(
+        "fdb add {ours} dev vxlan0 self nhid {group} {src_vni} extern_learn permanent"
+    ));
+    let before = rows_of(ours);
+    assert!(nhid(ours).unwrap().1.contains("permanent"), "{before:?}");
+    actor.want(&[]).await;
+    assert_eq!(rows_of(ours), before);
     actor.stop().await;
 }

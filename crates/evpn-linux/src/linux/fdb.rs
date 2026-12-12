@@ -51,7 +51,9 @@ use netlink_packet_route::route::{RouteProtocol, RouteType};
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 use tokio::time::Instant;
 
-use crate::dataplane::{DataplaneOp, SelfLegAction, SelfTarget, plan_self_leg};
+use crate::dataplane::{
+    DataplaneOp, SelfLegAction, SelfTarget, bridge_row_blocks_self, plan_self_leg,
+};
 use crate::error::DataplaneError;
 use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
 
@@ -1380,6 +1382,11 @@ pub(crate) async fn apply_remote_self(
             Ok(())
         }
         SelfLegAction::Create(to) => {
+            let rows = current.unicast.iter();
+            let rows = rows.filter(|&(&(row_vni, _, row_mac), _)| (row_vni, row_mac) == (vni, mac));
+            if bridge_row_blocks_self(rows.map(|(_, row)| row), vlan) {
+                return Err(DataplaneError::LocalMacConflict { vni, mac });
+            }
             let msg = build_self_message(&target, mac, vlan, to);
             fdb_request
                 .write_neighbour_with(FdbWrite::Add, msg, |err| self_create_error(vni, mac, err))
