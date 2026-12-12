@@ -1804,6 +1804,13 @@ async fn inventory_outages_warn_and_recover_once_per_read() {
     }
 
     let capture = Capture::default();
+    // Tests in this binary run on parallel threads. With a single registered
+    // dispatcher, tracing-core asks only the calling thread's default when it
+    // caches a callsite, so a neighbor thread hitting the callsite first can
+    // cache it as never-interested for everyone. A second live dispatcher makes
+    // it consult every registered dispatcher, and registering one also
+    // rebuilds callsites cached earlier.
+    let _second = tracing::Dispatch::new(capture.clone());
     let _guard = tracing::subscriber::set_default(capture.clone());
     let mut h = spawn_l3_harness();
     // Keep the VRF outage open while a second failure stops the whole pass.
