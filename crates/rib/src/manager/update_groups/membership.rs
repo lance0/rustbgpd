@@ -1017,6 +1017,11 @@ impl RibManager {
         let exemplar = replacements.iter().position(|r| {
             !self.outbound_prefix_limits.contains_key(&r.peer)
                 && !self.is_initial_member_replay(r.peer)
+                && self
+                    .outbound_peers
+                    .get(&r.peer)
+                    .is_some_and(|sender| !sender.is_closed())
+                && self.reload_session_member(r.peer)
         })?;
         let first = &replacements[exemplar];
         let policy = first.export_policy.as_ref();
@@ -1041,7 +1046,11 @@ impl RibManager {
             if !seen.insert(peer) {
                 return None;
             }
-            if self.outbound_prefix_limits.contains_key(&peer) {
+            // Match the terminal planner's NotFound/skip, after checking
+            // duplicates across the entire command, including absent peers.
+            if !self.outbound_peers.contains_key(&peer)
+                || self.outbound_prefix_limits.contains_key(&peer)
+            {
                 continue;
             }
             let families = self.peer_sendable_families.get(&peer)?;

@@ -89,6 +89,39 @@ fn authoritative_destination_requires_one_single_best_unicast_family() {
 }
 
 #[test]
+fn absent_restore_targets_still_count_for_duplicates_and_receipts() {
+    use crate::PeerExportPolicyRestoreReceipt::NotFound;
+
+    let (mut manager, _primary, _) = fixture(1);
+    let absent = receiver(2);
+    let live = receiver(1);
+    let _writer = join(&mut manager, live, 1, &[(Afi::Ipv4, Safi::Unicast)]);
+    for peers in [vec![absent], vec![absent, live, absent]] {
+        let duplicate = peers.len() > 1;
+        let (reply, mut ack) = oneshot::channel();
+        manager.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements: peers
+                .into_iter()
+                .map(|peer| PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy: Some(deny_default_prefix_chain()),
+                })
+                .collect(),
+            reply,
+        });
+        assert!(!manager.accepted_reload_build());
+        let answer = ack.try_recv().unwrap();
+        if duplicate {
+            assert!(answer.unwrap_err().to_string().contains("duplicate peer"));
+        } else {
+            assert_eq!(answer.unwrap(), [NotFound { peer: absent }]);
+        }
+        assert!(manager.export_policy_for(live).is_none());
+    }
+}
+
+#[test]
 fn authoritative_batch_with_two_destinations_preserves_the_existing_handoff() {
     let (mut manager, _primary, _) = fixture(0);
     let peers = [receiver(1), receiver(2)];
