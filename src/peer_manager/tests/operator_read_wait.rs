@@ -752,3 +752,765 @@ async fn read_fenced_by_the_authoritative_walk_is_timed_when_drained_after_relea
         .unwrap();
     rib.await.unwrap();
 }
+
+/// Spawn a session stub that answers all commands until `silent` flips true,
+/// after which it parks every command (except `Shutdown`) without answering.
+fn spawn_switchable_silent_session(
+    addr: IpAddr,
+    silent: Arc<std::sync::atomic::AtomicBool>,
+    delay: Duration,
+) -> PeerHandle {
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(32);
+    let task = tokio::spawn(async move {
+        let mut parked = Vec::new();
+        while let Some(command) = receiver.recv().await {
+            if matches!(command, PeerCommand::Shutdown) {
+                break;
+            }
+            if silent.load(Ordering::SeqCst) {
+                parked.push(command);
+                continue;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            super::wait_sites::answer_session(command, addr, true, false);
+        }
+        drop(parked);
+        Ok(())
+    });
+    PeerHandle::from_parts(commands, task)
+}
+
+/// Spawn a session handle that ignores `Stop` and `Shutdown` so `delete_peer`
+/// / `reconfigure_peer` hits `PEER_LIFECYCLE_COMMAND_TIMEOUT` (500 ms) and
+/// counts the timed-out delete as success.
+fn spawn_silent_shutdown_session() -> PeerHandle {
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(8);
+    let task = tokio::spawn(async move {
+        let mut parked = Vec::new();
+        while let Some(command) = receiver.recv().await {
+            parked.push(command);
+        }
+        drop(parked);
+        std::future::pending::<Result<(), rustbgpd_transport::TransportError>>().await
+    });
+    PeerHandle::from_parts(commands, task)
+}
+
+fn spawn_ok_rib() -> (mpsc::Sender<RibUpdate>, tokio::task::JoinHandle<()>) {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let task = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::PublishDampeningOwners { reply, .. } = update {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    (rib_tx, task)
+}
+
+async fn time_operator_has_peer(
+    operator_tx: &mpsc::Sender<EnqueuedOperatorQuery>,
+    address: IpAddr,
+) -> Duration {
+    let started = tokio::time::Instant::now();
+    let (reply, response) = oneshot::channel();
+    operator_tx
+        .send(PeerManagerOperatorQuery::HasPeerAddress { address, reply }.into())
+        .await
+        .unwrap();
+    let _ = response.await.unwrap();
+    started.elapsed()
+}
+
+/// Part B — Row 2 (`restore_resolved_policies`, `policy.rs:5055`):
+/// (a) Export-only rollback over `K = 20` silent sessions with `Served`:
+///     peer 20 spends `500 ms` (export timeout) + `100 ms` (probe) + `2000 ms`
+///     (shared clean-state retry window) = `2.6 s` while fenced, then peer 19's
+///     pre-export seam (`!import_apply_failed`) drains reads at `t = 2.6 s`
+///     even though peer 20 already failed rollback (`export_install_unknown`).
+/// (b) Import+export rollback over `K = 20` silent sessions with `Served`:
+///     every silent peer fails import first (`import_apply_failed = true`),
+///     skipping the pre-export seam and running `state_reads = Fenced`, so
+///     reads wait across all 20 silent peers (`3.1 s + 19 * 1.1 s = 24.0 s`).
+#[tokio::test(start_paused = true)]
+async fn part_b_row2_export_policy_rollback_read_wait_with_silent_sessions() {
+    use std::sync::atomic::AtomicBool;
+
+    const PEERS: usize = 20;
+    let addrs: Vec<IpAddr> = (1..=PEERS)
+        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 2, u8::try_from(i).unwrap())))
+        .collect();
+
+    let run_rollback = |with_import: bool| {
+        let addrs = addrs.clone();
+        async move {
+            let silent = Arc::new(AtomicBool::new(false));
+            let silent_on_reject = Arc::clone(&silent);
+            let (rollback_entered_tx, rollback_entered_rx) = oneshot::channel();
+
+            let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+            let rib = tokio::spawn(async move {
+                let mut entered = Some(rollback_entered_tx);
+                while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+                    match update {
+                        RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
+                            // Sessions go silent right as the cohort rejection enters rollback.
+                            silent_on_reject.store(true, Ordering::SeqCst);
+                            if let Some(tx) = entered.take() {
+                                let _ = tx.send(());
+                            }
+                            let _ = reply.send(Err("injected cohort rejection".to_string()));
+                        }
+                        RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                            replacements,
+                            reply,
+                        } => {
+                            let _ = reply.send(Ok(replacements
+                                .iter()
+                                .map(|r| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                    original_matched: false,
+                                    peer: r.peer,
+                                })
+                                .collect()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (command_tx, command_rx) = mpsc::channel(4);
+            let (operator_tx, operator_rx) = mpsc::channel(4);
+            let (mut manager, _metrics) =
+                manager_with_operator_lane(command_rx, operator_rx, rib_tx);
+            for &addr in &addrs {
+                let handle =
+                    spawn_switchable_silent_session(addr, Arc::clone(&silent), Duration::ZERO);
+                insert_test_managed_peer(&mut manager, addr, handle, false);
+            }
+
+            let targets: Vec<ResolvedPeerPolicy> = addrs
+                .iter()
+                .map(|&address| ResolvedPeerPolicy {
+                    address,
+                    interface: None,
+                    import_policy: with_import.then(deny_policy_chain),
+                    export_policy: Some(deny_policy_chain()),
+                })
+                .collect();
+            let (done_tx, done_rx) = oneshot::channel();
+            let actor = tokio::spawn(async move {
+                let res = manager
+                    .apply_resolved_policy_snapshot_with_prestage_reads(
+                        targets,
+                        true,
+                        OperatorReadAdmission::Served,
+                    )
+                    .await;
+                manager.finish_operator_seam();
+                let _ = done_tx.send(res);
+                Box::pin(manager.run()).await;
+            });
+
+            rollback_entered_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let wait = time_operator_has_peer(&operator_tx, addrs[0]).await;
+            let result = done_rx.await.unwrap();
+            assert!(result.is_err());
+
+            drop((command_tx, operator_tx));
+            actor.await.unwrap();
+            rib.await.unwrap();
+            wait
+        }
+    };
+
+    // (a) Export-only rollback: peer 20 spends 500 ms + 100 ms + 2000 ms (2.6 s),
+    // then peer 19's pre-export seam serves the waiting read at ~2.55 s.
+    let export_only_wait = run_rollback(false).await;
+    assert!(
+        export_only_wait >= Duration::from_millis(2400)
+            && export_only_wait <= Duration::from_secs(3),
+        "expected ~2.55 s wait on export-only silent rollback, got {export_only_wait:?}"
+    );
+
+    // (b) Import+export rollback: every silent peer fails import first,
+    // skipping the pre-export seam and stacking 3.1 s + 19 * 1.1 s = ~24 s.
+    let import_export_wait = run_rollback(true).await;
+    assert!(
+        import_export_wait >= Duration::from_secs(23),
+        "expected ~24 s wait across 20 silent import+export rollback peers, got {import_export_wait:?}"
+    );
+}
+
+/// Part B — Row 3 (`apply_peer_group_hot_change`, `policy.rs:8448` forward and
+/// `:8465` undo):
+/// (a) Forward loop stops on the first silent session (~500 ms, does not stack).
+/// (b) Undo loop continues past all `K = 20` silent sessions (~10 s wait).
+/// (c) Forward loop over `K = 20` slow-but-succeeding sessions (400 ms each)
+///     stacks (~8 s wait).
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "measures forward-silent, undo-silent, and forward-slow peer-group hot-change waits together"
+)]
+async fn part_b_row3_peer_group_hot_change_forward_and_undo_read_waits() {
+    use std::sync::atomic::AtomicBool;
+
+    const PEERS: usize = 20;
+    let build_group_toml = |count: usize| {
+        let mut toml = String::from(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n\
+             [peer_groups.edge]\nhold_time = 90\n",
+        );
+        for i in 1..=count {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                toml,
+                "[[neighbors]]\naddress = \"10.42.3.{i}\"\nremote_asn = 65002\npeer_group = \"edge\""
+            );
+        }
+        toml
+    };
+    let make_event = |max_prefixes: u32| {
+        let mut def = rustbgpd_api::peer_types::PeerGroupDefinition {
+            hold_time: Some(90),
+            min_hold_time: None,
+            send_hold_time: None,
+            max_prefixes: Some(max_prefixes),
+            max_prefix_restart_seconds: None,
+            md5_password: None,
+            ttl_security: None,
+            ttl_security_hops: None,
+            families: Vec::new(),
+            required_families: Vec::new(),
+            graceful_restart: None,
+            gr_restart_time: None,
+            gr_peer_restart_time_max: None,
+            gr_stale_routes_time: None,
+            llgr_stale_time: None,
+            local_ipv6_nexthop: None,
+            route_reflector_client: None,
+            orr_vantage: None,
+            route_server_client: None,
+            per_client_best: None,
+            remove_private_as: None,
+            discard_path_attributes: Vec::new(),
+            add_path: None,
+            import_policy: Vec::new(),
+            export_policy: Vec::new(),
+            import_policy_chain: Vec::new(),
+            export_policy_chain: Vec::new(),
+        };
+        def.max_prefixes = Some(max_prefixes);
+        rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+            name: "edge".to_string(),
+            definition: def,
+            ack: None,
+        }
+    };
+
+    // (a) Forward loop with 20 silent sessions stops at peer 1 (~500 ms).
+    {
+        let cfg = Config::load_toml_with_diagnostics(&build_group_toml(PEERS), "pg-fwd").unwrap();
+        let (rib_tx, rib) = spawn_ok_rib();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        let mut manager = PeerManager::new_with_config(
+            cmd_rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            cfg.clone(),
+        )
+        .with_operator_queries(op_rx);
+        let addrs: Vec<IpAddr> = (1..=PEERS)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 3, u8::try_from(i).unwrap())))
+            .collect();
+        let silent = Arc::new(AtomicBool::new(true));
+        for &addr in &addrs {
+            insert_test_managed_peer(
+                &mut manager,
+                addr,
+                spawn_switchable_silent_session(addr, Arc::clone(&silent), Duration::ZERO),
+                false,
+            );
+            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+        }
+        let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
+        let actor = tokio::spawn(async move {
+            let _ = manager
+                .apply_peer_group_change_owned(make_event(5000), members)
+                .await;
+            Box::pin(manager.run()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+        assert!(
+            wait <= Duration::from_millis(600),
+            "forward silent peer-group loop must stop at peer 1, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+        rib.await.unwrap();
+    }
+
+    // (b) Undo loop with 20 silent sessions continues past all 20 (~10 s).
+    {
+        let cfg =
+            Config::load_toml_with_diagnostics(&build_group_toml(PEERS + 1), "pg-undo").unwrap();
+        let (rib_tx, rib) = spawn_ok_rib();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        let mut manager = PeerManager::new_with_config(
+            cmd_rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            cfg.clone(),
+        )
+        .with_operator_queries(op_rx);
+        let addrs: Vec<IpAddr> = (1..=PEERS + 1)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 3, u8::try_from(i).unwrap())))
+            .collect();
+        let silent = Arc::new(AtomicBool::new(false));
+        for &addr in &addrs[..PEERS] {
+            insert_test_managed_peer(
+                &mut manager,
+                addr,
+                spawn_switchable_silent_session(addr, Arc::clone(&silent), Duration::ZERO),
+                false,
+            );
+            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+        }
+        // Peer 21 refuses UpdateRuntimeConfig and flips peers 1..=20 silent for undo.
+        let (p21_tx, mut p21_rx) = mpsc::channel::<PeerCommand>(8);
+        let silent_flip = Arc::clone(&silent);
+        let (undo_started_tx, undo_started_rx) = oneshot::channel();
+        let p21_task = tokio::spawn(async move {
+            let mut tx = Some(undo_started_tx);
+            while let Some(cmd) = p21_rx.recv().await {
+                if matches!(cmd, PeerCommand::Shutdown) {
+                    break;
+                }
+                if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
+                    silent_flip.store(true, Ordering::SeqCst);
+                    if let Some(t) = tx.take() {
+                        let _ = t.send(());
+                    }
+                    let _ = reply.send(Err(
+                        rustbgpd_transport::PeerCommandError::PendingRibAdmission,
+                    ));
+                }
+            }
+            Ok(())
+        });
+        insert_test_managed_peer(
+            &mut manager,
+            addrs[PEERS],
+            PeerHandle::from_parts(p21_tx, p21_task),
+            false,
+        );
+        manager
+            .peers
+            .get_mut(&key(addrs[PEERS]))
+            .unwrap()
+            .peer_group = Some("edge".to_string());
+
+        let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
+        let actor = tokio::spawn(async move {
+            let _ = manager
+                .apply_peer_group_change_owned(make_event(5000), members)
+                .await;
+            Box::pin(manager.run()).await;
+        });
+        undo_started_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+        assert!(
+            wait >= Duration::from_secs(9),
+            "expected ~10 s wait across 20 silent peer-group undo peers, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+        rib.await.unwrap();
+    }
+
+    // (c) Forward loop with 20 slow-but-succeeding sessions (400 ms each) stacks (~8 s).
+    {
+        let cfg = Config::load_toml_with_diagnostics(&build_group_toml(PEERS), "pg-slow").unwrap();
+        let (rib_tx, rib) = spawn_ok_rib();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        let mut manager = PeerManager::new_with_config(
+            cmd_rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            cfg.clone(),
+        )
+        .with_operator_queries(op_rx);
+        let addrs: Vec<IpAddr> = (1..=PEERS)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 3, u8::try_from(i).unwrap())))
+            .collect();
+        let silent = Arc::new(AtomicBool::new(false));
+        for &addr in &addrs {
+            insert_test_managed_peer(
+                &mut manager,
+                addr,
+                spawn_switchable_silent_session(
+                    addr,
+                    Arc::clone(&silent),
+                    Duration::from_millis(400),
+                ),
+                false,
+            );
+            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+        }
+        let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
+        let actor = tokio::spawn(async move {
+            let _ = manager
+                .apply_peer_group_change_owned(make_event(5000), members)
+                .await;
+            Box::pin(manager.run()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+        assert!(
+            wait >= Duration::from_secs(7),
+            "expected ~8 s wait across 20 slow peer-group forward peers, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+        rib.await.unwrap();
+    }
+}
+
+/// Part B — Row 4 (`apply_peer_reshape_snapshot_classified`, `lifecycle.rs:2497`
+/// forward & `restore_peer_reshape_priors`, `:2579` undo):
+/// A silent session's delete times out after 500 ms and counts as a success, so
+/// both the normal forward reshape and its undo stack `K * 500 ms`.
+#[tokio::test(start_paused = true)]
+async fn part_b_row4_session_reshape_forward_and_undo_read_waits() {
+    const PEERS: usize = 20;
+    let addrs: Vec<IpAddr> = (1..=PEERS)
+        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 4, u8::try_from(i).unwrap())))
+        .collect();
+
+    // (a) Forward reshape over 20 silent sessions (~10 s wait on the normal path).
+    {
+        let (rib_tx, _rib_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (mut manager, internal_tx) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
+        let mut targets = Vec::new();
+        for &addr in &addrs {
+            insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
+            let mut cfg = make_config(addr, 65002);
+            cfg.hold_time = Some(45);
+            targets.push(cfg);
+        }
+        let actor = tokio::spawn(async move {
+            let mut ds = None;
+            let _ = manager
+                .apply_peer_reshape_snapshot_classified(targets, None, &mut ds, false)
+                .await;
+            Box::pin(manager.run()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+        assert!(
+            wait >= Duration::from_secs(9),
+            "expected ~10 s wait across 20 silent forward-reshape peers, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+    }
+
+    // (b) Undo (`restore_peer_reshape_priors`) over 20 silent sessions (~10 s wait).
+    {
+        let (rib_tx, _rib_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (mut manager, internal_tx) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
+        let mut priors = Vec::new();
+        for &addr in &addrs {
+            insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
+            let mut prior = make_config(addr, 65002);
+            prior.restore_admin_enabled = Some(false);
+            priors.push(prior);
+        }
+        let actor = tokio::spawn(async move {
+            let _ = manager.restore_peer_reshape_priors(priors, None).await;
+            Box::pin(manager.run()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+        assert!(
+            wait >= Duration::from_secs(9),
+            "expected ~10 s wait across 20 silent reshape-undo peers, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+    }
+}
+
+/// Part B — Row 5 (`rollback_reload_generation`, `generation.rs:971`, `:976`, `:996`):
+/// (a) Loop 1 (`:971`, deleting `applied.added` one by one): 20 silent sessions
+///     stack `20 * 500 ms` (~10 s), whereas step 4's remove batches 64 at a time.
+/// (b) Loop 2 (`:976`, re-adding `applied.removed` + gshut): freshly spawned
+///     Idle sessions answer immediately (~0 ms); silent-TCP backpressure cannot
+///     wedge a freshly created session here.
+/// (c) Loop 3 (`:996`, restoring `applied.hot_priors`): 20 silent sessions
+///     continue past failures and stack `20 * 500 ms` (~10 s).
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "measures all three rollback_reload_generation loops side by side"
+)]
+async fn part_b_row5_reload_generation_rollback_loops_read_waits() {
+    use std::sync::atomic::AtomicBool;
+
+    const PEERS: usize = 20;
+    let build_toml = |neighbors: &str| {
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n\
+             [peer_groups.edge]\nhold_time = 90\n{neighbors}"
+        )
+    };
+    let make_neighbors = |start: usize, count: usize, extra: &str| {
+        let mut s = String::new();
+        for i in start..start + count {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                s,
+                "[[neighbors]]\naddress = \"10.42.5.{i}\"\nremote_asn = 65002\npeer_group = \"edge\"\n{extra}"
+            );
+        }
+        s
+    };
+
+    // (a) Loop 1 (generation.rs:971): deleting 20 silent added peers sequentially (~10 s).
+    {
+        let (rib_tx, _rib_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (mut manager, internal_tx) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
+        let addrs: Vec<IpAddr> = (1..=PEERS)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 5, u8::try_from(i).unwrap())))
+            .collect();
+        for &addr in &addrs {
+            insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
+        }
+        let added: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
+        let actor = tokio::spawn(async move {
+            // Mirrors generation.rs:971's sequential `delete_peer` loop directly.
+            for peer in added.into_iter().rev() {
+                let _ = manager.delete_peer(peer, false).await;
+            }
+            Box::pin(manager.run()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+        assert!(
+            wait >= Duration::from_secs(9),
+            "expected ~10 s wait deleting 20 silent added peers sequentially, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+    }
+
+    // (b) Loop 2 (generation.rs:976): re-adding 20 removed peers with gshut uses
+    // freshly spawned Idle sessions, so no silent-TCP stall occurs (< 100 ms).
+    {
+        let prior =
+            Config::load_toml_with_diagnostics(&build_toml(&make_neighbors(1, PEERS, "")), "r5b")
+                .unwrap();
+        let candidate = Config::load_toml_with_diagnostics(
+            &build_toml("[[neighbors]]\naddress = \"10.42.5.200\"\nremote_asn = 65099\n"),
+            "r5b-cand",
+        )
+        .unwrap();
+        let (rib_tx, rib) = spawn_ok_rib();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        let mut manager = PeerManager::new_with_config(
+            cmd_rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            prior.clone(),
+        )
+        .with_operator_queries(op_rx);
+        let startup: Vec<_> = prior
+            .resolved_neighbors()
+            .unwrap()
+            .into_iter()
+            .map(|n| PeerManager::peer_manager_config_from_resolved(n, false))
+            .collect();
+        manager.add_configured_peers(startup).await.unwrap();
+        for i in 1..=PEERS {
+            let p = key(IpAddr::V4(Ipv4Addr::new(
+                10,
+                42,
+                5,
+                u8::try_from(i).unwrap(),
+            )));
+            manager
+                .peers
+                .get_mut(&p)
+                .unwrap()
+                .advertise_graceful_shutdown = true;
+        }
+        manager.fail_next_peer_start = true;
+        let actor = tokio::spawn(async move {
+            let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
+            let _ = manager
+                .apply_reload_generation(
+                    candidate,
+                    actions,
+                    crate::config::PreparedDatasetGeneration::default(),
+                )
+                .await;
+            Box::pin(manager.run()).await;
+        });
+        let wait = time_operator_has_peer(&op_tx, IpAddr::V4(Ipv4Addr::new(10, 42, 5, 1))).await;
+        assert!(
+            wait < Duration::from_millis(100),
+            "freshly spawned re-added sessions in generation.rs:976 must not stall, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+        rib.await.unwrap();
+    }
+
+    // (c) Loop 3 (generation.rs:996): restoring 20 hot_priors whose sessions go
+    // silent before step 6 fails continues past all 20 (~10 s).
+    {
+        let prior =
+            Config::load_toml_with_diagnostics(&build_toml(&make_neighbors(1, PEERS, "")), "r5c")
+                .unwrap();
+        let candidate = Config::load_toml_with_diagnostics(
+            &build_toml(&format!(
+                "{}[[neighbors]]\naddress = \"10.42.5.200\"\nremote_asn = 65099\n",
+                make_neighbors(1, PEERS, "max_prefixes = 5000\n")
+            )),
+            "r5c-cand",
+        )
+        .unwrap();
+        let (rib_tx, rib) = spawn_ok_rib();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (op_tx, op_rx) = mpsc::channel(4);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        let mut manager = PeerManager::new_with_config(
+            cmd_rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            prior.clone(),
+        )
+        .with_operator_queries(op_rx);
+        let silent = Arc::new(AtomicBool::new(false));
+        let silent_on_last_hot = Arc::clone(&silent);
+        let (undo_tx, undo_rx) = oneshot::channel();
+        let mut undo_tx = Some(undo_tx);
+        for i in 1..=PEERS {
+            let addr = IpAddr::V4(Ipv4Addr::new(10, 42, 5, u8::try_from(i).unwrap()));
+            let handle = if i == PEERS {
+                // After the 20th peer accepts the forward knob edit, flip all 20
+                // silent before step 6 fails and enters generation.rs:996.
+                let (tx, mut rx) = mpsc::channel::<PeerCommand>(16);
+                let flip = Arc::clone(&silent_on_last_hot);
+                let mut notify = undo_tx.take();
+                let task = tokio::spawn(async move {
+                    let mut parked = Vec::new();
+                    while let Some(cmd) = rx.recv().await {
+                        if matches!(cmd, PeerCommand::Shutdown) {
+                            break;
+                        }
+                        if flip.load(Ordering::SeqCst) {
+                            parked.push(cmd);
+                            continue;
+                        }
+                        if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
+                            let _ = reply.send(Ok(false));
+                            flip.store(true, Ordering::SeqCst);
+                            if let Some(n) = notify.take() {
+                                let _ = n.send(());
+                            }
+                        }
+                    }
+                    drop(parked);
+                    Ok(())
+                });
+                PeerHandle::from_parts(tx, task)
+            } else {
+                spawn_switchable_silent_session(addr, Arc::clone(&silent), Duration::ZERO)
+            };
+            insert_test_managed_peer(&mut manager, addr, handle, false);
+            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+        }
+        manager.fail_next_peer_start = true;
+        let actor = tokio::spawn(async move {
+            let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
+            let _ = manager
+                .apply_reload_generation(
+                    candidate,
+                    actions,
+                    crate::config::PreparedDatasetGeneration::default(),
+                )
+                .await;
+            Box::pin(manager.run()).await;
+        });
+        undo_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = time_operator_has_peer(&op_tx, IpAddr::V4(Ipv4Addr::new(10, 42, 5, 1))).await;
+        assert!(
+            wait >= Duration::from_secs(9),
+            "expected ~10 s wait restoring 20 silent hot_priors in generation.rs:996, got {wait:?}"
+        );
+        drop((cmd_tx, op_tx, internal_tx));
+        actor.await.unwrap();
+        rib.await.unwrap();
+    }
+}

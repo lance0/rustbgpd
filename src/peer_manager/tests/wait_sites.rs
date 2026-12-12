@@ -1334,7 +1334,7 @@ fn command_kind(command: &PeerCommand) -> &'static str {
     }
 }
 
-fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: bool) {
+pub(super) fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: bool) {
     let failed = || {
         Err(rustbgpd_transport::PeerCommandError::CommandFailed(
             "test: injected failure".to_string(),
@@ -4370,7 +4370,7 @@ fn every_session_spawn_is_fenced_behind_deferred_rib_cleanup() {
     );
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum HonorKnobKind {
     GracefulShutdown,
     Blackhole,
@@ -5204,4 +5204,295 @@ async fn honor_walk_abandoned_reads_do_not_delay_a_live_one() {
         drop((cmd_tx, operator_tx));
         manager_task.await.unwrap();
     }
+}
+
+/// Spawn a session stub that accepts install/state/refresh immediately, counts
+/// every `PurgeImportRetention` command it receives, and either parks it
+/// (silent timeout) or answers `Ok(())` depending on `answer_purge`.
+fn spawn_counting_purge_session(
+    addr: IpAddr,
+    purge_attempts: Arc<AtomicUsize>,
+    answer_purge: Arc<std::sync::atomic::AtomicBool>,
+) -> PeerHandle {
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(64);
+    let (publication, counters) =
+        tokio::sync::watch::channel(Some(installed_policy(1, Some(&PolicyChain::new(vec![])))));
+    let task = tokio::spawn(async move {
+        let mut import_generation = 1;
+        let mut parked = Vec::new();
+        while let Some(command) = receiver.recv().await {
+            match command {
+                PeerCommand::Shutdown => break,
+                PeerCommand::PurgeImportRetention { reply } => {
+                    purge_attempts.fetch_add(1, Ordering::SeqCst);
+                    if answer_purge.load(Ordering::SeqCst) {
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        parked.push(reply);
+                    }
+                }
+                cmd => {
+                    if let PeerCommand::UpdateImportPolicy { policy, .. } = &cmd {
+                        import_generation += 1;
+                        publication.send_replace(Some(installed_policy(
+                            import_generation,
+                            policy.as_deref(),
+                        )));
+                    }
+                    answer_session(cmd, addr, true, false);
+                }
+            }
+        }
+        drop(parked);
+        drop(publication);
+        Ok(())
+    });
+    PeerHandle::from_parts_with_import_policy_counters(commands, task, counters)
+}
+
+/// Part A work-count regression (red on 974939ec4):
+/// (1) Attempts per open retained-route purge must stay flat (= 1) when the
+///     number of neighbors in an honor walk grows from 8 to 32 (not O(S * N)),
+///     and only the actually unconfirmed peers are reported in `err.failed`.
+/// (2) With 40 silent-at-purge sessions, an operator read queued during the
+///     walk waits at most one peer's purge timeout (~500 ms), not 20 s, and
+///     total walk time stays ~20 s (not 431 s).
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "work-count scaling (8 vs 32) and 40-peer read-wait proof share one bound retention fixture"
+)]
+async fn honor_walk_open_purge_attempts_stay_flat_from_8_to_32_and_reads_stay_bounded() {
+    use std::sync::atomic::AtomicBool;
+    const SILENT_PURGES: usize = 4;
+    const SILENT_40: usize = 40;
+
+    let retained_state = Box::pin(super::gr_static_reload::bound_import_retention_state()).await;
+    tokio::time::pause();
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let mut attempts_by_n = Vec::new();
+        for total_peers in [8_usize, 32_usize] {
+            let (mut manager, _cmd_tx, _op_tx, mut rib_rx) = honor_manager_with_operator_lane();
+            let rib = tokio::spawn(async move {
+                while let Some(update) = rib_rx.recv().await {
+                    if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+            });
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let answer_purge = Arc::new(AtomicBool::new(false));
+            for index in 0..total_peers {
+                let addr = honor_walk_peer_ip(index);
+                let session = spawn_counting_purge_session(
+                    addr,
+                    Arc::clone(&attempts),
+                    Arc::clone(&answer_purge),
+                );
+                if index < SILENT_PURGES {
+                    session.inherit_retained_connection(&retained_state);
+                }
+                insert_test_managed_peer(&mut manager, addr, session, false);
+            }
+
+            let err = kind
+                .apply(&mut manager, true)
+                .await
+                .expect_err("silent purges must report failure");
+            let total_attempts = attempts.load(Ordering::SeqCst);
+            attempts_by_n.push((total_peers, total_attempts));
+            assert_eq!(
+                total_attempts, SILENT_PURGES,
+                "{kind:?} N={total_peers}: expected 1 attempt per open purge ({SILENT_PURGES}), got {total_attempts}"
+            );
+            assert_eq!(
+                err.failed.len(),
+                SILENT_PURGES,
+                "{kind:?} N={total_peers}: healthy neighbors must not be blamed for open purges: {:?}",
+                err.failed
+            );
+            assert_eq!(manager.outstanding_import_retention.len(), SILENT_PURGES);
+
+            for (_, managed) in manager.peers.drain() {
+                managed.into_parts().0.shutdown().await.unwrap().unwrap();
+            }
+            drop(manager);
+            rib.await.unwrap();
+        }
+        assert_eq!(
+            attempts_by_n[0].1, attempts_by_n[1].1,
+            "open-purge attempts must stay flat from N=8 to N=32: {attempts_by_n:?}"
+        );
+    }
+
+    // 40 silent-at-purge sessions: walk finishes in ~20 s (not 431 s), and a
+    // read queued mid-purge is served within ~500 ms (not 20 s).
+    let (mut manager, cmd_tx, operator_tx, mut rib_rx) = honor_manager_with_operator_lane();
+    let rib = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let answer_purge = Arc::new(AtomicBool::new(false));
+    for index in 0..SILENT_40 {
+        let addr = honor_walk_peer_ip(index);
+        let session =
+            spawn_counting_purge_session(addr, Arc::clone(&attempts), Arc::clone(&answer_purge));
+        session.inherit_retained_connection(&retained_state);
+        insert_test_managed_peer(&mut manager, addr, session, false);
+    }
+    let manager_task = tokio::spawn(manager.run());
+    let walk_started = tokio::time::Instant::now();
+    let (walk_cmd, walk_rx) = honor_walk_command(HonorKnobKind::GracefulShutdown, true);
+    cmd_tx.send(walk_cmd).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let read_started = tokio::time::Instant::now();
+    let present = has_peer_address(&operator_tx, honor_walk_peer_ip(0))
+        .await
+        .await
+        .unwrap();
+    let read_wait = read_started.elapsed();
+    assert!(present);
+    assert!(
+        read_wait <= Duration::from_millis(750),
+        "read must be served between finished purges (wait={read_wait:?})"
+    );
+
+    let err = walk_rx.await.unwrap().expect_err("40 silent purges fail");
+    let walk_elapsed = walk_started.elapsed();
+    assert_eq!(attempts.load(Ordering::SeqCst), SILENT_40);
+    assert_eq!(err.failed.len(), SILENT_40);
+    assert!(
+        walk_elapsed <= Duration::from_secs(25),
+        "40 silent purges must take ~20 s, not 431 s (elapsed={walk_elapsed:?})"
+    );
+
+    drop((cmd_tx, operator_tx));
+    manager_task.await.unwrap();
+    rib.await.unwrap();
+}
+
+/// Part A correctness pins:
+/// (1) An unconfirmed purge whose session later answers completes on the next
+///     commit and clears `outstanding_import_retention`.
+/// (2) An unconfirmed purge whose retained connection self-settles before the
+///     next commit clears with zero extra `PurgeImportRetention` sends.
+/// (3) A failed commit or rollback (`end_import_retention_scope(false)` and
+///     `discard_pending_import_retention`) never loses an open purge.
+#[tokio::test]
+async fn unconfirmed_purge_late_answer_and_rollback_preservation() {
+    use std::sync::atomic::AtomicBool;
+
+    let retained_state = Box::pin(super::gr_static_reload::bound_import_retention_state()).await;
+    let self_settled_state =
+        Box::pin(super::gr_static_reload::bound_import_retention_state()).await;
+    tokio::time::pause();
+
+    let (mut manager, _cmd_tx, _op_tx, mut rib_rx) = honor_manager_with_operator_lane();
+    let rib = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+
+    let p_late = honor_walk_peer_ip(0);
+    let p_settled = honor_walk_peer_ip(1);
+    let p_other = honor_walk_peer_ip(2);
+
+    let late_attempts = Arc::new(AtomicUsize::new(0));
+    let late_answer = Arc::new(AtomicBool::new(false));
+    let late_session =
+        spawn_counting_purge_session(p_late, Arc::clone(&late_attempts), Arc::clone(&late_answer));
+    late_session.inherit_retained_connection(&retained_state);
+    insert_test_managed_peer(&mut manager, p_late, late_session, false);
+
+    let settled_attempts = Arc::new(AtomicUsize::new(0));
+    let settled_answer = Arc::new(AtomicBool::new(false));
+    let settled_session = spawn_counting_purge_session(
+        p_settled,
+        Arc::clone(&settled_attempts),
+        Arc::clone(&settled_answer),
+    );
+    settled_session.inherit_retained_connection(&self_settled_state);
+    insert_test_managed_peer(&mut manager, p_settled, settled_session, false);
+
+    let other_session = spawn_counting_purge_session(
+        p_other,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    insert_test_managed_peer(&mut manager, p_other, other_session, false);
+
+    // First honor walk: both p_late and p_settled time out on PurgeImportRetention.
+    let err = HonorKnobKind::GracefulShutdown
+        .apply(&mut manager, true)
+        .await
+        .expect_err("unconfirmed purges must fail");
+    assert_eq!(err.failed.len(), 2);
+    assert!(manager.outstanding_import_retention.contains(&key(p_late)));
+    assert!(
+        manager
+            .outstanding_import_retention
+            .contains(&key(p_settled))
+    );
+    assert_eq!(late_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(settled_attempts.load(Ordering::SeqCst), 1);
+
+    // A failed scoped operation rollback and a staged transaction discard must
+    // clear only pending claims, never outstanding open purges.
+    manager.begin_import_retention_scope();
+    manager.pending_import_retention.insert(key(p_other));
+    manager.end_import_retention_scope(false).await.unwrap();
+    assert!(manager.pending_import_retention.is_empty());
+    assert!(manager.outstanding_import_retention.contains(&key(p_late)));
+    assert!(
+        manager
+            .outstanding_import_retention
+            .contains(&key(p_settled))
+    );
+
+    manager.pending_import_retention.insert(key(p_other));
+    manager.discard_pending_import_retention();
+    assert!(manager.pending_import_retention.is_empty());
+    assert!(manager.outstanding_import_retention.contains(&key(p_late)));
+    assert!(
+        manager
+            .outstanding_import_retention
+            .contains(&key(p_settled))
+    );
+
+    // p_settled's retained connection self-settles (e.g. reconnect or late
+    // execution cleared the bound claim); p_late starts answering Purges.
+    let fresh = rustbgpd_transport::handle::RetainedConnectionState::default();
+    manager.peers[&key(p_settled)]
+        .handle()
+        .inherit_retained_connection(&fresh);
+    late_answer.store(true, Ordering::SeqCst);
+
+    // Next commit retries p_late once (succeeds) and drops p_settled with zero
+    // new sends because its bound claim is already gone.
+    manager
+        .commit_import_retention()
+        .await
+        .expect("late-answering and self-settled purges must complete cleanly");
+    assert!(manager.outstanding_import_retention.is_empty());
+    assert_eq!(late_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        settled_attempts.load(Ordering::SeqCst),
+        1,
+        "self-settled purge must drop without another session round-trip"
+    );
+
+    for (_, managed) in manager.peers.drain() {
+        managed.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
+    drop(manager);
+    rib.await.unwrap();
 }
