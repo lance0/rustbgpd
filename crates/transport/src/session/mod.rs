@@ -443,7 +443,8 @@ pub(crate) struct PeerSession {
     /// this FIFO owner (or its detached successor) may submit the read.
     rollback_read: Option<crate::import_rollback::OrderedRead>,
     /// This session's bound on routes sent to the RIB and not yet finished
-    /// there; every route-bearing message carries a permit from it. Replaced
+    /// there; every route-bearing message and ORF update carries a permit
+    /// from it. Replaced
     /// when the Established epoch ends, so routes of an earlier connection
     /// never pace a later one. `None` only under the unit-test constructors,
     /// whose tests read the plain messages.
