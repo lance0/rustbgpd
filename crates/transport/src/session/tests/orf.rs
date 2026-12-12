@@ -73,7 +73,7 @@ async fn inbound_orf_malformed_group_resets_via_remove_all() {
     // A malformed Address-Prefix group → RFC 5291 §6 reset (REMOVE-ALL).
     let rr = orf_rr(
         OrfType::AddressPrefix,
-        OrfEntries::Malformed(Bytes::from_static(&[0x40])),
+        OrfEntries::Malformed(Bytes::from_static(&[0xC0])),
     );
     let (handled, update) =
         drive_inbound_orf_with_reply(&mut session, &mut rib_rx, &rr, Ok(())).await;
@@ -261,7 +261,7 @@ async fn inbound_orf_groups_travel_in_one_rib_command_in_wire_order() {
         },
         OrfEntryGroup {
             orf_type: OrfType::AddressPrefix,
-            entries: OrfEntries::Malformed(Bytes::from_static(&[0x40])),
+            entries: OrfEntries::Malformed(Bytes::from_static(&[0xC0])),
         },
         OrfEntryGroup {
             orf_type: OrfType::AddressPrefix,

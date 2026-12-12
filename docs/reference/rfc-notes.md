@@ -1630,6 +1630,13 @@ separate from control-plane-only families advertising F=1.
 ## RFC 5291 / RFC 5292 — Outbound Route Filtering, Address-Prefix ORF
 
 - Capability code 3, Address-Prefix ORF-Type 64.
+- Entry header Action bits follow RFC 5291 §4 (`0x00` = `ADD`, `0x40` =
+  `REMOVE`, `0x80` = `REMOVE-ALL`); the unassigned `0xC0` pattern (`Action = 3`)
+  decodes as malformed and resets the installed list for that type per RFC 5291
+  §6 while preserving `When-to-refresh` (`DEFER` or `IMMEDIATE`). Released FRR
+  versions up to 10.7.1 use `0xC0` for `REMOVE-ALL` and never send single-entry
+  `REMOVE` (`0x80`), so their `DEFER` + `0xC0` followed by `IMMEDIATE` + `ADD`
+  edits and `IMMEDIATE` + `0xC0` removals keep working unchanged.
 - rustbgpd implements the receive side: per-neighbor / peer-group
   `prefix_orf_receive = true` advertises willingness to receive Address-Prefix
   ORF entries and applies the peer-pushed filter before export policy.
