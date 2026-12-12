@@ -807,7 +807,7 @@ async fn live_ip_and_aged_events_overtake_comparison_ip_diffs() {
     let expected = macip_key_with(100, 1, Some("192.0.2.3"));
     assert_eq!(
         r.h.advertised(),
-        vec![expected.clone()],
+        vec![expected],
         "live IP and MAC events must beat stale comparison IP diffs"
     );
     // The old ip2 must not wait for mac(2) either.
