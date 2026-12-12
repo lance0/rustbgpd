@@ -5470,7 +5470,7 @@ async fn fdb_nhg_census_failure_defers_cleanup_and_counts_deferred_pass() {
     // Fail the reference census (simulating a netlink timeout or dump interrupt).
     h.handle
         .inject_fdb_nexthop_references_failure(rustbgpd_evpn_linux::DataplaneError::Io(
-            "census timed out".into(),
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "census timed out"),
         ));
     h.intent_tx
         .send(intent(2, inst.clone(), RemoteMacTable::new()))
