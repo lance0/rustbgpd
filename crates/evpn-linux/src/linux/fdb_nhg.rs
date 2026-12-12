@@ -164,11 +164,8 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     fdb_request.confirm_target(target, vni).await?;
     let live = super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
-    if let Some(row) = live
-        .unicast
-        .get(&(vni, vlan, mac))
-        .filter(|row| row.differs_from_nexthop(nh_id))
-    {
+    let row = live.unicast.get(&(vni, vlan, mac));
+    if let Some(row) = row.filter(|row| row.differs_from_nexthop(nh_id)) {
         tracing::warn!(
             ?vni,
             %mac,
@@ -184,7 +181,12 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
     msg.header.family = AddressFamily::Bridge;
     msg.header.ifindex = target.ifindex;
     msg.header.kind = RouteType::Unspec;
-    msg.header.flags = NeighbourFlags::Own | NeighbourFlags::Controller;
+    msg.header.flags = NeighbourFlags::Own;
+    // A device that left its bridge lost the bridge row. A delete that names
+    // it anyway fails there and leaves the VXLAN row in place.
+    if row.is_none_or(|row| row.flags.master) {
+        msg.header.flags |= NeighbourFlags::Controller;
+    }
     msg.attributes
         .push(NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec()));
     if let Some(vlan) = vlan {
@@ -841,11 +843,11 @@ mod lost_reply_tests {
         )
         .await
         .expect("the target check waited for its reply without a limit");
-        // Nothing was written, so the result is a plain failure to retry.
-        assert!(
-            matches!(result, Err(DataplaneError::Other(_))),
-            "{result:?}"
-        );
+        // Nothing was written, so the result is `Unanswered` (not `Unconfirmed`),
+        // stopping remaining FDB writes in this pass without recording an unknown write.
+        let err = result.expect_err("silent target check must fail");
+        assert!(matches!(err, DataplaneError::Unanswered(_)), "{err:?}");
+        assert!(err.stops_fdb_pass());
         assert!(started.elapsed() <= DUMP_TIMEOUT + Duration::from_secs(1));
         assert_eq!(wire.lock().unwrap().writes.first(), None);
     }

@@ -13,7 +13,6 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::net::IpAddr;
 
-use futures::stream::TryStreamExt;
 use netlink_packet_route::address::AddressMessage;
 use netlink_packet_route::link::{
     AfSpecBridge, BridgeVlanInfo, BridgeVlanInfoFlags, BridgeVlanTunnelInfo, InfoBridge,
@@ -344,9 +343,10 @@ pub(crate) fn unique_fdb_vxlan_target_for_vni(
 /// binding. Otherwise the op fails transiently and retries after the next
 /// dump.
 pub(crate) async fn confirm_fdb_vxlan_target(
-    handle: &Handle,
+    fdb_request: &mut super::request::FdbRequest,
     target: FdbVxlanTarget,
     vni: EvpnInstanceId,
+    deadline: tokio::time::Instant,
 ) -> Result<(), DataplaneError> {
     let stale = |detail: &str| {
         DataplaneError::Other(format!(
@@ -355,19 +355,8 @@ pub(crate) async fn confirm_fdb_vxlan_target(
             target.ifindex
         ))
     };
-    let mut links = handle.link().get().match_index(target.ifindex).execute();
-    let msg = match links.try_next().await {
-        Ok(Some(msg)) => msg,
-        Ok(None) => return Err(stale("link gone")),
-        Err(rtnetlink::Error::NetlinkError(e)) if e.raw_code() == -libc::ENODEV => {
-            return Err(stale("link gone"));
-        }
-        Err(e) => {
-            return Err(DataplaneError::Other(format!(
-                "VXLAN target ifindex {} read: {e}",
-                target.ifindex
-            )));
-        }
+    let Some(msg) = fdb_request.lookup_link(target.ifindex, deadline).await? else {
+        return Err(stale("link gone"));
     };
     let (kind, name) = link_kind_and_name(&msg);
     if kind != Some(InfoKind::Vxlan) {
@@ -396,7 +385,19 @@ pub(crate) async fn confirm_fdb_vxlan_target(
     }
     // Read only this port's VLAN database: the AF_BRIDGE link dump would
     // return every port in the namespace on each row written.
-    let entries = super::vlan_tunnel::dump_port_vlans(target.ifindex).await?;
+    let Ok(entries) = tokio::time::timeout_at(
+        deadline,
+        super::vlan_tunnel::dump_port_vlans(target.ifindex),
+    )
+    .await
+    else {
+        return Err(DataplaneError::Unanswered(format!(
+            "VXLAN target VLAN database read for ifindex {} did not finish before its deadline; \
+             retrying after the next link dump",
+            target.ifindex
+        )));
+    };
+    let entries = entries?;
     if super::vlan_tunnel::entries_map_vlan_to_tunnel(&entries, binding.bridge_vlan, vni.as_u32()) {
         Ok(())
     } else {

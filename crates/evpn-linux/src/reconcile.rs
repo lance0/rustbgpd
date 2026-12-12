@@ -294,6 +294,25 @@ fn bounded_apply_error(error: &str) -> String {
     error[..end].chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Move FDB work that failed before behind the rest, so that a device or MAC
+/// whose check never gets an answer cannot stop every pass ahead of it. VNIs
+/// without a failure run first, then the VNI whose last failure is oldest; the
+/// same order applies inside a VNI. `retry` gives an item's VNI and its retry
+/// deadline, or `None` for work that is never moved.
+fn sort_failed_last<T>(
+    items: &mut [T],
+    retry: impl Fn(&T) -> Option<(EvpnInstanceId, Option<u64>)>,
+) {
+    let mut last_failure: BTreeMap<EvpnInstanceId, Option<u64>> = BTreeMap::new();
+    for (vni, due) in items.iter().filter_map(&retry) {
+        let last = last_failure.entry(vni).or_default();
+        *last = (*last).max(due);
+    }
+    items.sort_by_key(|item| {
+        retry(item).map_or((None, None), |(vni, due)| (last_failure[&vni], due))
+    });
+}
+
 /// Every mutation that writes an FDB row or flood destination. An
 /// unknown outcome is held for the next snapshot to settle and withholds
 /// the rest of that pass's FDB plan.
@@ -1172,6 +1191,8 @@ struct ActorState {
     /// state). A second crash inside the deferral window re-adopts
     /// harmlessly in the next process (ADR-0079 rule 4).
     fdb_adoption_reap_after: Option<Instant>,
+    /// When the cleanup of leftover FDB rows last had to stop at this VNI.
+    leftover_stopped: BTreeMap<EvpnInstanceId, Instant>,
     /// ADR-0079 L3 sweep: crash-leftover VRF routes adopted from the
     /// first successful `dump_l3_adoption_candidates` of this process
     /// lifetime — marker rows (`proto bgp` + onlink in a configured
@@ -1351,6 +1372,7 @@ impl ActorState {
             adopted_fdb: BTreeMap::new(),
             repaired_self: BTreeSet::new(),
             fdb_adoption_reap_after: None,
+            leftover_stopped: BTreeMap::new(),
             adopted_l3_routes: BTreeMap::new(),
             adopted_l3_neighbors: BTreeMap::new(),
             adopted_l3_fdb: BTreeMap::new(),
@@ -1394,6 +1416,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             config,
             state: ActorState::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reconcile_once_for_test(&mut self) {
+        self.reconcile_once(false).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drain_for_test(&mut self) {
+        self.drain().await;
     }
 
     /// Run the actor loop until shutdown.
@@ -2190,7 +2222,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // are excluded from later foreign-takeover counting, and a
         // receipt relinquished here keeps its key out of pair planning
         // so a replacement is never promoted.
-        let (mut scoped_self, mut suppressed_self) = self
+        let (mut scoped_self, mut suppressed_self, self_legs) = self
             .reconcile_tracked_self_legs(
                 intent.remote_macs.as_ref(),
                 intent.instances.as_ref(),
@@ -2517,7 +2549,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             )
         });
         let (applied, failed) = self
-            .apply_plan(&plan, intent.remote_macs.as_ref(), &snapshot, &self_only)
+            .apply_plan(
+                &plan,
+                intent.remote_macs.as_ref(),
+                &snapshot,
+                &self_only,
+                &self_legs,
+            )
             .await;
         // Runs after apply so a group torn down this pass (intent
         // withdrawal → RemoveFdbNhg) is already gone from owned state
@@ -2620,6 +2658,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // clamping a check slower than `periodic_dump` to completion
         // time so it does not leave the timer overdue and fire again
         // immediately.
+        let mut stale_rows = Vec::new();
         if self.state.adoption_done && !adoption_flipped_this_pass && !self.state.drift_disabled {
             let due = drift_check_due(
                 self.state.last_drift_check,
@@ -2633,6 +2672,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         &snapshot,
                         intent.remote_macs.as_ref(),
                         !intent.ip_vrfs.is_empty() && self.state.l3_adoption_reap_after.is_some(),
+                        &mut stale_rows,
                     )
                     .await
             {
@@ -2647,7 +2687,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // ADR-0079 slice 2: drop claimed rows from the adopted set
         // and, once the deferral has elapsed and this pass converged
         // cleanly, reap adopted-but-unclaimed single-dst rows.
-        self.reap_adopted_fdb(
+        self.remove_leftover_fdb(
+            stale_rows,
             &snapshot,
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
@@ -3758,13 +3799,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
         snapshot: &KernelSnapshot,
         self_only: &SelfOnlyRows,
+        self_legs: &FdbKeySet,
     ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
         let now_ms = self.state.now_ms();
-        // Every later FDB write in this pass was planned against
-        // pre-attempt ownership, so none may run once it is unknown.
-        let mut fdb_outcome_unknown = self.state.pending_fdb_attempt.is_some();
+        // Every later FDB write in this pass is withheld once an FDB write
+        // outcome is unknown or a pre-write check stopped getting answers.
+        let mut fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
 
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
@@ -3816,7 +3858,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
-        self.state.retry.retain(|key| planned_fdb.contains(key));
+        self.state
+            .retry
+            .retain(|key| planned_fdb.contains(key) || self_legs.contains(key));
         self.state
             .flood_retry
             .retain(|key| planned_flood.contains(key));
@@ -3829,12 +3873,31 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .managed_retry
             .retain(|key| planned_managed.contains(key));
 
-        for op in &plan.ops {
+        // The sort is stable and all operations of one MAC share a retry
+        // entry, so a Remove stays directly before its Add. Only the FDB part
+        // at the start of the plan is sorted, group member updates included:
+        // the removal of a managed device comes after it and must not
+        // overtake the withdrawal of a row on that device.
+        let mut ops: Vec<&DataplaneOp> = plan.ops.iter().collect();
+        let is_fdb_work = |op: &&&DataplaneOp| {
+            is_fdb_write(op) || matches!(op, DataplaneOp::UpdateFdbNhgMembers { .. })
+        };
+        let fdb_end = ops.iter().take_while(is_fdb_work).count();
+        sort_failed_last(&mut ops[..fdb_end], |op| match op {
+            DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
+                Some((*vni, self.state.flood_retry.next_due_for((*vni, *dst))))
+            }
+            op => is_fdb_write(op).then(|| {
+                let key = (fdb_op_vni(op), fdb_op_mac(op));
+                (key.0, self.state.retry.next_due_for(key))
+            }),
+        });
+        for op in ops {
             self.state.progress.checkpoint();
-            if fdb_outcome_unknown && is_fdb_write(op) {
+            if fdb_pass_stopped && is_fdb_write(op) {
                 tracing::debug!(
                     ?op,
-                    "FDB write withheld until the unconfirmed attempt is settled"
+                    "FDB write withheld after an unanswered or unconfirmed FDB call in this pass"
                 );
                 continue;
             }
@@ -3896,6 +3959,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ),
             };
             if permanently_suppressed {
+                // Nothing runs this op, so nothing would clear an entry that
+                // an earlier failed SELF repair of the same MAC left behind.
+                let key = (fdb_op_vni(op), fdb_op_mac(op));
+                if is_fdb_write(op) && !self_legs.contains(&key) {
+                    self.state.retry.record_success(key);
+                }
                 continue;
             }
 
@@ -3982,33 +4051,33 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     applied.push(op_to_applied(op));
                 }
                 Err(err) => {
-                    if matches!(&err, DataplaneError::Unconfirmed(_)) {
+                    if matches!(&err, DataplaneError::Unconfirmed(_)) && is_fdb_write(op) {
                         // Keep the exact attempted op for the next
                         // snapshot to settle.
-                        if is_fdb_write(op) {
-                            self.state.pending_fdb_attempt = Some(match *op {
-                                DataplaneOp::AddRemoteFdb {
-                                    vni,
-                                    mac,
-                                    vlan,
-                                    dst,
-                                } if self_key.is_some() => PendingFdbAttempt::SelfLeg {
-                                    vni,
-                                    mac,
-                                    vlan,
-                                    expected: None,
-                                    want: Some(dst),
-                                    receipt: SelfReceiptAction::Own,
-                                },
-                                _ => {
-                                    // To settle a group install, the actor must
-                                    // know that only the SELF leg can be ours.
-                                    self.state.repaired_self.extend(self_key);
-                                    PendingFdbAttempt::Op(op.clone())
-                                }
-                            });
-                        }
-                        fdb_outcome_unknown = true;
+                        self.state.pending_fdb_attempt = Some(match *op {
+                            DataplaneOp::AddRemoteFdb {
+                                vni,
+                                mac,
+                                vlan,
+                                dst,
+                            } if self_key.is_some() => PendingFdbAttempt::SelfLeg {
+                                vni,
+                                mac,
+                                vlan,
+                                expected: None,
+                                want: Some(dst),
+                                receipt: SelfReceiptAction::Own,
+                            },
+                            _ => {
+                                // To settle a group install, the actor must
+                                // know that only the SELF leg can be ours.
+                                self.state.repaired_self.extend(self_key);
+                                PendingFdbAttempt::Op(op.clone())
+                            }
+                        });
+                    }
+                    if err.stops_fdb_pass() {
+                        fdb_pass_stopped = true;
                     }
                     let class = err.class();
                     self.state.current_failure_sequence =
@@ -4684,8 +4753,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///    create-from-missing and replace-on-drift.
     /// 3. **Stale tagged FDB rows from a prior daemon.** A kernel
     ///    FDB row's `nh_id` is in our tag space but neither tracked
-    ///    in `GroupOwnedMap` nor recorded in `OwnedSet`. Emits
-    ///    `remove_fdb_nhg_row` — but only when the `(VNI, MAC)` is
+    ///    in `GroupOwnedMap` nor recorded in `OwnedSet`. Collected for
+    ///    `remove_leftover_fdb` — but only when the `(VNI, MAC)` is
     ///    *also not in the current desired intent*: an apply
     ///    failure on a desired MAC must not cause the row to
     ///    disappear underneath the eventual install. Closes the
@@ -4694,8 +4763,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// 4. **Untracked tagged NHIDs in the kernel.** Folded into
     ///    `adopted_unreferenced`, then `cleanup_unreferenced_adoptions`
     ///    runs **in-line** against the snapshot we already have.
-    ///    The cleanup may retain the orphan this pass (the snapshot
-    ///    pre-dates step (3) FDB-row removals); the next drift
+    ///    The cleanup may retain the orphan this pass (the rows from
+    ///    step (3) are still there and removed later); the next drift
     ///    cycle deletes it cleanly with a fresh snapshot. Keeping
     ///    `adoption_done` sticky avoids reopening the startup
     ///    adoption-dump path on the next reconcile pass, which
@@ -4725,6 +4794,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         allow_l3_unreferenced_cleanup: bool,
+        stale_rows: &mut Vec<(FdbVlanKey, u32)>,
     ) -> bool {
         use crate::dataplane::KernelNexthopKind;
         use crate::nh_id_alloc::NhIdAllocator;
@@ -4917,8 +4987,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // (3) Stale tagged FDB rows from a prior daemon — emit
-        //     `remove_fdb_nhg_row` for any FDB row whose `nh_id` is
+        // (3) Stale tagged FDB rows from a prior daemon — collect
+        //     for `remove_leftover_fdb` any FDB row whose `nh_id` is
         //     in our tag space but neither tracked nor owned **and
         //     not currently desired**. The `desired` guard is the
         //     safety net for a `(VNI, MAC)` whose install hasn't
@@ -4931,7 +5001,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //     op naturally; if the row is *also* genuinely stale,
         //     the install path's REPLACE semantics will overwrite
         //     the `nh_id` cleanly.
-        let stale_rows: Vec<(EvpnInstanceId, Option<u16>, MacAddress, u32)> = snapshot
+        *stale_rows = snapshot
             .iter_fdb()
             .filter_map(|((vni, mac), entry)| {
                 let nh_id = entry.nh_id?;
@@ -4947,40 +5017,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if desired.get(vni, mac).is_some() {
                     return None;
                 }
-                Some((vni, entry.vlan, mac, nh_id))
+                Some(((vni, entry.vlan, mac), nh_id))
             })
             .collect();
-        for (vni, vlan, mac, nh_id) in stale_rows {
-            self.state.progress.checkpoint();
-            match self
-                .dataplane
-                .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
-                .await
-            {
-                Ok(()) => tracing::info!(
-                    ?vni,
-                    %mac,
-                    "drift: removed stale tagged FDB row left over from prior daemon"
-                ),
-                // No ownership hangs on this row, so there is nothing to
-                // settle: the next drift pass reads the kernel again.
-                Err(e @ DataplaneError::Unconfirmed(_)) => {
-                    tracing::warn!(
-                        error = %e,
-                        ?vni,
-                        %mac,
-                        "drift: stale FDB row remove reply lost; leaving the rest for the next check"
-                    );
-                    break;
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    ?vni,
-                    %mac,
-                    "drift: stale FDB row remove failed; deferring"
-                ),
-            }
-        }
 
         // (4) Untracked tagged NHIDs — fold into adopted_unreferenced
         //     and run `cleanup_unreferenced_adoptions` IN-LINE below.
@@ -5041,9 +5080,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // `reserve()` warnings for IDs we already reserved here)
         // AND defer the actual delete by up to another
         // `periodic_dump` interval. The retention set is built
-        // from the current snapshot; any FDB row drift's step (3)
-        // removed earlier this pass is still listed there (the
-        // snapshot was taken before our removes), so the orphan
+        // from the current snapshot, which still lists the FDB rows
+        // that step (3) collected (`remove_leftover_fdb` removes
+        // them later in this pass), so the orphan
         // NHID may retain this pass and clean up cleanly on the
         // next drift cycle when the snapshot is fresh.
         //
@@ -5914,9 +5953,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// full-pair ownership. A missing whole row is left to normal
     /// planning, which installs a full pair on the now-unoccupied slot.
     ///
-    /// Returns the keys this pass took responsibility for and the keys
-    /// whose plan must be suppressed because their receipt was
-    /// relinquished.
+    /// Returns the keys this pass took responsibility for, the keys whose
+    /// plan must be suppressed because their receipt was relinquished, and
+    /// the keys with SELF work. Only the last may keep a retry entry that no
+    /// planned op has: a due entry that nothing clears would wake the actor
+    /// without end.
     #[expect(
         clippy::too_many_lines,
         reason = "one receipt ledger keeps repair, withdrawal and retirement policy together"
@@ -5928,7 +5969,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &mut KernelSnapshot,
         probes: &InstanceProbes,
         unconfirmed: &FdbKeySet,
-    ) -> (FdbKeySet, FdbKeySet) {
+    ) -> (FdbKeySet, FdbKeySet, FdbKeySet) {
         enum Step {
             Apply {
                 key: (EvpnInstanceId, Option<u16>, MacAddress),
@@ -6057,6 +6098,24 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
+        sort_failed_last(&mut steps, |step| match step {
+            Step::Apply {
+                key: (vni, _, mac), ..
+            } => Some((*vni, self.state.retry.next_due_for((*vni, *mac)))),
+            Step::Retire { .. } => None,
+        });
+        // Retirements come first: an unanswered check ends this loop, and the
+        // plan must not touch a row whose receipt is still to be dropped.
+        steps.sort_by_key(|step| matches!(step, Step::Apply { .. }));
+        let legs: FdbKeySet = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Apply {
+                    key: (vni, _, mac), ..
+                } => Some((*vni, *mac)),
+                Step::Retire { .. } => None,
+            })
+            .collect();
         let mut suppressed = BTreeSet::new();
         for step in steps {
             match step {
@@ -6141,27 +6200,38 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             self.record_self_receipt(key, receipt, want, desired);
                             self.state.retry.record_success((vni, mac));
                         }
-                        Err(error) if matches!(&error, DataplaneError::Unconfirmed(_)) => {
-                            // The ACK was lost: hold the exact attempt and
-                            // stop every later FDB write this pass.
-                            tracing::warn!(
-                                error = %error,
-                                ?vni,
-                                %mac,
-                                ?vlan,
-                                ?expected,
-                                ?want,
-                                "tracked VXLAN SELF leg reply lost; holding the attempt for \
-                                 the next snapshot"
-                            );
-                            self.state.pending_fdb_attempt = Some(PendingFdbAttempt::SelfLeg {
-                                vni,
-                                mac,
-                                vlan,
-                                expected,
-                                want,
-                                receipt,
-                            });
+                        Err(error) if error.stops_fdb_pass() => {
+                            let now = self.state.now_ms();
+                            self.state.retry.record_failure((vni, mac), now);
+                            if matches!(&error, DataplaneError::Unconfirmed(_)) {
+                                tracing::warn!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    ?expected,
+                                    ?want,
+                                    "tracked VXLAN SELF leg reply lost; holding the attempt for \
+                                     the next snapshot"
+                                );
+                                self.state.pending_fdb_attempt = Some(PendingFdbAttempt::SelfLeg {
+                                    vni,
+                                    mac,
+                                    vlan,
+                                    expected,
+                                    want,
+                                    receipt,
+                                });
+                            } else {
+                                tracing::warn!(
+                                    error = %error,
+                                    ?vni,
+                                    %mac,
+                                    ?vlan,
+                                    "tracked VXLAN SELF leg check unanswered; stopping tracked SELF \
+                                     writes this pass"
+                                );
+                            }
                             break;
                         }
                         Err(error) => match (error.class(), want.is_none()) {
@@ -6211,7 +6281,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
-        (scoped, suppressed)
+        (scoped, suppressed, legs)
     }
 
     /// LAN-283 rule 2 for the L2 FDB surface: drop every owned
@@ -6275,49 +6345,120 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    async fn reap_adopted_fdb(
+    /// Remove `stale_rows` from the drift check and, once their deadline has
+    /// passed and this pass converged, the adopted rows that no route claimed.
+    /// The first unanswered call ends the pass for all of them, and its VNI
+    /// goes last in the next one, so that a silent device can't block the rest.
+    async fn remove_leftover_fdb(
         &mut self,
+        stale_rows: Vec<(FdbVlanKey, u32)>,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
         pass_had_failures: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
+        let state = &mut self.state;
+        let owned = &state.owned;
+        state
+            .adopted_flood
+            .retain(|&(vni, dst)| !owned.owns_flood(vni, dst));
+        state
+            .adopted_fdb
+            .retain(|&(vni, vlan, mac), _| owned.get(vni, mac).is_none_or(|o| o.vlan != vlan));
         // Any FDB-family write whose reply was lost leaves the pass's
         // view behind the kernel; no adopted-row delete may aim from it.
-        if self.state.pending_fdb_attempt.is_some() {
+        let unsettled = self.state.pending_fdb_attempt.is_some();
+        if unsettled {
             tracing::debug!("adopted FDB reaps withheld until the unconfirmed FDB write settles");
-            return;
         }
-        self.reap_adopted_flood(snapshot, desired, instances, pass_had_failures)
-            .await;
-        // A flood reap whose reply was lost leaves the row unknown;
-        // no later FDB delete may aim from that stale view.
-        if self.state.pending_fdb_attempt.is_some() || self.state.adopted_fdb.is_empty() {
-            return;
+        let reap_after = self.state.fdb_adoption_reap_after;
+        let reap =
+            !unsettled && !pass_had_failures && reap_after.is_some_and(|at| Instant::now() >= at);
+        let mut vnis: BTreeSet<_> = stale_rows.iter().map(|(key, _)| key.0).collect();
+        if reap {
+            vnis.extend(self.state.adopted_flood.iter().map(|key| key.0));
+            vnis.extend(self.state.adopted_fdb.keys().map(|key| key.0));
         }
-        {
-            let ActorState {
-                adopted_fdb, owned, ..
-            } = &mut self.state;
-            adopted_fdb
-                .retain(|&(vni, vlan, mac), _| owned.get(vni, mac).is_none_or(|o| o.vlan != vlan));
+        let mut vnis: Vec<_> = vnis.into_iter().collect();
+        vnis.sort_by_key(|vni| self.state.leftover_stopped.get(vni));
+        for vni in vnis {
+            let stopped = self.remove_stale_rows(vni, &stale_rows).await
+                || reap
+                    && (self
+                        .reap_adopted_flood(vni, snapshot, desired, instances)
+                        .await
+                        || self
+                            .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
+                            .await);
+            if stopped {
+                self.state.leftover_stopped.insert(vni, Instant::now());
+                return;
+            }
         }
-        if pass_had_failures {
-            return;
+    }
+
+    /// Remove the stale tagged rows of one VNI. `true` ends the pass: a call
+    /// got no answer.
+    async fn remove_stale_rows(
+        &mut self,
+        stale_vni: EvpnInstanceId,
+        stale_rows: &[(FdbVlanKey, u32)],
+    ) -> bool {
+        // The rows come from the snapshot, which sorts them by VNI.
+        let start = stale_rows.partition_point(|(key, _)| key.0 < stale_vni);
+        let rows = stale_rows[start..].iter();
+        for &((vni, vlan, mac), nh_id) in rows.take_while(|(key, _)| key.0 == stale_vni) {
+            self.state.progress.checkpoint();
+            match self
+                .dataplane
+                .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
+                .await
+            {
+                Ok(()) => tracing::info!(
+                    ?vni,
+                    %mac,
+                    "drift: removed stale tagged FDB row left over from prior daemon"
+                ),
+                // No ownership hangs on this row, so there is nothing to
+                // settle: the next drift pass reads the kernel again.
+                Err(e) if e.stops_fdb_pass() => {
+                    tracing::warn!(
+                        error = %e,
+                        ?vni,
+                        %mac,
+                        "drift: stale FDB row remove unanswered; leaving the rest for the next check"
+                    );
+                    return true;
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    ?vni,
+                    %mac,
+                    "drift: stale FDB row remove failed; deferring"
+                ),
+            }
         }
-        let Some(reap_after) = self.state.fdb_adoption_reap_after else {
-            return;
-        };
-        if Instant::now() < reap_after {
-            return;
-        }
+        false
+    }
+
+    /// Reap the adopted unicast rows of one VNI. `true` ends the pass: a call
+    /// got no answer, or a newer intent is waiting.
+    async fn reap_adopted_fdb(
+        &mut self,
+        reap_vni: EvpnInstanceId,
+        snapshot: &KernelSnapshot,
+        desired: &RemoteMacTable,
+        instances: &EvpnInstanceTable,
+        unconfirmed: &BTreeSet<FdbVlanKey>,
+    ) -> bool {
         // Snapshot the keys into a Vec so the loop body can mutate
         // `adopted_fdb`; cheaper than cloning the tree structure.
         let candidates: Vec<_> = self
             .state
             .adopted_fdb
-            .iter()
+            .range((reap_vni, None, MacAddress::new([0; 6]))..)
+            .take_while(|(key, _)| key.0 == reap_vni)
             .map(|(&key, &dst)| (key, dst))
             .collect();
         for (key @ (vni, vlan, mac), dst) in candidates {
@@ -6354,7 +6495,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .reap_remote_fdb(vni, vlan, mac, dst, current)
                 .await
             {
-                Ok(crate::ReapOutcome::Deferred) => break,
+                Ok(crate::ReapOutcome::Deferred) => return true,
                 Ok(crate::ReapOutcome::Replaced) => {
                     self.state.adopted_fdb.remove(&key);
                 }
@@ -6367,15 +6508,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted single-dst FDB row that no EVPN route re-claimed"
                     );
                 }
-                Err(e @ DataplaneError::Unconfirmed(_)) => {
-                    tracing::warn!(error = %e, ?vni, %mac, "reap reply lost; retaining it");
-                    self.state.pending_fdb_attempt =
-                        Some(PendingFdbAttempt::Op(DataplaneOp::RemoveRemoteFdb {
-                            vni,
-                            mac,
-                            vlan,
-                        }));
-                    break;
+                Err(e) if e.stops_fdb_pass() => {
+                    tracing::warn!(error = %e, ?vni, %mac, "reap unanswered; stopping reaps this pass");
+                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                        self.state.pending_fdb_attempt =
+                            Some(PendingFdbAttempt::Op(DataplaneOp::RemoveRemoteFdb {
+                                vni,
+                                mac,
+                                vlan,
+                            }));
+                    }
+                    return true;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -6387,33 +6530,26 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+        false
     }
 
-    /// ADR-0079 reap for adopted zero-MAC flood destinations: same
-    /// deadline and convergence gate as the single-dst reap. A desired
-    /// destination is re-claimed by the diff's idempotent append instead.
+    /// [`Self::reap_adopted_fdb`] for adopted zero-MAC flood destinations. A
+    /// desired destination is re-claimed by the diff's idempotent append
+    /// instead.
     async fn reap_adopted_flood(
         &mut self,
+        reap_vni: EvpnInstanceId,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
-        pass_had_failures: bool,
-    ) {
-        let owned = &self.state.owned;
-        self.state
-            .adopted_flood
-            .retain(|&(vni, dst)| !owned.owns_flood(vni, dst));
-        if self.state.adopted_flood.is_empty() || pass_had_failures {
-            return;
-        }
-        if self
+    ) -> bool {
+        let candidates: Vec<_> = self
             .state
-            .fdb_adoption_reap_after
-            .is_none_or(|reap_after| Instant::now() < reap_after)
-        {
-            return;
-        }
-        let candidates: Vec<_> = self.state.adopted_flood.iter().copied().collect();
+            .adopted_flood
+            .range((reap_vni, IpAddr::from([0; 4]))..)
+            .take_while(|key| key.0 == reap_vni)
+            .copied()
+            .collect();
         for (vni, dst) in candidates {
             self.state.progress.checkpoint();
             if instances.get(vni).is_none()
@@ -6442,10 +6578,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted flood FDB row that no IMET route re-claimed"
                     );
                 }
-                Err(e @ DataplaneError::Unconfirmed(_)) => {
-                    tracing::warn!(error = %e, ?vni, %dst, "reap reply lost; retaining it");
-                    self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op));
-                    break;
+                Err(e) if e.stops_fdb_pass() => {
+                    tracing::warn!(error = %e, ?vni, %dst, "flood reap unanswered; stopping reaps this pass");
+                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                        self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op));
+                    }
+                    return true;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -6457,13 +6595,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+        false
     }
 
     /// ADR-0079 L3 reap: remove adopted crash-leftover L3 rows (VRF
     /// routes, L3 neighbors, L3VXLAN FDB) that no Type 5 re-claimed,
     /// once the deferral deadline has passed and the current L3 pass
     /// had no failed ops (the same convergence gate as
-    /// [`Self::reap_adopted_fdb`] — reaping before BGP reconverges is
+    /// [`Self::remove_leftover_fdb`] — reaping before BGP reconverges is
     /// the known traffic-gap failure mode).
     ///
     /// Claims are implicit (ADR-0079 rule 2): every L3 add applies
@@ -6838,15 +6977,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             PendingFdbAttempt::Op(op) => op,
         };
-        // The snapshot, not the failure backoff, decides this pass.
+        // The snapshot, not the failure backoff, decides this pass. The entry
+        // stays, so that a write that never gets an answer runs last.
+        let now_ms = self.state.now_ms();
         match &op {
             DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
-                self.state.flood_retry.record_success((*vni, *dst));
+                self.state.flood_retry.make_due((*vni, *dst), now_ms);
             }
             _ => self
                 .state
                 .retry
-                .record_success((fdb_op_vni(&op), fdb_op_mac(&op))),
+                .make_due((fdb_op_vni(&op), fdb_op_mac(&op)), now_ms),
         }
         match fdb_attempt_outcome(&op, snapshot, &self.state) {
             FdbSettlement::Applied => {
@@ -6997,8 +7138,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         receipt: SelfReceiptAction,
     ) {
         use FdbSettlement::{Applied, Replaced, Retry};
-        // The snapshot, not the failure backoff, decides this pass.
-        self.state.retry.record_success((vni, mac));
+        // The snapshot, not the failure backoff, decides this pass. The entry
+        // stays, so that a write that never gets an answer runs last.
+        let now_ms = self.state.now_ms();
+        self.state.retry.make_due((vni, mac), now_ms);
         let row = snapshot.find_fdb_in_vlan(vni, mac, vlan);
         // Only the exact repair-shaped SELF leg proves this path's
         // write; a full-pair, stamped, permanent, or foreign row at the
@@ -7726,10 +7869,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             Ok(()) => {
                 self.state.owned.record_withdrawn(vni, mac);
             }
-            Err(e @ DataplaneError::Unconfirmed(_)) => {
-                // The write may have landed; the remaining refcounts no longer
-                // describe the group.
-                tracing::warn!(error = %e, ?op, "drain reply lost; stopping FDB drain");
+            Err(e) if e.stops_fdb_pass() => {
+                // An unanswered check or lost write reply stops the remaining
+                // FDB drain instead of waiting once per owned MAC.
+                tracing::warn!(error = %e, ?op, "drain unanswered; stopping FDB drain");
                 *fdb_drain_stopped = true;
             }
             // Best-effort: apply rechecks visible foreign rows.
@@ -7769,13 +7912,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             };
             if let Err(e) = result {
-                if matches!(&e, DataplaneError::Unconfirmed(_)) {
+                if e.stops_fdb_pass() {
                     tracing::warn!(
                         error = %e,
                         ?vni,
                         %mac,
                         ?vlan,
-                        "repaired SELF drain reply lost; stopping FDB drain"
+                        "repaired SELF drain unanswered; stopping FDB drain"
                     );
                     return true;
                 }
@@ -8030,8 +8173,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             ifindex,
                         };
                         if let Err(error) = self.dataplane.apply(&op).await {
-                            if matches!(&error, DataplaneError::Unconfirmed(_)) {
-                                tracing::warn!(%error, ?op, "drain reply lost; stopping FDB drain");
+                            if error.stops_fdb_pass() {
+                                tracing::warn!(%error, ?op, "drain unanswered; stopping FDB drain");
                                 fdb_drain_stopped = true;
                                 break;
                             }
@@ -8116,8 +8259,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 let op = DataplaneOp::RemoveFloodFdb { vni, dst };
                 if let Err(e) = self.dataplane.apply(&op).await {
-                    if matches!(&e, DataplaneError::Unconfirmed(_)) {
-                        tracing::warn!(error = %e, ?op, "drain reply lost; stopping FDB drain");
+                    if e.stops_fdb_pass() {
+                        tracing::warn!(error = %e, ?op, "flood drain unanswered; stopping FDB drain");
+                        fdb_drain_stopped = true;
                         break;
                     }
                     tracing::debug!(error = %e, ?op, "drain apply failed");
@@ -8316,12 +8460,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if let Some(snapshot) = drain_snapshot.as_mut()
                 && !fdb_drain_stopped
             {
-                if self.state.pending_fdb_attempt.is_some()
-                    && self.confirm_pending_fdb_attempt(snapshot).await.is_ok()
-                {
-                    let desired = self.intent_rx.borrow().remote_macs.clone();
-                    self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
-                    fdb_drain_stopped = self.drain_repaired_self().await;
+                if self.state.pending_fdb_attempt.is_some() {
+                    match self.confirm_pending_fdb_attempt(snapshot).await {
+                        Ok(()) => {
+                            let desired = self.intent_rx.borrow().remote_macs.clone();
+                            self.settle_pending_fdb_attempt(snapshot, desired.as_ref());
+                            fdb_drain_stopped = self.drain_repaired_self().await;
+                        }
+                        Err(error) => fdb_drain_stopped = error.stops_fdb_pass(),
+                    }
                 }
                 for (&(vni, mac), entry) in self.state.owned.iter() {
                     if !self.state.repaired_self.contains(&(vni, entry.vlan, mac)) {
@@ -8354,11 +8501,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     Err(DataplaneError::InvalidArgument(_)) => {}
                     Err(error) => {
+                        fdb_drain_stopped = error.stops_fdb_pass();
                         tracing::warn!(
                             %error,
                             ?vni,
                             %mac,
                             ?vlan,
+                            remaining = self.state.owned.len(),
                             "shutdown remote FDB lookup failed; stopping remaining suspect drain"
                         );
                         break;
@@ -8372,6 +8521,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if !fdb_drain_stopped && !l3_drain_withheld {
                 self.state.last_held_delete_check = None;
                 let _ = self.drain_pending_deletes().await;
+            }
+            if fdb_drain_stopped {
+                tracing::warn!(
+                    remaining = self.state.owned.len(),
+                    peer_sync_remaining = self.state.owned.peer_sync.len(),
+                    repaired_self_remaining = self.state.repaired_self.len(),
+                    flood_remaining = self.state.owned.iter_flood().count(),
+                    "shutdown stopped FDB cleanup after an unanswered or unconfirmed FDB call; \
+                     remaining owned entries left for next startup"
+                );
             }
             if l3_drain_withheld || !self.state.l3_owned.is_empty() {
                 tracing::warn!(
@@ -11529,14 +11688,22 @@ where
     // FDB row first (ADR §5 invariant 2). The claim can outlive the row:
     // another controller's row at the key uses a different nexthop.
     if let Some(nh_id) = state.groups.group(&group_key).map(|group| group.id) {
-        if self_only {
+        let removed = if self_only {
             dataplane
                 .apply_remote_self(vni, mac, vlan, Some(SelfTarget::Group(nh_id)), None)
-                .await?;
+                .await
         } else {
             dataplane
                 .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
-                .await?;
+                .await
+        };
+        // No VXLAN device serves this VNI. If it was deleted, the row went with
+        // it. If it only left its bridge or lost the VLAN mapping of the VNI,
+        // the row is still there: the drift check removes it once the device
+        // is back, and until then the nexthop cleanup finds the reference and
+        // keeps the group.
+        if !matches!(removed, Err(DataplaneError::LinkNotFound { .. })) {
+            removed?;
         }
     }
     release_fdb_nhg_group_refs(state, vni, mac, group_key);

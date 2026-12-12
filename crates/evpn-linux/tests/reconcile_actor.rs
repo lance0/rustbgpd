@@ -10408,6 +10408,213 @@ mod fdb_request_recovery {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_repaired_self_unanswered_check_stops_remaining_fdb_drain() {
+        let (mut h, instances) = tracked_self("10.0.0.2").await;
+        h.intent_tx
+            .send(intent(
+                3,
+                instances,
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+
+        let handle = h.handle.clone();
+        let before = handle.apply_count();
+        handle.set_self_unanswered_mac(Some(mac(1)));
+        h.shutdown().await;
+        assert_eq!(handle.apply_count() - before, 1);
+        assert!(handle.kernel_has_fdb(vni(100), mac(2)));
+    }
+
+    /// Full kernel reads while nothing changes, after every backoff has
+    /// passed and before the periodic read.
+    async fn idle_reads(h: &mut Harness) -> u64 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let before = h.handle.snapshot_dump_calls();
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+            while h.report_rx.try_recv().is_ok() {}
+        }
+        h.handle.snapshot_dump_calls() - before
+    }
+
+    /// A failed SELF check leaves a retry entry. When a later pass has no SELF
+    /// work for that MAC, nothing would clear the entry, and its past deadline
+    /// must not start one full kernel read after another.
+    #[tokio::test(start_paused = true)]
+    async fn failed_self_check_without_further_work_leaves_the_actor_idle() {
+        let not_ready = || InstanceProbe::NotReady {
+            reason: "link down".into(),
+        };
+        let both = [(1, "10.0.0.2"), (2, "10.0.0.3")];
+        for case in ["moved back", "VNI not ready", "device deleted"] {
+            let (mut h, instances) = tracked_self("10.0.0.2").await;
+            let handle = h.handle.clone();
+            h.intent_tx
+                .send(intent(3, instances.clone(), desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+
+            // MAC 1 has a repaired row already; MAC 2 needs its first repair.
+            let failing = if case == "VNI not ready" {
+                let mut master = extern_learn_row(mac(2), "10.0.0.3");
+                master.dst = None;
+                handle.pre_load_fdb(vni(100), master);
+                handle.set_self_unanswered_mac(Some(mac(2)));
+                both
+            } else {
+                handle.set_self_unanswered_mac(Some(mac(1)));
+                [(1, "10.0.0.9"), both[1]]
+            };
+            let before = handle.apply_count();
+            h.intent_tx
+                .send(intent(4, instances.clone(), desired(&failing)))
+                .unwrap();
+            wait_for_generation(&mut h, 4).await;
+            assert_eq!(handle.apply_count() - before, 1, "{case}: no SELF check");
+
+            match case {
+                "moved back" => handle.set_self_unanswered_mac(None),
+                "VNI not ready" => handle.set_probe(vni(100), not_ready()),
+                _ => {
+                    for id in [1, 2] {
+                        handle.force_remove_fdb(vni(100), None, mac(id));
+                    }
+                    handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+                    handle.set_probe(vni(100), not_ready());
+                }
+            }
+            h.intent_tx
+                .send(intent(5, instances, desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 5).await;
+            let reads = idle_reads(&mut h).await;
+            assert!(reads <= 2, "{case}: {reads} full reads while idle");
+            h.shutdown().await;
+        }
+    }
+
+    /// The reply to the repair of MAC 1 is lost. The next pass settles that
+    /// write, but MAC 1 still counts as failed, so MAC 2 gets its turn first.
+    #[tokio::test(start_paused = true)]
+    async fn lost_self_reply_lets_another_mac_go_first() {
+        let (mut h, instances) = tracked_self("10.0.0.2").await;
+        let both = desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]);
+        h.intent_tx
+            .send(intent(3, instances.clone(), both.clone()))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        for (id, dst) in [(1, "10.0.0.2"), (2, "10.0.0.3")] {
+            let mut master = extern_learn_row(mac(id), dst);
+            master.dst = None;
+            h.handle.pre_load_fdb(vni(100), master);
+        }
+        h.handle.inject_self_lost_reply(false);
+        h.intent_tx
+            .send(intent(4, instances.clone(), both.clone()))
+            .unwrap();
+        wait_for_generation(&mut h, 4).await;
+        // If MAC 1 ran first again, its check would end the SELF work here.
+        h.handle.set_self_unanswered_mac(Some(mac(1)));
+        h.intent_tx.send(intent(5, instances, both)).unwrap();
+        wait_for_generation(&mut h, 5).await;
+        let row = h.handle.kernel_snapshot();
+        let row = row.find_fdb(vni(100), mac(2)).unwrap();
+        assert_eq!(row.dst, Some(ipa("10.0.0.3")));
+        h.shutdown().await;
+    }
+
+    /// The kernel refuses an update for good, then a SELF repair of the same MAC
+    /// gets no answer, then the pair is back. The refused update is planned
+    /// again but never runs, so it must not keep the repair's retry entry.
+    #[tokio::test(start_paused = true)]
+    async fn refused_update_drops_the_retry_entry_of_a_failed_self_check() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        let handle = h.handle.clone();
+        handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        for (generation, dst) in [
+            (1, "10.0.0.2"),
+            (2, "10.0.0.9"),
+            (3, "10.0.0.9"),
+            (4, "10.0.0.9"),
+        ] {
+            let mut row = extern_learn_row(mac(1), "10.0.0.2");
+            match generation {
+                2 => handle.inject_failure_permission_denied(None),
+                3 => {
+                    row.dst = None;
+                    handle.pre_load_fdb(vni(100), row);
+                    handle.set_self_unanswered_mac(Some(mac(1)));
+                }
+                4 => handle.pre_load_fdb(vni(100), row),
+                _ => {}
+            }
+            h.intent_tx
+                .send(intent(generation, instances.clone(), desired(&[(1, dst)])))
+                .unwrap();
+            wait_for_generation(&mut h, generation).await;
+        }
+        let reads = idle_reads(&mut h).await;
+        assert!(reads <= 2, "{reads} full reads while idle");
+        h.shutdown().await;
+    }
+
+    /// Another program replaced the row of repaired MAC 2, and the SELF check
+    /// of MAC 1 gets no answer in the same pass. The receipt for MAC 2 must
+    /// still be dropped before the plan, or the plan deletes or overwrites the
+    /// new row as if it were ours.
+    #[tokio::test(start_paused = true)]
+    async fn replaced_row_survives_an_unanswered_self_check_of_another_mac() {
+        for target in [None, Some("10.0.0.7")] {
+            let (mut h, instances) = tracked_self("10.0.0.2").await;
+            let both = [(1, "10.0.0.2"), (2, "10.0.0.3")];
+            let master_only = |id, dst| {
+                let mut row = extern_learn_row(mac(id), dst);
+                row.dst = None;
+                row
+            };
+            h.intent_tx
+                .send(intent(3, instances.clone(), desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+            h.handle.pre_load_fdb(vni(100), master_only(2, "10.0.0.3"));
+            h.intent_tx
+                .send(intent(4, instances.clone(), desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 4).await;
+            let row = |h: &Harness| {
+                h.handle
+                    .kernel_snapshot()
+                    .find_fdb(vni(100), mac(2))
+                    .cloned()
+            };
+            assert!(row(&h).unwrap().is_repaired_self());
+
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(mac(2), "10.0.0.8"));
+            h.handle.pre_load_fdb(vni(100), master_only(1, "10.0.0.2"));
+            h.handle.set_self_unanswered_mac(Some(mac(1)));
+            let before = h.handle.apply_count();
+            let mut wanted = vec![(1, "10.0.0.2")];
+            wanted.extend(target.map(|dst| (2, dst)));
+            h.intent_tx
+                .send(intent(5, instances, desired(&wanted)))
+                .unwrap();
+            let report = wait_for_generation(&mut h, 5).await;
+            assert_eq!(
+                h.handle.apply_count() - before,
+                1,
+                "only the SELF check of MAC 1 may run"
+            );
+            assert_eq!(report.foreign_state_counters.owned_relinquished, 1);
+            assert_eq!(row(&h).unwrap().dst, Some(ipa("10.0.0.8")), "{target:?}");
+            h.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_repaired_self_lost_ack_stops_remaining_fdb_drain() {
         let (mut h, instances) = tracked_self("10.0.0.2").await;
         h.intent_tx
@@ -12814,6 +13021,44 @@ async fn shutdown_drain_deletes_flood_rows_before_suspect_lookups() {
     assert!(handle.kernel_flood_dsts(vni(100)).is_empty());
 }
 
+/// One unanswered peer-sync or flood removal ends the FDB part of shutdown:
+/// no other removal and no keyed lookup may wait again.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_stops_after_an_unanswered_peer_sync_or_flood_removal() {
+    for peer_sync in [true, false] {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        setup_peer_sync(&h);
+        let mut b = RemoteMacTable::builder();
+        b.insert(vni(100), mac(2), entry("10.0.0.2", None)).unwrap();
+        let mut table = b.build().with_flood_vteps(BTreeMap::from([(
+            vni(100),
+            flood_set(&["10.0.0.2", "10.0.0.3"]),
+        )]));
+        if peer_sync {
+            table.set_peer_sync_fdb(vni(100), mac(1), "es0".into());
+        }
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), table))
+            .unwrap();
+        wait_for_flood(&mut h, &["10.0.0.2", "10.0.0.3"]).await;
+        let handle = h.handle.clone();
+        assert_eq!(
+            !handle.kernel_snapshot().local_fdb.is_empty(),
+            peer_sync,
+            "peer-sync row"
+        );
+        // MAC 2 is missing from the shutdown dump, so it waits for a lookup.
+        handle.omit_remote_self_persistent(vni(100), None, mac(2));
+
+        let (applies, lookups) = (handle.apply_count(), handle.remote_fdb_lookup_calls());
+        handle.inject_failure_unanswered(None, "silent kernel");
+        h.shutdown().await;
+        assert_eq!(handle.apply_count() - applies, 1, "peer_sync={peer_sync}");
+        assert_eq!(handle.remote_fdb_lookup_calls(), lookups);
+        assert_eq!(handle.kernel_flood_dsts(vni(100)).len(), 2);
+    }
+}
+
 /// Finding 5: shutdown deletes dump-proved healthy rows BEFORE running keyed
 /// lookups on missing/suspect records, so a hanging 6 s lookup on one vanished
 /// record never leaves 500 healthy rows behind.
@@ -13270,8 +13515,284 @@ mod lone_bridge_row;
 #[path = "reconcile_actor/skipped_routes.rs"]
 mod skipped_routes;
 
+/// An unanswered check on a tracked SELF leg stops only the SELF loop for that
+/// pass: it does not record a pending write attempt, and ordinary FDB writes
+/// in the same pass still execute immediately instead of waiting for the next
+/// 60 s periodic read. A lost SELF *write* (`Unconfirmed`), by contrast, holds
+/// the attempt and stops plan FDB writes too.
+#[tokio::test(start_paused = true)]
+async fn unanswered_self_check_stops_self_loop_without_delaying_plan() {
+    let mut master = extern_learn_row(mac(1), "10.0.0.2");
+    master.dst = None;
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let table = |list: &[(u8, &str)]| {
+        let mut builder = RemoteMacTable::builder();
+        for (m, ip) in list {
+            builder.insert(v, mac(*m), entry(ip, None)).unwrap();
+        }
+        builder.build()
+    };
+    h.intent_tx
+        .send(intent(
+            1,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (3, "10.0.0.3")]),
+        ))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+
+    // Force a tracked SELF repair for mac(1), and make its pre-write check
+    // return Unanswered while adding mac(2) in the same generation.
+    h.handle.pre_load_fdb(v, master);
+    h.handle
+        .inject_failure_unanswered(None, "unanswered SELF check");
+    let start = tokio::time::Instant::now();
+    h.intent_tx
+        .send(intent(
+            2,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3"), (3, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        report.applied.len(),
+        1,
+        "mac(2) must install in the same pass"
+    );
+    assert!(
+        h.handle.kernel_has_fdb(v, mac(2)),
+        "unanswered SELF check must not withhold plan FDB writes"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "mac(2) must settle immediately, not after 60 s ({:?})",
+        start.elapsed()
+    );
+
+    // Confirm no pending SELF attempt was recorded: after retry backoff,
+    // mac(1)'s SELF leg repairs cleanly without waiting for a settlement dump.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    h.intent_tx
+        .send(intent(
+            3,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3"), (3, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(1))
+            .and_then(|row| row.dst),
+        Some("10.0.0.2".parse().unwrap()),
+        "mac(1) SELF leg must repair cleanly on retry when no pending write was recorded"
+    );
+
+    // Conversely, an Unconfirmed SELF *write* DOES hold pending_fdb_attempt
+    // and withholds plan FDB writes in the same pass until settled.
+    let mut master2 = extern_learn_row(mac(2), "10.0.0.3");
+    master2.dst = None;
+    h.handle.pre_load_fdb(v, master2);
+    h.handle.inject_self_lost_reply(false);
+    h.intent_tx
+        .send(intent(
+            4,
+            instances.clone(),
+            table(&[
+                (1, "10.0.0.2"),
+                (2, "10.0.0.3"),
+                (3, "10.0.0.3"),
+                (4, "10.0.0.4"),
+            ]),
+        ))
+        .unwrap();
+    let report4 = wait_for_generation(&mut h, 4).await;
+    assert_eq!(
+        report4.applied.len(),
+        0,
+        "lost SELF write (Unconfirmed) must withhold plan FDB writes in the same pass"
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(v, mac(4)),
+        "mac(4) must wait until the unconfirmed SELF write is settled"
+    );
+    h.shutdown().await;
+}
+
+/// When two tracked SELF legs need repair and the first leg's check returns
+/// `Unanswered`, the SELF loop stops after the first leg (one wait, not two)
+/// and on the next pass moves that failed leg behind the healthy second leg so
+/// the healthy SELF leg completes.
+#[tokio::test(start_paused = true)]
+async fn unanswered_self_leg_stops_loop_and_runs_after_healthy_self_leg_next_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let table = |list: &[(u8, &str)]| {
+        let mut builder = RemoteMacTable::builder();
+        for (m, ip) in list {
+            builder.insert(v, mac(*m), entry(ip, None)).unwrap();
+        }
+        builder.build()
+    };
+    h.intent_tx
+        .send(intent(
+            1,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+        ))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+
+    // Strip dst on both mac(1) and mac(2) so both require tracked SELF repair.
+    let mut m1 = extern_learn_row(mac(1), "10.0.0.2");
+    m1.dst = None;
+    let mut m2 = extern_learn_row(mac(2), "10.0.0.3");
+    m2.dst = None;
+    h.handle.pre_load_fdb(v, m1);
+    h.handle.pre_load_fdb(v, m2);
+    // Keep mac(1)'s SELF check permanently unanswered across passes.
+    // Pass 1: mac(1) runs first, returns Unanswered -> SELF loop stops
+    // immediately so mac(2) is NOT attempted in pass 1.
+    h.handle.set_self_unanswered_mac(Some(mac(1)));
+    let before_calls = h.handle.apply_count();
+    h.intent_tx
+        .send(intent(
+            2,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle.apply_count() - before_calls,
+        1,
+        "SELF loop must stop after the first Unanswered check instead of trying mac(2)"
+    );
+    assert!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(2))
+            .is_some_and(|row| row.dst.is_none()),
+        "mac(2) was skipped in pass 1"
+    );
+
+    // Pass 2 (after retry backoff, while mac(1) STILL hangs): mac(2) must
+    // now sort ahead of previously failed mac(1) and repair cleanly!
+    tokio::time::advance(Duration::from_secs(2)).await;
+    h.intent_tx
+        .send(intent(
+            3,
+            instances.clone(),
+            table(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(2))
+            .and_then(|row| row.dst),
+        Some("10.0.0.3".parse().unwrap()),
+        "healthy SELF leg mac(2) must run ahead of previously failed mac(1)"
+    );
+    assert!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(v, mac(1))
+            .is_some_and(|row| row.dst.is_none()),
+        "hanging mac(1) stays unrepaired"
+    );
+    h.shutdown().await;
+}
+
+/// An `Unanswered` pre-write check on `InstallFdbNhg` must NOT record a
+/// `pending_fdb_attempt` or leak a nexthop-group MAC refcount (which would
+/// otherwise cause the next snapshot with no FDB row to falsely mark the
+/// unsent `InstallFdbNhg` as applied).
+#[tokio::test(start_paused = true)]
+async fn unanswered_install_fdb_nhg_never_records_pending_attempt_or_false_apply() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut builder = RemoteMacTable::builder();
+    builder
+        .insert(v, mac(1), entry_multi_homed("10.0.0.2", &["10.0.0.3"], 1))
+        .unwrap();
+    let desired = builder.build();
+
+    // Inject Unanswered directly on the InstallFdbNhg row write (simulating a
+    // silent confirm_target / guard check before the netlink write is sent).
+    let group_key = rustbgpd_evpn_linux::group_state::AliasGroupKey::new(
+        v,
+        EthernetSegmentIdentifier::new([1; 10]),
+        EthernetTagId(0),
+    );
+    h.handle.inject_failure_unanswered(
+        Some(DataplaneOp::InstallFdbNhg {
+            vni: v,
+            mac: mac(1),
+            vlan: None,
+            group_key,
+            members: vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            standby: None,
+            convert_from_dst: false,
+        }),
+        "silent check before InstallFdbNhg",
+    );
+    h.intent_tx
+        .send(intent(1, instances.clone(), desired.clone()))
+        .unwrap();
+    let report1 = wait_for_generation(&mut h, 1).await;
+    assert!(
+        !report1.failed.is_empty(),
+        "first pass must report the unanswered InstallFdbNhg"
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(v, mac(1)),
+        "no FDB row was written on Unanswered"
+    );
+
+    // On the next pass (after backoff), the actor must retry and actually
+    // install the FDB-NHG row rather than treating the empty snapshot as
+    // settled/applied.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut settled = false;
+    for _ in 0..20 {
+        if h.handle.kernel_has_fdb(v, mac(1)) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        settled,
+        "InstallFdbNhg must retry and install after Unanswered rather than settling as applied"
+    );
+    h.shutdown().await;
+}
+
 #[path = "reconcile_actor/skipped_rows.rs"]
 mod skipped_rows;
 
 #[path = "reconcile_actor/lost_rows.rs"]
 mod lost_rows;
+
+#[path = "reconcile_actor/silent_cleanup.rs"]
+mod silent_cleanup;
