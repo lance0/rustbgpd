@@ -1590,6 +1590,48 @@ mod tests {
         );
     }
 
+    /// Kernel `ENOBUFS` on the multicast notification socket arrives as
+    /// `NetlinkPayload::Overrun`. `notify_loop` must count it through the
+    /// observation-drop hook and wake the reconcile actor for a resync instead
+    /// of silently ignoring it.
+    #[tokio::test]
+    async fn notify_loop_records_netlink_overrun_and_wakes_reconcile() {
+        use netlink_packet_core::{NetlinkHeader, NetlinkMessage};
+        use std::sync::Mutex as StdMutex;
+
+        let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+        let (obs_tx, _obs_rx) = mpsc::channel(16);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let link_cache = Arc::new(Mutex::new(Arc::new(notify::tests::cache_for(100, 11, 22))));
+        let drops = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+        let drops_for_hook = Arc::clone(&drops);
+        let hook: ObservationDropHook = Arc::new(move |reason: &'static str| {
+            drops_for_hook.lock().unwrap().push(reason);
+        });
+
+        let overrun = NetlinkMessage::new(
+            NetlinkHeader::default(),
+            NetlinkPayload::Overrun(Vec::new()),
+        );
+        msg_tx
+            .unbounded_send((overrun, netlink_sys::SocketAddr::new(0, 0)))
+            .unwrap();
+        drop(msg_tx);
+
+        notify_loop(msg_rx, link_cache, obs_tx, event_tx, hook).await;
+
+        let recorded = drops.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec!["netlink_overrun"],
+            "NetlinkPayload::Overrun must be reported through the observation-drop hook"
+        );
+        assert!(
+            matches!(event_rx.try_recv(), Ok(KernelEvent::KernelStateChanged)),
+            "NetlinkPayload::Overrun must wake the reconcile actor for local-host resync"
+        );
+    }
+
     #[test]
     fn nexthop_encode_error_classifies_permanent() {
         let err = map_nexthop_error(nexthop_raw::NexthopError::Encode(

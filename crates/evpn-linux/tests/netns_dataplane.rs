@@ -1998,3 +1998,424 @@ async fn linux_dataplane_ignores_port_permanent_macs_inner() {
     );
     expect_aged(&mut rx, 200, static_mac_1).await;
 }
+
+/// Send `count` Ethernet frames from `02:d0:00:00:XX:YY` (`start..start+count`)
+/// over `dev` in one raw AF_PACKET socket so the bridge learns all of them
+/// quickly without spawning thousands of subprocesses.
+fn send_ethernet_frames_batch(dev: &str, start: u32, count: u32) {
+    let script = format!(
+        "import socket; s=socket.socket(socket.AF_PACKET, socket.SOCK_RAW); \
+         s.bind(({dev:?}, 0)); \
+         dst = b'\\xff'*6; tail = b'\\x08\\x06' + b'\\x00'*46; \
+         \nfor i in range({start}, {start} + {count}):\n \
+           src = bytes([0x02, 0xd0, 0x00, 0x00, (i >> 8) & 0xff, i & 0xff]); \
+           s.send(dst + src + tail)\n\
+         s.close()"
+    );
+    run("python3", &["-c", &script]);
+}
+
+/// Real-kernel reproducer 1: hosts learned by the Linux bridge BEFORE the
+/// daemon connects to netlink must still be discovered and advertised once the
+/// instance is ready, while permanent port MACs and `extern_learn` entries
+/// stay excluded.
+#[tokio::test]
+async fn linux_dataplane_resyncs_prelearned_local_hosts_on_startup() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("prelearned-hosts") {
+        linux_dataplane_resyncs_prelearned_local_hosts_inner().await;
+        return;
+    }
+
+    let ns = NetnsFixture::create("prelearned-hosts");
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "linux_dataplane_resyncs_prelearned_local_hosts_on_startup",
+        ])
+        .env("RUSTBGPD_NETNS_INNER", "prelearned-hosts")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "inner prelearned-hosts test failed");
+}
+
+async fn linux_dataplane_resyncs_prelearned_local_hosts_inner() {
+    let local_ip = "10.255.0.10";
+
+    // VLAN-unaware bridge (VNI 100) + access veth0/host0.
+    run("ip", &["link", "add", "br100", "type", "bridge"]);
+    run(
+        "ip",
+        &["link", "set", "br100", "address", "02:aa:00:00:00:fe"],
+    );
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan100",
+            "type",
+            "vxlan",
+            "id",
+            "100",
+            "local",
+            local_ip,
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan100", "master", "br100"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "veth0", "type", "veth", "peer", "name", "host0",
+        ],
+    );
+    run(
+        "ip",
+        &["link", "set", "veth0", "address", "02:aa:00:00:00:01"],
+    );
+    run("ip", &["link", "set", "veth0", "master", "br100"]);
+    run("ip", &["link", "set", "br100", "up"]);
+    run("ip", &["link", "set", "vxlan100", "up"]);
+    run("ip", &["link", "set", "veth0", "up"]);
+    run("ip", &["link", "set", "host0", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host0", "up"]);
+
+    // VLAN-aware bridge (VNI 200, VLAN 10) + access veth1/host1.
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "brvlan",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "1",
+        ],
+    );
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "10", "dev", "brvlan", "self"],
+    );
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan200",
+            "type",
+            "vxlan",
+            "id",
+            "200",
+            "local",
+            local_ip,
+            "dstport",
+            "4790",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan200", "master", "brvlan"]);
+    run(
+        "bridge",
+        &[
+            "vlan", "add", "vid", "10", "dev", "vxlan200", "pvid", "untagged",
+        ],
+    );
+    run(
+        "ip",
+        &[
+            "link", "add", "veth1", "type", "veth", "peer", "name", "host1",
+        ],
+    );
+    run(
+        "ip",
+        &["link", "set", "veth1", "address", "02:bb:00:00:00:01"],
+    );
+    run("ip", &["link", "set", "veth1", "master", "brvlan"]);
+    run(
+        "bridge",
+        &[
+            "vlan", "add", "vid", "10", "dev", "veth1", "pvid", "untagged",
+        ],
+    );
+    run("ip", &["link", "set", "brvlan", "up"]);
+    run("ip", &["link", "set", "vxlan200", "up"]);
+    run("ip", &["link", "set", "veth1", "up"]);
+    run("ip", &["link", "set", "host1", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host1", "up"]);
+
+    // Learn both hosts and plant a foreign `extern_learn` entry BEFORE connecting.
+    let prelearned_0 = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x01]);
+    let prelearned_1 = MacAddress::new([0x02, 0xff, 0x00, 0x00, 0x00, 0x01]);
+    let foreign_ext = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x99]);
+    let port_perm = MacAddress::new([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]);
+    send_ethernet_frame("host0", "02:ee:00:00:00:01");
+    send_ethernet_frame("host1", "02:ff:00:00:00:01");
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            "02:ee:00:00:00:99",
+            "dev",
+            "veth0",
+            "master",
+            "extern_learn",
+        ],
+    );
+
+    // Connect AFTER the hosts are already in the kernel FDB.
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("LinuxDataplane::connect");
+    let mut rx = dp.take_local_mac_rx().expect("local_mac_rx");
+
+    let mut table = EvpnInstanceTable::new();
+    let vni100 = EvpnInstanceId::new(100).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni100,
+                rd_for(vni100),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 100,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("br100".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 100"),
+        )
+        .unwrap();
+    let vni200 = EvpnInstanceId::new(200).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni200,
+                rd_for(vni200),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 200,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("brvlan".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 200")
+            .with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())),
+        )
+        .unwrap();
+
+    let probes = dp.probe(&table).await.expect("initial probe");
+    assert_eq!(
+        probes.get(EvpnInstanceId::new(100).unwrap()),
+        Some(&InstanceProbe::Ready)
+    );
+    assert_eq!(
+        probes.get(EvpnInstanceId::new(200).unwrap()),
+        Some(&InstanceProbe::Ready)
+    );
+    let _ = dp.dump_snapshot().await.expect("initial dump_snapshot");
+
+    // Another frame from the same port emits no kernel RTM_NEWNEIGH; discovery
+    // must come from the startup table read, not from hoping the host moves.
+    send_ethernet_frame("host0", "02:ee:00:00:00:01");
+
+    let mut seen_learned = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(Some(obs)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if let LocalMacObservation::Learned { vni, mac, .. } = obs {
+            assert_ne!(mac, port_perm, "permanent port MAC must stay excluded");
+            assert_ne!(mac, foreign_ext, "extern_learn row must stay excluded");
+            seen_learned.insert((vni.as_u32(), mac));
+        }
+    }
+
+    assert!(
+        seen_learned.contains(&(100, prelearned_0)),
+        "pre-learned VLAN-unaware host must be discovered on startup; seen={seen_learned:?}"
+    );
+    assert!(
+        seen_learned.contains(&(200, prelearned_1)),
+        "pre-learned VLAN-aware host must be discovered on startup; seen={seen_learned:?}"
+    );
+}
+
+/// Real-kernel reproducer 2: flushing 3,000 learned hosts in one port-down
+/// burst overflows the netlink receive buffer (kernel `ENOBUFS`) or the upward
+/// channel. The dataplane must report the loss and resync so no vanished host
+/// remains stranded as locally live.
+#[tokio::test]
+async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("burst-overflow") {
+        linux_dataplane_resyncs_local_hosts_after_burst_overflow_inner().await;
+        return;
+    }
+
+    let ns = NetnsFixture::create("burst-overflow");
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "linux_dataplane_resyncs_local_hosts_after_burst_overflow",
+        ])
+        .env("RUSTBGPD_NETNS_INNER", "burst-overflow")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "inner burst-overflow test failed");
+}
+
+async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow_inner() {
+    use std::sync::{Arc, Mutex};
+
+    let local_ip = "10.255.0.10";
+    run("ip", &["link", "add", "br100", "type", "bridge"]);
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan100",
+            "type",
+            "vxlan",
+            "id",
+            "100",
+            "local",
+            local_ip,
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan100", "master", "br100"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "veth0", "type", "veth", "peer", "name", "host0",
+        ],
+    );
+    run("ip", &["link", "set", "veth0", "master", "br100"]);
+    run("ip", &["link", "set", "br100", "up"]);
+    run("ip", &["link", "set", "vxlan100", "up"]);
+    run("ip", &["link", "set", "veth0", "up"]);
+    run("ip", &["link", "set", "host0", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host0", "up"]);
+
+    let drops = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let drops_hook = Arc::clone(&drops);
+    let mut dp = LinuxDataplane::connect_with_observation_drop_hook(move |reason| {
+        drops_hook.lock().unwrap().push(reason);
+    })
+    .await
+    .expect("LinuxDataplane::connect_with_observation_drop_hook");
+    let mut rx = dp.take_local_mac_rx().expect("local_mac_rx");
+
+    let mut table = EvpnInstanceTable::new();
+    let vni100 = EvpnInstanceId::new(100).unwrap();
+    table
+        .insert(
+            EvpnInstance::new(
+                vni100,
+                rd_for(vni100),
+                vec![RouteTarget::TwoOctetAs {
+                    asn: 65001,
+                    value: 100,
+                }],
+                local_ip.parse::<IpAddr>().unwrap(),
+                Some("br100".to_string()),
+                false,
+            )
+            .expect("EvpnInstance 100"),
+        )
+        .unwrap();
+    let _ = dp.probe(&table).await.expect("probe");
+    let _ = dp.dump_snapshot().await.expect("dump_snapshot");
+
+    // Learn 3,000 hosts in paced batches of 200 so every learn arrives cleanly.
+    let mut live_macs = std::collections::BTreeSet::new();
+    let total_hosts = 3_000u32;
+    for batch_start in (1..=total_hosts).step_by(200) {
+        let count = (total_hosts - batch_start + 1).min(200);
+        send_ethernet_frames_batch("host0", batch_start, count);
+        let expected_total = (batch_start + count - 1) as usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while live_macs.len() < expected_total {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(LocalMacObservation::Learned { vni, mac, .. }))
+                    if vni.as_u32() == 100
+                        && mac.octets()[0] == 0x02
+                        && mac.octets()[1] == 0xd0 =>
+                {
+                    live_macs.insert(mac);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    assert_eq!(
+        live_macs.len(),
+        total_hosts as usize,
+        "all 3,000 test hosts must be learned before port-down burst"
+    );
+
+    // Drop the port: the kernel flushes all 3,000 bridge FDB rows in one burst.
+    run("ip", &["link", "set", "veth0", "down"]);
+
+    // Drain any live Aged events that survived the burst.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(obs)) = tokio::time::timeout_at(drain_deadline, rx.recv()).await {
+        if let LocalMacObservation::Aged { vni, mac } = obs
+            && vni.as_u32() == 100
+        {
+            live_macs.remove(&mac);
+        }
+    }
+
+    // Trigger a post-burst probe + snapshot resync pass and drain again.
+    let _ = dp.probe(&table).await.expect("post-burst probe");
+    let _ = dp.dump_snapshot().await.expect("post-burst dump_snapshot");
+    let resync_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(obs)) = tokio::time::timeout_at(resync_deadline, rx.recv()).await {
+        if let LocalMacObservation::Aged { vni, mac } = obs
+            && vni.as_u32() == 100
+        {
+            live_macs.remove(&mac);
+        }
+    }
+
+    let recorded_drops = drops.lock().unwrap().clone();
+    eprintln!(
+        "burst-overflow result: remaining_stranded={}, drop_events={} ({:?})",
+        live_macs.len(),
+        recorded_drops.len(),
+        recorded_drops.first()
+    );
+    assert!(
+        !recorded_drops.is_empty(),
+        "3,000-MAC port-down burst loss must be surfaced through the observation-drop hook"
+    );
+    assert!(
+        live_macs.is_empty(),
+        "all 3,000 vanished hosts must be reconciled away after burst overflow; {} remain stranded",
+        live_macs.len()
+    );
+}

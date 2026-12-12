@@ -10365,6 +10365,65 @@ mod l3_removed_vrf_cleanup {
     }
 }
 
+#[tokio::test]
+async fn prelearned_local_host_surfaces_on_startup_dump() {
+    use rustbgpd_evpn::LocalMacObservation;
+    use rustbgpd_evpn_linux::Dataplane;
+
+    let mut dp = InMemoryDataplane::new();
+    let handle = dp.handle();
+    let mut local_mac_rx = dp
+        .take_local_mac_rx()
+        .expect("InMemoryDataplane exposes local_mac_rx once");
+    handle.set_probe(vni(100), InstanceProbe::Ready);
+    let prelearned_mac = mac(0x41);
+    let entry = KernelFdbEntry {
+        mac: prelearned_mac,
+        vlan: None,
+        dst: None,
+        nh_id: None,
+        protocol: None,
+        flags: KernelFdbFlags {
+            master: true,
+            ..Default::default()
+        },
+    };
+    handle.pre_load_local_fdb(vni(100), 22, entry);
+
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let (intent_tx, intent_rx) = watch::channel(intent(1, inst, RemoteMacTable::new()));
+    let (report_tx, mut report_rx) = mpsc::channel(16);
+    let shutdown = CancellationToken::new();
+    let actor = ReconcileActor::new(
+        ReconcileActorConfig::for_tests(),
+        dp,
+        intent_rx,
+        report_tx,
+        shutdown.clone(),
+    );
+    let join = tokio::spawn(actor.run());
+
+    let report = tokio::time::timeout(Duration::from_secs(2), report_rx.recv())
+        .await
+        .expect("initial reconcile report")
+        .expect("report channel open");
+    assert_eq!(report.intent_generation, 1);
+
+    let obs = tokio::time::timeout(Duration::from_millis(200), local_mac_rx.recv()).await;
+    drop(intent_tx);
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+
+    assert!(
+        matches!(
+            obs,
+            Ok(Some(LocalMacObservation::Learned { vni: v, mac: m, ifindex: 22 }))
+                if v == vni(100) && m == prelearned_mac
+        ),
+        "startup dump must surface a host already learned on a bridge port; got {obs:?}"
+    );
+}
+
 #[path = "reconcile_actor/edited_vrf.rs"]
 mod edited_vrf;
 #[path = "reconcile_actor/rekey_vrf.rs"]
