@@ -1192,10 +1192,15 @@ prefix index identifies conflicting UPDATEs until delivery completes, then
 retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
 stay ordered behind the departure.
 
-Ordinary teardown also detaches the departing receiver’s private advertised routes,
-its pending regroup baseline and its export-policy denial history. These rows
-become inaccessible immediately. Small teardowns can finish in the same
-poll. Across all departing sessions, the actor releases at most 1,024 entries
+Both ordinary teardown and entry into graceful restart detach the receiver's
+private advertised routes, pending regroup baseline and export-policy denial
+history. These rows become inaccessible immediately. Graceful restart keeps
+the source's eligible input routes stale. If freeing its output takes another
+poll, the same departure job holds session changes (including reconnect),
+End-of-RIB and ordinary route reads until cleanup finishes.
+
+Small teardowns can finish in the same poll. Across all sessions, the actor
+releases at most 1,024 entries
 per poll from those tables, including individual denied Add-Path keys. The
 existing departure job carries any remaining tables into later polls, after it
 has delivered the peer's routes. An empty table adds no page unless its

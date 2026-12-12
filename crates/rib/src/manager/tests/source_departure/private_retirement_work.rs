@@ -31,6 +31,20 @@ pub(super) fn fill_private(
     attrs
 }
 
+pub(super) fn restart_member(index: u16) -> RibUpdate {
+    RibUpdate::PeerGracefulRestart {
+        session_id: 1,
+        peer: member(index),
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: vec![V4],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn gr_entry_defers_private_rows_and_keeps_the_stale_source() {
     for (receivers, rows) in [(8, 4_096), (32, 8_192), (8, 1)] {
@@ -49,25 +63,13 @@ async fn gr_entry_defers_private_rows_and_keeps_the_stale_source() {
         );
         drain_route_chunks(&mut manager);
         let old = fill_private(&mut manager, peer, rows);
-        manager.handle_update(RibUpdate::PeerGracefulRestart {
-            session_id: 1,
-            peer,
-            restart_time: 120,
-            stale_routes_time: 360,
-            gr_families: vec![V4],
-            peer_notification_gr: false,
-            peer_llgr_capable: false,
-            peer_llgr_families: vec![],
-            llgr_stale_time: 0,
-        });
+        manager.handle_update(restart_member(0));
         assert!(!manager.adj_ribs_out.contains_key(&peer));
         assert!(!manager.outbound_peers.contains_key(&peer));
-        assert_eq!(
-            old.strong_count(),
-            rows as usize,
-            "GR entry freed private rows"
-        );
-        let mut peak = 0;
+        let deferred = rows as usize > REGISTRATION_PAGE_SIZE;
+        assert_eq!(old.strong_count(), if deferred { rows as usize } else { 0 });
+        assert_eq!(manager.source_departure.is_some(), deferred);
+        let mut peak = rows as usize - old.strong_count();
         for _ in 0..32 {
             if manager.source_departure.is_none() {
                 break;
