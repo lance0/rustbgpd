@@ -118,6 +118,8 @@
 #       (single-path L3 route + neighbor + FDB install/withdraw proof)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_foreign_route_cycle
 #       (foreign-route preservation through an L3 install/withdraw cycle)
+#   bash crates/evpn-linux/tests/docker/run-netns-tests.sh route_dump_skip_decision
+#       (kernel lookup of a route that a full route read left out)
 #
 # Exits 0 on green; surfaces the inner cargo exit code otherwise.
 
@@ -193,7 +195,6 @@ case "${1:-all}" in
     svd_flood_list)     TEST_BIN="netns_flood"; FILTER="linux_reconcile_programs_svd_flood_rows_per_vni" ;;
     l3_multipath)       TEST_BIN="netns_l3_install"; FILTER="l3vxlan_all_active_multipath_kernel_shape" ;;
     l3_all_active_writer) TEST_BIN="netns_l3_install"; FILTER="linux_reconcile_actor_"; EXACT_FILTER=0 ;;
-    route_dump_skip_decision) TEST_BIN="netns_route_dump_decision"; FILTER="route_dump_skip_decision" ;;
     managed_bridge)     TEST_BIN="netns_managed_netdev"; FILTER="managed_bridge_create_adopt_and_reap_round_trip" ;;
     managed_vxlan)      TEST_BIN="netns_managed_netdev"; FILTER="managed_vxlan_create_adopt_and_reap_round_trip" ;;
     managed_svd_vxlan)  TEST_BIN="netns_managed_netdev"; FILTER="managed_svd_vxlan_"; EXACT_FILTER=0 ;;
@@ -202,8 +203,9 @@ case "${1:-all}" in
     managed_ip_vrf_ready) TEST_BIN="netns_managed_netdev"; FILTER="managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip" ;;
     l3_single_path_cycle) TEST_BIN="netns_l3_install"; FILTER="linux_dataplane_installs_and_withdraws_l3_triple" ;;
     l3_foreign_route_cycle) TEST_BIN="netns_l3_install"; FILTER="linux_dataplane_foreign_route_survives_l3_cycle" ;;
+    route_dump_skip_decision) TEST_BIN="netns_l3_install"; FILTER="route_dump_skip_decision" ;;
     *)
-        echo "ERROR: unknown filter '$1' — pick one of: spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle" >&2
+        echo "ERROR: unknown filter '$1' — pick one of: spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle, route_dump_skip_decision" >&2
         exit 2
         ;;
 esac

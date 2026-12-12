@@ -671,21 +671,18 @@ pub enum ReapOutcome {
     Deferred,
 }
 
-/// What one FIB-match lookup says about a prefix we still advertise.
+/// The kernel's answer about one route that a full read left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutePresence {
-    /// The table has exactly this prefix.
-    SamePrefix,
-    /// The longest match is a less specific prefix: this one is gone.
-    LessSpecific,
-    /// The longest match is more specific: this prefix is unproven.
-    MoreSpecific,
-    /// The kernel has no route at all (`ENETUNREACH`): this one is gone.
-    NoRoute,
-    /// Another table or a kernel error: not proof either way.
+    /// The VRF's own table still has this exact prefix, as a route that a
+    /// full read would report.
+    Present,
+    /// The VRF's own table has only a less specific route, or none.
+    Gone,
+    /// Anything else: another table answered, a more specific route or one
+    /// that a full read filters out hides the prefix, the kernel returned
+    /// an error, or no answer came in time.
     Unproven,
-    /// The lookup did not answer in time.
-    Timeout,
 }
 
 /// Trait the reconcile actor drives.
@@ -745,17 +742,15 @@ pub trait Dataplane: Send {
         async { Ok(IpVrfRouteDump::default()) }
     }
 
-    /// One FIB-match lookup for a prefix the last good read still had.
-    /// Implementations without kernel routes return unproven.
+    /// Ask the kernel for one route that [`Self::dump_ip_vrf_routes`] left
+    /// out.
     fn lookup_ip_vrf_route(
         &mut self,
-        _vrf_device: &str,
-        _table_id: u32,
-        _query: rustbgpd_evpn::EvpnIpPrefixValue,
-        _expected: rustbgpd_evpn::EvpnIpPrefixValue,
-    ) -> impl Future<Output = RoutePresence> + Send {
-        async { RoutePresence::Unproven }
-    }
+        vrf_ifindex: u32,
+        l3vxlan_ifindex: u32,
+        table_id: u32,
+        prefix: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> impl Future<Output = RoutePresence> + Send;
 
     /// Dump crash-leftover L3 kernel state that carries our ADR-0079
     /// ownership markers: `proto bgp` + onlink routes in configured

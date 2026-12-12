@@ -15,7 +15,6 @@ use std::time::Duration;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::StreamExt;
 use netlink_packet_core::{
     NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
     NetlinkMessage, NetlinkPayload,
@@ -35,17 +34,8 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one exact `RTM_GETNEIGH` key lookup.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Outcome of one `RTM_GETROUTE` FIB-match lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum GetRouteError {
-    /// The kernel answered `ENETUNREACH`: no matching route.
-    NoRoute,
-    /// Any other failure: not proof either way.
-    Failed(String),
-    /// No reply within the lookup deadline.
-    Timeout,
-}
+/// Deadline for one `RTM_GETROUTE` lookup. A pass may need many of them.
+const ROUTE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Debug-build instrumentation: what one FDB request socket asked the
 /// kernel, counted at the netlink request boundary.
@@ -55,7 +45,8 @@ pub(super) enum GetRouteError {
 pub struct FdbRequestCounts {
     /// `AF_BRIDGE` `GetNeighbour` dumps sent through this socket.
     pub host_dumps: u64,
-    /// Exact `RTM_GETNEIGH` key lookups sent through this socket.
+    /// Single-row `RTM_GETNEIGH` and `RTM_GETROUTE` lookups sent through
+    /// this socket.
     pub lookups: u64,
     /// Port-scoped bridge VLAN database reads taken by the guard.
     pub vlan_scans: u64,
@@ -237,69 +228,60 @@ impl FdbRequest {
         }
     }
 
-    /// One `RTM_GETROUTE` FIB-match lookup, with the same deadline,
-    /// counters and socket retirement as [`Self::lookup_neighbour`].
-    pub(super) async fn get_route(
-        &mut self,
-        route: RouteMessage,
-    ) -> Result<RouteMessage, GetRouteError> {
-        let mut handle = self
-            .current()
-            .map_err(|error| GetRouteError::Failed(error.to_string()))?;
-        #[cfg(debug_assertions)]
-        RequestCounters::bump(&self.counters.lookups);
-        let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(route));
-        message.header.flags = NLM_F_REQUEST;
-        let mut responses = handle
-            .request(message)
-            .map_err(|error| GetRouteError::Failed(error.to_string()))?;
-        let answer = timeout_at(Instant::now() + LOOKUP_TIMEOUT, async {
-            while let Some(response) = responses.next().await {
-                match response.payload {
-                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
-                        return Ok(route);
-                    }
-                    NetlinkPayload::Error(error) => {
-                        return match error.code {
-                            Some(code) if code.get() == -libc::ENETUNREACH => {
-                                Err(GetRouteError::NoRoute)
-                            }
-                            Some(code) => Err(GetRouteError::Failed(format!(
-                                "route lookup failed: {}",
-                                std::io::Error::from_raw_os_error(code.get().saturating_neg())
-                            ))),
-                            None => Err(GetRouteError::Failed(
-                                "route lookup acknowledged without a reply".into(),
-                            )),
-                        };
-                    }
-                    NetlinkPayload::Done(_) => {
-                        return Err(GetRouteError::Failed(
-                            "route lookup ended without a reply".into(),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            Err(GetRouteError::Failed(
-                "route lookup reply stream ended".into(),
-            ))
-        })
-        .await;
-        if let Ok(result) = answer {
-            result
-        } else {
-            self.retire().await;
-            Err(GetRouteError::Timeout)
-        }
-    }
-
     /// One exact `RTM_GETNEIGH` key lookup (`bridge fdb get`).
     ///
     /// `Ok(None)` is the kernel's `ENOENT`: the key is provably absent.
-    /// Every other failure leaves the kernel view unknown and is returned
-    /// as an error — a caller guarding a write must never read an
-    /// unreadable key as absent.
+    ///
+    /// # Errors
+    /// See [`Self::lookup`].
+    pub(super) async fn lookup_neighbour(
+        &mut self,
+        label: &str,
+        message: NeighbourMessage,
+    ) -> Result<Option<NeighbourMessage>, DataplaneError> {
+        let request = RouteNetlinkMessage::GetNeighbour(message);
+        self.lookup(
+            label,
+            request,
+            libc::ENOENT,
+            LOOKUP_TIMEOUT,
+            |row| match row {
+                RouteNetlinkMessage::NewNeighbour(row) => Some(row),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// One `RTM_GETROUTE` lookup (`ip route get`).
+    ///
+    /// `Ok(None)` is the kernel's `ENETUNREACH`: no route covers the
+    /// address.
+    ///
+    /// # Errors
+    /// See [`Self::lookup`].
+    pub(super) async fn lookup_route(
+        &mut self,
+        message: RouteMessage,
+    ) -> Result<Option<RouteMessage>, DataplaneError> {
+        let request = RouteNetlinkMessage::GetRoute(message);
+        self.lookup(
+            "route",
+            request,
+            libc::ENETUNREACH,
+            ROUTE_LOOKUP_TIMEOUT,
+            |row| match row {
+                RouteNetlinkMessage::NewRoute(row) => Some(row),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// One single-row read. `Ok(None)` means the kernel answered with the
+    /// `absent` errno. Every other failure leaves the kernel view unknown
+    /// and is returned as an error — a caller guarding a write must never
+    /// read an unreadable key as absent.
     ///
     /// # Errors
     /// [`DataplaneError::Io`] on submission failure or a kernel errno, or
@@ -307,33 +289,40 @@ impl FdbRequest {
     /// late, or unexpected. No mutation is ever outstanding, so this never
     /// returns [`DataplaneError::Unconfirmed`]; the socket is retired when
     /// its reply stream can no longer be trusted.
-    pub(super) async fn lookup_neighbour(
+    async fn lookup<T>(
         &mut self,
         label: &str,
-        message: NeighbourMessage,
-    ) -> Result<Option<NeighbourMessage>, DataplaneError> {
+        request: RouteNetlinkMessage,
+        absent: i32,
+        timeout: Duration,
+        row: impl Fn(RouteNetlinkMessage) -> Option<T>,
+    ) -> Result<Option<T>, DataplaneError> {
         let mut handle = self.current()?;
         #[cfg(debug_assertions)]
         RequestCounters::bump(&self.counters.lookups);
-        let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetNeighbour(message));
+        let mut message = NetlinkMessage::from(request);
         message.header.flags = NLM_F_REQUEST;
         let mut responses = handle.request(message).map_err(|error| {
             DataplaneError::Io(std::io::Error::other(format!(
                 "kernel {label} lookup request could not be sent: {error}"
             )))
         })?;
-        let answer = timeout_at(Instant::now() + LOOKUP_TIMEOUT, async {
+        let answer = timeout_at(Instant::now() + timeout, async {
+            use futures::StreamExt;
+
             while let Some(response) = responses.next().await {
                 match response.payload {
-                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(row)) => {
-                        return Ok(Some(row));
+                    NetlinkPayload::InnerMessage(message) => {
+                        if let Some(row) = row(message) {
+                            return Ok(Some(row));
+                        }
                     }
                     NetlinkPayload::Error(error) => {
                         return match error.code {
                             None => Err(DataplaneError::Other(format!(
                                 "kernel {label} lookup was acknowledged without a row"
                             ))),
-                            Some(code) if code.get() == -libc::ENOENT => Ok(None),
+                            Some(code) if code.get() == -absent => Ok(None),
                             Some(code) => Err(std::io::Error::from_raw_os_error(
                                 code.get().saturating_neg(),
                             )
@@ -370,7 +359,7 @@ impl FdbRequest {
         } else {
             self.retire().await;
             Err(DataplaneError::Other(format!(
-                "kernel {label} lookup exceeded {LOOKUP_TIMEOUT:?}; no mutation was sent"
+                "kernel {label} lookup exceeded {timeout:?}; no mutation was sent"
             )))
         }
     }

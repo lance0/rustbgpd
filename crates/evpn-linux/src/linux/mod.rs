@@ -55,7 +55,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
 use tracing::warn;
 
-use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
+use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence};
 use crate::error::{DataplaneError, ProbeError};
 use crate::snapshot::{InstanceProbes, KernelSnapshot};
 
@@ -635,27 +635,6 @@ impl Dataplane for LinuxDataplane {
         Ok(snap)
     }
 
-    async fn lookup_ip_vrf_route(
-        &mut self,
-        vrf_device: &str,
-        table_id: u32,
-        query: rustbgpd_evpn::EvpnIpPrefixValue,
-        expected: rustbgpd_evpn::EvpnIpPrefixValue,
-    ) -> crate::dataplane::RoutePresence {
-        let cache = link_cache_snapshot(&self.link_cache).await;
-        let Some(vrf) = cache.vrfs.get(vrf_device) else {
-            return crate::dataplane::RoutePresence::Unproven;
-        };
-        routes::fib_match(
-            &mut self.fdb_request,
-            table_id,
-            vrf.ifindex,
-            query,
-            expected,
-        )
-        .await
-    }
-
     async fn dump_ip_vrf_routes(
         &mut self,
         ip_vrfs: &IpVrfTable,
@@ -672,6 +651,23 @@ impl Dataplane for LinuxDataplane {
             &observations.vxlan_name_to_ifindex(),
         );
         routes::dump_routes(&mut self.fdb_request, &resolution, deadline).await
+    }
+
+    async fn lookup_ip_vrf_route(
+        &mut self,
+        vrf_ifindex: u32,
+        l3vxlan_ifindex: u32,
+        table_id: u32,
+        prefix: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> RoutePresence {
+        routes::lookup_route(
+            &mut self.fdb_request,
+            vrf_ifindex,
+            l3vxlan_ifindex,
+            table_id,
+            prefix,
+        )
+        .await
     }
 
     async fn dump_l3_adoption_candidates(

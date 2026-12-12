@@ -2439,44 +2439,4 @@ mod tests {
         assert_eq!(withdraw_count(&log), 0, "no withdraw when a via disappears");
         assert_eq!(h.cfg.originated_counts.count(IpVrfId::new(100).unwrap()), 2);
     }
-    /// A route read that omits one live prefix is taken at face value: the
-    /// originator withdraws that prefix, then re-injects it on the next read.
-    #[tokio::test]
-    async fn a_read_that_misses_a_live_route_withdraws_and_reinjects_it() {
-        let v = vrf(100, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-        let obs = observation(100, [10, 1, 0, 0], 24);
-        let key = predicted_key(&v, obs.prefix);
-        let mut table = IpVrfTable::new();
-        table.insert(v).unwrap();
-        let (obs_tx, obs_rx) = watch::channel(Arc::new(HashMap::new()));
-        let (status_tx, status_rx) = watch::channel(Vec::<IpVrfDataplaneStatus>::new());
-        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
-        let handle = spawn(SpawnConfig {
-            ip_vrfs: Arc::new(table),
-            rib_tx,
-            route_observations_rx: obs_rx,
-            ip_vrf_status_rx: status_rx,
-            metrics: BgpMetrics::new(),
-            originated_counts: OriginatedIpVrfRouteCounts::default(),
-            shutdown: CancellationToken::new(),
-        })
-        .expect("non-empty IP-VRF table should spawn originator");
-
-        status_tx.send_replace(vec![ready_status(100)]);
-        let complete = Arc::new(HashMap::from([(IpVrfId::new(100).unwrap(), vec![obs])]));
-        obs_tx.send_replace(Arc::clone(&complete));
-        assert_eq!(next_rib_call(&mut rib_rx).await, RibCall::Inject(key));
-
-        // The read leaves out the live prefix although the kernel still has it.
-        obs_tx.send_replace(Arc::new(HashMap::new()));
-        assert_eq!(next_rib_call(&mut rib_rx).await, RibCall::Withdraw(key));
-
-        // The next complete read advertises it again.
-        obs_tx.send_replace(complete);
-        assert_eq!(next_rib_call(&mut rib_rx).await, RibCall::Inject(key));
-
-        handle.shutdown().await;
-        drop(obs_tx);
-        drop(status_tx);
-    }
 }

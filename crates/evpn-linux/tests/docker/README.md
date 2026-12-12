@@ -56,6 +56,7 @@ bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_multipath # LAN-70 L3V
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_all_active_writer # LAN-76 all-active Type 5 L3 writer proof
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_single_path_cycle # route/neighbor/FDB lifecycle (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_foreign_route_cycle # foreign route preservation (VRF)
+bash crates/evpn-linux/tests/docker/run-netns-tests.sh route_dump_skip_decision # lookup of a route missing from a full read (VRF)
 ```
 
 `--cap-add=NET_ADMIN` is required for `bridge link set ... flood off`
@@ -98,6 +99,7 @@ caches across runs.
 | `l3_all_active_writer` | `linux_reconcile_actor_installs_and_withdraws_all_active_l3_writer` | LAN-76 production actor all-active Type 5 writer install + withdraw proof |
 | `l3_single_path_cycle` | `linux_dataplane_installs_and_withdraws_l3_triple` | Single-path route, neighbor, and FDB install/withdraw lifecycle |
 | `l3_foreign_route_cycle` | `linux_dataplane_foreign_route_survives_l3_cycle` | Foreign route preserved through an independent L3 lifecycle |
+| `route_dump_skip_decision` | `route_dump_skip_decision` | Every kernel answer about a local route that a full route read left out, IPv4 and IPv6 |
 | `all` (default) | Gate 8b BUM tests                                    | both Gate 8b BUM tests                                             |
 
 The shell spike asserts the five load-bearing invariants (DF allows,

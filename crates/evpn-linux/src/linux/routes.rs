@@ -50,10 +50,10 @@
 //! both paths must work.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use netlink_packet_route::route::{
-    RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteType,
+    RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteType,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
@@ -64,9 +64,8 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
-use crate::dataplane::RoutePresence;
-
 use super::request::FdbRequest;
+use crate::dataplane::RoutePresence;
 use crate::error::DataplaneError;
 
 /// What the classifier returns for one route.
@@ -241,60 +240,67 @@ pub(crate) async fn dump_routes(
     Ok(out)
 }
 
-/// Look up one prefix with `RTM_F_FIB_MATCH` through the VRF device.
-pub(crate) async fn fib_match(
-    request: &mut crate::linux::request::FdbRequest,
-    table_id: u32,
+/// Ask which route of the VRF covers `prefix`, after a read left it out.
+///
+/// The request names the VRF device and asks for the matching table entry.
+/// A more specific route can hide the prefix at its first address, so that
+/// answer is followed by one lookup of the last address.
+pub(super) async fn lookup_route(
+    request: &mut FdbRequest,
     vrf_ifindex: u32,
-    query: EvpnIpPrefixValue,
-    expected: EvpnIpPrefixValue,
+    l3vxlan_ifindex: u32,
+    table_id: u32,
+    prefix: EvpnIpPrefixValue,
 ) -> RoutePresence {
-    let route = match query {
-        EvpnIpPrefixValue::V4(p) => {
-            let mut route = RouteMessageBuilder::<std::net::Ipv4Addr>::new()
-                .destination_prefix(p.addr, 32)
-                .output_interface(vrf_ifindex)
-                .build();
-            route.header.flags = netlink_packet_route::route::RouteFlags::FibMatch
-                | netlink_packet_route::route::RouteFlags::LookupTable;
-            route
+    let (first, last, len) = address_range(prefix);
+    for address in [first, last] {
+        let Ok(message) = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(address, if address.is_ipv4() { 32 } else { 128 })
+        else {
+            return RoutePresence::Unproven;
+        };
+        let mut message = message.output_interface(vrf_ifindex).build();
+        message.header.flags = RouteFlags::FibMatch;
+        if address.is_ipv4() {
+            // Without it, IPv4 replies always name the main table.
+            message.header.flags |= RouteFlags::LookupTable;
         }
-        EvpnIpPrefixValue::V6(p) => {
-            let mut route = RouteMessageBuilder::<std::net::Ipv6Addr>::new()
-                .destination_prefix(p.addr, 128)
-                .output_interface(vrf_ifindex)
-                .build();
-            route.header.flags = netlink_packet_route::route::RouteFlags::FibMatch;
-            route
+        let route = match request.lookup_route(message).await {
+            Ok(Some(route)) => route,
+            Ok(None) => return RoutePresence::Gone,
+            Err(_) => return RoutePresence::Unproven,
+        };
+        if extract_table_id(&route) != table_id {
+            return RoutePresence::Unproven;
         }
-    };
-    let reply = match request.get_route(route).await {
-        Ok(reply) => reply,
-        Err(crate::linux::request::GetRouteError::NoRoute) => return RoutePresence::NoRoute,
-        Err(crate::linux::request::GetRouteError::Timeout) => return RoutePresence::Timeout,
-        Err(crate::linux::request::GetRouteError::Failed(_)) => return RoutePresence::Unproven,
-    };
-    if extract_table_id(&reply) != table_id {
-        return RoutePresence::Unproven;
+        if extract_prefix(&route) == Some(prefix) {
+            // A route the read filters out is no reason to keep this one.
+            // But it can have a better metric and hide a route that counts.
+            return match classify_message(&route, prefix, Some(l3vxlan_ifindex)) {
+                Classification::Keep(_) => RoutePresence::Present,
+                Classification::Drop(_) => RoutePresence::Unproven,
+            };
+        }
+        if route.header.destination_prefix_length < len {
+            return RoutePresence::Gone;
+        }
     }
-    let Some(found) = extract_prefix(&reply) else {
-        return RoutePresence::Unproven;
-    };
-    if found == expected {
-        RoutePresence::SamePrefix
-    } else if prefix_len(found) < prefix_len(expected) {
-        RoutePresence::LessSpecific
-    } else if prefix_len(found) > prefix_len(expected) {
-        RoutePresence::MoreSpecific
-    } else {
-        RoutePresence::Unproven
-    }
+    RoutePresence::Unproven
 }
 
-fn prefix_len(prefix: EvpnIpPrefixValue) -> u8 {
+/// First address, last address and length of `prefix`.
+fn address_range(prefix: EvpnIpPrefixValue) -> (IpAddr, IpAddr, u8) {
     match prefix {
-        EvpnIpPrefixValue::V4(p) => p.len,
-        EvpnIpPrefixValue::V6(p) => p.len,
+        EvpnIpPrefixValue::V4(p) => {
+            let host_bits = u32::MAX.checked_shr(p.len.into()).unwrap_or(0);
+            let last = Ipv4Addr::from(u32::from(p.addr) | host_bits);
+            (p.addr.into(), last.into(), p.len)
+        }
+        EvpnIpPrefixValue::V6(p) => {
+            let host_bits = u128::MAX.checked_shr(p.len.into()).unwrap_or(0);
+            let last = Ipv6Addr::from(u128::from(p.addr) | host_bits);
+            (p.addr.into(), last.into(), p.len)
+        }
     }
 }
 
@@ -354,15 +360,8 @@ pub(crate) fn ingest_route_message(
         return;
     };
 
-    let classified = ClassifiedRoute {
-        protocol: msg.header.protocol,
-        route_type: msg.header.kind,
-        prefix,
-        output_ifindex: extract_output_ifindex(msg),
-        l3vxlan_ifindex: resolution.l3vxlan_ifindexes.get(&vrf_id).copied(),
-    };
-
-    match classify(classified) {
+    let l3vxlan_ifindex = resolution.l3vxlan_ifindexes.get(&vrf_id).copied();
+    match classify_message(msg, prefix, l3vxlan_ifindex) {
         Classification::Keep(source) => {
             note_observation(
                 out,
@@ -376,6 +375,20 @@ pub(crate) fn ingest_route_message(
         }
         Classification::Drop(reason) => note_filter(out, vrf_id, reason),
     }
+}
+
+fn classify_message(
+    msg: &RouteMessage,
+    prefix: EvpnIpPrefixValue,
+    l3vxlan_ifindex: Option<u32>,
+) -> Classification {
+    classify(ClassifiedRoute {
+        protocol: msg.header.protocol,
+        route_type: msg.header.kind,
+        prefix,
+        output_ifindex: extract_output_ifindex(msg),
+        l3vxlan_ifindex,
+    })
 }
 
 /// Via (`RTA_GATEWAY`) from the first `RouteAttribute::Gateway`, when
@@ -467,8 +480,7 @@ pub(super) fn extract_output_ifindex(msg: &RouteMessage) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netlink_packet_route::route::{RouteFlags, RouteHeader};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use netlink_packet_route::route::RouteHeader;
 
     fn v4(addr: [u8; 4], len: u8) -> EvpnIpPrefixValue {
         EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::from(addr), len))

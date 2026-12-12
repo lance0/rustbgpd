@@ -52,13 +52,14 @@ use tokio_util::sync::CancellationToken;
 mod l3_census;
 use l3_census::{ReceiptKey, ReceiptSource};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 
-use rustbgpd_evpn::ip_vrf::{IpVrf, IpVrfStatus, IpVrfTable};
+use rustbgpd_evpn::ip_vrf::{IpVrf, IpVrfStatus, IpVrfTable, LocalIpRouteObservation};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnIpPrefixValue, IpVrfId, MacAddress};
 
 use crate::backoff::RetrySchedule;
-use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent};
+use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence};
 use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::build_bum_enforcement_status;
 use crate::error::{DataplaneError, FailureClass, ProbeError};
@@ -789,7 +790,18 @@ enum InventoryRead {
     Snapshot,
     L2Nexthops,
     L3Nexthops,
+    /// Not a failed read: the last one left routes out whose state is
+    /// still open, so another one must follow.
+    SkippedRoutes,
 }
+
+/// A route is withdrawn when this many complete reads in a row leave it
+/// out, even if no lookup confirms that it is gone.
+const MAX_MISSED_READS: u8 = 3;
+/// Route lookups one pass may send.
+const MAX_ROUTE_LOOKUPS: usize = 1_000;
+/// No route lookup starts after this much time in one pass.
+const ROUTE_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 
 /// Why a retired tagged nexthop ID is still waiting in `pending_deletes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,15 +995,13 @@ struct ActorState {
     /// it still names the same port, so an ifindex recycled by an
     /// unrelated link is never touched.
     last_bum_port_names: BTreeMap<u32, Option<String>>,
-    /// Last accepted route read, kept until a lookup proves a missing
-    /// prefix gone or three complete reads leave it unproven.
-    last_ip_vrf_routes: Option<rustbgpd_evpn::ip_vrf::IpVrfRouteDump>,
-    /// Complete reads that missed a prefix and left it unproven.
-    unproven_missing: BTreeMap<(IpVrfId, rustbgpd_evpn::EvpnIpPrefixValue), u8>,
-    /// Rotation cursor for the per-pass lookup cap.
-    route_lookup_cursor: usize,
-    /// Earliest follow-up pass after a cap or unproven settle.
-    route_settle_due_ms: Option<u64>,
+    /// IP-VRF routes as last reported. The next read is compared with them.
+    last_ip_vrf_routes: HashMap<IpVrfId, Vec<LocalIpRouteObservation>>,
+    /// Complete reads in a row that left a route out without an answer from
+    /// the kernel that settles it.
+    missed_reads: BTreeMap<(IpVrfId, EvpnIpPrefixValue), u8>,
+    /// Last route looked up. The next pass starts after it.
+    last_route_lookup: Option<(IpVrfId, EvpnIpPrefixValue)>,
     /// Last `IpVrfStatus` we observed for each configured IP-VRF, used
     /// to detect transitions (`Ready` ↔ `NotReady`, or a change in the
     /// failing-predicate set) so the per-pass `probe_ip_vrfs` call
@@ -1211,10 +1221,9 @@ impl ActorState {
             epoch: Instant::now(),
             last_bum_plan: BTreeMap::new(),
             last_bum_port_names: BTreeMap::new(),
-            last_ip_vrf_routes: None,
-            unproven_missing: BTreeMap::new(),
-            route_lookup_cursor: 0,
-            route_settle_due_ms: None,
+            last_ip_vrf_routes: HashMap::new(),
+            missed_reads: BTreeMap::new(),
+            last_route_lookup: None,
             last_ip_vrf_status: BTreeMap::new(),
             last_ip_vrf_definitions: None,
             last_probes: Arc::new(InstanceProbes::new()),
@@ -1310,7 +1319,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let next_l3 = self.state.l3_retry.earliest_due();
             let retry_due = [
                 self.state.inventory_retry.earliest_due(),
-                self.state.route_settle_due_ms,
                 next_fdb,
                 next_flood,
                 next_bum,
@@ -1524,6 +1532,102 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state.l3_retry.defer_due(now_ms);
     }
 
+    /// Put back routes that a complete read left out but that may still
+    /// exist.
+    ///
+    /// An IPv6 route dump skips live routes when routes before them are
+    /// deleted while it runs, and the kernel does not report it. So the
+    /// kernel is asked about each missing route. If the answer settles
+    /// nothing, the route stays until [`MAX_MISSED_READS`] reads in a row
+    /// have left it out. A lookup without an answer counts too: otherwise a
+    /// deleted route could stay advertised forever. A route that this pass
+    /// never asked about does not.
+    async fn restore_skipped_routes(
+        &mut self,
+        routes: &mut HashMap<IpVrfId, Vec<LocalIpRouteObservation>>,
+    ) {
+        let state = &mut self.state;
+        if *routes == state.last_ip_vrf_routes {
+            state.missed_reads.clear();
+            state
+                .inventory_retry
+                .record_success(InventoryRead::SkippedRoutes);
+            return;
+        }
+
+        let started = Instant::now();
+        // One prefix can have several rows, for example with several metrics.
+        let mut missing: BTreeMap<_, Vec<LocalIpRouteObservation>> = BTreeMap::new();
+        for (vrf_id, rows) in routes.iter() {
+            let Some(last) = state.last_ip_vrf_routes.get(vrf_id) else {
+                continue;
+            };
+            let read: HashSet<_> = rows.iter().map(|row| row.prefix).collect();
+            for row in last.iter().filter(|row| !read.contains(&row.prefix)) {
+                missing.entry((*vrf_id, row.prefix)).or_default().push(*row);
+            }
+        }
+        state
+            .missed_reads
+            .retain(|key, _| missing.contains_key(key));
+
+        let after = state.last_route_lookup;
+        let next = missing.range((
+            after.map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        ));
+        let wrapped = missing.iter().take_while(|(key, _)| Some(**key) <= after);
+        let mut open = false;
+        for (asked, (key, rows)) in next.chain(wrapped).enumerate() {
+            let (vrf_id, prefix) = *key;
+            // The originator withdraws every route of a VRF that is not
+            // ready, so there is nothing to keep.
+            let Some(&IpVrfStatus::Ready {
+                vrf_ifindex,
+                l3vxlan_ifindex,
+                table_id,
+                ..
+            }) = state.last_ip_vrf_status.get(&vrf_id)
+            else {
+                continue;
+            };
+            if asked >= MAX_ROUTE_LOOKUPS || started.elapsed() >= ROUTE_LOOKUP_BUDGET {
+                open = true;
+            } else {
+                state.last_route_lookup = Some(*key);
+                let presence = self
+                    .dataplane
+                    .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, table_id, prefix)
+                    .await;
+                let missed = state.missed_reads.remove(key).unwrap_or(0) + 1;
+                match presence {
+                    RoutePresence::Present => {}
+                    RoutePresence::Unproven if missed < MAX_MISSED_READS => {
+                        state.missed_reads.insert(*key, missed);
+                        open = true;
+                    }
+                    RoutePresence::Gone | RoutePresence::Unproven => continue,
+                }
+            }
+            routes.entry(vrf_id).or_default().extend(rows);
+        }
+        state.last_ip_vrf_routes.clone_from(routes);
+
+        // Read again soon while a route is open. Back off only if the
+        // lookups used up their time.
+        if !open || started.elapsed() < ROUTE_LOOKUP_BUDGET {
+            state
+                .inventory_retry
+                .record_success(InventoryRead::SkippedRoutes);
+        }
+        if open {
+            let now = state.now_ms();
+            state
+                .inventory_retry
+                .record_failure(InventoryRead::SkippedRoutes, now);
+        }
+    }
+
     /// One reconcile pass: probe → dump → diff → apply → emit report.
     async fn reconcile_once(&mut self, from_periodic_tick: bool) {
         self.reconcile_pass(from_periodic_tick).await;
@@ -1541,168 +1645,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         {
             self.state.last_held_delete_check = Some(Instant::now());
         }
-    }
-
-    /// Keep a prefix missing from a complete read unless a targeted lookup
-    /// proves it gone, or three complete unproven reads have passed.
-    async fn settle_route_read(
-        &mut self,
-        ip_vrfs: &IpVrfTable,
-        current: rustbgpd_evpn::ip_vrf::IpVrfRouteDump,
-    ) -> rustbgpd_evpn::ip_vrf::IpVrfRouteDump {
-        const CAP: usize = 1_000;
-        let Some(previous) = self.state.last_ip_vrf_routes.take() else {
-            let out = current.clone();
-            self.state.last_ip_vrf_routes = Some(current);
-            return out;
-        };
-        let current_set: std::collections::BTreeSet<_> = current
-            .observations
-            .iter()
-            .flat_map(|(vrf, rows)| rows.iter().map(move |row| (*vrf, row.prefix)))
-            .collect();
-        let mut missing: std::collections::BTreeMap<
-            (IpVrfId, rustbgpd_evpn::EvpnIpPrefixValue),
-            Vec<rustbgpd_evpn::ip_vrf::LocalIpRouteObservation>,
-        > = std::collections::BTreeMap::new();
-        for (vrf, rows) in &previous.observations {
-            for row in rows {
-                if !current_set.contains(&(*vrf, row.prefix)) {
-                    missing.entry((*vrf, row.prefix)).or_default().push(*row);
-                }
-            }
-        }
-        self.state
-            .unproven_missing
-            .retain(|key, _| !current_set.contains(key));
-        let keys: Vec<_> = missing.keys().copied().collect();
-        let len = keys.len();
-        let looked = len.min(CAP);
-        let offset = if len == 0 {
-            0
-        } else {
-            self.state.route_lookup_cursor % len
-        };
-        let mut stop = false;
-        let mut kept_unproven = false;
-        let mut out = current;
-        for step in 0..len {
-            let key = keys[(offset + step) % len];
-            let rows = &missing[&key];
-            if step >= looked || stop {
-                for row in rows {
-                    Self::restore_row(&mut out, *row);
-                }
-                continue;
-            }
-            // A removed or redefined VRF drops its old rows without a lookup.
-            let Some(vrf) = ip_vrfs.iter().find(|vrf| vrf.id == key.0) else {
-                self.state.unproven_missing.remove(&key);
-                continue;
-            };
-            let mut presence = self
-                .dataplane
-                .lookup_ip_vrf_route(&vrf.vrf_device, vrf.table_id, key.1, key.1)
-                .await;
-            if presence == crate::dataplane::RoutePresence::MoreSpecific {
-                let last = Self::last_address(key.1);
-                presence = self
-                    .dataplane
-                    .lookup_ip_vrf_route(&vrf.vrf_device, vrf.table_id, last, key.1)
-                    .await;
-            }
-            match presence {
-                crate::dataplane::RoutePresence::SamePrefix => {
-                    self.state.unproven_missing.remove(&key);
-                    for row in rows {
-                        Self::restore_row(&mut out, *row);
-                    }
-                }
-                crate::dataplane::RoutePresence::LessSpecific
-                | crate::dataplane::RoutePresence::NoRoute => {
-                    self.state.unproven_missing.remove(&key);
-                }
-                crate::dataplane::RoutePresence::Timeout => {
-                    stop = true;
-                    kept_unproven = true;
-                    self.count_unproven(&key, rows, &mut out);
-                }
-                crate::dataplane::RoutePresence::MoreSpecific
-                | crate::dataplane::RoutePresence::Unproven => {
-                    kept_unproven = true;
-                    self.count_unproven(&key, rows, &mut out);
-                }
-            }
-        }
-        if len > 0 {
-            self.state.route_lookup_cursor = (offset + looked) % len;
-        }
-        if len > looked || kept_unproven {
-            let delay = u64::try_from(self.config.coalesce_window.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(10);
-            self.state.route_settle_due_ms = Some(self.state.now_ms() + delay);
-        } else {
-            self.state.route_settle_due_ms = None;
-        }
-        self.state.last_ip_vrf_routes = Some(out.clone());
-        out
-    }
-
-    fn count_unproven(
-        &mut self,
-        key: &(IpVrfId, rustbgpd_evpn::EvpnIpPrefixValue),
-        rows: &[rustbgpd_evpn::ip_vrf::LocalIpRouteObservation],
-        out: &mut rustbgpd_evpn::ip_vrf::IpVrfRouteDump,
-    ) {
-        let count = self.state.unproven_missing.entry(*key).or_insert(0);
-        *count = count.saturating_add(1);
-        if *count < 3 {
-            for row in rows {
-                Self::restore_row(out, *row);
-            }
-        } else {
-            self.state.unproven_missing.remove(key);
-        }
-    }
-
-    fn last_address(prefix: rustbgpd_evpn::EvpnIpPrefixValue) -> rustbgpd_evpn::EvpnIpPrefixValue {
-        match prefix {
-            rustbgpd_evpn::EvpnIpPrefixValue::V4(p) => {
-                let host = u32::from(p.addr) | (u32::MAX >> p.len);
-                rustbgpd_evpn::EvpnIpPrefixValue::V4(rustbgpd_evpn::Ipv4Prefix::new(
-                    host.into(),
-                    32,
-                ))
-            }
-            rustbgpd_evpn::EvpnIpPrefixValue::V6(p) => {
-                let mut octets = p.addr.octets();
-                let bits = usize::from(p.len);
-                for (index, octet) in octets.iter_mut().enumerate() {
-                    let base = index * 8;
-                    if base >= bits {
-                        *octet = 0xff;
-                    } else if base + 8 > bits {
-                        *octet |= 0xffu8 >> (bits - base);
-                    }
-                }
-                rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
-                    octets.into(),
-                    128,
-                ))
-            }
-        }
-    }
-
-    fn restore_row(
-        current: &mut rustbgpd_evpn::ip_vrf::IpVrfRouteDump,
-        row: rustbgpd_evpn::ip_vrf::LocalIpRouteObservation,
-    ) {
-        current
-            .observations
-            .entry(row.vrf_id)
-            .or_default()
-            .push(row);
     }
 
     #[expect(
@@ -1776,13 +1718,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // when the intent's `IpVrfTable` is empty (Gate 9 opt-in via
         // `[[evpn_ip_vrfs]]`), so L2-only and RR-only deployments
         // never pay the netlink dump cost.
-        let routes = match self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await {
-            Ok(first) => Ok(self.settle_route_read(&intent.ip_vrfs, first).await),
-            Err(error) => Err(error),
-        };
-        let ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);
-        if let Some(routes) = &ip_vrf_routes {
-            self.state.last_ip_vrf_routes = Some(routes.clone());
+        let routes = self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await;
+        let mut ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);
+        if let Some(routes) = &mut ip_vrf_routes {
+            self.restore_skipped_routes(&mut routes.observations).await;
         }
         self.state.progress.checkpoint();
 
@@ -6283,6 +6222,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .get_by_id(old.id)
                     .is_none_or(|vrf| vrf.table_id != old.table_id);
                 self.state.last_ip_vrf_status.remove(&old.id);
+                self.state.last_ip_vrf_routes.remove(&old.id);
             }
         }
         if refresh {
