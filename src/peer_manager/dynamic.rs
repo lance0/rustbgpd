@@ -203,13 +203,13 @@ impl PeerManager {
             ))
         })?;
         if group.bfd.as_ref().is_some_and(|b| b.enabled) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "peer_group {peer_group:?} enables BFD, but dynamic ranges do not inherit \
                  BFD from their peer group; configure `bfd` on the range in the config file"
             )));
         }
         if group.tcp_mss.is_some() {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "peer_group {peer_group:?} sets tcp_mss, which is supported for static \
                  neighbors only"
             )));
@@ -220,7 +220,7 @@ impl PeerManager {
         // this range here would report the group's authentication as
         // configured while enforcing it on no socket.
         if group.md5_password.is_some() || group.ttl_security == Some(true) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "peer_group {peer_group:?} sets md5_password or ttl_security, which are \
                  enforced on the startup-pinned BGP listener and cannot be installed at \
                  runtime; restart rustbgpd with an updated configuration"
@@ -251,7 +251,7 @@ impl PeerManager {
                     crate::config::dynamic_prefixes_intersect(key, protected)
                 })
         }) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "dynamic range {}/{} overlaps a startup-pinned TCP-AO range; restart \
                  rustbgpd with an updated configuration instead",
                 key.0, key.1
@@ -268,7 +268,7 @@ impl PeerManager {
                     crate::config::dynamic_prefixes_intersect(key, protected)
                 })
         }) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "dynamic range {}/{} overlaps a startup-pinned MD5-protected range; restart \
                  rustbgpd with an updated configuration instead",
                 key.0, key.1
@@ -283,7 +283,7 @@ impl PeerManager {
                     )
                 })
         }) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "dynamic range {}/{} contains a startup-pinned static TCP-AO neighbor; \
                  restart rustbgpd with an updated configuration instead",
                 key.0, key.1
@@ -341,7 +341,7 @@ impl PeerManager {
             range.tcp_ao.is_some()
                 && crate::config::effective_prefix_str(&range.prefix) == Some(key)
         }) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "dynamic TCP-AO range {}/{} is startup-pinned; restart rustbgpd to remove it",
                 key.0, key.1
             )));
@@ -353,7 +353,7 @@ impl PeerManager {
             crate::config::effective_prefix_str(&range.prefix) == Some(key)
                 && range.bfd.as_ref().is_some_and(|bfd| bfd.enabled)
         }) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "dynamic range {}/{} runs BFD; runtime range CRUD cannot change BFD \
                  membership — remove it from the config file and reload",
                 key.0, key.1
@@ -376,7 +376,7 @@ impl PeerManager {
                             || group.tcp_mss.is_some()
                     })
         }) {
-            return Err(DynamicRangeError::Invalid(format!(
+            return Err(DynamicRangeError::Precondition(format!(
                 "dynamic range {}/{} inherits md5_password, ttl_security, or tcp_mss; runtime \
                  range CRUD cannot change inbound listener enforcement — use the config file; \
                  tcp_mss requires a daemon restart",

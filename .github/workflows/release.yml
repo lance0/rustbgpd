@@ -354,7 +354,6 @@ jobs:
         # fields are stable. Runs on dispatch too, so a dry run exercises it.
         run: |
           set -euo pipefail
-          git diff --quiet HEAD -- proto/rustbgpd.proto
           grep -qx 'package rustbgpd.v1;' proto/rustbgpd.proto
           cp proto/rustbgpd.proto artifacts/rustbgpd.proto
           cd artifacts

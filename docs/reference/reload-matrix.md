@@ -348,8 +348,10 @@ effective import policy. If the connection drops before replay finishes,
 rustbgpd withdraws routes from **every family on that peer**, even if only one
 family still owes a replay. It withdraws on disconnect if the change already
 committed, or at commit if the connection dropped first. The same rule applies
-when a state query timed out and the refresh was deferred. Rollback cancels
-the withdrawal for that edit, not a replay still due for an earlier commit.
+when the session was already ending and did not accept the refresh request. A
+missed state query alone does not defer the request: the daemon asks the
+session anyway. Rollback cancels the withdrawal for that edit, not a replay
+still due for an earlier commit.
 
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when
@@ -617,8 +619,9 @@ is left behind when:
   or
 - it took the new chains but still owes follow-up work: the RIB rejected its
   new export chain, or the Route Refresh that re-evaluates its `Adj-RIB-In`
-  was rejected or withheld because its session state query was not
-  answered. A peer positively known to be down owes no refresh and is not
+  was rejected, was not answered, or is still owed because the session ended
+  first. A missed session state query alone does not leave a peer behind. A
+  peer positively known to be down owes no refresh and is not
   reported; it re-establishes under the new chains.
 
 The reload receipt reports that step as `known_partial`. The step's `[global]`
@@ -660,6 +663,16 @@ These also retarget a left-behind peer:
   The generation requires every reapplied peer to converge cleanly, so while
   a left-behind peer still does not answer, it rejects the operator's
   unrelated edit and restores the prior generation.
+  For a dataset change, the daemon first retries an owed import refresh
+  under the installed policy on each affected peer. An Established peer
+  must support Route Refresh. For a down peer, the daemon must confirm
+  that the session has ended and the RIB holds no routes for it. Retry
+  after any GR or LLGR retention expires. If the daemon cannot confirm
+  either outcome, or an affected export policy is still pending, it rejects
+  the reload before publishing the new data. A rejected reload can still
+  have requested refreshes under the installed policy. If an affected
+  peer still owes a refresh, the daemon rejects a dataset change that
+  also removes or replaces that peer. Make those changes in separate reloads.
 - A later per-peer policy apply that reaches the peer: a sequential policy,
   peer-group or neighbor edit or a runtime policy mutation that touches it,
   or a full validation-state refresh, which delivers an owed Route Refresh.
@@ -806,7 +819,7 @@ targets without changing the binding does not trigger this restriction.
 | `[[evpn_instances]].duplicate_ip_detection` | coordinator-gated | Uses the full L2VNI redefine path even for a diagnostic-only edit: withdraws/replays local routes and clears duplicate-MAC quarantine. Clears IP move windows and removed-owner history while seeding preserved local/remote bindings without recounting them. Disabled by default. |
 | `[[evpn_ip_vrfs]]` | coordinator-gated | Supported IP-VRF add/delete/redefine and `ip_vrf` relink hot-apply, including decomposed mixed edits ([#268](https://github.com/lance0/rustbgpd/issues/268)); L3VNI/device/table identity changes stay restart-required by design — kernel VRF identity lifecycle (destroy + recreate); a runtime drain/recreate risks a dual-state window (see the ADR-0063 amendment). |
 | `[[ethernet_segments]]` | coordinator-gated | Supported ES add/delete/redefine and atomic tenant teardown hot-apply when the segment actor can converge; the first segment on a daemon started without one starts the actor live; mixed edits decompose ([#268](https://github.com/lance0/rustbgpd/issues/268)) with ES redefines applied one segment per generation. |
-| `[evpn_core_isolation]` | coordinator-gated | ADR-0140 core-isolation hold. Commits with the EVPN runtime config (a no-op plan for the EVPN model, like an `interface`-only edit), then republishes to the hold controller: `enabled`, `uplinks` and both timers apply live, and a changed timer keeps the hold's running clocks. Disabling the table or removing a binding releases the affected links at once; enabling it after startup arms no startup hold. `rustbgpd --diff` lists it with the EVPN runtime coordinator. See [`[evpn_core_isolation]`](configuration.md#evpn_core_isolation). |
+| `[evpn_core_isolation]` | coordinator-gated | ADR-0140 core-isolation hold. Commits with the EVPN runtime config (the row plan is a no-op for the EVPN model, like an `interface`-only edit, and the apply reports `COMMITTED` with `bindings_changed`), then republishes to the hold controller: `enabled`, `uplinks` and both timers apply live, and a changed timer keeps the hold's running clocks. Disabling the table or removing a binding releases the affected links at once; enabling it after startup arms no startup hold. `rustbgpd --diff` lists it with the EVPN runtime coordinator. See [`[evpn_core_isolation]`](configuration.md#evpn_core_isolation). |
 | `[managed_netdevs]` | restart-required | ADR-0091 bridge, fixed-VNI VXLAN, SVD / collect-metadata VXLAN, VLAN upper, VRF, and L3VXLAN lifecycle is resolved at startup and reconciled by the dataplane actor (create, stamp, restart adoption, same-owner orphan reap). Managed netdevs are not live-mutable in this tranche. |
 
 ## `[[fib_tables]]` and FIB runtime

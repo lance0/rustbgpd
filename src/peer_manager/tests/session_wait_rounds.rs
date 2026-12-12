@@ -502,7 +502,8 @@ async fn held_dynamic_retirement_does_not_expire_a_later_collision_inspection() 
         .unwrap();
     pause_round_clock(clock_origin).await;
     mgr.drain_ready_session_notifications(None).await;
-    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
     assert_eq!(
         candidate.activate_max_prefix_metrics.load(Ordering::SeqCst),
         1

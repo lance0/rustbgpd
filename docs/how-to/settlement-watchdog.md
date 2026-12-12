@@ -552,6 +552,11 @@ detached), with a few semantics of its own:
   keeps running, fix and re-signal. The
   [reload matrix](../reference/reload-matrix.md) still governs which fields a
   reload can apply at all.
+- **Outbound prefix limits on the generation route.** While the peer
+  manager applies a change, each family uses the tighter of its old and
+  proposed limits. The RIB opens extra capacity only after acceptance.
+  If the manager rejects the change and confirms rollback, the RIB restores
+  the old limits and retries prefixes held back by a temporary tightening.
 - **Partial convergence depends on the reload route.** On the
   sequential route, a reload that halts at a step failure produces an
   authoritative *known-partial* receipt. A step that fails after the
@@ -571,8 +576,10 @@ detached), with a few semantics of its own:
   the generation route, a failure restores the prior generation and
   reports a clean rejection (`reload generation failed; the peer
   manager restored the prior generation and the candidate file is left
-  for correction`); a restore that leaves state uncertain fences as
-  `known_divergence`. `rustbgpd --diff` prints which route a candidate
+  for correction`). A lost reply while restoring outbound prefix limits
+  fences as `acknowledgement_lost`. A failed listener inventory restore,
+  including a lost listener reply, fences as `known_divergence`.
+  `rustbgpd --diff` prints which route a candidate
   takes as `SIGHUP reload route`; see
   [configuration reload](../reference/operations.md#configuration-reload-sighup).
   Either way, fix the failing TOML and reload again. Partial and
@@ -591,10 +598,14 @@ detached), with a few semantics of its own:
   stalled restore stays daemon-owned after that wait, but an unproved repair
   remains `known_divergence` and takes the normal recovery-fence path. A
   rollback Route Refresh that a live session leaves unanswered is retried
-  once from the same two seconds; if it still fails, routes the candidate
-  import policy accepted may remain, and the rollback fences the same way. A
-  refresh refused because the session is ending is not counted as remaining
-  routes.
+  once from whatever remains of the same two seconds; if it still fails,
+  routes the candidate import policy accepted may remain, and the rollback
+  fences the same way, after the remaining peers have their prior policy
+  back. A refresh refused because the session is ending is not counted as
+  remaining routes. Changes that do not require a confirmed state, such as a
+  live policy-impact edit or the restore of captured policies, go on to the
+  Route Refresh after a missed state reply, and retry an unanswered request
+  once from the same two seconds.
 - **A rollback resets a session it cannot refresh.** When a rollback puts a
   prior import policy back on an Established peer that did not negotiate
   Route Refresh, the routes that peer sent under the candidate policy cannot

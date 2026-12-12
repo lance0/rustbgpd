@@ -881,10 +881,24 @@ What happens:
    independently reloadable families in separate reloads.
 5. **Automatic Route Refresh on import-policy hot-apply** — when a
    peer's effective import chain changes (whether triggered by a
-   SIGHUP reload or a gRPC mutation), the peer manager issues
-   `soft_reset_in` (gated on Established) so routes already in
-   `AdjRibIn` get re-evaluated against the new policy. Operators no
-   longer need to run `refresh-in` manually after a chain swap.
+   SIGHUP reload or a gRPC mutation), the peer manager requests a
+   replay from Established peers. A missed state query alone no longer
+   skips that request during an edit or rollback. Reloads that require
+   a confirmed state still stop if they cannot obtain one. A successful
+   request means the session accepted it, not that the peer has finished
+   replaying its routes.
+
+   A session that missed its state query has 500 ms to accept the request,
+   then one retry from two seconds of retry time that all peers of the
+   operation share. Readiness is served during the wait. If the session has
+   ended, the change stands and the refresh stays owed. If a live session
+   never answers, a policy edit fails and is rolled back. A rollback gives
+   the remaining peers their prior policy back before it reports such a
+   failure. A rollback or an in-place neighbor update that ends this way is
+   `known_divergence`, because routes accepted under the other policy may
+   remain, and takes the
+   [recovery fence](../how-to/settlement-watchdog.md#the-fence-reasons).
+   An honor-knob change names the peer in its partial receipt instead.
 
 Outside configuration transactions, a pending neighbor inventory or detail
 snapshot allows a bounded batch of policy-statistics reads to proceed while
@@ -3836,6 +3850,13 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_fdb_nhg_census_deferred_total` | Nexthop garbage-collection passes deferred because the namespace-wide kernel reference census failed or timed out (nothing is deleted without a complete same-pass census). |
 | `evpn_single_active_backup_active` | Distinct (VNI, ESI, Ethernet Tag) single-active groups currently retargeted to a backup PE during the post-failover window |
 
+The observed, filtered and installed `evpn_ip_vrf_*` series use the live
+operator-facing IP-VRF name, so a runtime add appears under its configured name
+rather than the L3VNI. The observed and installed gauges are removed when the
+IP-VRF leaves the configuration; `evpn_ip_vrf_observed_routes_filtered_total` is
+a counter and keeps its last value, so a deleted VRF's old label remains until
+restart and a re-add under a new name starts a new series.
+
 For an instance with `duplicate_ip_detection.enabled = true`, investigate an
 increase in `evpn_duplicate_ip_threshold_exceeded_total` alongside the
 `EVPN duplicate-IP threshold exceeded; action is detect-only` warning. The
@@ -4549,8 +4570,10 @@ the session.
 > changes (via SIGHUP reload, gRPC `SetPolicy`, `SetPeerGroup`, or
 > chain mutations). Operators only need this command after manual
 > ad-hoc edits or to recover from a session-mid-restart at the time
-> of the original reload. The `pending_refresh` retry semantics on
-> `ManagedPeer` cover most of those edge cases automatically.
+> of the original reload. A dataset reload retries any outstanding import
+> refresh for an affected peer before publishing the new data. A local
+> acknowledgement means the session accepted the request, not that the
+> peer has finished replaying routes.
 
 ### Refresh outbound (re-send a peer's Adj-RIB-Out)
 

@@ -1,5 +1,6 @@
 use super::*;
 
+mod import_repair;
 mod scoped_honor_identity;
 pub(in crate::peer_manager) mod scoped_honor_work;
 use rustbgpd_rib::PeerId;
@@ -44,6 +45,9 @@ struct GenerationSessionCounters {
     answer_runtime_updates: AtomicU32,
     runtime_remove_private_as: Mutex<Option<rustbgpd_transport::RemovePrivateAs>>,
     route_refreshes: AtomicU32,
+    on_refresh: Mutex<Option<import_repair::RefreshHook>>,
+    on_down_read: Mutex<Option<import_repair::DownHook>>,
+    down_reads: AtomicU32,
     refresh_families: Mutex<Vec<(Afi, Safi)>>,
     refresh_failures: Mutex<std::collections::VecDeque<rustbgpd_transport::PeerCommandError>>,
     states: Mutex<std::collections::VecDeque<SessionState>>,
@@ -131,6 +135,10 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                 PeerCommand::SendRouteRefresh { afi, safi, reply } => {
                     in_task.refresh_families.lock().unwrap().push((afi, safi));
                     in_task.route_refreshes.fetch_add(1, Ordering::SeqCst);
+                    if let Some(answer) = in_task.on_refresh.lock().unwrap().take() {
+                        answer(reply);
+                        continue;
+                    }
                     let outcome = in_task
                         .refresh_failures
                         .lock()
@@ -147,6 +155,12 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         last_error: None,
                         terms: Vec::new(),
                     }));
+                }
+                PeerCommand::ConfirmDownImport { reply } => {
+                    in_task.down_reads.fetch_add(1, Ordering::SeqCst);
+                    if let Some(answer) = in_task.on_down_read.lock().unwrap().take() {
+                        answer(reply);
+                    }
                 }
                 PeerCommand::QueryState { reply } => {
                     let query = in_task.state_queries.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4561,43 +4575,6 @@ async fn dataset_generation_down_to_established_race_requires_restoring_refresh(
     harness.shutdown().await;
 }
 
-#[tokio::test]
-async fn dataset_generation_preflight_rejects_missing_capability_and_existing_debt() {
-    for no_capability in [true, false] {
-        let fixture = dataset_generation_fixture();
-        let prior = fixture.load();
-        let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
-        let mut harness = GenerationHarness::new(&prior);
-        let peer = key("10.0.0.2".parse().unwrap());
-        if no_capability {
-            harness.counters[&peer.address]
-                .no_route_refresh
-                .store(true, Ordering::SeqCst);
-        } else {
-            harness.mgr.peers.get_mut(&peer).unwrap().pending_refresh = true;
-        }
-        let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-        let outcome = Box::pin(harness.mgr.apply_reload_generation(
-            candidate,
-            Vec::new(),
-            prepared,
-        ))
-        .await;
-        assert!(
-            matches!(outcome, ReloadGenerationOutcome::RejectedNoEffect(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(live.pin().generation, 1);
-        assert_eq!(
-            harness.counters[&peer.address]
-                .route_refreshes
-                .load(Ordering::SeqCst),
-            0
-        );
-        harness.shutdown().await;
-    }
-}
-
 type DatasetExportBatches = Arc<Mutex<Vec<Vec<IpAddr>>>>;
 
 /// Intercept only dataset commands; all policy-generation commands still use
@@ -7250,8 +7227,8 @@ async fn generation_retargets_a_peer_left_behind_by_an_honor_fan_out() {
 /// A peer that took the honored chain but did not get its Route Refresh is
 /// named as left behind, and the next generation heals it through the
 /// pending refresh alone: its installed chain already matches the config.
-/// Two causes: a lost state query (the fan-out's call succeeds with the
-/// refresh deferred) and a rejected Route Refresh (the call fails).
+/// A closed writer after a missed probe defers the refresh. The same
+/// rejection on a confirmed Established session fails the call.
 #[tokio::test]
 async fn honor_fan_out_names_and_generation_heals_a_peer_owing_route_refresh() {
     for lost_state_query in [false, true] {
@@ -7262,15 +7239,14 @@ async fn honor_fan_out_names_and_generation_heals_a_peer_owing_route_refresh() {
             harness.counters[&owed]
                 .drop_state_after
                 .store(1, Ordering::SeqCst);
-        } else {
-            harness.counters[&owed]
-                .refresh_failures
-                .lock()
-                .unwrap()
-                .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
-                    "injected writer rejection".to_string(),
-                ));
         }
+        harness.counters[&owed]
+            .refresh_failures
+            .lock()
+            .unwrap()
+            .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
+                "injected writer rejection".to_string(),
+            ));
 
         let partial = harness
             .mgr
@@ -7680,11 +7656,16 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
     harness.counters[&owed]
         .drop_state_after
         .store(1, Ordering::SeqCst);
+    harness.counters[&owed]
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .push_back(rustbgpd_transport::PeerCommandError::NotEstablished);
     let partial = harness
         .mgr
         .set_honor_graceful_shutdown(true, None)
         .await
-        .expect_err("a lost state query leaves the refresh owed");
+        .expect_err("a peer that went down still owes the refresh");
     assert_eq!(partial.failed.len(), 1);
     assert_eq!(partial.failed[0].1, "route refresh owed");
     assert!(harness.mgr.peers[&key(owed)].pending_refresh);
@@ -7695,9 +7676,8 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
         .route_refreshes
         .load(Ordering::SeqCst);
 
-    harness.counters[&owed]
-        .drop_state_after
-        .store(0, Ordering::SeqCst);
+    // The state read still gets no answer. Only the refresh reply proves
+    // that the live session accepted the re-drive.
     harness
         .mgr
         .set_honor_graceful_shutdown(true, None)

@@ -833,14 +833,20 @@ impl PeerManager {
         context: &'static str,
         collision_dump: bool,
     ) -> PeerShutdownOutcome {
+        let deadline_at = tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT;
         self.retiring_sessions.insert(session_id, peer.clone());
-        if collision_dump {
-            let _ = handle
-                .collision_dump_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                .await;
-        }
+        let address = peer.address;
         let outcome = self
-            .shutdown_handle_bounded(peer.address, context, handle)
+            .await_session_sweep(async move {
+                if collision_dump {
+                    let _ = handle
+                        .collision_dump_timeout(
+                            deadline_at.saturating_duration_since(tokio::time::Instant::now()),
+                        )
+                        .await;
+                }
+                Self::shutdown_handle_until_owned(address, context, handle, deadline_at).await
+            })
             .await;
         Box::pin(self.drain_ready_session_notifications(Some(peer))).await;
         self.retiring_sessions.remove(&session_id);
@@ -2022,7 +2028,12 @@ impl PeerManager {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
         self.begin_import_retention_scope();
-        let outcome = self.hot_update_peer_in_place_owned_inner(config).await;
+        let outcome = self
+            .hot_update_peer_in_place_owned_inner(
+                config,
+                &mut super::policy::CleanStateQueryWindow::default(),
+            )
+            .await;
         let committed = matches!(outcome, OwnedHotUpdatePeerOutcome::Success);
         match self.end_import_retention_scope(committed).await {
             Ok(()) => outcome,
@@ -2037,6 +2048,7 @@ impl PeerManager {
     pub(super) async fn hot_update_peer_in_place_owned_inner(
         &mut self,
         config: PeerManagerNeighborConfig,
+        window: &mut super::policy::CleanStateQueryWindow,
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
@@ -2064,7 +2076,11 @@ impl PeerManager {
             ));
         }
         match self
-            .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
+            .hot_update_peer_in_place(
+                config,
+                rustbgpd_transport::ImportPolicyInstall::Change,
+                window,
+            )
             .await
         {
             Ok(()) => OwnedHotUpdatePeerOutcome::Success,
@@ -2090,11 +2106,13 @@ impl PeerManager {
     )]
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
-    /// prior (compensation), which no session refuses.
+    /// prior (compensation), which no session refuses. `window` is the
+    /// retry allowance the owning operation shares across its peers.
     pub(super) async fn hot_update_peer_in_place(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
+        window: &mut super::policy::CleanStateQueryWindow,
     ) -> Result<(), PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         #[cfg(test)]
@@ -2165,6 +2183,7 @@ impl PeerManager {
                 config.import_policy.clone(),
                 config.export_policy.clone(),
                 install,
+                window,
             )
             .await
             .map_err(|failure| {
@@ -4064,7 +4083,7 @@ impl PeerManager {
         peer: PeerKey,
         families: Vec<(Afi, Safi)>,
     ) -> Result<(), SoftResetFailure> {
-        self.soft_reset_target(&peer)?.send(families).await
+        self.soft_reset_target(&peer)?.send(families, None).await
     }
 
     /// What an inbound soft reset of `peer` needs, owned, so many peers'
@@ -4097,8 +4116,13 @@ pub(super) struct SoftResetTarget {
 
 impl SoftResetTarget {
     /// Ask the peer to resend `families`; empty asks for every family it
-    /// can be asked for.
-    pub(super) async fn send(self, families: Vec<(Afi, Safi)>) -> Result<(), SoftResetFailure> {
+    /// can be asked for. After a missed state probe, the caller supplies
+    /// one deadline shared by all families instead of a fresh one per family.
+    pub(super) async fn send(
+        self,
+        families: Vec<(Afi, Safi)>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), SoftResetFailure> {
         let address = self.address;
         // An empty request means "everything this peer can be asked for".
         let refresh_all = families.is_empty();
@@ -4114,7 +4138,9 @@ impl SoftResetTarget {
                 self.commands.clone(),
                 *afi,
                 *safi,
-                PEER_LIFECYCLE_COMMAND_TIMEOUT,
+                deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
+                    end.saturating_duration_since(tokio::time::Instant::now())
+                }),
             )
             .await
             {
@@ -4147,11 +4173,16 @@ impl SoftResetTarget {
                         delivery_began,
                         acknowledgement_lost,
                         session: match e {
+                            // The channel closes with the task that held the
+                            // request, so that session has ended. On an open
+                            // channel a lost reply proves nothing.
+                            PeerCommandError::ReplyDropped if self.commands.is_closed() => {
+                                SoftResetSession::Ending
+                            }
                             PeerCommandError::RouteRefreshUnsupported => {
                                 SoftResetSession::Unsupported
                             }
                             PeerCommandError::SessionExited
-                            | PeerCommandError::ReplyDropped
                             | PeerCommandError::NotEstablished
                             | PeerCommandError::SendFailed(_) => SoftResetSession::Ending,
                             _ => SoftResetSession::Live,
@@ -4189,7 +4220,7 @@ pub(super) enum SoftResetSession {
     Live,
     /// It did not negotiate Route Refresh, so no retry can succeed.
     Unsupported,
-    /// It is ending: its task exited or dropped the reply, it is no longer
+    /// It is ending: its task exited, it is no longer
     /// Established, or its writer closed (the priority queue is unbounded,
     /// so a failed enqueue means a closed writer). Its routes leave the RIB
     /// with its `PeerDown`.

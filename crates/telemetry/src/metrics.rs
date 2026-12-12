@@ -3537,7 +3537,8 @@ impl BgpMetrics {
                 "evpn_ip_vrf_observed_routes",
                 "Kernel routes currently observed in each configured EVPN IP-VRF \
                  `table_id` that survive the Gate 9 slice 6a classifier (eligible for \
-                 Type 5 origination). Label `vrf` is the operator-facing IP-VRF name.",
+                 Type 5 origination). Label `vrf` is the live operator-facing IP-VRF \
+                 name; the series is removed when the IP-VRF leaves the config.",
             ),
             &["vrf"],
         )
@@ -3608,7 +3609,9 @@ impl BgpMetrics {
                 "evpn_ip_vrf_installed_routes",
                 "Remote EVPN Type 5 routes currently installed in each IP-VRF's \
                  kernel route table (Gate 9 slice 6c). Updated on every reconcile \
-                 pass from the L3 reconciler's owned-set bookkeeping.",
+                 pass from the L3 reconciler's owned-set bookkeeping; label `vrf` is \
+                 the live operator name and the series is removed when the IP-VRF \
+                 leaves the config.",
             ),
             &["vrf"],
         )
@@ -8256,6 +8259,24 @@ impl BgpMetrics {
             .evpn_ip_vrf_installed_routes
             .with_label_values(&[vrf])
             .set(count);
+    }
+
+    /// Remove the observed-routes gauge for a VRF that is no longer in the
+    /// current reconcile pass (runtime delete).
+    pub fn remove_evpn_ip_vrf_observed_routes(&self, vrf: &str) {
+        let _ = self
+            .0
+            .evpn_ip_vrf_observed_routes
+            .remove_label_values(&[vrf]);
+    }
+
+    /// Remove the installed-routes gauge for a VRF that is no longer in the
+    /// current reconcile pass (runtime delete).
+    pub fn remove_evpn_ip_vrf_installed_routes(&self, vrf: &str) {
+        let _ = self
+            .0
+            .evpn_ip_vrf_installed_routes
+            .remove_label_values(&[vrf]);
     }
 
     /// Set the current Type 5 projection-drop gauge for one bounded

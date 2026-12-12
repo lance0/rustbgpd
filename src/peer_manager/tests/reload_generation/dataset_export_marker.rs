@@ -496,7 +496,7 @@ async fn run_row(row: Row, start: [bool; 4], forward: bool) -> Vec<String> {
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
     let mut dependents = harness
         .mgr
-        .prepare_dataset_dependents(&candidate, &prepared.changed_names())
+        .prepare_dataset_dependents(&candidate, &prepared.changed_names(), &mut Vec::new())
         .await
         .unwrap();
     assert_eq!(dependents.len(), DEPENDENTS.len(), "FIXTURE: {name}");
@@ -1435,7 +1435,7 @@ async fn restore_after_rejection(leftover: bool) -> Vec<Vec<IpAddr>> {
     let dependents = rig
         .harness
         .mgr
-        .prepare_dataset_dependents(&candidate, &prepared.changed_names())
+        .prepare_dataset_dependents(&candidate, &prepared.changed_names(), &mut Vec::new())
         .await
         .unwrap();
     let targets: Vec<_> = candidate

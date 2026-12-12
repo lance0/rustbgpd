@@ -132,6 +132,7 @@ enum Drive {
     /// RFC 9324 local re-evaluation fan-out (`[rpki] local_revalidation`).
     LocalRevalidation,
     DatasetRefresh,
+    DatasetImportProof,
     DatasetGeneration {
         compensate: bool,
     },
@@ -224,6 +225,13 @@ fn stall_then_hold_state(command: &PeerCommand, index: usize) -> SessionAction {
     match (command, index) {
         (PeerCommand::QueryState { .. }, 0) => SessionAction::Stall,
         (PeerCommand::QueryState { .. }, 1) => SessionAction::Hold,
+        _ => SessionAction::Answer,
+    }
+}
+
+fn hold_first_refresh(command: &PeerCommand, index: usize) -> SessionAction {
+    match command {
+        PeerCommand::SendRouteRefresh { .. } if index == 0 => SessionAction::Hold,
         _ => SessionAction::Answer,
     }
 }
@@ -662,7 +670,7 @@ const WAIT_SITES: &[WaitSite] = &[
     },
     // The retry shares the probe retry's allowance and its read admission.
     WaitSite {
-        site: "policy.rs::send_policy_rollback_refresh",
+        site: "policy.rs::send_policy_refresh",
         awaits: "PeerCommand::SendRouteRefresh, the rollback refresh's bounded retry",
         drive: Drive::ForwardCohort {
             import_delta: true,
@@ -674,6 +682,20 @@ const WAIT_SITES: &[WaitSite] = &[
         window: HELD_FOREVER,
         contract: Contract::Served,
         completion: Completion::ExportRestored,
+    },
+    WaitSite {
+        site: "policy.rs::send_policy_refresh",
+        awaits: "PeerCommand::SendRouteRefresh after a committed RIB step",
+        drive: Drive::ForwardCohort {
+            import_delta: true,
+            cohort_reply: CohortReply::Committed,
+        },
+        rib: RibHold::None,
+        session: hold_first_refresh,
+        additional_entry: Some("the forward refresh of a changed import chain"),
+        window: Duration::from_millis(250),
+        contract: Contract::Served,
+        completion: Completion::ExportApplied,
     },
     WaitSite {
         site: "policy.rs::revalidate_import_validation_dependents",
@@ -703,6 +725,20 @@ const WAIT_SITES: &[WaitSite] = &[
                      waits past the 2 s reader deadline only behind more than 192 of them; \
                      the readiness lane is drained after them",
         },
+        completion: Completion::Finished,
+    },
+    WaitSite {
+        site: "policy.rs::finish_dataset_import",
+        awaits: "PeerCommand::ConfirmDownImport ordered RIB reply",
+        drive: Drive::DatasetImportProof,
+        rib: RibHold::None,
+        session: |command, _| match command {
+            PeerCommand::ConfirmDownImport { .. } => SessionAction::Hold,
+            _ => SessionAction::Answer,
+        },
+        additional_entry: None,
+        window: HALF_QUERY,
+        contract: Contract::Served,
         completion: Completion::Finished,
     },
     WaitSite {
@@ -1588,6 +1624,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::ValidationRefresh
         | Drive::LocalRevalidation
         | Drive::DatasetRefresh
+        | Drive::DatasetImportProof
         | Drive::DatasetGeneration { .. }
         | Drive::RetainedStaleCapacity
         | Drive::ExportReplacementCapacity
@@ -1703,6 +1740,17 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                 ))
                 .await
         }
+        Drive::DatasetImportProof => {
+            let mut targets = vec![target(peers[0], true, false)];
+            let candidate = manager.current_config.clone();
+            // Releasing this read drops the proof. No candidate may take effect.
+            let result = manager
+                .prepare_dataset_dependents(&candidate, &["customers".into()], &mut targets)
+                .await;
+            assert!(matches!(result, Err(ref e) if e.contains("(import)")));
+            assert!(manager.peers[&key(peers[0])].pending_refresh);
+            Ok(())
+        }
         Drive::DatasetRefresh => {
             manager
                 .refresh_dataset_dependents(&["customers".to_string()], &[])
@@ -1760,7 +1808,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
             config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
             manager
-                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
+                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change, &mut super::super::policy::CleanStateQueryWindow::default())
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -2018,7 +2066,10 @@ async fn run(row: &WaitSite) {
     .with_operator_queries(operator_rx)
     .with_readiness_queries(readiness_rx);
 
-    let first_established = !matches!(row.drive, Drive::Rfc8212Transition { established: false });
+    let first_established = !matches!(
+        row.drive,
+        Drive::Rfc8212Transition { established: false } | Drive::DatasetImportProof
+    );
     let parked = matches!(row.drive, Drive::MaxPrefixRestart);
     let (handle, first_commands) =
         spawn_session(first, first_established, gate.clone(), row.session, parked);
@@ -2095,6 +2146,11 @@ async fn run(row: &WaitSite) {
                 manager.peers.get_mut(&key(peer)).unwrap().import_policy =
                     Some(validation_policy_chain(ImportValidationDependency::Rpki));
             }
+        }
+        Drive::DatasetImportProof => {
+            let dependent = manager.peers.get_mut(&key(first)).unwrap();
+            dependent.import_policy = Some(dataset_policy_chain());
+            dependent.pending_refresh = true;
         }
         Drive::DatasetRefresh => {
             for peer in [first, second] {
@@ -2657,6 +2713,11 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "the bounded shutdowns of every reaped dynamic neighbor",
     ),
     (
+        "lifecycle.rs::quiesce_retiring_session",
+        1,
+        "one retiring session's bounded collision dump and shutdown",
+    ),
+    (
         "lifecycle.rs::shutdown_handle_bounded",
         1,
         "one session's bounded shutdown",
@@ -2776,10 +2837,10 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         PREDATES_SESSION_INVENTORY,
     ),
-    // Three alternative conditional retirements; one runs per call.
+    // Two alternative conditional retirements; one runs per call.
     (
         "inbound.rs::retire_primary_for_promotion",
-        3,
+        2,
         PREDATES_SESSION_INVENTORY,
     ),
     (
@@ -2820,11 +2881,6 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         PREDATES_SESSION_INVENTORY,
     ),
     (
-        "lifecycle.rs::quiesce_retiring_session",
-        1,
-        PREDATES_SESSION_INVENTORY,
-    ),
-    (
         "lifecycle.rs::shutdown_handle_until_owned",
         1,
         "an owned future: every caller polls it under await_session_sweep, alone \
@@ -2851,9 +2907,9 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     ("mod.rs::dispatch_command", 3, PREDATES_SESSION_INVENTORY),
     (
         "notifications.rs::wait",
-        1,
-        "an owned future: the notification round polls each retirement's Stop and joins \
-         under await_session_sweep",
+        2,
+        "an owned future: the notification round polls each retirement's Stop, optional \
+         collision dump, and join under await_session_sweep sharing one deadline",
     ),
     (
         "notifications.rs::replace_unstoppable_primary",

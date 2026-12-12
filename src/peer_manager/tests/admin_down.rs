@@ -109,6 +109,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -129,6 +130,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         current.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -141,6 +143,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -155,6 +158,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         unchanged_key,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -169,9 +173,13 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     // A reason-only edit is bookkeeping; the peer keeps its runtime state.
     let mut new_reason = down;
     new_reason.admin_down = Some("extended".to_string());
-    mgr.hot_update_peer_in_place(new_reason, rustbgpd_transport::ImportPolicyInstall::Change)
-        .await
-        .unwrap();
+    mgr.hot_update_peer_in_place(
+        new_reason,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
+    )
+    .await
+    .unwrap();
     settle(&mgr, addr).await;
     assert!(mgr.peers[&key(addr)].enabled);
     assert_eq!(
@@ -352,7 +360,8 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
     assert!(
         mgr.hot_update_peer_in_place(
             down.clone(),
-            rustbgpd_transport::ImportPolicyInstall::Change
+            rustbgpd_transport::ImportPolicyInstall::Change,
+            &mut super::super::policy::CleanStateQueryWindow::default()
         )
         .await
         .is_err()
@@ -360,9 +369,13 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
     assert_eq!(mgr.peers[&key(addr)].admin_down, None, "not recorded");
 
     gate_tx.send(()).unwrap();
-    mgr.hot_update_peer_in_place(down, rustbgpd_transport::ImportPolicyInstall::Change)
-        .await
-        .unwrap();
+    mgr.hot_update_peer_in_place(
+        down,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
+    )
+    .await
+    .unwrap();
     let reason = tokio::time::timeout(Duration::from_secs(1), stops.recv())
         .await
         .expect("the retry enqueues Stop");
@@ -476,7 +489,11 @@ async fn hot_update_enable_refusal_is_not_a_no_effect_precondition() {
     config.admin_down = None;
 
     let error = mgr
-        .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
+        .hot_update_peer_in_place(
+            config,
+            rustbgpd_transport::ImportPolicyInstall::Change,
+            &mut super::super::policy::CleanStateQueryWindow::default(),
+        )
         .await
         .expect_err("no configured range admits the peer");
     let rustbgpd_api::peer_types::PeerLifecycleError::Internal(message) = error else {
@@ -596,6 +613,7 @@ async fn latched_then_configured_down(
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -668,9 +686,13 @@ async fn hot_clear_of_admin_down_keeps(latch: Latch) {
     let log = CapturedLog::default();
     let guard = log.install();
 
-    mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
-        .await
-        .unwrap();
+    mgr.hot_update_peer_in_place(
+        cleared,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
+    )
+    .await
+    .unwrap();
 
     drop(guard);
     log.assert_held_warning(latch.hold());
@@ -776,6 +798,7 @@ async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -784,9 +807,13 @@ async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
     let log = CapturedLog::default();
     let guard = log.install();
 
-    mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
-        .await
-        .expect("a held peer does not fail the reload");
+    mgr.hot_update_peer_in_place(
+        cleared,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
+    )
+    .await
+    .expect("a held peer does not fail the reload");
 
     drop(guard);
     log.assert_held_warning("dampening capacity block");
@@ -826,6 +853,7 @@ async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -836,9 +864,13 @@ async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
         cleared.hold_time = Some(45);
         mgr.reconfigure_peer(cleared).await.unwrap();
     } else {
-        mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
-            .await
-            .unwrap();
+        mgr.hot_update_peer_in_place(
+            cleared,
+            rustbgpd_transport::ImportPolicyInstall::Change,
+            &mut super::super::policy::CleanStateQueryWindow::default(),
+        )
+        .await
+        .unwrap();
     }
 
     assert!(mgr.peers[&peer].enabled, "an unheld peer starts");
@@ -885,9 +917,13 @@ async fn clear_of_admin_down_keeps_an_armed_max_prefix_restart() {
     let mut cleared = forward_config(&mgr, LATCHED_PEER);
     cleared.admin_down = None;
 
-    mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
-        .await
-        .unwrap();
+    mgr.hot_update_peer_in_place(
+        cleared,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
+    )
+    .await
+    .unwrap();
 
     let managed = &mgr.peers[&peer];
     assert!(managed.admin_down.is_none() && !managed.enabled);
@@ -924,6 +960,7 @@ async fn rollback_replay_keeps_a_held_peer_down_without_warning() {
     mgr.hot_update_peer_in_place(
         replay.clone(),
         rustbgpd_transport::ImportPolicyInstall::Restore,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();
@@ -961,6 +998,7 @@ async fn rebuild_with_an_unblocked_replacement_admission_starts_without_warning(
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
     .unwrap();

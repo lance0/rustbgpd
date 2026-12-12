@@ -774,6 +774,11 @@ pub enum PeerCommand {
         /// Oneshot channel to receive the session state snapshot.
         reply: oneshot::Sender<PeerSessionState>,
     },
+    /// Ask a down actor for an ordered observation of its RIB registration and rows.
+    ConfirmDownImport {
+        /// Dropped if the actor cannot establish FIFO order.
+        reply: oneshot::Sender<rustbgpd_rib::ImportRollbackTeardown>,
+    },
     /// Query the negotiated identity needed by a coordinated warm checkpoint.
     /// This is separate from operator state so checkpoint-only fields do not
     /// silently become a public API contract.
@@ -1040,6 +1045,7 @@ impl PeerCommand {
     pub(crate) fn is_canceled_read(&self) -> bool {
         match self {
             Self::QueryState { reply } => reply.is_closed(),
+            Self::ConfirmDownImport { reply } => reply.is_closed(),
             Self::QueryWarmCheckpointState { reply } => reply.is_closed(),
             Self::ExplainImportPolicy { reply, .. } => reply.is_closed(),
             Self::ListRejectedRoutes { reply, .. } => reply.is_closed(),
@@ -1053,6 +1059,7 @@ impl PeerCommand {
     pub(crate) fn poll_read_canceled(&mut self, cx: &mut std::task::Context<'_>) -> bool {
         match self {
             Self::QueryState { reply } => reply.poll_closed(cx).is_ready(),
+            Self::ConfirmDownImport { reply } => reply.poll_closed(cx).is_ready(),
             Self::QueryWarmCheckpointState { reply } => reply.poll_closed(cx).is_ready(),
             Self::ExplainImportPolicy { reply, .. } => reply.poll_closed(cx).is_ready(),
             Self::ListRejectedRoutes { reply, .. } => reply.poll_closed(cx).is_ready(),
