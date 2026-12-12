@@ -91,7 +91,8 @@
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh vlan_local_mac_attribution
 #       (VLAN-scoped local MAC observation attribution proof)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh svd_fdb_vni
-#       (LAN-64 SVD collect-metadata explicit FDB VNI proof)
+#       (SVD collect-metadata explicit FDB VNI proof, plus the foreign-row
+#       held nexthop group proof; the whole netns_svd binary)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh flood_list
 #       (IMET ingress-replication zero-MAC flood rows: add, withdraw one,
 #        foreign entry preserved, shutdown drain)
@@ -135,7 +136,8 @@ DOCKERFILE="$SCRIPT_DIR/Dockerfile"
 # ADR-0069 evpn-linux integration proof; `link_carrier` runs the
 # ADR-0085 RTNLGRP_LINK carrier monitor proof; `dataplane_vlan_fdb`
 # runs the ADR-0089 VLAN-scoped FDB proof; `svd_fdb_vni` runs the
-# LAN-64 collect-metadata VXLAN explicit-FDB-VNI proof; `l3_multipath`
+# whole `netns_svd` binary (collect-metadata VXLAN explicit-FDB-VNI proof and
+# the held nexthop group proof); `l3_multipath`
 # runs the LAN-70 L3VNI route-multipath + FDB-NHG proof; `l3_all_active_writer`
 # runs the LAN-76 production actor all-active L3 writer proof;
 # `managed_bridge` / `managed_vxlan` / `managed_svd_vxlan` / `managed_vlan_upper` /
@@ -185,7 +187,7 @@ case "${1:-all}" in
     dataplane_remote_mac) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_programs_remote_mac_with_extern_learn" ;;
     vlan_local_mac_attribution) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_attributes_vlan_local_mac_observations" ;;
     macip_vlan_attribution) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_attributes_vlan_mac_ip_observations" ;;
-    svd_fdb_vni)        TEST_BIN="netns_svd"; FILTER="svd_topology_is_ready_and_programs_vni_scoped_fdb_rows" ;;
+    svd_fdb_vni)        TEST_BIN="netns_svd"; FILTER="" ;;
     flood_list)         TEST_BIN="netns_flood"; FILTER="linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry" ;;
     svd_flood_list)     TEST_BIN="netns_flood"; FILTER="linux_reconcile_programs_svd_flood_rows_per_vni" ;;
     l3_multipath)       TEST_BIN="netns_l3_install"; FILTER="l3vxlan_all_active_multipath_kernel_shape" ;;
