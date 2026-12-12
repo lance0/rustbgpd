@@ -4807,6 +4807,9 @@ fn evpn_local_ownership_transition_table() {
             .collect::<Vec<_>>()
     };
 
+    // The other ownership test emits the same warning without a subscriber;
+    // see `CaptureSubscriber::scoped` for why a second dispatcher is needed.
+    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     tracing::subscriber::with_default(subscriber, || {
         tracing::callsite::rebuild_interest_cache();
 
@@ -4820,7 +4823,7 @@ fn evpn_local_ownership_transition_table() {
             send_withdraw(&mut manager, key, LocalEvpnOrigin::Native),
             Err(RibCommandError::NotFound(_))
         ));
-        assert_eq!(manager.local_evpn_origins.get(&key), None);
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         assert!(out_rx.try_recv().is_err());
 
         // 2. API add on absent key -> insert, API-owned.
@@ -4833,8 +4836,8 @@ fn evpn_local_ownership_transition_table() {
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
         );
         assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Api)
+            manager.local_evpn_owners.get(&key).map(|o| o.origin),
+            Some(LocalEvpnOrigin::Api)
         );
         let msg = out_rx.try_recv().expect("peer announce");
         assert_eq!(
@@ -4852,8 +4855,8 @@ fn evpn_local_ownership_transition_table() {
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)))
         );
         assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Api)
+            manager.local_evpn_owners.get(&key).map(|o| o.origin),
+            Some(LocalEvpnOrigin::Api)
         );
         let msg = out_rx.try_recv().expect("peer replace announce");
         assert_eq!(
@@ -4871,8 +4874,8 @@ fn evpn_local_ownership_transition_table() {
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)))
         );
         assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Api)
+            manager.local_evpn_owners.get(&key).map(|o| o.origin),
+            Some(LocalEvpnOrigin::Api)
         );
         assert!(
             out_rx.try_recv().is_err(),
@@ -4893,10 +4896,7 @@ fn evpn_local_ownership_transition_table() {
             stored_next_hop(&manager),
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)))
         );
-        assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Native)
-        );
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         let msg = out_rx.try_recv().expect("peer native replace announce");
         assert_eq!(
             msg.evpn_announce[0].next_hop,
@@ -4923,10 +4923,7 @@ fn evpn_local_ownership_transition_table() {
             stored_next_hop(&manager),
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)))
         );
-        assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Native)
-        );
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         let msg = out_rx.try_recv().expect("peer native update announce");
         assert_eq!(
             msg.evpn_announce[0].next_hop,
@@ -4944,10 +4941,7 @@ fn evpn_local_ownership_transition_table() {
             stored_next_hop(&manager),
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)))
         );
-        assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Native)
-        );
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         assert!(
             out_rx.try_recv().is_err(),
             "no wire announce on refused API add"
@@ -4964,10 +4958,7 @@ fn evpn_local_ownership_transition_table() {
             stored_next_hop(&manager),
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)))
         );
-        assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Native)
-        );
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         assert!(
             out_rx.try_recv().is_err(),
             "no wire withdraw on refused API delete"
@@ -4979,7 +4970,7 @@ fn evpn_local_ownership_transition_table() {
             Ok(())
         );
         assert_eq!(stored_next_hop(&manager), None);
-        assert_eq!(manager.local_evpn_origins.get(&key), None);
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         let msg = out_rx.try_recv().expect("peer native withdraw");
         assert_eq!(msg.evpn_withdraw, vec![key]);
 
@@ -4993,8 +4984,8 @@ fn evpn_local_ownership_transition_table() {
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 40)))
         );
         assert_eq!(
-            manager.local_evpn_origins.get(&key),
-            Some(&LocalEvpnOrigin::Api)
+            manager.local_evpn_owners.get(&key).map(|o| o.origin),
+            Some(LocalEvpnOrigin::Api)
         );
         let msg = out_rx.try_recv().expect("peer api re-add announce");
         assert_eq!(
@@ -5007,7 +4998,7 @@ fn evpn_local_ownership_transition_table() {
             Ok(())
         );
         assert_eq!(stored_next_hop(&manager), None);
-        assert_eq!(manager.local_evpn_origins.get(&key), None);
+        assert!(!manager.local_evpn_owners.contains_key(&key));
         let msg = out_rx.try_recv().expect("peer api delete withdraw");
         assert_eq!(msg.evpn_withdraw, vec![key]);
         assert!(
@@ -5017,146 +5008,217 @@ fn evpn_local_ownership_transition_table() {
     });
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single matrix test covering all four SVI/originator orders with API interleaving"
-)]
-fn evpn_local_ownership_svi_and_originator_all_four_orders_and_api() {
-    use crate::update::{LocalEvpnOrigin, RibCommandError};
+/// Two daemon roles and one key, with one connected peer.
+struct SharedEvpnKey {
+    manager: RibManager,
+    out_rx: mpsc::Receiver<OutboundRouteUpdate>,
+}
 
-    let make_route = |next_hop_octet: u8| {
-        let mut route = make_evpn_imet(Ipv4Addr::new(192, 0, 2, 10), 100);
-        route.peer = LOCAL_PEER;
-        route.origin_type = crate::route::RouteOrigin::Local;
-        route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, next_hop_octet));
-        route
-    };
-    let key = make_route(1).key();
+fn shared_key_route(next_hop_octet: u8) -> EvpnRibRoute {
+    let mut route = make_evpn_imet(Ipv4Addr::new(192, 0, 2, 10), 100);
+    route.peer = LOCAL_PEER;
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.next_hop = shared_key_next_hop(next_hop_octet);
+    route
+}
 
-    let send_inject = |mgr: &mut RibManager, route: EvpnRibRoute, origin: LocalEvpnOrigin| {
-        let (reply_tx, mut reply_rx) = oneshot::channel();
-        mgr.handle_update(RibUpdate::InjectEvpn {
-            route,
+fn shared_key_next_hop(octet: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet))
+}
+
+impl SharedEvpnKey {
+    /// `first` then `second` advertise a key that the API used before.
+    fn start(
+        first: crate::update::LocalEvpnOrigin,
+        second: crate::update::LocalEvpnOrigin,
+    ) -> Self {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+        let (out_tx, mut out_rx) = mpsc::channel(32);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 0,
+            peer,
+            peer_asn: 65000,
+            peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+            outbound_tx: out_tx,
+            export_policy: None,
+            sendable_families: evpn_sendable(),
+            is_ebgp: false,
+            route_reflector_client: true,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: Vec::new(),
+            negotiated_llgr_families: Vec::new(),
+        });
+        while out_rx.try_recv().is_ok() {}
+        let mut shared = Self { manager, out_rx };
+
+        // An API route is replaced, never saved.
+        assert_eq!(
+            shared.inject(1, crate::update::LocalEvpnOrigin::Api),
+            Ok(())
+        );
+        assert!(shared.out_rx.try_recv().is_ok());
+        for daemon in [first, second] {
+            assert!(matches!(
+                shared.withdraw(daemon),
+                Err(crate::update::RibCommandError::NotFound(_))
+            ));
+        }
+        assert_eq!(shared.inject(10, first), Ok(()));
+        shared.assert_daemon_route(10, true, "first role advertised");
+        assert!(matches!(
+            shared.withdraw(second),
+            Err(crate::update::RibCommandError::NotFound(_))
+        ));
+        assert_eq!(shared.inject(20, second), Ok(()));
+        shared.assert_daemon_route(20, true, "second role advertised");
+        shared
+    }
+
+    fn inject(
+        &mut self,
+        octet: u8,
+        origin: crate::update::LocalEvpnOrigin,
+    ) -> Result<(), crate::update::RibCommandError> {
+        let (reply, mut reply_rx) = oneshot::channel();
+        self.manager.handle_update(RibUpdate::InjectEvpn {
+            route: shared_key_route(octet),
             origin,
-            reply: reply_tx,
+            reply,
         });
         reply_rx.try_recv().expect("inject reply")
-    };
-    let send_withdraw =
-        |mgr: &mut RibManager, key: rustbgpd_wire::EvpnRouteKey, origin: LocalEvpnOrigin| {
-            let (reply_tx, mut reply_rx) = oneshot::channel();
-            mgr.handle_update(RibUpdate::WithdrawEvpn {
-                key,
-                origin,
-                reply: reply_tx,
-            });
-            reply_rx.try_recv().expect("withdraw reply")
-        };
-    let stored_next_hop = |mgr: &RibManager| {
-        mgr.ribs
-            .get(&LOCAL_PEER)
-            .and_then(|r| r.get_evpn(&key))
-            .map(|r| r.next_hop)
-    };
+    }
 
-    // Cover all four (advertise first/second, withdraw first/second) orders
-    // between Native and NativeSvi, with API interference at every step.
+    fn withdraw(
+        &mut self,
+        origin: crate::update::LocalEvpnOrigin,
+    ) -> Result<(), crate::update::RibCommandError> {
+        let (reply, mut reply_rx) = oneshot::channel();
+        self.manager.handle_update(RibUpdate::WithdrawEvpn {
+            key: shared_key_route(1).key(),
+            origin,
+            reply,
+        });
+        reply_rx.try_recv().expect("withdraw reply")
+    }
+
+    /// The RIB holds a daemon route with this next hop, the API is
+    /// refused, and the peer got `sent`: one announcement, or nothing.
+    fn assert_daemon_route(&mut self, octet: u8, sent: bool, context: &str) {
+        let key = shared_key_route(1).key();
+        let held = self
+            .manager
+            .ribs
+            .get(&LOCAL_PEER)
+            .and_then(|rib| rib.get_evpn(&key))
+            .map(|route| route.next_hop);
+        assert_eq!(held, Some(shared_key_next_hop(octet)), "{context}");
+        for result in [
+            self.inject(99, crate::update::LocalEvpnOrigin::Api),
+            self.withdraw(crate::update::LocalEvpnOrigin::Api),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::update::RibCommandError::PreconditionFailed(_))
+                ),
+                "{context}: {result:?}"
+            );
+        }
+        if sent {
+            let update = self.out_rx.try_recv().expect(context);
+            assert_eq!(update.evpn_announce.len(), 1, "{context}");
+            assert_eq!(
+                update.evpn_announce[0].next_hop,
+                shared_key_next_hop(octet),
+                "{context}"
+            );
+            assert!(update.evpn_withdraw.is_empty(), "{context}");
+        }
+        assert!(self.out_rx.try_recv().is_err(), "extra update: {context}");
+    }
+
+    /// No route and no leftover ownership state; the peer got a withdraw.
+    fn assert_gone(&mut self, context: &str) {
+        let key = shared_key_route(1).key();
+        assert!(
+            self.manager
+                .ribs
+                .get(&LOCAL_PEER)
+                .is_none_or(|rib| rib.get_evpn(&key).is_none()),
+            "{context}"
+        );
+        assert!(self.manager.local_evpn_owners.is_empty(), "{context}");
+        let update = self.out_rx.try_recv().expect(context);
+        assert_eq!(update.evpn_withdraw, vec![key], "{context}");
+        assert!(update.evpn_announce.is_empty(), "{context}");
+        assert!(self.out_rx.try_recv().is_err(), "extra update: {context}");
+    }
+}
+
+/// One key claimed by both daemon roles, in every order, with the API tried
+/// at every step. The route exists as long as either role claims it, peers
+/// never see a withdraw before that, and nobody's `Ok` withdraw is reported
+/// as `NotFound`.
+#[test]
+fn evpn_local_ownership_svi_and_originator_all_orders_and_api() {
+    use crate::update::{LocalEvpnOrigin, RibCommandError};
+
     for (first, second) in [
         (LocalEvpnOrigin::Native, LocalEvpnOrigin::NativeSvi),
         (LocalEvpnOrigin::NativeSvi, LocalEvpnOrigin::Native),
     ] {
-        for withdraw_first_owner in [true, false] {
-            let (_tx, rx) = mpsc::channel(16);
-            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        // The displaced role withdraws first: only its claim goes.
+        let mut shared = SharedEvpnKey::start(first, second);
+        assert_eq!(shared.withdraw(first), Ok(()));
+        shared.assert_daemon_route(20, false, "displaced role withdrew");
+        assert!(matches!(
+            shared.withdraw(first),
+            Err(RibCommandError::NotFound(_))
+        ));
+        shared.assert_daemon_route(20, false, "displaced role withdrew twice");
+        assert_eq!(shared.withdraw(second), Ok(()));
+        shared.assert_gone("owner withdrew last");
 
-            // Pre-existing API route is replaced by first daemon writer.
-            assert_eq!(
-                send_inject(&mut manager, make_route(1), LocalEvpnOrigin::Api),
-                Ok(())
-            );
+        // The owner withdraws first: the displaced route comes back.
+        let mut shared = SharedEvpnKey::start(first, second);
+        assert_eq!(shared.withdraw(second), Ok(()));
+        shared.assert_daemon_route(10, true, "owner withdrew");
+        assert!(matches!(
+            shared.withdraw(second),
+            Err(RibCommandError::NotFound(_))
+        ));
+        shared.assert_daemon_route(10, false, "former owner withdrew twice");
+        assert_eq!(shared.withdraw(first), Ok(()));
+        shared.assert_gone("restored role withdrew last");
+
+        // Either role can update its route. Each write takes ownership and
+        // leaves the other role's latest route as the saved one.
+        let mut shared = SharedEvpnKey::start(first, second);
+        assert_eq!(shared.inject(21, second), Ok(()));
+        shared.assert_daemon_route(21, true, "owner updated");
+        assert_eq!(shared.inject(11, first), Ok(()));
+        shared.assert_daemon_route(11, true, "displaced role advertised again");
+        assert_eq!(shared.manager.local_evpn_owners.len(), 1);
+        assert_eq!(shared.withdraw(first), Ok(()));
+        shared.assert_daemon_route(21, true, "new owner withdrew");
+        assert_eq!(shared.withdraw(second), Ok(()));
+        shared.assert_gone("both withdrew");
+
+        // With no daemon claim left, the API can use the key again.
+        assert_eq!(shared.inject(40, LocalEvpnOrigin::Api), Ok(()));
+        for daemon in [first, second] {
             assert!(matches!(
-                send_withdraw(&mut manager, key, first),
+                shared.withdraw(daemon),
                 Err(RibCommandError::NotFound(_))
             ));
-            assert_eq!(
-                stored_next_hop(&manager),
-                Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
-            );
-
-            // Advertise first -> owns key; API blocked on add and delete.
-            assert_eq!(send_inject(&mut manager, make_route(10), first), Ok(()));
-            assert_eq!(manager.local_evpn_origins.get(&key), Some(&first));
-            assert!(matches!(
-                send_inject(&mut manager, make_route(99), LocalEvpnOrigin::Api),
-                Err(RibCommandError::PreconditionFailed(_))
-            ));
-            assert!(matches!(
-                send_withdraw(&mut manager, key, LocalEvpnOrigin::Api),
-                Err(RibCommandError::PreconditionFailed(_))
-            ));
-
-            // Advertise second -> last writer owns key; API still blocked.
-            assert_eq!(send_inject(&mut manager, make_route(20), second), Ok(()));
-            assert_eq!(manager.local_evpn_origins.get(&key), Some(&second));
-            assert!(matches!(
-                send_inject(&mut manager, make_route(99), LocalEvpnOrigin::Api),
-                Err(RibCommandError::PreconditionFailed(_))
-            ));
-            assert!(matches!(
-                send_withdraw(&mut manager, key, LocalEvpnOrigin::Api),
-                Err(RibCommandError::PreconditionFailed(_))
-            ));
-
-            if withdraw_first_owner {
-                // Stale earlier owner withdraws -> NotFound, second's route survives.
-                assert!(matches!(
-                    send_withdraw(&mut manager, key, first),
-                    Err(RibCommandError::NotFound(_))
-                ));
-                assert_eq!(
-                    stored_next_hop(&manager),
-                    Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)))
-                );
-                assert_eq!(manager.local_evpn_origins.get(&key), Some(&second));
-                // API still blocked while second owns the route.
-                assert!(matches!(
-                    send_withdraw(&mut manager, key, LocalEvpnOrigin::Api),
-                    Err(RibCommandError::PreconditionFailed(_))
-                ));
-                // Second (owner) withdraws -> removed cleanly.
-                assert_eq!(send_withdraw(&mut manager, key, second), Ok(()));
-                assert_eq!(stored_next_hop(&manager), None);
-                assert_eq!(manager.local_evpn_origins.get(&key), None);
-            } else {
-                // Current owner (second) withdraws -> removes route.
-                assert_eq!(send_withdraw(&mut manager, key, second), Ok(()));
-                assert_eq!(stored_next_hop(&manager), None);
-                assert_eq!(manager.local_evpn_origins.get(&key), None);
-                // Earlier owner's subsequent withdraw -> NotFound, stays absent.
-                assert!(matches!(
-                    send_withdraw(&mut manager, key, first),
-                    Err(RibCommandError::NotFound(_))
-                ));
-            }
-
-            // Once withdrawn, API can inject again and neither daemon withdraw touches it.
-            assert_eq!(
-                send_inject(&mut manager, make_route(40), LocalEvpnOrigin::Api),
-                Ok(())
-            );
-            assert!(matches!(
-                send_withdraw(&mut manager, key, first),
-                Err(RibCommandError::NotFound(_))
-            ));
-            assert!(matches!(
-                send_withdraw(&mut manager, key, second),
-                Err(RibCommandError::NotFound(_))
-            ));
-            assert_eq!(
-                stored_next_hop(&manager),
-                Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 40)))
-            );
         }
+        assert_eq!(shared.withdraw(LocalEvpnOrigin::Api), Ok(()));
     }
 }

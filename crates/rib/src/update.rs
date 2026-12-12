@@ -4619,7 +4619,9 @@ pub enum RibUpdate {
         /// Whether the withdrawal comes from the injection API or a native
         /// daemon originator.
         origin: LocalEvpnOrigin,
-        /// Completion reply.
+        /// `Ok` once this origin no longer claims the key, even if the other
+        /// daemon role's route stays or takes its place. `NotFound` if this
+        /// origin had no claim.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
     },
     /// Query `FlowSpec` routes from the Loc-RIB.

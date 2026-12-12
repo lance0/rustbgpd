@@ -326,8 +326,8 @@ enum OriginatorCommand {
 /// Per-MAC set of outstanding `(LocalEvpnOrigin, EvpnRouteKey)` entries —
 /// one MAC may advertise multiple Type 2 NLRIs simultaneously (MAC-only +
 /// MAC+IP, dual-stack MAC+IP, or a brief handoff overlap between `Native`
-/// and `NativeSvi`). Keying by origin ensures a `NotFound` withdraw from a
-/// displaced task does not clear the surviving owner's count.
+/// and `NativeSvi`). Keying by origin ensures one task's withdraw does not
+/// clear the count while the other still advertises the MAC.
 type MacRouteSet = BTreeMap<MacAddress, HashSet<(rustbgpd_rib::LocalEvpnOrigin, EvpnRouteKey)>>;
 
 /// Live read-side counts of locally-originated Type 2 MAC routes
@@ -336,7 +336,7 @@ type MacRouteSet = BTreeMap<MacAddress, HashSet<(rustbgpd_rib::LocalEvpnOrigin, 
 /// Tracks **per-`(LocalEvpnOrigin, EvpnRouteKey)`** rather than per-MAC so
 /// a MAC with multiple live MAC+IP routes (or an overlapping handoff
 /// between the local-MAC and SVI actors) doesn't get prematurely removed
-/// from the count when one key or displaced origin withdraws. `count()`
+/// from the count when one key or origin withdraws. `count()`
 /// returns the number of MACs with at least one live entry.
 #[derive(Debug, Clone, Default)]
 pub struct OriginatedLocalMacCounts {

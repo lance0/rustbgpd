@@ -5,7 +5,9 @@ use super::{
 };
 use crate::PeerId;
 use crate::attr_set::AttrSet;
+use crate::manager::LocalEvpnOwner;
 use crate::manager::helpers::evpn_routes_equal_for_target;
+use crate::update::LocalEvpnOrigin;
 
 impl RibManager {
     /// Unpaced, for tests that apply one chunk directly.
@@ -132,27 +134,34 @@ impl RibManager {
         }
     }
 
+    /// Owner of an existing local EVPN route; no entry means `Native`.
+    fn local_evpn_owner(&self, key: &rustbgpd_wire::EvpnRouteKey) -> LocalEvpnOrigin {
+        self.local_evpn_owners
+            .get(key)
+            .map_or(LocalEvpnOrigin::Native, |entry| entry.origin)
+    }
+
+    /// Record the owner, keeping an entry only when it says more than
+    /// "`Native`, nothing displaced".
+    fn set_local_evpn_owner(&mut self, key: rustbgpd_wire::EvpnRouteKey, entry: LocalEvpnOwner) {
+        if entry.origin == LocalEvpnOrigin::Native && entry.displaced.is_none() {
+            self.local_evpn_owners.remove(&key);
+        } else {
+            self.local_evpn_owners.insert(key, entry);
+        }
+    }
+
     pub(in crate::manager) fn handle_inject_evpn(
         &mut self,
         route: crate::route::EvpnRibRoute,
-        origin: crate::update::LocalEvpnOrigin,
+        origin: LocalEvpnOrigin,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     ) {
         let key = route.key();
-        let existing_origin = self
-            .ribs
-            .get(&LOCAL_PEER)
-            .and_then(|rib| rib.get_evpn(&key))
-            .map(|_| {
-                self.local_evpn_origins
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(crate::update::LocalEvpnOrigin::Native)
-            });
+        let existing = self.ribs.get(&LOCAL_PEER).and_then(|r| r.get_evpn(&key));
+        let owner = existing.map(|_| self.local_evpn_owner(&key));
 
-        if origin == crate::update::LocalEvpnOrigin::Api
-            && existing_origin.is_some_and(crate::update::LocalEvpnOrigin::is_native)
-        {
+        if origin == LocalEvpnOrigin::Api && owner.is_some_and(LocalEvpnOrigin::is_native) {
             let formatted = crate::event::format_evpn_route_key(&key);
             let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
                 "EVPN route {formatted} is originated by the daemon and cannot be overwritten via the API"
@@ -160,14 +169,27 @@ impl RibManager {
             return;
         }
 
-        if origin.is_native() && existing_origin == Some(crate::update::LocalEvpnOrigin::Api) {
-            let formatted = crate::event::format_evpn_route_key(&key);
-            tracing::warn!(
-                route = %formatted,
-                "daemon EVPN origination replaced API-injected route at the same key"
-            );
+        // An owner that advertises again keeps the other role's saved route.
+        let mut displaced = self
+            .local_evpn_owners
+            .remove(&key)
+            .and_then(|entry| entry.displaced);
+        if let (Some(old), Some(owner)) = (existing, owner)
+            && owner != origin
+        {
+            if owner == LocalEvpnOrigin::Api {
+                let formatted = crate::event::format_evpn_route_key(&key);
+                tracing::warn!(
+                    route = %formatted,
+                    "daemon EVPN origination replaced API-injected route at the same key"
+                );
+            } else {
+                // The other daemon role still claims this key. Keep its
+                // route so the new owner's withdraw can restore it.
+                displaced = Some(Box::new((owner, old.clone())));
+            }
         }
-        self.local_evpn_origins.insert(key, origin);
+        self.set_local_evpn_owner(key, LocalEvpnOwner { origin, displaced });
 
         let mut route = route;
         self.attr_intern.intern(&mut route.attributes);
@@ -188,7 +210,7 @@ impl RibManager {
     pub(in crate::manager) fn handle_withdraw_evpn(
         &mut self,
         key: rustbgpd_wire::EvpnRouteKey,
-        origin: crate::update::LocalEvpnOrigin,
+        origin: LocalEvpnOrigin,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     ) {
         let existing = self
@@ -197,7 +219,6 @@ impl RibManager {
             .is_some_and(|rib| rib.get_evpn(&key).is_some());
 
         if !existing {
-            self.local_evpn_origins.remove(&key);
             let formatted = crate::event::format_evpn_route_key(&key);
             let _ = reply.send(Err(RibCommandError::not_found(format!(
                 "EVPN route {formatted} not found"
@@ -205,13 +226,9 @@ impl RibManager {
             return;
         }
 
-        let current_owner = self
-            .local_evpn_origins
-            .get(&key)
-            .copied()
-            .unwrap_or(crate::update::LocalEvpnOrigin::Native);
+        let owner = self.local_evpn_owner(&key);
 
-        if origin == crate::update::LocalEvpnOrigin::Api && current_owner.is_native() {
+        if origin == LocalEvpnOrigin::Api && owner.is_native() {
             let formatted = crate::event::format_evpn_route_key(&key);
             let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
                 "EVPN route {formatted} is originated by the daemon and cannot be deleted via the API"
@@ -219,23 +236,47 @@ impl RibManager {
             return;
         }
 
-        if origin != current_owner {
-            let formatted = crate::event::format_evpn_route_key(&key);
-            let _ = reply.send(Err(RibCommandError::not_found(format!(
-                "EVPN route {formatted} not found for origin {origin:?}"
-            ))));
+        // Only a daemon role can be displaced, and only by the other one, so
+        // a saved route at this key is always the non-owner's.
+        let displaced = self
+            .local_evpn_owners
+            .remove(&key)
+            .and_then(|entry| entry.displaced);
+
+        if origin != owner {
+            self.set_local_evpn_owner(key, LocalEvpnOwner::sole(owner));
+            let _ = reply.send(if displaced.is_some() {
+                debug!(?key, ?origin, "dropped displaced local EVPN route");
+                self.defer_attr_gc(1);
+                Ok(())
+            } else {
+                let formatted = crate::event::format_evpn_route_key(&key);
+                Err(RibCommandError::not_found(format!(
+                    "EVPN route {formatted} not found for origin {origin:?}"
+                )))
+            });
             return;
         }
-
-        self.local_evpn_origins.remove(&key);
 
         let rib = self
             .ribs
             .entry(LOCAL_PEER)
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
-        let removed = rib.withdraw_evpn(&key);
-        debug_assert!(removed, "existing local EVPN key must withdraw");
-        debug!(?key, ?origin, "withdrawn local EVPN route");
+        if let Some((restored, route)) = displaced.map(|saved| *saved) {
+            // Replace in place: peers get one announcement and no withdraw.
+            rib.insert_evpn(route);
+            self.set_local_evpn_owner(key, LocalEvpnOwner::sole(restored));
+            debug!(
+                ?key,
+                ?origin,
+                ?restored,
+                "restored displaced local EVPN route"
+            );
+        } else {
+            let removed = rib.withdraw_evpn(&key);
+            debug_assert!(removed, "existing local EVPN key must withdraw");
+            debug!(?key, ?origin, "withdrawn local EVPN route");
+        }
         let mut evpn_affected = HashSet::new();
         evpn_affected.insert(key);
         self.recompute_and_distribute_evpn(&evpn_affected);
