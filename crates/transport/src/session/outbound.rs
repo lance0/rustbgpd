@@ -1428,6 +1428,8 @@ impl PeerSession {
                         self.pending_outbound = pending.into_retiring();
                         return;
                     }
+                    #[cfg(test)]
+                    probe_slice(SliceProbePoint::ClockStop);
                     let cost = started.elapsed();
                     // Tests pin the cost so slice sizes never follow host speed.
                     #[cfg(test)]
@@ -1497,6 +1499,37 @@ impl PeerSession {
         }
         self.sample_outbound_queue_depth();
     }
+}
+
+/// Where a slice's encode runs the probe a test installed on its thread, so
+/// the test can count the rows alive at that point.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliceProbePoint {
+    /// A row's attributes are about to be prepared for export.
+    Prepare,
+    /// A bulk frame is about to enter the writer queue.
+    Frame,
+    /// The clock of a fresh slice is about to stop.
+    ClockStop,
+}
+
+#[cfg(test)]
+pub(super) type SliceProbe = Box<dyn Fn(SliceProbePoint)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SLICE_PROBE: std::cell::RefCell<Option<SliceProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn probe_slice(point: SliceProbePoint) {
+    SLICE_PROBE.with_borrow(|probe| {
+        if let Some(probe) = probe {
+            probe(point);
+        }
+    });
 }
 
 impl PeerSession {
@@ -4485,42 +4518,6 @@ mod tests {
             sliced.push(path_ids);
         }
         assert_eq!(sliced, [vec![1, 2], vec![3, 4, 5]]);
-    }
-
-    /// Slicing an announce envelope must borrow rows from `pending.update`
-    /// in place instead of cloning each row into a temporary slice vector.
-    #[test]
-    fn announce_slice_copies_zero_rows() {
-        let shared_attrs = super::super::tests::make_route(100).attributes;
-        let routes: Vec<Route> = (0..10u32)
-            .map(|path_id| {
-                let mut route = super::super::tests::make_route(100);
-                route.path_id = path_id;
-                route.attributes = Arc::clone(&shared_attrs);
-                route
-            })
-            .collect();
-        let mut pending = PendingOutbound::new(
-            OutboundRouteUpdate {
-                announce: Arc::new(routes),
-                ..OutboundRouteUpdate::default()
-            },
-            None,
-            Vec::new(),
-        );
-        let base_refs = Arc::strong_count(&shared_attrs);
-        let mut copied_rows = 0usize;
-        let mut slices = 0usize;
-        while let Some(slice) = pending.next_slice(4) {
-            copied_rows += Arc::strong_count(&shared_attrs) - base_refs;
-            slices += 1;
-            drop(slice);
-        }
-        assert_eq!(slices, 3);
-        assert_eq!(
-            copied_rows, 0,
-            "outbound slicing must read pending.update in place without copying rows"
-        );
     }
 
     fn make_test_session() -> PeerSession {
