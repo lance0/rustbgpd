@@ -76,6 +76,8 @@ struct State {
     /// Models an unreadable kernel link inventory; consumed once per
     /// probe call.
     probe_dump_failures: u32,
+    l3_nexthop_dump_failure: bool,
+    route_observation_failure: bool,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
@@ -122,7 +124,7 @@ struct State {
     /// them as not-ready for planning.
     ip_vrf_statuses: HashMap<IpVrfId, IpVrfStatus>,
     /// When set, `probe_ip_vrfs` models a failed kernel link
-    /// inventory by returning `None`.
+    /// inventory by returning an error.
     ip_vrf_probe_unknown: bool,
     /// `vrf_id → l3vxlan_ifindex` "the device exists" map consulted
     /// by `dump_l3_adoption_candidates` — the fake's stand-in for the
@@ -263,6 +265,8 @@ impl InMemoryDataplane {
                 kernel: KernelSnapshot::new(),
                 snapshot_dump_failures: 0,
                 probe_dump_failures: 0,
+                l3_nexthop_dump_failure: false,
+                route_observation_failure: false,
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
@@ -407,31 +411,40 @@ impl Dataplane for InMemoryDataplane {
     fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = Option<HashMap<IpVrfId, IpVrfStatus>>> + Send {
-        // Return test-staged verdicts for configured VRFs only — a
-        // status recorded for a VRF the intent no longer carries must
-        // not leak into the probe result, matching the real impl's
-        // per-configured-VRF probe loop. An injected inventory
-        // failure returns `None`, modeling a failed or incomplete
-        // kernel link dump.
+    ) -> impl Future<Output = Result<HashMap<IpVrfId, IpVrfStatus>, DataplaneError>> + Send {
+        // Only return verdicts for VRFs still present in intent.
         let state = self.state.lock().expect("poisoned");
-        let out: Option<HashMap<IpVrfId, IpVrfStatus>> = if state.ip_vrf_probe_unknown {
-            None
+        let out = if state.ip_vrf_probe_unknown {
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected IP-VRF link inventory failure",
+            )))
         } else {
-            Some(
-                ip_vrfs
-                    .iter()
-                    .filter_map(|vrf| {
-                        state
-                            .ip_vrf_statuses
-                            .get(&vrf.id)
-                            .map(|status| (vrf.id, status.clone()))
-                    })
-                    .collect(),
-            )
+            Ok(ip_vrfs
+                .iter()
+                .filter_map(|vrf| {
+                    state
+                        .ip_vrf_statuses
+                        .get(&vrf.id)
+                        .map(|status| (vrf.id, status.clone()))
+                })
+                .collect())
         };
         drop(state);
         async move { out }
+    }
+
+    fn dump_ip_vrf_routes(
+        &mut self,
+        _ip_vrfs: &IpVrfTable,
+    ) -> impl Future<Output = Result<rustbgpd_evpn::IpVrfRouteDump, DataplaneError>> + Send {
+        let mut state = self.state.lock().expect("poisoned");
+        std::future::ready(if std::mem::take(&mut state.route_observation_failure) {
+            Err(DataplaneError::Io(std::io::Error::other(
+                "injected route observation failure",
+            )))
+        } else {
+            Ok(rustbgpd_evpn::IpVrfRouteDump::default())
+        })
     }
 
     fn dump_l3_adoption_candidates(
@@ -1765,6 +1778,11 @@ impl NexthopOps for InMemoryDataplane {
 
     async fn dump_owned_l3_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
+        if std::mem::take(&mut state.l3_nexthop_dump_failure) {
+            return Err(DataplaneError::Io(std::io::Error::other(
+                "injected L3 nexthop dump failure",
+            )));
+        }
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -1939,6 +1957,19 @@ impl InMemoryHandle {
         let (release, resume) = oneshot::channel();
         self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
         (started, release)
+    }
+
+    /// Fail the L3 adoption read after the L2 nexthop dump succeeded.
+    pub fn inject_l3_nexthop_dump_failure(&self) {
+        self.state.lock().expect("poisoned").l3_nexthop_dump_failure = true;
+    }
+
+    /// Fail one route observation without changing the VRF readiness probe.
+    pub fn inject_route_observation_failure(&self) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .route_observation_failure = true;
     }
 
     /// Fail the next complete snapshot dump, before a plan is available.
@@ -2197,7 +2228,7 @@ impl InMemoryHandle {
     }
 
     /// Model a failed IP-VRF link inventory: `probe_ip_vrfs` returns
-    /// `None` instead of the staged verdicts.
+    /// an error instead of the staged verdicts.
     pub fn set_ip_vrf_probe_unknown(&self, unknown: bool) {
         self.state.lock().expect("poisoned").ip_vrf_probe_unknown = unknown;
     }
