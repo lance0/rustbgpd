@@ -3971,10 +3971,11 @@ impl PeerManager {
             .await
     }
 
-    /// Wait until the RIB has sent `peer`, the last neighbor this edit gave a
-    /// first IPv6 next hop, its whole IPv6 table. The next neighbor then asks
-    /// for its own, so other sessions' routes wait behind one such table at a
-    /// time, as behind the outbound refresher. The query only marks the place
+    /// Wait until the RIB has handled the IPv6 unlock of `peer`, the last
+    /// neighbor this edit gave a first IPv6 next hop. Only then does the next
+    /// neighbor queue its own, so other sessions' messages get in between, as
+    /// with the outbound refresher. The RIB may send part of a large table
+    /// after its unlock; that part is not awaited. The query only marks the place
     /// in the RIB's queue; its answer is not used. This is pacing alone: a
     /// closed RIB, a neighbor without a session and the limit all mean "go
     /// on". The whole edit shares one [`super::RIB_BATCH_REPLY_TIMEOUT`] from
