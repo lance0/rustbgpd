@@ -609,7 +609,11 @@ impl RibManager {
     /// disqualify Add-Path (ADR-0099), so its advertised identities are one
     /// path per prefix. An ungrouped peer reads its private Adj-RIB-Out,
     /// which does refcount path identities — there a prefix frees its slot
-    /// only when its LAST advertised path leaves.
+    /// only when its LAST advertised path leaves. The exception is an
+    /// ungrouped peer that still holds a set: its private table does not
+    /// cover everything it was sent until a resync commits, so the set
+    /// decides admission and usage, and its proof, when it has one, decides
+    /// which withdrawals free a slot.
     #[expect(
         clippy::too_many_lines,
         reason = "family admission sizes its withdrawal and verdict inventories before checkpointed fill and cleanup"
@@ -951,8 +955,8 @@ impl RibManager {
     /// gauges, so a limited grouped member can never report the shared group
     /// table where its own admitted projection is the truth. A limit
     /// transaction checks [`Self::outbound_limit_install_usage`] instead,
-    /// which differs only for a still-unlimited grouped member that holds an
-    /// admission proof.
+    /// which differs only for a still-unlimited peer that holds an admission
+    /// proof and is grouped or still dirty.
     pub(in crate::manager) fn outbound_family_usage(
         &self,
         peer: PeerId,
@@ -1665,10 +1669,12 @@ impl RibManager {
                 .is_some_and(|writer| session.matches_writer(writer))
     }
 
-    /// The admission proof a first limit on `afi` seeds a grouped member
-    /// from, or `None` when install seeds from the group's desired view.
+    /// The admission proof a first limit on `afi` seeds a set from, for a
+    /// grouped member or for a peer that is still dirty on its private table.
+    /// `None` when there is no proof to read; install then seeds a grouped
+    /// member from the group's desired view.
     ///
-    /// While a proof exists, distribution withdraws from the member only the
+    /// While a proof exists, distribution withdraws from the peer only the
     /// keys the proof holds, so the proof is what the member was sent. A
     /// member dirty behind a full writer can trail the group's desired view
     /// either way: a desired prefix it never received would stay charged
@@ -1726,9 +1732,9 @@ impl RibManager {
     }
 
     /// Distinct prefixes a limit on `afi` would charge this peer once
-    /// installed: the set [`Self::install_outbound_limit`] seeds for a
-    /// still-unlimited grouped member, else its current usage. Prepare and
-    /// the apply-time recheck both read this, so a reload that would leave a
+    /// installed: for a still-unlimited peer, the prefixes its proof names
+    /// ([`Self::outbound_limit_seed_proof`]), else its current usage. Prepare
+    /// and the apply-time recheck both read this, so a reload that measures a
     /// preflighted member over its new limit is refused before any mutation.
     fn outbound_limit_install_usage(&self, peer: PeerId, afi: Afi, grouped: bool) -> usize {
         let usage = self.outbound_family_usage(peer, afi, grouped);
