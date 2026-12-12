@@ -391,9 +391,10 @@ struct PreparedOutboundLimits {
     epoch: u64,
     config: OutboundPrefixLimitConfig,
     /// The sessions whose complete tables the candidate was preflighted
-    /// against, sorted. They decide only who the activation recheck may
-    /// reject: limits resolve for the sessions live at activation.
-    sessions: Vec<(PeerId, u64)>,
+    /// against, sorted by peer. They decide only who the activation recheck
+    /// may reject: limits resolve for the sessions live at activation. Each
+    /// names its writer too, since a reconnect can reuse its session ID.
+    sessions: Vec<crate::update::ExportRegistration>,
 }
 
 /// `usage` is [`usize::MAX`] when an incomplete recovery left it unknown.
@@ -1443,11 +1444,16 @@ impl RibManager {
             {
                 continue;
             }
-            let session_id = self.outbound_session_ids.get(&peer).copied().unwrap_or(0);
-            sessions.push((peer, session_id));
+            if let Some(&session_id) = self.outbound_session_ids.get(&peer)
+                && let Some(writer) = self.outbound_peers.get(&peer)
+            {
+                sessions.push(crate::update::ExportRegistration::new(
+                    peer, session_id, writer,
+                ));
+            }
         }
         if violations.is_empty() {
-            sessions.sort_unstable();
+            sessions.sort_unstable_by_key(|session| session.peer);
             self.outbound_limit_control.prepared = Some(PreparedOutboundLimits {
                 txn,
                 epoch: self.outbound_limit_control.epoch,
@@ -1580,8 +1586,7 @@ impl RibManager {
         for &(peer, candidate) in &targets {
             self.replacement_checkpoint_at("outbound_limit_install_targets", false);
             let grouped = self.grouped_member_of(peer).is_some();
-            let session_id = self.outbound_session_ids.get(&peer).copied().unwrap_or(0);
-            let preflighted = prepared.sessions.binary_search(&(peer, session_id)).is_ok();
+            let preflighted = self.preflighted_session(&prepared.sessions, peer);
             let mut counts = [0; 2];
             for afi in LIMITED_FAMILIES {
                 let Some(limit) = self.tightened_outbound_limit(peer, afi, candidate) else {
@@ -1618,6 +1623,26 @@ impl RibManager {
         self.metrics
             .observe_rib_outbound_prefix_limit_apply(started.elapsed());
         let _ = reply.send(Ok(()));
+    }
+
+    /// Whether `peer`'s live session is the one `sessions`, sorted by peer,
+    /// recorded: the same session ID on the same writer.
+    fn preflighted_session(
+        &self,
+        sessions: &[crate::update::ExportRegistration],
+        peer: PeerId,
+    ) -> bool {
+        let Ok(index) = sessions.binary_search_by_key(&peer, |session| session.peer) else {
+            return false;
+        };
+        let session = &sessions[index];
+        self.outbound_session_ids
+            .get(&peer)
+            .is_some_and(|&id| session.names(peer, id))
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|writer| session.matches_writer(writer))
     }
 
     /// The admission proof a first limit on `afi` seeds a grouped member

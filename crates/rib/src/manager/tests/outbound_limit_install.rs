@@ -557,11 +557,19 @@ fn outbound_limit_apply_covers_a_peer_that_registers_after_prepare() {
     }
 }
 
-/// A session replaced after Prepare takes the candidate too, on a lowering
-/// and on a raise that reopens what the old limit withheld from it.
+/// A session replaced after Prepare, under a new session ID or its old one,
+/// takes the candidate too, on a lowering and on a raise that reopens what
+/// the old limit withheld from it.
 #[test]
 fn outbound_limit_apply_covers_a_session_replaced_after_prepare() {
-    for (old, new) in [(None, 64), (Some(2), 64), (Some(64), 8)] {
+    for (old, new, session_id) in [
+        (None, 64, 3),
+        (Some(2), 64, 3),
+        (Some(64), 8, 3),
+        (None, 64, 1),
+        (Some(2), 64, 1),
+        (Some(64), 8, 1),
+    ] {
         let (mut manager, expected) = window_fixture();
         let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
         let b = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
@@ -576,7 +584,16 @@ fn outbound_limit_apply_covers_a_session_replaced_after_prepare() {
         )
         .unwrap();
         drop(a_output);
-        let mut output = session_up(&mut manager, a, 3, 1);
+        let supersedes = if session_id == 1 {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: a,
+                session_id,
+            });
+            0
+        } else {
+            1
+        };
+        let mut output = session_up(&mut manager, a, session_id, supersedes);
         assert_eq!(ipv4_limit(&manager, a), old.and_then(NonZeroU32::new));
         apply(&mut manager, 2, true).unwrap();
         let mut wire = BTreeSet::new();
@@ -587,7 +604,10 @@ fn outbound_limit_apply_covers_a_session_replaced_after_prepare() {
             assert_inventory(&manager, peer, Afi::Ipv4, &expected);
         }
         replay_wire(&mut output, &mut wire);
-        assert_eq!(wire, expected, "limit {old:?} to {new}");
+        assert_eq!(
+            wire, expected,
+            "limit {old:?} to {new}, session {session_id}"
+        );
     }
 }
 
@@ -887,6 +907,69 @@ fn outbound_limit_apply_rejects_a_prepared_session_that_grew_past_the_limit() {
             ipv4_limit(&manager, peer),
             None,
             "a rejected edit keeps the running configuration: {peer}"
+        );
+    }
+}
+
+/// A reconnect in the same transport task keeps its session ID and replaces
+/// only the writer. It never had the preflight either, so it takes the limit
+/// above its new table, where the session Prepare measured rejects the edit.
+#[test]
+fn outbound_limit_apply_treats_a_same_id_reconnect_as_a_late_session() {
+    for (add_path_send_max, reconnects) in [(0, true), (2, true), (0, false), (2, false)] {
+        let case = format!("add_path={add_path_send_max} reconnects={reconnects}");
+        let (mut manager, mut expected) = window_fixture();
+        let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let mut output = session_up_with_paths(&mut manager, peer, 1, 0, add_path_send_max);
+        let mut wire = BTreeSet::new();
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected, "{case}");
+        prepare(&mut manager, 1, limit_config(&[(peer, Some(4), None)], &[])).unwrap();
+        if reconnects {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer,
+                session_id: 1,
+            });
+            while output.try_recv().is_ok() {}
+            assert!(
+                matches!(
+                    output.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ),
+                "{case}: the prepared transaction must not hold the old writer open"
+            );
+        }
+        let grown = install_route(Afi::Ipv4, 4, source);
+        expected.insert(grown.prefix);
+        announce(&mut manager, source, vec![grown]);
+        if reconnects {
+            output = session_up_with_paths(&mut manager, peer, 1, 0, add_path_send_max);
+            wire.clear();
+        }
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected, "{case}");
+
+        let applied = apply(&mut manager, 1, true);
+        if !reconnects {
+            let error = applied.unwrap_err();
+            assert!(error.contains("192.0.2.241"), "{case}: {error}");
+            assert_eq!(ipv4_limit(&manager, peer), None, "{case}");
+            continue;
+        }
+        applied.unwrap_or_else(|error| panic!("{case}: {error}"));
+        announce(
+            &mut manager,
+            source,
+            vec![install_route(Afi::Ipv4, 5, source)],
+        );
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected, "{case}: a net-new prefix is withheld");
+        let row = manager.outbound_prefix_limit_rows(peer).swap_remove(0);
+        assert_eq!(
+            (row.usage, row.limit, row.headroom, row.blocking),
+            (5, Some(4), Some(0), true),
+            "{case}"
         );
     }
 }

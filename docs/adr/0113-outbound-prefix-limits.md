@@ -438,9 +438,10 @@ and generation checks:
   activation then moves it to the candidate.
 - A peer that is down at activation is not visited. It takes the committed
   limits when it reconnects.
-- A session that was live at preparation, with the same session identity, keeps
+- A session that was live at preparation and has not reconnected since keeps
   the lowering precondition. If it has grown past its candidate, the whole
-  activation is rejected as before.
+  activation is rejected as before. A reconnect is a new session even when it
+  keeps its session ID, so preparation also records each session's writer.
 - A session that registered after preparation never had that preflight. If it
   already holds more than its candidate, it takes the limit anyway, and the
   activation succeeds. What it was sent stays advertised, net-new prefixes are
