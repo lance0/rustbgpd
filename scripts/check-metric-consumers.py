@@ -286,6 +286,7 @@ CLOSED_LABEL_SOURCES = (
 
 METRIC_CONSTRUCTOR = re.compile(
     r"\b(?:Int)?(?:Counter|Gauge)(?:Vec)?::(?:new|with_opts)\s*\("
+    r"|\bPeer(?:Counter|Gauge)Vec::new\s*\("
     r"|\bHistogram(?:Vec)?::(?:new|with_opts)\s*\("
 )
 RAW_EMITTER_HINT = re.compile(
@@ -296,7 +297,7 @@ RAW_EMITTER_HINT = re.compile(
 )
 STATIC_DEFINITION = re.compile(
     r"let\s+(\w+)\s*=\s*"
-    r"((?:Int)?(?:Counter|Gauge)(?:Vec)?|HistogramVec)::new\(\s*"
+    r"((?:Int)?(?:Counter|Gauge)(?:Vec)?|Peer(?:Counter|Gauge)Vec|HistogramVec)::new\(\s*"
     r"(?:(?:Opts|HistogramOpts)::new\(\s*)?__RUST_STRING_(\d+)__",
     re.DOTALL,
 )

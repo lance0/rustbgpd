@@ -149,6 +149,16 @@ mod tests {
                 visibility,
             )
 
+    def test_peer_vec_constructors_are_static_definitions(self):
+        source = (
+            'let a = PeerCounterVec::new(Opts::new("bgp_a", "help"), &["peer"]).unwrap();\n'
+            'let b = PeerGaugeVec::new(Opts::new("bgp_b", "help"), &["peer"]).unwrap();\n'
+        )
+        self.assertEqual(
+            CHECK.static_metric_definitions(source),
+            {"a": ("bgp_a", "ordinary"), "b": ("bgp_b", "ordinary")},
+        )
+
     def test_dynamic_metric_name_is_rejected(self):
         sources = dict(self.sources)
         sources[CHECK.TELEMETRY] = self.before_tests(
