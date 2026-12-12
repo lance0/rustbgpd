@@ -322,6 +322,7 @@ pub fn compute_diff(
                     snapshot,
                     &foreign,
                     last_applied,
+                    groups,
                     &mut creates,
                     &mut updates,
                     &mut conversions,
@@ -354,6 +355,7 @@ pub fn compute_diff(
                     snapshot,
                     &foreign,
                     last_applied,
+                    groups,
                     &mut creates,
                     &mut updates,
                     &mut conversions,
@@ -748,6 +750,7 @@ fn emit_single_dst_pass(
     snapshot: &KernelSnapshot,
     foreign: &ForeignFdbEntries,
     last_applied: &OwnedSet,
+    groups: &GroupOwnedMap,
     creates: &mut Vec<DataplaneOp>,
     updates: &mut Vec<DataplaneOp>,
     conversions: &mut Vec<DataplaneOp>,
@@ -816,6 +819,15 @@ fn emit_single_dst_pass(
             vlan,
             group_key,
         });
+        // That delete spares a row on any other nexthop, which the kernel
+        // won't convert in place either. Clear it like an untracked one.
+        let tracked = groups.group(&group_key).map(|group| group.id);
+        if snapshot
+            .find_fdb_in_vlan(vni, mac, vlan)
+            .is_some_and(|row| row.nh_id.is_some() && row.nh_id != tracked)
+        {
+            conversions.push(DataplaneOp::RemoveRemoteFdb { vni, mac, vlan });
+        }
         conversions.push(DataplaneOp::AddRemoteFdb {
             vni,
             mac,
@@ -1002,7 +1014,7 @@ fn emit_fdb_nhg_pass(
                 group_key: linux_key,
                 members: canonical,
                 standby,
-                convert_from_dst: false,
+                convert_from_dst: kernel_dst_row,
             });
         }
         Some(OwnedEntryKind::FdbNhg { .. }) => {
@@ -1038,14 +1050,15 @@ fn emit_fdb_nhg_pass(
             //     `bridge fdb replace`, partial-failure carryover,
             //     or stale state — we'd silently forward via the
             //     wrong group otherwise),
+            //   - the bridge-master leg is missing, as on the
+            //     single-dst path,
             //   - or we don't track the group locally
             //     (startup-adoption mismatch).
             // `InstallFdbNhg` is idempotent under `NLM_F_REPLACE` so
             // re-emitting when the row is already correct is safe.
-            let kernel_row_correct = snapshot
-                .find_fdb_in_vlan(vni, mac, vlan)
-                .and_then(|k| k.nh_id)
-                .is_some_and(|kernel_id| tracked_group_id == Some(kernel_id));
+            let kernel_row_correct = snapshot.find_fdb_in_vlan(vni, mac, vlan).is_some_and(|k| {
+                k.nh_id.is_some() && k.nh_id == tracked_group_id && k.flags.master
+            });
             if !kernel_row_correct {
                 creates.push(DataplaneOp::InstallFdbNhg {
                     vni,
@@ -2714,6 +2727,48 @@ mod tests {
             "expected InstallFdbNhg(new esi=8) in {:?}",
             plan.ops,
         );
+    }
+
+    #[test]
+    fn group_key_change_clears_a_live_plain_row() {
+        // The delete for the old group spares a plain row, and the kernel
+        // rejects a group install over it, so the install clears it first.
+        for live_plain in [false, true] {
+            let desired = desired_one(
+                vni(100),
+                mac(1),
+                entry_multi_homed("10.0.0.2", &["10.0.0.3"], 8),
+            );
+            let mut snapshot = KernelSnapshot::new();
+            if live_plain {
+                let mut row = ours("10.0.0.9");
+                row.mac = mac(1);
+                snapshot.insert_fdb(vni(100), row);
+            }
+            let mut applied = OwnedSet::new();
+            applied.record_applied(vni(100), mac(1), OwnedEntry::fdb_nhg(linux_key(100, 7)));
+            let plan = compute_diff(
+                &desired,
+                &snapshot,
+                &applied,
+                &ready_probes(&[vni(100)]),
+                &GroupOwnedMap::new(),
+                &EvpnInstanceTable::new(),
+            );
+            let [
+                DataplaneOp::RemoveFdbNhg { group_key: old, .. },
+                DataplaneOp::InstallFdbNhg {
+                    group_key: new,
+                    convert_from_dst,
+                    ..
+                },
+            ] = plan.ops.as_slice()
+            else {
+                panic!("unexpected plan: {:?}", plan.ops);
+            };
+            assert_eq!((*old, *new), (linux_key(100, 7), linux_key(100, 8)));
+            assert_eq!(*convert_from_dst, live_plain);
+        }
     }
 
     #[test]

@@ -414,7 +414,13 @@ fn fdb_attempt_outcome(
             ..
         } => match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
             // A dump can miss a live row. Own the key until a write or
-            // delete with a confirmed reply proves its state.
+            // delete with a confirmed reply proves its state. A plain claim
+            // stays plain: its delete goes by MAC and removes either shape.
+            None if prior(*vni, *mac, *vlan).is_some()
+                || state.adopted_fdb.contains_key(&(*vni, *vlan, *mac)) =>
+            {
+                Retry
+            }
             None => Applied,
             Some(row) if row_names_group(row, *group_key, state) => Applied,
             // The plain row a conversion replaces still stands.
@@ -1636,6 +1642,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // This complete dump settles the previous write even if intent
             // keeps changing. Only planning new writes needs fresh probes.
             self.settle_pending_fdb_attempt(&snapshot, intent.remote_macs.as_ref());
+            // Collect the group the settlement released before this pass
+            // can hold cleanup again with another lost reply.
+            let _ = self.drain_pending_deletes().await;
             if self.intent_rx.borrow().generation != intent.generation {
                 return;
             }
@@ -4283,7 +4292,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //     op naturally; if the row is *also* genuinely stale,
         //     the install path's REPLACE semantics will overwrite
         //     the `nh_id` cleanly.
-        let stale_rows: Vec<(EvpnInstanceId, Option<u16>, MacAddress)> = snapshot
+        let stale_rows: Vec<(EvpnInstanceId, Option<u16>, MacAddress, u32)> = snapshot
             .iter_fdb()
             .filter_map(|((vni, mac), entry)| {
                 let nh_id = entry.nh_id?;
@@ -4299,12 +4308,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if desired.get(vni, mac).is_some() {
                     return None;
                 }
-                Some((vni, entry.vlan, mac))
+                Some((vni, entry.vlan, mac, nh_id))
             })
             .collect();
-        for (vni, vlan, mac) in stale_rows {
+        for (vni, vlan, mac, nh_id) in stale_rows {
             self.state.progress.checkpoint();
-            match self.dataplane.remove_fdb_nhg_row(vni, mac, vlan).await {
+            match self
+                .dataplane
+                .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
+                .await
+            {
                 Ok(()) => tracing::info!(
                     ?vni,
                     %mac,
@@ -9673,11 +9686,11 @@ where
     // dst-shaped row at this MAC and rejects in-place dst→nhid
     // conversion with -EOPNOTSUPP, so delete it now — immediately
     // before the nhid install, so the forwarding gap is bounded by
-    // one netlink round-trip for this one MAC. `remove_fdb_nhg_row`
-    // deletes by MAC regardless of the row's shape and treats ENOENT
-    // as ACK, so a row that vanished since the snapshot is harmless.
+    // one netlink round-trip for this one MAC. A row that vanished or
+    // moved to a nexthop since the snapshot is harmless: the delete
+    // skips it and the install replaces it.
     let cleared = if convert_from_dst {
-        dataplane.remove_fdb_nhg_row(vni, mac, vlan).await
+        dataplane.remove_fdb_nhg_row(vni, mac, vlan, None).await
     } else {
         Ok(())
     };
@@ -9830,8 +9843,13 @@ async fn apply_remove_fdb_nhg<D>(
 where
     D: crate::dataplane::NexthopOps,
 {
-    // FDB row first (ADR §5 invariant 2).
-    dataplane.remove_fdb_nhg_row(vni, mac, vlan).await?;
+    // FDB row first (ADR §5 invariant 2). The claim can outlive the row:
+    // another controller's row at the key uses a different nexthop.
+    if let Some(nh_id) = state.groups.group(&group_key).map(|group| group.id) {
+        dataplane
+            .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
+            .await?;
+    }
     release_fdb_nhg_group_refs(state, vni, mac, group_key);
     Ok(())
 }

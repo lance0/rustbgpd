@@ -142,9 +142,9 @@ fn build_fdb_nhg_message(
     msg
 }
 
-/// Remove an FDB row for `(vni, mac)`. The kernel cleans up by
-/// `LinkLayerAddress` match — no need to echo the `NDA_NH_ID` on the
-/// delete.
+/// Remove the FDB row for `(vni, mac)` if it uses `nh_id` (`None`: a
+/// plain row). The kernel deletes by `LinkLayerAddress` alone, so the row
+/// is read first and left alone when it uses another nexthop.
 ///
 /// # Errors
 ///
@@ -159,10 +159,26 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
+    nh_id: Option<u32>,
 ) -> Result<(), DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     fdb_request.confirm_target(target, vni).await?;
-    super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
+    let live = super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
+    if let Some(row) = live
+        .unicast
+        .get(&(vni, vlan, mac))
+        .filter(|row| row.differs_from_nexthop(nh_id))
+    {
+        tracing::warn!(
+            ?vni,
+            %mac,
+            ?vlan,
+            expected = ?nh_id,
+            found = ?row.nh_id,
+            "FDB row uses another nexthop; delete skipped (row preserved)"
+        );
+        return Ok(());
+    }
 
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
@@ -632,6 +648,7 @@ mod lost_reply_tests {
                 EvpnInstanceId::new(100).unwrap(),
                 MAC,
                 Some(10),
+                Some(0x4000_0001),
             ),
         )
         .await
@@ -663,6 +680,7 @@ mod lost_reply_tests {
                 EvpnInstanceId::new(100).unwrap(),
                 MAC,
                 Some(10),
+                Some(0x4000_0001),
             ),
         )
         .await
