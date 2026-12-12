@@ -856,3 +856,334 @@ async fn an_aborted_shared_commit_is_undone_while_a_session_holds_routes() {
     ))
     .await;
 }
+
+/// Longer than `RIB_REPLY_TIMEOUT` (5 s) so a conditional-advertisement undo
+/// waiting on mailbox admission expires with `NotDispatched`.
+const PAST_CONDITIONAL_UNDO: Duration = Duration::from_secs(6);
+
+const CONDITIONAL_BASE_TOML: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.edge]
+hold_time = 90
+
+[policy.definitions.deny-all]
+default_action = "deny"
+
+[policy.definitions.backup-routes]
+default_action = "permit"
+
+[policy.conditional_advertisements.prior-gate]
+advertise_policy = "backup-routes"
+advertise_if = "absent"
+condition_prefixes = ["198.51.100.0/24"]
+
+[[neighbors]]
+address = "127.0.0.7"
+remote_asn = 65002
+peer_group = "edge"
+conditional_advertisements = ["prior-gate"]
+
+[[neighbors]]
+address = "127.0.0.9"
+remote_asn = 65002
+peer_group = "edge"
+export_policy_chain = ["backup-routes"]
+"#;
+
+const CONDITIONAL_CANDIDATE_TOML: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.edge]
+hold_time = 90
+
+[policy.definitions.deny-all]
+default_action = "deny"
+
+[policy.definitions.backup-routes]
+default_action = "permit"
+
+[policy.conditional_advertisements.candidate-gate]
+advertise_policy = "deny-all"
+advertise_if = "absent"
+condition_prefixes = ["198.51.100.0/24"]
+
+[[neighbors]]
+address = "127.0.0.7"
+remote_asn = 65002
+peer_group = "edge"
+conditional_advertisements = ["candidate-gate"]
+
+[[neighbors]]
+address = "127.0.0.9"
+remote_asn = 65002
+peer_group = "edge"
+export_policy_chain = ["deny-all"]
+"#;
+
+async fn rib_conditional_names(rib: &mpsc::Sender<RibUpdate>) -> Vec<String> {
+    let (reply, rx) = oneshot::channel();
+    rib.send(RibUpdate::QueryConditionalAdvertisements { reply })
+        .await
+        .unwrap();
+    rx.await
+        .unwrap()
+        .into_iter()
+        .map(|status| status.name.to_string())
+        .collect()
+}
+
+/// Real `RibManager` behind a `mailbox` we can fill, with `prior-gate`
+/// installed on `SOURCE` and a gated `SIBLING` peer.
+async fn conditional_front(
+    drop_restore_reply: bool,
+) -> (
+    PeerManager,
+    mpsc::Sender<RibUpdate>,
+    mpsc::Sender<RibUpdate>,
+    tokio::task::JoinHandle<()>,
+    Gate,
+) {
+    let config = load_test_config(CONDITIONAL_BASE_TOML);
+    let (mut mgr, rib, rib_task) = manager_with_rib_for(config);
+    let (mailbox, mut queued) = mpsc::channel(64);
+    mgr.rib_tx = mailbox.clone();
+    let next = rib.clone();
+    tokio::spawn(async move {
+        while let Some(update) = queued.recv().await {
+            if drop_restore_reply
+                && matches!(update, RibUpdate::RestoreConditionalAdvertisements { .. })
+            {
+                // Drop the update (and its reply channel) after admission so
+                // the caller sees `Unacknowledged`, not `NotDispatched`.
+                continue;
+            }
+            if next.send(update).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Install the initial `prior-gate` into the real RIB manager.
+    mgr.conditional_advertisements = rustbgpd_rib::ConditionalAdvertisementSet::default();
+    let prior_set = mgr.conditional_set(&mgr.current_config).unwrap();
+    let _ = mgr
+        .install_conditional_advertisements(
+            prior_set,
+            &[],
+            crate::peer_manager::conditional::ConditionalReplyWait::Owned,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rib_conditional_names(&rib).await, ["prior-gate"]);
+    let _source = scripted(&mut mgr, SOURCE, &[], &[]);
+    let gate = refuses_when_released(&mut mgr, SIBLING);
+    until(|| mailbox.capacity() == mailbox.max_capacity()).await;
+    (mgr, mailbox, rib, rib_task, gate)
+}
+
+/// Run `change` with a free mailbox at entry (so `require_rib_room_for` and
+/// step-0 conditional install succeed), then fill the mailbox when `gate` is
+/// reached and hold it full for `PAST_CONDITIONAL_UNDO` (> 5 s) while the
+/// undo runs.
+async fn fill_mailbox_during_undo<T>(
+    mailbox: &mpsc::Sender<RibUpdate>,
+    gate: Gate,
+    change: impl Future<Output = T>,
+) -> T {
+    tokio::time::pause();
+    let (outcome, ()) = tokio::join!(change, async {
+        gate.reached.await.unwrap();
+        until(|| mailbox.capacity() == mailbox.max_capacity()).await;
+        let slots = mailbox.reserve_many(mailbox.max_capacity()).await.unwrap();
+        gate.release.send(()).unwrap();
+        tokio::time::sleep(PAST_CONDITIONAL_UNDO).await;
+        drop(slots);
+    });
+    tokio::time::resume();
+    outcome
+}
+
+/// Reproduction (reload step 1 failure): `require_rib_room_for` passes, step 0
+/// installs `candidate-gate` in the real RIB, the mailbox fills before step 1
+/// fails, and `restore_conditional_advertisements` times out before dispatch
+/// after 5 s (`NotDispatched`), returning `CompensationAmbiguous` (exit 70)
+/// while leaving `candidate-gate` active in both the RIB and `PeerManager`.
+#[tokio::test]
+async fn repro_reload_step1_conditional_undo_over_full_mailbox_fences() {
+    let (mut mgr, mailbox, rib, rib_task, gate) = conditional_front(false).await;
+    let candidate = load_test_config(CONDITIONAL_CANDIDATE_TOML);
+    let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    let saved_config = mgr.current_config.clone();
+
+    let outcome = Box::pin(fill_mailbox_during_undo(
+        &mailbox,
+        gate,
+        mgr.apply_reload_generation(candidate, actions, PreparedDatasetGeneration::default()),
+    ))
+    .await;
+
+    let ReloadGenerationOutcome::CompensationAmbiguous(message) = &outcome else {
+        panic!("expected CompensationAmbiguous on full-mailbox conditional undo, got {outcome:?}");
+    };
+    assert!(
+        message.contains("timed out before dispatch"),
+        "expected NotDispatched timeout message, got: {message}"
+    );
+    // Even after the mailbox has drained, the uncommitted candidate gate is
+    // still active in the real RIB and in PeerManager while config rolled back.
+    until(|| mailbox.capacity() == mailbox.max_capacity()).await;
+    assert_eq!(rib_conditional_names(&rib).await, ["candidate-gate"]);
+    assert_eq!(
+        mgr.conditional_advertisements
+            .definitions
+            .iter()
+            .map(|d| d.name.as_ref())
+            .collect::<Vec<_>>(),
+        ["candidate-gate"]
+    );
+    assert_eq!(mgr.current_config, saved_config);
+    assert!(!mgr.conditional_install_uncertain);
+    rib_task.abort();
+}
+
+/// Reproduction (reload later-step unwind): step 0 installs `candidate-gate`,
+/// step 1 policy snapshot succeeds, then step 3 hot-update limit fails on
+/// `SIBLING` while the RIB mailbox is full > 5 s. `unwind_reload_generation`
+/// hits `NotDispatched` and returns `CompensationAmbiguous` (exit 70) with
+/// `candidate-gate` still active in the real RIB.
+#[tokio::test]
+async fn repro_reload_unwind_conditional_undo_over_full_mailbox_fences() {
+    let (mut mgr, mailbox, rib, rib_task, gate) = conditional_front(false).await;
+    // Keep export policies matching the inserted test peers (`None`) so step 1
+    // is a no-op and step 3 hits the gated limit update on `SIBLING`, driving
+    // `unwind_reload_generation` (`generation.rs:954`).
+    let mut candidate = load_test_config(CONDITIONAL_CANDIDATE_TOML);
+    for neighbor in candidate.neighbors.all_mut() {
+        neighbor.export_policy_chain.clear();
+        neighbor.max_prefixes = Some(1_000);
+    }
+    let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    let saved_config = mgr.current_config.clone();
+
+    let outcome = Box::pin(fill_mailbox_during_undo(
+        &mailbox,
+        gate,
+        mgr.apply_reload_generation(candidate, actions, PreparedDatasetGeneration::default()),
+    ))
+    .await;
+
+    let ReloadGenerationOutcome::CompensationAmbiguous(message) = &outcome else {
+        panic!("expected CompensationAmbiguous on unwind conditional undo, got {outcome:?}");
+    };
+    assert!(
+        message.contains("timed out before dispatch"),
+        "expected NotDispatched timeout message, got: {message}"
+    );
+    until(|| mailbox.capacity() == mailbox.max_capacity()).await;
+    assert_eq!(rib_conditional_names(&rib).await, ["candidate-gate"]);
+    assert_eq!(mgr.current_config, saved_config);
+    assert!(!mgr.conditional_install_uncertain);
+    rib_task.abort();
+}
+
+/// Reproduction (policy catalog edit via `apply_policy_snapshot_with_conditional_install`):
+/// editing `backup-routes` updates both `prior-gate`'s `advertise_policy` and
+/// both peers' export chains. `require_rib_room_for` passes, the new
+/// conditional set installs into the real RIB, then the mailbox fills while
+/// `SIBLING` refuses its export update. The undo times out before dispatch and
+/// returns `OwnedCatalogMutationOutcome::CompensationAmbiguous` (fencing the
+/// daemon to exit 70) while leaving the uncommitted `deny` definition in the
+/// RIB and `PeerManager`.
+#[tokio::test]
+async fn repro_catalog_edit_conditional_undo_over_full_mailbox_fences() {
+    let (mut mgr, mailbox, rib, rib_task, gate) = conditional_front(false).await;
+    let saved_config = mgr.current_config.clone();
+    let edit_event = rustbgpd_api::peer_types::ConfigEvent::SetPolicy {
+        name: "backup-routes".to_string(),
+        definition: rustbgpd_api::peer_types::NamedPolicyDefinition {
+            default_action: "deny".to_string(),
+            statements: Vec::new(),
+        },
+        ack: None,
+    };
+
+    let outcome = Box::pin(fill_mailbox_during_undo(
+        &mailbox,
+        gate,
+        mgr.apply_policy_change_owned(edit_event, Some(keys([SOURCE, SIBLING]))),
+    ))
+    .await;
+
+    assert!(
+        matches!(
+            outcome,
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "expected CompensationAmbiguous on catalog conditional undo, got {outcome:?}"
+    );
+    until(|| mailbox.capacity() == mailbox.max_capacity()).await;
+    assert_eq!(rib_conditional_names(&rib).await, ["prior-gate"]);
+    // The uncommitted `deny` advertise_policy stayed installed in PeerManager
+    // (and the RIB), while `current_config` stayed on `permit`.
+    assert_eq!(
+        mgr.conditional_advertisements.definitions[0]
+            .advertise_policy
+            .policies[0]
+            .policy
+            .default_action,
+        rustbgpd_policy::PolicyAction::Deny
+    );
+    assert_eq!(
+        mgr.current_config.policy.definitions["backup-routes"].default_action,
+        "permit"
+    );
+    assert_eq!(mgr.current_config, saved_config);
+    assert!(!mgr.conditional_install_uncertain);
+    rib_task.abort();
+}
+
+/// Contrast: when the restore IS dispatched into the mailbox but its reply is
+/// lost (RIB gone or dropped ack), the outcome is genuinely `Unacknowledged`,
+/// `conditional_install_uncertain` becomes `true`, and fencing is required.
+#[tokio::test]
+async fn repro_conditional_undo_lost_reply_marks_uncertain_and_fences() {
+    let (mut mgr, mailbox, _rib, rib_task, gate) = conditional_front(true).await;
+    let candidate = load_test_config(CONDITIONAL_CANDIDATE_TOML);
+    let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+
+    // Mailbox is NOT full: `RestoreConditionalAdvertisements` enters the
+    // mailbox, and the relay drops it without answering.
+    let outcome = tokio::join!(
+        mgr.apply_reload_generation(candidate, actions, PreparedDatasetGeneration::default()),
+        async {
+            gate.reached.await.unwrap();
+            gate.release.send(()).unwrap();
+        }
+    )
+    .0;
+
+    let ReloadGenerationOutcome::CompensationAmbiguous(message) = &outcome else {
+        panic!("expected CompensationAmbiguous on dropped restore reply, got {outcome:?}");
+    };
+    assert!(
+        message.contains("dropped conditional-advertisement acknowledgement"),
+        "expected Unacknowledged error, got: {message}"
+    );
+    assert!(mgr.conditional_install_uncertain);
+    until(|| mailbox.capacity() == mailbox.max_capacity()).await;
+    rib_task.abort();
+}
