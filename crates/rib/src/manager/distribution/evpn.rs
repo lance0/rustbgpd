@@ -139,14 +139,19 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     ) {
         let key = route.key();
-        let existing = self
+        let existing_origin = self
             .ribs
             .get(&LOCAL_PEER)
-            .is_some_and(|rib| rib.get_evpn(&key).is_some());
+            .and_then(|rib| rib.get_evpn(&key))
+            .map(|_| {
+                self.local_evpn_origins
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(crate::update::LocalEvpnOrigin::Native)
+            });
 
         if origin == crate::update::LocalEvpnOrigin::Api
-            && existing
-            && !self.api_owned_evpn.contains(&key)
+            && existing_origin.is_some_and(crate::update::LocalEvpnOrigin::is_native)
         {
             let formatted = crate::event::format_evpn_route_key(&key);
             let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
@@ -155,20 +160,14 @@ impl RibManager {
             return;
         }
 
-        match origin {
-            crate::update::LocalEvpnOrigin::Api => {
-                self.api_owned_evpn.insert(key);
-            }
-            crate::update::LocalEvpnOrigin::Native => {
-                if self.api_owned_evpn.remove(&key) {
-                    let formatted = crate::event::format_evpn_route_key(&key);
-                    tracing::warn!(
-                        route = %formatted,
-                        "daemon EVPN origination replaced API-injected route at the same key"
-                    );
-                }
-            }
+        if origin.is_native() && existing_origin == Some(crate::update::LocalEvpnOrigin::Api) {
+            let formatted = crate::event::format_evpn_route_key(&key);
+            tracing::warn!(
+                route = %formatted,
+                "daemon EVPN origination replaced API-injected route at the same key"
+            );
         }
+        self.local_evpn_origins.insert(key, origin);
 
         let mut route = route;
         self.attr_intern.intern(&mut route.attributes);
@@ -196,35 +195,39 @@ impl RibManager {
             .ribs
             .get(&LOCAL_PEER)
             .is_some_and(|rib| rib.get_evpn(&key).is_some());
-        let api_owned = self.api_owned_evpn.contains(&key);
 
-        match (origin, existing, api_owned) {
-            (_, false, _) => {
-                let formatted = crate::event::format_evpn_route_key(&key);
-                let _ = reply.send(Err(RibCommandError::not_found(format!(
-                    "EVPN route {formatted} not found"
-                ))));
-                return;
-            }
-            (crate::update::LocalEvpnOrigin::Api, true, false) => {
-                let formatted = crate::event::format_evpn_route_key(&key);
-                let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
-                    "EVPN route {formatted} is originated by the daemon and cannot be deleted via the API"
-                ))));
-                return;
-            }
-            (crate::update::LocalEvpnOrigin::Native, true, true) => {
-                let formatted = crate::event::format_evpn_route_key(&key);
-                let _ = reply.send(Err(RibCommandError::not_found(format!(
-                    "EVPN route {formatted} not found among daemon-originated routes"
-                ))));
-                return;
-            }
-            (crate::update::LocalEvpnOrigin::Api, true, true) => {
-                self.api_owned_evpn.remove(&key);
-            }
-            (crate::update::LocalEvpnOrigin::Native, true, false) => {}
+        if !existing {
+            self.local_evpn_origins.remove(&key);
+            let formatted = crate::event::format_evpn_route_key(&key);
+            let _ = reply.send(Err(RibCommandError::not_found(format!(
+                "EVPN route {formatted} not found"
+            ))));
+            return;
         }
+
+        let current_owner = self
+            .local_evpn_origins
+            .get(&key)
+            .copied()
+            .unwrap_or(crate::update::LocalEvpnOrigin::Native);
+
+        if origin == crate::update::LocalEvpnOrigin::Api && current_owner.is_native() {
+            let formatted = crate::event::format_evpn_route_key(&key);
+            let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
+                "EVPN route {formatted} is originated by the daemon and cannot be deleted via the API"
+            ))));
+            return;
+        }
+
+        if origin != current_owner {
+            let formatted = crate::event::format_evpn_route_key(&key);
+            let _ = reply.send(Err(RibCommandError::not_found(format!(
+                "EVPN route {formatted} not found for origin {origin:?}"
+            ))));
+            return;
+        }
+
+        self.local_evpn_origins.remove(&key);
 
         let rib = self
             .ribs

@@ -1447,9 +1447,10 @@ pub struct RibManager {
     /// Owner label values already used on the lease-expiry counter; at most
     /// [`crate::injection_lease::MAX_LIVE_OWNERS`], then `_other`.
     lease_metric_owners: HashSet<Arc<str>>,
-    /// Local EVPN keys in `ribs[LOCAL_PEER]` that were injected through
-    /// `InjectionService::AddEvpnRoute` rather than a native daemon originator.
-    api_owned_evpn: HashSet<rustbgpd_wire::EvpnRouteKey>,
+    /// Current owner (`Api`, `Native`, or `NativeSvi`) for each local EVPN
+    /// route in `ribs[LOCAL_PEER]`. Last daemon writer owns the key; API
+    /// cannot overwrite or delete any daemon-owned route.
+    local_evpn_origins: HashMap<rustbgpd_wire::EvpnRouteKey, crate::update::LocalEvpnOrigin>,
     /// Test-only fail-stop probe. Captured once at construction so a live
     /// process cannot change supervision behavior by mutating its environment.
     test_panic_on_peer_up: Option<()>,
@@ -3675,7 +3676,7 @@ impl RibManager {
             lease_metric_owners: HashSet::new(),
             injected_owners: HashMap::new(),
             owner_keys: HashMap::new(),
-            api_owned_evpn: HashSet::new(),
+            local_evpn_origins: HashMap::new(),
             test_panic_on_peer_up: test_panic_on_peer_up.then_some(()),
         }
     }
