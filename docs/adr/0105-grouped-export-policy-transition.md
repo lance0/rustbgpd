@@ -1200,8 +1200,21 @@ the RIB reports a failure. No later pair has switched. The failed pair
 unwinds first, then earlier units in reverse order, then the initial cohort.
 Compensation still restores at most 100 members per batch, newest first.
 
-If preparation fails, the pair keeps the previous 100-member steps. If
-the RIB hands the clean transition back before moving anyone, the manager
+Prepare has a five-second budget, including time in the RIB queue behind
+retirement of the preceding source table. A timeout spends the last
+preparation attempt for this snapshot. An explicit refusal affects only
+that pair. The manager serves pending session events after Prepare and
+before it captures the first session handle. This narrows the task-exit
+race; it cannot prevent a later exit or drain an arbitrary backlog.
+
+The manager knows negotiated families, but only the RIB knows which
+families each registration can send. For example, a peer can negotiate
+IPv6 without a usable IPv6 next hop. Peers with different sendable
+families can switch together and then require separate RIB batches.
+
+If preparation fails for an additional pair, it keeps the previous
+100-member steps. If the RIB hands the clean transition back before
+moving anyone, the manager
 sends the already switched members in authoritative batches of at most 100
 without reinstalling session policy. A partial commit sends only deferred
 members to the paced walk. A missing commit reply is not a handoff: the

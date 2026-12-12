@@ -197,6 +197,15 @@ struct PolicySnapshotPhaseTimings {
     authoritative_fallback: bool,
 }
 
+impl PolicySnapshotPhaseTimings {
+    fn cohort_us(&self) -> u64 {
+        self.cohort_selection_us
+            + self.cohort_prestage_session_apply_us
+            + self.cohort_rib_transition_us
+            + self.deferred_refresh_dispatch_us
+    }
+}
+
 fn next_preparation_id() -> Option<std::num::NonZeroU64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -629,6 +638,8 @@ pub(super) enum ImportRetentionScope {
 struct PolicySnapshotContext {
     /// Shared by every per-peer RIB command of the authoritative forward walk.
     forward: LazyRibBudget,
+    /// A blocked preparation gets one timeout, not one per remaining pair.
+    preparation_timed_out: bool,
     /// Shared by every rollback partition's registered RIB aggregate. Anchored
     /// independently of [`Self::forward`] so a slow forward walk cannot spend
     /// the compensation's budget.
@@ -2050,6 +2061,7 @@ impl PeerManager {
         // preflight below); the rollback budget by the first compensation.
         let mut context = PolicySnapshotContext {
             forward: LazyRibBudget::default(),
+            preparation_timed_out: false,
             rollback: LazyRibBudget::default(),
             clean_state_window: CleanStateQueryWindow::default(),
             unrefreshed_restores: Vec::new(),
@@ -2078,11 +2090,8 @@ impl PeerManager {
         let total_us = elapsed_us(snapshot_started);
         let attributed_us = phases
             .preflight_us
-            .saturating_add(phases.cohort_selection_us)
-            .saturating_add(phases.cohort_prestage_session_apply_us)
-            .saturating_add(phases.cohort_rib_transition_us)
+            .saturating_add(phases.cohort_us())
             .saturating_add(phases.authoritative_remainder_apply_us)
-            .saturating_add(phases.deferred_refresh_dispatch_us)
             .saturating_add(phases.convergence_check_us);
         info!(
             target = "reload_generation_phase",
@@ -2449,17 +2458,14 @@ impl PeerManager {
             // does not identify the incoming chain of each individual step.
             context.down_imports.clear();
             phases.cohort_selection_us = elapsed_us(cohort_selection_started);
-            let authoritative_started = Instant::now();
             let captured = self
                 .apply_resolved_policy_snapshot_authoritatively(
                     targets,
                     context,
                     require_clean_convergence,
-                    &mut phases.refresh_count,
+                    phases,
                 )
-                .await;
-            phases.authoritative_remainder_apply_us = elapsed_us(authoritative_started);
-            let captured = captured?;
+                .await?;
             let convergence_started = Instant::now();
             let outcome = self
                 .complete_policy_snapshot(captured, context, require_clean_convergence)
@@ -2480,17 +2486,14 @@ impl PeerManager {
             // the full authoritative path that actually runs.
             phases.cohort_targets = 0;
             phases.remainder_targets = total_targets;
-            let authoritative_started = Instant::now();
             let captured = self
                 .apply_resolved_policy_snapshot_authoritatively(
                     targets,
                     context,
                     require_clean_convergence,
-                    &mut phases.refresh_count,
+                    phases,
                 )
-                .await;
-            phases.authoritative_remainder_apply_us = elapsed_us(authoritative_started);
-            let captured = captured?;
+                .await?;
             let convergence_started = Instant::now();
             let outcome = self
                 .complete_policy_snapshot(captured, context, require_clean_convergence)
@@ -2527,17 +2530,14 @@ impl PeerManager {
             // mask that selected the attempted fast path.
             phases.cohort_targets = 0;
             phases.remainder_targets = total_targets;
-            let authoritative_started = Instant::now();
             let captured = self
                 .apply_resolved_policy_snapshot_authoritatively(
                     targets,
                     context,
                     require_clean_convergence,
-                    &mut phases.refresh_count,
+                    phases,
                 )
-                .await;
-            phases.authoritative_remainder_apply_us = elapsed_us(authoritative_started);
-            let captured = captured?;
+                .await?;
             let convergence_started = Instant::now();
             let outcome = self
                 .complete_policy_snapshot(captured, context, require_clean_convergence)
@@ -2552,16 +2552,14 @@ impl PeerManager {
             .zip(cohort_mask)
             .filter_map(|(target, selected)| (!selected).then_some(target))
             .collect();
-        let authoritative_remainder_started = Instant::now();
         let authoritative_remainder = self
             .apply_resolved_policy_snapshot_authoritatively(
                 remainder,
                 context,
                 require_clean_convergence,
-                &mut phases.refresh_count,
+                phases,
             )
             .await;
-        phases.authoritative_remainder_apply_us = elapsed_us(authoritative_remainder_started);
         match authoritative_remainder {
             Ok(mut remainder_captured) => {
                 captured.append(&mut remainder_captured);
@@ -2908,8 +2906,10 @@ impl PeerManager {
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
         applied: &mut Vec<CapturedResolvedPolicy>,
+        phases: &mut PolicySnapshotPhaseTimings,
     ) -> Result<(), PolicySnapshotFailure> {
-        if members.len() < 2
+        if context.preparation_timed_out
+            || members.len() < 2
             || context.install != rustbgpd_transport::ImportPolicyInstall::Change
             || members.iter().any(|target| {
                 let key = PeerKey::new(target.address, target.interface.clone());
@@ -2933,20 +2933,21 @@ impl PeerManager {
         {
             return Ok(());
         }
+        let selection_started = Instant::now();
         let mask = self
             .export_only_policy_cohort_mask(members, context.operator_reads)
             .await;
+        phases.cohort_selection_us += elapsed_us(selection_started);
         let cohort: Vec<_> = members
             .iter()
             .zip(&mask)
             .filter_map(|(target, &selected)| selected.then_some(target))
             .collect();
-        // The outer phase timer already charges this work to the remainder.
         let result = Box::pin(self.try_apply_export_only_policy_cohort(
             &cohort,
             context,
             require_clean_convergence,
-            &mut PolicySnapshotPhaseTimings::default(),
+            phases,
             true,
         ))
         .await;
@@ -2971,12 +2972,6 @@ impl PeerManager {
                             "{error}; restoring earlier pairs also failed: {rollback}",
                             error = error.message
                         ),
-                    ));
-                }
-                if error.kind == PolicySnapshotFailureKind::RejectedNoEffect {
-                    return Err(PolicySnapshotFailure::compensated_code(
-                        error.code,
-                        error.message,
                     ));
                 }
                 return Err(error);
@@ -3020,7 +3015,26 @@ impl PeerManager {
         targets: Vec<ResolvedPeerPolicy>,
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
-        refresh_count: &mut usize,
+        phases: &mut PolicySnapshotPhaseTimings,
+    ) -> Result<Vec<CapturedResolvedPolicy>, PolicySnapshotFailure> {
+        let started = Instant::now();
+        let before = phases.cohort_us();
+        let result = self
+            .apply_authoritative_units(targets, context, require_clean_convergence, phases)
+            .await;
+        // Promoted pairs contribute to the original cohort phases, including
+        // on failure. Don't also report their time as authoritative work.
+        phases.authoritative_remainder_apply_us =
+            elapsed_us(started).saturating_sub(phases.cohort_us() - before);
+        result
+    }
+
+    async fn apply_authoritative_units(
+        &mut self,
+        targets: Vec<ResolvedPeerPolicy>,
+        context: &mut PolicySnapshotContext,
+        require_clean_convergence: bool,
+        phases: &mut PolicySnapshotPhaseTimings,
     ) -> Result<Vec<CapturedResolvedPolicy>, PolicySnapshotFailure> {
         self.operator_read_seam = super::OperatorReadSeam::CommitBatches;
         let pair_of = self.batched_export_pairs(&targets);
@@ -3049,6 +3063,7 @@ impl PeerManager {
                     context,
                     require_clean_convergence,
                     &mut applied,
+                    phases,
                 )
                 .await?;
             }
@@ -3059,7 +3074,7 @@ impl PeerManager {
                         applied,
                         context,
                         require_clean_convergence,
-                        refresh_count,
+                        &mut phases.refresh_count,
                         (total_targets, &mut progress),
                     )
                     .await?;
@@ -3426,9 +3441,9 @@ impl PeerManager {
         // transition fence, so the fenced transition later finds it
         // `Maintained` and skips its full-table staging walk — the dominant
         // share of the reload wall during which queued churn stalls at
-        // route-server scale. Best-effort: on any error the transition
-        // stages the destination itself, exactly as before. This must
-        // precede the session hot-applies so a failure here costs nothing.
+        // route-server scale. On refusal the initial cohort can still stage
+        // inside the transition. Additional pairs keep the bounded walk
+        // instead, before any session has switched.
         //
         // A per-client-best source group is statically excluded from the
         // clean transition and therefore from its prestage (ADR-0126
@@ -3473,9 +3488,25 @@ impl PeerManager {
                 matches!(reply_rx.await, Ok(Ok(())))
             };
             self.operator_read_seam = super::OperatorReadSeam::Prestage;
-            self.await_with_readiness_budget(round_trip, RIB_REPLY_TIMEOUT, context.operator_reads)
-                .await
-                .unwrap_or(false)
+            let prepared = self
+                .await_with_readiness_budget(round_trip, RIB_REPLY_TIMEOUT, context.operator_reads)
+                .await;
+            if prepared.is_none() {
+                use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
+
+                // Only the caller sees the entire wait, including admission
+                // behind a retiring source. The RIB retires abandoned work
+                // without charging this timeout again.
+                self.metrics.record_rib_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::Lag,
+                );
+                context.preparation_timed_out = true;
+            }
+            // Consume a queued task exit before capturing the first session
+            // handle. The preceding RIB wait served reads, not session events.
+            self.serve_walk_events(&mut context.forward).await;
+            prepared.unwrap_or(false)
         };
         info!(
             cohort_targets = targets.len(),
@@ -3485,6 +3516,8 @@ impl PeerManager {
             "cohort destination prestage round trip"
         );
         if remainder && !prestaged {
+            phase_timings.authoritative_fallback = true;
+            phase_timings.cohort_prestage_session_apply_us += elapsed_us(setup_started);
             return None;
         }
 
@@ -3872,7 +3905,7 @@ impl PeerManager {
             }
             self.drain_readiness_queries().await;
         }
-        phase_timings.cohort_prestage_session_apply_us = elapsed_us(setup_started);
+        phase_timings.cohort_prestage_session_apply_us += elapsed_us(setup_started);
 
         let rib_transition_started = Instant::now();
         let replacements: Vec<_> = targets
@@ -3970,7 +4003,7 @@ impl PeerManager {
             }
             Err(error) => Err(error),
         };
-        phase_timings.cohort_rib_transition_us = elapsed_us(rib_transition_started);
+        phase_timings.cohort_rib_transition_us += elapsed_us(rib_transition_started);
         if let Err(error) = rib_result {
             if let Some(id) = preparation.filter(|_| discard_on_failure) {
                 self.discard_prepared_export_destination(targets[0], Some(id))
@@ -4061,7 +4094,7 @@ impl PeerManager {
             captured[index].adj_rib_in_may_have_moved = import_deltas[index];
             self.serve_walk_events(&mut context.forward).await;
         }
-        phase_timings.deferred_refresh_dispatch_us = elapsed_us(deferred_refresh_started);
+        phase_timings.deferred_refresh_dispatch_us += elapsed_us(deferred_refresh_started);
         Some(Ok(captured))
     }
 

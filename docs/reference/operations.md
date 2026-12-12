@@ -1046,6 +1046,13 @@ successful destination preparation. Otherwise the manager takes up to 100
 peers per step. If the RIB commit fails, every session in the current step
 may already have switched and need its old policy restored.
 
+The five-second preparation budget includes time waiting for the RIB to
+retire the previous table. A timeout skips preparation for all later
+pairs in this reload. A refusal skips only the current attempt. Session
+events can run between session updates but wait during the whole-pair RIB
+commit. Peers with different exportable families can switch as a pair and
+still need separate RIB batches.
+
 Each step does three things before the next one starts: the peers'
 sessions take their new import and export policies, the RIB commits the
 step's export change, and a Route Refresh is sent to each of its peers whose
@@ -2452,7 +2459,9 @@ Member and slot checks report `ineligible_shape`, `group_changed`,
 `slot_busy`. Inventory and send checks report `inventory_rejected`,
 `rs_control_changed`, `exact_export`, `source_changed`, `writer_unavailable`
 or `commit_refused`.
-The precommit watchdog reports `lag`.
+The precommit watchdog reports `lag`. A five-second preparation timeout
+counts once as `destination_prestage` / `lag`, including a timeout before
+the RIB starts the work.
 
 ```promql
 sum by (instance, cause) (increase(bgp_rib_paced_fallback_total{job="clean_transition"}[15m]))
