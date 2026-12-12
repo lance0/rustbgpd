@@ -2006,10 +2006,10 @@ mod tests {
             (Afi::Ipv4, Safi::RtConstrain)
         );
     }
+
     #[test]
     fn flowspec_same_advertisement_ignores_the_received_path() {
         let mut route = crate::test_support::make_flowspec_route(Ipv4Addr::new(198, 51, 100, 1));
-        let peer = route.peer;
         let mut with_received = route.clone();
         with_received.received_as_path = Some(Arc::new(Some(rustbgpd_wire::AsPath {
             segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65001])],
@@ -2018,7 +2018,6 @@ mod tests {
             with_received.same_advertisement(&route),
             "receive-only provenance is not part of the advertised UPDATE"
         );
-        route.peer = peer;
         route.attributes = AttrSet::new(vec![PathAttribute::AsPath(rustbgpd_wire::AsPath {
             segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
         })]);

@@ -3907,21 +3907,15 @@ impl PeerSession {
                                 // unmodified shares the canonical `mp` set; equal
                                 // modifications share one modified set. FlowSpec
                                 // has no next hop, so the policy action is unused.
-                                let canonical = Arc::clone(attr_bundle.mp());
-                                let received_as_path =
-                                    canonical.iter().find_map(|attribute| match attribute {
-                                        PathAttribute::AsPath(path) => Some(path),
-                                        _ => None,
-                                    });
-                                let (attrs, _) =
-                                    import_attr_memo.materialize(&canonical, &result.modifications);
+                                let (attrs, _) = import_attr_memo
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 flowspec_announced.push(FlowSpecRoute {
                                     rule: rule.clone(),
                                     afi: mp.afi,
                                     rd: None,
                                     peer: self.rib_peer(),
                                     received_as_path: import_attr_memo.received_path_override(
-                                        received_as_path,
+                                        parsed_as_path,
                                         &attrs,
                                         &result.modifications,
                                     ),
