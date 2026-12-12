@@ -2257,18 +2257,19 @@ async fn apply_with_instance(
 ) {
     let ctx = EsRouteBuildCtx { inst, state };
     for (index, action) in actions.into_iter().enumerate() {
-        // A previous part's acknowledgement can race an intent change.
-        // Never interrupt a drain, even after the segment has departed.
-        if index != 0
-            && matches!(action, OriginationAction::Inject { .. })
-            && !segment_intent_is_current(runtime, state)
-        {
-            return;
-        }
         let key = match &action {
             OriginationAction::Inject { key, .. } | OriginationAction::Withdraw { key, .. } => *key,
         };
         let generation = pending.submit(key, inst.id, action.clone());
+        // Startup marked every part advertised before the first await.
+        // Leave skipped parts due for retry after a binding change; a
+        // drain or rebuild supersedes them by key before the retry arm.
+        if index != 0
+            && matches!(action, OriginationAction::Inject { .. })
+            && !segment_intent_is_current(runtime, state)
+        {
+            continue;
+        }
         attempt_es_action(runtime, pending, generation, &action, Some(&ctx)).await;
     }
 }
@@ -4897,7 +4898,15 @@ mod tests {
             for member in [101, 103, 105] {
                 instances.insert(instance(member)).unwrap();
             }
-            let mut config = segment(esi(1), &[101]);
+            Self::with_members(algorithm, instances, &[101])
+        }
+
+        fn with_members(
+            algorithm: DfAlgorithm,
+            instances: EvpnInstanceTable,
+            members: &[u32],
+        ) -> Self {
+            let mut config = segment(esi(1), members);
             config.df_algorithm = algorithm;
             config.df_preference = 100;
             config.redundancy_mode = RedundancyMode::SingleActive;
@@ -5084,6 +5093,138 @@ mod tests {
             // Closing the fake RIB lets the actor's bounded drain settle.
             drop(self.rib_rx);
             self.handle.shutdown().await;
+        }
+    }
+
+    fn split_members(last_target: u32) -> EvpnInstanceTable {
+        let mut table = EvpnInstanceTable::new();
+        for (member, targets) in [(101, 1..=240), (103, 241..=last_target)] {
+            let mut inst = instance(member);
+            inst.route_targets = targets
+                .map(|value| RouteTarget::TwoOctetAs { asn: 65000, value })
+                .collect();
+            table.insert(inst).unwrap();
+        }
+        table
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_ead_survives_binding_change_during_first_ack() {
+        for flap in [false, true] {
+            let mut actor = DfWaitActor::with_members(
+                DfAlgorithm::HighestPreference,
+                split_members(481),
+                &[101, 103],
+            );
+            let control = actor.handle.runtime_control();
+            let RibUpdate::SubscribeEvpnRouteEvents { reply } = actor.rib_rx.recv().await.unwrap()
+            else {
+                panic!("expected subscription")
+            };
+            reply.send(actor.events.subscribe()).unwrap();
+            let mut advertised = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while advertised.len() < 2 {
+                    match actor.rib_rx.recv().await.unwrap() {
+                        RibUpdate::InjectEvpn { route, reply } => {
+                            if let EvpnRouteKey::EadPerEs { rd, .. } = route.key() {
+                                advertised.push(rd);
+                                if advertised.len() == 1 {
+                                    if flap {
+                                        assert!(
+                                            control.replace_drained_esis(drained_set(&[esi(1)]))
+                                        );
+                                        assert!(control.replace_drained_esis(drained_set(&[])));
+                                    } else {
+                                        actor.bindings.send_modify(|bindings| {
+                                            Arc::make_mut(bindings)
+                                                .get_mut(&esi(1))
+                                                .unwrap()
+                                                .interface = "es-new".into();
+                                        });
+                                    }
+                                }
+                            }
+                            reply.send(Ok(())).unwrap();
+                        }
+                        RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                            reply.send(Vec::new()).unwrap();
+                        }
+                        _ => panic!("unexpected operation during split startup"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing split EAD: {advertised:?}, flap={flap}"));
+            assert_eq!(advertised, [rd(65000, 101), rd(65000, 103)]);
+            actor.finish().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_member_rt_edit_shrinks_split_and_withdraws_old_rd() {
+        let (tx, rx) = mpsc::channel(8);
+        let record = tokio::spawn(record_with_first_ead_reply_dropped(rx));
+        let mut runtime = test_runtime(tx, split_members(481));
+        let id = esi(1);
+        let config = segment(id, &[101, 103]);
+        let mut allocator = rustbgpd_evpn::EsiLabelAllocator::new();
+        let mut state = build_segment_state(&runtime, config.clone(), &mut allocator).unwrap();
+        let mut pending = PendingRibOps::new();
+        prepare_segment_startup(&runtime, &mut state, false);
+        startup_segment_state(&runtime, &mut state, &mut pending).await;
+        let mut states = HashMap::from([(id, state)]);
+        apply_test_runtime_snapshot(
+            &mut runtime,
+            &mut states,
+            &mut allocator,
+            Arc::new(split_members(480)),
+            vec![config],
+            &mut pending,
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(35)).await;
+        retry_pending_rib_ops(&runtime, &states, &mut pending).await;
+        assert!(pending.is_empty());
+        drop(runtime);
+        let (injects, withdrawn) = record.await.unwrap();
+        let ads: Vec<_> = injects
+            .iter()
+            .filter(|route| matches!(route.route, EvpnRoute::EadPerEs(_)))
+            .collect();
+        assert_eq!(ads.len(), 3);
+        assert!(withdrawn.contains(&ads[1].key()));
+        assert_eq!(ads[2].key(), ads[0].key());
+        let targets: Vec<_> = crate::test_support::wire_extcomms(ads[2])
+            .into_iter()
+            .map(ExtendedCommunity::new)
+            .filter_map(ExtendedCommunity::route_target)
+            .collect();
+        assert_eq!(targets, (1..=480).map(|v| (65000, v)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ead_parts_use_distinct_member_rds_at_standard_boundary() {
+        let rds = [101, 103, 105]
+            .map(|v| (vni(v), rd(65000, v)))
+            .into_iter()
+            .collect();
+        for (count, expected) in [
+            (480, vec![480]),
+            (481, vec![480, 1]),
+            (961, vec![480, 480, 1]),
+        ] {
+            let targets = (1..=count)
+                .map(|value| RouteTarget::TwoOctetAs { asn: 65000, value })
+                .collect();
+            let parts = ead_parts(esi(1), MplsLabel::new(123), &rds, targets);
+            assert_eq!(
+                parts
+                    .values()
+                    .map(|part| part.targets.len())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
