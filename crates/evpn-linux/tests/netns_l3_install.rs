@@ -1017,7 +1017,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
     );
 
     intent_tx
-        .send(actor_intent(1, ip_vrfs, prefixes))
+        .send(actor_intent(1, ip_vrfs.clone(), prefixes.clone()))
         .expect("send L3 intent");
     let install_report = wait_for_report_generation(&mut report_rx, 1).await;
     assert!(
@@ -1234,6 +1234,95 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
             .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
             .await
             .expect("keyed lookup repaired group row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
+            rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::NexthopGroup {
+                nh_id: L3_AA_GROUP_NHID,
+            }
+        )
+    );
+
+    // Suppressed-prefix recovery on the real Linux kernel: delete the group
+    // nexthop (Linux drops the FDB row referencing it too), immediately add a
+    // second prefix behind the same router MAC while the group is absent (so
+    // its InstallL3FdbNhg fails with EINVAL and enters permanent suppression),
+    // then verify periodic drift re-adds the group, unblocks the suppressed
+    // prefix, restores the FDB row, and lets a third prefix install cleanly.
+    assert!(
+        run("ip", &["nexthop", "del", "id", &group_nhid_str])
+            .status
+            .success(),
+        "ip nexthop del group failed"
+    );
+    let fdb_after_nh_del = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&fdb_after_nh_del, &group_mac_str);
+
+    prefixes.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::all_active(
+            v4_prefix([203, 0, 114, 0], 24),
+            vec![nh_a.parse().unwrap(), nh_b.parse().unwrap()],
+            L3VNI,
+            group_router_mac,
+        )
+        .expect("valid second all-active entry"),
+    );
+    intent_tx
+        .send(actor_intent(2, ip_vrfs.clone(), prefixes.clone()))
+        .expect("send second group prefix intent");
+    let _ = wait_for_report_generation(&mut report_rx, 2).await;
+
+    let recover_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut recovered = false;
+    while tokio::time::Instant::now() < recover_deadline {
+        let report = tokio::time::timeout_at(recover_deadline, report_rx.recv())
+            .await
+            .expect("group+suppressed-prefix recovery timed out")
+            .expect("report channel open");
+        let fdb_now = probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
+            .await
+            .expect("keyed lookup during recovery");
+        if report.ip_vrf_installed_routes.get(&vrf_id) == Some(&3)
+            && fdb_now
+                == rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
+                    rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::NexthopGroup {
+                        nh_id: L3_AA_GROUP_NHID,
+                    },
+                )
+        {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "group, FDB row, and suppressed second prefix must all recover on periodic drift"
+    );
+
+    prefixes.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::all_active(
+            v4_prefix([203, 0, 115, 0], 24),
+            vec![nh_a.parse().unwrap(), nh_b.parse().unwrap()],
+            L3VNI,
+            group_router_mac,
+        )
+        .expect("valid third all-active entry"),
+    );
+    intent_tx
+        .send(actor_intent(3, ip_vrfs, prefixes))
+        .expect("send third group prefix intent");
+    let gen3_report = wait_for_report_generation(&mut report_rx, 3).await;
+    assert_eq!(
+        gen3_report.ip_vrf_installed_routes.get(&vrf_id),
+        Some(&4),
+        "third prefix behind the recovered group must install cleanly"
+    );
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
+            .await
+            .expect("keyed lookup after third prefix"),
         rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
             rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::NexthopGroup {
                 nh_id: L3_AA_GROUP_NHID,

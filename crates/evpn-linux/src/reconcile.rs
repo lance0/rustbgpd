@@ -2597,33 +2597,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // its backoff state.
             let planned_l3_keys: BTreeSet<L3OpKey> =
                 l3_plan.ops.iter().filter_map(l3_op_key).collect();
-            let touched_l3_fdb_keys: BTreeSet<(u32, MacAddress)> = l3_plan
-                .ops
-                .iter()
-                .filter_map(|op| match op {
-                    DataplaneOp::AddL3VxlanFdb {
-                        l3vxlan_ifindex,
-                        router_mac,
-                        ..
-                    }
-                    | DataplaneOp::RemoveL3VxlanFdb {
-                        l3vxlan_ifindex,
-                        router_mac,
-                        ..
-                    }
-                    | DataplaneOp::InstallL3FdbNhg {
-                        l3vxlan_ifindex,
-                        router_mac,
-                        ..
-                    }
-                    | DataplaneOp::RemoveL3FdbNhg {
-                        l3vxlan_ifindex,
-                        router_mac,
-                        ..
-                    } => Some((*l3vxlan_ifindex, *router_mac)),
-                    _ => None,
-                })
-                .collect();
             // Retain backoff entries for planned ops AND for currently owned
             // L3VXLAN FDB rows (single-dst or active group) whose drift repair
             // failed transiently so retries follow backoff instead of running
@@ -3055,7 +3028,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         *vrf_id,
                         *l3vxlan_ifindex,
                         *router_mac,
-                        L3FdbKind::SingleDst,
+                        false,
                     )
                     .await
                     {
@@ -3215,7 +3188,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.reconcile_l3_fdb_drift(
                     live,
                     &ready_l3vxlan_ifindex,
-                    &touched_l3_fdb_keys,
                     l3_now_ms,
                     &mut l3_fdb_lookup_cache,
                     &mut blocked_l3_now,
@@ -4639,19 +4611,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// this pass (`l3_live`). Zero extra netlink dumps are issued.
     ///
     /// Rules enforced here:
-    /// - Never compare any `(ifindex, router_mac)` key that this pass's plan
-    ///   installed, replaced, or removed (`touched_l3_fdb_keys`), because
-    ///   `live` was read before those writes executed.
-    /// - Check `live.foreign_fdb` first so an unmarked / foreign-tagged row is
-    ///   never overwritten.
     /// - Require both a `Ready` VRF at `ifindex` and a verified census scope
     ///   at `ifindex` so failed or partial reads perform zero repairs.
-    /// - Attempt at most one repair per key per read; failed repairs back off
-    ///   through `l3_retry`. Log `warn!` on the first repair of a key and
-    ///   `debug!` on subsequent repairs until one full read observes the
-    ///   expected row intact. Mass repairs emit one summary warning per pass.
+    /// - Confirm every suspect row via `prepare_l3_fdb_write` (cached once per
+    ///   key per pass, so rows already written in this pass are skipped with
+    ///   zero extra lookups and live foreign rows are never overwritten).
+    /// - Attempt at most one repair per key per read; failed repairs and
+    ///   lookup errors back off through `l3_retry`, and keys with an existing
+    ///   retry entry run last so one failing key cannot starve healthy keys.
+    ///   Log `warn!` on the first repair of a key (summarized for mass
+    ///   repairs) and `debug!` on repeats until one healthy read clears it.
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "single-destination and group Router-MAC FDB drift share one ordered census pass"
     )]
@@ -4659,7 +4629,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         &mut self,
         live: &crate::l3_adoption::L3AdoptionDump,
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
-        touched_l3_fdb_keys: &BTreeSet<(u32, MacAddress)>,
         l3_now_ms: u64,
         lookup_cache: &mut L3FdbLookupCache,
         blocked_l3_now: &mut BTreeSet<L3OpKey>,
@@ -4699,36 +4668,28 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     expected: AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: g.id },
                 }),
         );
+        // Untried keys go first so one persistently failing key cannot starve
+        // healthy keys behind it when a lookup error stops the pass.
+        candidates.sort_by_key(|c| {
+            self.state
+                .l3_retry
+                .next_due_for(L3OpKey::Fdb {
+                    l3vxlan_ifindex: c.ifindex,
+                    router_mac: c.router_mac,
+                })
+                .is_some()
+        });
         let active_l3_fdb_keys: BTreeSet<(u32, MacAddress)> = candidates
             .iter()
             .map(|c| (c.ifindex, c.router_mac))
             .collect();
 
-        let mut first_repaired_count: usize = 0;
-        let mut first_repaired_sample: Option<(
-            IpVrfId,
-            u32,
-            MacAddress,
-            AdoptedL3VxlanFdbTarget,
-            Option<AdoptedL3VxlanFdbTarget>,
-        )> = None;
-        let mut repeat_repaired_count: usize = 0;
-        let mut failed_repair_count: usize = 0;
-        let mut failed_repair_sample: Option<(
-            IpVrfId,
-            u32,
-            MacAddress,
-            AdoptedL3VxlanFdbTarget,
-            u32,
-            String,
-        )> = None;
+        let mut first_repaired: usize = 0;
+        let mut failed_repairs: usize = 0;
 
         for (idx, candidate) in candidates.iter().copied().enumerate() {
             self.state.progress.checkpoint();
             let key = (candidate.ifindex, candidate.router_mac);
-            if touched_l3_fdb_keys.contains(&key) {
-                continue;
-            }
             if ready_l3vxlan_ifindex.get(&candidate.vrf_id) != Some(&candidate.ifindex)
                 || live
                     .verified_scopes
@@ -4757,17 +4718,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 *l3_pass_had_failures = true;
                 continue;
             }
-            // Confirm with one keyed lookup (and delete an owned opposite-kind
-            // row if present) right before writing. Stops at the first lookup
-            // error in the pass so a failing netlink socket cannot stall across
-            // thousands of keys.
+            let want_nhg = matches!(
+                candidate.expected,
+                AdoptedL3VxlanFdbTarget::NexthopGroup { .. }
+            );
             let (confirmed, kind_mismatch, repair_result) = match prepare_l3_fdb_write(
                 &mut self.dataplane,
                 lookup_cache,
                 candidate.vrf_id,
                 candidate.ifindex,
                 candidate.router_mac,
-                L3FdbKind::of_target(candidate.expected),
+                want_nhg,
             )
             .await
             {
@@ -4796,13 +4757,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 L3FdbWriteGuard::LookupFailed(e) => {
                     *l3_pass_had_failures = true;
+                    let _ = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     tracing::warn!(
                         error = %e,
                         vrf_id = candidate.vrf_id.as_u32(),
                         l3vxlan_ifindex = candidate.ifindex,
                         router_mac = %candidate.router_mac,
                         remaining = candidates.len().saturating_sub(idx + 1),
-                        "drift: keyed L3VXLAN FDB confirmation lookup failed; stopping L3 FDB drift check until next read"
+                        "drift: keyed L3VXLAN FDB confirmation lookup failed; retrying on backoff"
                     );
                     break;
                 }
@@ -4850,16 +4812,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.l3_retry.record_success(op_key);
                     self.state.fdb_nhg_drift_since_report.l3_fdb_repaired += 1;
                     if self.state.warned_l3_fdb_drift.insert(key) {
-                        first_repaired_count += 1;
-                        first_repaired_sample.get_or_insert((
-                            candidate.vrf_id,
-                            candidate.ifindex,
-                            candidate.router_mac,
-                            candidate.expected,
-                            confirmed,
-                        ));
-                    } else {
-                        repeat_repaired_count += 1;
+                        first_repaired += 1;
                     }
                     tracing::debug!(
                         vrf_id = candidate.vrf_id.as_u32(),
@@ -4876,17 +4829,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     let retry_in_ms =
                         u32::try_from(next_due_ms.saturating_sub(l3_now_ms)).unwrap_or(u32::MAX);
-                    failed_repair_count += 1;
-                    failed_repair_sample.get_or_insert_with(|| {
-                        (
-                            candidate.vrf_id,
-                            candidate.ifindex,
-                            candidate.router_mac,
-                            candidate.expected,
-                            retry_in_ms,
-                            e.to_string(),
-                        )
-                    });
+                    failed_repairs += 1;
                     tracing::debug!(
                         error = %e,
                         retry_in_ms,
@@ -4901,45 +4844,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        if let Some((vrf_id, ifindex, router_mac, expected, observed)) = first_repaired_sample {
-            if first_repaired_count == 1 {
-                tracing::warn!(
-                    vrf_id = vrf_id.as_u32(),
-                    l3vxlan_ifindex = ifindex,
-                    %router_mac,
-                    ?expected,
-                    ?observed,
-                    "drift: repaired missing or mismatched L3VXLAN Router-MAC FDB row"
-                );
-            } else {
-                tracing::warn!(
-                    repaired = first_repaired_count,
-                    first_vrf_id = vrf_id.as_u32(),
-                    first_l3vxlan_ifindex = ifindex,
-                    first_router_mac = %router_mac,
-                    first_expected = ?expected,
-                    first_observed = ?observed,
-                    "drift: repaired multiple missing or mismatched L3VXLAN Router-MAC FDB rows"
-                );
-            }
-        }
-        if repeat_repaired_count > 0 {
-            tracing::debug!(
-                repaired = repeat_repaired_count,
-                "drift: repaired L3VXLAN Router-MAC FDB rows again (suppressed repeat warning)"
+        if first_repaired > 0 {
+            tracing::warn!(
+                repaired = first_repaired,
+                "drift: repaired missing or mismatched L3VXLAN Router-MAC FDB row(s)"
             );
         }
-        if let Some((vrf_id, ifindex, router_mac, expected, retry_in_ms, error)) =
-            failed_repair_sample
-        {
+        if failed_repairs > 0 {
             tracing::warn!(
-                failed = failed_repair_count,
-                %error,
-                retry_in_ms,
-                vrf_id = vrf_id.as_u32(),
-                l3vxlan_ifindex = ifindex,
-                %router_mac,
-                ?expected,
+                failed = failed_repairs,
                 "drift: failed to repair L3VXLAN Router-MAC FDB row(s); retrying on backoff"
             );
         }
@@ -5028,6 +4941,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 Ok(()) => {
                     self.state.fdb_nhg_drift_since_report.groups_replaced += 1;
+                    // Re-creating a deleted group unblocks any prefix whose
+                    // `InstallL3FdbNhg` was permanently suppressed while the
+                    // group ID was missing from the kernel.
+                    self.state.l3_permanent_failures.retain(
+                        |k, _| !matches!(k, L3OpKey::Group { group_key, .. } if group_key == key),
+                    );
                     tracing::info!(
                         id = *g_id,
                         ?key,
@@ -9703,22 +9622,6 @@ where
     }
 }
 
-/// ADR-0090 L3 all-active coordinator. Mirrors the L2 FDB-NHG
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum L3FdbKind {
-    SingleDst,
-    NexthopGroup,
-}
-
-impl L3FdbKind {
-    fn of_target(target: AdoptedL3VxlanFdbTarget) -> Self {
-        match target {
-            AdoptedL3VxlanFdbTarget::SingleDst { .. } => Self::SingleDst,
-            AdoptedL3VxlanFdbTarget::NexthopGroup { .. } => Self::NexthopGroup,
-        }
-    }
-}
-
 /// Per-pass cache of live keyed L3VXLAN FDB lookups: at most one lookup per
 /// `(l3vxlan_ifindex, router_mac)` per pass, and zero further lookups once any
 /// lookup fails in that pass.
@@ -9767,7 +9670,7 @@ async fn prepare_l3_fdb_write<D>(
     vrf_id: IpVrfId,
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
-    want_kind: L3FdbKind,
+    want_nhg: bool,
 ) -> L3FdbWriteGuard
 where
     D: Dataplane + crate::dataplane::NexthopOps,
@@ -9802,7 +9705,8 @@ where
             kind_mismatch: false,
         },
         crate::dataplane::L3VxlanFdbLookup::Owned(actual) => {
-            if L3FdbKind::of_target(actual) == want_kind {
+            let actual_nhg = matches!(actual, AdoptedL3VxlanFdbTarget::NexthopGroup { .. });
+            if actual_nhg == want_nhg {
                 L3FdbWriteGuard::Ready {
                     observed: Some(actual),
                     kind_mismatch: false,
@@ -9826,6 +9730,7 @@ where
     }
 }
 
+/// ADR-0090 L3 all-active coordinator. Mirrors the L2 FDB-NHG
 /// ordering, but uses the L3 NHID tag ranges and a direct L3VXLAN
 /// FDB row keyed by ifindex rather than VNI/link-cache lookup.
 async fn apply_l3_nhg_op<D>(
@@ -9906,6 +9811,15 @@ where
         return Err(crate::error::DataplaneError::InvalidArgument(format!(
             "ADR-0090: L3 FDB-NHG install for {group_key:?} requires at least two members"
         )));
+    }
+    if lookup_cache.failed
+        && !lookup_cache
+            .by_key
+            .contains_key(&(l3vxlan_ifindex, router_mac))
+    {
+        return Err(crate::error::DataplaneError::Other(
+            "L3VXLAN FDB keyed lookup skipped after earlier failure in this pass".to_owned(),
+        ));
     }
 
     let mut new_members: Vec<(std::net::IpAddr, u32)> = Vec::new();
@@ -9994,7 +9908,7 @@ where
         group_key.vrf_id,
         l3vxlan_ifindex,
         router_mac,
-        L3FdbKind::NexthopGroup,
+        true,
     )
     .await
     {
@@ -14557,7 +14471,6 @@ mod accepted_probe_tests {
         ready.insert(vrf_id, ifindex);
         let mut empty_live = crate::l3_adoption::L3AdoptionDump::default();
         empty_live.verified_scopes.insert(vrf_id, (101, ifindex));
-        let touched = BTreeSet::new();
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
         let dispatch = tracing::Dispatch::new(WarnCounter {
             warns: warns.clone(),
@@ -14574,7 +14487,6 @@ mod accepted_probe_tests {
                         .reconcile_l3_fdb_drift(
                             live,
                             &ready,
-                            &touched,
                             now_ms,
                             &mut lookup_cache,
                             &mut blocked,
@@ -14647,7 +14559,6 @@ mod accepted_probe_tests {
             crate::l3_diff::L3ResolutionReceipt { vrf_id, value: dst },
         );
 
-        let touched = BTreeSet::new();
         let mut blocked = BTreeSet::new();
         let mut had_failures = false;
 
@@ -14661,7 +14572,6 @@ mod accepted_probe_tests {
             .reconcile_l3_fdb_drift(
                 &verified_live,
                 &empty_ready,
-                &touched,
                 0,
                 &mut lookup_cache,
                 &mut blocked,
@@ -14684,7 +14594,6 @@ mod accepted_probe_tests {
             .reconcile_l3_fdb_drift(
                 &unverified_live,
                 &ready,
-                &touched,
                 1_000,
                 &mut lookup_cache,
                 &mut blocked,
