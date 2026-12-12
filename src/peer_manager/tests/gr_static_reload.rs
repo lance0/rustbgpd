@@ -1267,6 +1267,34 @@ async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_route
 /// admission. Its retention claim is inherited from a real session that
 /// bound one, so the manager observes the same outstanding obligation a
 /// production actor publishes.
+/// Create one genuine `RetainedConnectionState` carrying a bound import
+/// retention claim (via a real retained Idle session) so unit tests can inherit
+/// it into lightweight stub peers without spawning hundreds of TCP sessions.
+pub(super) async fn bound_import_retention_state()
+-> rustbgpd_transport::handle::RetainedConnectionState {
+    use rustbgpd_transport::ImportPolicyInstall;
+
+    let fixture = retained_source().await;
+    send_import_install(
+        &fixture,
+        Some(named_deny_policy_chain(&[Some("held")])),
+        ImportPolicyInstall::Change,
+    )
+    .await
+    .expect("the retained Idle session acknowledges a forward import install");
+    assert!(
+        fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .capture_import_retention_purge(),
+        "the acknowledged change binds its purge"
+    );
+    let retained_state = fixture.mgr.peers[&key(SOURCE)]
+        .handle()
+        .retained_connection_state();
+    fixture.rib_task.abort();
+    retained_state
+}
+
 #[tokio::test]
 async fn content_equal_retry_with_an_unconfirmed_purge_is_not_reported_clean() {
     use rustbgpd_transport::ImportPolicyInstall;

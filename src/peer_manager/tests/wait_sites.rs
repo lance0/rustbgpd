@@ -4389,7 +4389,24 @@ impl HonorKnobKind {
     }
 }
 
-fn spawn_honor_test_session(addr: IpAddr, silent: Arc<AtomicBool>) -> PeerHandle {
+#[derive(Clone, Copy)]
+enum HonorMiddleMode {
+    /// Park every command (install + post-install state query time out).
+    Silent,
+    /// Accept install and report Established, then park `SendRouteRefresh` (Route Refresh).
+    StallRouteRefresh,
+    /// Delay 400 ms on `UpdateImportPolicy`, then refuse with `RouteRefreshUnsupported`.
+    SlowRefusedInstall,
+    /// Park `QueryState` during RFC 8212 import-presence qualification.
+    StallQualifyState,
+    /// Accept install, state, and refresh immediately, then delay 400 ms on `PurgeImportRetention`.
+    SlowRetentionPurge,
+}
+
+fn spawn_honor_test_session(
+    addr: IpAddr,
+    middle_mode: Arc<std::sync::Mutex<Option<HonorMiddleMode>>>,
+) -> PeerHandle {
     let (commands, mut receiver) = mpsc::channel::<PeerCommand>(16);
     let (publication, counters) =
         tokio::sync::watch::channel(Some(installed_policy(1, Some(&PolicyChain::new(vec![])))));
@@ -4400,18 +4417,48 @@ fn spawn_honor_test_session(addr: IpAddr, silent: Arc<AtomicBool>) -> PeerHandle
             if matches!(command, PeerCommand::Shutdown) {
                 break;
             }
-            if silent.load(Ordering::SeqCst) {
-                // Keep reply channels open without answering so the manager
-                // waits out the full per-session timeout.
-                parked_commands.push(command);
-                continue;
+            let mode = *middle_mode.lock().unwrap();
+            match (mode, command) {
+                (Some(HonorMiddleMode::Silent), cmd)
+                | (
+                    Some(HonorMiddleMode::StallRouteRefresh),
+                    cmd @ PeerCommand::SendRouteRefresh { .. },
+                )
+                | (
+                    Some(HonorMiddleMode::StallQualifyState),
+                    cmd @ PeerCommand::QueryState { .. },
+                ) => {
+                    // Keep reply channels open without answering so the manager
+                    // waits out the full per-session timeout.
+                    parked_commands.push(cmd);
+                }
+                (
+                    Some(HonorMiddleMode::SlowRefusedInstall),
+                    PeerCommand::UpdateImportPolicy { reply, .. },
+                ) => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = reply.send(Err(
+                        rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported,
+                    ));
+                }
+                (
+                    Some(HonorMiddleMode::SlowRetentionPurge),
+                    PeerCommand::PurgeImportRetention { reply },
+                ) => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = reply.send(Ok(()));
+                }
+                (_, cmd) => {
+                    if let PeerCommand::UpdateImportPolicy { policy, .. } = &cmd {
+                        import_generation += 1;
+                        publication.send_replace(Some(installed_policy(
+                            import_generation,
+                            policy.as_deref(),
+                        )));
+                    }
+                    answer_session(cmd, addr, true, false);
+                }
             }
-            if let PeerCommand::UpdateImportPolicy { policy, .. } = &command {
-                import_generation += 1;
-                publication
-                    .send_replace(Some(installed_policy(import_generation, policy.as_deref())));
-            }
-            answer_session(command, addr, true, false);
         }
         drop(parked_commands);
         drop(publication);
@@ -4430,31 +4477,126 @@ fn honor_walk_peer_ip(index: usize) -> IpAddr {
     ))
 }
 
-/// Insert `silent_count + 2` EBGP peers and mark the exact first and last peers
+/// Insert `middle_count + 2` EBGP peers and mark the exact first and last peers
 /// in `PeerTable` iteration order as healthy with `pending_export_apply = true`
-/// (all peers in between stay silent). This keeps the walk ordering
+/// (all peers in between run `mode`). This keeps the walk ordering
 /// deterministic regardless of hash-map iteration seed.
-fn populate_honor_walk_peers(manager: &mut PeerManager, silent_count: usize) -> (IpAddr, IpAddr) {
-    let mut flags = HashMap::new();
-    for index in 0..(silent_count + 2) {
+fn populate_honor_walk_peers_with_mode(
+    manager: &mut PeerManager,
+    middle_count: usize,
+    mode: HonorMiddleMode,
+    retained: Option<&rustbgpd_transport::handle::RetainedConnectionState>,
+) -> (IpAddr, IpAddr) {
+    let mut modes = HashMap::new();
+    for index in 0..(middle_count + 2) {
         let addr = honor_walk_peer_ip(index);
-        let silent = Arc::new(AtomicBool::new(true));
-        let handle = spawn_honor_test_session(addr, Arc::clone(&silent));
+        let cell = Arc::new(std::sync::Mutex::new(Some(mode)));
+        let handle = spawn_honor_test_session(addr, Arc::clone(&cell));
         insert_test_managed_peer(manager, addr, handle, false);
-        flags.insert(addr, silent);
+        modes.insert(addr, cell);
     }
     let order: Vec<PeerKey> = manager.peers.iter().map(|(k, _)| k.clone()).collect();
     let first = order.first().expect("non-empty peers").clone();
     let last = order.last().expect("non-empty peers").clone();
     for endpoint in [&first, &last] {
-        flags[&endpoint.address].store(false, Ordering::SeqCst);
+        *modes[&endpoint.address].lock().unwrap() = None;
         manager
             .peers
             .get_mut(endpoint)
             .unwrap()
             .pending_export_apply = true;
     }
+    for endpoint in order.iter().skip(1).take(middle_count) {
+        let (handle, state) = manager.peers.get_mut_with_handle(endpoint).unwrap();
+        if matches!(mode, HonorMiddleMode::StallQualifyState) {
+            state.import_policy = Some(crate::config::reserved_rfc8212_deny_chain(
+                crate::config::RFC8212_MISSING_IMPORT_POLICY,
+            ));
+        }
+        if let Some(retained_state) = retained {
+            handle.inherit_retained_connection(retained_state);
+        }
+    }
     (first.address, last.address)
+}
+
+fn populate_honor_walk_peers(manager: &mut PeerManager, silent_count: usize) -> (IpAddr, IpAddr) {
+    populate_honor_walk_peers_with_mode(manager, silent_count, HonorMiddleMode::Silent, None)
+}
+
+async fn assert_honor_walk_exclusion_preserves_later_rib_step(
+    kind: HonorKnobKind,
+    middle_count: usize,
+    mode: HonorMiddleMode,
+    retained: Option<&rustbgpd_transport::handle::RetainedConnectionState>,
+    expected_failures: usize,
+) {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
+    let rib_replacements = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let recorded = Arc::clone(&rib_replacements);
+    let rib = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::ReplacePeerExportPolicy { peer, reply, .. } = update {
+                recorded.lock().unwrap().push(peer);
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+    let mut manager = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+
+    let (first, last) =
+        populate_honor_walk_peers_with_mode(&mut manager, middle_count, mode, retained);
+
+    let started = tokio::time::Instant::now();
+    let outcome = kind.apply(&mut manager, true).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed > RIB_BATCH_REPLY_TIMEOUT,
+        "session waits must push wall time past the 2-minute RIB budget (elapsed={elapsed:?})"
+    );
+    match outcome {
+        Ok(()) => assert_eq!(
+            expected_failures, 0,
+            "expected {expected_failures} middle failures, got Ok(())"
+        ),
+        Err(err) => {
+            assert_eq!(
+                err.failed.len(),
+                expected_failures,
+                "only the {expected_failures} middle peers should fail; later healthy peer failed: {:?}",
+                err.failed.iter().find(|(peer, _)| peer.address == last)
+            );
+            assert!(
+                !err.failed.iter().any(|(peer, _)| peer.address == last),
+                "healthy peer {last} must not fail its RIB step after session waits"
+            );
+        }
+    }
+    assert!(
+        !manager.peers[&key(last)].pending_export_apply,
+        "healthy peer {last} must clear pending_export_apply after RIB success"
+    );
+    assert_eq!(
+        rib_replacements.lock().unwrap().as_slice(),
+        &[PeerId::from_addr(first), PeerId::from_addr(last)]
+    );
+
+    for (_, managed) in manager.peers.drain() {
+        managed.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
+    drop(manager);
+    rib.await.unwrap();
 }
 
 /// Time spent waiting on silent sessions during an honor-knob walk must not
@@ -4465,74 +4607,102 @@ async fn honor_walk_silent_sessions_do_not_exhaust_rib_budget_for_later_healthy_
     const SILENT_COUNT: usize = 205;
 
     for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
-        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
-        let rib_replacements = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
-        let recorded = Arc::clone(&rib_replacements);
-        let rib = tokio::spawn(async move {
-            while let Some(update) = rib_rx.recv().await {
-                if let RibUpdate::ReplacePeerExportPolicy { peer, reply, .. } = update {
-                    recorded.lock().unwrap().push(peer);
-                    let _ = reply.send(Ok(()));
-                }
-            }
-        });
-        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
-        let mut manager = PeerManager::new(
-            cmd_rx,
-            65001,
-            Ipv4Addr::new(10, 0, 0, 1),
-            None,
-            None,
-            BgpMetrics::new(),
-            rib_tx,
-            None,
-        );
-
-        let (first, last) = populate_honor_walk_peers(&mut manager, SILENT_COUNT);
-
-        let started = tokio::time::Instant::now();
-        let err = kind
-            .apply(&mut manager, true)
-            .await
-            .expect_err("silent peers must be reported in the partial result");
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed > RIB_BATCH_REPLY_TIMEOUT,
-            "silent sessions must push wall time past the 2-minute RIB budget (elapsed={elapsed:?})"
-        );
-        assert_eq!(
-            err.failed.len(),
+        assert_honor_walk_exclusion_preserves_later_rib_step(
+            kind,
             SILENT_COUNT,
-            "only the {SILENT_COUNT} silent sessions should fail; later healthy peer failed: {:?}",
-            err.failed.iter().find(|(peer, _)| peer.address == last)
-        );
-        assert!(
-            !err.failed.iter().any(|(peer, _)| peer.address == last),
-            "healthy peer {last} must not fail its RIB step after silent sessions"
-        );
-        assert!(
-            !manager.peers[&key(last)].pending_export_apply,
-            "healthy peer {last} must clear pending_export_apply after RIB success"
-        );
-        assert_eq!(
-            rib_replacements.lock().unwrap().as_slice(),
-            &[PeerId::from_addr(first), PeerId::from_addr(last)]
-        );
-
-        for (_, managed) in manager.peers.drain() {
-            managed.into_parts().0.shutdown().await.unwrap().unwrap();
-        }
-        drop(manager);
-        rib.await.unwrap();
+            HonorMiddleMode::Silent,
+            None,
+            SILENT_COUNT,
+        )
+        .await;
     }
 }
 
-/// A RIB that stops answering still ends the honor walk after
-/// `RIB_BATCH_REPLY_TIMEOUT`, and subsequent silent-session exclusions must
-/// never resurrect an already-expired budget.
+/// Sessions that accept import-policy install and answer state queries but
+/// never answer Route Refresh (> 240 x 500 ms) must not exhaust the shared
+/// RIB budget for later peers that owe an export update.
 #[tokio::test(start_paused = true)]
-async fn honor_walk_stalled_rib_still_expires_and_silent_sessions_do_not_resurrect_it() {
+async fn honor_walk_route_refresh_waits_do_not_exhaust_rib_budget() {
+    // 245 peers x 500 ms Route Refresh timeout = 122.5 s > 2 min.
+    const COUNT: usize = 245;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        assert_honor_walk_exclusion_preserves_later_rib_step(
+            kind,
+            COUNT,
+            HonorMiddleMode::StallRouteRefresh,
+            None,
+            COUNT,
+        )
+        .await;
+    }
+}
+
+/// Slow session refusals on import-policy install (`refused_unchanged` early
+/// return) must not exhaust the shared RIB budget for later peers.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_refused_install_waits_do_not_exhaust_rib_budget() {
+    // 305 peers x 400 ms refused install = 122 s > 2 min.
+    const COUNT: usize = 305;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        assert_honor_walk_exclusion_preserves_later_rib_step(
+            kind,
+            COUNT,
+            HonorMiddleMode::SlowRefusedInstall,
+            None,
+            COUNT,
+        )
+        .await;
+    }
+}
+
+/// RFC 8212 import-presence qualification state queries must not exhaust the
+/// shared RIB budget for later peers.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_rfc8212_qualify_waits_do_not_exhaust_rib_budget() {
+    // 1205 peers x 100 ms state query timeout = 120.5 s > 2 min.
+    const COUNT: usize = 1205;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        assert_honor_walk_exclusion_preserves_later_rib_step(
+            kind,
+            COUNT,
+            HonorMiddleMode::StallQualifyState,
+            None,
+            COUNT,
+        )
+        .await;
+    }
+}
+
+/// Standalone import-retention purge waits after each peer's apply must not
+/// exhaust the shared RIB budget for later peers (both honor-knob loops).
+#[tokio::test]
+async fn honor_walk_retention_purge_waits_do_not_exhaust_rib_budget() {
+    // 305 peers x 400 ms PurgeImportRetention = 122 s > 2 min.
+    const COUNT: usize = 305;
+
+    // Acquire one genuine bound retention state on real time before pausing.
+    let retained_state = Box::pin(super::gr_static_reload::bound_import_retention_state()).await;
+    tokio::time::pause();
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        assert_honor_walk_exclusion_preserves_later_rib_step(
+            kind,
+            COUNT,
+            HonorMiddleMode::SlowRetentionPurge,
+            Some(&retained_state),
+            0,
+        )
+        .await;
+    }
+}
+
+/// A RIB that stops answering still exhausts the walk's two-minute RIB
+/// budget and stays expired across later silent sessions.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_stalled_rib_stays_expired_across_later_silent_sessions() {
     const SILENT_COUNT: usize = 3;
 
     for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {

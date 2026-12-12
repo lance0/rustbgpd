@@ -579,14 +579,15 @@ impl PolicySnapshotFailure {
 /// than at construction so session-side work that runs before the first RIB
 /// command does not consume it.
 ///
-/// A walk that never calls [`Self::progressed`] is bounded in total: every
-/// RIB wait shares the one absolute deadline (the honor-knob fan-outs and
-/// the RFC 8212 presence proofs). The export-policy snapshot's forward walk
-/// and its rollback call `progressed` after each completed unit, which makes
-/// the budget a stall detector: it expires `RIB_BATCH_REPLY_TIMEOUT` after
-/// the last completed unit, so a walk that keeps completing units finishes
-/// however long it takes, inside the owner's settlement budget, and only a
-/// RIB that stops answering ends it.
+/// A walk that never calls [`Self::progressed`] is bounded in total RIB wait
+/// time: every RIB wait shares one deadline (the honor-knob fan-outs and the
+/// RFC 8212 presence proofs), while per-peer session waits are excluded via
+/// [`Self::exclude_since`] so slow or silent sessions do not count against it.
+/// The export-policy snapshot's forward walk and its rollback call `progressed`
+/// after each completed unit, which makes the budget a stall detector: it
+/// expires `RIB_BATCH_REPLY_TIMEOUT` after the last completed unit, so a walk
+/// that keeps completing units finishes however long it takes, inside the
+/// owner's settlement budget, and only a RIB that stops answering ends it.
 #[derive(Default)]
 pub(super) struct LazyRibBudget(Option<tokio::time::Instant>);
 
@@ -606,13 +607,12 @@ impl LazyRibBudget {
         self.0 = Some(self.0.map_or(renewed, |deadline| deadline.max(renewed)));
     }
 
-    /// Do not charge this proof budget for other work that ran since
-    /// `since`: an anchored, not-yet-expired deadline moves later by that
-    /// elapsed time. An already-expired deadline never moves forward.
+    /// Do not charge this budget for non-RIB work (such as session waits) that
+    /// ran since `since`: an anchored deadline moves later by that elapsed
+    /// time. An already-expired deadline (`deadline <= since`) remains expired
+    /// (`<= now`) after adding `now - since`.
     fn exclude_since(&mut self, since: tokio::time::Instant) {
-        if let Some(deadline) = &mut self.0
-            && *deadline > since
-        {
+        if let Some(deadline) = &mut self.0 {
             *deadline += since.elapsed();
         }
     }
@@ -1579,7 +1579,7 @@ impl PeerManager {
     /// This proof rides the RIB manager's primary lane, so it waits behind the
     /// same backlog an export replacement does and is bounded the same way:
     /// `rib_budget` is `Some` for a step of an `O(peers)` walk, whose steps
-    /// all share one absolute admission-and-reply budget, and `None` for the
+    /// all share one admission-and-reply budget (excluding session waits), and `None` for the
     /// single inline qualification of an owned hot update
     /// ([`Self::update_runtime_policies_in_place`]), which waits for the RIB: its
     /// settlement owner bounds it, and a miss there fences.
@@ -2442,7 +2442,8 @@ impl PeerManager {
             self.require_rib_room_for(&targets, context.operator_reads)
                 .await?;
         }
-        // The presence proofs share one absolute budget among themselves.
+        // The presence proofs share one RIB budget among themselves (excluding
+        // session waits).
         // The walks that follow are stall-bounded from their own first RIB
         // command: a budget the preflight anchored would already be spent
         // by the time a long cohort transition hands over to the remainder.
@@ -7745,8 +7746,9 @@ impl PeerManager {
         let targeted = targets.len();
 
         let mut failures: Vec<(PeerKey, String)> = Vec::new();
-        // One absolute RIB budget for the whole fan-out, for the same reason
-        // the authoritative snapshot walk has one.
+        // One shared RIB budget for the whole fan-out: session waits are
+        // excluded via `exclude_since`, so only RIB wait time counts against
+        // the two-minute limit.
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
@@ -7898,8 +7900,9 @@ impl PeerManager {
         let targeted = targets.len();
 
         let mut failures: Vec<(PeerKey, String)> = Vec::new();
-        // One absolute RIB budget for the whole fan-out, for the same reason
-        // the authoritative snapshot walk has one.
+        // One shared RIB budget for the whole fan-out: session waits are
+        // excluded via `exclude_since`, so only RIB wait time counts against
+        // the two-minute limit.
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
