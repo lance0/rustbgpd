@@ -5,9 +5,9 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
-- Update decoding allocates less: on the 2026-09-30 RIS rrc03 updates file
-  (114,609 UPDATEs), a counting allocator measured 9.583 allocations per
-  UPDATE before and 7.796 after, 18.7% fewer. Non-Add-Path IPv4 NLRI is
+- Update decoding makes 18.7% fewer heap allocations on the 2026-09-30 RIS
+  rrc03 updates file (114,609 UPDATEs): a counting allocator measured 9.583
+  allocations per UPDATE before and 7.796 after. Non-Add-Path IPv4 NLRI is
   decoded directly into entries, short large-community lists deduplicate
   without a set, and the attribute vector is presized to eight entries
   (empty attribute blocks still allocate nothing). No public API change.

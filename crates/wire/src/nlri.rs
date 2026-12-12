@@ -96,6 +96,7 @@ fn decode_nlri_mapped<T>(
         let prefix_len = buf[0];
         buf = &buf[1..];
         if prefix_len > 32 {
+            // Include the length byte + available address bytes in error data
             let addr_bytes = usize::from(prefix_len.div_ceil(8)).min(buf.len());
             return Err(DecodeError::InvalidNetworkField {
                 detail: format!("NLRI prefix length {prefix_len} exceeds 32"),
@@ -104,6 +105,8 @@ fn decode_nlri_mapped<T>(
         }
         let byte_count = usize::from(prefix_len.div_ceil(8));
         if buf.len() < byte_count {
+            // Truncated NLRI is also an Invalid Network Field, not a header
+            // framing error. Include the length byte + available bytes.
             return Err(DecodeError::InvalidNetworkField {
                 detail: format!(
                     "NLRI truncated: prefix length {prefix_len} requires \

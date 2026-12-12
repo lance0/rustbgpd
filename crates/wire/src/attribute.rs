@@ -962,6 +962,7 @@ pub struct RawAttribute {
     /// Raw attribute value bytes.
     pub data: Bytes,
 }
+
 /// Most UPDATEs carry four to six path attributes; eight also covers the
 /// seven-attribute tail seen on the RIS rrc03 replay. The capacity is fixed,
 /// so a peer-chosen attribute section length cannot make this allocation
@@ -6639,6 +6640,7 @@ mod tests {
         let attrs = decode_path_attributes(&buf, true, &[]).unwrap();
         assert_eq!(attrs, vec![PathAttribute::LargeCommunities(vec![b, a])]);
     }
+
     #[test]
     fn large_community_dedup_work_stays_bounded() {
         LARGE_COMMUNITY_LINEAR_COMPARISONS.with(|count| count.set(0));
