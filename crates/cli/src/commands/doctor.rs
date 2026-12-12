@@ -646,9 +646,12 @@ fn tail_file(path: &Path, n: usize, max_bytes: u64) -> std::io::Result<(String, 
         return Ok((tail_lines(&text, n), false));
     }
     let start = file.metadata()?.len().saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start))?;
+    // Start one byte early so a newline exactly at the window boundary is
+    // read and dropped, instead of dropping the complete line after it.
+    let window = if start == 0 { 0 } else { start - 1 };
+    file.seek(SeekFrom::Start(window))?;
     let mut bytes = Vec::new();
-    file.take(max_bytes).read_to_end(&mut bytes)?;
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
     let text = if start == 0 {
         text.as_ref()
@@ -7642,6 +7645,14 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             .join("\n");
         assert_eq!(tail, expected);
         assert!(!short, "five lines fit in the cap");
+    }
+
+    #[test]
+    fn tail_file_keeps_a_line_that_starts_right_after_the_window() {
+        let (_dir, path) = write_log("boundary.log", b"head\none\ntwo\n");
+        let (tail, short) = tail_file(&path, 2, 8).unwrap();
+        assert_eq!(tail, "one\ntwo");
+        assert!(!short, "the window holds both requested lines");
     }
 
     #[test]
