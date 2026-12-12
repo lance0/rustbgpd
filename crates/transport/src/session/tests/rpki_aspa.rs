@@ -176,7 +176,7 @@ fn aspa_first_as_mismatch_preserves_ibgp_and_family_scope() {
     internal_role_session.config.peer.local_role = Some(BgpRole::Peer);
     install_test_negotiated_session(&mut internal_role_session, negotiated_session(65001, false));
     assert_eq!(
-        internal_role_session.aspa_first_as_mismatch(false, true, &attrs),
+        internal_role_session.aspa_first_as_mismatch(false, true, &attrs, None),
         None,
         "the ASPA first-AS precondition is not applied to iBGP"
     );
@@ -185,14 +185,14 @@ fn aspa_first_as_mismatch_preserves_ibgp_and_family_scope() {
     external_role_session.config.peer.local_role = Some(BgpRole::Peer);
     install_test_negotiated_session(&mut external_role_session, negotiated_session(65002, false));
     assert_eq!(
-        external_role_session.aspa_first_as_mismatch(true, false, &attrs),
+        external_role_session.aspa_first_as_mismatch(true, false, &attrs, None),
         None,
         "the draft check is scoped to IPv4/IPv6 unicast announcements"
     );
 
     let empty_path = [PathAttribute::AsPath(AsPath { segments: vec![] })];
     assert_eq!(
-        external_role_session.aspa_first_as_mismatch(true, true, &empty_path),
+        external_role_session.aspa_first_as_mismatch(true, true, &empty_path, None),
         Some((None, 65002)),
         "an AS_PATH with no ordered first AS fails the neighbor-AS check"
     );
@@ -203,7 +203,7 @@ fn aspa_first_as_mismatch_preserves_ibgp_and_family_scope() {
         ],
     })];
     assert_eq!(
-        external_role_session.aspa_first_as_mismatch(true, true, &split_sequence),
+        external_role_session.aspa_first_as_mismatch(true, true, &split_sequence, None),
         Some((Some(65003), 65002)),
         "the first ordered ASN may be in a later AS_SEQUENCE"
     );
@@ -214,7 +214,7 @@ fn aspa_first_as_mismatch_preserves_ibgp_and_family_scope() {
         ],
     })];
     assert_eq!(
-        external_role_session.aspa_first_as_mismatch(true, true, &with_as_set),
+        external_role_session.aspa_first_as_mismatch(true, true, &with_as_set, None),
         None,
         "AS_SET disposition remains outside the neighbor-AS gate"
     );
@@ -1750,4 +1750,70 @@ async fn as_trans_peer_missing_as4_path_and_longer_as4_path_boundaries() {
     };
     assert_eq!(announced.len(), 1);
     assert_eq!(announced[0].prefix, Prefix::V4(replay_prefix));
+}
+
+/// On a peer that negotiated the 4-octet AS capability, the first-AS check
+/// must use the decoded 4-octet `AS_PATH` and never read the raw 2-octet
+/// prefix of the attribute. Both UPDATEs below would invert their verdict if
+/// the first two wire bytes of the 4-octet ASN were inspected:
+/// - `[0x0000_FA56]` (64086) has high 16 bits `0x0000 != 64086`, yet must pass;
+/// - `[0xFA56_0001]` (4199940097) has high 16 bits `0xFA56 == 64086`, yet must fail.
+#[tokio::test]
+async fn four_octet_capable_peer_ignores_raw_two_byte_as_path() {
+    let peer_asn: u32 = 0xFA56; // 64086
+    let spoofed_4byte_with_matching_high_u16: u32 = 0xFA56_0001; // 4_199_940_097
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, peer_asn);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, peer_asn).await;
+    while rib_rx.try_recv().is_ok() {}
+    install_test_negotiated_session(&mut session, negotiated_session(peer_asn, false));
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    session
+        .process_update(aspa_first_as_update(prefix, peer_asn, true))
+        .await;
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx
+        .try_recv()
+        .expect("matching 4-octet AS_PATH must be accepted")
+    else {
+        panic!("expected initial RoutesReceived");
+    };
+    assert_eq!(announced.len(), 1);
+
+    session
+        .process_update(aspa_first_as_update(
+            prefix,
+            spoofed_4byte_with_matching_high_u16,
+            true,
+        ))
+        .await;
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = rib_rx
+        .try_recv()
+        .expect("mismatched 4-octet AS_PATH whose upper 16 bits equal peer_asn must withdraw")
+    else {
+        panic!("expected withdraw RoutesReceived");
+    };
+    assert_eq!(announced.len(), 0);
+    assert_eq!(withdrawn, vec![(Prefix::V4(prefix), 0)]);
+    assert_single_malformed_disposition(&session, "treat_as_withdraw");
+
+    // Direct proof on a 4-byte-ASN peer with capability 65: even unparseable
+    // raw attribute bytes are ignored when four_octet_as is true.
+    let mut four_byte_session = make_test_session(65001, 4_200_000_001);
+    install_test_negotiated_session(
+        &mut four_byte_session,
+        negotiated_session(4_200_000_001, false),
+    );
+    let matching_attrs = [PathAttribute::AsPath(AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![4_200_000_001, 65003])],
+    })];
+    assert_eq!(
+        four_byte_session.aspa_first_as_mismatch(true, true, &matching_attrs, Some(&[])),
+        None
+    );
 }

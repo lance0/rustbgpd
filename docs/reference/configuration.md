@@ -4558,10 +4558,8 @@ direction. The first-AS check still applies when `route_server_client = true`:
 that flag identifies the remote peer as a route-server member. Only a local
 `route_server_client` Role is exempt, because a remote route server transparently relays
 the member's AS_PATH without adding its own ASN. RFC 6793 OLD peers are checked
-against the received two-octet AS_PATH before AS4_PATH reconstruction, and when
-a 4-byte-ASN peer turns off capability 65 and negotiates `AS_TRANS` (23456),
-ASPA verifies the reconstructed path with an unknown neighbor ASN rather than
-comparing against 23456. Routes learned over iBGP
+against the received two-octet AS_PATH before AS4_PATH reconstruction, and ASPA
+treats an `AS_TRANS` OLD peer's neighbor ASN as unknown. Routes learned over iBGP
 always present `aspa = "unknown"` to import policy and keep that state across
 ASPA cache revalidation, following
 `draft-ietf-sidrops-aspa-verification-31` §6.2, which makes the procedures
