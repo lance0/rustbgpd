@@ -2935,12 +2935,12 @@ async fn a_stopped_reader_behind_the_byte_budget_meets_the_send_hold() {
     session.test_install_stream(server);
     establish_test_session(&mut session, 65002).await;
     session.timers.hold = None;
-    let metrics = session.metrics.clone();
-    let label = session.peer_label.clone();
     session
         .outbound_tx
         .try_send(pacing_update(&session, heavy_routes(6_000)))
         .unwrap();
+    let metrics = session.metrics.clone();
+    let label = session.peer_label.clone();
     let actor = tokio::spawn(async move {
         let _ = session.run().await;
     });
@@ -4011,4 +4011,125 @@ async fn several_refresh_markers_cross_a_one_slot_writer_once_in_order() {
     assert_eq!(items[..3], markers(RouteRefreshSubtype::BoRR));
     assert!(items[3].starts_with("announce"), "{items:?}");
     assert_eq!(items[4..], markers(RouteRefreshSubtype::EoRR));
+}
+
+/// A send-hold expiry from the stopped connection must not label the next
+/// session's remote close as a local one.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real run-loop scenario covers the stop, expiry, restart and remote close"
+)]
+#[tokio::test(start_paused = true)]
+async fn send_hold_expiry_after_stop_does_not_label_the_next_remote_close() {
+    use super::super::writer::LAST_WRITE_START;
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    session.commands = cmd_rx;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    session.config.remote_addr = addr;
+    session.config.peer.send_hold_time = 1;
+    let (server, _peer) = small_buffer_pair().await;
+    session.test_install_stream(server);
+    establish_test_session(&mut session, 65002).await;
+    session.timers.hold = None;
+    session
+        .outbound_tx
+        .try_send(pacing_update(&session, heavy_routes(6_000)))
+        .unwrap();
+    let metrics = session.metrics.clone();
+    let label = session.peer_label.clone();
+    let actor = tokio::spawn(async move {
+        let _ = session.run().await;
+    });
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if LAST_WRITE_START.with(std::cell::Cell::get).is_some() {
+            break;
+        }
+    }
+    assert!(
+        LAST_WRITE_START.with(std::cell::Cell::get).is_some(),
+        "the writer must be in a write"
+    );
+    // Leave less than the send hold before the write's deadline, then stop:
+    // the hold expires before the close-write deadline.
+    tokio::time::advance(Duration::from_millis(700)).await;
+    cmd_tx
+        .send(PeerCommand::Stop { reason: None })
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        if settle(&cmd_tx).await == SessionState::Idle {
+            break;
+        }
+    }
+    assert_eq!(settle(&cmd_tx).await, SessionState::Idle);
+
+    // The next session connects for real, then the peer closes without a
+    // NOTIFICATION.
+    cmd_tx.send(PeerCommand::Start).await.unwrap();
+    let (mut client, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("the session dials after start")
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut read = [0u8; 4096];
+    let opened = loop {
+        let n = client.read(&mut read).await.unwrap();
+        bytes.extend_from_slice(&read[..n]);
+        if let Ok(message) = rustbgpd_wire::decode_message(
+            &mut Bytes::from(bytes.clone()),
+            rustbgpd_wire::MAX_MESSAGE_LEN,
+        ) {
+            break message;
+        }
+    };
+    assert!(matches!(opened, Message::Open(_)));
+    let mut reply = rustbgpd_wire::encode_message(&Message::Open(rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 65002 },
+        ],
+    }))
+    .unwrap();
+    reply.extend(rustbgpd_wire::encode_message(&Message::Keepalive).unwrap());
+    client.write_all(&reply).await.unwrap();
+    for _ in 0..100 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        if settle(&cmd_tx).await == SessionState::Established {
+            break;
+        }
+    }
+    assert_eq!(settle(&cmd_tx).await, SessionState::Established);
+    while bmp_rx.try_recv().is_ok() {}
+    drop(client);
+    let reason = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let BmpEvent::PeerDown { reason, .. } = bmp_rx.recv().await.unwrap() {
+                break reason;
+            }
+        }
+    })
+    .await
+    .expect("the remote close emits BMP Peer Down");
+    assert!(
+        matches!(reason, PeerDownReason::RemoteNoNotification),
+        "{reason:?}"
+    );
+    assert_eq!(
+        counter_value(&metrics, "bgp_send_hold_expirations_total", &label),
+        1.0,
+        "the stopped connection's expiry is still counted"
+    );
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap();
 }
