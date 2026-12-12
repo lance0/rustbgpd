@@ -310,3 +310,77 @@ async fn many_owing_clients_share_one_deadline_and_a_retry_resumes() {
     rig.assert_applies("retry").await;
     rig.shutdown().await;
 }
+
+/// A dataset that only a peer's import policy reads doesn't depend on the
+/// export work the peer owes, so it neither sends nor requires that work.
+#[tokio::test(start_paused = true)]
+async fn an_import_only_dependent_keeps_its_owed_export_out_of_the_change() {
+    let mut rig = RealRib::start_with(vec![member(RISES, None, true, true)]).await;
+    let peer = key(addr(RISES));
+    rig.harness
+        .mgr
+        .peers
+        .get_mut(&peer)
+        .unwrap()
+        .pending_export_apply = true;
+    let (candidate, prepared) = rig.candidate(10);
+    let dependents = rig
+        .harness
+        .mgr
+        .prepare_dataset_dependents(&candidate, &prepared.changed_names(), &mut Vec::new())
+        .await
+        .expect("the export work does not concern the dataset");
+    assert_eq!(dependents.len(), 1);
+    assert!(rig.marker(RISES));
+    assert!(rig.policy_commands().is_empty());
+    rig.shutdown().await;
+}
+
+/// How an owed export outlives its edit: a reload keeps the installed chain
+/// when only unused source sets moved, an honor-knob change then reinstalls
+/// it, and the RIB never answers. The fan-out reports a partial result and
+/// the daemon goes on.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_honor_change_leaves_export_work_that_a_dataset_reload_finishes() {
+    let mut rig = RealRib::start_with(trio()).await;
+    RealRib::write(&rig.fixture, &rig.members, 10);
+    let path = rig.fixture.dir.path().join("members.rpol");
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("prefix-set unused {{ 20.0.0.0/24 }}\n{source}"),
+    )
+    .unwrap();
+    let mut unused = Config::load_with_diagnostics_and_staged_datasets(
+        rig.fixture.config_path.to_str().unwrap(),
+        &rig.prior.policy.dataset_bindings,
+    )
+    .unwrap();
+    assert!(
+        unused
+            .prepare_staged_datasets(&rig.prior.policy.dataset_bindings)
+            .is_empty(),
+        "FIXTURE: the contents stay"
+    );
+    let outcome = rig.harness.apply(&unused).await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::Applied(receipt)
+            if receipt.policy_updated == 0),
+        "FIXTURE: {outcome:?}"
+    );
+
+    let live = rig.slow_policy_commands(None);
+    let enabled = !rig.prior.global.honor_graceful_shutdown;
+    let partial = rig
+        .harness
+        .mgr
+        .set_honor_graceful_shutdown(enabled, None)
+        .await
+        .expect_err("the RIB never answers");
+    assert_eq!(partial.failed.len(), PAIR.len());
+    rig.harness.mgr.rib_tx = live;
+    assert!(PAIR.iter().all(|peer| rig.marker(peer)));
+
+    rig.assert_applies("after the honor change").await;
+    rig.shutdown().await;
+}

@@ -61,7 +61,8 @@ pub(crate) enum ReloadGenerationOutcome {
     /// Every action landed; the candidate is the manager's snapshot.
     Applied(ReloadGenerationReceipt),
     /// Rejected before any candidate effect. Preflight may already have
-    /// requested refreshes owed under the installed import policy.
+    /// finished work owed under the installed policies: a requested Route
+    /// Refresh, or an export policy the RIB had not confirmed.
     RejectedNoEffect(String),
     /// A step failed and every earlier effect was restored from retained priors.
     FullyCompensated(String),
