@@ -343,14 +343,10 @@ async fn session_events_follow_every_retained_prepare_and_shutdown_keeps_the_fif
     assert!(manager.admit_primary(first).is_none());
     assert!(manager.admit_primary(second).is_none());
     for (idx, &peer) in peers.iter().enumerate() {
-        let (reply, _confirmed) = oneshot::channel();
-        let confirm = RibUpdate::ConfirmPeerOutbound {
-            peer,
-            session_id: 0,
-            reply,
-        };
+        let (reply, _refreshed) = oneshot::channel();
+        let refresh = RibUpdate::RefreshPeerOutbound { peer, reply };
         assert_eq!(
-            matches!(manager.first_group_primary_intake(&confirm), Intake::Apply),
+            matches!(manager.first_group_primary_intake(&refresh), Intake::Apply),
             idx == 2
         );
         let event = RibUpdate::PeerSlowState {
