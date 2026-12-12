@@ -1257,6 +1257,17 @@ impl OwnedSet {
         });
     }
 
+    /// Drop a peer-sync row on successful removal or relinquish.
+    pub(crate) fn release_peer_sync(
+        &mut self,
+        key: &(EvpnInstanceId, Option<u16>, MacAddress),
+    ) -> bool {
+        if let Some(released) = &mut self.released {
+            released.macs.insert((key.0, key.2));
+        }
+        self.peer_sync.remove(key).is_some()
+    }
+
     /// Record a successful flood-row append.
     pub fn record_flood_applied(&mut self, vni: EvpnInstanceId, dst: IpAddr) {
         self.flood.insert((vni, dst));

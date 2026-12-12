@@ -315,6 +315,7 @@ enum ErrorTemplate {
     Other(String),
     LostReply { applied: bool },
     KernelTooOld,
+    LinkNotFound,
 }
 
 impl ErrorTemplate {
@@ -325,6 +326,9 @@ impl ErrorTemplate {
             Self::LostReply { .. } => DataplaneError::Unconfirmed("injected lost reply".into()),
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
+            },
+            Self::LinkNotFound => DataplaneError::LinkNotFound {
+                name: "injected device".to_string(),
             },
         }
     }
@@ -2536,6 +2540,18 @@ impl InMemoryHandle {
             .push_back(InjectedFailure {
                 target,
                 error: ErrorTemplate::KernelTooOld,
+            });
+    }
+
+    /// Let the next matching apply call find no device.
+    pub fn inject_failure_link_not_found(&self, target: DataplaneOp) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target: Some(target),
+                error: ErrorTemplate::LinkNotFound,
             });
     }
 

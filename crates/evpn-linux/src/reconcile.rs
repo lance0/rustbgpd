@@ -6691,12 +6691,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         self.state.owned.record_flood_withdrawn(*vni, *dst)
                     }
                     DataplaneOp::AddPeerSyncFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::RemovePeerSyncFdb { vni, mac, vlan, .. } => self
-                        .state
-                        .owned
-                        .peer_sync
-                        .remove(&(*vni, *vlan, *mac))
-                        .is_some(),
+                    | DataplaneOp::RemovePeerSyncFdb { vni, mac, vlan, .. } => {
+                        self.state.owned.release_peer_sync(&(*vni, *vlan, *mac))
+                    }
                     DataplaneOp::RemoveFdbNhg {
                         vni,
                         mac,
@@ -6709,11 +6706,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
                     | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
                     | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. } => {
-                        let single_dst = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
-                            matches!(entry.kind, OwnedEntryKind::SingleDst { .. })
+                        let on_group = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
+                            matches!(entry.kind, OwnedEntryKind::FdbNhg { .. })
                         });
                         let released =
-                            single_dst && self.state.owned.record_withdrawn(*vni, *mac).is_some();
+                            !on_group && self.state.owned.record_withdrawn(*vni, *mac).is_some();
                         // The repair marker is only valid with a
                         // single-dst receipt; never leave it behind.
                         self.state.repaired_self.remove(&(*vni, *vlan, *mac));
@@ -6897,8 +6894,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.retry.record_success((*vni, *mac));
             }
             DataplaneOp::RemovePeerSyncFdb { vni, mac, vlan, .. } => {
-                let removed = (*vni, *vlan, *mac);
-                self.state.owned.retain_peer_sync(|key, _| *key != removed);
+                self.state.owned.release_peer_sync(&(*vni, *vlan, *mac));
                 self.state.retry.record_success((*vni, *mac));
             }
             DataplaneOp::AddRemoteFdb {

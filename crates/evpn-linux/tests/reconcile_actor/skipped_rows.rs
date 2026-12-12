@@ -795,9 +795,11 @@ async fn crashed_l3_group() -> InMemoryHandle {
 #[tokio::test(start_paused = true)]
 async fn old_l3_rows_missing_from_the_first_reads_are_removed() {
     for group in [false, true] {
+        // The new daemon reads the nexthops as soon as it runs.
+        let old = crashed_l3_group().await;
         let mut h = spawn_l3();
         if group {
-            copy_l3_kernel_state(&crashed_l3_group().await, &h.handle);
+            copy_l3_kernel_state(&old, &h.handle);
         } else {
             pre_load_l3_marker_rows(&h.handle);
         }
@@ -906,6 +908,8 @@ async fn rows_that_replaced_ours_are_not_adopted() {
                 .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, other, marked);
             h.handle
                 .pre_load_l3_neighbor(L3_IFINDEX, hop, l3_r2_mac(9), marked);
+            h.handle
+                .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac(), other, marked);
         };
         h.handle
             .pre_load_fdb(vni(100), foreign_fdb_entry(mac(1), "10.0.0.9"));
@@ -922,7 +926,72 @@ async fn rows_that_replaced_ours_are_not_adopted() {
         let row = kernel.find_fdb(vni(100), mac(1)).expect("MAC");
         assert_eq!(row.dst, Some(other));
         assert!(!h.handle.kernel_flood_dsts(vni(100)).is_empty());
-        assert_eq!(l3_kernel_rows(&h.handle), (true, true, false));
+        assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+        h.shutdown().await;
+    }
+}
+
+/// The same when the reply to our last write there was lost, also for a key
+/// at which we never had a record.
+#[tokio::test(start_paused = true)]
+async fn rows_that_replaced_ours_after_a_lost_reply_are_not_adopted() {
+    for write in ["add peer", "remove peer", "add MAC"] {
+        let mut h = Harness::spawn(config());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        setup_peer_sync(&h);
+        let (m, vlan) = (mac(1), None);
+        let mut desired = RemoteMacTable::new();
+        let lost = match write {
+            "add MAC" => {
+                let mut macs = RemoteMacTable::builder();
+                macs.insert(vni(100), m, entry("10.0.0.2", None)).unwrap();
+                desired = macs.build();
+                DataplaneOp::AddRemoteFdb {
+                    vni: vni(100),
+                    mac: m,
+                    vlan,
+                    dst: ipa("10.0.0.2"),
+                }
+            }
+            "add peer" => {
+                desired.set_peer_sync_fdb(vni(100), m, "es0".into());
+                DataplaneOp::AddPeerSyncFdb {
+                    vni: vni(100),
+                    mac: m,
+                    vlan,
+                    ifindex: 12,
+                }
+            }
+            _ => {
+                install_peer_sync_and_flood(&mut h).await;
+                DataplaneOp::RemovePeerSyncFdb {
+                    vni: vni(100),
+                    mac: m,
+                    vlan,
+                    ifindex: 12,
+                }
+            }
+        };
+        h.handle.inject_lost_reply(lost, true);
+        h.intent_tx.send(intent(2, bridge_100(), desired)).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        if write == "add MAC" {
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(m, "10.0.0.9"));
+        } else {
+            for vlan in [None, Some(1)] {
+                h.handle
+                    .pre_load_local_fdb(vni(100), 13, peer_sync_row(m, vlan, true));
+            }
+        }
+        withdraw_l2(&mut h, 3).await;
+        run_for(&mut h, Duration::from_mins(3)).await;
+        let kernel = h.handle.kernel_snapshot();
+        if write == "add MAC" {
+            assert!(kernel.find_fdb(vni(100), m).is_some());
+        } else {
+            assert_eq!(kernel.local_fdb.len(), 2, "{write}");
+        }
         h.shutdown().await;
     }
 }
@@ -1009,7 +1078,55 @@ async fn writes_without_a_reply_are_settled_by_a_read_that_skips_their_row() {
     }
 }
 
+/// After the deadline nothing is adopted, so the record of the write itself
+/// must lead to the row.
+#[tokio::test(start_paused = true)]
+async fn a_late_peer_sync_write_without_a_reply_is_removed_after_a_skipping_read() {
+    let mut h = Harness::spawn(config());
+    setup_peer_sync(&h);
+    withdraw_l2(&mut h, 1).await;
+    tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+    withdraw_l2(&mut h, 2).await;
+    let lost = DataplaneOp::AddPeerSyncFdb {
+        vni: vni(100),
+        mac: mac(1),
+        vlan: None,
+        ifindex: 12,
+    };
+    h.handle.inject_lost_reply(lost, true);
+    let mut desired = RemoteMacTable::new();
+    desired.set_peer_sync_fdb(vni(100), mac(1), "es0".into());
+    h.intent_tx.send(intent(3, bridge_100(), desired)).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_snapshot().local_fdb.is_empty());
+    skip_local_and_flood(&h);
+    withdraw_l2(&mut h, 4).await;
+    run_for(&mut h, Duration::from_mins(3)).await;
+    assert_no_l2_rows(&h.handle);
+    h.shutdown().await;
+}
+
 // Entries of other programs
+
+/// The device of an old flood row goes away before the cleanup. A row on a
+/// later device with the same VNI is not the previous daemon's.
+#[tokio::test(start_paused = true)]
+async fn a_flood_reap_without_a_device_is_not_repeated() {
+    let mut h = Harness::spawn(config());
+    let dst = ipa("10.0.0.2");
+    h.handle.pre_load_flood_row(vni(100), dst, true);
+    withdraw_l2(&mut h, 1).await;
+    h.handle
+        .inject_failure_link_not_found(DataplaneOp::RemoveFloodFdb { vni: vni(100), dst });
+    tokio::time::advance(GRACE).await;
+    withdraw_l2(&mut h, 2).await;
+    run_for(&mut h, Duration::from_mins(3)).await;
+    assert_eq!(
+        h.handle.kernel_flood_dsts(vni(100)),
+        flood_set(&["10.0.0.2"])
+    );
+    h.shutdown().await;
+}
 
 #[tokio::test(start_paused = true)]
 async fn a_flood_reap_without_a_row_in_the_read_leaves_other_destinations() {
