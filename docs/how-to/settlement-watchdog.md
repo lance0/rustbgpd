@@ -598,10 +598,14 @@ detached), with a few semantics of its own:
   stalled restore stays daemon-owned after that wait, but an unproved repair
   remains `known_divergence` and takes the normal recovery-fence path. A
   rollback Route Refresh that a live session leaves unanswered is retried
-  once from the same two seconds; if it still fails, routes the candidate
-  import policy accepted may remain, and the rollback fences the same way. A
-  refresh refused because the session is ending is not counted as remaining
-  routes.
+  once from whatever remains of the same two seconds; if it still fails,
+  routes the candidate import policy accepted may remain, and the rollback
+  fences the same way, after the remaining peers have their prior policy
+  back. A refresh refused because the session is ending is not counted as
+  remaining routes. Changes that do not require a confirmed state, such as a
+  live policy-impact edit or the restore of captured policies, go on to the
+  Route Refresh after a missed state reply, and retry an unanswered request
+  once from the same two seconds.
 - **A rollback resets a session it cannot refresh.** When a rollback puts a
   prior import policy back on an Established peer that did not negotiate
   Route Refresh, the routes that peer sent under the candidate policy cannot

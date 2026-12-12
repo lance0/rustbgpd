@@ -97,6 +97,8 @@ struct AppliedEffects {
     conditional_prior: Option<super::conditional::ConditionalAdvertisementPrior>,
     /// Each prior with its peer's max-prefix latch before the update.
     hot_priors: Vec<(PeerManagerNeighborConfig, Option<super::MaxPrefixLatch>)>,
+    /// The retry allowance every hot update shares, forward and unwound.
+    hot_window: super::policy::CleanStateQueryWindow,
     reshape_priors: Option<Vec<PeerManagerNeighborConfig>>,
     removed: Vec<RemovedPeer>,
     added: Vec<PeerKey>,
@@ -523,7 +525,10 @@ impl PeerManager {
         for (next, prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
             let latch = self.max_prefix_latches.get(&peer).cloned();
-            match self.hot_update_peer_in_place_owned_inner(next).await {
+            match self
+                .hot_update_peer_in_place_owned_inner(next, &mut applied.hot_window)
+                .await
+            {
                 OwnedHotUpdatePeerOutcome::Success => applied.hot_priors.push((prior, latch)),
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
                     return self
@@ -909,7 +914,10 @@ impl PeerManager {
 
     /// Restore retained priors in reverse application order. Every step is
     /// attempted; the aggregated error names each one that failed.
-    async fn unwind_reload_generation(&mut self, applied: AppliedEffects) -> Result<(), String> {
+    async fn unwind_reload_generation(
+        &mut self,
+        mut applied: AppliedEffects,
+    ) -> Result<(), String> {
         self.restore_bfd_reload_lookup();
         // Restore every content pin and error before any session or policy
         // restoration can evaluate a chain against the prior generation.
@@ -961,7 +969,11 @@ impl PeerManager {
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
             match self
-                .hot_update_peer_in_place(prior, rustbgpd_transport::ImportPolicyInstall::Restore)
+                .hot_update_peer_in_place(
+                    prior,
+                    rustbgpd_transport::ImportPolicyInstall::Restore,
+                    &mut applied.hot_window,
+                )
                 .await
             {
                 Ok(()) => self.restore_max_prefix_latch(&peer, latch),

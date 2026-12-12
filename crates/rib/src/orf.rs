@@ -55,6 +55,15 @@ pub(crate) struct OrfFilterSet {
     generation: u64,
 }
 
+/// RIB-side ORF WARN classes. Counters live in the live-session record.
+#[derive(Clone, Copy)]
+pub(crate) enum OrfWarnKind {
+    Capacity = 0,
+    Malformed = 1,
+    Unmatchable = 2,
+    UnknownWhen = 3,
+}
+
 #[derive(Debug, Clone, Default)]
 struct OrfFilterState {
     /// Sequence order also supports replacements/removals without a list scan.

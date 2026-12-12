@@ -1861,6 +1861,70 @@ async fn peer_group_hot_compensation_restores_a_member_that_lost_route_refresh()
     assert!(logs[1].1.lock().unwrap().is_empty(), "{error}");
 }
 
+/// One group edit has one refresh retry allowance. A member that answers late
+/// spends part of it, and a silent member after it gets only the rest.
+#[tokio::test(start_paused = true)]
+async fn peer_group_hot_members_share_one_refresh_retry_allowance() {
+    use super::policy_failures::{ImportProbe, RefreshAnswer, import_probe_handle};
+
+    let config = load_test_config(&format!(
+        "{EDGE_GROUP_TOML}\n[policy.definitions.deny-import]\ndefault_action = \"deny\"\n"
+    ));
+    let mut mgr = peer_group_reshape_manager(config.clone());
+    for resolved in config.resolved_neighbors().unwrap() {
+        mgr.add_peer(
+            PeerManager::peer_manager_config_from_resolved(resolved, false),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let late = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let silent = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    for (addr, answer) in [
+        (
+            late,
+            RefreshAnswer::AfterStall(Duration::from_millis(1_800)),
+        ),
+        (silent, RefreshAnswer::Silent),
+    ] {
+        let probe = ImportProbe::default();
+        probe.miss.store(true, Ordering::Relaxed);
+        let session_id = mgr.peers[&key(addr)].session_id();
+        let _replaced = mgr.peers.replace_handle(
+            &key(addr),
+            import_probe_handle(addr, answer, probe),
+            session_id,
+        );
+    }
+
+    let mut definition = edge_group_definition(Some(90));
+    definition.max_prefixes = Some(5_000);
+    definition.import_policy_chain = vec!["deny-import".to_string()];
+    let start = tokio::time::Instant::now();
+    let outcome = mgr
+        .apply_peer_group_change_owned(
+            rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+                name: "edge".to_string(),
+                definition,
+                ack: None,
+            },
+            keys([late, silent]),
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        start.elapsed(),
+        (PEER_QUERY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT) * 2 + CLEAN_STATE_QUERY_WINDOW
+    );
+}
+
 /// A SIGHUP owns the listener replacement that precedes a group key edit, so
 /// the sequential arm must reshape a live static member whose inherited MD5 or
 /// GTSM changed instead of stopping at the reshape preflight.

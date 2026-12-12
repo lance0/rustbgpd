@@ -274,6 +274,10 @@ async fn apply_policy_change_fans_out_to_scoped_peers() {
 /// re-resolves live chains through it (Route Refresh for the material
 /// import change), and `SetPolicy` cannot shadow an rpol-defined name.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one registry adoption drives live-chain replay and the shadowing refusal"
+)]
 async fn sync_rpol_policies_reresolves_chains_and_rejects_shadowing() {
     use rustbgpd_api::peer_types::NamedPolicyDefinition;
     use rustbgpd_policy::rpol::{RpolFile, RpolPolicyEntry, RpolPolicySet};
@@ -376,7 +380,12 @@ async fn sync_rpol_policies_reresolves_chains_and_rejects_shadowing() {
         )
         .await;
     assert!(
-        matches!(&outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(err) if err.to_string().contains("rpol")),
+        matches!(
+            &outcome,
+            OwnedCatalogMutationOutcome::RejectedNoEffect(
+                CatalogMutationError::FailedPrecondition(message)
+            ) if message.contains("rpol")
+        ),
         "{outcome:?}"
     );
 
