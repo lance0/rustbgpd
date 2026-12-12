@@ -5,6 +5,13 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- **Breaking (wire behavior):** `FlowSpec` numeric and bitmask operators now
+  treat the first operator's AND bit as unset on decode and never emit it on
+  encode, as RFC 8955 §4.2.1.1 and §4.2.1.2 require. `NumericMatch::and_bit`
+  and `BitmaskMatch::and_bit` remain, so the API is unchanged; a rule that
+  arrives with the bit set now hashes and compares equal to the same rule
+  without it. Later operators keep their AND bit. No function signature
+  changed.
 - **Breaking (wire behavior):** Fix RFC 5291 §4 Address-Prefix ORF common
   header Action bit values in both the encoder and decoder (and in
   `constants::orf::ACTION_REMOVE` / `ACTION_REMOVE_ALL`). `OrfAction::Remove`
