@@ -2570,7 +2570,8 @@ service RibService {
   // Exact typed EVPN selection and export diagnostics; outside narrow v1.
   rpc ExplainEvpnRoute(ExplainEvpnRouteRequest) returns (ExplainEvpnRouteResponse);
   // Bounded, live-walk VPN route query within the scoped RR-only role.
-  // Group-owned advertised state returns FAILED_PRECONDITION during resync.
+  // Advertised state returns FAILED_PRECONDITION during a group member's
+  // resync, or while a peer's resync still owes VPN withdrawals.
   rpc ListVpnRibRoutes(ListVpnRibRoutesRequest) returns (ListVpnRibRoutesResponse);
   // Bounded, live-walk labeled route query within the scoped RR-only role.
   rpc ListLabeledRibRoutes(ListLabeledRibRoutesRequest) returns (ListLabeledRibRoutesResponse);
