@@ -53,13 +53,12 @@ use netlink_packet_route::neighbour::{
     NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
 use netlink_packet_route::route::{RouteProtocol, RouteType};
-use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 
 use crate::error::DataplaneError;
 
 use super::links::{FdbVxlanTarget, LinkCache, unique_fdb_vxlan_target_for_vni};
-use super::request::FdbRequest;
+use super::request::{FdbRequest, FdbWrite};
 
 /// `NDA_NH_ID` (kind = 13). Not exposed as a typed variant by
 /// `netlink-packet-route 0.32.1`; emit via the `Other(DefaultNla)`
@@ -81,8 +80,9 @@ const NUD_NOARP_PERMANENT: u16 = 0x40 | 0x80;
 ///   the VNI.
 /// - [`DataplaneError::LinkNotFound`] / `Other` per the kernel-side
 ///   classification on netlink failure.
+/// - [`DataplaneError::Unconfirmed`] if no reply arrived before the write
+///   deadline; the row may or may not be installed.
 pub(crate) async fn apply_install_fdb_nhg_row(
-    handle: &Handle,
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     vni: EvpnInstanceId,
@@ -91,22 +91,11 @@ pub(crate) async fn apply_install_fdb_nhg_row(
     nh_id: u32,
 ) -> Result<(), DataplaneError> {
     let target = check_cve_guard_and_get_target(cache, vni)?;
-    super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
+    fdb_request.confirm_target(target, vni).await?;
     super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
 
-    // `add_bridge` only supplies the transport; the full message
-    // shape comes from the pure builder so it unit-tests without a
-    // netlink socket.
-    let mut req = handle
-        .neighbours()
-        .add_bridge(target.ifindex, &mac.octets())
-        .replace();
-    *req.message_mut() = build_fdb_nhg_message(target.ifindex, mac, vlan, nh_id, target.source_vni);
-    req.execute()
-        .await
-        .map_err(|e| super::fdb::classify_apply_error(&e))?;
-
-    Ok(())
+    let msg = build_fdb_nhg_message(target.ifindex, mac, vlan, nh_id, target.source_vni);
+    fdb_request.write_neighbour(FdbWrite::Replace, msg).await
 }
 
 /// Build the `RTM_NEWNEIGH` message for an FDB-NHG row: the
@@ -153,26 +142,43 @@ fn build_fdb_nhg_message(
     msg
 }
 
-/// Remove an FDB row for `(vni, mac)`. The kernel cleans up by
-/// `LinkLayerAddress` match — no need to echo the `NDA_NH_ID` on the
-/// delete.
+/// Remove the FDB row for `(vni, mac)` if it uses `nh_id` (`None`: a
+/// plain row). The kernel deletes by `LinkLayerAddress` alone, so the row
+/// is read first and left alone when it uses another nexthop.
 ///
 /// # Errors
 ///
 /// - [`DataplaneError::LinkNotFound`] if the cache has no VXLAN port
 ///   for `vni`.
 /// - Kernel-classified errors per [`super::fdb::classify_apply_error`].
+/// - [`DataplaneError::Unconfirmed`] if no reply arrived before the write
+///   deadline; the row may or may not be gone.
 pub(crate) async fn apply_remove_fdb_nhg_row(
-    handle: &Handle,
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
+    nh_id: Option<u32>,
 ) -> Result<(), DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
-    super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
-    super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
+    fdb_request.confirm_target(target, vni).await?;
+    let live = super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
+    if let Some(row) = live
+        .unicast
+        .get(&(vni, vlan, mac))
+        .filter(|row| row.differs_from_nexthop(nh_id))
+    {
+        tracing::warn!(
+            ?vni,
+            %mac,
+            ?vlan,
+            expected = ?nh_id,
+            found = ?row.nh_id,
+            "FDB row uses another nexthop; delete skipped (row preserved)"
+        );
+        return Ok(());
+    }
 
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
@@ -189,10 +195,7 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
             .push(NeighbourAttribute::SourceVni(vni.as_u32()));
     }
 
-    match handle.neighbours().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(e) => super::fdb::classify_remove_apply_error(&e),
-    }
+    fdb_request.write_neighbour(FdbWrite::Delete, msg).await
 }
 
 /// CVE-2025-39851 guard: refuse to install an FDB-NHG row unless the
@@ -507,5 +510,277 @@ mod tests {
             msg.attributes
                 .contains(&NeighbourAttribute::SourceVni(vni.as_u32()))
         );
+    }
+}
+
+/// The kernel answers every read, but the reply to the FDB write never
+/// arrives.
+#[cfg(test)]
+mod lost_reply_tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::num::NonZeroI32;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use netlink_packet_core::{
+        ErrorMessage, NLM_F_CREATE, NLM_F_REPLACE, NetlinkMessage, NetlinkPayload,
+    };
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::{
+        InfoData, InfoKind, InfoVxlan, LinkAttribute, LinkInfo, LinkMessage,
+    };
+    use rtnetlink::sys::{AsyncSocket, Socket, SocketAddr, protocols::NETLINK_ROUTE};
+
+    use super::super::request::{DUMP_TIMEOUT, WRITE_TIMEOUT};
+    use super::*;
+    use crate::linux::links::BridgeLink;
+    use crate::snapshot::KernelVxlanInfo;
+
+    const BRIDGE: u32 = 10;
+    const VXLAN: u32 = 11;
+
+    #[derive(Default)]
+    struct Wire {
+        replies: VecDeque<Vec<u8>>,
+        writes: Vec<NetlinkMessage<RouteNetlinkMessage>>,
+        reader: Option<Waker>,
+        ignore_link_reads: bool,
+    }
+
+    /// A socket that answers link and FDB reads and records FDB writes
+    /// without replying.
+    struct SilentWrites {
+        unused: Socket,
+        wire: Arc<Mutex<Wire>>,
+    }
+
+    impl SilentWrites {
+        fn accept(&self, bytes: &[u8]) {
+            let request = NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes).unwrap();
+            let mut wire = self.wire.lock().unwrap();
+            let payload = match &request.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_))
+                    if wire.ignore_link_reads =>
+                {
+                    return;
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                    let mut link = LinkMessage::default();
+                    link.header.index = VXLAN;
+                    link.attributes = vec![
+                        LinkAttribute::Controller(BRIDGE),
+                        LinkAttribute::LinkInfo(vec![
+                            LinkInfo::Kind(InfoKind::Vxlan),
+                            LinkInfo::Data(InfoData::Vxlan(vec![
+                                InfoVxlan::Id(100),
+                                InfoVxlan::Learning(false),
+                            ])),
+                        ]),
+                    ];
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link))
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetNeighbour(_)) => {
+                    let mut absent = ErrorMessage::default();
+                    absent.code = NonZeroI32::new(-libc::ENOENT);
+                    NetlinkPayload::Error(absent)
+                }
+                _ => {
+                    wire.writes.push(request);
+                    return;
+                }
+            };
+            let mut reply = NetlinkMessage::new(request.header, payload);
+            reply.header.flags = 0;
+            reply.finalize();
+            let mut bytes = vec![0; reply.buffer_len()];
+            reply.serialize(&mut bytes);
+            wire.replies.push_back(bytes);
+            if let Some(reader) = wire.reader.take() {
+                reader.wake();
+            }
+        }
+    }
+
+    impl AsyncSocket for SilentWrites {
+        fn socket_ref(&self) -> &Socket {
+            &self.unused
+        }
+        fn socket_mut(&mut self) -> &mut Socket {
+            &mut self.unused
+        }
+        fn new(_protocol: isize) -> io::Result<Self> {
+            unreachable!("the test builds the socket")
+        }
+        fn poll_send(&self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.accept(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_send_to(
+            &self,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+            _addr: &SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            self.poll_send(cx, buf)
+        }
+        fn poll_recv<B: bytes::BufMut>(
+            &self,
+            cx: &mut Context<'_>,
+            buf: &mut B,
+        ) -> Poll<io::Result<()>> {
+            let mut wire = self.wire.lock().unwrap();
+            if let Some(reply) = wire.replies.pop_front() {
+                buf.put_slice(&reply);
+                return Poll::Ready(Ok(()));
+            }
+            wire.reader = Some(cx.waker().clone());
+            Poll::Pending
+        }
+        fn poll_recv_from<B: bytes::BufMut>(
+            &self,
+            cx: &mut Context<'_>,
+            buf: &mut B,
+        ) -> Poll<io::Result<SocketAddr>> {
+            self.poll_recv(cx, buf).map_ok(|()| SocketAddr::new(0, 0))
+        }
+        fn poll_recv_from_full(
+            &self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<(Vec<u8>, SocketAddr)>> {
+            unreachable!("netlink-proto reads with poll_recv_from")
+        }
+    }
+
+    fn silent_writes() -> (FdbRequest, Arc<Mutex<Wire>>) {
+        let wire = Arc::new(Mutex::new(Wire::default()));
+        let (mut connection, handle, _messages) = rtnetlink::from_socket(SilentWrites {
+            unused: Socket::new(NETLINK_ROUTE).unwrap(),
+            wire: Arc::clone(&wire),
+        });
+        connection.set_forward_ack(true);
+        connection.set_forward_done(true);
+        tokio::spawn(connection);
+        (FdbRequest::from_handle(handle), wire)
+    }
+
+    fn cache() -> LinkCache {
+        let mut cache = LinkCache::default();
+        cache.bridges.insert(
+            "br100".into(),
+            BridgeLink {
+                ifindex: BRIDGE,
+                up: true,
+                vxlan: Some(KernelVxlanInfo {
+                    ifindex: VXLAN,
+                    up: true,
+                    vni: 100,
+                    local_ip: "10.0.0.1".parse().unwrap(),
+                    learning_disabled: Some(true),
+                }),
+                vxlan_attach_count: 1,
+                ..BridgeLink::default()
+            },
+        );
+        cache.vxlan_ifindex_to_vni.insert(VXLAN, 100);
+        cache
+    }
+
+    const MAC: MacAddress = MacAddress::new([2, 0, 0, 0, 0, 1]);
+
+    #[tokio::test(start_paused = true)]
+    async fn install_without_a_reply_ends_unconfirmed_at_the_write_deadline() {
+        let (mut request, wire) = silent_writes();
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            apply_install_fdb_nhg_row(
+                &mut request,
+                &cache(),
+                EvpnInstanceId::new(100).unwrap(),
+                MAC,
+                Some(10),
+                0x4000_0001,
+            ),
+        )
+        .await
+        .expect("the install waited for its reply without a limit");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() <= WRITE_TIMEOUT + Duration::from_secs(1));
+        let wire = wire.lock().unwrap();
+        let [write] = wire.writes.as_slice() else {
+            panic!("expected one write: {:?}", wire.writes);
+        };
+        assert!(matches!(
+            write.payload,
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(_))
+        ));
+        assert_eq!(
+            write.header.flags & (NLM_F_CREATE | NLM_F_REPLACE),
+            NLM_F_CREATE | NLM_F_REPLACE
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delete_without_a_reply_ends_unconfirmed_at_the_write_deadline() {
+        let (mut request, wire) = silent_writes();
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            apply_remove_fdb_nhg_row(
+                &mut request,
+                &cache(),
+                EvpnInstanceId::new(100).unwrap(),
+                MAC,
+                Some(10),
+                Some(0x4000_0001),
+            ),
+        )
+        .await
+        .expect("the delete waited for its reply without a limit");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() <= WRITE_TIMEOUT + Duration::from_secs(1));
+        let wire = wire.lock().unwrap();
+        let [write] = wire.writes.as_slice() else {
+            panic!("expected one write: {:?}", wire.writes);
+        };
+        assert!(matches!(
+            write.payload,
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelNeighbour(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_check_without_a_reply_ends_before_any_write() {
+        let (mut request, wire) = silent_writes();
+        wire.lock().unwrap().ignore_link_reads = true;
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            apply_remove_fdb_nhg_row(
+                &mut request,
+                &cache(),
+                EvpnInstanceId::new(100).unwrap(),
+                MAC,
+                Some(10),
+                Some(0x4000_0001),
+            ),
+        )
+        .await
+        .expect("the target check waited for its reply without a limit");
+        // Nothing was written, so the result is a plain failure to retry.
+        assert!(
+            matches!(result, Err(DataplaneError::Other(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() <= DUMP_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(wire.lock().unwrap().writes.first(), None);
     }
 }

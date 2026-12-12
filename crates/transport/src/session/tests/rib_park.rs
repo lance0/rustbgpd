@@ -868,8 +868,8 @@ fn limit_update(
     }
 }
 
-/// A refused policy, graceful-shutdown or limit update answers with its own
-/// error and changes nothing, so the caller may treat the prior state as
+/// A refused import-policy, graceful-shutdown or limit update answers with its
+/// own error and changes nothing, so the caller may treat the prior state as
 /// proven.
 #[tokio::test]
 async fn refused_updates_leave_the_parked_session_unchanged() {
@@ -886,17 +886,12 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     let config = limit_update(&session, 1);
 
     let mut replies = Vec::new();
-    for update in ["import", "export", "graceful-shutdown"] {
+    for update in ["import", "graceful-shutdown"] {
         let (reply, answer) = oneshot::channel();
         let command = match update {
             "import" => PeerCommand::UpdateImportPolicy {
                 policy: Some(chain()),
                 install: crate::ImportPolicyInstall::Change,
-                reply,
-            },
-            "export" => PeerCommand::UpdateExportPolicy {
-                install: crate::ImportPolicyInstall::Change,
-                policy: Some(chain()),
                 reply,
             },
             _ => PeerCommand::UpdateGracefulShutdown {
@@ -935,11 +930,12 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     assert_eq!(rib_rx.len(), fillers, "nothing reached the RIB channel");
 }
 
-/// A restore, and a limit step that completes an edit whose policy step the
-/// session took, have no prior state to keep. A parked session takes both at
-/// once, and the RIB learns the restored export policy behind the held input.
+/// A restored import policy, and a limit step that completes an edit whose
+/// policy step the session took, have no prior state to keep. An export policy
+/// changes nothing about the held input. A parked session takes all three at
+/// once, and the RIB learns the export policy behind the held input.
 #[tokio::test]
-async fn a_parked_session_takes_a_restore_and_a_completing_limit() {
+async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_completing_limit() {
     let RibPark {
         mut session,
         rib_rx,
@@ -960,7 +956,6 @@ async fn a_parked_session_takes_a_restore_and_a_completing_limit() {
     let (reply, mut answer) = oneshot::channel();
     let command = PeerCommand::UpdateExportPolicy {
         policy: Some(Box::new(chain.clone())),
-        install: crate::ImportPolicyInstall::Restore,
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());

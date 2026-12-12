@@ -868,7 +868,7 @@ fn unsettled_export(peer: &PeerKey) -> String {
     format!("dataset dependent {peer} has unsettled policy refresh work (export)")
 }
 
-/// Whether the session answered an install of a chain it does not run by
+/// Whether the session answered an import install of a chain it does not run by
 /// refusing it before any change, so it still runs the chain it had. The
 /// refusal of a restore is never one of these: there the session keeps the
 /// chain that was to be removed.
@@ -2204,7 +2204,6 @@ impl PeerManager {
                  has drained"
             ),
         };
-        warn!(reason = %failure, "export policy change refused before any effect");
         Err(PolicySnapshotFailure::rejected_code(
             RuntimeConfigPolicyFailureCode::PreflightRejected,
             format!("export policy change refused before any effect: {failure}"),
@@ -2226,12 +2225,16 @@ impl PeerManager {
         })
     }
 
-    /// [`Self::require_rib_room`] for resolved `targets`.
+    /// [`Self::require_rib_room`] for resolved `targets`, which are compared
+    /// only while the edit's scope still has to ask.
     pub(super) async fn require_rib_room_for(
         &mut self,
         targets: &[ResolvedPeerPolicy],
         operator_reads: OperatorReadAdmission,
     ) -> Result<(), PolicySnapshotFailure> {
+        if self.import_retention_scope == Some(ImportRetentionScope::RibHadRoom) {
+            return Ok(());
+        }
         if targets.iter().any(|target| {
             self.export_step_owed(
                 &PeerKey::new(target.address, target.interface.clone()),
@@ -3518,13 +3521,11 @@ impl PeerManager {
                     rustbgpd_transport::PeerHandle::update_export_policy_via(
                         commands,
                         target.export_policy.clone(),
-                        context.install,
                     ),
                     "update_export_policy",
                 )
                 .await
             };
-            let refused = refused_unchanged(context.install, &apply_result);
             if let Err(error) = apply_result {
                 if prestaged {
                     self.discard_prepared_export_destination(targets[0], None)
@@ -3537,10 +3538,6 @@ impl PeerManager {
                 // A restore's prior chains are the candidate it is removing,
                 // so a failed restore reasserts neither: the failing member's
                 // export install stays unknown and the outcome is ambiguous.
-                //
-                // A refused forward change left the prior chain installed, so
-                // there is nothing to reassert. Asking the same busy session
-                // again would only add a second refusal.
                 let restoring = context.install == rustbgpd_transport::ImportPolicyInstall::Restore;
                 let include_in_restore = !restoring
                     && matches!(
@@ -3553,7 +3550,7 @@ impl PeerManager {
                         "{} export restore failed and is not unwound",
                         target.address
                     ))
-                } else if include_in_restore || refused {
+                } else if include_in_restore {
                     Ok(())
                 } else {
                     let restore_commands = self
@@ -3566,7 +3563,6 @@ impl PeerManager {
                         rustbgpd_transport::PeerHandle::update_export_policy_via(
                             restore_commands,
                             prior.policy.export_policy.clone(),
-                            rustbgpd_transport::ImportPolicyInstall::Restore,
                         ),
                         "update_export_policy",
                     )
@@ -3700,33 +3696,18 @@ impl PeerManager {
                 if include_in_restore {
                     captured.push(prior);
                 }
-                let nothing_applied = captured.is_empty() && !import_changed;
                 let prior_restore = self
                     .restore_resolved_policies(captured, context, require_clean_convergence)
                     .await;
                 let prior_restore_code = prior_restore.as_ref().err().map(|error| error.code);
                 let prior_restore = prior_restore.map_err(|error| error.to_string());
-                let code = if refused {
-                    RuntimeConfigPolicyFailureCode::PreflightRejected
-                } else {
-                    RuntimeConfigPolicyFailureCode::SessionApplyRejected
-                };
                 let restore_error = [failing_restore, failing_import_restore, prior_restore]
                     .into_iter()
                     .filter_map(Result::err)
                     .reduce(|folded, error| format!("{folded}; {error}"));
                 return Some(Err(match restore_error {
-                    // The first member refused before any chain changed.
-                    None if refused && nothing_applied => PolicySnapshotFailure::rejected_code(
-                        code,
-                        format!(
-                            "failed to apply resolved policy to {}: export: {}",
-                            target.address,
-                            install_refusal(peer_key, &error)
-                        ),
-                    ),
                     None => PolicySnapshotFailure::compensated_code(
-                        code,
+                        RuntimeConfigPolicyFailureCode::SessionApplyRejected,
                         format!(
                             "failed to apply resolved policy to {}: export: {error}; already-applied peers restored",
                             target.address
@@ -6725,33 +6706,12 @@ impl PeerManager {
 
         let export_apply_result = if export_changed {
             handle
-                .update_export_policy_timeout(
-                    export_policy.clone(),
-                    install,
-                    PEER_POLICY_UPDATE_TIMEOUT,
-                )
+                .update_export_policy_timeout(export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
                 .await
         } else {
             Ok(())
         };
-        let export_refused = refused_unchanged(install, &export_apply_result);
-        if let Err(error) = &export_apply_result
-            && export_refused
-            && !import_changed
-        {
-            // As for a refused import: neither chain moved.
-            managed.pending_refresh = had_pending_refresh;
-            managed.pending_export_apply = had_pending_export_apply;
-            return Err(PolicyApplyFailure {
-                code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                message: install_refusal(&peer_key, error),
-                refresh_delivery_began: false,
-            });
-        }
-        if export_changed
-            && !export_refused
-            && let Some(w) = work.as_deref_mut()
-        {
+        if export_changed && let Some(w) = work.as_deref_mut() {
             w.export.unchanged = false;
         }
         let export_apply_failed = if let Err(error) = &export_apply_result {
@@ -6760,9 +6720,7 @@ impl PeerManager {
                 error = %error,
                 "failed to hot-apply export policy to peer session; retaining prior policy in daemon bookkeeping for retry"
             );
-            // A refusal proves the installed chain is the one recorded, if
-            // that was known before.
-            managed.export_install_unknown |= !export_refused;
+            managed.export_install_unknown = true;
             true
         } else {
             if export_changed {
@@ -6869,13 +6827,9 @@ impl PeerManager {
                 if needs_refresh {
                     managed.pending_refresh = true;
                 }
-                // A refused export change left its side as it was, so only an
-                // older debt remains: the import alone is owed a restore.
-                managed.pending_export_apply = if export_refused {
-                    had_pending_export_apply
-                } else {
-                    managed.pending_export_apply || needs_export_apply
-                };
+                if needs_export_apply {
+                    managed.pending_export_apply = true;
+                }
             }
             let mut detail = String::new();
             if import_bail {

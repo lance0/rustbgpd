@@ -1531,11 +1531,7 @@ impl PeerManager {
             )
             .await?;
         handle
-            .update_export_policy_timeout(
-                managed.export_policy.clone(),
-                rustbgpd_transport::ImportPolicyInstall::Restore,
-                PEER_POLICY_UPDATE_TIMEOUT,
-            )
+            .update_export_policy_timeout(managed.export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
             .await?;
         handle
             .update_graceful_shutdown_timeout(

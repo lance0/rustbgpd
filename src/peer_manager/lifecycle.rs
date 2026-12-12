@@ -2082,6 +2082,7 @@ impl PeerManager {
                 })
                 .await
         {
+            warn!(error = %failure.message, "hot update refused before any effect");
             return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::Precondition(
                 failure.message,
             ));

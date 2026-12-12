@@ -1156,6 +1156,10 @@ jobs:
         if: steps.vrf.outputs.vrf-available == 'true'
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_foreign_route_cycle
 
+      - name: L3 Router-MAC FDB drift recovery netns test
+        if: steps.vrf.outputs.vrf-available == 'true'
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_router_mac_fdb_drift
+
       - name: Finalize netns selector receipt
         if: always()
         env:
