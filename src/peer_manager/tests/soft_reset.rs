@@ -127,7 +127,10 @@ async fn a_later_named_family_refused_after_delivery_is_internal() {
         vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
     )
     .await;
-    assert!(matches!(status, PeerLifecycleError::Internal(_)), "{status}");
+    assert!(
+        matches!(status, PeerLifecycleError::Internal(_)),
+        "{status}"
+    );
 }
 
 #[tokio::test]
