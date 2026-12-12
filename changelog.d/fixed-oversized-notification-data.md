@@ -1,6 +1,7 @@
 ### Fixed
 
-- A session reset no longer sends a NOTIFICATION larger than the peer can
-  receive. When the diagnostic data would exceed the peer's limit, the
-  NOTIFICATION keeps its code and subcode and drops the data, so the peer
-  sees why the session ended instead of a bare close.
+- If the error data of a session reset is too large for the peer, the peer now
+  gets the NOTIFICATION without that data. Before this, the session closed
+  without a NOTIFICATION, but the daemon recorded one as sent. This affected
+  peers that send messages over 4,096 bytes without advertising Extended
+  Message support.

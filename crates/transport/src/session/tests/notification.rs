@@ -3517,10 +3517,11 @@ async fn receive_oversized_update(session: &mut PeerSession, server: &mut TcpStr
 
 #[tokio::test]
 async fn oversized_notification_without_extended_message_drops_data() {
-    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     let (client, mut server) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_with_extended(&mut session, false).await;
+    while bmp_rx.try_recv().is_ok() {}
     let (event_tx, mut event_rx) = mpsc::channel(2);
     session.session_event_tx = Some(event_tx);
     let before = session.config.neighbor_counters.notifications_sent();
@@ -3553,6 +3554,25 @@ async fn oversized_notification_without_extended_message_drops_data() {
         event.subcode,
         rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
     );
+
+    let mut peer_downs = 0;
+    while let Ok(event) = bmp_rx.try_recv() {
+        if let BmpEvent::PeerDown { reason, .. } = event {
+            peer_downs += 1;
+            match reason {
+                PeerDownReason::LocalNotification(pdu) => {
+                    assert_eq!(pdu.len(), 21, "19-byte header + code + subcode");
+                    assert_eq!(
+                        &pdu[19..21],
+                        &[3, 9],
+                        "Update Message / Optional Attribute Error"
+                    );
+                }
+                other => panic!("BMP must report the local NOTIFICATION, got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(peer_downs, 1, "exactly one BMP Peer Down");
 }
 
 #[tokio::test]
