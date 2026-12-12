@@ -1,5 +1,6 @@
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE as PAGE;
+use crate::manager::vrp_validation::VALIDATION_WORK;
 use rustbgpd_rpki::VrpTable;
 use rustbgpd_wire::AspaValidation;
 
@@ -150,6 +151,160 @@ fn host(i: u32) -> Route {
 }
 
 #[test]
+fn validation_page_charges_each_source_path_not_just_the_shared_key() {
+    let mut maxima = Vec::new();
+    for sources in [8, 32] {
+        let mut m = delta_manager();
+        let n = u32::try_from(PAGE + 1).unwrap();
+        for s in 0..sources {
+            let source = Ipv4Addr::from(u32::from(A) + s);
+            insert_routes(
+                &mut m,
+                source,
+                (0..n).map(|i| path(source, i, 65002)).collect(),
+            );
+        }
+        for full in [true, false] {
+            let all = delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65003);
+            VALIDATION_WORK.set((0, 0));
+            m.start_vrp_walk(
+                delta_table(std::slice::from_ref(&all)),
+                (!full).then_some(vec![all]),
+                None,
+            );
+            let mut peak = 0;
+            let mut total = 0;
+            loop {
+                let paths = VALIDATION_WORK.replace((0, 0)).0;
+                peak = peak.max(paths);
+                total += paths;
+                if !m.advance_validation_walk() {
+                    break;
+                }
+            }
+            assert_eq!(total, u64::from(sources * n));
+            maxima.push(peak);
+        }
+    }
+    assert_eq!(maxima, [PAGE as u64; 4]);
+}
+
+#[test]
+fn overlapping_sparse_updates_keep_their_own_work_in_either_order() {
+    let n = 20_000;
+    let mut counts = Vec::new();
+    for aspa_first in [false, true] {
+        let mut m = delta_manager();
+        m.handle_rpki_cache_update(delta_table(&[]), None);
+        m.handle_aspa_cache_update(provenance_aspa(65002), None);
+        for s in [A, B] {
+            routes(&mut m, s, (0..n / 2).map(|i| path(s, i, 65002)).collect());
+        }
+        let delta: Vec<_> = (0..1500)
+            .map(|i| delta_vrp(Ipv4Addr::from(0x6400_0000 + i), 32, 32, 1))
+            .collect();
+        let mut pair = [
+            RibUpdate::RpkiCacheUpdate {
+                table: delta_table(&delta),
+                delta: Some(delta),
+                admission: None,
+            },
+            RibUpdate::AspaTableUpdate {
+                table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![
+                    rustbgpd_rpki::AspaRecord {
+                        customer_asn: 65003,
+                        provider_asns: vec![65002],
+                    },
+                    rustbgpd_rpki::AspaRecord {
+                        customer_asn: 64999,
+                        provider_asns: vec![1],
+                    },
+                ])),
+                changed_customer_asns: Some([64999].into_iter().collect()),
+                admission: None,
+            },
+        ];
+        if aspa_first {
+            pair.reverse();
+        }
+        VALIDATION_WORK.set((0, 0));
+        for update in pair {
+            m.handle_update(update);
+            assert!(m.validation_walk.is_some());
+        }
+        while m.advance_validation_walk() {}
+        counts.push(VALIDATION_WORK.get());
+    }
+    assert_eq!(counts, [(0, u64::from(n)); 2]);
+}
+
+#[test]
+fn aspa_join_covers_new_source_outside_the_pending_vrp_range() {
+    let mut m = baseline();
+    m.handle_aspa_cache_update(provenance_aspa(65004), None);
+    pending(&mut m);
+    routes(&mut m, B, vec![path(B, 1, 65002)]);
+    let key = host(1).prefix;
+    assert_eq!(
+        m.loc_rib.get(&key).unwrap().aspa_state,
+        AspaValidation::Invalid
+    );
+    m.start_aspa_walk(provenance_aspa(65002), None, None);
+    while m.advance_validation_walk() {}
+    assert_eq!(
+        m.loc_rib.get(&key).unwrap().aspa_state,
+        AspaValidation::Valid
+    );
+}
+
+#[test]
+fn validation_no_op_pages_preserve_list_continuations() {
+    let mut m = delta_manager();
+    routes(
+        &mut m,
+        A,
+        (0..=u32::try_from(PAGE * 2).unwrap()).map(host).collect(),
+    );
+    // Establish the initial verdicts first: even a one-AS path can
+    // change on installation of the first ASPA authority.
+    for update in reset_updates() {
+        m.handle_update(update);
+        while m.advance_validation_walk() {}
+    }
+    for update in reset_updates() {
+        let before = m.route_page_versions_snapshot();
+        m.handle_update(update);
+        while m.advance_validation_walk() {}
+        assert_eq!(m.route_page_versions_snapshot(), before);
+    }
+}
+
+#[test]
+fn stale_first_announcer_cannot_hide_a_live_validation_source() {
+    let mut m = baseline();
+    let key = row(A, vec![65001]).prefix;
+    routes(&mut m, B, vec![row(B, vec![65001])]);
+    // The reverse index is pruned lazily on the next selection.
+    assert!(m.ribs.get_mut(&peer_v4(A)).unwrap().withdraw(&key, 0));
+    assert_eq!(m.unicast_prefix_peers.peers(&key).next(), Some(peer_v4(A)));
+    m.handle_rpki_cache_update(delta_table(&[]), None);
+    assert_eq!(state_of(&m, peer_v4(B), key), RpkiValidation::NotFound);
+}
+
+#[test]
+fn validation_does_not_publish_a_partially_received_batch() {
+    let mut m = baseline();
+    pending(&mut m);
+    receive_batch(&mut m, peer_v4(B), vec![row(B, vec![65002])], None);
+    assert!(!m.advance_validation_walk());
+    let key = row(A, vec![65001]).prefix;
+    assert_eq!(state_of(&m, peer_v4(A), key), RpkiValidation::Valid);
+    drain_route_chunks(&mut m);
+    while m.advance_validation_walk() {}
+    assert_eq!(m.loc_rib.get(&key).unwrap().peer, peer_v4(B));
+}
+
+#[test]
 fn admission_and_received_fences_follow_every_page_through_the_last_publication() {
     let len = u32::try_from(PAGE).unwrap();
     for full in [false, true] {
@@ -292,6 +447,89 @@ fn reset_updates() -> [RibUpdate; 2] {
             admission: None,
         },
     ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn joined_publication_precedes_startup_ranking_despite_departures_and_updates() {
+    use crate::manager::tests::paced_selection_release::gated_source;
+    const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    let mut rng = 0x2807_u32;
+    for round in 0..6 {
+        let (tx, rx) = mpsc::channel(64);
+        let mut m = gated_source(rx);
+        let n = u32::try_from(PAGE * 5).unwrap();
+        let input = |rows| RibUpdate::RoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+            announced: rows,
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        };
+        m.handle_update(input((0..n).map(|i| path(SOURCE, i, 65002)).collect()));
+        drain_route_chunks(&mut m);
+        routes(
+            &mut m,
+            B,
+            (0..n).step_by(2).map(|i| path(B, i, 65004)).collect(),
+        );
+        let mut pair = reset_updates();
+        if round % 2 == 0 {
+            pair.reverse();
+        }
+        for update in pair {
+            m.handle_update(update);
+        }
+        m.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        assert!(m.release_owns_selection() && m.validation_walk.is_some());
+        m.actor_turn_check = Some(|m| {
+            if m.validation_walk.is_some() {
+                assert!(
+                    m.loc_rib.is_empty(),
+                    "startup selection ran before publication finished"
+                );
+            }
+        });
+        let mut changed = HashSet::new();
+        for step in 0..16 {
+            if step == round % 3 {
+                tx.try_send(RibUpdate::PeerDown {
+                    peer: peer_v4(B),
+                    session_id: 0,
+                })
+                .unwrap();
+            }
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let i = rng % n;
+            changed.insert(i);
+            tx.try_send(input(vec![path(SOURCE, i, 65004)])).unwrap();
+        }
+        drop(tx);
+        let m = Box::pin(m.run_actor()).await;
+        assert!(m.validation_walk.is_none() && !m.release_owns_selection());
+        assert_eq!(m.loc_rib.len(), n as usize);
+        for i in 0..n {
+            let best = m.loc_rib.get(&host(i).prefix).unwrap();
+            assert_eq!(best.peer, peer_v4(SOURCE));
+            assert_eq!(best.validation_state, RpkiValidation::Valid);
+            assert_eq!(
+                best.aspa_state,
+                if changed.contains(&i) {
+                    AspaValidation::Invalid
+                } else {
+                    AspaValidation::Valid
+                }
+            );
+        }
+    }
 }
 
 #[test]

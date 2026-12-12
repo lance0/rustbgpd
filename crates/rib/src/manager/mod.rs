@@ -1234,6 +1234,8 @@ pub struct RibManager {
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
     validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
+    /// One admitted snapshot per kind behind an older startup release.
+    waiting_validation: VecDeque<RibUpdate>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
     aspa_table: Option<Arc<rustbgpd_rpki::AspaTable>>,
     route_events_tx: broadcast::Sender<Arc<RouteEvent>>,
@@ -3627,6 +3629,7 @@ impl RibManager {
             local_as: None,
             vrp_table: None,
             validation_walk: None,
+            waiting_validation: VecDeque::new(),
             aspa_table: None,
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
@@ -4662,13 +4665,10 @@ impl RibManager {
             | RibUpdate::PeerDeleted { .. }
             | RibUpdate::RebindPeer { .. }
             | RibUpdate::ExpireInjectionLeases { .. } => self.advance_all_route_pages(),
-            // Unicast origination and validation inputs: `FlowSpec`
-            // feasibility reacts only through its own selection.
+            // Cache updates advance at publication, only on changed pages.
             RibUpdate::InjectRoute { .. }
             | RibUpdate::InjectLeasedRoute { .. }
-            | RibUpdate::WithdrawInjected { .. }
-            | RibUpdate::RpkiCacheUpdate { .. }
-            | RibUpdate::AspaTableUpdate { .. } => self.advance_all_route_pages_except_flowspec(),
+            | RibUpdate::WithdrawInjected { .. } => self.advance_all_route_pages_except_flowspec(),
             // Even a no-op re-add advances, as unicast injection does.
             RibUpdate::InjectFlowSpec { .. }
             | RibUpdate::InjectLeasedFlowSpec { .. }
@@ -5653,7 +5653,20 @@ impl RibManager {
             }
         }
         if self.validation_waits(&primary.update) {
-            self.parked.put_classified(primary);
+            // Count admission against due timers now. Keep the envelope
+            // (including its permit) off the FIFO until delivery finishes.
+            let kind = |u: &RibUpdate| std::mem::discriminant(intake::operation(u));
+            if self.release_owns_selection()
+                && !self
+                    .waiting_validation
+                    .iter()
+                    .any(|u| kind(u) == kind(&primary.update))
+            {
+                self.charge_primary_admission();
+                self.waiting_validation.push_back(primary.update);
+            } else {
+                self.parked.put_classified(primary);
+            }
             return None;
         }
         self.charge_primary_admission();
@@ -5934,6 +5947,7 @@ impl RibManager {
             && self.parked.indexed_rows() == 0;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
+            let caches = self.waiting_validation.len();
             // A read-ahead that hashed rows or probed tables takes this
             // unit: it admits nothing and serves the queries below.
             let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
@@ -5962,7 +5976,10 @@ impl RibManager {
                 {
                     self.traced_route_chunk();
                 }
-            } else if !read && parked == self.first_group_deferred_intents.len() {
+            } else if !read
+                && parked == self.first_group_deferred_intents.len()
+                && caches == self.waiting_validation.len()
+            {
                 return false;
             }
         }

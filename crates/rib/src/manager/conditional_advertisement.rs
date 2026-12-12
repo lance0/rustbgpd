@@ -454,7 +454,11 @@ impl RibManager {
                     true,
                 );
             }
-            if !held && observed != ConditionObservation::Unknown && !deferred {
+            if !held
+                && observed != ConditionObservation::Unknown
+                && !deferred
+                && self.validation_walk.is_none()
+            {
                 if startup {
                     self.arm_or_apply(&mut state, now, &mut transitions);
                 } else {
@@ -823,7 +827,9 @@ impl RibManager {
             state.observed_since = now;
         }
         state.deadline = None;
-        if observed != ConditionObservation::Unknown && !self.condition_deferred(&state.definition)
+        if observed != ConditionObservation::Unknown
+            && !self.condition_deferred(&state.definition)
+            && self.validation_walk.is_none()
         {
             Self::apply_observation(&self.metrics, &mut state, out);
         }
@@ -898,6 +904,9 @@ impl RibManager {
 
     /// Earliest armed settle deadline.
     pub(super) fn next_conditional_advertisement_deadline(&self) -> Option<Instant> {
+        if self.validation_walk.is_some() {
+            return None;
+        }
         self.conditional_advertisements
             .definitions
             .values()
@@ -911,6 +920,9 @@ impl RibManager {
     /// backlog covers every deadline at or before it; a later deadline waits
     /// for its own cutoff. Returns the names whose applied state changed.
     pub(super) fn fire_conditional_advertisement_timers(&mut self, due: Instant) -> Vec<Arc<str>> {
+        if self.validation_walk.is_some() {
+            return Vec::new();
+        }
         self.with_replacement_readiness(|manager| {
             let fired: Vec<_> = manager
                 .conditional_advertisements
@@ -986,8 +998,31 @@ impl RibManager {
         }
     }
 
+    // A condition combines *different* exact keys. Keep recording changes
+    // (including UPDATEs and departures), but never publish a partial OR.
+    // An unchanged observation keeps its original timer. A changed one
+    // cancelled it in settle_observation and starts afresh on completion.
+    pub(super) fn finish_validation_conditions(&mut self) {
+        let mut definitions = std::mem::take(&mut self.conditional_advertisements.definitions);
+        let now = Instant::now();
+        let mut transitions = Vec::new();
+        for state in definitions.values_mut() {
+            if !state.held
+                && state.deadline.is_none()
+                && Self::target(state).is_some_and(|target| target != state.applied)
+                && !self.condition_deferred(&state.definition)
+            {
+                state.observed_since = now;
+                self.arm_or_apply(state, now, &mut transitions);
+                self.publish_conditional_metrics(state);
+            }
+        }
+        self.conditional_advertisements.definitions = definitions;
+        self.mark_conditional_advertisement_peers_dirty(&transitions);
+    }
+
     fn arm_or_apply(&self, state: &mut DefinitionState, now: Instant, out: &mut Vec<Arc<str>>) {
-        if state.definition.retiring {
+        if state.definition.retiring || self.validation_walk.is_some() {
             return;
         }
         if state.definition.settle_time.is_zero() {

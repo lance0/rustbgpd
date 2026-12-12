@@ -1447,20 +1447,6 @@ impl AdjRibIn {
         }
     }
 
-    /// Revalidate every unicast path covered by `covering`, maintaining the
-    /// exact RPKI state counters in the same mutation that updates the route.
-    ///
-    /// Returns the number of path identities visited. `on_changed` runs only
-    /// when the stored validation state changes.
-    pub fn revalidate_rpki_covered(
-        &mut self,
-        covering: &Prefix,
-        mut validate: impl FnMut(&Route) -> RpkiValidation,
-        on_changed: impl FnMut(Prefix),
-    ) -> u64 {
-        self.revalidate_range(covering, false, |r| (validate(r), r.aspa_state), on_changed)
-    }
-
     pub(crate) fn unicast_slot_count(&self) -> usize {
         self.routes.slot_count()
     }
@@ -1469,10 +1455,11 @@ impl AdjRibIn {
         self.routes.get(u32::try_from(slot).ok()?)
     }
 
-    pub(crate) fn revalidate_range(
+    /// Refresh both verdicts for one selection unit, maintaining the
+    /// per-family RPKI counters before reporting each origin-state change.
+    pub(crate) fn revalidate_prefix(
         &mut self,
-        covering: &Prefix,
-        exact: bool,
+        prefix: &Prefix,
         mut validate: impl FnMut(&Route) -> (RpkiValidation, rustbgpd_wire::AspaValidation),
         mut on_changed: impl FnMut(Prefix),
     ) -> u64 {
@@ -1484,7 +1471,7 @@ impl AdjRibIn {
             ..
         } = self;
         let mut visited = 0_u64;
-        let mut visit = |ids: &PathIndex<u32>| {
+        if let Some(ids) = prefix_index.get(prefix) {
             for (_, handle) in ids.iter() {
                 let Some(route) = routes.get_mut(handle) else {
                     continue;
@@ -1505,48 +1492,6 @@ impl AdjRibIn {
                 route.validation_state = new_state;
                 on_changed(route.prefix);
             }
-        };
-        if exact {
-            if let Some(ids) = prefix_index.get(covering) {
-                visit(ids);
-            }
-        } else {
-            for (_, ids) in prefix_index.children(covering) {
-                visit(ids);
-            }
-        }
-        visited
-    }
-
-    /// Revalidate every unicast path while atomically maintaining exact RPKI
-    /// validation counters. Returns the number of path identities visited.
-    pub fn revalidate_rpki_all(
-        &mut self,
-        mut validate: impl FnMut(&Route) -> RpkiValidation,
-        mut on_changed: impl FnMut(Prefix),
-    ) -> u64 {
-        let Self {
-            routes,
-            rpki_counts_v4,
-            rpki_counts_v6,
-            ..
-        } = self;
-        let mut visited = 0_u64;
-        for route in routes.iter_mut() {
-            visited = visited.saturating_add(1);
-            let old_state = route.validation_state;
-            let new_state = validate(route);
-            if old_state == new_state {
-                continue;
-            }
-            let counts = match route.prefix {
-                Prefix::V4(_) => &mut *rpki_counts_v4,
-                Prefix::V6(_) => &mut *rpki_counts_v6,
-            };
-            counts.decrement(old_state);
-            counts.increment(new_state);
-            route.validation_state = new_state;
-            on_changed(route.prefix);
         }
         visited
     }
@@ -5079,9 +5024,9 @@ mod tests {
 
         let mut changed = Vec::new();
         assert_eq!(
-            rib.revalidate_rpki_covered(
+            rib.revalidate_prefix(
                 &Prefix::V4(v4),
-                |_| RpkiValidation::Invalid,
+                |r| (RpkiValidation::Invalid, r.aspa_state),
                 |prefix| changed.push(prefix),
             ),
             2
@@ -5093,7 +5038,14 @@ mod tests {
 
         changed.clear();
         assert_eq!(
-            rib.revalidate_rpki_all(|_| RpkiValidation::Valid, |prefix| changed.push(prefix),),
+            [Prefix::V4(v4), Prefix::V6(v6)]
+                .iter()
+                .map(|p| rib.revalidate_prefix(
+                    p,
+                    |r| (RpkiValidation::Valid, r.aspa_state),
+                    |prefix| changed.push(prefix),
+                ))
+                .sum::<u64>(),
             2
         );
         assert_eq!(changed.len(), 2);

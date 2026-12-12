@@ -1001,6 +1001,49 @@ fn vrp_walk_keeps_even_a_small_release_behind_the_new_verdict() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn waiting_validation_permits_do_not_block_an_update_or_get_lost_at_eof() {
+    let (tx, rx) = mpsc::channel(4);
+    let mut m = gated_source(rx);
+    start_release(&mut m);
+    let gate = Arc::new(tokio::sync::Semaphore::new(2));
+    tx.try_send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: Some(gate.clone().try_acquire_owned().unwrap()),
+    })
+    .unwrap();
+    tx.try_send(RibUpdate::AspaTableUpdate {
+        table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+        changed_customer_asns: None,
+        admission: Some(gate.clone().try_acquire_owned().unwrap()),
+    })
+    .unwrap();
+    let extra = make_indexed_route(ROUTES + 1, SOURCE);
+    let key = extra.prefix;
+    tx.try_send(update(vec![extra], vec![])).unwrap();
+    drop(tx);
+    let now = tokio::time::Instant::now();
+    let timer = ExpiryTimer::SelectionDeferral;
+    m.expiry_cutoffs
+        .observe(timer, Some(now), now, m.primary_backlog());
+    for left in (0..3).rev() {
+        assert!(m.drain_before_expiry(timer).await);
+        assert_eq!(m.expiry_cutoffs.remaining(timer), left);
+    }
+    // The charged UPDATE's own route chunk must finish before expiry.
+    assert!(m.drain_before_expiry(timer).await);
+    assert!(!m.drain_before_expiry(timer).await);
+    assert!(m.release_owns_selection());
+    assert!(m.ribs[&peer_v4(SOURCE)].get(&key, 0).is_some());
+    assert_eq!(gate.available_permits(), 0);
+    assert!(m.vrp_table.is_none() && m.aspa_table.is_none());
+    let m = Box::pin(m.run_actor()).await;
+    assert!(m.vrp_table.is_some() && m.aspa_table.is_some());
+    assert_eq!(gate.available_permits(), 2);
+    assert!(m.loc_rib.get(&key).is_some());
+}
+
 #[test]
 fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
     let manager = release_before_snapshot(RibUpdate::RpkiCacheUpdate {
@@ -1045,8 +1088,8 @@ fn release_before_snapshot(update: RibUpdate) -> RibManager {
     assert!(delivery);
     assert_eq!(rows, expected);
     assert!(marker);
-    let cache = manager.try_recv_primary().unwrap();
-    manager.handle_update(cache);
+    assert!(manager.advance_validation_walk());
+    while manager.advance_validation_walk() {}
     manager
 }
 
