@@ -111,7 +111,7 @@ async fn two_pair_inventory(members: usize) -> (u64, u64) {
     let fixture = generated_scenario_fixture(&size, &size, &[("GEN_EXPORT_PAIRS", "2")]);
     let mut harness = GenerationHarness::new(&fixture.load());
     let mut receivers = register_inventory(&mut harness).await;
-    let _source = seed_inventory(&harness.mgr.rib_tx).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx, INVENTORY_ROWS).await;
     let check_rows = |receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>]| {
         for receiver in receivers {
             let mut received = 0;
@@ -155,6 +155,91 @@ async fn two_pair_inventory(members: usize) -> (u64, u64) {
     (synchronous, prestaged)
 }
 
+#[derive(Default)]
+struct SecondPair {
+    /// Each policy command, its members, and the second pair's session
+    /// switches before the RIB receives it.
+    steps: Vec<(&'static str, usize, u32)>,
+    answers: Vec<Result<rustbgpd_rib::update::DestinationPreparation, String>>,
+    clients: Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+}
+
+/// Relay the manager's commands for two pairs of 251 and 250 members. With
+/// `cold_client`, a new permit-all client registers just ahead of the second
+/// pair's Prepare, so its table build owns the destination.
+fn observe_second_pair(
+    harness: &mut GenerationHarness,
+    cold_client: bool,
+) -> tokio::task::JoinHandle<SecondPair> {
+    let (relay, mut rx) = mpsc::channel(32);
+    let rib = std::mem::replace(&mut harness.mgr.rib_tx, relay);
+    let counters = harness.counters.clone();
+    tokio::spawn(async move {
+        let second = counters.keys().nth(251).copied().unwrap();
+        let installed = || {
+            counters
+                .range(second..)
+                .map(|(_, session)| session.export_installs.load(Ordering::SeqCst))
+                .sum::<u32>()
+        };
+        let mut pair = SecondPair::default();
+        while let Some(mut update) = rx.recv().await {
+            match &mut update {
+                RibUpdate::PrepareExportPolicyDestination { peer, reply, .. }
+                    if peer.addr() >= second =>
+                {
+                    if cold_client {
+                        let client =
+                            rustbgpd_rib::PeerId::from_addr(Ipv4Addr::new(127, 2, 0, 1).into());
+                        let (up, receiver) = generation_peer_up(client, 9002, None);
+                        pair.clients.push(receiver);
+                        rib.try_send(up).unwrap();
+                    }
+                    let (tx, result) = oneshot::channel();
+                    let caller = std::mem::replace(reply, tx);
+                    rib.try_send(update).unwrap();
+                    let answer = result.await.unwrap();
+                    pair.steps.push(("prepare", 0, installed()));
+                    pair.answers.push(answer.clone());
+                    caller.send(answer).unwrap();
+                    continue;
+                }
+                RibUpdate::ReplacePeerExportPolicies { replacements, .. } => {
+                    pair.steps.push(("clean", replacements.len(), installed()));
+                }
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
+                    if replacements[0].peer.addr() >= second =>
+                {
+                    pair.steps.push(("batch", replacements.len(), installed()));
+                }
+                _ => {}
+            }
+            rib.send(update).await.unwrap();
+        }
+        pair
+    })
+}
+
+/// At most one batch of sessions is ahead of the RIB.
+fn assert_second_pair_in_batches(pair: &SecondPair) {
+    assert_eq!(
+        pair.steps,
+        [
+            ("clean", 251, 0),
+            ("prepare", 0, 0),
+            ("batch", 100, 100),
+            ("batch", 100, 200),
+            ("batch", 50, 250)
+        ]
+    );
+    assert_eq!(
+        pair.answers,
+        [Ok(
+            rustbgpd_rib::update::DestinationPreparation::InventoryRejected
+        )]
+    );
+}
+
 #[tokio::test]
 async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
     let fixture = generated_scenario_fixture(
@@ -164,46 +249,8 @@ async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
     );
     let mut harness = GenerationHarness::new(&fixture.load());
     let mut receivers = register_inventory(&mut harness).await;
-    let _source = seed_inventory(&harness.mgr.rib_tx).await;
-    let (relay, mut rx) = mpsc::channel(32);
-    let rib = std::mem::replace(&mut harness.mgr.rib_tx, relay);
-    let counters = harness.counters.clone();
-    let observer = tokio::spawn(async move {
-        let second = counters.keys().nth(251).copied().unwrap();
-        let installed = || {
-            counters
-                .range(second..)
-                .map(|(_, session)| session.export_installs.load(Ordering::SeqCst))
-                .sum::<u32>()
-        };
-        let mut steps = Vec::new();
-        while let Some(mut update) = rx.recv().await {
-            match &mut update {
-                RibUpdate::PrepareExportPolicyDestination { peer, reply, .. }
-                    if peer.addr() >= second =>
-                {
-                    let (tx, result) = oneshot::channel();
-                    let caller = std::mem::replace(reply, tx);
-                    rib.send(update).await.unwrap();
-                    let answer = result.await.unwrap();
-                    steps.push(("prepare", 0, installed()));
-                    caller.send(answer).unwrap();
-                    continue;
-                }
-                RibUpdate::ReplacePeerExportPolicies { replacements, .. } => {
-                    steps.push(("clean", replacements.len(), installed()));
-                }
-                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
-                    if replacements[0].peer.addr() >= second =>
-                {
-                    steps.push(("batch", replacements.len(), installed()));
-                }
-                _ => {}
-            }
-            rib.send(update).await.unwrap();
-        }
-        steps
-    });
+    let _source = seed_inventory(&harness.mgr.rib_tx, INVENTORY_ROWS).await;
+    let observer = observe_second_pair(&mut harness, false);
     std::fs::copy(
         fixture.dir.path().join("gen-b.rpol"),
         fixture.dir.path().join("member.rpol"),
@@ -215,16 +262,7 @@ async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
         "{outcome:?}"
     );
     harness.shutdown().await;
-    assert_eq!(
-        observer.await.unwrap(),
-        [
-            ("clean", 251, 0),
-            ("prepare", 0, 0),
-            ("batch", 100, 100),
-            ("batch", 100, 200),
-            ("batch", 50, 250)
-        ]
-    );
+    assert_second_pair_in_batches(&observer.await.unwrap());
     for receiver in &mut receivers {
         let mut withdrawn = 0;
         while let Ok(update) = receiver.try_recv() {
@@ -232,6 +270,56 @@ async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
         }
         assert_eq!(withdrawn, 1);
     }
+}
+
+/// The second pair drops its filter. Its permit-all table is built for a new
+/// client that registers just ahead of Prepare, and then handed over.
+#[tokio::test]
+async fn handed_off_destination_keeps_a_newly_permitted_prefix_in_batches() {
+    const SECOND: &str = "export_policy_chain = [\"member-out-1\"]\n";
+    let fixture = generated_scenario_fixture("501", "501", &[("GEN_EXPORT_PAIRS", "2")]);
+    let write_policies = |tag: u32| {
+        std::fs::write(
+            fixture.dir.path().join("member.rpol"),
+            format!(
+                "policy member-in {{ term all {{ accept }} }}
+                 policy member-out {{ term all {{ add community 65400:{tag}; accept }} }}
+                 policy member-out-1 {{
+                     term drop {{ if route.prefix == 20.0.0.0/24 {{ reject }} }}
+                     term all {{ accept }}
+                 }}"
+            ),
+        )
+        .unwrap();
+    };
+    write_policies(1000);
+    // A neighbor without its own chain must not inherit one.
+    let config = std::fs::read_to_string(&fixture.config_path)
+        .unwrap()
+        .replace("export_chain = [\"member-out\"]\n", "")
+        .replace(
+            "hold_time = 180\n\n",
+            "hold_time = 180\nexport_policy_chain = [\"member-out\"]\n\n",
+        );
+    assert_eq!(config.matches(SECOND).count(), 250);
+    std::fs::write(&fixture.config_path, &config).unwrap();
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let mut receivers = register_inventory(&mut harness).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx, 10_240).await;
+    for receiver in &mut receivers {
+        while receiver.try_recv().is_ok() {}
+    }
+
+    let observer = observe_second_pair(&mut harness, true);
+    write_policies(2000);
+    std::fs::write(&fixture.config_path, config.replace(SECOND, "")).unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    harness.shutdown().await;
+    assert_second_pair_in_batches(&observer.await.unwrap());
 }
 
 #[tokio::test]
@@ -243,7 +331,7 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
     );
     let mut harness = GenerationHarness::new(&fixture.load());
     let _receivers = register_inventory(&mut harness).await;
-    let _source = seed_inventory(&harness.mgr.rib_tx).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx, INVENTORY_ROWS).await;
     let (relay, mut rx) = mpsc::channel(32);
     let rib = std::mem::replace(&mut harness.mgr.rib_tx, relay);
     let prior: Vec<_> = harness
@@ -317,10 +405,11 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
     }
 }
 
-const INVENTORY_ROWS: u8 = 128;
+const INVENTORY_ROWS: u16 = 128;
 
 async fn seed_inventory(
     tx: &mpsc::Sender<RibUpdate>,
+    rows: u16,
 ) -> mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate> {
     let mut routes = condition_route_update();
     let RibUpdate::RoutesReceived {
@@ -334,13 +423,20 @@ async fn seed_inventory(
     };
     let source = *peer;
     *session_id = 9001;
-    let (source_up, source_rx) = generation_peer_up(source, *session_id, None);
+    let (mut source_up, source_rx) = generation_peer_up(source, *session_id, None);
+    // The source only sends: it must not found the clients' permit-all group.
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut source_up
+    {
+        sendable_families.clear();
+    }
     tx.send(source_up).await.unwrap();
     let route = announced.pop().unwrap();
-    for i in 0..INVENTORY_ROWS {
+    for i in 0..u32::from(rows) {
         let mut row = route.clone();
         row.prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
-            Ipv4Addr::new(20, 0, i, 0),
+            Ipv4Addr::from(0x1400_0000 + (i << 8)),
             24,
         ));
         announced.push(row);

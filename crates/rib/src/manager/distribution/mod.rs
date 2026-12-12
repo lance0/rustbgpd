@@ -10375,7 +10375,6 @@ impl RibManager {
         export_policy: Option<&PolicyChain>,
         reply: tokio::sync::oneshot::Sender<Result<crate::update::DestinationPreparation, String>>,
     ) {
-        use crate::update::DestinationPreparation;
         if reply.is_closed() {
             return;
         }
@@ -10441,20 +10440,15 @@ impl RibManager {
             }
             manager.prepared_clean_batch = None;
             manager.retire_prestaged_transition_inventory();
-            if handed_off {
-                // The private builder already reconciled this complete destination.
-                // Retain the memberless table for the cohort or an explicit discard.
-                manager.prepared_clean_batch = preparation;
-                manager.prepared_destination = Some(destination);
-                manager.reclaim_unused_update_group_policies();
-                if reply.send(Ok(DestinationPreparation::Staged)).is_err() {
-                    manager.discard_prepared_export_destination();
-                }
-                return None;
-            }
-            let Some(table) =
+            let table = if handed_off {
+                // The private builder staged this whole table but compared no row.
+                // Prove the pair before the caller may promote its sessions.
+                manager.begin_prestaged_transition_inventory(source, destination);
+                Some(PrestageTable::Built)
+            } else {
                 manager.begin_prestage_table(source, destination, peer, export_policy)
-            else {
+            };
+            let Some(table) = table else {
                 manager.reclaim_unused_update_group_policies();
                 return Some((
                     reply,

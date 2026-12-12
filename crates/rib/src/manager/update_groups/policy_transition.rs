@@ -791,12 +791,17 @@ impl RibManager {
             && rs_asns
                 .iter()
                 .all(|asn| prestaged.rs_asns.binary_search(asn).is_ok());
-        let mut dirty = self.reserve_dirty_union(&logs);
-        for log in logs.iter().flatten() {
-            for &key in log.keys() {
-                self.replacement_checkpoint(false);
-                debug_assert!(dirty.len() < dirty.capacity() || dirty.contains(&key));
-                dirty.insert(key);
+        let mut dirty = FastSet::default();
+        // Only a complete walk is reconciled. One that stopped early answers
+        // from its stopped row, so churn elsewhere must not cost this turn.
+        if usable && prestaged.complete {
+            dirty = self.reserve_dirty_union(&logs);
+            for log in logs.iter().flatten() {
+                for &key in log.keys() {
+                    self.replacement_checkpoint(false);
+                    debug_assert!(dirty.len() < dirty.capacity() || dirty.contains(&key));
+                    dirty.insert(key);
+                }
             }
         }
         let outcome = if usable {

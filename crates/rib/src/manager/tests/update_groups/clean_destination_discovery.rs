@@ -467,3 +467,62 @@ fn commit_rechecks_only_the_row_that_stopped_prepare() {
         }
     }
 }
+
+/// Checkpointed work from commit to the fallback answer when half the table
+/// changed after a Prepare that stopped early.
+fn stopped_row_commit_work(rows: u32) -> usize {
+    let old = one_prefix_chain(0xFDE8_2101);
+    let [stopped, joined] = [5000, 5001].map(overlap_prefix);
+    let next = next_hop_edit([stopped, joined]);
+    let (mut manager, peers, mut feeds) =
+        direct_clean_transition_manager_with_policy(&old, 8, 1, None);
+    seed(&mut manager, &mut feeds, rows - 1);
+    churn_fixture_source(
+        &mut manager,
+        vec![make_route_with_lp(stopped, OVERLAP_SOURCE, 100)],
+        vec![],
+    );
+    manager.flush_poll_budget = Duration::MAX;
+    let (reply, mut response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&next), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::InventoryRejected)
+    );
+    for first in (1..rows / 2).step_by(128) {
+        let routes = (first..(first + 128).min(rows / 2))
+            .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 200))
+            .collect();
+        churn_fixture_source(&mut manager, routes, vec![]);
+        for feed in &mut feeds {
+            while feed.try_recv().map(delivered).is_ok() {}
+        }
+    }
+    let source = manager.grouped_member_of(peers[0]).unwrap();
+    let changed = manager.group_ribs[&source]
+        .inventory_log
+        .as_ref()
+        .unwrap()
+        .len();
+    assert_eq!(changed, rows as usize / 2 - 1);
+
+    let destination = manager.prepared_destination.unwrap();
+    let before = crate::manager::slice_timing::checkpoint_count();
+    let outcome = manager.take_prestaged_transition_inventory(source, destination, &[]);
+    let work = crate::manager::slice_timing::checkpoint_count() - before;
+    assert!(matches!(
+        outcome,
+        crate::manager::update_groups::PrestagedInventoryOutcome::Degraded(_)
+    ));
+    work
+}
+
+#[test]
+fn churn_after_a_stopped_prepare_costs_the_commit_nothing() {
+    let [small, large] = [2048, 4096].map(stopped_row_commit_work);
+    assert_eq!(small, large);
+    assert!(large < 64, "{large}");
+}
