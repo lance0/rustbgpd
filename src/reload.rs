@@ -138,13 +138,12 @@ pub(crate) async fn prepare_outbound_prefix_limits(
     }
 }
 
-/// Activate (or discard) a prepared outbound prefix-limit transaction.
-pub(crate) async fn finish_outbound_prefix_limits(
+async fn dispatch_limit_finish(
     rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
     txn: u64,
     activate: bool,
-) -> Result<(), String> {
-    match dispatch_rib_step(rib_tx, |reply| {
+) -> ReloadDispatch<Result<(), String>, String> {
+    dispatch_rib_step(rib_tx, |reply| {
         rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
             txn,
             activate,
@@ -152,7 +151,15 @@ pub(crate) async fn finish_outbound_prefix_limits(
         }
     })
     .await
-    {
+}
+
+/// Activate (or discard) a prepared outbound prefix-limit transaction.
+pub(crate) async fn finish_outbound_prefix_limits(
+    rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
+    txn: u64,
+    activate: bool,
+) -> Result<(), String> {
+    match dispatch_limit_finish(rib_tx, txn, activate).await {
         ReloadDispatch::NotAccepted(_) => Err("RIB manager unavailable".to_string()),
         ReloadDispatch::Replied(result) => result,
         ReloadDispatch::AcknowledgementLost => {
@@ -164,10 +171,8 @@ pub(crate) async fn finish_outbound_prefix_limits(
 /// Preflight and activate `config`'s outbound prefix maxima as one
 /// transaction.
 ///
-/// Startup and SIGHUP take this path: the operator's file is already the
-/// desired state, so there is no persistence acknowledgement to wait for
-/// between the two phases. The persisted v1 transaction path drives the same
-/// pair around its own acknowledgement instead.
+/// Startup can activate directly. Generation reloads stage tightenings
+/// before the peer walk, and persisted transactions wait for durability.
 pub(crate) async fn apply_outbound_prefix_limits(
     rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
     config: &Config,
@@ -4880,21 +4885,10 @@ fn generation_step_rejected(bucket: &'static str, error: String) -> SighupReload
     clean_reload_failure(bucket, error)
 }
 
-/// Restore the live outbound prefix maxima after the generation they were
-/// activated for did not settle.
-async fn restore_outbound_prefix_limits(
-    rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
-    current: &Config,
-) -> Result<(), String> {
-    let txn = next_outbound_prefix_limit_txn();
-    prepare_outbound_prefix_limits(rib_tx, txn, current).await?;
-    finish_outbound_prefix_limits(rib_tx, txn, true).await
-}
-
 /// The effects the generation route applies outside the peer manager, each
 /// restored from a retained live value when the manager does not settle.
 struct GenerationSideEffects<'a> {
-    limits_rib_tx: Option<&'a mpsc::Sender<rustbgpd_rib::RibUpdate>>,
+    limits: Option<(&'a mpsc::Sender<rustbgpd_rib::RibUpdate>, u64)>,
     listener_prior: Option<(&'a TcpAoListenerHandle, config::ListenerInboundInventory)>,
 }
 
@@ -4904,11 +4898,11 @@ impl GenerationSideEffects<'_> {
     async fn restore_then_reject(
         self,
         progress: &SighupMutationProgress<'_>,
-        current: &Config,
         bucket: &'static str,
         error: String,
     ) -> SighupReloadOutcome {
         let mut failures = Vec::new();
+        let mut reason = RuntimeConfigFenceReason::KnownDivergence;
         if let Some((listener, (md5_keys, ttl_security))) = self.listener_prior {
             match listener_step(
                 listener
@@ -4928,8 +4922,8 @@ impl GenerationSideEffects<'_> {
                 }
             }
         }
-        if let Some(rib_tx) = self.limits_rib_tx {
-            match restore_outbound_prefix_limits(rib_tx, current).await {
+        if let Some((rib_tx, txn)) = self.limits {
+            match step_result(dispatch_limit_finish(rib_tx, txn, false).await) {
                 Ok(()) => {
                     if let Some(trace) = &progress.trace {
                         trace
@@ -4939,6 +4933,9 @@ impl GenerationSideEffects<'_> {
                     }
                 }
                 Err(restore_error) => {
+                    if matches!(restore_error, ReloadStepError::AcknowledgementLost) {
+                        reason = RuntimeConfigFenceReason::AcknowledgementLost;
+                    }
                     failures.push(format!("outbound prefix maxima: {restore_error}"));
                 }
             }
@@ -4957,7 +4954,7 @@ impl GenerationSideEffects<'_> {
                 "{error}; restoring prior state failed: {}",
                 failures.join("; ")
             )),
-            RuntimeConfigFenceReason::KnownDivergence,
+            reason,
         )
     }
 }
@@ -5053,9 +5050,8 @@ async fn dynamic_bfd_socket_preflight(
 /// The generation route: one resolved candidate, one owned peer-manager
 /// operation, one acknowledgement. The outbound prefix maxima and the
 /// listener inbound inventory are the only effects outside the peer manager;
-/// both converge first so the manager's own compensation is the last
-/// mutation, and both restore from retained live values if it does not
-/// settle.
+/// stage tightenings first, but release extra export capacity only after
+/// the peer manager accepts the generation.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -5086,7 +5082,7 @@ async fn reload_generation_route(
         );
     };
     let mut effects = GenerationSideEffects {
-        limits_rib_tx: None,
+        limits: None,
         listener_prior: None,
     };
 
@@ -5101,11 +5097,7 @@ async fn reload_generation_route(
             return generation_step_rejected("prefix_limit.prepare", error);
         }
         let activation = dispatch_rib_mutation_step(rib_tx, progress, |reply| {
-            rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
-                txn,
-                activate: true,
-                reply,
-            }
+            rustbgpd_rib::RibUpdate::StageOutboundPrefixLimits { txn, reply }
         })
         .await;
         match activation {
@@ -5124,7 +5116,7 @@ async fn reload_generation_route(
                 );
             }
         }
-        effects.limits_rib_tx = Some(rib_tx);
+        effects.limits = Some((rib_tx, txn));
     }
 
     // Listener inbound inventory: stage the candidate's keys and selectors
@@ -5165,7 +5157,7 @@ async fn reload_generation_route(
         Ok(permit) => permit,
         Err(error) => {
             return effects
-                .restore_then_reject(progress, current, "generation.dispatch", error.to_string())
+                .restore_then_reject(progress, "generation.dispatch", error.to_string())
                 .await;
         }
     };
@@ -5191,6 +5183,16 @@ async fn reload_generation_route(
     match reply_rx.await {
         Ok(ReloadGenerationOutcome::Applied(receipt)) => {
             progress.record_applied("generation.apply", "[config]");
+            if let Some((rib_tx, txn)) = effects.limits
+                && let Err(error) = step_result(dispatch_limit_finish(rib_tx, txn, true).await)
+            {
+                let reason = if matches!(error, ReloadStepError::AcknowledgementLost) {
+                    RuntimeConfigFenceReason::AcknowledgementLost
+                } else {
+                    RuntimeConfigFenceReason::KnownDivergence
+                };
+                return fenced_reload_failure(progress, "prefix_limit.activate", error, reason);
+            }
             if let Some(trace) = &progress.trace {
                 let mut trace = trace.lock().expect("SIGHUP trace poisoned");
                 trace.dynamic_limit_snapshot_pending = current.global.dynamic_neighbor_limit
@@ -5238,7 +5240,7 @@ async fn reload_generation_route(
         Ok(ReloadGenerationOutcome::RejectedNoEffect(error)) => {
             error!(%error, "reload generation rejected before any peer effect");
             effects
-                .restore_then_reject(progress, current, "generation.apply", error)
+                .restore_then_reject(progress, "generation.apply", error)
                 .await
         }
         Ok(ReloadGenerationOutcome::FullyCompensated(error)) => {
@@ -5247,7 +5249,7 @@ async fn reload_generation_route(
                 "reload generation failed; the peer manager restored the prior generation and the candidate file is left for correction"
             );
             effects
-                .restore_then_reject(progress, current, "generation.apply", error)
+                .restore_then_reject(progress, "generation.apply", error)
                 .await
         }
         Ok(ReloadGenerationOutcome::CompensationAmbiguous(error)) => {
@@ -5582,11 +5584,13 @@ log_format = "json"
             // candidate.
             // +2: the pinned-TCP-AO hot-global test writes its prior and
             // candidate.
-            (concat!("write_tier", "_test_config("), 54),
+            // +2: the unchanged-maxima generation writes its prior and candidate.
+            (concat!("write_tier", "_test_config("), 56),
             // +2: the two honor partial fan-out tests load their prior.
             // +1: the static TCP-AO pin test loads its prior.
             // +1: the pinned-TCP-AO hot-global test loads its prior.
-            (concat!("load_tier", "_test_config("), 41),
+            // +1: the unchanged-maxima generation loads its prior.
+            (concat!("load_tier", "_test_config("), 42),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
             (concat!("load_tier", "_test_toml("), 13),
@@ -11178,10 +11182,8 @@ import_policy_chain = ["origin-guard"]
         std::fs::remove_file(&path).ok();
     }
 
-    /// Outbound prefix maxima are the only effect outside the peer manager
-    /// on the generation route: activated first, restored from the retained
-    /// live config when the generation is rejected, and a failed restore
-    /// fences.
+    /// Stage the stricter maxima and settle the same transaction after
+    /// the generation. An unconfirmed restore still fences.
     #[expect(
         clippy::too_many_lines,
         reason = "one scenario drives the settled, rejected, and fenced restore outcomes end to end"
@@ -11199,6 +11201,7 @@ import_policy_chain = ["origin-guard"]
             ),
             (GenerationReply::RejectedNoEffect("rejected"), true),
             (GenerationReply::Applied, true),
+            (GenerationReply::Applied, false),
             (
                 GenerationReply::FullyCompensated("member replace: injected"),
                 false,
@@ -11223,11 +11226,11 @@ import_policy_chain = ["origin-guard"]
                                 .get(&"10.0.0.2".parse::<IpAddr>().unwrap().into())
                                 .and_then(|pair| pair.ipv4);
                             seen.push(format!("prepare({limit:?})"));
-                            let _ = reply.send(if restore_ok || seen.len() < 3 {
-                                Ok(())
-                            } else {
-                                Err(Vec::new())
-                            });
+                            let _ = reply.send(Ok(()));
+                        }
+                        rustbgpd_rib::RibUpdate::StageOutboundPrefixLimits { reply, .. } => {
+                            seen.push("stage".to_string());
+                            let _ = reply.send(Ok(()));
                         }
                         rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
                             activate,
@@ -11235,7 +11238,9 @@ import_policy_chain = ["origin-guard"]
                             ..
                         } => {
                             seen.push(format!("apply(activate={activate})"));
-                            let _ = reply.send(Ok(()));
+                            if restore_ok {
+                                let _ = reply.send(Ok(()));
+                            }
                         }
                         _ => {}
                     }
@@ -11277,7 +11282,16 @@ import_policy_chain = ["origin-guard"]
             let seen = rib.await.unwrap();
             assert_eq!(generation.await.unwrap().len(), 1);
             match (reply, restore_ok) {
-                (GenerationReply::Applied, _) => {
+                (GenerationReply::Applied, false) => {
+                    assert!(matches!(
+                        outcome,
+                        SighupReloadOutcome::RecoveryFenced {
+                            reason: RuntimeConfigFenceReason::AcknowledgementLost,
+                            ..
+                        }
+                    ));
+                }
+                (GenerationReply::Applied, true) => {
                     outcome.expect("generation settles");
                     assert!(
                         trace
@@ -11287,7 +11301,10 @@ import_policy_chain = ["origin-guard"]
                             .iter()
                             .any(|effect| { effect.bucket == "prefix_limit.activate" })
                     );
-                    assert_eq!(seen, vec!["prepare(Some(100))", "apply(activate=true)"]);
+                    assert_eq!(
+                        seen,
+                        vec!["prepare(Some(100))", "stage", "apply(activate=true)"]
+                    );
                 }
                 (_, true) => {
                     assert!(
@@ -11308,12 +11325,7 @@ import_policy_chain = ["origin-guard"]
                     );
                     assert_eq!(
                         seen,
-                        vec![
-                            "prepare(Some(100))",
-                            "apply(activate=true)",
-                            "prepare(None)",
-                            "apply(activate=true)"
-                        ],
+                        vec!["prepare(Some(100))", "stage", "apply(activate=false)"],
                         "the prior maxima are restored from the retained live config"
                     );
                 }
@@ -11331,7 +11343,7 @@ import_policy_chain = ["origin-guard"]
                             &outcome,
                             SighupReloadOutcome::RecoveryFenced {
                                 error: SighupReloadError::Failed(failure),
-                                reason: RuntimeConfigFenceReason::KnownDivergence,
+                                reason: RuntimeConfigFenceReason::AcknowledgementLost,
                             } if failure.bucket == "generation.restore"
                         ),
                         "{outcome:?}"
@@ -11807,6 +11819,30 @@ import_policy_chain = ["origin-guard"]
     async fn unchanged_outbound_prefix_limits_skip_the_rib_preflight() {
         let (rib_tx, rib_rx) = mpsc::channel::<rustbgpd_rib::RibUpdate>(1);
         drop(rib_rx);
+        let path = unique_temp_path("unchanged-generation-maxima");
+        write_tier_test_config(&path, baseline_toml());
+        let initial = load_tier_test_config(&path);
+        write_tier_test_config(
+            &path,
+            &baseline_toml().replace("hold_time = 90", "hold_time = 45"),
+        );
+        let (internal, generation) = spawn_generation_mock(vec![GenerationReply::Applied], None);
+        let (pm, _rx) = mpsc::channel(1);
+        reload_config_generation(
+            path.to_str().unwrap(),
+            &initial,
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &pm,
+            &internal,
+            Some(&rib_tx),
+            None,
+        )
+        .await
+        .expect("unchanged maxima need no RIB round trip");
+        drop(internal);
+        assert_eq!(generation.await.unwrap().len(), 1);
+        std::fs::remove_file(path).unwrap();
         let live =
             Config::load_toml_with_diagnostics(baseline_toml(), "limits-preflight-live").unwrap();
         let desired_same =
@@ -12990,7 +13026,10 @@ tcp_ao = [
     async fn refuse_prefix_limits(
         mut rib_rx: mpsc::Receiver<rustbgpd_rib::RibUpdate>,
         bucket: &'static str,
+        generation: bool,
     ) {
+        use rustbgpd_rib::RibUpdate::{ApplyOutboundPrefixLimits, StageOutboundPrefixLimits};
+
         let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
             rib_rx.recv().await
         else {
@@ -13001,13 +13040,17 @@ tcp_ao = [
             return;
         }
         reply.send(Ok(())).unwrap();
-        let Some(rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
-            activate: true,
-            reply,
-            ..
-        }) = rib_rx.recv().await
+        let ((true, Some(StageOutboundPrefixLimits { reply, .. }))
+        | (
+            false,
+            Some(ApplyOutboundPrefixLimits {
+                activate: true,
+                reply,
+                ..
+            }),
+        )) = (generation, rib_rx.recv().await)
         else {
-            panic!("expected prefix-limit activation");
+            panic!("expected generation staging or sequential activation");
         };
         reply.send(Err("admission drift".to_string())).unwrap();
         assert!(
@@ -13060,7 +13103,7 @@ tcp_ao = [
             }
         });
         let (rib_tx, rib_rx) = mpsc::channel(1);
-        let rib_task = tokio::spawn(refuse_prefix_limits(rib_rx, bucket));
+        let rib_task = tokio::spawn(refuse_prefix_limits(rib_rx, bucket, false));
         let (accept_tx, _accept_rx) = mpsc::channel(1);
         let listener =
             rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
@@ -13605,7 +13648,7 @@ md5_password = "k3"
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
         let (internal_tx, mut internal_rx) = mpsc::channel(1);
         let (rib_tx, rib_rx) = mpsc::channel(1);
-        let rib = tokio::spawn(refuse_prefix_limits(rib_rx, bucket));
+        let rib = tokio::spawn(refuse_prefix_limits(rib_rx, bucket, true));
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {

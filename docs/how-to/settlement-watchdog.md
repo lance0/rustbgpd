@@ -552,6 +552,11 @@ detached), with a few semantics of its own:
   keeps running, fix and re-signal. The
   [reload matrix](../reference/reload-matrix.md) still governs which fields a
   reload can apply at all.
+- **Outbound prefix limits on the generation route.** While the peer
+  manager applies a change, each family uses the tighter of its old and
+  proposed limits. The RIB opens extra capacity only after acceptance.
+  If the manager rejects the change and confirms rollback, the RIB restores
+  the old limits and retries prefixes held back by a temporary tightening.
 - **Partial convergence depends on the reload route.** On the
   sequential route, a reload that halts at a step failure produces an
   authoritative *known-partial* receipt. A step that fails after the

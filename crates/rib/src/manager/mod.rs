@@ -42,6 +42,7 @@ mod lease_expiry;
 mod outbound_credit;
 mod outbound_owing;
 mod outbound_prefix_limits;
+use outbound_prefix_limits::LimitStep;
 mod parked_primaries;
 mod peer_lifecycle;
 mod pending_session;
@@ -4560,6 +4561,7 @@ impl RibManager {
             | RibUpdate::ApplyPacedExportPolicies { .. }
             | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
             | RibUpdate::RestorePacedExportPolicies { .. }
+            | RibUpdate::StageOutboundPrefixLimits { .. }
             | RibUpdate::ApplyOutboundPrefixLimits { .. }
             | RibUpdate::ReevaluatePeerExportPolicies { .. }
             | RibUpdate::InstallConditionalAdvertisements { .. }
@@ -6320,6 +6322,7 @@ impl RibManager {
                     if current {
                         self.advance_advertised_pages();
                         self.handle_set_peer_policy_context(peer, peer_group);
+                        self.tighten_staged_group_limits(peer);
                     }
                 } else {
                     // Establishment sends this before PeerUp, while an older
@@ -6812,11 +6815,14 @@ impl RibManager {
             RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply } => {
                 self.handle_prepare_outbound_prefix_limits(txn, config, reply);
             }
+            RibUpdate::StageOutboundPrefixLimits { txn, reply } => {
+                self.handle_apply_outbound_prefix_limits(txn, LimitStep::Stage, reply);
+            }
             RibUpdate::ApplyOutboundPrefixLimits {
                 txn,
                 activate,
                 reply,
-            } => self.handle_apply_outbound_prefix_limits(txn, activate, reply),
+            } => self.handle_apply_outbound_prefix_limits(txn, LimitStep::Finish(activate), reply),
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
                 expected_registration,
