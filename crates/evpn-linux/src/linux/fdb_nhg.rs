@@ -109,7 +109,7 @@ pub(crate) async fn apply_install_fdb_nhg_row(
 /// stamp. Mainline `AF_BRIDGE` parses FDB adds with a NULL attribute
 /// policy and silently drops the stamp — a forward-compatible no-op
 /// that becomes effective once kernel FDB support lands.
-fn build_fdb_nhg_message(
+pub(super) fn build_fdb_nhg_message(
     vxlan_ifindex: u32,
     mac: MacAddress,
     vlan: Option<u16>,
@@ -203,7 +203,7 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
 /// upstream readiness probe is the primary check; this function is
 /// belt-and-suspenders for the case where link state changes between
 /// the probe pass and the apply pass.
-fn check_cve_guard_and_get_target(
+pub(super) fn check_cve_guard_and_get_target(
     cache: &LinkCache,
     vni: EvpnInstanceId,
 ) -> Result<FdbVxlanTarget, DataplaneError> {

@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
-    NexthopOps, SelfLegAction, plan_self_leg,
+    NexthopOps, SelfLegAction, SelfTarget, plan_self_leg,
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
@@ -643,8 +643,8 @@ impl Dataplane for InMemoryDataplane {
         vni: EvpnInstanceId,
         mac: MacAddress,
         vlan: Option<u16>,
-        expected: Option<IpAddr>,
-        desired: Option<IpAddr>,
+        expected: Option<SelfTarget>,
+        desired: Option<SelfTarget>,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send {
         let result = self.apply_remote_self_inner(vni, mac, vlan, expected, desired);
         async move { result }
@@ -656,14 +656,14 @@ impl InMemoryDataplane {
     ///
     /// Uses the shared [`plan_self_leg`] guard, then models the split
     /// legs inside the merged snapshot entry: a write touches only
-    /// `dst` and the self markers, a withdrawal clears exactly those.
+    /// the target and the self markers, a withdrawal clears exactly those.
     fn apply_remote_self_inner(
         &self,
         vni: EvpnInstanceId,
         mac: MacAddress,
         vlan: Option<u16>,
-        expected: Option<IpAddr>,
-        desired: Option<IpAddr>,
+        expected: Option<SelfTarget>,
+        desired: Option<SelfTarget>,
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.apply_count += 1;
@@ -686,14 +686,17 @@ impl InMemoryDataplane {
         }
         match action {
             SelfLegAction::Done => {}
-            SelfLegAction::Create(dst) | SelfLegAction::Replace(dst) => {
-                row.dst = Some(dst);
+            SelfLegAction::Create(target) | SelfLegAction::Replace(target) => {
+                (row.dst, row.nh_id) = match target {
+                    SelfTarget::Vtep(dst) => (Some(dst), None),
+                    SelfTarget::Group(nh_id) => (None, Some(nh_id)),
+                };
                 row.flags.self_flag = true;
                 row.flags.self_repair = true;
                 state.kernel.insert_fdb(vni, row);
             }
             SelfLegAction::Delete(_) => {
-                row.dst = None;
+                (row.dst, row.nh_id) = (None, None);
                 row.flags.self_flag = false;
                 row.flags.self_repair = false;
                 state.kernel.insert_fdb(vni, row);

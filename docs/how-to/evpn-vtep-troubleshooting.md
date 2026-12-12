@@ -198,11 +198,10 @@ lowest RD.
    VXLAN port (often `vlan 1`). Withdrawal removes those copies with the
    complete native pair. If only a master remains, `extern_learn` does
    not identify its writer. Unless Linux reports the BGP protocol stamp,
-   rustbgpd never changes or deletes that master. For a wanted single-VTEP
-   MAC, it adds only the missing self row. Withdrawing the MAC removes that
-   self row, not the masters. A static master, a static row on another port,
-   or a foreign `vlan 1` row on a VLAN-unaware bridge still blocks the MAC.
-   So does any lone master when the MAC needs a nexthop group. rustbgpd then
+   rustbgpd never changes or deletes that master. For a wanted MAC, it adds
+   only the missing self row. Withdrawing the MAC removes that self row, not
+   the masters. A static master, a static row on another port, or a foreign
+   `vlan 1` row on a VLAN-unaware bridge still blocks the MAC. rustbgpd then
    logs a warning and increments `evpn_foreign_replaces_blocked_total`.
 
 ## IMET missing or not withdrawn

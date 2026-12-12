@@ -1,5 +1,5 @@
-//! Wanted MACs that find only a bridge row in the kernel. The bridge row can
-//! be another program's, so it is never written or deleted.
+//! MACs that have only a bridge row in the kernel. The bridge row can be
+//! another program's, so it is never written or deleted.
 
 use super::*;
 
@@ -58,6 +58,25 @@ fn single() -> Option<RemoteMacEntry> {
     Some(entry(DST, None))
 }
 
+/// The MAC on a multihomed segment: a nexthop group of two VTEPs.
+fn grouped() -> Option<RemoteMacEntry> {
+    Some(entry_multi_homed(DST, &["10.0.0.3"], 7))
+}
+
+/// The one nexthop group in the kernel.
+fn group_id(h: &Harness) -> u32 {
+    let (_, groups) = split_nexthop_ops(&h.handle.nexthop_ops());
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    groups[0].id
+}
+
+/// The bridge row is as it was, and the VXLAN row is our own on the group.
+fn assert_on_group(h: &Harness) {
+    let row = rows(h).remove(0);
+    assert!(row.is_repaired_self(), "{row:?}");
+    assert_eq!((row.dst, row.nh_id), (None, Some(group_id(h))));
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_the_vxlan_row_is_added_and_removed() {
     let mut h = harness(&[bridge_row(1, None)]);
@@ -79,16 +98,20 @@ async fn only_the_vxlan_row_is_added_and_removed() {
 /// These rows still block the MAC, and the operator is told.
 #[tokio::test(start_paused = true)]
 async fn other_foreign_rows_still_block() {
-    let grouped = entry_multi_homed(DST, &["10.0.0.3"], 7);
     for (case, preload, wanted) in [
         ("static", vec![static_row(1, None)], single()),
+        ("static, group", vec![static_row(1, None)], grouped()),
         (
             "static row in VLAN 1",
             vec![bridge_row(1, None), static_row(1, Some(1))],
             single(),
         ),
         ("only VLAN 1", vec![bridge_row(1, Some(1))], single()),
-        ("nexthop group", vec![bridge_row(1, None)], Some(grouped)),
+        (
+            "only VLAN 1, group",
+            vec![bridge_row(1, Some(1))],
+            grouped(),
+        ),
     ] {
         let mut h = harness(&preload);
         assert_eq!(want(&mut h, 1, wanted).await, (1, 0), "{case}");
@@ -151,18 +174,210 @@ async fn a_kernel_without_single_row_reads_gets_the_row() {
     }
 }
 
-/// A refused write leaves no receipt. The row is reported as blocking.
+/// Another program was faster. The refused write counts as failed. The next
+/// try reads the MAC again and finds the reason.
 #[tokio::test(start_paused = true)]
-async fn a_refused_write_is_reported_and_leaves_no_receipt() {
+async fn a_refused_write_is_reported_as_blocked_one_try_later() {
+    for wanted in [single(), grouped()] {
+        let mut h = harness(&[bridge_row(1, None)]);
+        // Create the group first, so that only the row write is refused.
+        want(&mut h, 1, wanted.clone()).await;
+        want(&mut h, 2, None).await;
+        assert_eq!(rows(&h), [bridge_row(1, None)]);
+        h.handle.inject_failure_other(None, "File exists");
+        assert_eq!(want(&mut h, 3, wanted).await, (0, 0));
+        let foreign = foreign_fdb_entry(mac(1), "10.0.0.8");
+        h.handle.pre_load_fdb(vni(100), foreign.clone());
+        // The normal backoff starts the next try, not a new intent.
+        let report = h.next_report().await;
+        assert_eq!(report.intent_generation, 3);
+        assert_eq!(report.foreign_state_counters.replaces_blocked, 1);
+        assert_eq!(rows(&h), [foreign]);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_can_never_work_runs_once() {
     let mut h = harness(&[bridge_row(1, None)]);
     want(&mut h, 1, None).await;
     h.handle.inject_failure_kernel_too_old(None);
-    assert_eq!(want(&mut h, 2, single()).await, (1, 0));
+    assert_eq!(want(&mut h, 2, single()).await, (0, 0));
     let writes = h.handle.apply_count();
-    assert_eq!(want(&mut h, 3, None).await, (0, 0));
+    for generation in 3..6 {
+        assert_eq!(want(&mut h, generation, single()).await, (0, 0));
+    }
     assert_eq!(h.handle.apply_count(), writes);
+    assert_eq!(want(&mut h, 6, None).await, (0, 0));
     assert_eq!(rows(&h), [bridge_row(1, None)]);
     h.shutdown().await;
+}
+
+/// `bridge fdb flush` on the VXLAN device removes the VXLAN row of a
+/// multihomed MAC. It comes back on the same group, and from then on only that
+/// row is ours.
+#[tokio::test(start_paused = true)]
+async fn a_group_mac_survives_a_flush() {
+    let mut h = harness(&[]);
+    want(&mut h, 1, grouped()).await;
+    let group = group_id(&h);
+    let pair = rows(&h);
+    assert!(!pair[0].is_repaired_self());
+    h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+    assert_eq!(want(&mut h, 2, grouped()).await, (0, 0));
+    assert_on_group(&h);
+    assert_eq!(group_id(&h), group);
+    // New members change the group, not the row.
+    let writes = h.handle.apply_count();
+    let grown = entry_multi_homed(DST, &["10.0.0.3", "10.0.0.4"], 7);
+    assert_eq!(want(&mut h, 3, Some(grown)).await, (0, 0));
+    assert_eq!((group_id(&h), h.handle.apply_count()), (group, writes));
+    assert_eq!(h.handle.nexthop_ops().len(), 4);
+    assert_on_group(&h);
+    // Another segment is another group.
+    let moved = entry_multi_homed(DST, &["10.0.0.3"], 8);
+    assert_eq!(want(&mut h, 4, Some(moved)).await, (0, 0));
+    assert_on_group(&h);
+    assert_ne!(group_id(&h), group);
+    assert_eq!(want(&mut h, 5, None).await, (0, 0));
+    assert_eq!(rows(&h), [bridge_row(1, None)]);
+    assert!(h.handle.nexthop_ops().is_empty());
+    // Wanted again, then a clean stop.
+    assert_eq!(want(&mut h, 6, grouped()).await, (0, 0));
+    assert_on_group(&h);
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert_eq!(
+        handle.kernel_snapshot().find_fdb(vni(100), mac(1)),
+        Some(&bridge_row(1, None))
+    );
+    assert!(handle.nexthop_ops().is_empty());
+}
+
+/// The VXLAN row went away just before the MAC was withdrawn.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_group_mac_leaves_the_bridge_row() {
+    let mut h = harness(&[]);
+    want(&mut h, 1, grouped()).await;
+    h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+    assert_eq!(want(&mut h, 2, None).await, (0, 0));
+    assert_eq!(rows(&h), [bridge_row(1, None)]);
+    assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+}
+
+/// The periodic nexthop check runs in the same pass as the withdrawal. It must
+/// not see our VXLAN row as a normal pair, or it deletes the bridge row.
+#[tokio::test(start_paused = true)]
+async fn the_nexthop_check_leaves_the_bridge_row() {
+    let mut h = harness(&[bridge_row(1, None)]);
+    want(&mut h, 1, grouped()).await;
+    assert_on_group(&h);
+    let checks = h.handle.owned_nexthops_dump_calls();
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    h.intent_tx
+        .send(intent(2, instances, RemoteMacTable::new()))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), checks + 1);
+    assert_eq!(rows(&h), [bridge_row(1, None)]);
+    h.shutdown().await;
+}
+
+/// When both rows are gone, the MAC gets a normal pair again.
+#[tokio::test(start_paused = true)]
+async fn a_group_mac_without_any_row_gets_a_normal_pair() {
+    let mut h = harness(&[bridge_row(1, None)]);
+    want(&mut h, 1, grouped()).await;
+    assert_on_group(&h);
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    assert_eq!(want(&mut h, 2, grouped()).await, (0, 0));
+    let row = rows(&h).remove(0);
+    assert!(row.nh_id == Some(group_id(&h)) && !row.is_repaired_self());
+    assert_eq!(want(&mut h, 3, None).await, (0, 0));
+    assert_eq!(rows(&h), []);
+    h.shutdown().await;
+}
+
+/// Another program's VXLAN row over ours wins, also on another group.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_group_row_is_given_up() {
+    let mut h = harness(&[bridge_row(1, None)]);
+    want(&mut h, 1, grouped()).await;
+    let mut theirs = rows(&h).remove(0);
+    theirs.nh_id = Some(99);
+    h.handle.pre_load_fdb(vni(100), theirs.clone());
+    assert_eq!(want(&mut h, 2, grouped()).await, (1, 1));
+    assert_eq!(want(&mut h, 3, None).await, (0, 0));
+    assert_eq!(rows(&h), [theirs]);
+    h.shutdown().await;
+}
+
+/// The kernel cannot turn a VTEP row into a group row or back, so the row is
+/// deleted and added. Any of the two replies can get lost.
+#[tokio::test(start_paused = true)]
+async fn lost_replies_between_a_vtep_row_and_a_group_row() {
+    for (from, to) in [(single(), grouped()), (grouped(), single())] {
+        for lost in [
+            [None, None],
+            [Some(true), None],
+            [Some(false), None],
+            [Some(true), Some(true)],
+            [Some(true), Some(false)],
+            [Some(false), Some(true)],
+            [Some(false), Some(false)],
+        ] {
+            let case = format!("to group {}, {lost:?}", to == grouped());
+            let mut h = harness(&[bridge_row(1, None)]);
+            want(&mut h, 1, from.clone()).await;
+            for (generation, reply) in (2..).zip(lost) {
+                if let Some(applied) = reply {
+                    h.handle.inject_self_lost_reply(applied);
+                }
+                assert_eq!(want(&mut h, generation, to.clone()).await, (0, 0), "{case}");
+                // Without a lost reply, one pass does both.
+                if lost == [None, None] {
+                    assert_eq!(rows(&h)[0].nh_id.is_some(), to == grouped());
+                }
+            }
+            for generation in 4..6 {
+                assert_eq!(want(&mut h, generation, to.clone()).await, (0, 0), "{case}");
+            }
+            let row = rows(&h).remove(0);
+            assert!(row.is_repaired_self(), "{case}: {row:?}");
+            if to == grouped() {
+                assert_on_group(&h);
+            } else {
+                assert_eq!((row.dst, row.nh_id), (Some(ipa(DST)), None), "{case}");
+                assert!(h.handle.nexthop_ops().is_empty(), "{case}");
+            }
+            assert_eq!(want(&mut h, 6, None).await, (0, 0), "{case}");
+            assert_eq!(rows(&h), [bridge_row(1, None)], "{case}");
+            assert!(h.handle.nexthop_ops().is_empty(), "{case}");
+            h.shutdown().await;
+        }
+    }
+}
+
+/// The add after the delete can also fail. The MAC stays wanted and is retried.
+#[tokio::test(start_paused = true)]
+async fn a_failed_add_between_a_vtep_row_and_a_group_row_is_retried() {
+    for (from, to) in [(single(), grouped()), (grouped(), single())] {
+        let mut h = harness(&[bridge_row(1, None)]);
+        want(&mut h, 1, from).await;
+        h.handle.inject_self_lost_reply(true);
+        assert_eq!(want(&mut h, 2, to.clone()).await, (0, 0));
+        assert_eq!(rows(&h), [bridge_row(1, None)]);
+        // From a group, its delete runs again first and is what fails.
+        h.handle.inject_failure_io(None);
+        assert_eq!(want(&mut h, 3, to.clone()).await, (0, 0));
+        assert_eq!(rows(&h), [bridge_row(1, None)]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(rows(&h)[0].is_repaired_self());
+        assert_eq!(rows(&h)[0].nh_id.is_some(), to == grouped());
+        h.shutdown().await;
+    }
 }
 
 /// The kernel added the row but its reply was lost: the row is still ours.

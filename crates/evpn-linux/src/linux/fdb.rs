@@ -51,7 +51,7 @@ use netlink_packet_route::route::{RouteProtocol, RouteType};
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 use tokio::time::Instant;
 
-use crate::dataplane::{DataplaneOp, SelfLegAction, plan_self_leg};
+use crate::dataplane::{DataplaneOp, SelfLegAction, SelfTarget, plan_self_leg};
 use crate::error::DataplaneError;
 use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
 
@@ -1331,10 +1331,14 @@ pub(crate) async fn apply_remote_self(
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
-    expected: Option<IpAddr>,
-    desired: Option<IpAddr>,
+    expected: Option<SelfTarget>,
+    desired: Option<SelfTarget>,
 ) -> Result<(), DataplaneError> {
-    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    let target = if matches!(desired, Some(SelfTarget::Group(_))) {
+        super::fdb_nhg::check_cve_guard_and_get_target(cache, vni)?
+    } else {
+        unique_fdb_vxlan_target_for_vni(cache, vni)?
+    };
     fdb_request.confirm_target(target, vni).await?;
     // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
     // A withdrawal additionally checks every VLAN the leg could have been
@@ -1359,7 +1363,7 @@ pub(crate) async fn apply_remote_self(
                 && current.unicast.iter().any(|(&(row_vni, _, row_mac), row)| {
                     row_vni == vni
                         && row_mac == mac
-                        && row.dst == expected
+                        && row.self_target() == expected
                         && row.is_repaired_self()
                 });
             if moved {
@@ -1367,28 +1371,27 @@ pub(crate) async fn apply_remote_self(
             }
             Ok(())
         }
-        SelfLegAction::Create(dst) => {
-            let mut msg =
-                build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
-            scoped_self_message(&mut msg);
+        SelfLegAction::Create(to) => {
+            let msg = build_self_message(&target, mac, vlan, to);
             fdb_request
                 .write_neighbour_with(FdbWrite::Add, msg, |err| self_create_error(vni, mac, err))
                 .await
         }
-        SelfLegAction::Replace(dst) => {
-            let mut msg =
-                build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
-            scoped_self_message(&mut msg);
+        SelfLegAction::Replace(to) => {
+            let msg = build_self_message(&target, mac, vlan, to);
             fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
-        SelfLegAction::Delete(dst) => {
+        SelfLegAction::Delete(from) => {
             let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
             msg.header.flags = NeighbourFlags::Own;
-            msg.attributes
-                .push(NeighbourAttribute::Destination(match dst {
-                    IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
-                    IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
-                }));
+            // A group row is deleted by MAC. The read above confirmed its group.
+            if let SelfTarget::Vtep(dst) = from {
+                msg.attributes
+                    .push(NeighbourAttribute::Destination(match dst {
+                        IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+                        IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+                    }));
+            }
             fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
     }
@@ -1406,6 +1409,24 @@ fn self_create_error(
         ));
     }
     classify_apply_error(err)
+}
+
+fn build_self_message(
+    port: &FdbVxlanTarget,
+    mac: MacAddress,
+    vlan: Option<u16>,
+    target: SelfTarget,
+) -> NeighbourMessage {
+    let mut msg = match target {
+        SelfTarget::Vtep(dst) => {
+            build_remote_fdb_message(port.ifindex, mac, dst, vlan, port.source_vni)
+        }
+        SelfTarget::Group(nh_id) => {
+            super::fdb_nhg::build_fdb_nhg_message(port.ifindex, mac, vlan, nh_id, port.source_vni)
+        }
+    };
+    scoped_self_message(&mut msg);
+    msg
 }
 
 /// Turn a full-pair message into the SELF-only repair shape.
