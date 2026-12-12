@@ -905,11 +905,11 @@ mod tests {
                         RibUpdate::QueryEvpnRoutes { reply, .. } => {
                             let _ = reply.send(Vec::new());
                         }
-                        RibUpdate::InjectEvpn { route, reply } => {
+                        RibUpdate::InjectEvpn { route, reply, .. } => {
                             injects.lock().await.push(route.key());
                             let _ = reply.send(Ok(()));
                         }
-                        RibUpdate::WithdrawEvpn { key, reply } => {
+                        RibUpdate::WithdrawEvpn { key, reply, .. } => {
                             withdraws.lock().await.push(key);
                             let _ = reply.send(Ok(()));
                         }

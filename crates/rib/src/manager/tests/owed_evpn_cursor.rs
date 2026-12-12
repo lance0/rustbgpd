@@ -2054,6 +2054,7 @@ fn inject(manager: &mut RibManager, index: u32) {
     let (reply, _result) = oneshot::channel();
     manager.handle_update(RibUpdate::InjectEvpn {
         route: route(index, 0),
+        origin: crate::update::LocalEvpnOrigin::Native,
         reply,
     });
 }
@@ -2063,6 +2064,7 @@ fn withdraw_injected(manager: &mut RibManager, index: u32) {
     let (reply, _result) = oneshot::channel();
     manager.handle_update(RibUpdate::WithdrawEvpn {
         key: key(index),
+        origin: crate::update::LocalEvpnOrigin::Native,
         reply,
     });
 }

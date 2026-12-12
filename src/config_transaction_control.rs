@@ -4639,7 +4639,9 @@ fn peer_lifecycle_error_to_apply_error(error: PeerLifecycleError) -> ConfigTrans
         | PeerLifecycleError::InterfaceOnlyNotFound(_)) => {
             ConfigTransactionApplyError::FailedPrecondition(error.to_string())
         }
-        PeerLifecycleError::Internal(message) => ConfigTransactionApplyError::Internal(message),
+        PeerLifecycleError::Internal(message) | PeerLifecycleError::DeadlineExceeded(message) => {
+            ConfigTransactionApplyError::Internal(message)
+        }
     }
 }
 

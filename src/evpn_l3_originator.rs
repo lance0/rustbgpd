@@ -681,6 +681,7 @@ async fn inject_one(
     if rib_tx
         .send(RibUpdate::InjectEvpn {
             route,
+            origin: rustbgpd_rib::LocalEvpnOrigin::Native,
             reply: reply_tx,
         })
         .await
@@ -722,6 +723,7 @@ async fn withdraw_one(
     if rib_tx
         .send(RibUpdate::WithdrawEvpn {
             key,
+            origin: rustbgpd_rib::LocalEvpnOrigin::Native,
             reply: reply_tx,
         })
         .await
@@ -1034,12 +1036,26 @@ mod tests {
             let mut calls = Vec::new();
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "L3 originator must inject with Native origin"
+                        );
                         let key = route.key();
                         calls.push(RibCall::Inject(key));
                         let _ = reply.send(mode.inject.response());
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "L3 originator must withdraw with Native origin"
+                        );
                         calls.push(RibCall::Withdraw(key));
                         let _ = reply.send(mode.withdraw.response());
                     }
@@ -1066,12 +1082,26 @@ mod tests {
             .expect("timed out waiting for RIB update")
             .expect("RIB channel closed before expected update");
         match msg {
-            RibUpdate::InjectEvpn { route, reply } => {
+            RibUpdate::InjectEvpn {
+                route,
+                origin,
+                reply,
+            } => {
+                assert_eq!(
+                    origin,
+                    rustbgpd_rib::LocalEvpnOrigin::Native,
+                    "L3 originator must inject with Native origin"
+                );
                 let key = route.key();
                 let _ = reply.send(Ok(()));
                 RibCall::Inject(key)
             }
-            RibUpdate::WithdrawEvpn { key, reply } => {
+            RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                assert_eq!(
+                    origin,
+                    rustbgpd_rib::LocalEvpnOrigin::Native,
+                    "L3 originator must withdraw with Native origin"
+                );
                 let _ = reply.send(Ok(()));
                 RibCall::Withdraw(key)
             }
@@ -1545,7 +1575,7 @@ mod tests {
                 .await
                 .expect("timed out waiting for replayed Type 5")
                 .expect("RIB channel closed");
-            let RibUpdate::InjectEvpn { route, reply } = msg else {
+            let RibUpdate::InjectEvpn { route, reply, .. } = msg else {
                 panic!("{case}: expected InjectEvpn");
             };
             let _ = reply.send(Ok(()));
@@ -2051,16 +2081,22 @@ mod tests {
         let handle = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
                         log2.lock().unwrap().push(RibUpdate::InjectEvpn {
                             route,
+                            origin,
                             reply: oneshot::channel().0,
                         });
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
                         log2.lock().unwrap().push(RibUpdate::WithdrawEvpn {
                             key,
+                            origin,
                             reply: oneshot::channel().0,
                         });
                         let _ = reply.send(Ok(()));

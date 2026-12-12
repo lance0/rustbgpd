@@ -450,3 +450,72 @@ async fn parked_read_deadline_does_not_block_an_orderly_shutdown_flush() {
     flush.expect("flush must not wait for capacity after the read expires");
     assert_end_without_read(&mut rx, session.rib_peer());
 }
+
+/// An Established actor has its capture/confirm path; refuse the down read.
+#[tokio::test(start_paused = true)]
+async fn down_command_refuses_an_established_session() {
+    let (mut session, mut rx) = make_test_session_with_metrics_and_identity(
+        BgpMetrics::new(),
+        SessionIdentity::primary(ID),
+    );
+    enter_test_fsm_established(&mut session);
+    let (reply, confirmation) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::ConfirmDownImport { reply })
+        .await;
+    assert!(rx.try_recv().is_err());
+    assert!(confirmation.await.is_err());
+}
+
+/// Pending backlog or a held reservation leaves a down actor unattestable.
+#[tokio::test(start_paused = true)]
+async fn down_command_refuses_a_backlog_or_held_reservation() {
+    for held in ["backlog", "reservation", "tail"] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (mut session, _commands) = super::abort_handoff::idle_session(tx, ID, None, None);
+        let _tail = (held == "tail").then(|| session.established.registration().hold_tail());
+        if held == "reservation" {
+            session.rib_reserve = Some(tokio_util::sync::PollSender::new(session.rib_tx.clone()));
+        } else if held == "backlog" {
+            session.rib_backlog.push_back((
+                placeholder_routes_received(),
+                super::inbound::OnRibAdmission::Nothing,
+            ));
+        }
+        let (reply, confirmation) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::ConfirmDownImport { reply })
+            .await;
+        assert!(rx.try_recv().is_err(), "read bypassed {held}");
+        assert!(confirmation.await.is_err());
+    }
+}
+
+/// A settled down actor names its own RIB peer and session in its mailbox.
+#[tokio::test(start_paused = true)]
+async fn down_command_queues_a_read_naming_its_own_peer_and_session() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let (mut session, _commands) = super::abort_handoff::idle_session(tx, ID, None, None);
+    let peer = session.rib_peer();
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    let (reply, confirmation) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::ConfirmDownImport { reply })
+        .await;
+    answer(
+        rx.try_recv().unwrap(),
+        peer,
+        Observation::Confirmed {
+            peer,
+            session_id: ID,
+        },
+    );
+    assert_eq!(
+        confirmation.await.unwrap(),
+        Observation::Confirmed {
+            peer,
+            session_id: ID,
+        }
+    );
+    assert!(rx.try_recv().is_err());
+}

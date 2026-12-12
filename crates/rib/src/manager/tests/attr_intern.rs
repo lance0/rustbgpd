@@ -103,7 +103,7 @@ fn handle_withdraw_evpn_gcs_attr_intern_for_injected_routes() {
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER))
             .insert_evpn(route);
         let (reply_tx, _reply_rx) = oneshot::channel();
-        manager.handle_withdraw_evpn(key, reply_tx);
+        manager.handle_withdraw_evpn(key, crate::update::LocalEvpnOrigin::Native, reply_tx);
     }
 
     let intern = manager.attr_intern.len();
@@ -1307,12 +1307,20 @@ async fn evpn_injection_defers_attr_intern_sweeps() {
         false,
         |manager, _peer, seq| {
             let (reply, mut response) = oneshot::channel();
-            manager.handle_inject_evpn(typed_evpn_route(seq), reply);
+            manager.handle_inject_evpn(
+                typed_evpn_route(seq),
+                crate::update::LocalEvpnOrigin::Api,
+                reply,
+            );
             response.try_recv().unwrap().unwrap();
         },
         |manager, _peer, seq| {
             let (reply, mut response) = oneshot::channel();
-            manager.handle_withdraw_evpn(typed_evpn_route(seq).key(), reply);
+            manager.handle_withdraw_evpn(
+                typed_evpn_route(seq).key(),
+                crate::update::LocalEvpnOrigin::Api,
+                reply,
+            );
             response.try_recv().unwrap().unwrap();
         },
     )

@@ -976,6 +976,8 @@ const LARGE_COMMUNITY_LINEAR_MAX: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static LARGE_COMMUNITY_ENCODE_SET_PATHS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     pub(crate) static LARGE_COMMUNITY_LINEAR_COMPARISONS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
     pub(crate) static LARGE_COMMUNITY_SET_PATHS: std::cell::Cell<u64> =
@@ -3539,14 +3541,34 @@ fn encode_path_attributes_with_scratch<'a>(
                         0
                     };
                 type_code = attr_type::LARGE_COMMUNITIES;
-                let mut seen = std::collections::HashSet::with_capacity(communities.len());
-                for &c in communities {
-                    if !seen.insert(c) {
-                        continue;
-                    }
+                let mut write = |c: LargeCommunity| {
                     value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
                     value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
                     value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
+                };
+                if communities.len() <= LARGE_COMMUNITY_LINEAR_MAX {
+                    // Short lists: no set allocation. First occurrence wins,
+                    // like the decoder's linear path.
+                    let mut seen = [LargeCommunity::new(0, 0, 0); LARGE_COMMUNITY_LINEAR_MAX];
+                    let mut count = 0;
+                    for &c in communities {
+                        if seen[..count].contains(&c) {
+                            continue;
+                        }
+                        seen[count] = c;
+                        count += 1;
+                        write(c);
+                    }
+                } else {
+                    #[cfg(test)]
+                    LARGE_COMMUNITY_ENCODE_SET_PATHS.with(|count| count.set(count.get() + 1));
+                    let mut seen = std::collections::HashSet::with_capacity(communities.len());
+                    for &c in communities {
+                        if !seen.insert(c) {
+                            continue;
+                        }
+                        write(c);
+                    }
                 }
             }
             PathAttribute::OriginatorId(addr) => {
@@ -6789,6 +6811,99 @@ mod tests {
         let decoded = decode_path_attributes(&buf, true, &[]).unwrap();
         assert_eq!(decoded, vec![PathAttribute::LargeCommunities(vec![b, a])]);
     }
+
+    #[test]
+    fn encode_large_community_dedup_switches_to_a_set_above_sixteen() {
+        let community = |id| LargeCommunity::new(65_000, id, 1);
+        for (entries, set_uses) in [(16, 0), (17, 1)] {
+            let communities: Vec<_> = (0..entries).map(community).collect();
+            LARGE_COMMUNITY_ENCODE_SET_PATHS.with(|count| count.set(0));
+            let mut encoded = Vec::new();
+            encode_path_attributes(
+                &[PathAttribute::LargeCommunities(communities)],
+                &mut encoded,
+                true,
+                false,
+            )
+            .unwrap();
+            LARGE_COMMUNITY_ENCODE_SET_PATHS
+                .with(|count| assert_eq!(count.get(), set_uses, "{entries} entries"));
+        }
+    }
+
+    #[test]
+    fn encode_large_community_dedup_boundaries_preserve_first_occurrence() {
+        let c = |id: u32| LargeCommunity::new(65_000, id, id + 1);
+        let expected = |flags: u8, communities: &[LargeCommunity]| {
+            let value_len = communities.len() * 12;
+            let mut bytes = vec![flags, attr_type::LARGE_COMMUNITIES];
+            if value_len > 255 {
+                bytes[0] |= attr_flags::EXTENDED_LENGTH;
+                bytes.push(u8::try_from(value_len >> 8).unwrap());
+                bytes.push(u8::try_from(value_len & 0xFF).unwrap());
+            } else {
+                bytes.push(u8::try_from(value_len).unwrap());
+            }
+            for community in communities {
+                bytes.extend_from_slice(&community.global_admin.to_be_bytes());
+                bytes.extend_from_slice(&community.local_data1.to_be_bytes());
+                bytes.extend_from_slice(&community.local_data2.to_be_bytes());
+            }
+            bytes
+        };
+        let one: Vec<_> = vec![c(1)];
+        let sixteen: Vec<_> = (0..16).map(c).collect();
+        let seventeen: Vec<_> = (0..17).map(c).collect();
+        // A duplicate inside the full linear range.
+        let mut sixteen_with_repeat = (0..15).map(c).collect::<Vec<_>>();
+        sixteen_with_repeat.push(sixteen_with_repeat[3]);
+        // A duplicate whose first occurrence is inside the linear range and
+        // whose repeat is past it still takes the set path.
+        let mut long = sixteen.clone();
+        long.extend((16..24).map(c));
+        long.push(sixteen[7]);
+        let cases: [&[LargeCommunity]; 6] = [
+            &[],
+            one.as_slice(),
+            sixteen.as_slice(),
+            sixteen_with_repeat.as_slice(),
+            seventeen.as_slice(),
+            long.as_slice(),
+        ];
+        for communities in cases {
+            // The expected bytes carry the first occurrence of each value.
+            let mut deduped: Vec<LargeCommunity> = Vec::new();
+            for community in communities {
+                if !deduped.contains(community) {
+                    deduped.push(*community);
+                }
+            }
+            let mut encoded = Vec::new();
+            encode_path_attributes(
+                &[PathAttribute::LargeCommunities(communities.to_vec())],
+                &mut encoded,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(encoded, expected(0xC0, &deduped), "{communities:?}");
+        }
+
+        let mut partial = Vec::new();
+        encode_path_attributes(
+            &[PathAttribute::LargeCommunitiesPartial(vec![
+                c(2),
+                c(1),
+                c(2),
+            ])],
+            &mut partial,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(partial, expected(0xE0, &[c(2), c(1)]));
+    }
+
     #[test]
     fn large_community_expected_flags_validated() {
         // Wrong flags: TRANSITIVE only (0x40) instead of OPTIONAL|TRANSITIVE (0xC0)

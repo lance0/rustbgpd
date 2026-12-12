@@ -6,9 +6,17 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustbgpd_wire::attribute::decode_path_attributes_revised;
+use rustbgpd_wire::attribute::{
+    ExtendedCommunity, LargeCommunity, PathAttribute, decode_path_attributes_revised,
+    encode_path_attributes,
+};
+
+// The counter is process-wide but gated per measuring thread; the lock keeps
+// two measuring tests from resetting it under each other in a parallel run.
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
 
 // Count only the measuring thread; libtest threads allocate concurrently.
 thread_local! {
@@ -66,6 +74,7 @@ fn duplicate_attributes(item: &[u8], repeats: usize) -> Vec<u8> {
 }
 
 fn decode_allocations(item: &[u8], repeats: usize) -> usize {
+    let _guard = MEASURE_LOCK.lock().unwrap();
     let buf = duplicate_attributes(item, repeats);
     ALLOCATOR.allocations.store(0, Ordering::Relaxed);
     COUNTING.set(true);
@@ -89,4 +98,34 @@ fn duplicate_attribute_decode_allocations_do_not_grow_with_repeats() {
         let many = decode_allocations(item, 6_000);
         assert_eq!(few, many, "{item:?}: 2 repeats {few}, 6000 repeats {many}");
     }
+}
+
+fn encode_allocations(attribute: PathAttribute) -> usize {
+    let _guard = MEASURE_LOCK.lock().unwrap();
+    ALLOCATOR.allocations.store(0, Ordering::Relaxed);
+    COUNTING.set(true);
+    let mut encoded = Vec::new();
+    encode_path_attributes(&[attribute], &mut encoded, true, false).expect("encodes");
+    COUNTING.set(false);
+    ALLOCATOR.allocations.load(Ordering::Relaxed)
+}
+
+/// Load-bearing: a short large-community list carries no set allocation, so
+/// it costs exactly what another 192-byte attribute costs. Reintroducing the
+/// per-encode `HashSet` adds one allocation and fails the equality.
+#[test]
+fn large_community_encode_short_list_allocates_like_a_plain_attribute() {
+    let large = PathAttribute::LargeCommunities(
+        (0..16)
+            .map(|id| LargeCommunity::new(65_000, id, id + 1))
+            .collect(),
+    );
+    let plain =
+        PathAttribute::ExtendedCommunities(vec![ExtendedCommunity::ORIGIN_VALIDATION_VALID; 24]);
+    let large_allocations = encode_allocations(large);
+    let plain_allocations = encode_allocations(plain);
+    assert_eq!(
+        large_allocations, plain_allocations,
+        "16 large communities {large_allocations}, 24 extended {plain_allocations}"
+    );
 }

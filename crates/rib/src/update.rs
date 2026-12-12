@@ -1616,6 +1616,17 @@ pub enum InjectOutcome {
     Unchanged,
 }
 
+/// Who owns a locally-originated EVPN route in `LOCAL_PEER`'s Adj-RIB-In.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalEvpnOrigin {
+    /// Injected through `InjectionService::AddEvpnRoute` / removed through
+    /// `InjectionService::DeleteEvpnRoute`.
+    Api,
+    /// Originated and withdrawn by the daemon's own EVPN actors (IMET, local
+    /// Type 2, SVI gateway, Type 5 IP-VRF, Ethernet Segment Type 1/4).
+    Native,
+}
+
 /// Typed error for API-visible RIB command replies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RibCommandError {
@@ -1627,6 +1638,10 @@ pub enum RibCommandError {
     /// changed. The conflict is the machine-readable reason; the message is
     /// for people.
     FailedPrecondition(crate::injection_lease::LeaseConflict, String),
+    /// The command violates a non-lease precondition (for example, an API
+    /// add or delete targeting a daemon-originated EVPN route); nothing
+    /// changed.
+    PreconditionFailed(String),
     /// A bounded resource, such as the live lease owners, is full; nothing
     /// changed.
     ResourceExhausted(String),
@@ -1642,6 +1657,11 @@ impl RibCommandError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
+
+    #[must_use]
+    pub fn precondition_failed(message: impl Into<String>) -> Self {
+        Self::PreconditionFailed(message.into())
+    }
 }
 
 impl std::fmt::Display for RibCommandError {
@@ -1650,6 +1670,7 @@ impl std::fmt::Display for RibCommandError {
             Self::NotFound(message)
             | Self::Internal(message)
             | Self::FailedPrecondition(_, message)
+            | Self::PreconditionFailed(message)
             | Self::ResourceExhausted(message) => f.write_str(message),
         }
     }
@@ -4574,6 +4595,9 @@ pub enum RibUpdate {
     InjectEvpn {
         /// The EVPN route to inject.
         route: EvpnRibRoute,
+        /// Whether the route comes from the injection API or a native daemon
+        /// originator.
+        origin: LocalEvpnOrigin,
         /// Completion reply.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
     },
@@ -4581,6 +4605,9 @@ pub enum RibUpdate {
     WithdrawEvpn {
         /// The EVPN route key to withdraw.
         key: EvpnRouteKey,
+        /// Whether the withdrawal comes from the injection API or a native
+        /// daemon originator.
+        origin: LocalEvpnOrigin,
         /// Completion reply.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
     },

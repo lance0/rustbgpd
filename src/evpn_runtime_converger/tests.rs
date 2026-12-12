@@ -3301,7 +3301,7 @@ fn runtime_converger_rib_responder(
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     injects.lock().await.push(route.key());
                     let _ = reply.send(Ok(()));
                 }
@@ -3339,11 +3339,11 @@ fn runtime_converger_rib_recorder(
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     injects.lock().await.push(route.key());
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     withdraws.lock().await.push(key);
                     let _ = reply.send(Ok(()));
                 }
@@ -7107,7 +7107,7 @@ async fn runtime_actor_converger_l2vni_mixed_redefine_withdraw_failure_rolls_bac
                 RibUpdate::InjectEvpn { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     let reject = matches!(
                         key,
                         rustbgpd_wire::EvpnRouteKey::Imet { rd, .. } if rd == old_redefined_rd
@@ -11270,7 +11270,7 @@ async fn converge_rollback_withdraws_imet_applied_after_ack_timeout() {
                     RibUpdate::QueryEvpnRoutes { reply, .. } => {
                         let _ = reply.send(vec![]);
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         // Under paused time this resumes only after the
                         // caller's ack wait has expired.
                         tokio::time::sleep(
@@ -11280,7 +11280,7 @@ async fn converge_rollback_withdraws_imet_applied_after_ack_timeout() {
                         installed.lock().unwrap().insert(route.key());
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
                         let result = if installed.lock().unwrap().remove(&key) {
                             Ok(())
                         } else {

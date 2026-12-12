@@ -1339,3 +1339,76 @@ async fn peer_up_admitted_after_the_sessions_teardown_still_marks_it_registered(
     assert!(s1.established.registered());
     assert_eq!(s1.established.rib_registration_owner(1), Some(1));
 }
+
+async fn down_read(session: &mut PeerSession) -> Option<rustbgpd_rib::ImportRollbackTeardown> {
+    let (reply, confirmation) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::ConfirmDownImport { reply })
+        .await;
+    confirmation.await.ok()
+}
+
+/// A joined predecessor's tail orders the read, even when the mailbox has
+/// room. The successor may never register and clear its inherited ID.
+#[tokio::test(start_paused = true)]
+async fn down_command_waits_for_the_crashed_predecessors_queued_end() {
+    let ParkedEnd {
+        mut rib,
+        peer,
+        others,
+        registration,
+    } = abort_with_parked_end(Offer::Nothing).await;
+    let mark = rib.forwarded.len();
+    let (mut s2, _commands) = idle_session(rib.rib_tx.clone(), 2, Some(peer), None);
+    s2.established.registration().inherit(&registration, 1);
+    assert_eq!(s2.fsm.state(), SessionState::Idle);
+    assert!(s2.rib_tx.capacity() > 0 && s2.rib_backlog.is_empty());
+
+    assert!(s2.established.registration().pending_tail().is_some());
+    assert_eq!(down_read(&mut s2).await, None);
+    assert_eq!(rib.forwarded_since(mark), []);
+    drop(others);
+    tokio::join!(rib.release(), s2.established.registration().delivered());
+    assert_eq!(rib.forwarded_since(mark), &s1_tail_then("PeerDown", 2)[..4]);
+    assert_eq!(s2.established.rib_registration_owner(2), Some(1));
+    assert_eq!(
+        down_read(&mut s2).await,
+        Some(rustbgpd_rib::ImportRollbackTeardown::Confirmed {
+            peer,
+            session_id: 2,
+        })
+    );
+}
+
+/// A crash replacement can name the predecessor without inheriting its
+/// tail. The actual RIB must then refuse both before and after the GR end.
+#[tokio::test(start_paused = true)]
+async fn down_command_cannot_confirm_a_crashed_primary_or_its_retained_rows() {
+    use rustbgpd_rib::ImportRollbackTeardown as Observation;
+
+    let ParkedEnd {
+        mut rib,
+        peer,
+        others,
+        registration,
+    } = abort_with_parked_end(Offer::Restart).await;
+    let (mut s2, _commands) = idle_session(rib.rib_tx.clone(), 2, Some(peer), Some(1));
+    assert!(matches!(
+        down_read(&mut s2).await,
+        Some(Observation::SessionPresent {
+            session_id: 1,
+            requested_session_id: 2,
+            ..
+        })
+    ));
+    drop(others);
+    tokio::join!(rib.release(), registration.delivered());
+    assert_eq!(rib.retained_stale(peer).await, 1 + usize::from(BURST));
+    assert!(matches!(
+        down_read(&mut s2).await,
+        Some(Observation::RowsRemain {
+            requested_session_id: 2,
+            ..
+        })
+    ));
+}

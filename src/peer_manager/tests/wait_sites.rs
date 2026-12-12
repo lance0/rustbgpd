@@ -132,6 +132,7 @@ enum Drive {
     /// RFC 9324 local re-evaluation fan-out (`[rpki] local_revalidation`).
     LocalRevalidation,
     DatasetRefresh,
+    DatasetImportProof,
     DatasetGeneration {
         compensate: bool,
     },
@@ -724,6 +725,20 @@ const WAIT_SITES: &[WaitSite] = &[
                      waits past the 2 s reader deadline only behind more than 192 of them; \
                      the readiness lane is drained after them",
         },
+        completion: Completion::Finished,
+    },
+    WaitSite {
+        site: "policy.rs::finish_dataset_import",
+        awaits: "PeerCommand::ConfirmDownImport ordered RIB reply",
+        drive: Drive::DatasetImportProof,
+        rib: RibHold::None,
+        session: |command, _| match command {
+            PeerCommand::ConfirmDownImport { .. } => SessionAction::Hold,
+            _ => SessionAction::Answer,
+        },
+        additional_entry: None,
+        window: HALF_QUERY,
+        contract: Contract::Served,
         completion: Completion::Finished,
     },
     WaitSite {
@@ -1609,6 +1624,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::ValidationRefresh
         | Drive::LocalRevalidation
         | Drive::DatasetRefresh
+        | Drive::DatasetImportProof
         | Drive::DatasetGeneration { .. }
         | Drive::RetainedStaleCapacity
         | Drive::ExportReplacementCapacity
@@ -1723,6 +1739,17 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                     None,
                 ))
                 .await
+        }
+        Drive::DatasetImportProof => {
+            let mut targets = vec![target(peers[0], true, false)];
+            let candidate = manager.current_config.clone();
+            // Releasing this read drops the proof. No candidate may take effect.
+            let result = manager
+                .prepare_dataset_dependents(&candidate, &["customers".into()], &mut targets)
+                .await;
+            assert!(matches!(result, Err(ref e) if e.contains("(import)")));
+            assert!(manager.peers[&key(peers[0])].pending_refresh);
+            Ok(())
         }
         Drive::DatasetRefresh => {
             manager
@@ -2039,7 +2066,10 @@ async fn run(row: &WaitSite) {
     .with_operator_queries(operator_rx)
     .with_readiness_queries(readiness_rx);
 
-    let first_established = !matches!(row.drive, Drive::Rfc8212Transition { established: false });
+    let first_established = !matches!(
+        row.drive,
+        Drive::Rfc8212Transition { established: false } | Drive::DatasetImportProof
+    );
     let parked = matches!(row.drive, Drive::MaxPrefixRestart);
     let (handle, first_commands) =
         spawn_session(first, first_established, gate.clone(), row.session, parked);
@@ -2116,6 +2146,11 @@ async fn run(row: &WaitSite) {
                 manager.peers.get_mut(&key(peer)).unwrap().import_policy =
                     Some(validation_policy_chain(ImportValidationDependency::Rpki));
             }
+        }
+        Drive::DatasetImportProof => {
+            let dependent = manager.peers.get_mut(&key(first)).unwrap();
+            dependent.import_policy = Some(dataset_policy_chain());
+            dependent.pending_refresh = true;
         }
         Drive::DatasetRefresh => {
             for peer in [first, second] {

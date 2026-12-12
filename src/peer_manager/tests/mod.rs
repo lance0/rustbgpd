@@ -2128,6 +2128,7 @@ mod rfc8212;
 mod session_crash;
 mod session_wait_rounds;
 mod snapshots;
+mod soft_reset;
 mod transport_config;
 #[cfg(target_os = "linux")]
 mod unnumbered;

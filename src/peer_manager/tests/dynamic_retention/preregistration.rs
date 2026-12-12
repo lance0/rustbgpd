@@ -42,6 +42,34 @@ async fn client_med(client: &mut TcpStream, buf: &mut BytesMut, prefix: Ipv4Pref
     .expect("the client receives the new route")
 }
 
+/// Before OPEN the reconnect's empty slot says nothing about the routes
+/// retained under its previous identity, even if the RIB confirms it empty.
+#[tokio::test]
+async fn down_import_cannot_settle_against_an_unassigned_reconnect() {
+    let (mut mgr, rib, task) = manager_with_rib();
+    let prior = retained_member(&mut mgr, &rib, THEIRS).await;
+    let _client = accept(&mut mgr).await;
+    let member = key(MEMBER);
+    assert_eq!(mgr.rib_peer_of(&member), PeerId::UNASSIGNED);
+    let peer = mgr.peers.get_mut(&member).unwrap();
+    peer.import_policy = Some(super::super::wait_sites::dataset_policy_chain());
+    peer.pending_refresh = true;
+    let mut work = vec![ResolvedPeerPolicy {
+        address: MEMBER,
+        interface: None,
+        import_policy: peer.import_policy.clone(),
+        export_policy: peer.export_policy.clone(),
+    }];
+    let candidate = mgr.current_config.clone();
+    let result = mgr
+        .prepare_dataset_dependents(&candidate, &["customers".into()], &mut work)
+        .await;
+    assert!(matches!(result, Err(ref e) if e.contains("(import)")));
+    assert!(mgr.peers[&member].pending_refresh);
+    assert_eq!(retention(&rib, prior).await.stale_routes, 3);
+    task.abort();
+}
+
 /// NEW denies the route. Once the down source opens, a distinct TCP client
 /// must receive its UPDATE under OLD, not merely see the old manager flags.
 #[tokio::test]

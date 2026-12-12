@@ -1314,11 +1314,11 @@ fn runtime_model_rib_responder(
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     injects.lock().await.push(route.key());
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     withdraws.lock().await.push(key);
                     let _ = reply.send(Ok(()));
                 }
@@ -1359,7 +1359,7 @@ fn runtime_model_full_route_responder(
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     injects.lock().await.push(route);
                     let _ = reply.send(Ok(()));
                 }
@@ -2147,7 +2147,7 @@ async fn learn_emits_inject_then_aged_emits_withdraw() {
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     let _ = reply.send(Ok(()));
                     break_or_continue(route, &mut Some(()));
                 }
@@ -2210,11 +2210,11 @@ async fn shutdown_drains_outstanding_originations_as_withdraws() {
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     injects_c.lock().unwrap().push(route.key());
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     withdraws_c.lock().unwrap().push(key);
                     let _ = reply.send(Ok(()));
                 }
@@ -2442,11 +2442,11 @@ fn rib_capture_dynamic_query_responder(
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(routes_rx.borrow().clone());
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     log_clone.lock().await.push(RibAction::Inject(route.key()));
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     log_clone.lock().await.push(RibAction::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
@@ -2610,7 +2610,7 @@ async fn assert_mac_event_refresh(spaced: bool, capacity: usize, expected: &[usi
                     )]);
                     observed.send(seq).unwrap();
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     if matches!(route.key(), EvpnRouteKey::MacIp { ip: Some(_), .. }) {
                         injected
                             .send(extract_mac_mobility_full(&route.attributes).1)
@@ -2894,7 +2894,7 @@ async fn sticky_mac_observation_emits_inject_with_sticky_extcomm() {
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     if let Some(tx) = captured_tx.take() {
                         let _ = tx.send(route);
                     }
@@ -3022,11 +3022,11 @@ fn rib_capture_responder(
     let join = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     log_clone.lock().await.push(RibAction::Inject(route.key()));
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     log_clone.lock().await.push(RibAction::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
@@ -3672,7 +3672,7 @@ fn rib_capture_responder_with_seq(
     let join = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     let (_, seq) = extract_mac_mobility_full(&route.attributes);
                     log_clone
                         .lock()
@@ -3680,7 +3680,7 @@ fn rib_capture_responder_with_seq(
                         .push(RibActionWithSeq::Inject(route.key(), seq));
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     log_clone.lock().await.push(RibActionWithSeq::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
@@ -3892,7 +3892,7 @@ async fn sticky_macs_propagates_to_mac_ip_route() {
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     let _ = reply.send(vec![]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     if matches!(route.route, EvpnRoute::MacIp(EvpnMacIp { ip: Some(_), .. }))
                         && let Some(tx) = captured_tx.take()
                     {
@@ -4354,12 +4354,12 @@ fn rib_capture_responder_with_routes(
     let join = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     log_clone.lock().await.push(RibAction::Inject(route.key()));
                     routes_clone.lock().await.push(route);
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     log_clone.lock().await.push(RibAction::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
@@ -5311,7 +5311,7 @@ impl PeerSyncHarness {
                     RibUpdate::QueryEvpnRoutes { reply, .. } => {
                         let _ = reply.send(routes_rx.borrow().clone());
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         let (_, seq) = extract_mac_mobility_full(&route.attributes);
                         advertised_clone
                             .lock()
@@ -5323,7 +5323,7 @@ impl PeerSyncHarness {
                             .push(RibActionWithSeq::Inject(route.key(), seq));
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
                         advertised_clone.lock().await.remove(&key);
                         log_clone.lock().await.push(RibActionWithSeq::Withdraw(key));
                         let _ = reply.send(Ok(()));
@@ -5808,7 +5808,7 @@ async fn ip_owner_sequence_actor_refreshes_before_queued_local_activation() {
                             )]);
                         }
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         if matches!(route.key(), EvpnRouteKey::MacIp { ip: Some(_), .. })
                             && let Some(captured_tx) = captured_tx.take()
                         {
@@ -5911,7 +5911,7 @@ async fn ip_owner_sequence_actor_orders_dirty_snapshot_retry_and_cached_batches(
                             let _ = reply.send(routes_rx.borrow().clone());
                         }
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         if let EvpnRouteKey::MacIp { ip: Some(ip), .. } = route.key() {
                             captured_tx
                                 .send((
@@ -6058,7 +6058,7 @@ async fn ip_owner_sequence_actor_makes_local_progress_with_busy_invalidations() 
                         false,
                     )]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     if matches!(route.key(), EvpnRouteKey::MacIp { ip: Some(_), .. })
                         && let Some(captured_tx) = captured_tx.take()
                     {
@@ -6154,7 +6154,7 @@ async fn ip_owner_sequence_actor_services_local_control_and_poll_during_irreleva
                         false,
                     )]);
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     let _ = injected_tx.send(extract_mac_mobility_full(&route.attributes).1);
                     let _ = reply.send(Ok(()));
                 }
@@ -6331,7 +6331,7 @@ async fn ip_owner_sequence_actor_withdraws_before_failed_snapshot_recovers() {
                         )]);
                     }
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     let _ = actions_tx.send(RibActionWithSeq::Inject(
                         route.key(),
                         extract_mac_mobility_full(&route.attributes).1,

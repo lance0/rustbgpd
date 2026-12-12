@@ -204,7 +204,13 @@ async fn attempt_action(
                 .copied()
                 .unwrap_or(EthernetSegmentIdentifier::ZERO);
             let route = build_originated_route(inst, *mac, *mobility_seq, *sticky, *key, esi);
-            match send_and_ack(rib_tx, |reply| RibUpdate::InjectEvpn { route, reply }).await {
+            match send_and_ack(rib_tx, |reply| RibUpdate::InjectEvpn {
+                route,
+                origin: rustbgpd_rib::LocalEvpnOrigin::Native,
+                reply,
+            })
+            .await
+            {
                 RibAckOutcome::Acked => {
                     pending.confirm(*key, generation);
                     metrics.record_evpn_local_origination(ACTION_INJECT);
@@ -224,8 +230,12 @@ async fn attempt_action(
             }
         }
         OriginationAction::Withdraw { mac, key } => {
-            let outcome =
-                send_and_ack(rib_tx, |reply| RibUpdate::WithdrawEvpn { key: *key, reply }).await;
+            let outcome = send_and_ack(rib_tx, |reply| RibUpdate::WithdrawEvpn {
+                key: *key,
+                origin: rustbgpd_rib::LocalEvpnOrigin::Native,
+                reply,
+            })
+            .await;
             let not_found = outcome.is_not_found();
             match outcome {
                 RibAckOutcome::Acked => {

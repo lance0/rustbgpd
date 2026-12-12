@@ -1,5 +1,6 @@
 use super::*;
 
+mod import_repair;
 mod scoped_honor_identity;
 pub(in crate::peer_manager) mod scoped_honor_work;
 use rustbgpd_rib::PeerId;
@@ -44,6 +45,9 @@ struct GenerationSessionCounters {
     answer_runtime_updates: AtomicU32,
     runtime_remove_private_as: Mutex<Option<rustbgpd_transport::RemovePrivateAs>>,
     route_refreshes: AtomicU32,
+    on_refresh: Mutex<Option<import_repair::RefreshHook>>,
+    on_down_read: Mutex<Option<import_repair::DownHook>>,
+    down_reads: AtomicU32,
     refresh_families: Mutex<Vec<(Afi, Safi)>>,
     refresh_failures: Mutex<std::collections::VecDeque<rustbgpd_transport::PeerCommandError>>,
     states: Mutex<std::collections::VecDeque<SessionState>>,
@@ -131,6 +135,10 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                 PeerCommand::SendRouteRefresh { afi, safi, reply } => {
                     in_task.refresh_families.lock().unwrap().push((afi, safi));
                     in_task.route_refreshes.fetch_add(1, Ordering::SeqCst);
+                    if let Some(answer) = in_task.on_refresh.lock().unwrap().take() {
+                        answer(reply);
+                        continue;
+                    }
                     let outcome = in_task
                         .refresh_failures
                         .lock()
@@ -147,6 +155,12 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         last_error: None,
                         terms: Vec::new(),
                     }));
+                }
+                PeerCommand::ConfirmDownImport { reply } => {
+                    in_task.down_reads.fetch_add(1, Ordering::SeqCst);
+                    if let Some(answer) = in_task.on_down_read.lock().unwrap().take() {
+                        answer(reply);
+                    }
                 }
                 PeerCommand::QueryState { reply } => {
                     let query = in_task.state_queries.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4559,43 +4573,6 @@ async fn dataset_generation_down_to_established_race_requires_restoring_refresh(
             > 0
     );
     harness.shutdown().await;
-}
-
-#[tokio::test]
-async fn dataset_generation_preflight_rejects_missing_capability_and_existing_debt() {
-    for no_capability in [true, false] {
-        let fixture = dataset_generation_fixture();
-        let prior = fixture.load();
-        let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
-        let mut harness = GenerationHarness::new(&prior);
-        let peer = key("10.0.0.2".parse().unwrap());
-        if no_capability {
-            harness.counters[&peer.address]
-                .no_route_refresh
-                .store(true, Ordering::SeqCst);
-        } else {
-            harness.mgr.peers.get_mut(&peer).unwrap().pending_refresh = true;
-        }
-        let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-        let outcome = Box::pin(harness.mgr.apply_reload_generation(
-            candidate,
-            Vec::new(),
-            prepared,
-        ))
-        .await;
-        assert!(
-            matches!(outcome, ReloadGenerationOutcome::RejectedNoEffect(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(live.pin().generation, 1);
-        assert_eq!(
-            harness.counters[&peer.address]
-                .route_refreshes
-                .load(Ordering::SeqCst),
-            0
-        );
-        harness.shutdown().await;
-    }
 }
 
 type DatasetExportBatches = Arc<Mutex<Vec<Vec<IpAddr>>>>;

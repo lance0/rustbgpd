@@ -663,6 +663,16 @@ These also retarget a left-behind peer:
   The generation requires every reapplied peer to converge cleanly, so while
   a left-behind peer still does not answer, it rejects the operator's
   unrelated edit and restores the prior generation.
+  For a dataset change, the daemon first retries an owed import refresh
+  under the installed policy on each affected peer. An Established peer
+  must support Route Refresh. For a down peer, the daemon must confirm
+  that the session has ended and the RIB holds no routes for it. Retry
+  after any GR or LLGR retention expires. If the daemon cannot confirm
+  either outcome, or an affected export policy is still pending, it rejects
+  the reload before publishing the new data. A rejected reload can still
+  have requested refreshes under the installed policy. If an affected
+  peer still owes a refresh, the daemon rejects a dataset change that
+  also removes or replaces that peer. Make those changes in separate reloads.
 - A later per-peer policy apply that reaches the peer: a sequential policy,
   peer-group or neighbor edit or a runtime policy mutation that touches it,
   or a full validation-state refresh, which delivers an owed Route Refresh.

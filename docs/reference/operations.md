@@ -4578,8 +4578,10 @@ the session.
 > changes (via SIGHUP reload, gRPC `SetPolicy`, `SetPeerGroup`, or
 > chain mutations). Operators only need this command after manual
 > ad-hoc edits or to recover from a session-mid-restart at the time
-> of the original reload. The `pending_refresh` retry semantics on
-> `ManagedPeer` cover most of those edge cases automatically.
+> of the original reload. A dataset reload retries any outstanding import
+> refresh for an affected peer before publishing the new data. A local
+> acknowledgement means the session accepted the request, not that the
+> peer has finished replaying routes.
 
 ### Refresh outbound (re-send a peer's Adj-RIB-Out)
 
@@ -5767,6 +5769,16 @@ Two complementary origination paths exist:
    Type 3 IMET per L2VNI at startup. RFC 7432 §15.1 mobility
    sequencing is automatic. Withdraws fire on FDB age-out / `bridge
    fdb del` and on coordinated shutdown.
+
+Ownership between the two paths: while the daemon originates a route at a key,
+`AddEvpnRoute` and `DeleteEvpnRoute` return `FAILED_PRECONDITION` and change
+nothing. If the daemon later originates a route at a key that a client added
+earlier via the API, the daemon's route replaces the API route and logs a
+warning naming the route. When the daemon later withdraws its route, the
+replaced API route does not come back; the client must add it again. Note one
+limit: the daemon treats an API-injected route carrying a different next hop
+like a route from a remote device, so while that route exists the daemon may
+not advertise that MAC itself.
 
 #### Common operational signals
 

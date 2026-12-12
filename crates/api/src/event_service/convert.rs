@@ -141,56 +141,7 @@ pub fn evpn_event_to_bgp_event(event: &rustbgpd_rib::EvpnRouteEvent) -> proto::B
 }
 
 fn format_evpn_route_key(key: &rustbgpd_wire::EvpnRouteKey) -> String {
-    let rd = rustbgpd_rib::event::evpn_key_rd(key).map_or_else(String::new, format_rd);
-    match key {
-        rustbgpd_wire::EvpnRouteKey::EadPerEs {
-            rd: _,
-            esi,
-            ethernet_tag,
-        } => format!("ead-per-es rd={rd} esi={esi} ethernet_tag={ethernet_tag}"),
-        rustbgpd_wire::EvpnRouteKey::EadPerEvi {
-            rd: _,
-            esi,
-            ethernet_tag,
-        } => format!("ead-per-evi rd={rd} esi={esi} ethernet_tag={ethernet_tag}"),
-        rustbgpd_wire::EvpnRouteKey::MacIp {
-            rd: _,
-            ethernet_tag,
-            mac,
-            ip,
-        } => format!(
-            "mac-ip rd={rd} ethernet_tag={ethernet_tag} mac={mac} ip={}",
-            ip.map_or_else(String::new, |ip| ip.to_string())
-        ),
-        rustbgpd_wire::EvpnRouteKey::Imet {
-            rd: _,
-            ethernet_tag,
-            originator_ip,
-        } => format!("imet rd={rd} ethernet_tag={ethernet_tag} originator_ip={originator_ip}"),
-        rustbgpd_wire::EvpnRouteKey::Es {
-            rd: _,
-            esi,
-            originator_ip,
-        } => format!("es rd={rd} esi={esi} originator_ip={originator_ip}"),
-        rustbgpd_wire::EvpnRouteKey::IpPrefix {
-            rd: _,
-            ethernet_tag,
-            prefix,
-        } => format!("ip-prefix rd={rd} ethernet_tag={ethernet_tag} prefix={prefix}"),
-        rustbgpd_wire::EvpnRouteKey::Smet {
-            rd: _,
-            ethernet_tag,
-            source_ip,
-            group_ip,
-            originator_ip,
-        } => format!(
-            "smet rd={rd} ethernet_tag={ethernet_tag} source={} group={} originator_ip={originator_ip}",
-            source_ip.map_or_else(|| "*".to_string(), |ip| ip.to_string()),
-            group_ip.map_or_else(|| "*".to_string(), |ip| ip.to_string())
-        ),
-        // Non-exhaustive: name the gap honestly instead of guessing fields.
-        _ => "unmodeled-route-type".to_string(),
-    }
+    rustbgpd_rib::event::format_evpn_route_key(key)
 }
 
 #[must_use]
