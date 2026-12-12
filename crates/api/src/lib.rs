@@ -64,6 +64,7 @@ pub use config_service::{
 };
 pub use evpn_service::EvpnService;
 pub use neighbor_service::NeighborService;
+pub use peer_group_service::PeerGroupService;
 pub use policy_service::PolicyService;
 
 /// The `BgpEvent` conversion `ListSessionEvents` applies to each row.

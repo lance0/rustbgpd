@@ -29,7 +29,7 @@ use crate::config::{
     normalized_discard_path_attributes,
 };
 use crate::policy_admin::{
-    CatalogKind, apply_config_event, apply_peer_group_definition, catalog_config_error,
+    apply_config_event, apply_peer_group_definition, catalog_config_error, precheck_catalog_delete,
 };
 
 use super::ManagedPeerState;
@@ -6884,11 +6884,12 @@ impl PeerManager {
         &mut self,
         input: super::SequentialDeleteInput,
     ) -> (OwnedCatalogMutationOutcome, usize) {
-        let (mut rows, removed_groups) = match input {
+        let (mut rows, removed_groups, removed_policy) = match input {
             super::SequentialDeleteInput::Policies {
                 rows,
                 removed_groups,
-            } => (rows, removed_groups),
+                removed_policy,
+            } => (rows, removed_groups, removed_policy),
             super::SequentialDeleteInput::Group(name) => {
                 // An attachment on the group itself counts even without members.
                 if let Some(group) = self.current_config.peer_groups.get(&name)
@@ -6904,11 +6905,22 @@ impl PeerManager {
                 return (OwnedCatalogMutationOutcome::Success, 0);
             }
         };
-        // The working structure passed validation after this deletion and all
-        // earlier deletions. No configured chain can reach their definitions;
-        // only a live dynamic session may still name a now-orphaned group.
+        // Only build a candidate when this delete retires a TOML policy that
+        // shares its name with a synced `.rpol` policy; ordinary deletes take
+        // the zero-clone path and stay invisible in `current_config` until
+        // adoption.
+        let migrated_policy = removed_policy.filter(|name| {
+            self.current_config.policy.definitions.contains_key(name)
+                && self.current_config.policy.rpol.policies.contains_key(name)
+        });
+        let candidate = migrated_policy.as_deref().map(|name| {
+            let mut next = self.current_config.clone();
+            next.policy.definitions.remove(name);
+            next
+        });
+        let resolve_config = candidate.as_ref().unwrap_or(&self.current_config);
         let targets = match self.resolve_catalog_targets(
-            &self.current_config,
+            resolve_config,
             self.peers.keys().cloned(),
             Some((&mut rows, &removed_groups)),
         ) {
@@ -6917,10 +6929,13 @@ impl PeerManager {
         };
         let prior = self.installed_policy_routes_reachability();
         match self
-            .apply_policy_snapshot_with_conditional_install(None, targets)
+            .apply_policy_snapshot_with_conditional_install(candidate.as_ref(), targets)
             .await
         {
             Ok(priors) => {
+                if let Some(name) = migrated_policy {
+                    self.current_config.policy.definitions.remove(&name);
+                }
                 self.metrics.record_policy_generation_loaded();
                 self.reap_retired_policy_routes(&prior);
                 (OwnedCatalogMutationOutcome::Success, priors.len())
@@ -6959,14 +6974,7 @@ impl PeerManager {
         event: ConfigEvent,
         affected_peers: Option<Vec<PeerKey>>,
     ) -> OwnedCatalogMutationOutcome {
-        let deletion = match &event {
-            ConfigEvent::DeletePolicy { name, .. } => Some((CatalogKind::Policy, name)),
-            ConfigEvent::DeleteNeighborSet { name, .. } => Some((CatalogKind::NeighborSet, name)),
-            _ => None,
-        };
-        if let Some((kind, name)) = deletion
-            && let Err(error) = kind.check_references(&self.current_config, name)
-        {
+        if let Err(error) = precheck_catalog_delete(&self.current_config, &event) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }
         if let ConfigEvent::SetPolicy { name, .. } = &event
@@ -7874,9 +7882,7 @@ impl PeerManager {
         affected_peers: Vec<PeerKey>,
         listener_converged: bool,
     ) -> OwnedCatalogMutationOutcome {
-        if let ConfigEvent::DeletePeerGroup { name, .. } = &event
-            && let Err(error) = CatalogKind::Group.check_references(&self.current_config, name)
-        {
+        if let Err(error) = precheck_catalog_delete(&self.current_config, &event) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }
 

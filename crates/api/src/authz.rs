@@ -1444,9 +1444,9 @@ mod tests {
     fn markdown_inventory_matches_machine_readable_export() {
         assert!(
             INVENTORY_MD.contains(
-                "| `DeletePolicy` | `mutating` | Per-name. Returns `FAILED_PRECONDITION` if still referenced; the request does nothing. |"
+                "| `DeletePolicy` | `mutating` | Per-name. Returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` if still referenced; the request does nothing. |"
             ),
-            "DeletePolicy documents its shipped in-use rejection contract"
+            "DeletePolicy documents its shipped absent and in-use rejection contract"
         );
 
         let export = serde_json::from_str::<serde_json::Value>(INVENTORY_JSON)

@@ -45,7 +45,9 @@ use crate::config_persister::ConfigMutation;
 use crate::evpn_runtime_converger::{EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
-use crate::policy_admin::{self, CatalogKind, apply_config_event, catalog_config_error};
+use crate::policy_admin::{
+    self, CatalogKind, apply_config_event, catalog_config_error, precheck_catalog_delete,
+};
 
 #[cfg(debug_assertions)]
 fn sighup_ack_fault(point: &str) -> bool {
@@ -1463,6 +1465,7 @@ async fn sequential_delete_step(
                     crate::peer_manager::SequentialDeleteInput::Policies {
                         rows: honor_policy_rows(working),
                         removed_groups: Arc::clone(removed),
+                        removed_policy: (kind == CatalogKind::Policy).then(|| name.into()),
                     }
                 },
                 reply,
@@ -1962,6 +1965,10 @@ pub(crate) async fn run_config_bridge_accepted(
                                 "committed config transaction",
                             )
                             .map_err(CatalogMutationError::invalid)
+                        } else if let Err(error) =
+                            precheck_catalog_delete(current.config_ref(), &event)
+                        {
+                            Err(error)
                         } else {
                             let mut candidate = current.config();
                             match apply_config_event(&mut candidate, &event) {

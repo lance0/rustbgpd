@@ -499,6 +499,45 @@ impl CatalogMutationError {
     }
 }
 
+/// Maximum number of referencing owners rendered inline in a
+/// [`CatalogMutationError::StillReferenced`] error message before summarizing
+/// the remaining count (`", and N more"`). Combined with
+/// [`MAX_DISPLAYED_REFERENCE_BYTES`] and [`MAX_DISPLAYED_NAME_BYTES`], this
+/// keeps gRPC status headers bounded even for very long TOML policy or
+/// peer-group names.
+const MAX_DISPLAYED_REFERENCES: usize = 16;
+
+/// Byte budget for the rendered object name in
+/// [`CatalogMutationError::StillReferenced`]. Matches `MAX_PEER_GROUP_NAME_BYTES`
+/// so valid peer-group names render intact while unbounded TOML policy names
+/// stay within status-header limits.
+const MAX_DISPLAYED_NAME_BYTES: usize = 1024;
+
+/// Byte budget for the rendered reference list in
+/// [`CatalogMutationError::StillReferenced`]. The first reference is always
+/// shown (shortened at a UTF-8 character boundary ending in `"..."` if it
+/// exceeds this budget); subsequent whole references are included until
+/// appending `", <ref>"` would exceed this budget.
+const MAX_DISPLAYED_REFERENCE_BYTES: usize = 2048;
+
+/// Write `text` to `f`, shortening at a UTF-8 character boundary with `"..."`
+/// when `text.len() > max_bytes`. Returns the number of bytes written.
+fn write_bounded_str(
+    f: &mut std::fmt::Formatter<'_>,
+    text: &str,
+    max_bytes: usize,
+) -> Result<usize, std::fmt::Error> {
+    if text.len() <= max_bytes {
+        f.write_str(text)?;
+        return Ok(text.len());
+    }
+    let prefix_limit = max_bytes.saturating_sub(3);
+    let cutoff = text.floor_char_boundary(prefix_limit);
+    f.write_str(&text[..cutoff])?;
+    f.write_str("...")?;
+    Ok(cutoff + 3)
+}
+
 impl std::fmt::Display for CatalogMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -511,11 +550,34 @@ impl std::fmt::Display for CatalogMutationError {
                 kind,
                 name,
                 references,
-            } => write!(
-                f,
-                "{kind} {name} is still referenced by {}",
-                references.join(", ")
-            ),
+            } => {
+                write!(f, "{kind} ")?;
+                write_bounded_str(f, name, MAX_DISPLAYED_NAME_BYTES)?;
+                f.write_str(" is still referenced by ")?;
+                let mut shown = 0usize;
+                let mut list_bytes = 0usize;
+                for reference in references.iter().take(MAX_DISPLAYED_REFERENCES) {
+                    if shown == 0 {
+                        list_bytes =
+                            write_bounded_str(f, reference, MAX_DISPLAYED_REFERENCE_BYTES)?;
+                        shown = 1;
+                        continue;
+                    }
+                    let added_bytes = 2 + reference.len();
+                    if list_bytes + added_bytes > MAX_DISPLAYED_REFERENCE_BYTES {
+                        break;
+                    }
+                    f.write_str(", ")?;
+                    f.write_str(reference)?;
+                    list_bytes += added_bytes;
+                    shown += 1;
+                }
+                let omitted = references.len().saturating_sub(shown);
+                if omitted > 0 {
+                    write!(f, ", and {omitted} more")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -3078,5 +3140,116 @@ mod tests {
         assert!(!rendered.contains("hunter2-secret"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
         assert!(rendered.contains("policy.rpol"), "{rendered}");
+    }
+
+    #[test]
+    fn still_referenced_display_bounds_reference_list_by_bytes_and_count() {
+        let short_refs: Vec<String> = (1..=16).map(|i| format!("neighbor 10.0.0.{i}")).collect();
+        let short_rendered = super::CatalogMutationError::StillReferenced {
+            kind: "peer group",
+            name: "edge".into(),
+            references: short_refs.clone(),
+        }
+        .to_string();
+        for reference in &short_refs {
+            assert!(
+                short_rendered.contains(reference),
+                "expected all 16 short references, missing {reference:?}"
+            );
+        }
+        assert!(
+            !short_rendered.contains(", and "),
+            "16 short references must not be truncated: {short_rendered}"
+        );
+
+        let long_refs: Vec<String> = (0..16)
+            .map(|i| {
+                let prefix = format!("g{i:02}-");
+                let group = format!("{prefix}{}", "a".repeat(1024 - prefix.len()));
+                format!("peer_group {group} import_policy_chain")
+            })
+            .collect();
+        let long_rendered = super::CatalogMutationError::StillReferenced {
+            kind: "policy",
+            name: "shared".into(),
+            references: long_refs.clone(),
+        }
+        .to_string();
+        assert!(
+            long_rendered.contains(&long_refs[0]),
+            "at least the first whole reference must be shown"
+        );
+        assert!(
+            !long_rendered.contains(&long_refs[1]),
+            "second 1 KiB reference must not be added past the 2 KiB budget"
+        );
+        assert!(
+            long_rendered.ends_with(", and 15 more"),
+            "omitted count must reflect the remaining 15 references: {long_rendered}"
+        );
+        let list_part = long_rendered
+            .strip_prefix("policy shared is still referenced by ")
+            .unwrap()
+            .strip_suffix(", and 15 more")
+            .unwrap();
+        assert!(
+            list_part.len() <= super::MAX_DISPLAYED_REFERENCE_BYTES,
+            "rendered list ({} bytes) exceeded budget",
+            list_part.len()
+        );
+    }
+
+    #[test]
+    fn still_referenced_display_shortens_oversized_multibyte_name_and_first_reference() {
+        // 16 KiB of 4-byte UTF-8 characters so byte cutoffs land mid-scalar unless
+        // rounded to a character boundary.
+        let huge_name = "🔥".repeat(4096);
+        assert_eq!(huge_name.len(), 16 * 1024);
+        let huge_ref = format!("policy definition {}", "é".repeat(8192));
+        assert!(huge_ref.len() > 16 * 1024);
+        let err = super::CatalogMutationError::StillReferenced {
+            kind: "neighbor set",
+            name: huge_name.clone(),
+            references: vec![huge_ref.clone(), "neighbor 10.0.0.2 import_policy".into()],
+        };
+        let rendered = err.to_string();
+
+        // Stored fields remain complete; only the rendered output is shortened.
+        if let super::CatalogMutationError::StillReferenced {
+            name, references, ..
+        } = &err
+        {
+            assert_eq!(name.len(), huge_name.len());
+            assert_eq!(references[0].len(), huge_ref.len());
+        }
+
+        let rest = rendered
+            .strip_prefix("neighbor set ")
+            .expect("prefix matches");
+        let (rendered_name, rendered_tail) = rest
+            .split_once(" is still referenced by ")
+            .expect("separator present");
+        assert!(
+            rendered_name.ends_with("..."),
+            "oversized name must end with ellipsis"
+        );
+        assert!(
+            rendered_name.len() <= super::MAX_DISPLAYED_NAME_BYTES,
+            "rendered name ({} bytes) exceeded budget",
+            rendered_name.len()
+        );
+
+        let rendered_ref = rendered_tail
+            .strip_suffix(", and 1 more")
+            .expect("second reference must be counted in omitted suffix");
+        assert!(
+            rendered_ref.ends_with("..."),
+            "oversized first reference must end with ellipsis"
+        );
+        assert!(
+            rendered_ref.len() <= super::MAX_DISPLAYED_REFERENCE_BYTES,
+            "rendered first reference ({} bytes) exceeded budget",
+            rendered_ref.len()
+        );
     }
 }

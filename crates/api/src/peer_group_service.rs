@@ -310,6 +310,7 @@ impl PeerGroupService {
     /// Create a new peer-group service with the given channels and a
     /// private runtime-config lock (tests / embedded use).
     #[cfg(test)]
+    #[must_use]
     pub fn new(
         max_tier: AuthTier,
         peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
@@ -328,6 +329,7 @@ impl PeerGroupService {
     /// Create a peer-group service sharing the daemon-wide runtime-config
     /// coordinator lock, so catalog mutations serialize with SIGHUP
     /// reload, neighbor / FIB-table CRUD, and config transactions.
+    #[must_use]
     pub fn with_runtime_config_coordinator(
         max_tier: AuthTier,
         peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,

@@ -135,11 +135,11 @@ shape itself does not raise the tier.
 | `ListPolicies` | `sensitive_read` | Exposes named policies, statements, actions, communities. |
 | `GetPolicy` | `sensitive_read` | Single-policy detail. |
 | `SetPolicy` | `operator_only` | Replaces a named policy and hot-applies every affected peer; a widely referenced policy can change routing decisions network-wide. |
-| `DeletePolicy` | `mutating` | Per-name. Returns `FAILED_PRECONDITION` if still referenced; the request does nothing. |
+| `DeletePolicy` | `mutating` | Per-name. Returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` if still referenced; the request does nothing. |
 | `ListNeighborSets` | `sensitive_read` | Topology grouping disclosure. |
 | `GetNeighborSet` | `sensitive_read` | Single-set detail. |
 | `SetNeighborSet` | `operator_only` | Replaces a named match set and hot-applies every affected peer; a globally referenced set has network-wide policy impact. |
-| `DeleteNeighborSet` | `mutating` | Per-name. |
+| `DeleteNeighborSet` | `mutating` | Per-name. Returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` if still referenced; the request does nothing. |
 | `GetGlobalPolicyChains` | `sensitive_read` | Global import/export chain structure. |
 | `SetGlobalImportChain` | `operator_only` | Affects every neighbor without a per-peer override. Inbound-policy at the daemon scope. |
 | `SetGlobalExportChain` | `operator_only` | Same shape, outbound side. Positively-down sessions adopt the new chain at PeerUp; ambiguous sessions fail closed. |
@@ -165,7 +165,7 @@ shape itself does not raise the tier.
 | `ListPeerGroups` | `sensitive_read` | Exposes group templates including inherited policy chain names; `md5_password` is redacted from read responses and represented by `has_md5_password`. |
 | `GetPeerGroup` | `sensitive_read` | Single-group; `md5_password` is redacted from read responses and represented by `has_md5_password`. |
 | `SetPeerGroup` | `operator_only` | Edits propagate to every neighbor inheriting the group — blast radius is N peers, not one. `md5_password` may be set when creating a group, but changing `md5_password`, `ttl_security`, or `ttl_security_hops` on an existing group is rejected `FAILED_PRECONDITION`: the inbound listener key/TTL inventory is updated only by startup or SIGHUP reload. |
-| `DeletePeerGroup` | `operator_only` | Same propagation; will fail if any neighbor still references the group. |
+| `DeletePeerGroup` | `operator_only` | Same propagation; returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` if still referenced by neighbors, dynamic ranges, neighbor sets, or FIB tables. |
 | `SetNeighborPeerGroup` | `mutating` | Single-neighbor reassignment. |
 | `ClearNeighborPeerGroup` | `mutating` | Single-neighbor. |
 
