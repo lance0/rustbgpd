@@ -2935,12 +2935,12 @@ async fn a_stopped_reader_behind_the_byte_budget_meets_the_send_hold() {
     session.test_install_stream(server);
     establish_test_session(&mut session, 65002).await;
     session.timers.hold = None;
+    let metrics = session.metrics.clone();
+    let label = session.peer_label.clone();
     session
         .outbound_tx
         .try_send(pacing_update(&session, heavy_routes(6_000)))
         .unwrap();
-    let metrics = session.metrics.clone();
-    let label = session.peer_label.clone();
     let actor = tokio::spawn(async move {
         let _ = session.run().await;
     });
