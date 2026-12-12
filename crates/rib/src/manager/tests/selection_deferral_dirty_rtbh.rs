@@ -4715,7 +4715,7 @@ fn vpn_proof_refused_by_the_release_still_delivers_the_table_before_end_of_rib()
     let mut held = HashSet::new();
     let mut ended = false;
     while let Ok(update) = output.try_recv().map(delivered) {
-        assert!(update.vpn_withdraw.is_empty());
+        assert_eq!(update.vpn_withdraw.len(), 0);
         held.extend(
             update
                 .vpn_announce
