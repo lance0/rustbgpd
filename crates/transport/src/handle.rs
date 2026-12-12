@@ -42,7 +42,8 @@ pub enum ImportPolicyInstall {
     /// command can slip past it.
     Change,
     /// Reinstating the chain the manager already records as running
-    /// (rollback, compensation, adoption). Never refused.
+    /// (rollback, compensation, adoption). Never refused for missing Route
+    /// Refresh.
     Restore,
 }
 
@@ -88,6 +89,10 @@ pub enum PeerCommandError {
     /// Session-side command rejection that does not have a more specific
     /// transport variant yet.
     CommandFailed(String),
+    /// The session still holds messages for a full RIB mailbox, and refused
+    /// the command before it changed anything. The same command can succeed
+    /// once the RIB admits those messages.
+    PendingRibAdmission,
     /// A TCP-AO live mutation may have changed the connected socket before
     /// verification failed. The session has already discarded that stream;
     /// the peer manager must reset every sibling collision candidate too.
@@ -111,6 +116,9 @@ impl fmt::Display for PeerCommandError {
             Self::RouteRefreshUnsupported => f.write_str("peer lacks Route Refresh capability"),
             Self::FamilyNotNegotiated { afi, safi } => write!(f, "{afi:?}/{safi:?} not negotiated"),
             Self::SendFailed(error) => write!(f, "send failed: {error}"),
+            Self::PendingRibAdmission => {
+                f.write_str("session has pending RIB admission; retry the command")
+            }
             Self::CommandFailed(error)
             | Self::TcpAoMutationFailed(error)
             | Self::TcpAoAwaitingPeer(error) => f.write_str(error),
@@ -3457,7 +3465,7 @@ impl PeerHandle {
     /// timeout means the session never acted and never will: the command is
     /// withdrawn ([`CommandTicket`]), and the session keeps running in its
     /// current state, which the caller must re-check.
-    /// Held RIB admission returns [`PeerCommandError::CommandFailed`] before
+    /// Held RIB admission returns [`PeerCommandError::PendingRibAdmission`] before
     /// retirement, leaving the live session owned by this handle.
     ///
     /// # Errors
@@ -5176,6 +5184,10 @@ mod tests {
         assert_eq!(
             PeerCommandError::CommandFailed("export apply failed once".to_string()).to_string(),
             "export apply failed once"
+        );
+        assert_eq!(
+            PeerCommandError::PendingRibAdmission.to_string(),
+            "session has pending RIB admission; retry the command"
         );
     }
 

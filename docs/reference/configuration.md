@@ -1191,10 +1191,16 @@ exact. The CLI renders `unknown`; API and CLI JSON retain the documented
 until recovery restores a known count; the configured maximum and blocking
 state remain visible. An episode logs once when it opens and once when a
 recovery resync proves nothing is still withheld, never per prefix.
+Raising or removing a maximum for an up-to-date peer with nothing withheld
+logs the same recovery line at the time of the edit, even if the peer never
+had an episode.
 
-Edits are live and never reset the session, but they are transactional:
-raising or removing a maximum schedules one coalesced resync of just that peer
-and family, while adding or lowering one is accepted only when every affected
+Edits are live and never reset the session. Raising or removing a maximum
+sends nothing if the peer is up to date and the limit withheld no routes.
+Otherwise rustbgpd can resend the affected family to catch the peer up,
+including routes the peer already has. An edit does not cancel pending recovery.
+
+Adding or lowering a maximum is accepted only when every affected
 live peer — static or accepted dynamic, evaluated by effective value after
 peer-group inheritance — is already at or below the candidate. An over-limit
 family rejects the whole edit and names the peer, family, current usage, and
@@ -3467,7 +3473,8 @@ fallback reason on its `Update Group` line. Metrics:
 `bgp_update_group_interned_chains` (currently retained policy contents),
 `bgp_update_group_keys` (historical key slots, append-only for the process lifetime),
 `bgp_update_group_residue_entries` (withdrawal residue held while a
-member is dirty; returns to zero when its resync completes), and
+member is behind; the group's shared list frees once every member has
+caught up or its session ended), and
 `bgp_update_group_runner_up_entries` (staged per-client-best runner-up
 lane entries across groups, ADR-0126 — grows with announcement
 overlap, never with member count).

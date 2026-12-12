@@ -50,9 +50,10 @@ pub(in crate::manager) fn family_label(afi: Afi) -> &'static str {
 pub(in crate::manager) struct FamilyAdmission {
     /// Cap on distinct advertised prefixes; `None` is unlimited.
     pub(in crate::manager) limit: Option<NonZeroU32>,
-    /// Whether a blocking episode is open for this family. Set when a batch
-    /// blocks a net-new prefix, cleared when a later batch blocks nothing
-    /// and leaves headroom under the cap.
+    /// Whether a blocking episode is open. A denial or an over-limit
+    /// registration opens it. Only complete recovery, removal or teardown
+    /// clears it; ordinary updates can free capacity but cannot prove that
+    /// no previously withheld prefix is still wanted.
     pub(in crate::manager) blocking: bool,
 }
 
@@ -440,6 +441,14 @@ fn warn_late_session_over_limit(peer: PeerId, afi: Afi, usage: usize, limit: Non
         "session came up around an outbound prefix-limit change and is above \
          its new limit: advertised prefixes stay and net-new prefixes are withheld \
          until usage drops below the limit"
+    );
+}
+
+fn report_limit_recovered(peer: PeerId, afi: Afi) {
+    info!(
+        peer = %peer.label(),
+        family = family_label(afi),
+        "outbound prefix limit recovered: this family no longer withholds intent"
     );
 }
 
@@ -1406,11 +1415,7 @@ impl RibManager {
         }
         self.complete_outbound_limit_recovery(peer, afi);
         if !self.outbound_blocking(peer, afi) {
-            info!(
-                peer = %peer.label(),
-                family = family_label(afi),
-                "outbound prefix limit recovered: this family no longer withholds intent"
-            );
+            report_limit_recovered(peer, afi);
         }
         self.metrics
             .observe_rib_outbound_prefix_limit_recovery(started.elapsed());
@@ -1842,6 +1847,38 @@ impl RibManager {
         count
     }
 
+    /// Before a raise or removal, can we prove the peer has nothing to recover?
+    /// A blocking family can still owe prefixes even with spare capacity. A
+    /// clear latch alone is insufficient: remove a blocking limit and reinstall
+    /// it before the drain, and only the queued family records the missing rows.
+    ///
+    /// Require a live, clean writer without a recovery proof or fallback.
+    /// A forced or partial initial table, a regroup baseline or outstanding
+    /// withdrawals can all leave the advertised view behind current intent.
+    /// Selection, owed routes, a delayed marker or pending ORF can likewise
+    /// defer this family's delivery even when the peer isn't marked dirty.
+    fn outbound_limit_recovery_unneeded(&self, peer: PeerId, afi: Afi) -> bool {
+        let family = (afi, Safi::Unicast);
+        !self.outbound_blocking(peer, afi)
+            && !self
+                .outbound_limit_control
+                .recovery
+                .get(&peer)
+                .is_some_and(|owed| owed.contains(&afi))
+            && self.group_capture_fresh(peer)
+            && !self.force_outbound_peers.contains(&peer)
+            && !self.retain_initial_group_admitted(peer)
+            && !self.pending_regroup_baseline.contains_key(&peer)
+            && !self.pending_extra_withdraws.contains_key(&peer)
+            && !self.selection_peer_convergence_held(peer, family)
+            && !self.owes(peer, family)
+            && !self.eor.owes(peer, family)
+            && !self
+                .peer_orf_pending
+                .get(&peer)
+                .is_some_and(|pending| pending.contains(&family))
+    }
+
     /// Move one live family to its new maximum. `seeded` is the family's
     /// [`Self::outbound_limit_install_usage`] from the apply-time recheck. It
     /// is above `limit` only for a session preparation did not preflight,
@@ -1872,6 +1909,7 @@ impl RibManager {
             (Some(previous), Some(limit)) => limit > previous,
             (None, _) => false,
         };
+        let skip_recovery = opens_capacity && self.outbound_limit_recovery_unneeded(peer, afi);
         let over_limit = limit.is_some_and(|limit| seeded > limit.get() as usize);
         // A formerly unlimited grouped member owns no admitted set, so
         // materialize it as the bounded set the limiter now maintains. The
@@ -1956,7 +1994,9 @@ impl RibManager {
         }) {
             self.outbound_prefix_limits.remove(&peer);
         }
-        if opens_capacity {
+        if skip_recovery {
+            report_limit_recovered(peer, afi);
+        } else if opens_capacity {
             self.schedule_outbound_limit_recovery(peer, afi);
         }
         if over_limit && let Some(limit) = limit {

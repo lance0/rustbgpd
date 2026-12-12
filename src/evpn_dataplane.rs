@@ -536,6 +536,7 @@ where
             let mut last_ip_prefix_install_drop_counts = BTreeMap::new();
             while let Some(report) = report_mpsc_rx.recv().await {
                 record_fdb_nhg_drift_metrics(&metrics, report.fdb_nhg_drift_counters);
+                record_fdb_nhg_pending_delete_metrics(&metrics, &report.fdb_nexthops);
                 record_l3_adoption_metrics(&metrics, report.l3_adoption_counters);
                 record_single_active_metrics(&metrics, report.single_active_counters);
                 record_foreign_state_metrics(&metrics, report.foreign_state_counters);
@@ -618,8 +619,46 @@ fn record_fdb_nhg_drift_metrics(metrics: &BgpMetrics, counters: FdbNhgDriftCount
     metrics.add_evpn_fdb_nhg_drift_groups_replaced(counters.groups_replaced);
     metrics.add_evpn_fdb_nhg_orphans_cleaned(counters.orphans_cleaned);
     metrics.add_evpn_fdb_nhg_drift_disabled(counters.drift_disabled);
+    metrics.add_evpn_fdb_nhg_census_deferred(counters.census_deferred);
     metrics.add_evpn_fdb_single_dst_adopted(counters.single_dst_adopted);
     metrics.add_evpn_fdb_single_dst_reaped(counters.single_dst_reaped);
+}
+
+fn record_fdb_nhg_pending_delete_metrics(
+    metrics: &BgpMetrics,
+    status: &rustbgpd_evpn::FdbNexthopDataplaneStatus,
+) {
+    let l2_pending = status
+        .pending_delete_count
+        .saturating_sub(status.pending_delete_held_count)
+        .saturating_sub(status.pending_delete_failed_count);
+    metrics.set_evpn_fdb_nhg_pending_deletes(
+        "l2",
+        "held_by_reference",
+        i64::from(status.pending_delete_held_count),
+    );
+    metrics.set_evpn_fdb_nhg_pending_deletes(
+        "l2",
+        "delete_failed",
+        i64::from(status.pending_delete_failed_count),
+    );
+    metrics.set_evpn_fdb_nhg_pending_deletes("l2", "pending", i64::from(l2_pending));
+
+    let l3_pending = status
+        .l3_pending_delete_count
+        .saturating_sub(status.l3_pending_delete_held_count)
+        .saturating_sub(status.l3_pending_delete_failed_count);
+    metrics.set_evpn_fdb_nhg_pending_deletes(
+        "l3",
+        "held_by_reference",
+        i64::from(status.l3_pending_delete_held_count),
+    );
+    metrics.set_evpn_fdb_nhg_pending_deletes(
+        "l3",
+        "delete_failed",
+        i64::from(status.l3_pending_delete_failed_count),
+    );
+    metrics.set_evpn_fdb_nhg_pending_deletes("l3", "pending", i64::from(l3_pending));
 }
 
 fn record_single_active_metrics(
@@ -2531,6 +2570,19 @@ mod tests {
                 drift_disabled: 1,
                 single_dst_adopted: 5,
                 single_dst_reaped: 6,
+                census_deferred: 7,
+            },
+        );
+        record_fdb_nhg_pending_delete_metrics(
+            &metrics,
+            &rustbgpd_evpn::FdbNexthopDataplaneStatus {
+                pending_delete_count: 5,
+                pending_delete_held_count: 3,
+                pending_delete_failed_count: 1,
+                l3_pending_delete_count: 2,
+                l3_pending_delete_held_count: 2,
+                l3_pending_delete_failed_count: 0,
+                ..Default::default()
             },
         );
 
@@ -2539,8 +2591,27 @@ mod tests {
         assert!(text.contains("evpn_fdb_nhg_drift_groups_replaced_total 3"));
         assert!(text.contains("evpn_fdb_nhg_orphans_cleaned_total 4"));
         assert!(text.contains("evpn_fdb_nhg_drift_disabled_total 1"));
+        assert!(text.contains("evpn_fdb_nhg_census_deferred_total 7"));
         assert!(text.contains("evpn_fdb_single_dst_adopted_total 5"));
         assert!(text.contains("evpn_fdb_single_dst_reaped_total 6"));
+        assert!(
+            text.contains(
+                "evpn_fdb_nhg_pending_deletes{layer=\"l2\",reason=\"held_by_reference\"} 3"
+            )
+        );
+        assert!(
+            text.contains("evpn_fdb_nhg_pending_deletes{layer=\"l2\",reason=\"delete_failed\"} 1")
+        );
+        assert!(text.contains("evpn_fdb_nhg_pending_deletes{layer=\"l2\",reason=\"pending\"} 1"));
+        assert!(
+            text.contains(
+                "evpn_fdb_nhg_pending_deletes{layer=\"l3\",reason=\"held_by_reference\"} 2"
+            )
+        );
+        assert!(
+            text.contains("evpn_fdb_nhg_pending_deletes{layer=\"l3\",reason=\"delete_failed\"} 0")
+        );
+        assert!(text.contains("evpn_fdb_nhg_pending_deletes{layer=\"l3\",reason=\"pending\"} 0"));
     }
 
     #[test]

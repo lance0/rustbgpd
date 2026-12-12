@@ -97,34 +97,9 @@ fn mixed_writer_change(change: WriterChange, restore: bool) {
         }
         fleet.manager.advance_first_group_build();
     }
-    // A still-unlimited closed writer invalidates the saved destination;
-    // ordinary batched handling then decides its outcome using current state.
+    // Neither a closed writer nor a newly limited one may take the
+    // shared delta, even when it was the original exemplar.
     let end_work = counters();
-    if matches!(change, WriterChange::CloseDuringPage) {
-        assert!(end_work.staged > initial_work.staged);
-        let mut control = Fleet::with_members(3072, false, initial, 3);
-        install_limits(&mut control.manager, &[last], 1);
-        control.feeds[0].close();
-        let before_reference = counters();
-        let mut reference = start(&mut control, &policy(target), restore);
-        match (&mut reply, &mut reference) {
-            (Reply::Restore(a, _), Reply::Restore(b, _)) => assert_eq!(
-                a.try_recv().unwrap().unwrap(),
-                b.try_recv().unwrap().unwrap()
-            ),
-            (Reply::Forward(a), Reply::Forward(b)) => assert_eq!(
-                a.try_recv().unwrap().unwrap(),
-                b.try_recv().unwrap().unwrap()
-            ),
-            _ => unreachable!(),
-        }
-        assert_eq!(
-            end_work.sync_rows - initial_work.sync_rows,
-            counters().sync_rows - before_reference.sync_rows,
-            "ordinary cold handling with a closed writer"
-        );
-        return;
-    }
     take_deferred(&mut reply, &offered, &[first, last]);
     assert_eq!(
         end_work.sync_rows, initial_work.sync_rows,
@@ -159,7 +134,7 @@ fn acquired_limit_is_rechecked_before_finishing_the_mixed_page() {
 }
 
 #[test]
-fn closing_an_unlimited_writer_during_a_page_preserves_ordinary_handling() {
+fn closing_an_unlimited_writer_during_a_page_preserves_the_singleton_build() {
     for restore in [false, true] {
         mixed_writer_change(WriterChange::CloseDuringPage, restore);
     }

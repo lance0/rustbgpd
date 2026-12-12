@@ -3159,6 +3159,7 @@ fn sum_fdb_nhg_drift_counters(
             acc.drift_disabled += r.fdb_nhg_drift_counters.drift_disabled;
             acc.single_dst_adopted += r.fdb_nhg_drift_counters.single_dst_adopted;
             acc.single_dst_reaped += r.fdb_nhg_drift_counters.single_dst_reaped;
+            acc.census_deferred += r.fdb_nhg_drift_counters.census_deferred;
             acc
         },
     )
@@ -5231,6 +5232,960 @@ async fn fdb_nhg_drift_cleaned_pending_delete_spares_reused_id() {
     assert_eq!(report.fdb_nexthops.pending_delete_count, 0);
 
     h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_held_pending_delete_does_not_repeat_census_across_drains() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    // Install a multi-homed MAC backed by an FDB nexthop group.
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let group_id = h
+        .handle
+        .kernel_fdb_nh_id(vni(100), mac(1))
+        .expect("MAC installed via nexthop group");
+
+    // A foreign FDB row holds a live reference to the same group.
+    h.handle.pre_load_fdb(
+        vni(100),
+        rustbgpd_evpn_linux::KernelFdbEntry {
+            mac: mac(99),
+            dst: None,
+            nh_id: Some(group_id),
+            vlan: None,
+            protocol: None,
+            flags: rustbgpd_evpn_linux::KernelFdbFlags::default(),
+        },
+    );
+
+    // Give up our MAC; the group and members retire into pending_deletes and
+    // one census confirms the foreign reference holds them.
+    h.intent_tx
+        .send(intent(2, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(
+        h.handle.nexthop_ops().contains_key(&group_id),
+        "referenced group must stay in the kernel"
+    );
+    assert_eq!(report.fdb_nexthops.pending_delete_count, 3);
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+    assert_eq!(report.fdb_nexthops.pending_delete_failed_count, 0);
+    let calls_after_retire = h.handle.fdb_nexthop_references_calls();
+    assert_eq!(calls_after_retire, 1, "initial retirement runs one census");
+
+    // Drive 8 and then 32 ordinary reconcile passes inside the drift window;
+    // census dumps must stay flat rather than repeating on every drain.
+    let mut generation = 3u64;
+    for target_passes in [8usize, 32usize] {
+        while (generation as usize) < 3 + target_passes {
+            let mut churn = RemoteMacTable::builder();
+            if generation % 2 == 1 {
+                churn
+                    .insert(vni(100), mac(2), entry("10.0.0.9", None))
+                    .unwrap();
+            }
+            h.intent_tx
+                .send(intent(generation, inst.clone(), churn.build()))
+                .unwrap();
+            let r = wait_for_generation(&mut h, generation).await;
+            assert!(r.failed.is_empty(), "{:?}", r.failed);
+            assert_eq!(r.fdb_nexthops.pending_delete_held_count, 3);
+            assert_eq!(r.fdb_nexthops.pending_delete_failed_count, 0);
+            generation += 1;
+        }
+        assert_eq!(
+            h.handle.fdb_nexthop_references_calls(),
+            calls_after_retire,
+            "held pending deletes must not repeat census across {target_passes} ordinary drains"
+        );
+    }
+
+    // Once the foreign FDB row disappears, the next drift-cadence pass re-checks
+    // and deletes the held group and its members.
+    h.handle.force_remove_fdb(vni(100), None, mac(99));
+    advance_past_drift_interval(&mut h).await;
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "held group and members must be deleted once the foreign row is gone; nhs={:?}",
+        h.handle.nexthop_ops()
+    );
+    assert!(
+        h.handle.fdb_nexthop_references_calls() > calls_after_retire,
+        "drift cadence must run a fresh census before deleting held IDs"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_failed_delete_retries_and_reports_distinct_from_held() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    // Group 1 (ESI 7) will be held by a foreign FDB row; Group 2 (ESI 8) will
+    // retire one member whose delete transiently fails.
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    macs.insert(
+        vni(100),
+        mac(2),
+        entry_multi_homed("10.0.0.4", &["10.0.0.5", "10.0.0.6"], 8),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    let held_group = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+    let failing_member = member_nh_id(&h.handle, "10.0.0.6").unwrap();
+
+    // Foreign row holds Group 1; inject a transient delete failure on the
+    // member retiring from Group 2.
+    h.handle.pre_load_fdb(
+        vni(100),
+        rustbgpd_evpn_linux::KernelFdbEntry {
+            mac: mac(99),
+            dst: None,
+            nh_id: Some(held_group),
+            vlan: None,
+            protocol: None,
+            flags: rustbgpd_evpn_linux::KernelFdbFlags::default(),
+        },
+    );
+    h.handle.inject_del_nexthop_failure_io(failing_member);
+
+    let mut macs2 = RemoteMacTable::builder();
+    macs2
+        .insert(
+            vni(100),
+            mac(2),
+            entry_multi_homed("10.0.0.4", &["10.0.0.5"], 8),
+        )
+        .unwrap();
+    h.intent_tx
+        .send(intent(2, inst.clone(), macs2.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.fdb_nexthops.pending_delete_count, 4);
+    assert_eq!(
+        report.fdb_nexthops.pending_delete_held_count, 3,
+        "held group + its 2 members must report as held_by_reference"
+    );
+    assert_eq!(
+        report.fdb_nexthops.pending_delete_failed_count, 1,
+        "failed member delete must report as delete_failed"
+    );
+
+    // Next ordinary pass retries the failed delete (with a fresh census) and
+    // clears it, leaving only the 3 held IDs.
+    let mut macs3 = RemoteMacTable::builder();
+    macs3
+        .insert(
+            vni(100),
+            mac(2),
+            entry_multi_homed("10.0.0.4", &["10.0.0.5"], 8),
+        )
+        .unwrap();
+    macs3
+        .insert(vni(100), mac(3), entry("10.0.0.9", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(3, inst.clone(), macs3.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(!h.handle.nexthop_ops().contains_key(&failing_member));
+    assert_eq!(report.fdb_nexthops.pending_delete_count, 3);
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+    assert_eq!(report.fdb_nexthops.pending_delete_failed_count, 0);
+
+    // Subsequent ordinary pass sees only held IDs and skips the census.
+    let calls_after_retry = h.handle.fdb_nexthop_references_calls();
+    let mut macs4 = RemoteMacTable::builder();
+    macs4
+        .insert(
+            vni(100),
+            mac(2),
+            entry_multi_homed("10.0.0.4", &["10.0.0.5"], 8),
+        )
+        .unwrap();
+    h.intent_tx
+        .send(intent(4, inst.clone(), macs4.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 4).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(
+        h.handle.fdb_nexthop_references_calls(),
+        calls_after_retry,
+        "once the failed delete clears, ordinary passes must stop dumping for held IDs"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_census_failure_defers_cleanup_and_counts_deferred_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+
+    // Fail the reference census (simulating a netlink timeout or dump interrupt).
+    h.handle
+        .inject_fdb_nexthop_references_failure(rustbgpd_evpn_linux::DataplaneError::Io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "census timed out"),
+        ));
+    h.intent_tx
+        .send(intent(2, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.fdb_nhg_drift_counters.census_deferred, 1);
+    assert!(
+        h.handle.nexthop_ops().contains_key(&group_id),
+        "failed census must never delete any nexthop"
+    );
+    assert_eq!(report.fdb_nexthops.pending_delete_count, 3);
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 0);
+    assert_eq!(report.fdb_nexthops.pending_delete_failed_count, 0);
+
+    // Next pass with a healthy census cleans up all three retired IDs.
+    let mut macs3 = RemoteMacTable::builder();
+    macs3
+        .insert(vni(100), mac(2), entry("10.0.0.9", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(3, inst.clone(), macs3.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.fdb_nhg_drift_counters.census_deferred, 0);
+    assert!(h.handle.nexthop_ops().is_empty());
+    assert_eq!(report.fdb_nexthops.pending_delete_count, 0);
+
+    h.shutdown().await;
+}
+
+/// When only `HeldByReference` IDs are queued and their periodic reference
+/// check fails, subsequent ordinary passes inside the same 60 s interval must
+/// not repeat the failing check on every pass. Newly retired or delete-failed
+/// IDs still retry immediately on the next pass after a failed check.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_failing_census_with_only_held_ids_does_not_repeat_every_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+
+    h.handle.pre_load_fdb(
+        vni(100),
+        rustbgpd_evpn_linux::KernelFdbEntry {
+            mac: mac(99),
+            dst: None,
+            nh_id: Some(group_id),
+            vlan: None,
+            protocol: None,
+            flags: rustbgpd_evpn_linux::KernelFdbFlags::default(),
+        },
+    );
+    h.intent_tx
+        .send(intent(2, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+
+    let base_calls = h.handle.fdb_nexthop_references_calls();
+    for _ in 0..100 {
+        h.handle
+            .inject_fdb_nexthop_references_failure(rustbgpd_evpn_linux::DataplaneError::Io(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "census timed out"),
+            ));
+    }
+
+    // Advance past one 60 s interval so the periodic re-check runs and fails.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let _ = h.next_report().await;
+    let calls_after_due = h.handle.fdb_nexthop_references_calls() - base_calls;
+    assert!(calls_after_due >= 1);
+
+    // Subsequent ordinary reconcile passes inside the next interval must not
+    // repeat the failing check while only held IDs are queued.
+    for generation in 3..11 {
+        h.intent_tx
+            .send(intent(generation, inst.clone(), RemoteMacTable::new()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, generation).await;
+        assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+    }
+    let calls_after_ordinary = h.handle.fdb_nexthop_references_calls() - base_calls;
+    assert_eq!(
+        calls_after_ordinary, calls_after_due,
+        "failing reference check with only held IDs must not repeat on ordinary passes"
+    );
+
+    // Retiring a fresh ID while held IDs are already throttled must still
+    // attempt a reference check immediately on the next pass (not wait 60 s).
+    let mut macs_new = RemoteMacTable::builder();
+    macs_new
+        .insert(
+            vni(100),
+            mac(2),
+            entry_multi_homed("10.0.0.4", &["10.0.0.5"], 8),
+        )
+        .unwrap();
+    h.intent_tx
+        .send(intent(11, inst.clone(), macs_new.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 11).await;
+    let calls_before_fresh_retire = h.handle.fdb_nexthop_references_calls();
+    h.intent_tx
+        .send(intent(12, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 12).await;
+    assert_eq!(
+        h.handle.fdb_nexthop_references_calls(),
+        calls_before_fresh_retire + 1,
+        "freshly retired IDs must still check immediately even while held IDs are throttled"
+    );
+    assert_eq!(report.fdb_nhg_drift_counters.census_deferred, 1);
+    // And on the next pass, those still-Fresh IDs retry immediately again.
+    h.intent_tx
+        .send(intent(13, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 13).await;
+    assert_eq!(
+        h.handle.fdb_nexthop_references_calls(),
+        calls_before_fresh_retire + 2,
+        "Fresh IDs whose check failed must keep retrying immediately"
+    );
+
+    h.shutdown().await;
+}
+
+/// Steady-state kernel drift checks that each take wall time (< `periodic_dump`)
+/// must still run once per 60 s interval rather than skipping every second tick
+/// and waiting two minutes to repair a deleted nexthop group.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_drift_check_runs_every_interval_when_checks_take_time() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle
+        .delay_owned_nexthops_dump(Some(Duration::from_millis(200)));
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        1,
+        "startup adoption runs one dump_owned_nexthops"
+    );
+
+    // Let the first 60 s drift check run (taking 200 ms), then delete the
+    // owned nexthop group out of band at t = 70 s; the second 60 s tick
+    // (t = 120 s) must not be skipped and must repair it within one interval.
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+    for _ in 0..70u64 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "first 60 s drift check must have run by t=70s"
+    );
+    let _ = h.handle.force_remove_nexthop_op(group_id);
+
+    let mut repaired_at_secs = None;
+    for sec in 71..=182u64 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+        if repaired_at_secs.is_none() && h.handle.nexthop_ops().contains_key(&group_id) {
+            repaired_at_secs = Some(sec);
+        }
+    }
+
+    assert!(
+        repaired_at_secs.is_some_and(|s| s <= 121),
+        "deleted nexthop group must be repaired on the 120 s tick, repaired at {repaired_at_secs:?}s"
+    );
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        4,
+        "1 startup adoption + 3 drift checks across 3 intervals (no skipped ticks)"
+    );
+
+    h.shutdown().await;
+}
+
+/// A drift check slower than `periodic_dump` must not leave `last_drift_check`
+/// overdue in the past and immediately kick off another drift check on the next
+/// trigger or spin.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_slow_drift_check_does_not_immediately_repeat() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, inst.clone(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), 1);
+
+    // Make the drift check take 75 s (> 60 s periodic_dump).
+    h.handle
+        .delay_owned_nexthops_dump(Some(Duration::from_secs(75)));
+
+    // Advance across t = 60s (check starts) through t = 136s (check finishes at 135s).
+    for _ in 0..136 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "exactly one slow drift check must have run by t=136s"
+    );
+
+    // Unrelated intent changes right after the slow check finishes must NOT
+    // trigger an immediate back-to-back drift check.
+    for gen_idx in 2..=4u64 {
+        h.intent_tx
+            .send(intent(gen_idx, inst.clone(), table.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, gen_idx).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "slow check must not leave last_drift_check overdue and fire again on immediate intent triggers"
+    );
+
+    // Once a full interval elapses after completion (t >= 135 + 60 = 195s),
+    // the next periodic tick (t = 240s) runs the next drift check cleanly.
+    h.handle
+        .delay_owned_nexthops_dump(Some(Duration::from_millis(100)));
+    for _ in 0..95 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        3,
+        "drift check must resume on the next interval after the cooldown"
+    );
+
+    h.shutdown().await;
+}
+
+/// If a pass is already running when the 60 s periodic tick arrives so that the
+/// tick's drift pass starts late (e.g. at 61-62 s), the following 120 s tick
+/// must still run its drift check rather than skipping because elapsed is a
+/// couple of seconds under 60 s.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_drift_check_runs_on_next_tick_after_late_start() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, inst.clone(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), 1);
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+
+    // Advance to t = 59 s, then start an intent pass that spans 2 s (59..61 s)
+    // across the t = 60 s periodic tick.
+    tokio::time::advance(Duration::from_secs(59)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let _ = h.try_drain_reports().await;
+
+    // Hold an intent pass across the t = 60 s tick that exits without running
+    // drift (e.g. failed dump or post-drift work), so the 60 s periodic tick's
+    // own pass starts late at t = 61.1 s and anchors last_drift_check there.
+    h.handle.inject_snapshot_dump_failure();
+    let (entered, release) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, inst.clone(), table.clone()))
+        .unwrap();
+    // Advance past coalesce window so the intent pass enters dump_snapshot at ~59.1 s.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(1), entered)
+        .await
+        .expect("intent pass should enter dump_snapshot")
+        .expect("gate sender open");
+
+    // Hold the pass for 2 s so the 60 s periodic tick fires while this pass is busy.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    release.send(()).expect("release snapshot gate");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let _ = h.try_drain_reports().await;
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        2,
+        "late-starting 60 s tick (started at ~61.1 s) must have run its drift check"
+    );
+
+    // Delete the owned nexthop group; advance past t = 120 s (to t = 120.5 s,
+    // ~59.4 s after the late 61.1 s pass start): the 120 s tick must still run
+    // the drift check and repair it.
+    let _ = h.handle.force_remove_nexthop_op(group_id);
+    for _ in 0..59 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        3,
+        "120 s tick must not be skipped after a late-starting 60 s tick"
+    );
+    assert!(
+        h.handle.nexthop_ops().contains_key(&group_id),
+        "deleted nexthop group must be repaired on the 120 s tick"
+    );
+
+    h.shutdown().await;
+}
+
+/// A pass that starts well before the interval and is held until after it
+/// must be judged, and anchored, at its start: the held pass (started at
+/// ~10 s, reaching the drift stage at ~61 s) is not due, so the next
+/// non-periodic pass at ~70 s must not run a second check within the interval.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_drift_check_held_pass_does_not_repeat_within_interval() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, inst.clone(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), 1);
+
+    // Start an intent pass at ~10 s and hold it before the drift stage.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let _ = h.try_drain_reports().await;
+    let (entered, release) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, inst.clone(), table.clone()))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(1), entered)
+        .await
+        .expect("intent pass should enter dump_snapshot")
+        .expect("gate sender open");
+
+    // Release it at ~61 s, after the 60 s tick came due behind it.
+    tokio::time::advance(Duration::from_secs(51)).await;
+    release.send(()).expect("release snapshot gate");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let _ = h.try_drain_reports().await;
+
+    // More intent updates around ~70 s.
+    for gen_idx in 3..=5u64 {
+        tokio::time::advance(Duration::from_secs(3)).await;
+        h.intent_tx
+            .send(intent(gen_idx, inst.clone(), table.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, gen_idx).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    assert!(
+        h.handle.owned_nexthops_dump_calls() <= 2,
+        "at most one drift check between t=10s and t=~70s, got {} dumps",
+        h.handle.owned_nexthops_dump_calls()
+    );
+
+    h.shutdown().await;
+}
+
+/// With intent updates arriving every second across three 60 s intervals,
+/// drift checks must never run more than once per interval (plus the startup
+/// adoption dump).
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_drift_check_intent_every_second_stays_one_per_interval() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, inst.clone(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.owned_nexthops_dump_calls(), 1);
+
+    for sec in 1..=180u64 {
+        tokio::time::advance(Duration::from_millis(940)).await;
+        h.intent_tx
+            .send(intent(sec + 1, inst.clone(), table.clone()))
+            .unwrap();
+        // Advance past the 50 ms coalesce window so each 1.000 s step runs a pass.
+        tokio::time::advance(Duration::from_millis(60)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+
+    // Exact 180.0 s = 3 intervals: 1 startup adoption + 3 drift checks.
+    assert_eq!(
+        h.handle.owned_nexthops_dump_calls(),
+        4,
+        "1 startup adoption + at most 3 drift checks across 3 intervals under 1/s intent churn"
+    );
+
+    h.shutdown().await;
+}
+
+/// A held pending delete whose foreign reference disappears must be re-checked
+/// and collected within one 60 s interval (never waiting for a second tick
+/// because of timer drift or phase offset).
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_held_pending_delete_collected_within_one_interval() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+
+    // Advance past a periodic tick and slightly offset into the next interval.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let _ = h.next_report().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+
+    h.handle.pre_load_fdb(
+        vni(100),
+        rustbgpd_evpn_linux::KernelFdbEntry {
+            mac: mac(99),
+            dst: None,
+            nh_id: Some(group_id),
+            vlan: None,
+            protocol: None,
+            flags: rustbgpd_evpn_linux::KernelFdbFlags::default(),
+        },
+    );
+    h.intent_tx
+        .send(intent(2, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+
+    h.handle.force_remove_fdb(vni(100), None, mac(99));
+    let mut waited_secs = 0u64;
+    while !h.handle.nexthop_ops().is_empty() && waited_secs < 180 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+        waited_secs += 1;
+    }
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "held group and members were never collected"
+    );
+    assert!(
+        waited_secs <= 60,
+        "held pending delete waited {waited_secs}s (> one 60s interval)"
+    );
+
+    h.shutdown().await;
+}
+
+/// Production shape: our own FDB row for `mac(1)` is overwritten by a foreign
+/// writer keeping our `nh_id`, so `relinquish_foreign_l2` gives up ownership,
+/// retires the group + members as `HeldByReference`, skips repeated reference
+/// checks across ordinary passes, and collects all three IDs once the foreign
+/// row disappears.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_relinquished_foreign_mac_group_held_without_repeat_census_then_collected() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+
+    // Overwrite mac(1)'s own row with a foreign row (no extern_learn) that
+    // still points at `group_id`.
+    h.handle.pre_load_fdb(
+        vni(100),
+        rustbgpd_evpn_linux::KernelFdbEntry {
+            mac: mac(1),
+            dst: None,
+            nh_id: Some(group_id),
+            vlan: None,
+            protocol: None,
+            flags: rustbgpd_evpn_linux::KernelFdbFlags::default(),
+        },
+    );
+    let mut macs2 = RemoteMacTable::builder();
+    macs2
+        .insert(
+            vni(100),
+            mac(1),
+            entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+        )
+        .unwrap();
+    h.intent_tx
+        .send(intent(2, inst.clone(), macs2.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.foreign_state_counters.owned_relinquished, 1);
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+
+    // Ordinary reconcile passes must not repeat the reference check.
+    let calls_after_relinquish = h.handle.fdb_nexthop_references_calls();
+    for generation in 3..=10 {
+        h.intent_tx
+            .send(intent(generation, inst.clone(), RemoteMacTable::new()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, generation).await;
+        assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+    }
+    assert_eq!(
+        h.handle.fdb_nexthop_references_calls(),
+        calls_after_relinquish,
+        "held IDs from relinquish_foreign_l2 must not repeat checks on ordinary passes"
+    );
+
+    // Once the foreign row disappears, the next 60 s interval collects all 3 IDs.
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let report = h.next_report().await;
+    assert!(h.handle.nexthop_ops().is_empty());
+    assert_eq!(report.fdb_nexthops.pending_delete_count, 0);
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 0);
+
+    h.shutdown().await;
+}
+
+/// When the L2 drain's reference check fails during a pass that also runs L3
+/// reconciliation, the second drain at the end of the same pass must be
+/// skipped so one pass does not repeat a failing dump twice.
+#[tokio::test(start_paused = true)]
+async fn l3_second_drain_skipped_after_census_failure() {
+    let mut h = spawn_l3_harness();
+    send_l3_all_active(&mut h, 1, &["10.0.0.2", "10.0.0.3", "10.0.0.4"]).await;
+    let stale = member_nh_id(&h.handle, "10.0.0.4").unwrap();
+    h.handle.inject_del_nexthop_failure_io(stale);
+    let report = send_l3_all_active(&mut h, 2, &["10.0.0.2", "10.0.0.3"]).await;
+    assert_eq!(report.fdb_nexthops.l3_pending_delete_failed_count, 1);
+
+    h.handle
+        .inject_fdb_nexthop_references_failure(rustbgpd_evpn_linux::DataplaneError::Io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "census timed out"),
+        ));
+    let base_calls = h.handle.fdb_nexthop_references_calls();
+    let report = send_l3_all_active(&mut h, 3, &["10.0.0.2", "10.0.0.3"]).await;
+    assert_eq!(
+        h.handle.fdb_nexthop_references_calls() - base_calls,
+        1,
+        "second drain in the same pass must be skipped after the first check fails"
+    );
+    assert_eq!(report.fdb_nhg_drift_counters.census_deferred, 1);
+
+    // Next pass with a healthy check collects the pending L3 delete.
+    let report = send_l3_all_active(&mut h, 4, &["10.0.0.2", "10.0.0.3"]).await;
+    assert_eq!(report.fdb_nexthops.l3_pending_delete_count, 0);
+
+    h.shutdown().await;
+}
+
+/// Shutdown drain must force a fresh reference check of held pending deletes
+/// even when the 60 s interval has not elapsed yet, so IDs whose foreign
+/// reference disappeared before shutdown are reclaimed cleanly.
+#[tokio::test(start_paused = true)]
+async fn fdb_nhg_shutdown_rechecks_and_deletes_unreferenced_held_pending_delete() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7),
+    )
+    .unwrap();
+    h.intent_tx
+        .send(intent(1, inst.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let group_id = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+
+    h.handle.pre_load_fdb(
+        vni(100),
+        rustbgpd_evpn_linux::KernelFdbEntry {
+            mac: mac(99),
+            dst: None,
+            nh_id: Some(group_id),
+            vlan: None,
+            protocol: None,
+            flags: rustbgpd_evpn_linux::KernelFdbFlags::default(),
+        },
+    );
+    h.intent_tx
+        .send(intent(2, inst.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.fdb_nexthops.pending_delete_held_count, 3);
+
+    // Remove the foreign FDB row without advancing virtual time (well inside
+    // the 60 s periodic interval), then shut down immediately.
+    h.handle.force_remove_fdb(vni(100), None, mac(99));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(
+        handle.nexthop_ops().is_empty(),
+        "shutdown drain must force a fresh check and delete now-unreferenced held IDs; remaining={:?}",
+        handle.nexthop_ops()
+    );
 }
 
 fn sum_l3_adoption_counters(
@@ -9770,3 +10725,6 @@ mod l3_nhg_withdrawal;
 
 #[path = "reconcile_actor/census_work_count.rs"]
 mod census_work_count;
+
+#[path = "reconcile_actor/held_delete_wakeup.rs"]
+mod held_delete_wakeup;

@@ -484,7 +484,7 @@ async fn policy_changes_are_refused_when_the_channel_is_also_full() {
     assert!(
         matches!(
             export_reply.try_recv(),
-            Ok(Err(PeerCommandError::CommandFailed(_)))
+            Ok(Err(PeerCommandError::PendingRibAdmission))
         ),
         "refused while overloaded"
     );
