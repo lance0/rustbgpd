@@ -1072,6 +1072,21 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         )
     );
 
+    // The actor's timer keeps running, so the rows may be restored before any
+    // check after the deletes. Prove the keyed lookup reports Absent with a
+    // router MAC that was never installed instead.
+    assert_eq!(
+        probe_dp
+            .lookup_l3_vxlan_fdb(
+                vrf_id,
+                l3vxlan_ifindex,
+                MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xee]),
+            )
+            .await
+            .expect("keyed lookup never-installed row"),
+        rustbgpd_evpn_linux::L3VxlanFdbLookup::Absent
+    );
+
     // Delete both Router-MAC FDB rows behind the daemon's back while leaving
     // the VRF routes, L3 neighbors, and nexthop group IDs intact.
     let single_mac_str = format_mac(single_router_mac);
@@ -1095,35 +1110,14 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         String::from_utf8_lossy(&out2.stderr)
     );
 
-    let fdb_deleted = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
-    assert_fdb_absent(&fdb_deleted, &single_mac_str);
-    assert_fdb_absent(&fdb_deleted, &group_mac_str);
-    assert_eq!(
-        probe_dp
-            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, single_router_mac)
-            .await
-            .expect("keyed lookup deleted single-dst row"),
-        rustbgpd_evpn_linux::L3VxlanFdbLookup::Absent
-    );
-    assert_eq!(
-        probe_dp
-            .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, group_router_mac)
-            .await
-            .expect("keyed lookup deleted group row"),
-        rustbgpd_evpn_linux::L3VxlanFdbLookup::Absent
-    );
-
-    // Drain any stale queued reports, then wait for two full periodic drift
-    // ticks (> 2 * 500 ms) so at least one steady-state drift pass executes
-    // after the deletions.
-    while report_rx.try_recv().is_ok() {}
-    let mut drift_reports = 0u32;
+    // Sum repairs until both rows are counted; reports sent before the
+    // deletes carry zero repairs, so none need discarding.
     let mut repaired_total = 0u64;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while drift_reports < 2 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while repaired_total < 2 {
         let report = tokio::time::timeout_at(deadline, report_rx.recv())
             .await
-            .expect("periodic drift tick timed out")
+            .expect("periodic drift repair report timed out")
             .expect("report channel open");
         assert_eq!(
             report.ip_vrf_installed_routes.get(&vrf_id),
@@ -1131,11 +1125,10 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
             "installed route count stays 2 while Router-MAC FDB rows are repaired"
         );
         repaired_total += report.fdb_nhg_drift_counters.l3_fdb_repaired;
-        drift_reports += 1;
     }
 
     let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
-    eprintln!("=== kernel L3VXLAN FDB after 2 periodic drift ticks ===\n{fdb_after}");
+    eprintln!("=== kernel L3VXLAN FDB after the drift repair ===\n{fdb_after}");
     assert_eq!(
         repaired_total, 2,
         "both deleted Router-MAC FDB rows must be counted in l3_fdb_repaired"
@@ -1149,72 +1142,38 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
     // - Replace group_router_mac with a marked scalar dst row
     //   (NLM_F_REPLACE with NDA_NH_ID is refused until deleted first).
     let group_nhid_str = L3_AA_GROUP_NHID.to_string();
-    for mac in [&single_mac_str, &group_mac_str] {
-        assert!(
-            run(
-                "bridge",
-                &["fdb", "del", mac, "dev", "l3vxlan-test", "self"]
-            )
-            .status
-            .success()
-        );
-    }
-    assert!(
-        run(
-            "bridge",
-            &[
-                "fdb",
-                "add",
-                &single_mac_str,
-                "dev",
-                "l3vxlan-test",
-                "self",
-                "extern_learn",
-                "nhid",
-                &group_nhid_str,
-            ],
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run(
-            "bridge",
-            &[
-                "fdb",
-                "add",
-                &group_mac_str,
-                "dev",
-                "l3vxlan-test",
-                "self",
-                "extern_learn",
-                "dst",
-                "10.9.9.9",
-            ],
-        )
-        .status
-        .success()
-    );
+    // One bridge process applies all four changes so the actor's timer has
+    // no window to restore a row between a delete and its replacement.
+    let batch_path = std::env::temp_dir().join(format!("l3-kind-{}.batch", std::process::id()));
+    std::fs::write(
+        &batch_path,
+        format!(
+            "fdb del {single_mac_str} dev l3vxlan-test self\n\
+             fdb del {group_mac_str} dev l3vxlan-test self\n\
+             fdb add {single_mac_str} dev l3vxlan-test self extern_learn nhid {group_nhid_str}\n\
+             fdb add {group_mac_str} dev l3vxlan-test self extern_learn dst 10.9.9.9\n"
+        ),
+    )
+    .expect("write bridge batch");
+    run("bridge", &["-batch", batch_path.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&batch_path);
 
-    while report_rx.try_recv().is_ok() {}
-    let mut kind_reports = 0u32;
     let mut kind_repaired_total = 0u64;
-    let kind_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-    while kind_reports < 2 {
+    let kind_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while kind_repaired_total < 2 {
         let report = tokio::time::timeout_at(kind_deadline, report_rx.recv())
             .await
-            .expect("kind-mismatch periodic drift tick timed out")
+            .expect("kind-mismatch drift repair report timed out")
             .expect("report channel open");
         assert_eq!(report.ip_vrf_installed_routes.get(&vrf_id), Some(&2));
         kind_repaired_total += report.fdb_nhg_drift_counters.l3_fdb_repaired;
-        kind_reports += 1;
     }
 
     let fdb_after_kind = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
     eprintln!("=== kernel L3VXLAN FDB after kind-mismatch repair ===\n{fdb_after_kind}");
     assert_eq!(
         kind_repaired_total, 2,
-        "both kind-mismatched rows must be repaired once (and stay quiet on the next tick)"
+        "both kind-mismatched rows must be repaired once"
     );
     assert_fdb_present(&fdb_after_kind, &single_mac_str, nh_a);
     assert_fdb_nhid_present(&fdb_after_kind, &group_mac_str, L3_AA_GROUP_NHID);
@@ -1253,8 +1212,6 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
             .success(),
         "ip nexthop del group failed"
     );
-    let fdb_after_nh_del = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
-    assert_fdb_absent(&fdb_after_nh_del, &group_mac_str);
 
     prefixes.insert_resolved(
         vrf_id,

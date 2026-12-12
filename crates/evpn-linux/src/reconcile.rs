@@ -3192,6 +3192,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     &mut l3_fdb_lookup_cache,
                     &mut blocked_l3_now,
                     &mut l3_pass_had_failures,
+                    &planned_l3_keys,
                 )
                 .await;
             }
@@ -4623,7 +4624,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///   repairs) and `debug!` on repeats until one healthy read clears it.
     #[expect(
         clippy::too_many_lines,
-        reason = "single-destination and group Router-MAC FDB drift share one ordered census pass"
+        clippy::too_many_arguments,
+        reason = "single-destination and group Router-MAC FDB drift share one ordered census pass over the pass's cursors and plan keys"
     )]
     async fn reconcile_l3_fdb_drift(
         &mut self,
@@ -4633,6 +4635,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         lookup_cache: &mut L3FdbLookupCache,
         blocked_l3_now: &mut BTreeSet<L3OpKey>,
         l3_pass_had_failures: &mut bool,
+        planned_l3_keys: &BTreeSet<L3OpKey>,
     ) {
         #[derive(Clone, Copy)]
         struct L3FdbDriftCandidate {
@@ -4703,6 +4706,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 l3vxlan_ifindex: candidate.ifindex,
                 router_mac: candidate.router_mac,
             };
+            // A planned write that failed transiently owns this key's
+            // retry; the unchanged old row must not cancel it.
+            if planned_l3_keys.contains(&op_key)
+                && self.state.l3_retry.next_due_for(op_key).is_some()
+            {
+                *l3_pass_had_failures = true;
+                continue;
+            }
             let observed = live.l3vxlan_fdb.get(&key).map(|row| row.target);
             if observed == Some(candidate.expected) && !live.foreign_fdb.contains(&key) {
                 self.state.warned_l3_fdb_drift.remove(&key);
@@ -14491,6 +14502,7 @@ mod accepted_probe_tests {
                             &mut lookup_cache,
                             &mut blocked,
                             &mut had_failures,
+                            &BTreeSet::new(),
                         )
                         .in_current_span(),
                 );
@@ -14576,6 +14588,7 @@ mod accepted_probe_tests {
                 &mut lookup_cache,
                 &mut blocked,
                 &mut had_failures,
+                &BTreeSet::new(),
             )
             .await;
         assert_eq!(
@@ -14598,6 +14611,7 @@ mod accepted_probe_tests {
                 &mut lookup_cache,
                 &mut blocked,
                 &mut had_failures,
+                &BTreeSet::new(),
             )
             .await;
         assert_eq!(
