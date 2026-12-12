@@ -2321,7 +2321,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh or an ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, no member is both unlimited and past its initial replay or a paced reconcile, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: no member has an open session, members are ungrouped, in different groups, take different policies or send more than one family, no member is both unlimited and past its initial replay or a paced reconcile, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |

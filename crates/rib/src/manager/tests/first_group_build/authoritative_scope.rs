@@ -96,6 +96,8 @@ fn absent_restore_targets_still_count_for_duplicates_and_receipts() {
     let absent = receiver(2);
     let live = receiver(1);
     let _writer = join(&mut manager, live, 1, &[(Afi::Ipv4, Safi::Unicast)]);
+    finish(&mut manager);
+    assert!(manager.grouped_member_of(live).is_some());
     for peers in [vec![absent], vec![absent, live, absent]] {
         let duplicate = peers.len() > 1;
         let (reply, mut ack) = oneshot::channel();

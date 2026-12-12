@@ -990,12 +990,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   at most one policy with up to two terms. A term can test an inline prefix,
   local preference, MED or RPKI state, or match unconditionally. It can deny
   the route or permit it with up to two literal standard-community additions.
-  A member still in its initial replay or a paced reconcile, or one with an
-  outbound prefix limit, does not keep the others from this path if at least
-  one accepted member without an outbound prefix limit is still ready. The
-  paged commit and its fallback both hand
-  every such member back to the remaining-members path below, even one whose
-  replay ended during the build. If none of the members that were ready at
+  The RIB skips absent peers. Both the paged commit and its fallback hand
+  members whose session closed or was replaced back to the remaining-members
+  path below. The same applies to members with an outbound prefix limit and
+  those still in an initial replay or a paced reconcile at the start, even
+  if the replay ended during the build. If none of the members that were ready at
   the start is still ready at the commit, the build is abandoned
   (`reload_build/source_changed`)
   (`a_joiner_does_not_make_the_build_synchronous` and
