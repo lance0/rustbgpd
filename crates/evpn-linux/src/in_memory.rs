@@ -141,6 +141,10 @@ struct State {
     /// leaves the latch unset" path.
     l3_adoption_dump_failures: u32,
     l3_adoption_dump_calls: u64,
+    /// Number of `dump_owned_nexthops` calls issued.
+    owned_nexthops_dump_calls: u64,
+    /// Time each `dump_owned_nexthops` call waits before it answers.
+    owned_nexthops_dump_delay: Option<std::time::Duration>,
     /// Number of `fdb_nexthop_references` census calls issued.
     fdb_nexthop_references_calls: u64,
     /// Pending `fdb_nexthop_references` failures, consumed FIFO.
@@ -288,6 +292,8 @@ impl InMemoryDataplane {
                 l3_devices: BTreeSet::new(),
                 l3_adoption_dump_failures: 0,
                 l3_adoption_dump_calls: 0,
+                owned_nexthops_dump_calls: 0,
+                owned_nexthops_dump_delay: None,
                 fdb_nexthop_references_calls: 0,
                 fdb_nexthop_references_failures: VecDeque::new(),
                 fdb_nexthop_references_delay: None,
@@ -1774,6 +1780,14 @@ impl NexthopOps for InMemoryDataplane {
     }
 
     async fn dump_owned_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
+        let delay = {
+            let mut state = self.state.lock().expect("poisoned");
+            state.owned_nexthops_dump_calls += 1;
+            state.owned_nexthops_dump_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.state.lock().expect("poisoned");
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
@@ -2226,6 +2240,25 @@ impl InMemoryHandle {
             .expect("poisoned")
             .fdb_nexthop_references_failures
             .push_back(error);
+    }
+
+    /// Make every `dump_owned_nexthops` call wait `delay` before it
+    /// returns. Under `tokio::time::pause()`, lets tests simulate a drift
+    /// check that takes wall time (including slower than `periodic_dump`).
+    pub fn delay_owned_nexthops_dump(&self, delay: Option<std::time::Duration>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .owned_nexthops_dump_delay = delay;
+    }
+
+    /// Number of `dump_owned_nexthops` calls served since construction.
+    #[must_use]
+    pub fn owned_nexthops_dump_calls(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .owned_nexthops_dump_calls
     }
 
     /// Make every `fdb_nexthop_references` census wait `delay` before it
