@@ -3937,6 +3937,8 @@ impl PeerManager {
         }
     }
 
+    /// [`Self::soft_reset_in_reporting_delivery`] without the delivery detail.
+    #[cfg(test)]
     pub(super) async fn soft_reset_in(
         &self,
         peer: PeerKey,
@@ -4116,12 +4118,13 @@ impl PeerManager {
         }
     }
 
-    /// [`Self::soft_reset_in`], additionally reporting whether the peer's
-    /// `AdjRibIn` may already have started moving when the refresh failed.
+    /// Request a Route Refresh of `families`, or of every negotiated family if
+    /// empty. A failure reports whether the peer's `AdjRibIn` may already have
+    /// started moving.
     ///
     /// Families are requested sequentially, so a failure is not proof that
-    /// nothing was asked for; callers that must know the difference (policy
-    /// rollback, `SoftResetIn` status) use this instead of the plain error.
+    /// nothing was asked for. Policy rollback and the `SoftResetIn` status need
+    /// to know the difference.
     pub(super) async fn soft_reset_in_reporting_delivery(
         &self,
         peer: PeerKey,
