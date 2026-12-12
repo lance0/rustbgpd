@@ -142,12 +142,12 @@ issue #187) so reviewers can distinguish real stability from flake masking.
   `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`,
   `core_isolation`, `core_isolation_daemon`, `fast_external_failover`, `ac_gate`,
   `nexthop_raw`, `foreign_state_l2`, `foreign_state_l2_dst`, `foreign_state_nhid`,
-  `ra_discovery`, and `interface_only_neighbors`. Eight further
+  `ra_discovery`, and `interface_only_neighbors`. Nine further
   L3 selectors run only when the job's `vrf-available` probe loads the `vrf`
   kernel module, and skip otherwise: `l3_multipath`,
   `managed_ip_vrf_ready`, `l3_all_active_writer`, `foreign_state_l3`,
-  `l3_route_event`, `l3_single_path_cycle`, `l3_foreign_route_cycle`, and
-  `l3_router_mac_fdb_drift`.
+  `l3_route_event`, `l3_single_path_cycle`, `l3_foreign_route_cycle`,
+  `l3_router_mac_fdb_drift`, and `route_dump_skip_decision`.
   Between `blackhole_discard` and `bfd_runtime`, the job also runs a supplementary
   `bfd_runtime_ipv4` step with `AF_INET6` denied by a seccomp profile, proving
   the IPv4 BFD path does not depend on that family. It is deliberately outside
@@ -155,9 +155,9 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 
 The job always publishes a stable `netns-selector-receipt` JSON artifact and a
 concise job summary. A selector is recorded only after its harness invocation
-succeeds. The finalizer requires all 39 selectors when VRF is available; when
+succeeds. The finalizer requires all 40 selectors when VRF is available; when
 VRF is unavailable it requires the 31 unconditional selectors and records the
-eight L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
+nine L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
 unexpected required selectors fail the job.
 
 The automatic selector inventory now includes the four exact direct-netns
