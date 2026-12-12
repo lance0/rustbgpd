@@ -728,6 +728,22 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
     .expect("AddRemoteFdb vlan 20");
     assert_vlan_remote_fdb_present("vxlan200", shared_mac, 20, dst_vlan20);
 
+    // Every VLAN-scoped row returned by dump_snapshot must match lookup_remote_fdb.
+    let snapshot = dp.dump_snapshot().await.expect("VLAN dump_snapshot");
+    assert!(snapshot.fdb_len() >= 2);
+    for ((row_vni, row_mac), row) in snapshot.iter_fdb() {
+        let looked = dp
+            .lookup_remote_fdb(row_vni, row_mac, row.vlan)
+            .await
+            .expect("VLAN lookup_remote_fdb");
+        assert_eq!(
+            looked.as_ref(),
+            Some(row),
+            "VLAN lookup_remote_fdb must match dump_snapshot for ({row_vni:?}, {:?}, {row_mac})",
+            row.vlan
+        );
+    }
+
     dp.apply(&DataplaneOp::RemoveRemoteFdb {
         vni: EvpnInstanceId::new(100).unwrap(),
         mac: shared_mac,
@@ -738,6 +754,12 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
 
     assert_vlan_remote_fdb_absent("vxlan100", shared_mac, 10);
     assert_vlan_remote_fdb_present("vxlan200", shared_mac, 20, dst_vlan20);
+    assert_eq!(
+        dp.lookup_remote_fdb(EvpnInstanceId::new(100).unwrap(), shared_mac, Some(10))
+            .await
+            .expect("VLAN 10 absent lookup_remote_fdb"),
+        None
+    );
 
     dp.apply(&DataplaneOp::RemoveRemoteFdb {
         vni: EvpnInstanceId::new(200).unwrap(),

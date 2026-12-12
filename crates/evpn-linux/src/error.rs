@@ -106,6 +106,14 @@ impl DataplaneError {
             Self::LocalMacConflict { .. } => FailureClass::Conflict,
         }
     }
+
+    /// `true` when the kernel rejected the form of a read: kernels before
+    /// 4.20 cannot read one bridge FDB row, and kernels before 5.6 cannot
+    /// read the VLAN database. A retry gets the same answer.
+    pub(crate) fn is_unsupported_read(&self) -> bool {
+        matches!(self, Self::Io(error)
+            if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)))
+    }
 }
 
 /// Failure of a topology probe as a whole.
