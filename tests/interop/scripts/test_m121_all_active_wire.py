@@ -33,7 +33,7 @@ def proxy_route():
 def announcements():
     return [
         [2, RD+ESI+b'\0\0\0\0\x30'+bytes.fromhex('02aabbccdd10')+b'\0\0\0\x64', [RT, ENCAP]],
-        [1, RD+ESI+b'\xff\xff\xff\xff'+LABEL, [RT, ENCAP, ES_LABEL]],
+        [1, RD+ESI+b'\xff\xff\xff\xff\0\0\0', [RT, ENCAP, ES_LABEL]],
         [1, RD+ESI+b'\0\0\0\0\0\0\x64', [RT, ENCAP]],
         [4, RD+ESI+b'\x20'+IP, [RT, ENCAP, ES_IMPORT, DF]],
     ]
@@ -281,7 +281,16 @@ class WireTests(unittest.TestCase):
         routes[0][1] += b'\0\0\x64'
         self.check_bad(routes)
 
-    def test_ead_tags_vni_and_matching_all_active_label(self):
+    def test_ead_per_es_rejects_old_nonzero_nlri_label(self):
+        routes = announcements()
+        routes[1][1] = routes[1][1][:-3] + LABEL
+        self.check_bad(routes)
+
+    def test_ead_tags_vni_and_all_active_label(self):
+        for labels in ([], [ES_LABEL, ES_LABEL]):
+            routes = announcements()
+            routes[1][2] = [RT, ENCAP, *labels]
+            self.check_bad(routes)
         for index, offset in ((1, 21), (1, 24), (2, 21), (2, 24)):
             routes = announcements()
             body = bytearray(routes[index][1])

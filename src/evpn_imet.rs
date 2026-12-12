@@ -354,7 +354,7 @@ fn build_imet_route(instance: &EvpnInstance) -> EvpnRibRoute {
         originator_ip: instance.local_vtep_ip,
     };
 
-    let ext_communities = crate::evpn_originator::instance_extcomms(instance);
+    let ext_communities = crate::evpn_originator::instance_extcomms(&instance.route_targets);
 
     let pmsi =
         PmsiTunnel::for_evpn_ingress_replication(instance.id.as_u32(), instance.local_vtep_ip);

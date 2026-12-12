@@ -1029,7 +1029,7 @@ pub(crate) fn build_originated_route(
         label2: None,
     };
 
-    let mut ext_communities = instance_extcomms(instance);
+    let mut ext_communities = instance_extcomms(&instance.route_targets);
     if let Some(seq) = mobility_seq {
         ext_communities.push(ExtendedCommunity::mac_mobility(sticky, seq));
     } else if sticky {
@@ -1059,16 +1059,15 @@ pub(crate) fn build_originated_route(
     }
 }
 
-/// Extended Communities every route originated for `instance` carries:
-/// each configured Route Target, then the BGP Encapsulation extended
+/// Extended Communities for a set of export targets:
+/// each Route Target, then the BGP Encapsulation extended
 /// community for VXLAN (tunnel type 8). RFC 8365 §5.1.3 includes the
 /// latter with all EVPN routes an egress NVE advertises (MAC/IP, EAD
 /// per EVI and per ES, IMET and ES routes); the local VTEP is
 /// VXLAN-only. Shared by the Type 1/2/3/4 builders in this module,
 /// [`crate::evpn_imet`] and [`crate::evpn_segment`].
-pub(crate) fn instance_extcomms(instance: &EvpnInstance) -> Vec<ExtendedCommunity> {
-    instance
-        .route_targets
+pub(crate) fn instance_extcomms(targets: &[rustbgpd_evpn::RouteTarget]) -> Vec<ExtendedCommunity> {
+    targets
         .iter()
         .copied()
         .map(rustbgpd_evpn::RouteTarget::to_extended_community)

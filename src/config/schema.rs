@@ -3796,9 +3796,9 @@ pub(crate) fn default_fib_families() -> Vec<String> {
 ///
 /// - One Type 4 ES route announcing this PE as a candidate for the
 ///   ESI's per-`(ESI, VNI)` DF election.
-/// - One Type 1 EAD-per-ES route signalling ES liveness.
-/// - One Type 1 EAD-per-EVI route per `member_vni` carrying the
-///   role-aware ESI Label flag.
+/// - One or more Type 1 EAD-per-ES routes covering all member route
+///   targets, each carrying the ESI Label extended community.
+/// - One Type 1 EAD-per-EVI route per `member_vni` carrying its VNI.
 ///
 /// **Operator prerequisite**: every member VNI must already be
 /// declared in `[[evpn_instances]]`. Members referencing unknown
