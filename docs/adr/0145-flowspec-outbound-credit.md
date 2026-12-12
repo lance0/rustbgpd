@@ -39,6 +39,11 @@ When the peer runs out, the RIB owes the FlowSpec family and sends the
 current difference once credit returns. Whole-table operations still use
 their separate per-peer latch.
 
+The costliest shape per unit is a rule just within the one-unit limit, such
+as a destination prefix, a protocol and a port: about 208 bytes for one
+unit. With 150 peers that stop reading, that is a calculated 3.25 GiB of
+queued rules, the same as before this change.
+
 This limits ordinary queue growth, not process memory. A pass admitted
 below the limit may cross it. Earlier charges survive changes in peer count.
 The advertised table, shared attributes and spare batch capacity do not
