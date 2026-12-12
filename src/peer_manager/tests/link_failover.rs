@@ -188,7 +188,7 @@ async fn a_pending_check_is_dropped_after_a_hot_applied_opt_out() {
     assert!(!got_check(&mut candidate_rx));
 }
 
-fn snapshot_with(name: &str, ifindex: u32) -> Arc<rustbgpd_transport::LinkSnapshot> {
+pub(super) fn snapshot_with(name: &str, ifindex: u32) -> Arc<rustbgpd_transport::LinkSnapshot> {
     Arc::new(rustbgpd_transport::LinkSnapshot {
         valid: true,
         links: std::collections::BTreeMap::from([(
@@ -685,12 +685,12 @@ async fn startup_defers_missing_link_local_neighbor_while_numbered_peer_establis
     rib.await.unwrap();
 }
 
-/// Deferral applies only to startup `AddConfiguredPeers`: `AddPeer`, runtime
-/// `AddNeighbor`, SIGHUP generation add, and BFD startup derivation all still
+/// Deferral applies only to startup (`AddConfiguredPeers` and the BFD startup
+/// derivation): `AddPeer`, runtime `AddNeighbor` and a SIGHUP add all still
 /// reject a missing link-local interface.
 #[tokio::test]
-async fn add_peer_reload_and_bfd_still_refuse_missing_link_local_interface() {
-    const MISSING: &str = "rbgp-strict-missing0";
+async fn add_peer_and_reload_still_refuse_missing_link_local_interface() {
+    const MISSING: &str = "rbgp-missing0";
     let mut mgr = test_peer_manager();
     let mut cfg = make_config("fe80::1".parse().unwrap(), 65003);
     cfg.interface = Some(MISSING.to_string());
@@ -749,9 +749,17 @@ async fn add_peer_reload_and_bfd_still_refuse_missing_link_local_interface() {
             .is_err(),
         "strict resolve_neighbor (reload/API) must still reject missing interface"
     );
+    let startup = crate::bfd_runtime::BfdRuntimeConfig::from_config(&bfd_config)
+        .expect("BFD startup waits for the interface");
+    assert!(startup.sessions[0].waits_for_interface());
     assert!(
-        crate::bfd_runtime::BfdRuntimeConfig::from_config(&bfd_config).is_err(),
-        "BFD-enabled link-local neighbor with missing interface keeps startup refusal"
+        crate::bfd_runtime::BfdRuntimeConfig::from_reload(
+            &bfd_config,
+            &mgr.current_config,
+            &HashMap::new()
+        )
+        .is_err(),
+        "a reload that adds the session must still reject a missing interface"
     );
 }
 

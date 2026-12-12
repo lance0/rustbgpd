@@ -13606,7 +13606,7 @@ async fn apply_config_transaction_refuses_interface_only_bfd_edit() {
 /// absent rather than rejecting the rollback re-add with ENODEV.
 #[tokio::test]
 async fn config_transaction_static_rollback_restores_startup_deferred_link_local_peer() {
-    const MISSING: &str = "rbgp-tx-rollback-missing0";
+    const MISSING: &str = "rbgp-missing0";
     let current = Config::load_toml_with_diagnostics(
         &base_toml(&format!(
             "[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{MISSING}\"\n\
