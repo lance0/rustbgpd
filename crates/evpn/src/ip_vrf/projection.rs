@@ -1146,15 +1146,10 @@ fn resolve_overlay_index_gateway(
             vrf: vrf.name.clone(),
         });
     };
-    let matches = overlay_index_matches(linked_l2vnis, route.gateway, overlay_index);
-    if matches.is_empty() {
-        return Err(DropReason::UnresolvedOverlayIndexGateway {
-            prefix: route.prefix,
-            gateway: route.gateway,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-        });
-    }
+    let matches = linked_l2vnis
+        .iter()
+        .filter_map(|vni| overlay_index.get(&(*vni, route.gateway)))
+        .flatten();
     // Mobility tie-break, mirroring the Type 2 projection: a sticky route
     // (RFC 7432 §15.2) outranks any non-sticky route regardless of
     // sequence; otherwise the highest MAC mobility sequence reflects the
@@ -1163,49 +1158,39 @@ fn resolve_overlay_index_gateway(
     // possibly multi-homed across several VTEPs — is unambiguous; resolve
     // it to the lowest next_hop for determinism. Distinct MACs tied at
     // the top rank are a genuine conflict and stay fail-closed.
-    let top_rank = matches
-        .iter()
-        .map(|t| (t.sticky, t.mobility_sequence.unwrap_or(0)))
-        .max()
-        .expect("matches is non-empty");
-    let winners: Vec<OverlayIndexTarget> = matches
-        .into_iter()
-        .filter(|t| (t.sticky, t.mobility_sequence.unwrap_or(0)) == top_rank)
-        .collect();
-    let mut distinct_macs: Vec<MacAddress> = Vec::new();
-    for w in &winners {
-        if !distinct_macs.contains(&w.mac) {
-            distinct_macs.push(w.mac);
-        }
-    }
-    if distinct_macs.len() == 1 {
-        Ok(winners
-            .into_iter()
-            .min_by_key(|t| t.next_hop)
-            .expect("winners is non-empty"))
+    let rank = |t: &OverlayIndexTarget| (t.sticky, t.mobility_sequence.unwrap_or(0));
+    let Some(best) = matches
+        .clone()
+        .min_by_key(|t| (std::cmp::Reverse(rank(t)), t.next_hop))
+    else {
+        return Err(DropReason::UnresolvedOverlayIndexGateway {
+            prefix: route.prefix,
+            gateway: route.gateway,
+            next_hop: route.next_hop,
+            vrf: vrf.name.clone(),
+        });
+    };
+    let winners = matches.filter(|t| rank(t) == rank(best));
+    let candidates = distinct_count(winners.map(|w| w.mac));
+    if candidates == 1 {
+        Ok(*best)
     } else {
         Err(DropReason::AmbiguousOverlayIndexGateway {
             prefix: route.prefix,
             gateway: route.gateway,
             next_hop: route.next_hop,
             vrf: vrf.name.clone(),
-            candidates: distinct_macs.len(),
+            candidates,
         })
     }
 }
 
-fn overlay_index_matches(
-    linked_l2vnis: &BTreeSet<EvpnInstanceId>,
-    gateway: IpAddr,
-    overlay_index: &OverlayIndexMap,
-) -> Vec<OverlayIndexTarget> {
-    let mut matches = Vec::new();
-    for vni in linked_l2vnis {
-        if let Some(targets) = overlay_index.get(&(*vni, gateway)) {
-            matches.extend(targets.iter().copied());
-        }
-    }
-    matches
+fn distinct_count<T: Ord>(mut values: impl Iterator<Item = T>) -> usize {
+    let Some(first) = values.next() else { return 0 };
+    // A single owner, including multi-homing, needs no allocation.
+    let mut others = BTreeSet::new();
+    others.extend(values.filter(|v| *v != first));
+    1 + others.len()
 }
 
 fn resolve_esi_overlay_index_targets(
@@ -2065,6 +2050,15 @@ mod tests {
             table.drops()[0],
             DropReason::UnresolvedOverlayIndexGateway { ref vrf, .. } if vrf == "blue"
         ));
+    }
+
+    #[test]
+    fn thousand_gateway_macs_do_not_rescan_earlier_winners() {
+        use crate::comparison_count::Counted;
+        let work = std::cell::Cell::new(0);
+        let macs = (0..1000).chain([1, 2, 3]).map(|n| Counted(n, &work));
+        assert_eq!(distinct_count(macs), 1000);
+        assert!(work.get() < 50_000, "{} gateway comparisons", work.get());
     }
 
     #[test]

@@ -38,50 +38,58 @@ pub(super) async fn recv_evpn_event(
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadyEvpnEventDrain {
-    /// Ready events consumed from the broadcast receiver after the triggering
-    /// event. The triggering event itself is not included.
-    pub(super) drained_events: usize,
-    /// Whether the ready backlog includes a Type 2 invalidation.
-    pub(super) requires_repoll: bool,
-    /// Number of lagged events reported while draining.
-    pub(super) lagged_events: u64,
-    /// Whether the broadcast channel closed while draining.
-    pub(super) closed: bool,
-}
-
-pub(super) fn evpn_event_requires_repoll(event: &EvpnRouteEvent) -> bool {
-    matches!(event.key, EvpnRouteKey::MacIp { .. })
-}
-
-pub(super) fn drain_ready_evpn_events(
-    rx: &mut broadcast::Receiver<Arc<EvpnRouteEvent>>,
-) -> ReadyEvpnEventDrain {
-    let mut drain = ReadyEvpnEventDrain::default();
-    // Consume the backlog present at entry. Chasing an indefinitely replenished
-    // stream would prevent both the authoritative query and local observations.
-    let mut remaining = rx.len();
+/// Consume only the backlog present at entry. Chasing an indefinitely
+/// replenished stream would starve the refresh and local observations.
+/// Lag also invalidates the view: the lost events may include Type 2.
+pub(super) fn consume_evpn_events(
+    first: Option<Result<Arc<EvpnRouteEvent>, broadcast::error::RecvError>>,
+    rx: &mut Option<broadcast::Receiver<Arc<EvpnRouteEvent>>>,
+) -> bool {
+    use broadcast::error::{RecvError, TryRecvError};
+    let Some(receiver) = rx else { return false };
+    let mut dirty = false;
+    let mut lagged = 0;
+    let mut closed = false;
+    match first {
+        Some(Ok(event)) => dirty = evpn_event_requires_repoll(&event),
+        Some(Err(RecvError::Lagged(n))) => lagged = n,
+        Some(Err(RecvError::Closed)) => closed = true,
+        None => {}
+    }
+    let mut remaining = receiver.len();
     while remaining > 0 {
-        match rx.try_recv() {
+        match receiver.try_recv() {
             Ok(event) => {
-                drain.requires_repoll |= evpn_event_requires_repoll(&event);
-                drain.drained_events += 1;
+                dirty |= evpn_event_requires_repoll(&event);
                 remaining -= 1;
             }
-            Err(broadcast::error::TryRecvError::Empty) => break,
-            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                drain.lagged_events = drain.lagged_events.saturating_add(skipped);
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Lagged(skipped)) => {
+                lagged = lagged.saturating_add(skipped);
                 remaining =
                     remaining.saturating_sub(usize::try_from(skipped).unwrap_or(usize::MAX));
             }
-            Err(broadcast::error::TryRecvError::Closed) => {
-                drain.closed = true;
+            Err(TryRecvError::Closed) => {
+                closed = true;
                 break;
             }
         }
     }
-    drain
+    if closed {
+        warn!("EVPN originator: RIB event broadcast closed; reverting to poll-only");
+        *rx = None;
+    }
+    if lagged != 0 {
+        warn!(
+            skipped = lagged,
+            "EVPN originator: event broadcast lagged; refreshing snapshot"
+        );
+    }
+    dirty || lagged != 0 || closed
+}
+
+fn evpn_event_requires_repoll(event: &EvpnRouteEvent) -> bool {
+    matches!(event.key, EvpnRouteKey::MacIp { .. })
 }
 
 /// Apply originator actions caused by a remote route change.
@@ -301,23 +309,8 @@ pub(super) async fn repoll_rib(
 ///     Withdrawn event would clear the cached view even though
 ///     PE-B's path still wins.
 ///
-/// The conservative fix is to use the event purely as a wakeup
-/// signal: any Type 2 event triggers a full [`repoll_rib`], which
-/// re-runs the projection from scratch and converges on the right
-/// answer without the originator trying to reimplement projection
-/// state. This still meets the Gate 7c sub-second goal — the event
-/// fires synchronously off `recompute_and_distribute_evpn`, well
-/// inside the previous 5 s `poll_tick` window — at the cost of one
-/// `QueryEvpnRoutes` round-trip per Type 2 event.
-///
-/// A future optimization can cache `BTreeMap<EvpnRouteKey,
-/// RemoteMacView>` and recompute the projected `(VNI, MAC)` winner
-/// from that cache on each event without a RIB query, but that
-/// reimplements projection state and is deferred until measured to
-/// matter.
-///
-/// Non-Type-2 events return early — the originator does not react
-/// to Type 1/3/4/5 best-path changes today.
+/// Use the event only to invalidate the snapshot. The actor coalesces
+/// these invalidations before re-running the authoritative projection.
 #[cfg(test)]
 pub(super) async fn handle_evpn_event(
     event: &EvpnRouteEvent,
@@ -342,58 +335,6 @@ pub(super) async fn handle_evpn_event(
     .await
     {
         warn!(error = %e, "EVPN originator: event-triggered repoll failed");
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "RIB poll reconciliation needs the snapshot, generation, and actor outputs"
-)]
-pub(super) async fn handle_evpn_event_coalesced(
-    event: Arc<EvpnRouteEvent>,
-    rx: &mut Option<broadcast::Receiver<Arc<EvpnRouteEvent>>>,
-    instances: &EvpnInstanceTable,
-    state: &mut OriginatorState,
-    rib_tx: &mpsc::Sender<RibUpdate>,
-    metrics: &BgpMetrics,
-    originated_local_mac_counts: &OriginatedLocalMacCounts,
-    vni_to_esi: &std::collections::BTreeMap<EvpnInstanceId, EthernetSegmentIdentifier>,
-) {
-    let drain = rx.as_mut().map(drain_ready_evpn_events).unwrap_or_default();
-    if !evpn_event_requires_repoll(&event)
-        && !drain.requires_repoll
-        && drain.lagged_events == 0
-        && state.remote_snapshot_ready
-        && !drain.closed
-    {
-        return;
-    }
-    if drain.lagged_events > 0 {
-        warn!(
-            skipped = drain.lagged_events,
-            "EVPN originator: event broadcast lagged while coalescing; skipped events are absorbed by the authoritative full repoll"
-        );
-    }
-    if drain.closed {
-        warn!("EVPN originator: RIB event broadcast closed; reverting to poll-only");
-        *rx = None;
-    }
-    if let Err(e) = repoll_rib(
-        instances,
-        rib_tx,
-        state,
-        metrics,
-        originated_local_mac_counts,
-        vni_to_esi,
-    )
-    .await
-    {
-        warn!(
-            error = %e,
-            coalesced_events = drain.drained_events,
-            lagged_events = drain.lagged_events,
-            "EVPN originator: event-triggered repoll failed"
-        );
     }
 }
 
