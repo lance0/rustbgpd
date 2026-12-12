@@ -1983,7 +1983,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .state
             .owned
             .iter()
-            .filter(|&(&(vni, mac), ref owned)| unconfirmed.contains(&(vni, owned.vlan, mac)))
+            .filter(|&(&(vni, mac), owned)| unconfirmed.contains(&(vni, owned.vlan, mac)))
             .map(|(&key, _)| key)
             .collect();
 
@@ -5757,10 +5757,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "adopted FDB reap combines claim pruning, keyed confirmation, and guarded removal in one pass"
-    )]
     async fn reap_adopted_fdb(
         &mut self,
         snapshot: &KernelSnapshot,
@@ -6244,14 +6240,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// the snapshot settles the write.
     async fn confirm_pending_fdb_attempt(&mut self, snapshot: &mut KernelSnapshot) {
         let key = match &self.state.pending_fdb_attempt {
-            Some(PendingFdbAttempt::SelfLeg { vni, mac, vlan, .. }) => (*vni, *vlan, *mac),
-            Some(PendingFdbAttempt::Op(
-                DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
-                | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
-                | DataplaneOp::RemoveRemoteFdb { vni, mac, vlan }
-                | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. }
-                | DataplaneOp::RemoveFdbNhg { vni, mac, vlan, .. },
-            )) => (*vni, *vlan, *mac),
+            Some(
+                PendingFdbAttempt::SelfLeg { vni, mac, vlan, .. }
+                | PendingFdbAttempt::Op(
+                    DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
+                    | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
+                    | DataplaneOp::RemoveRemoteFdb { vni, mac, vlan }
+                    | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. }
+                    | DataplaneOp::RemoveFdbNhg { vni, mac, vlan, .. },
+                ),
+            ) => (*vni, *vlan, *mac),
             _ => return,
         };
         let (vni, vlan, mac) = key;

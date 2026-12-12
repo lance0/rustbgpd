@@ -467,14 +467,14 @@ impl Dataplane for InMemoryDataplane {
         async move { result }
     }
 
-    async fn reap_remote_fdb(
+    fn reap_remote_fdb(
         &mut self,
         vni: EvpnInstanceId,
         vlan: Option<u16>,
         mac: MacAddress,
         dst: Option<IpAddr>,
         current: impl FnOnce() -> bool + Send,
-    ) -> Result<crate::ReapOutcome, DataplaneError> {
+    ) -> impl Future<Output = Result<crate::ReapOutcome, DataplaneError>> + Send {
         // Real Linux `reap_remote_fdb` revalidates with a keyed `GuardRead`
         // lookup, not a full table dump, so full-dump skip injections do not
         // corrupt the revalidation read.
@@ -485,14 +485,15 @@ impl Dataplane for InMemoryDataplane {
             .kernel
             .find_fdb_in_vlan(vni, mac, vlan)
             .cloned();
-        if !live.is_some_and(|row| row.matches_adopted(dst)) {
-            return Ok(crate::ReapOutcome::Replaced);
-        }
-        if !current() {
-            return Ok(crate::ReapOutcome::Deferred);
-        }
-        self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })?;
-        Ok(crate::ReapOutcome::Removed)
+        let result = if !live.is_some_and(|row| row.matches_adopted(dst)) {
+            Ok(crate::ReapOutcome::Replaced)
+        } else if !current() {
+            Ok(crate::ReapOutcome::Deferred)
+        } else {
+            self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })
+                .map(|()| crate::ReapOutcome::Removed)
+        };
+        async move { result }
     }
 
     fn probe_ip_vrfs(
