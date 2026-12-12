@@ -3,7 +3,7 @@
 use super::*;
 use crate::update::{RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey};
 
-const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+pub(in crate::manager) const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const ROUTES: u32 = 2_049;
@@ -2307,4 +2307,168 @@ fn export_reevaluation_mid_selection_counts_as_the_eighth_discard() {
     let mut table = InitialTable::default();
     table.receive(&mut outbound);
     assert_eq!((table.rows, table.markers), (BTreeSet::from([key]), 1));
+}
+
+/// A staged release that a new waiter cancels ends without ending the
+/// walk, so a second update of the open kind must not leave its slot yet.
+#[test]
+fn a_canceled_stage_keeps_a_second_cache_update_behind_the_open_one() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let survivor = peer_v4(Ipv4Addr::new(203, 0, 113, 10));
+    let new_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 11));
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = held_families(rx, &[(survivor, FAMILY), (new_waiter, FAMILY)]);
+    let _surviving_session = gr_session(&mut manager, survivor, 11, FAMILY);
+    let _replacement = gr_session(&mut manager, survivor, 12, FAMILY);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    receive_held_rows(&mut manager, vec![]);
+    let all = |asn| VrpEntry {
+        prefix: Ipv4Addr::UNSPECIFIED.into(),
+        prefix_len: 0,
+        max_len: 32,
+        origin_asn: asn,
+    };
+    let table = |entries| Arc::new(VrpTable::new(entries));
+    let up = |table, delta| RibUpdate::RpkiCacheUpdate {
+        table,
+        delta,
+        admission: None,
+    };
+    let first = table(vec![all(65001)]);
+    let second = table(vec![
+        all(65001),
+        VrpEntry {
+            prefix_len: 32,
+            ..all(7)
+        },
+    ]);
+    manager.handle_update(up(first, None));
+    assert!(manager.validation_walk.is_some());
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: survivor,
+        session_id: 12,
+    });
+    assert!(manager.release_owns_selection() && manager.validation_walk.is_some());
+    let later = up(
+        Arc::clone(&second),
+        Some(vec![VrpEntry {
+            prefix_len: 32,
+            ..all(7)
+        }]),
+    );
+    tx.try_send(later).unwrap();
+    assert!(manager.try_recv_primary().is_none());
+    assert_eq!(manager.waiting_validation.len(), 1);
+    let _new = gr_session(&mut manager, new_waiter, 1, FAMILY);
+    assert!(!manager.release_owns_selection(), "the stage is canceled");
+    assert!(manager.validation_walk.is_some(), "the walk is still open");
+    while manager.advance_validation_walk() {}
+    assert!(manager.waiting_validation.is_empty());
+    assert!(Arc::ptr_eq(manager.vrp_table.as_ref().unwrap(), &second));
+    for rib in manager.ribs.values() {
+        for route in rib.iter() {
+            assert_eq!(
+                route.validation_state,
+                crate::manager::helpers::validate_route_rpki(route, &second, None),
+                "{}",
+                route.prefix
+            );
+        }
+    }
+}
+
+/// A collision stage waits behind a validation walk, then a new
+/// waiter joins. Its routes are still due, so the family stays held.
+fn stage_then_waiter(walk: bool) {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let survivor = peer_v4(Ipv4Addr::new(203, 0, 113, 10));
+    let new_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 11));
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = held_families(rx, &[(survivor, FAMILY), (new_waiter, FAMILY)]);
+    let _surviving_session = gr_session(&mut manager, survivor, 11, FAMILY);
+    let _replacement = gr_session(&mut manager, survivor, 12, FAMILY);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    receive_held_rows(&mut manager, vec![]);
+    if walk {
+        let table = Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: Ipv4Addr::UNSPECIFIED.into(),
+            prefix_len: 0,
+            max_len: 32,
+            origin_asn: 65001,
+        }]));
+        manager.handle_update(RibUpdate::RpkiCacheUpdate {
+            table,
+            delta: None,
+            admission: None,
+        });
+        assert!(manager.validation_walk.is_some());
+    }
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: survivor,
+        session_id: 12,
+    });
+    assert!(manager.release_owns_selection(), "staged");
+    let _new = gr_session(&mut manager, new_waiter, 1, FAMILY);
+    while manager.advance_validation_walk() {}
+    for _ in 0..ROUTES * 4 {
+        if !manager.unicast_release_runnable() {
+            break;
+        }
+        manager.advance_unicast_release();
+    }
+    assert_eq!(
+        (manager.selection_deferred(FAMILY), manager.loc_rib.len()),
+        (true, 0),
+        "selected before the new waiter sent its routes"
+    );
+}
+
+#[test]
+fn a_waiter_that_joins_a_staged_family_holds_it_again() {
+    stage_then_waiter(false);
+}
+#[test]
+fn a_waiter_that_joins_behind_a_validation_walk_holds_the_family_again() {
+    stage_then_waiter(true);
+}
+
+/// With no admission permit, a newer update of a kind can arrive after the
+/// release while the older one still waits for its turn.
+#[test]
+fn a_waiting_cache_update_keeps_its_place_before_a_newer_one() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = gated_source(rx);
+    start_release(&mut manager);
+    let table = || Arc::new(rustbgpd_rpki::AspaTable::new(vec![]));
+    let aspa = |table| RibUpdate::AspaTableUpdate {
+        table,
+        changed_customer_asns: None,
+        admission: None,
+    };
+    tx.try_send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: None,
+    })
+    .unwrap();
+    tx.try_send(aspa(table())).unwrap();
+    assert!(manager.try_recv_primary().is_none());
+    assert!(manager.try_recv_primary().is_none());
+    assert_eq!(manager.waiting_validation.len(), 2);
+    while manager.release_owns_selection() {
+        manager.advance_unicast_release();
+        while manager.process_next_route_chunk() {}
+    }
+    assert!(manager.advance_validation_walk(), "the VRP update starts");
+    let newest = table();
+    tx.try_send(aspa(Arc::clone(&newest))).unwrap();
+    assert!(
+        manager.try_recv_primary().is_none(),
+        "it passed the waiting update"
+    );
+    while manager.advance_validation_walk() {}
+    let next = manager.try_recv_primary().expect("the newest table");
+    manager.handle_update(next);
+    while manager.advance_validation_walk() {}
+    assert!(Arc::ptr_eq(manager.aspa_table.as_ref().unwrap(), &newest));
 }

@@ -310,6 +310,9 @@ struct DefinitionState {
     /// post-publish re-observation clears it; a rollback discards it with
     /// the replaced state.
     held: bool,
+    /// Applied against the partial tables of an open validation walk: its end
+    /// applies a different observation without a settle interval.
+    immediate: bool,
 }
 
 /// Tracker state owned by the RIB actor.
@@ -443,6 +446,7 @@ impl RibManager {
                 deadline: None,
                 applied: prior_applied.unwrap_or(AppliedConditionalState::Pending),
                 held,
+                immediate: false,
             };
             if let Some(previous) = &previous
                 && !previous.definition.retiring
@@ -454,14 +458,11 @@ impl RibManager {
                     true,
                 );
             }
-            if !held
-                && observed != ConditionObservation::Unknown
-                && !deferred
-                && self.validation_walk.is_none()
-            {
+            if !held && observed != ConditionObservation::Unknown && !deferred {
                 if startup {
                     self.arm_or_apply(&mut state, now, &mut transitions);
                 } else {
+                    state.immediate = self.validation_walk.is_some();
                     Self::apply_observation(&self.metrics, &mut state, &mut transitions);
                 }
             }
@@ -511,6 +512,7 @@ impl RibManager {
             deadline: None,
             applied: AppliedConditionalState::Pending,
             held: false,
+            immediate: false,
         }
     }
 
@@ -827,10 +829,9 @@ impl RibManager {
             state.observed_since = now;
         }
         state.deadline = None;
-        if observed != ConditionObservation::Unknown
-            && !self.condition_deferred(&state.definition)
-            && self.validation_walk.is_none()
+        if observed != ConditionObservation::Unknown && !self.condition_deferred(&state.definition)
         {
+            state.immediate = self.validation_walk.is_some();
             Self::apply_observation(&self.metrics, &mut state, out);
         }
         self.publish_conditional_metrics(&state);
@@ -968,6 +969,8 @@ impl RibManager {
         let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
             return;
         };
+        // A restored capture may outlive the walk that held its correction.
+        state.immediate &= self.validation_walk.is_some();
         let matches = self.scan_condition(&state.definition);
         let observed = matches.observation();
         state.matches = Arc::new(matches);
@@ -998,10 +1001,9 @@ impl RibManager {
         }
     }
 
-    // A condition combines *different* exact keys. Keep recording changes
-    // (including UPDATEs and departures), but never publish a partial OR.
-    // An unchanged observation keeps its original timer. A changed one
-    // cancelled it in settle_observation and starts afresh on completion.
+    // A condition combines different exact keys. Hold ordinary changes until
+    // the walk ends, preserving an unchanged observation's original timer.
+    // A new definition applied immediately must also be corrected immediately.
     pub(super) fn finish_validation_conditions(&mut self) {
         let mut definitions = std::mem::take(&mut self.conditional_advertisements.definitions);
         let now = Instant::now();
@@ -1016,6 +1018,7 @@ impl RibManager {
                 self.arm_or_apply(state, now, &mut transitions);
                 self.publish_conditional_metrics(state);
             }
+            state.immediate = false;
         }
         self.conditional_advertisements.definitions = definitions;
         self.mark_conditional_advertisement_peers_dirty(&transitions);
@@ -1025,7 +1028,9 @@ impl RibManager {
         if state.definition.retiring || self.validation_walk.is_some() {
             return;
         }
-        if state.definition.settle_time.is_zero() {
+        // The last page can change the observation during distribution,
+        // before finish_validation_conditions sees it.
+        if state.immediate || state.definition.settle_time.is_zero() {
             Self::apply_observation(&self.metrics, state, out);
         } else {
             state.deadline = Some(now + state.definition.settle_time);

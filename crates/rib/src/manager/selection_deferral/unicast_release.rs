@@ -503,6 +503,21 @@ impl RibManager {
         }
     }
 
+    /// Whether a queued Stage now has a waiter that still owes its routes.
+    pub(super) fn held_stage_is_blocked(&self, (afi, safi): (Afi, Safi)) -> bool {
+        safi == Safi::Unicast
+            && self
+                .unicast_release
+                .jobs
+                .iter()
+                .any(|job| job.afi == afi && job.terminal.is_none())
+            && self
+                .selection_deferral
+                .as_ref()
+                .and_then(|selection| selection.active.get(&(afi, safi)))
+                .is_some_and(|gate| super::SelectionDeferral::selection_blocking_waiters(gate) != 0)
+    }
+
     pub(super) fn cancel_rearmed_release(&mut self, family: (Afi, Safi)) {
         if family.1 == Safi::Unicast {
             self.deferred_selection_keys.cancel_unicast_release(family);
@@ -619,7 +634,13 @@ impl RibManager {
         if after.is_none()
             && let Some(selection) = &mut self.selection_deferral
         {
+            // A validation walk held the family past the start of this job, so
+            // its conditions could not start to settle there.
+            let held = selection.selection_deferred(family);
             selection.stage_for_release(family);
+            if held {
+                self.release_conditional_advertisement_family(family);
+            }
         }
         let peers = self.release_peer_batch(*after, PEERS_PER_STEP);
         for &peer in &peers {

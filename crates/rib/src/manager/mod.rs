@@ -5655,13 +5655,7 @@ impl RibManager {
         if self.validation_waits(&primary.update) {
             // Count admission against due timers now. Keep the envelope
             // (including its permit) off the FIFO until delivery finishes.
-            let kind = |u: &RibUpdate| std::mem::discriminant(intake::operation(u));
-            if self.release_owns_selection()
-                && !self
-                    .waiting_validation
-                    .iter()
-                    .any(|u| kind(u) == kind(&primary.update))
-            {
+            if self.release_owns_selection() && !self.validation_queued(&primary.update) {
                 self.charge_primary_admission();
                 self.waiting_validation.push_back(primary.update);
             } else {

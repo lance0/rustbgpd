@@ -226,14 +226,31 @@ impl Discovery {
 }
 
 impl RibManager {
-    pub(super) fn validation_waits(&self, update: &RibUpdate) -> bool {
+    /// Whether the open walk already publishes an update of this kind.
+    fn validation_open(&self, update: &RibUpdate) -> bool {
         let active = self.validation_walk.as_deref();
-        let duplicate = match intake::operation(update) {
+        match intake::operation(update) {
             RibUpdate::RpkiCacheUpdate { .. } => active.is_some_and(|j| j.vrp.is_some()),
             RibUpdate::AspaTableUpdate { .. } => active.is_some_and(|j| j.aspa.is_some()),
-            _ => return false,
-        };
-        duplicate || self.release_owns_selection()
+            _ => false,
+        }
+    }
+
+    /// The waiting update of the same kind, which is older than `update`.
+    pub(super) fn validation_queued(&self, update: &RibUpdate) -> bool {
+        let kind = |u: &RibUpdate| std::mem::discriminant(intake::operation(u));
+        self.waiting_validation
+            .iter()
+            .any(|older| kind(older) == kind(update))
+    }
+
+    pub(super) fn validation_waits(&self, update: &RibUpdate) -> bool {
+        matches!(
+            intake::operation(update),
+            RibUpdate::RpkiCacheUpdate { .. } | RibUpdate::AspaTableUpdate { .. }
+        ) && (self.release_owns_selection()
+            || self.validation_open(update)
+            || self.validation_queued(update))
     }
 
     // A delta keeps its own cursor. Only full VRP and ASPA share a sweep,
@@ -390,6 +407,10 @@ impl RibManager {
             return false;
         }
         if !self.release_owns_selection()
+            && self
+                .waiting_validation
+                .front()
+                .is_some_and(|cache| !self.validation_open(cache))
             && let Some(cache) = self.waiting_validation.pop_front()
         {
             self.handle_update(cache);
@@ -460,6 +481,8 @@ impl RibManager {
                 } else {
                     "full"
                 },
+                // Every exact-key visit checks the pending VRP snapshot,
+                // including keys discovered by a joined ASPA sweep.
                 routes_revalidated = job.routes,
                 changed_routes = vrp.changed,
                 affected_prefixes = vrp.affected,
