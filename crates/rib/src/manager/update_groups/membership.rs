@@ -576,19 +576,9 @@ impl RibManager {
                         .remove(&peer)
                         .unwrap_or_default();
                     for mut baseline in previous.into_iter().chain(std::iter::once(base)) {
-                        crate::adj_rib_out::release_hash_map(
-                            &mut baseline.next_hop_overrides,
-                            &mut || self.replacement_checkpoint(false),
-                        );
-                        let mut unicast = baseline.unicast.into_keys();
-                        extras.unicast.extend(
-                            unicast
-                                .by_ref()
-                                .inspect(|_| self.replacement_checkpoint(false)),
-                        );
-                        self.replacement_checkpoint(true);
-                        drop(unicast);
-                        self.replacement_checkpoint(true);
+                        baseline.move_unicast_to_extras(&mut extras, |force| {
+                            self.replacement_checkpoint(force);
+                        });
                         let mut vpn = baseline.vpn.into_keys();
                         extras
                             .vpn
