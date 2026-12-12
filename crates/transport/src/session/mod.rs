@@ -532,8 +532,9 @@ pub(crate) struct PeerSession {
     batch_escalates_reconnect: bool,
     /// The escalating batch was a peer-side TCP loss, not a NOTIFICATION.
     batch_peer_tcp_loss: bool,
-    /// A local Cease/8 went out outside the FSM, so the teardown batch that
-    /// follows it counts as a sent NOTIFICATION. Taken by that batch.
+    /// A local Cease/8 went out outside the FSM, or an automated recovery
+    /// reset is driving `Event::AdministrativeReset`, so the teardown batch
+    /// counts as a sent NOTIFICATION. Taken by that batch.
     local_notification_teardown: bool,
     /// The peer side ended the connection without a NOTIFICATION (EOF or a
     /// socket error on read or write), so the `TcpConnectionFails` batch that
