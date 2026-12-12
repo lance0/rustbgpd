@@ -7,5 +7,5 @@
   room first and is rejected with no effect if none comes; retry it once the RIB
   catches up. A session then takes the policy without waiting for the RIB, even
   while it holds routes, and never refuses a rollback. A neighbor or peer-group
-  edit that changes several settings together is no longer left half applied
+  edit that changes policies and limits together is no longer left half applied
   when routes become held between its steps.
