@@ -434,6 +434,16 @@ async fn withdraw_svi_mac(inst: &EvpnInstance, key: EvpnRouteKey, runtime: &SviR
             }
             debug!(vni = inst.id.as_u32(), "withdrew SVI MAC");
         }
+        Ok(Err(rustbgpd_rib::RibCommandError::NotFound(e))) => {
+            // The route is already absent from the RIB; callers stop
+            // tracking it, so release its per-VNI count here too.
+            if let Some(mac) = mac_from_macip_key(&key) {
+                runtime
+                    .originated_local_mac_counts
+                    .record_withdraw(inst.id, mac, key);
+            }
+            debug!(?key, error = %e, "EVPN SVI: RIB withdraw target absent");
+        }
         Ok(Err(e)) => {
             // Withdraw of an unknown key can race with a prior
             // failed inject; log at debug and let the next reconcile
@@ -915,6 +925,90 @@ mod tests {
         )
         .await;
         assert_eq!(counts.count(vni(100)), 0, "counter must clear on Withdraw");
+    }
+
+    /// When the RIB answers an SVI withdraw with `NotFound` (the route is
+    /// already absent), the SVI task stops tracking it and must also release
+    /// its per-VNI count so `rbgp evpn instances` does not leak +1.
+    #[tokio::test]
+    async fn counter_clears_when_svi_withdraw_returns_not_found() {
+        let instances = instance_table(true);
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+        let _responder = tokio::spawn(async move {
+            while let Some(msg) = rib_rx.recv().await {
+                match msg {
+                    RibUpdate::InjectEvpn { origin, reply, .. } => {
+                        assert_eq!(origin, rustbgpd_rib::LocalEvpnOrigin::Native);
+                        let _ = reply.send(Ok(()));
+                    }
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(origin, rustbgpd_rib::LocalEvpnOrigin::Native);
+                        let _ = reply.send(Err(rustbgpd_rib::RibCommandError::not_found(format!(
+                            "EVPN route {key:?} not found"
+                        ))));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let counts = OriginatedLocalMacCounts::default();
+        let runtime = SviRuntime {
+            instances,
+            rib_tx,
+            metrics: BgpMetrics::new(),
+            originated_local_mac_counts: counts.clone(),
+            shutdown: CancellationToken::new(),
+        };
+        let mut originated = OriginatedSet::new();
+        let mac = MacAddress::new([0x02, 0x12, 0x34, 0x56, 0x78, 0x9b]);
+
+        apply_report(
+            &report_with(100, InstanceState::Ready, Some(mac)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert_eq!(counts.count(vni(100)), 1, "counter must reflect the Inject");
+
+        apply_report(
+            &report_with(100, InstanceState::NotReady, None),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert!(
+            originated.is_empty(),
+            "originated set must clear on NotReady"
+        );
+        assert_eq!(
+            counts.count(vni(100)),
+            0,
+            "counter must clear when SVI withdraw receives NotFound"
+        );
+
+        // Also cover a bridge-MAC swap whose old-key withdraw gets NotFound:
+        // count must stay 1 (only the new MAC), not leak to 2.
+        let mac_a = MacAddress::new([0x02, 0x12, 0x34, 0x56, 0x78, 0x9c]);
+        let mac_b = MacAddress::new([0x02, 0x12, 0x34, 0x56, 0x78, 0x9d]);
+        apply_report(
+            &report_with(100, InstanceState::Ready, Some(mac_a)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert_eq!(counts.count(vni(100)), 1);
+        apply_report(
+            &report_with(100, InstanceState::Ready, Some(mac_b)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert_eq!(
+            counts.count(vni(100)),
+            1,
+            "bridge-MAC swap with NotFound on old withdraw must leave count at 1"
+        );
     }
 
     /// ADR-0056: when the bridge MAC is listed in
