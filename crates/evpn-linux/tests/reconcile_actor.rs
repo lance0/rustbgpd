@@ -1728,6 +1728,88 @@ async fn probe_failure_never_drains_owned_rows() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn cold_inventory_failure_retries_without_a_new_intent_or_kernel_event() {
+    for failed_probe in [true, false] {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        if failed_probe {
+            h.handle.inject_probe_dump_failure();
+        } else {
+            h.handle.inject_snapshot_dump_failure();
+        }
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+            .unwrap();
+        h.intent_tx.send(intent(1, inst, macs.build())).unwrap();
+        let skipped = h.next_report().await;
+        assert!(skipped.applied.is_empty() && skipped.failed.is_empty());
+        assert_eq!(h.handle.apply_count(), 0);
+        if failed_probe {
+            assert_ne!(
+                skipped.instance_status[0].state,
+                rustbgpd_evpn::InstanceState::Ready
+            );
+        }
+
+        // next_report has a one-second deadline; periodic_dump is a minute.
+        let recovered = h.next_report().await;
+        assert_eq!(
+            recovered.instance_status[0].state,
+            rustbgpd_evpn::InstanceState::Ready
+        );
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+            h.try_drain_reports().await.is_empty(),
+            "success left a retry armed"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_probe_failure_backs_off_without_programming() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    for _ in 0..32 {
+        h.handle.inject_probe_dump_failure();
+    }
+    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    h.intent_tx
+        .send(intent(1, inst, RemoteMacTable::new()))
+        .unwrap();
+    h.next_report().await;
+    let start = tokio::time::Instant::now();
+    let mut retries = 0;
+    while start.elapsed() < Duration::from_secs(10) {
+        let report = tokio::time::timeout(Duration::from_secs(7), h.report_rx.recv())
+            .await
+            .expect("retry must remain bounded even at the cap")
+            .unwrap();
+        assert!(report.applied.is_empty() && report.failed.is_empty());
+        retries += 1;
+        assert!(retries <= 9, "probe retry did not back off");
+    }
+    assert!(retries >= 6);
+    assert_eq!(h.handle.apply_count(), 0);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_vrf_inventory_failure_retries_until_readiness_is_observed() {
+    let mut h = spawn_l3_harness();
+    h.handle.set_ip_vrf_probe_unknown(true);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    assert!(h.next_report().await.ip_vrf_status.is_empty());
+    h.handle.set_ip_vrf_probe_unknown(false);
+    let recovered = h.next_report().await;
+    assert_eq!(recovered.ip_vrf_status[0].status, l3_ready_status());
+    h.shutdown().await;
+}
+
 // A cached verdict describes the definition it was probed against.
 // Removing an instance and re-adding an identical one while the kernel
 // is unreadable must not resurrect its previous Ready.

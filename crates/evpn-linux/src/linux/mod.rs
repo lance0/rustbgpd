@@ -540,14 +540,9 @@ impl Dataplane for LinuxDataplane {
         // here is no evidence about any instance: report it as a typed
         // probe error so the actor skips the pass instead of treating
         // every owned row as absent and draining it.
-        let refresh = links::dump_links(&self.handle).await;
-        let mut cache = match refresh {
-            Ok(cache) => cache,
-            Err(e) => {
-                tracing::warn!(error = %e, "link inventory dump failed");
-                return Err(ProbeError::LinkInventory(e));
-            }
-        };
+        let mut cache = links::dump_links(&self.handle)
+            .await
+            .map_err(ProbeError::LinkInventory)?;
         cache.bind_local_mac_vlan_attribution(instances);
         // The AF_BRIDGE extension dump is optional for legacy
         // topologies. A bound VLAN-aware/SVD instance cannot be
@@ -720,10 +715,8 @@ impl Dataplane for LinuxDataplane {
         {
             Ok(o) => o,
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "ip-vrf link dump failed; IP-VRF state unknown for this pass"
-                );
+                // The actor warns once per failed inventory streak.
+                tracing::debug!(error = %e, "IP-VRF link dump failed");
                 return None;
             }
         };

@@ -746,6 +746,8 @@ struct ActorState {
     l3_census: l3_census::L3CensusIndex,
     /// Retry schedule for FDB ops, keyed by `(VNI, MAC)`.
     retry: RetrySchedule<(EvpnInstanceId, MacAddress)>,
+    /// A failed read can precede every op, including on cold start.
+    inventory_retry: RetrySchedule<()>,
     /// Flood-row ops keyed by `(VNI, dst)`: one VNI's zero-MAC entry
     /// holds many destinations, so they cannot share the `(VNI, MAC)`
     /// schedule without one remote's backoff gating another's.
@@ -1083,6 +1085,7 @@ impl ActorState {
             pending_fdb_attempt: None,
             l3_census: l3_census::L3CensusIndex::default(),
             retry: RetrySchedule::new(),
+            inventory_retry: RetrySchedule::new(),
             flood_retry: RetrySchedule::new(),
             flood_permanent_failures: BTreeMap::new(),
             current_apply_failures: BTreeMap::new(),
@@ -1200,14 +1203,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
 
         loop {
-            // Compute the next retry deadline across the six retry
-            // schedules — FDB ops keyed by `(VNI, MAC)`, BUM and
-            // AC-gate ops keyed by ifindex (separate schedules),
-            // FDB-NHG group-level ops keyed by `AliasGroupKey`,
-            // managed-netdev ops keyed by `ManagedNetdevOpKey` (LAN-290:
-            // previously missing, so a transiently failed managed op
-            // only retried on the next unrelated wake), and Gate 9 L3
-            // ops keyed by `L3OpKey`. The earliest wakes the actor.
+            // The earliest inventory or per-op retry wakes the actor.
             let next_fdb = self.state.retry.earliest_due();
             let next_flood = self.state.flood_retry.earliest_due();
             let next_bum = self.state.bum_retry.earliest_due();
@@ -1216,6 +1212,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let next_managed = self.state.managed_retry.earliest_due();
             let next_l3 = self.state.l3_retry.earliest_due();
             let retry_due = [
+                self.state.inventory_retry.earliest_due(),
                 next_fdb,
                 next_flood,
                 next_bum,
@@ -1337,12 +1334,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         intent: &rustbgpd_evpn::DataplaneIntent,
         error: &ProbeError,
     ) {
-        tracing::warn!(
-            error = %error,
-            instances = intent.instances.len(),
-            "instance topology probe failed; skipping reconcile pass without planning, \
-             withdrawing or programming kernel state"
-        );
+        if self.retry_inventory() {
+            tracing::warn!(
+                error = %error,
+                instances = intent.instances.len(),
+                "instance topology probe failed; skipping reconcile pass and retrying"
+            );
+        }
         // No apply can spend a due retry this pass; push past-due
         // deadlines to their next backoff window so the retry timer
         // does not resolve immediately and busy-loop unreadable passes.
@@ -1376,6 +1374,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             managed_netdevs,
         })
         .await;
+    }
+
+    /// Return true on the first failure, for one warning per outage. A
+    /// concurrent intent or kernel event can recover early but must not
+    /// keep moving the scheduled retry further into the future.
+    fn retry_inventory(&mut self) -> bool {
+        let now = self.state.now_ms();
+        let retry = &mut self.state.inventory_retry;
+        let first = retry.is_empty();
+        if first {
+            retry.record_failure((), now);
+        } else {
+            retry.defer_due(now);
+        }
+        first
     }
 
     /// Push every retry schedule's past-due deadline to its next
@@ -1475,7 +1488,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // push past-due deadlines out first: leaving them in
                 // the past would make the retry timer resolve
                 // immediately and busy-loop a persistent dump failure.
-                tracing::warn!(error = %e, "kernel snapshot dump failed");
+                if self.retry_inventory() {
+                    tracing::warn!(error = %e, "kernel snapshot dump failed; retrying");
+                }
                 self.defer_due_retries();
                 let status = build_instance_status(&intent.instances, &probes);
                 let bum_enforcement =
@@ -1495,6 +1510,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         };
         self.state.progress.checkpoint();
+
+        // Only a complete read clears the outage. A failed VRF probe
+        // blocks L3 alone; L2 can still use this snapshot.
+        if ip_vrf_status_map.is_some() {
+            self.state.inventory_retry.record_success(());
+        } else if self.retry_inventory() {
+            tracing::warn!(
+                vrfs = intent.ip_vrfs.len(),
+                "IP-VRF link inventory unavailable; preserving owned L3 state and retrying"
+            );
+        }
 
         if self.state.pending_fdb_attempt.is_some() {
             // This complete dump settles the previous write even if intent
@@ -2263,11 +2289,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // the last observed ifindex. Only a complete inventory can establish
         // that a device is genuinely missing.
         if ip_vrf_status_map.is_none() {
-            tracing::warn!(
-                vrfs = intent.ip_vrfs.len(),
-                "IP-VRF link inventory unavailable; preserving owned L3 state and \
-                 skipping L3 planning, reaping and programming this pass"
-            );
             // The skipped apply never spends a due retry, so defer it
             // to its next backoff window: leaving the past-due deadline
             // in place would make the actor's retry timer resolve

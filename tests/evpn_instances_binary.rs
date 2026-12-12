@@ -10,37 +10,37 @@ use std::time::{Duration, Instant};
 
 struct Daemon {
     child: Child,
-    stderr_path: PathBuf,
+    log_path: PathBuf,
 }
 
 impl Daemon {
-    fn spawn(config_path: &Path, stderr_path: PathBuf) -> Self {
-        let stderr = File::create(&stderr_path).expect("failed to create daemon stderr log");
+    fn spawn(config_path: &Path, log_path: PathBuf) -> Self {
+        let log = File::create(&log_path).expect("failed to create daemon log");
         let child = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
             .arg(config_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr))
+            .stdout(Stdio::from(log.try_clone().expect("clone daemon log")))
+            .stderr(Stdio::from(log))
             .spawn()
             .expect("failed to spawn rustbgpd binary");
-        Self { child, stderr_path }
+        Self { child, log_path }
     }
 
     fn assert_still_running(&mut self) {
         match self.child.try_wait() {
             Ok(None) => {}
             Ok(Some(status)) => panic!(
-                "rustbgpd exited before test completed: {status}\nstderr:\n{}",
-                self.stderr()
+                "rustbgpd exited before test completed: {status}\ndaemon log:\n{}",
+                self.log()
             ),
             Err(e) => panic!("failed to query rustbgpd child status: {e}"),
         }
     }
 
-    fn stderr(&self) -> String {
-        std::fs::read_to_string(&self.stderr_path).unwrap_or_else(|e| {
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log_path).unwrap_or_else(|e| {
             format!(
-                "<failed to read daemon stderr {}: {e}>",
-                self.stderr_path.display()
+                "<failed to read daemon log {}: {e}>",
+                self.log_path.display()
             )
         })
     }
@@ -119,11 +119,11 @@ fn wait_for_cli_json(grpc_addr: &str, daemon: &mut Daemon) -> Output {
     }
     let output = last.expect("rbgp was never invoked");
     panic!(
-        "rbgp evpn instances did not succeed before timeout\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ndaemon stderr:\n{}",
+        "rbgp evpn instances did not succeed before timeout\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ndaemon log:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
-        daemon.stderr(),
+        daemon.log(),
     );
 }
 
@@ -228,8 +228,7 @@ fn daemon_binary_surfaces_configured_evpn_instances_through_rbgp() {
     let config_path = write_config(temp.path());
     let grpc_sock = temp.path().join("runtime").join("grpc.sock");
     let grpc_addr = format!("unix://{}", grpc_sock.display());
-    let stderr_path = temp.path().join("rustbgpd.stderr.log");
-    let mut daemon = Daemon::spawn(&config_path, stderr_path);
+    let mut daemon = Daemon::spawn(&config_path, temp.path().join("rustbgpd.log"));
 
     let json_output = wait_for_cli_json(&grpc_addr, &mut daemon);
     daemon.assert_still_running();
