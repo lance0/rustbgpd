@@ -322,7 +322,9 @@ mod tests {
     #[tokio::test]
     async fn cve_guard_covers_a_self_only_group_row() {
         let mut request =
-            super::super::scripted_socket::request(|request| panic!("sent {request:?}"));
+            FdbRequest::from_handle(super::super::scripted_socket::handle(|request| {
+                panic!("sent {request:?}")
+            }));
         let error = super::super::fdb::apply_remote_self(
             &mut request,
             &make_cache(100, Some(false)),

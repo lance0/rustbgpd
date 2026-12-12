@@ -89,7 +89,7 @@ caches across runs.
 | `ac_gate` | `linux_dataplane_set_ac_port_state_round_trip` | AC-gate port state and flood-flag preservation |
 | `nexthop_raw` | `netns_nexthop_raw` | all five raw nexthop socket tests |
 | `foreign_state_l2` / `foreign_state_l2_dst` / `foreign_state_nhid` | `netns_foreign_state` L2/NHID tests | foreign takeover, PVID-only sibling preservation and stale-plan checks, owned destination drift repair, and reserved-NHID non-clobber |
-| `foreign_state_l3` / `l3_route_event` | exact VRF-dependent tests | L3 foreign takeover and route-event wake latency |
+| `foreign_state_l3` / `l3_route_event` | exact VRF-dependent tests | L3 foreign takeover, return of lost routes and neighbors, and route-event wake latency |
 | `dataplane_vlan_fdb` | `linux_dataplane_programs_vlan_scoped_remote_mac_add_remove` | ADR-0089 VLAN-scoped single-dst FDB add/remove and scoped delete |
 | `dataplane_port_churn` | `linux_dataplane_keeps_live_ports_while_others_are_replaced` | Readiness and the port list keep every live port while about 300 others are deleted and recreated |
 | `peer_sync_local_fdb` | `linux_dataplane_peer_sync_local_fdb_forwards_with_flood_off` | Peer-sync local ES forwarding with flood off, VLAN isolation and foreign-row preservation |

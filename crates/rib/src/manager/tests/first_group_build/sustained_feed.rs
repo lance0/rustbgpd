@@ -114,8 +114,9 @@ impl Counts {
 /// alternates with queued primary work"), with the production
 /// `drain_ready_updates`, `advance_busy_first_group` and
 /// `advance_pending_initial_registration`, one call per owner turn. The
-/// staging turn itself asserts its page bound.
-async fn feed_counts(feed: Feed, messages: u32, rows: u32, joiner: bool) -> Counts {
+/// staging turn itself asserts its page bound. The third peer's message is
+/// queued ahead of the feed's message `marker_at`.
+async fn feed_counts(feed: Feed, messages: u32, rows: u32, marker_at: u32, joiner: bool) -> Counts {
     let (mut manager, primary, marker) = feed_fixture(feed, messages, rows);
     // A first-group build keeps the queue in arrival order. The arm without
     // a joiner is its FIFO reference, so it does not let the marker pass the
@@ -131,7 +132,7 @@ async fn feed_counts(feed: Feed, messages: u32, rows: u32, joiner: bool) -> Coun
         counts.starts = 1;
     }
     for message in 0..messages {
-        if message == messages / 2 {
+        if message == marker_at {
             primary.try_send(marker_message(marker)).unwrap();
         }
         primary.try_send(feed_message(feed, message, rows)).unwrap();
@@ -226,7 +227,7 @@ const MULTI_CHUNK_ROWS: [u32; 3] = [2048, 4096, 16378];
 async fn single_chunk_messages_never_restart_the_cold_build() {
     for feed in [Feed::Announce, Feed::Withdraw, Feed::Replace] {
         for messages in [64, 160] {
-            let c = feed_counts(feed, messages, 1024, true).await;
+            let c = feed_counts(feed, messages, 1024, messages / 2, true).await;
             eprintln!("{feed:?} {messages}x1024 {c:?}");
             assert_eq!(
                 (c.starts, c.overflows),
@@ -251,7 +252,7 @@ async fn multi_chunk_messages_never_restart_the_cold_build() {
         for rows in MULTI_CHUNK_ROWS {
             let chunks = rows.div_ceil(1024);
             for messages in [48 / chunks, 96 / chunks] {
-                let c = feed_counts(feed, messages, rows, true).await;
+                let c = feed_counts(feed, messages, rows, messages / 2, true).await;
                 let row = format!("{feed:?} {messages}x{rows} {c:?}");
                 eprintln!("{row}");
                 if (
@@ -275,32 +276,31 @@ async fn multi_chunk_messages_never_restart_the_cold_build() {
 
 /// A stream that only replaces best paths leaves the table its size, so
 /// the build's own work is fixed. The joiner registers during the stream, at
-/// a turn that does not grow with the length of the stream. A message of
-/// sixteen chunks leaves discovery one turn in seventeen.
+/// a turn that does not depend on the length of the stream: streams that
+/// start with the same messages, the third peer's included, register it at
+/// the same turn. A message of sixteen chunks leaves discovery one turn in
+/// seventeen.
 #[tokio::test]
 async fn joiner_registers_during_a_multi_chunk_stream_of_any_length() {
     let mut failures = Vec::new();
     for (rows, lengths) in [(2048, &[128, 192][..]), (4096, &[96, 128]), (16378, &[80])] {
         let mut registered = Vec::new();
         for &messages in lengths {
-            let c = feed_counts(Feed::Replace, messages, rows, true).await;
+            let marker_at = lengths[0] / 2;
+            let c = feed_counts(Feed::Replace, messages, rows, marker_at, true).await;
             eprintln!("Replace {messages}x{rows} {c:?}");
             if !c.grouped_during_feed() || c.overflows > 0 {
                 failures.push(format!("{messages}x{rows}: {c:?}"));
             }
             registered.push(c.grouped_primary_turn.unwrap_or(usize::MAX));
         }
-        // The third peer's message falls before or after registration.
-        if registered
-            .iter()
-            .any(|turn| turn.abs_diff(registered[0]) > 2)
-        {
+        if registered.iter().any(|&turn| turn != registered[0]) {
             failures.push(format!("x{rows}: registered at {registered:?}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "the joiner waited for the stream to end:\n{}",
+        "the joiner's registration depends on the length of the stream:\n{}",
         failures.join("\n")
     );
 }
@@ -311,8 +311,8 @@ async fn joiner_registers_during_a_multi_chunk_stream_of_any_length() {
 async fn unrelated_update_keeps_its_turn_during_a_multi_chunk_feed() {
     for feed in [Feed::Announce, Feed::Withdraw, Feed::Replace] {
         for (messages, rows) in [(48, 1024), (24, 2048), (3, 16378)] {
-            let with = feed_counts(feed, messages, rows, true).await;
-            let without = feed_counts(feed, messages, rows, false).await;
+            let with = feed_counts(feed, messages, rows, messages / 2, true).await;
+            let without = feed_counts(feed, messages, rows, messages / 2, false).await;
             assert_eq!(
                 with.marker_primary_turn, without.marker_primary_turn,
                 "{feed:?} {messages}x{rows}: {with:?}"

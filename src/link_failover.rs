@@ -182,12 +182,13 @@ mod linux {
     use std::time::Duration;
 
     use super::{Dump, LinkTable, Observation, ingest, publish};
-    use futures::{StreamExt, TryStreamExt};
+    use futures::StreamExt;
     use netlink_packet_route::RouteNetlinkMessage;
     use netlink_packet_route::address::{AddressAttribute, AddressMessage};
     use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
     use rtnetlink::sys::AsyncSocket;
+    use rustbgpd_evpn_linux::{DataplaneError, read_addresses, read_links};
     use rustbgpd_telemetry::BgpMetrics;
     use rustbgpd_telemetry::metrics::NetlinkSubscriber;
     use rustbgpd_transport::{InterfaceAddress, LinkSnapshot, LinkState};
@@ -219,6 +220,8 @@ mod linux {
                 return None;
             }
         }
+        // `read_links` waits for the end of a dump.
+        connection.set_forward_done(true);
         tokio::spawn(connection);
         let mut messages = messages;
         let mut table = LinkTable::default();
@@ -235,10 +238,9 @@ mod linux {
         Some(rx)
     }
 
-    async fn dump(handle: &rtnetlink::Handle) -> Result<Dump, rtnetlink::Error> {
+    async fn dump(handle: &rtnetlink::Handle) -> Result<Dump, DataplaneError> {
         let mut links = Vec::new();
-        let mut stream = handle.link().get().execute();
-        while let Some(link) = stream.try_next().await? {
+        for link in read_links(handle).await? {
             if let Observation::Link {
                 ifindex,
                 name,
@@ -257,8 +259,7 @@ mod linux {
             }
         }
         let mut addresses = Vec::new();
-        let mut stream = handle.address().get().execute();
-        while let Some(message) = stream.try_next().await? {
+        for message in read_addresses(handle).await? {
             if let Some(address) = interface_address(&message) {
                 addresses.push((message.header.index, address));
             }
@@ -478,6 +479,37 @@ mod linux {
                 .collect();
             assert_eq!(states, [false, true]);
             assert!(!overrun);
+        }
+
+        /// The kernel can leave a live link or its address out of an
+        /// interrupted list, and a missing address stops the session.
+        #[tokio::test]
+        async fn dump_reads_interrupted_lists_again() {
+            let NetlinkPayload::InnerMessage(link) = link_message(true).payload else {
+                unreachable!()
+            };
+            let mut address = AddressMessage::default();
+            address.header.index = 4;
+            address.header.prefix_len = 30;
+            address
+                .attributes
+                .push(AddressAttribute::Local("10.0.0.1".parse().unwrap()));
+            let address = RouteNetlinkMessage::NewAddress(address);
+            let (handle, _) = crate::scripted_socket::lists(
+                vec![(vec![], true), (vec![link], false)],
+                vec![(vec![], true), (vec![address], false)],
+            );
+            let (links, addresses) = dump(&handle).await.unwrap();
+            assert_eq!((links.len(), addresses.len()), (1, 1));
+        }
+
+        /// The connection of the monitor reports the end of a dump.
+        #[tokio::test]
+        async fn the_monitor_starts_with_a_valid_snapshot() {
+            let metrics = BgpMetrics::with_registry(prometheus::Registry::new());
+            if let Some(snapshot) = spawn(metrics).await {
+                assert!(snapshot.borrow().valid);
+            }
         }
     }
 }

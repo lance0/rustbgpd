@@ -57,7 +57,8 @@ use netlink_packet_route::route::{
 use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 
-use super::fdb::{classify_apply_error, classify_remove_apply_error, is_einval};
+use super::fdb::{classify_apply_error, classify_remove_apply_error, is_errno};
+use crate::dataplane::DataplaneOp;
 use crate::error::DataplaneError;
 
 /// `RT_TABLE_COMPAT` — the kernel UAPI sentinel
@@ -165,6 +166,45 @@ pub(crate) async fn apply_add_ip_route_ecmp(
         .execute()
         .await
         .map_err(|e| classify_apply_error(&e))
+}
+
+/// Install the route of `op` unless a route already holds its key. Without
+/// `replace`, the request is an exclusive create: the kernel answers
+/// `EEXIST` and leaves that route alone, whoever wrote it.
+///
+/// # Errors
+///
+/// As [`apply_add_ip_route`] and [`apply_add_ip_route_ecmp`].
+pub(crate) async fn add_missing_ip_route(
+    handle: &Handle,
+    op: &DataplaneOp,
+) -> Result<bool, DataplaneError> {
+    let msg = match op {
+        DataplaneOp::AddRemoteIpRoute {
+            prefix,
+            table_id,
+            l3vxlan_ifindex,
+            next_hop,
+            ..
+        } => build_ip_route_message(*prefix, *table_id, *l3vxlan_ifindex, *next_hop)?,
+        DataplaneOp::AddRemoteIpRouteEcmp {
+            prefix,
+            table_id,
+            l3vxlan_ifindex,
+            next_hops,
+            ..
+        } => build_ip_route_ecmp_message(*prefix, *table_id, *l3vxlan_ifindex, next_hops)?,
+        _ => {
+            return Err(DataplaneError::InvalidArgument(
+                "not an IP route install".into(),
+            ));
+        }
+    };
+    match handle.route().add(msg).execute().await {
+        Ok(()) => Ok(true),
+        Err(e) if is_errno(&e, libc::EEXIST) => Ok(false),
+        Err(e) => Err(classify_apply_error(&e)),
+    }
 }
 
 /// Remove a previously-installed all-active ECMP remote IP-prefix route.
@@ -395,7 +435,7 @@ pub(crate) async fn apply_add_l3_neighbor(
     let stamp = !L3_NEIGHBOR_STAMP_UNAVAILABLE.load(Ordering::Relaxed);
     match send_l3_neighbor(handle, l3vxlan_ifindex, next_hop, router_mac, stamp).await {
         Ok(()) => Ok(()),
-        Err(e) if stamp && is_einval(&e) => {
+        Err(e) if stamp && is_errno(&e, libc::EINVAL) => {
             send_l3_neighbor(handle, l3vxlan_ifindex, next_hop, router_mac, false)
                 .await
                 .map_err(|retry_err| classify_apply_error(&retry_err))?;

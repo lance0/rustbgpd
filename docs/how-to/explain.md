@@ -168,16 +168,24 @@ detail naming the family, limit, and current usage. An already admitted
 prefix can still be updated at capacity. Grouped peers use their own admitted
 advertised view, so explain agrees with `rbgp rib advertised <peer>`.
 
-A grouped peer can briefly have no record of what it admitted. This happens
-when its outbound queue was full for a send or its receiver closed before
-peer teardown, and no pre-regroup baseline is held. Until its next resync is
-accepted, unicast export explain and
-`rbgp rib advertised <peer>` both fail with `FAILED_PRECONDITION`. They do not
-report the group's intended routes as already advertised. The refusal is
-transient: retry once the peer's queue drains and the resync completes, or a
-new session registers. A
-regrouped peer that still holds its baseline is not refused. Both commands
-read that baseline until the resync replaces it.
+The daemon can briefly not know which routes a peer holds. This happens when a
+grouped peer's outbound queue was full for a send or its receiver closed
+before peer teardown, and no pre-regroup baseline is held. Until the next
+resync is accepted, unicast export explain and `rbgp rib advertised <peer>`
+both fail with `FAILED_PRECONDITION`. They do not report the group's intended
+routes as already advertised.
+
+`rbgp rib advertised <peer>` also fails while the resync still owes
+withdrawals for routes that no table lists, for example after a peer left its
+update group with a full queue. This applies to peers outside a group and to
+peers that hold a baseline for other routes. Explain fails too if the peer's
+`Recovery Fallback` is set. Otherwise it answers, but can show a route as not
+yet advertised although the peer holds it.
+
+The refusal is transient: retry once the peer's queue drains and the resync
+completes, or a new session registers. In all other cases, both commands read
+a regrouped peer's baseline until the resync replaces it.
+
 `--rd <rd>` explains the VPNv4/VPNv6 (RD, prefix) ladder including the RFC 4684
 RT-Constrain membership gate; `--labeled` explains the RFC 8277
 labeled-unicast ladder. Rung-by-rung semantics:

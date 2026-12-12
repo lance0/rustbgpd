@@ -935,9 +935,10 @@ message NeighborState {
   // Empty when no fallback is recorded. Update-group internal; explicitly
   // unstable.
   string update_group_recovery_fallback = 64;
-  // True while prefixes_sent is the update group's desired count for a
-  // member whose delivery is unconfirmed (a grouped member awaiting resync),
-  // not the routes the peer is known to hold. Absence means an older daemon.
+  // True while prefixes_sent is not the routes the peer is known to hold: it
+  // is the update group's desired count for a grouped member awaiting resync,
+  // or it leaves out routes whose withdrawal the peer's resync still owes.
+  // Absence means an older daemon.
   // Update-group internal; explicitly unstable.
   optional bool prefixes_sent_pending = 65;
   // Interface-only neighbor (config.address empty, config.interface set):
@@ -2569,7 +2570,8 @@ service RibService {
   // Exact typed EVPN selection and export diagnostics; outside narrow v1.
   rpc ExplainEvpnRoute(ExplainEvpnRouteRequest) returns (ExplainEvpnRouteResponse);
   // Bounded, live-walk VPN route query within the scoped RR-only role.
-  // Group-owned advertised state returns FAILED_PRECONDITION during resync.
+  // Advertised state returns FAILED_PRECONDITION during a group member's
+  // resync, or while a peer's resync still owes VPN withdrawals.
   rpc ListVpnRibRoutes(ListVpnRibRoutesRequest) returns (ListVpnRibRoutesResponse);
   // Bounded, live-walk labeled route query within the scoped RR-only role.
   rpc ListLabeledRibRoutes(ListLabeledRibRoutesRequest) returns (ListLabeledRibRoutesResponse);
