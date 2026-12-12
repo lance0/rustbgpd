@@ -193,6 +193,7 @@ case "${1:-all}" in
     svd_flood_list)     TEST_BIN="netns_flood"; FILTER="linux_reconcile_programs_svd_flood_rows_per_vni" ;;
     l3_multipath)       TEST_BIN="netns_l3_install"; FILTER="l3vxlan_all_active_multipath_kernel_shape" ;;
     l3_all_active_writer) TEST_BIN="netns_l3_install"; FILTER="linux_reconcile_actor_"; EXACT_FILTER=0 ;;
+    route_dump_skip_decision) TEST_BIN="netns_route_dump_decision"; FILTER="route_dump_skip_decision" ;;
     managed_bridge)     TEST_BIN="netns_managed_netdev"; FILTER="managed_bridge_create_adopt_and_reap_round_trip" ;;
     managed_vxlan)      TEST_BIN="netns_managed_netdev"; FILTER="managed_vxlan_create_adopt_and_reap_round_trip" ;;
     managed_svd_vxlan)  TEST_BIN="netns_managed_netdev"; FILTER="managed_svd_vxlan_"; EXACT_FILTER=0 ;;

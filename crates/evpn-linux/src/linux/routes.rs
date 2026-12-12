@@ -250,28 +250,30 @@ pub(crate) async fn fib_match(
     expected: EvpnIpPrefixValue,
 ) -> RoutePresence {
     let route = match query {
-        EvpnIpPrefixValue::V4(p) => RouteMessageBuilder::<std::net::Ipv4Addr>::new()
-            .destination_prefix(p.addr, 32)
-            .output_interface(vrf_ifindex)
-            .build(),
-        EvpnIpPrefixValue::V6(p) => RouteMessageBuilder::<std::net::Ipv6Addr>::new()
-            .destination_prefix(p.addr, 128)
-            .output_interface(vrf_ifindex)
-            .build(),
+        EvpnIpPrefixValue::V4(p) => {
+            let mut route = RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                .destination_prefix(p.addr, 32)
+                .output_interface(vrf_ifindex)
+                .build();
+            route.header.flags = netlink_packet_route::route::RouteFlags::FibMatch
+                | netlink_packet_route::route::RouteFlags::LookupTable;
+            route
+        }
+        EvpnIpPrefixValue::V6(p) => {
+            let mut route = RouteMessageBuilder::<std::net::Ipv6Addr>::new()
+                .destination_prefix(p.addr, 128)
+                .output_interface(vrf_ifindex)
+                .build();
+            route.header.flags = netlink_packet_route::route::RouteFlags::FibMatch;
+            route
+        }
     };
-    let reply =
-        match tokio::time::timeout(std::time::Duration::from_secs(5), request.get_route(route))
-            .await
-        {
-            Err(_) => return RoutePresence::Timeout,
-            Ok(Ok(reply)) => reply,
-            Ok(Err(crate::linux::request::GetRouteError::NoRoute)) => {
-                return RoutePresence::NoRoute;
-            }
-            Ok(Err(crate::linux::request::GetRouteError::Failed(_))) => {
-                return RoutePresence::Unproven;
-            }
-        };
+    let reply = match request.get_route(route).await {
+        Ok(reply) => reply,
+        Err(crate::linux::request::GetRouteError::NoRoute) => return RoutePresence::NoRoute,
+        Err(crate::linux::request::GetRouteError::Timeout) => return RoutePresence::Timeout,
+        Err(crate::linux::request::GetRouteError::Failed(_)) => return RoutePresence::Unproven,
+    };
     if extract_table_id(&reply) != table_id {
         return RoutePresence::Unproven;
     }

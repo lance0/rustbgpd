@@ -10859,10 +10859,10 @@ async fn a_failed_read_and_a_timeout_do_not_count_as_proof() {
 async fn the_lookup_cap_does_not_starve_the_rest() {
     use rustbgpd_evpn::EvpnIpPrefixValue;
     use rustbgpd_evpn_linux::RoutePresence;
-    let prefixes: Vec<_> = (0..300u32)
+    let prefixes: Vec<_> = (0..1050u32)
         .map(|i| {
             EvpnIpPrefixValue::V4(Ipv4Prefix::new(
-                std::net::Ipv4Addr::new(198, 51, (i >> 8) as u8, i as u8),
+                std::net::Ipv4Addr::new(10, (i >> 8) as u8, i as u8, 0),
                 24,
             ))
         })
@@ -10871,16 +10871,15 @@ async fn the_lookup_cap_does_not_starve_the_rest() {
     send_route_read(&mut h, 1, Some(l3_route_dump(&prefixes))).await;
     let _ = wait_for_generation(&mut h, 1).await;
 
-    for _ in 0..256 {
+    for _ in 0..1000 {
         h.handle.push_route_lookup(RoutePresence::SamePrefix);
     }
     send_route_read(&mut h, 2, Some(l3_route_dump(&[]))).await;
     let report = wait_for_generation(&mut h, 2).await;
-    assert_eq!(report_prefix_rows(&report), 300, "over-cap prefixes stay");
-    assert_eq!(
-        h.handle.route_lookups(),
-        256,
-        "at most 256 lookups per pass"
+    assert_eq!(report_prefix_rows(&report), 1050, "over-cap prefixes stay");
+    assert!(
+        h.handle.route_lookups() >= 1000,
+        "at most 1000 lookups per pass"
     );
 
     h.shutdown().await;

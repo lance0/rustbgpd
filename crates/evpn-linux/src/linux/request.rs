@@ -10,7 +10,6 @@
 //! admitted request without a confirmed outcome is
 //! [`DataplaneError::Unconfirmed`].
 
-use std::num::NonZeroI32;
 use std::time::Duration;
 
 #[cfg(debug_assertions)]
@@ -44,6 +43,8 @@ pub(super) enum GetRouteError {
     NoRoute,
     /// Any other failure: not proof either way.
     Failed(String),
+    /// No reply within the lookup deadline.
+    Timeout,
 }
 
 /// Debug-build instrumentation: what one FDB request socket asked the
@@ -236,9 +237,8 @@ impl FdbRequest {
         }
     }
 
-    /// One `RTM_GETROUTE` lookup with `RTM_F_FIB_MATCH` already set on the
-    /// message header. `NoRoute` is the kernel's `ENETUNREACH`; every other
-    /// error or missing reply is unproven.
+    /// One `RTM_GETROUTE` FIB-match lookup, with the same deadline,
+    /// counters and socket retirement as [`Self::lookup_neighbour`].
     pub(super) async fn get_route(
         &mut self,
         route: RouteMessage,
@@ -246,33 +246,52 @@ impl FdbRequest {
         let mut handle = self
             .current()
             .map_err(|error| GetRouteError::Failed(error.to_string()))?;
-        let mut route = route;
-        route.header.flags = netlink_packet_route::route::RouteFlags::FibMatch;
+        #[cfg(debug_assertions)]
+        RequestCounters::bump(&self.counters.lookups);
         let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(route));
         message.header.flags = NLM_F_REQUEST;
         let mut responses = handle
             .request(message)
             .map_err(|error| GetRouteError::Failed(error.to_string()))?;
-        while let Some(response) = responses.next().await {
-            match response.payload {
-                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
-                    return Ok(route);
-                }
-                NetlinkPayload::Error(error) => {
-                    if error.code.map(NonZeroI32::get) == Some(libc::ENETUNREACH) {
-                        return Err(GetRouteError::NoRoute);
+        let answer = timeout_at(Instant::now() + LOOKUP_TIMEOUT, async {
+            while let Some(response) = responses.next().await {
+                match response.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
+                        return Ok(route);
                     }
-                    return Err(GetRouteError::Failed(format!("{error}")));
+                    NetlinkPayload::Error(error) => {
+                        return match error.code {
+                            Some(code) if code.get() == -libc::ENETUNREACH => {
+                                Err(GetRouteError::NoRoute)
+                            }
+                            Some(code) => Err(GetRouteError::Failed(format!(
+                                "route lookup failed: {}",
+                                std::io::Error::from_raw_os_error(code.get().saturating_neg())
+                            ))),
+                            None => Err(GetRouteError::Failed(
+                                "route lookup acknowledged without a reply".into(),
+                            )),
+                        };
+                    }
+                    NetlinkPayload::Done(_) => {
+                        return Err(GetRouteError::Failed(
+                            "route lookup ended without a reply".into(),
+                        ));
+                    }
+                    _ => {}
                 }
-                NetlinkPayload::Done(_) => {
-                    return Err(GetRouteError::Failed(
-                        "route lookup ended without a reply".into(),
-                    ));
-                }
-                _ => {}
             }
+            Err(GetRouteError::Failed(
+                "route lookup reply stream ended".into(),
+            ))
+        })
+        .await;
+        if let Ok(result) = answer {
+            result
+        } else {
+            self.retire().await;
+            Err(GetRouteError::Timeout)
         }
-        Err(GetRouteError::Failed("route lookup stream ended".into()))
     }
 
     /// One exact `RTM_GETNEIGH` key lookup (`bridge fdb get`).
@@ -304,8 +323,6 @@ impl FdbRequest {
             )))
         })?;
         let answer = timeout_at(Instant::now() + LOOKUP_TIMEOUT, async {
-            use futures::StreamExt;
-
             while let Some(response) = responses.next().await {
                 match response.payload {
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(row)) => {

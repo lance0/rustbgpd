@@ -671,11 +671,6 @@ pub enum ReapOutcome {
     Deferred,
 }
 
-/// Trait the reconcile actor drives.
-///
-/// Implementations own the kernel-state side of the boundary —
-/// netlink sockets, internal state, retry queues. The actor never
-/// touches netlink directly; everything goes through this trait.
 /// What one FIB-match lookup says about a prefix we still advertise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutePresence {
@@ -693,6 +688,11 @@ pub enum RoutePresence {
     Timeout,
 }
 
+/// Trait the reconcile actor drives.
+///
+/// Implementations own the kernel-state side of the boundary —
+/// netlink sockets, internal state, retry queues. The actor never
+/// touches netlink directly; everything goes through this trait.
 pub trait Dataplane: Send {
     /// Probe each instance against the kernel-observed topology and
     /// produce per-instance `Ready` / `NotReady` / `Unbound` results.
