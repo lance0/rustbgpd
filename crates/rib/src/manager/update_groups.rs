@@ -2930,7 +2930,7 @@ impl RibManager {
 
     /// No proof, fallback or dirt yet, and a live channel: a capture owns
     /// this member's next episode.
-    fn group_capture_fresh(&self, peer: PeerId) -> bool {
+    pub(super) fn group_capture_fresh(&self, peer: PeerId) -> bool {
         !(self.pending_group_admitted.contains_record(peer)
             || self.group_recovery_fallback(peer).is_some()
             || self.dirty_peers.contains(&peer)
