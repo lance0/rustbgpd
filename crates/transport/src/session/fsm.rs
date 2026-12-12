@@ -387,9 +387,9 @@ impl PeerSession {
             Some(reason) => format!("{cause}: \"{}\"", sanitized_notification_reason(reason)),
             None => cause.clone(),
         });
+        self.notification_ended_connection = true;
         if !local_maintenance {
             self.set_last_error(cause);
-            self.last_error_is_notification = true;
         }
     }
 
@@ -403,7 +403,7 @@ impl PeerSession {
     /// loss lifecycle event.
     pub(super) fn record_transport_cause(&mut self, cause: String) {
         self.teardown_cause = Some(cause.clone());
-        if !self.last_error_is_notification {
+        if !self.notification_ended_connection {
             self.set_last_error(cause);
         }
     }
