@@ -16,10 +16,23 @@ use crate::PeerCommandError;
 /// Same bounded operation window as the daemon's RIB scheduling request.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn timed_out() -> PeerCommandError {
+    PeerCommandError::TimedOut {
+        operation: "replay_outbound",
+        deadline: REPLAY_TIMEOUT,
+    }
+}
+
 /// Cancel the failed `replay`, then name the collector consequence if BMP may
 /// have cleared a view for it. Both arms keep the gRPC status the bare error
-/// maps to.
+/// maps to. Whatever ends a replay after its budget is spent is a timeout:
+/// BMP and the RIB refuse an expired token as if it had been canceled.
 fn cancel_and_explain(replay: &BmpReplay, error: PeerCommandError) -> PeerCommandError {
+    let error = if replay.is_expired() {
+        timed_out()
+    } else {
+        error
+    };
     if !replay.cancel_and_check_view_reset() {
         return error;
     }
@@ -83,7 +96,7 @@ pub(super) async fn poll_completion(
                     .map_err(|error| PeerCommandError::ReplayUnavailable(error.to_string())),
                 () = reply.closed() => Err(PeerCommandError::ReplayUnavailable("replay caller canceled before acknowledgement".into())),
             }
-        }).await.unwrap_or(Err(PeerCommandError::TimedOut { operation: "replay_outbound", deadline: REPLAY_TIMEOUT }));
+        }).await.unwrap_or(Err(timed_out()));
         return ReplayProgress::Scheduled(result);
     }
     let Some(completed) = completed else {
@@ -153,10 +166,7 @@ impl PeerSession {
                 () = response.closed() => return Err(PeerCommandError::ReplayUnavailable(
                     "replay caller canceled before acknowledgement".into(),
                 )),
-                result = &mut admission => return result.map_err(|_| PeerCommandError::TimedOut {
-                    operation: "replay_outbound",
-                    deadline: REPLAY_TIMEOUT,
-                }),
+                result = &mut admission => return result.map_err(|_| timed_out()),
                 // A queued snapshot's caller leaving lets the reads behind it
                 // be served now rather than after admission.
                 () = std::future::poll_fn(|cx| {
@@ -379,7 +389,7 @@ impl PeerSession {
                     // error that already names the cause.
                     if result.is_ok() && !pending.replay.is_valid() {
                         result = Err(PeerCommandError::ReplayUnavailable(
-                            "replay expired or was canceled before acknowledgement".into(),
+                            "replay was canceled before acknowledgement".into(),
                         ));
                     }
                     result = result.map_err(|error| cancel_and_explain(&pending.replay, error));

@@ -53,8 +53,13 @@ impl BmpReplay {
     /// Whether this operation may still certify completion.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        !self.canceled.load(std::sync::atomic::Ordering::SeqCst)
-            && std::time::Instant::now() < self.deadline
+        !self.canceled.load(std::sync::atomic::Ordering::SeqCst) && !self.is_expired()
+    }
+
+    /// Whether the operation's time budget is spent, canceled or not.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
     }
 
     /// Cancel a failed operation, then report whether a collector's view may
@@ -76,8 +81,9 @@ impl BmpReplay {
     }
 
     /// Mark the reset, then report whether the manager may still clear views.
+    /// Only the BMP manager starts a reset; transport tests set the mark.
     #[must_use]
-    pub(crate) fn begin_view_reset(&self) -> bool {
+    pub fn begin_view_reset(&self) -> bool {
         self.begin_view_reset_around(|| {})
     }
 

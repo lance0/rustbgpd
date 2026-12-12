@@ -1451,8 +1451,8 @@ enum ReplayFailure {
     /// The RIB goes away between the reservation and the send.
     RibClosed,
     RibRefuses,
-    /// The RIB schedules the replay after its token expired.
-    RibTooLate,
+    /// The token is canceled before the RIB's acceptance is read.
+    ReplayCanceled,
     RibSilent,
     SessionEnds,
 }
@@ -1512,7 +1512,7 @@ async fn fail_replay(failure: ReplayFailure) -> (PeerCommandError, Vec<u8>) {
     if matches!(
         failure,
         ReplayFailure::RibRefuses
-            | ReplayFailure::RibTooLate
+            | ReplayFailure::ReplayCanceled
             | ReplayFailure::RibSilent
             | ReplayFailure::SessionEnds
     ) {
@@ -1527,7 +1527,7 @@ async fn fail_replay(failure: ReplayFailure) -> (PeerCommandError, Vec<u8>) {
                     "End-of-RIB is withheld",
                 )));
             }
-            ReplayFailure::RibTooLate => {
+            ReplayFailure::ReplayCanceled => {
                 replay.cancel();
                 let _ = reply.send(Ok(()));
             }
@@ -1558,7 +1558,10 @@ async fn replay_failure_after_the_reset_names_the_empty_collector_view() {
         (ReplayFailure::EnrollmentLost, "no eligible"),
         (ReplayFailure::RibClosed, "RIB manager is unavailable"),
         (ReplayFailure::RibRefuses, "End-of-RIB is withheld"),
-        (ReplayFailure::RibTooLate, "replay expired or was canceled"),
+        (
+            ReplayFailure::ReplayCanceled,
+            "replay was canceled before acknowledgement",
+        ),
         (ReplayFailure::SessionEnds, "replay scheduling canceled"),
     ] {
         let (error, types) = fail_replay(failure).await;
@@ -1578,6 +1581,37 @@ async fn replay_failure_after_the_reset_names_the_empty_collector_view() {
     };
     assert!(message.contains("timed out after 5s"), "{message}");
     assert!(message.ends_with(EMPTY_VIEW), "{message}");
+}
+
+/// However a replay ends once its budget is spent, the operator gets the
+/// timeout and its internal status, not a refusal.
+#[tokio::test]
+async fn replay_ending_after_its_budget_reports_a_timeout() {
+    let refusal = PeerCommandError::ReplayUnavailable("the operation expired".into());
+    for ending in [Some(Ok(())), Some(Err(refusal)), None] {
+        let case = format!("{ending:?}");
+        let (mut session, _rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+        let (token, _enrolled) = BmpReplay::new(Duration::ZERO);
+        assert!(!token.begin_view_reset(), "the token has expired");
+        let (reply, response) = oneshot::channel();
+        let mut operation = pending(&session, token);
+        operation.reply = Some(reply);
+        session.pending_replay = Some(operation);
+        match ending {
+            Some(result) => session.finish_outbound_replay(ReplayProgress::Scheduled(result)),
+            None => session.cancel_outbound_replay(),
+        }
+        assert!(session.pending_replay.is_none(), "{case}");
+        let error = response.await.unwrap().unwrap_err();
+        let PeerCommandError::CommandFailed(message) = error else {
+            panic!("{case}: a timeout is not a refusal: {error:?}");
+        };
+        assert_eq!(
+            message,
+            format!("replay_outbound timed out after 5s{EMPTY_VIEW}"),
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
