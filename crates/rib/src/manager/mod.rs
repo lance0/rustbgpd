@@ -2396,6 +2396,10 @@ pub(super) struct LiveSessionRecord {
     registration_orf_refresh: [bool; 2],
     negotiated_orf_recv: Vec<(Afi, Safi)>,
     negotiated_llgr_families: Vec<(Afi, Safi)>,
+    /// Per-family ORF WARN schedule. Lives with the session record, not the
+    /// filter set: a malformed entry empties the set and reaps it, while the
+    /// session still owns the warning history until it ends.
+    orf_warn_counts: HashMap<(Afi, Safi), [u64; 4]>,
     gr_context: Option<PeerSelectionDeferralContext>,
     exact_export_encoder: Option<Arc<dyn ExactExportEncoder>>,
     /// This session has sent its L2VPN/EVPN End-of-RIB since the peer's
@@ -2436,6 +2440,65 @@ pub(super) struct LiveSessionRecord {
     selection_initial_admitted_valid: bool,
     /// The neighbor's export-policy totals, installed with the registration.
     export_policy_counters: crate::update::ExportPolicyCounters,
+}
+
+#[cfg(test)]
+impl LiveSessionRecord {
+    /// Minimal live session for direct-handler tests: counts live here, so
+    /// the test does not need a full `PeerUp` registration.
+    pub(super) fn test_record(
+        peer_asn: u32,
+        outbound_tx: mpsc::Sender<OutboundRouteUpdate>,
+    ) -> Self {
+        Self {
+            session_id: 1,
+            registration_wait_since: None,
+            registration_policy_fallback: false,
+            registration_pcb_overflows: 0,
+            source_context: None,
+            peer_scope: crate::route::AspaContextId::DEFAULT,
+            peer_group: None,
+            outbound_tx,
+            peer_asn,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 254),
+            export_policy: None,
+            withheld_families: Vec::new(),
+            sendable_families: Vec::new(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            local_role: None,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            rs_control_asn: None,
+            add_path_send_families: Vec::new(),
+            add_path_send_max: 0,
+            add_path_send_limits: std::collections::HashMap::new(),
+            negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
+            suspended_orf: None,
+            registration_orf_refresh: [false; 2],
+            negotiated_llgr_families: Vec::new(),
+            orf_warn_counts: std::collections::HashMap::new(),
+            gr_context: None,
+            exact_export_encoder: None,
+            evpn_end_of_rib: false,
+            evpn_recovery_reset: None,
+            evpn_recovery_reset_receipt: None,
+            evpn_recovery_reset_retry_reported: false,
+            evpn_feed_completion: None,
+            evpn_admitted_count: 0,
+            group_recovery_fallback: None,
+            selection_initial_pending: false,
+            release_missing_admitted: [false; 2],
+            held_policy_page: [None; 2],
+            suspended_policy_duties: None,
+            selection_partial_pending: [false; 4],
+            selection_initial_admitted: [0; 8],
+            selection_partial_caught_up: false,
+            selection_initial_admitted_valid: false,
+            export_policy_counters: crate::update::ExportPolicyCounters::default(),
+        }
+    }
 }
 
 /// Keys one stale-exempt set or hold ledger holds at most. Past it the

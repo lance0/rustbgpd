@@ -297,7 +297,7 @@ fn source_v6_routes(source: Ipv6Addr, segments: &[u16]) -> Vec<Route> {
         .collect()
 }
 
-fn explain_export(
+pub(super) fn explain_export(
     manager: &mut RibManager,
     peer: PeerId,
     prefix: Prefix,

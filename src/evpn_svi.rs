@@ -536,6 +536,7 @@ mod tests {
             unscoped_apply_failures: rustbgpd_evpn::CurrentApplyFailureSummary::default(),
             bum_enforcement: vec![],
             ip_vrf_status: vec![],
+            ip_vrf_definitions: std::sync::Arc::new(rustbgpd_evpn::ip_vrf::IpVrfTable::default()),
             ip_vrf_routes: Some(rustbgpd_evpn::ip_vrf::IpVrfRouteDump::default()),
             managed_netdevs: vec![],
             ip_vrf_installed_routes: std::collections::HashMap::new(),

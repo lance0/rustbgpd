@@ -480,6 +480,11 @@ pub struct DataplaneReport {
     /// configured. Re-emitted on every report so the gRPC / CLI
     /// surfaces don't need to track transitions themselves.
     pub ip_vrf_status: Vec<IpVrfDataplaneStatus>,
+    /// The configured IP-VRF definitions for this pass. Unlike
+    /// `ip_vrf_status`, this includes a VRF whose readiness verdict could not
+    /// be read or was invalidated by an edit; consumers that need names and
+    /// the set of live VRFs read this table.
+    pub ip_vrf_definitions: std::sync::Arc<crate::ip_vrf::IpVrfTable>,
     /// Per-IP-VRF kernel-route observation snapshot for this pass
     /// (Gate 9 slice 6a). `Some(empty)` when no `[[evpn_ip_vrfs]]`
     /// are configured (success, zero observations); `None` when the
