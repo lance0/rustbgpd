@@ -2234,6 +2234,32 @@ impl PeerSession {
         }
     }
 
+    /// Withdraw even a withheld key: the RIB can still have its stale route
+    /// during replay. Only retention needs to know whether any were withheld.
+    fn withdraw_rejected_unicast(
+        &mut self,
+        withdrawn: &mut Vec<(Prefix, u32)>,
+        rejected: impl IntoIterator<Item = (Prefix, u32)>,
+    ) -> bool {
+        let mut withheld = false;
+        self.withdraw_rejected(
+            withdrawn,
+            rejected,
+            |&(prefix, _)| (super::prefix_afi(prefix), Safi::Unicast),
+            |session, &(prefix, id)| {
+                withheld |= !session.remember_rejected_path(prefix, id);
+                session.forget_known_path(prefix, id)
+            },
+        );
+        withheld
+    }
+
+    /// After received-limit admission, a tracked prefix has a rejected
+    /// identity exactly when it took a slot. No separate per-UPDATE set.
+    fn admitted_reject(&self, prefix: Prefix) -> bool {
+        !self.tracks_received(prefix) || self.has_rejected_identity(prefix)
+    }
+
     /// RFC 7606 treat-as-withdraw primitive: drop every announcement carried
     /// in the UPDATE, withdraw any previously accepted route those
     /// announcements replace, process the explicit withdrawals normally
@@ -2398,16 +2424,8 @@ impl PeerSession {
                 admission.permits(self, prefix, path_id, self.tracks_received(prefix))
             });
         }
-        self.withdraw_rejected(
-            &mut loop_withdrawn,
-            rejected_unicast.iter().copied(),
-            |&(p, _)| (super::prefix_afi(p), Safi::Unicast),
-            |session, &(p, id)| {
-                let known = session.forget_known_path(p, id);
-                session.remember_rejected_path(p, id);
-                known
-            },
-        );
+        let withheld =
+            self.withdraw_rejected_unicast(&mut loop_withdrawn, rejected_unicast.iter().copied());
         if self.import_explain_enabled {
             for &(prefix, path_id) in &loop_withdrawn {
                 let afi = match prefix {
@@ -2425,8 +2443,8 @@ impl PeerSession {
         }
         // LAN-472: the retention store follows the same conversion.
         // Explicit withdrawals (and replaced identities) clear any
-        // retained reject first, then every unicast announcement this
-        // UPDATE carried is retained under the shared gate reason —
+        // retained reject first, then every admitted unicast announcement
+        // is retained under the shared gate reason —
         // same-identity overlap nets to the reject, the current truth.
         if self.reject_retention_enabled {
             if !self.rejected_routes.is_empty() {
@@ -2442,6 +2460,9 @@ impl PeerSession {
                         path_id,
                     });
                 }
+            }
+            if withheld {
+                rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
             }
             if !rejected_unicast.is_empty() {
                 let entry = Self::gate_reject_entry(parsed, reject_reason, reject_detail, None);
@@ -4574,25 +4595,54 @@ impl PeerSession {
             }
         }
         // RFC 9324: explicit withdrawals and pre-policy safety rejections
-        // forget retained input. Applied after `Block` below, with the
-        // admitted denies captured here before they are consumed.
-        let (retention_forget, retention_admitted_denies) = if retention_active {
-            let forget: Vec<RetainedKey> = withdrawn
+        // forget retained input, even when the received limit is full.
+        let retention_forget: Vec<RetainedKey> = if retention_active {
+            withdrawn
                 .iter()
                 .chain(&otc_rejected_unicast)
                 .chain(&ownership_rejected_unicast)
                 .copied()
-                .collect();
-            (forget, denied_unicast.clone())
+                .collect()
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
+        // Only safety rejections mark withdrawn decisions. Import-policy
+        // denies keep their own decision.
+        let explicit = withdrawn.len();
+        let gate_withheld = self.withdraw_rejected_unicast(
+            &mut withdrawn,
+            otc_rejected_unicast
+                .iter()
+                .chain(&ownership_rejected_unicast)
+                .copied(),
+        );
+        if explain_enabled {
+            for &(prefix, path_id) in &withdrawn[explicit..] {
+                self.import_decision_cache
+                    .mark_withdrawn(&ImportDecisionKey {
+                        afi: super::prefix_afi(prefix),
+                        safi: Safi::Unicast,
+                        prefix,
+                        path_id,
+                    });
+            }
+        }
+        if self.withdraw_rejected_unicast(&mut withdrawn, denied_unicast.iter().copied()) {
+            rejected_retained.retain(|&(prefix, _, _)| self.admitted_reject(prefix));
+            if retention_active {
+                denied_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+            }
+        }
         // LAN-472: retain the pre-policy safety rejections under their
         // gate reason. One shared entry per gate, derived from the
         // bounded per-UPDATE prototype — the attribute summary is
         // identical across the rejected identities, so each identity
         // clones the ≤ 512 B prototype instead of re-deriving it.
         if retention_enabled {
+            if gate_withheld {
+                otc_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+                ownership_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+            }
             if let OtcIngressAction::DropUnicastAnnouncements(otc_reason) = otc_action
                 && !otc_rejected_unicast.is_empty()
             {
@@ -4619,35 +4669,6 @@ impl PeerSession {
                 }
             }
         }
-        // OTC and next-hop ownership rejections are disjoint; both mark
-        // withdrawn decisions. Import-policy denies keep their own decision.
-        let unicast_family =
-            |&(prefix, _): &(Prefix, u32)| (super::prefix_afi(prefix), Safi::Unicast);
-        let forget = |session: &mut Self, &(prefix, id): &(Prefix, u32)| {
-            session.remember_rejected_path(prefix, id);
-            session.forget_known_path(prefix, id)
-        };
-        let explicit = withdrawn.len();
-        self.withdraw_rejected(
-            &mut withdrawn,
-            otc_rejected_unicast
-                .into_iter()
-                .chain(ownership_rejected_unicast),
-            unicast_family,
-            forget,
-        );
-        if explain_enabled {
-            for &(prefix, path_id) in &withdrawn[explicit..] {
-                self.import_decision_cache
-                    .mark_withdrawn(&ImportDecisionKey {
-                        afi: super::prefix_afi(prefix),
-                        safi: Safi::Unicast,
-                        prefix,
-                        path_id,
-                    });
-            }
-        }
-        self.withdraw_rejected(&mut withdrawn, denied_unicast, unicast_family, forget);
         // Retain the policy denies (body + MP unicast), clear any stale
         // reject for identities accepted this UPDATE, then refresh the
         // gauge once. Empty when retention is disabled. Runs before
@@ -4686,7 +4707,7 @@ impl PeerSession {
             let admitted: std::collections::HashSet<RetainedKey> = announced
                 .iter()
                 .map(|route| (route.prefix, route.path_id))
-                .chain(retention_admitted_denies)
+                .chain(denied_unicast)
                 .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {

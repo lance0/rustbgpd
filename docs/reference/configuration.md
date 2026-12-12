@@ -4497,6 +4497,11 @@ fields are **restart-required per-peer** on reload; see
 [`reload-matrix.md`](reload-matrix.md) and the "Answer a member's 'why
 is my route filtered?'" runbook in [`OPERATIONS.md`](operations.md).
 
+When a received-prefix limit is full, `max_prefix_action = "block"` keeps
+new prefixes out of this store even if import policy or an inbound check
+rejects them. They cannot evict earlier rejections. Peers can still update
+a rejection for a prefix that already occupies a slot.
+
 The same bounded store is the authority for RFC 9972 BMP policy-rejection
 statistics (type 22). With retention enabled and zero evictions since the
 session reset, each negotiated IPv4/IPv6-unicast family is reported with its
