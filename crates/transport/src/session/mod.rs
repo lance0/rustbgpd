@@ -1247,6 +1247,54 @@ fn initialize_route_safety_metric_series(
     metrics.initialize_update_malformed_series(peer_label);
 }
 
+#[cfg(test)]
+thread_local! {
+    static IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_import_nexthop_local_addr_lookups() {
+    IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn import_nexthop_local_addr_lookups() -> usize {
+    IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// Per-UPDATE lazy lookup for the session's local TCP address.
+///
+/// Lives on the stack for a single `process_update` call rather than on
+/// `PeerSession`, so it cannot go stale across reconnects, never invokes
+/// `getsockname(2)` when no route uses `NextHopAction::Self_`, and calls
+/// `getsockname(2)` at most once per UPDATE even when many routes rewrite
+/// their next hop to self.
+#[derive(Clone, Copy, Default)]
+enum LazyLocalAddr {
+    #[default]
+    Unresolved,
+    Resolved(Option<IpAddr>),
+}
+
+impl LazyLocalAddr {
+    fn get(&mut self, read_half: Option<&OwnedReadHalf>) -> Option<IpAddr> {
+        match *self {
+            Self::Resolved(addr) => addr,
+            Self::Unresolved => {
+                let addr = read_half
+                    .and_then(|h| {
+                        #[cfg(test)]
+                        IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS.with(|count| count.set(count.get() + 1));
+                        h.local_addr().ok()
+                    })
+                    .map(|a| a.ip());
+                *self = Self::Resolved(addr);
+                addr
+            }
+        }
+    }
+}
+
 /// Resolve next-hop for import policy modifications.
 ///
 /// `NextHopAction::Self_` uses the local TCP address (or router-id as
@@ -1260,16 +1308,20 @@ fn resolve_import_nexthop(
     original: IpAddr,
     prefix: Prefix,
     read_half: Option<&OwnedReadHalf>,
+    local_addr: &mut LazyLocalAddr,
     config: &TransportConfig,
 ) -> IpAddr {
-    let local = read_half.and_then(|h| h.local_addr().ok()).map(|a| a.ip());
     match nh_action {
-        Some(rustbgpd_policy::NextHopAction::Self_) if matches!(prefix, Prefix::V6(_)) => local
-            .filter(IpAddr::is_ipv6)
-            .or(config.local_ipv6_nexthop.map(IpAddr::V6))
-            .unwrap_or(original),
         Some(rustbgpd_policy::NextHopAction::Self_) => {
-            local.unwrap_or(IpAddr::V4(config.peer.local_router_id))
+            let local = local_addr.get(read_half);
+            if matches!(prefix, Prefix::V6(_)) {
+                local
+                    .filter(IpAddr::is_ipv6)
+                    .or(config.local_ipv6_nexthop.map(IpAddr::V6))
+                    .unwrap_or(original)
+            } else {
+                local.unwrap_or(IpAddr::V4(config.peer.local_router_id))
+            }
         }
         Some(rustbgpd_policy::NextHopAction::Specific(addr)) => *addr,
         None => original,
