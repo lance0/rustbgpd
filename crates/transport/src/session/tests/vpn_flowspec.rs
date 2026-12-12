@@ -480,6 +480,7 @@ async fn vpn_and_global_flowspec_leave_in_separate_updates() {
         is_stale: false,
         is_llgr_stale: false,
         path_id: 0,
+        received_as_path: None,
     };
     session.send_route_update(OutboundRouteUpdate {
         exact_export_snapshot: Some(session.publish_export_profile()),
@@ -580,6 +581,7 @@ async fn a_vpn_flowspec_batch_sends_every_section() {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         }],
         end_of_rib: vec![(Afi::Ipv4, Safi::FlowSpecVpn)],
         ..OutboundRouteUpdate::default()
@@ -640,6 +642,7 @@ async fn dual_stack_vpn_and_global_flowspec_batches_keep_each_family_separate() 
                 is_stale: false,
                 is_llgr_stale: false,
                 path_id: 0,
+                received_as_path: None,
             }
         })
         .collect();

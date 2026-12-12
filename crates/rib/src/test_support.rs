@@ -163,6 +163,7 @@ pub(crate) fn make_flowspec_route(peer: Ipv4Addr) -> FlowSpecRoute {
         is_stale: false,
         is_llgr_stale: false,
         path_id: 0,
+        received_as_path: None,
     }
 }
 

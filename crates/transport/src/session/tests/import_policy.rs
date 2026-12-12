@@ -1886,3 +1886,84 @@ async fn import_change_without_route_refresh_is_refused_by_the_session() {
         .expect("a peer with Route Refresh takes the change");
     assert_eq!(session.import_policy, None);
 }
+
+/// The `FlowSpec` route must keep the path as received, not the prepended path
+/// stored by import policy, so RIB validation can compare neighbor ASes.
+#[tokio::test]
+async fn flowspec_receive_keeps_the_pre_policy_path() {
+    use rustbgpd_wire::attribute::MpReachNlri;
+
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut statement = retention_statement(None, PolicyAction::Permit);
+    statement.modifications.as_path_prepend = vec![rustbgpd_policy::AsPathPrepend::asn(64999, 1)];
+    session.install_import_policy(Some(PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Deny,
+    }])));
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::FlowSpec)];
+    session.negotiated = Some(Arc::new(negotiated));
+
+    let rule = FlowSpecRule {
+        components: vec![FlowSpecComponent::IpProtocol(vec![NumericMatch {
+            end_of_list: true,
+            and_bit: false,
+            lt: false,
+            gt: false,
+            eq: true,
+            value: 6,
+        }])],
+    };
+    let received = AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65002])],
+    };
+    let update = rustbgpd_wire::UpdateMessage::build(
+        &[],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(received.clone()),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                link_local_next_hop: None,
+                announced: vec![],
+                flowspec_announced: vec![rule],
+                evpn_announced: vec![],
+                bgpls_announced: vec![],
+                labeled_announced: vec![],
+                vpn_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            })),
+        ],
+        true,
+        false,
+        rustbgpd_wire::Ipv4UnicastMode::Body,
+    );
+    session.process_update(update).await;
+
+    let mut route = None;
+    while let Ok(message) = rib_rx.try_recv() {
+        if let RibUpdate::RoutesReceived {
+            flowspec_announced, ..
+        } = message
+            && let Some(announced) = flowspec_announced.into_iter().next()
+        {
+            route = Some(announced);
+        }
+    }
+    let route = route.expect("permitted FlowSpec route reaches the RIB");
+    assert_eq!(
+        route.as_path(),
+        Some(&AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64999, 65002])],
+        })
+    );
+    assert_eq!(
+        route.validation_as_path(),
+        Some(&received),
+        "validation sees the path as received"
+    );
+}
