@@ -1129,10 +1129,13 @@ pub struct PeerManager {
     /// retries these; the actor drops an entry once its claim is gone or a
     /// newer retention supersedes it.
     outstanding_import_retention: BTreeSet<PeerKey>,
-    /// True inside an explicit outer import-retention scope. Inner applies
-    /// never open one; honor fan-outs consult it so they cannot drain a
-    /// transaction they run inside.
-    import_retention_scope_open: bool,
+    /// The explicit outer import-retention scope, while one is open. Inner
+    /// applies never open one; honor fan-outs consult it so they cannot drain
+    /// a transaction they run inside.
+    import_retention_scope: Option<policy::ImportRetentionScope>,
+    /// How often an edit waited for room in the RIB's queue.
+    #[cfg(test)]
+    rib_room_checks: usize,
     /// Resolved dynamic neighbor ranges for prefix-based auto-accept.
     dynamic_ranges: Vec<DynamicRange>,
     /// Current number of active dynamic peers (for limit enforcement).
@@ -2354,7 +2357,9 @@ impl PeerManager {
             staged_policy_routes_prior: None,
             pending_import_retention: BTreeSet::new(),
             outstanding_import_retention: BTreeSet::new(),
-            import_retention_scope_open: false,
+            import_retention_scope: None,
+            #[cfg(test)]
+            rib_room_checks: 0,
             dynamic_ranges: Self::parse_dynamic_ranges(&current_config),
             dynamic_peer_count: 0,
             neighbor_counters: BTreeMap::new(),

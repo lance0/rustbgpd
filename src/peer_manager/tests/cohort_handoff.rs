@@ -3941,7 +3941,7 @@ fn restore_recording_session(
                         .push(policy.map(|policy| *policy));
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::UpdateExportPolicy { policy, reply } => {
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     let attempt = {
                         let mut exports = log.exports.lock().unwrap();
                         exports.push(policy.map(|policy| *policy));
@@ -4482,7 +4482,7 @@ fn post_commit_rollback_test_session(
                 PeerCommand::UpdateImportPolicy { install, reply, .. } => {
                     (install == ImportPolicyInstall::Restore, reply)
                 }
-                PeerCommand::UpdateExportPolicy { policy, reply } => (policy.is_none(), reply),
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => (policy.is_none(), reply),
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     let result = if encode.is_none() && !rejected {
                         rejected = true;

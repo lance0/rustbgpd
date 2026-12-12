@@ -520,7 +520,7 @@ async fn hot_update_peer_forwards_and_records_family_max_prefix_limits() {
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
             match command {
-                PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     let _ = seen_tx.send(config.max_prefixes_family);
                     let _ = reply.send(Ok(false));
                 }

@@ -606,7 +606,7 @@ fn recording_runtime_config_handle() -> (PeerHandle, mpsc::UnboundedReceiver<u16
         while let Some(command) = command_rx.recv().await {
             let command = super::test_support::acknowledge_test_shutdown(command);
             match command {
-                PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     let _ = seen_tx.send(config.gr_peer_restart_time_max);
                     let _ = reply.send(Ok(false));
                 }
