@@ -90,6 +90,22 @@ pub(super) enum CollisionHold {
     Claimed(Vec<Action>),
 }
 
+/// Fit a NOTIFICATION to the peer's advertised receive limit. RFC 8654 §5:
+/// to a peer that did not advertise Extended Messages, a NOTIFICATION MUST
+/// NOT exceed 4,096 octets. Keep the code and subcode; drop the diagnostic
+/// data when it does not fit.
+pub(super) fn fit_notification(
+    mut notification: rustbgpd_wire::NotificationMessage,
+    max_message_len: u16,
+) -> (rustbgpd_wire::NotificationMessage, usize) {
+    if notification.encoded_len() > usize::from(max_message_len) {
+        let omitted = std::mem::take(&mut notification.data).len();
+        (notification, omitted)
+    } else {
+        (notification, 0)
+    }
+}
+
 impl PeerSession {
     pub(super) fn collision_verdict_pending(&self) -> bool {
         matches!(
@@ -1001,10 +1017,10 @@ impl PeerSession {
         let notification_limit = self.outbound_max_message_len();
         let mut notification_pdu = actions.iter().find_map(|action| {
             if let Action::SendNotification(notification) = action {
-                let (fitted, _) = notification.fitted_to_limit(notification_limit);
+                let (notification, _) = fit_notification(notification.clone(), notification_limit);
                 Some(
                     rustbgpd_wire::encode_message_with_limit(
-                        &Message::Notification(fitted),
+                        &Message::Notification(notification),
                         notification_limit,
                     )
                     .map(bytes::BytesMut::freeze),
@@ -1079,7 +1095,7 @@ impl PeerSession {
                         .record_message_sent(&self.peer_label, "keepalive");
                 }
                 Action::SendNotification(notif) => {
-                    let (notif, omitted) = notif.fitted_to_limit(notification_limit);
+                    let (notif, omitted) = fit_notification(notif, notification_limit);
                     if omitted > 0 {
                         warn!(
                             peer = %self.peer_label,
@@ -1105,39 +1121,31 @@ impl PeerSession {
                                 None
                             }
                         };
-                    let msg = Message::Notification(notif);
-                    let encoded = notification_pdu.take().unwrap_or_else(|| {
-                        rustbgpd_wire::encode_message_with_limit(&msg, notification_limit)
-                            .map(bytes::BytesMut::freeze)
-                    });
-                    let sent = encoded
-                        .map_err(crate::TransportError::from)
-                        .and_then(|pdu| self.enqueue_priority_encoded(&msg, pdu));
-                    if let Err(e) = sent {
-                        warn!(peer = %self.peer_label, error = %e, "failed to send NOTIFICATION");
-                        // Continue — we're tearing down anyway. A NOTIFICATION
-                        // that never reached the peer is not recorded as sent.
-                        continue;
-                    }
                     self.log_notification(
                         SessionNotificationDirection::Sent,
-                        match &msg {
-                            Message::Notification(notif) => notif,
-                            _ => unreachable!("constructed as notification"),
-                        },
+                        &notif,
                         shutdown_reason.as_deref(),
                     );
                     self.record_notification_cause(
                         SessionNotificationDirection::Sent,
-                        match &msg {
-                            Message::Notification(notif) => notif,
-                            _ => unreachable!("constructed as notification"),
-                        },
+                        &notif,
                         shutdown_reason.as_deref(),
                     );
                     // RFC 8538: track outbound Hard Reset to bypass GR
                     if code == NotificationCode::Cease && subcode == cease_subcode::HARD_RESET {
                         self.sent_hard_reset = true;
+                    }
+                    let msg = Message::Notification(notif);
+                    let encoded = notification_pdu.take().unwrap_or_else(|| {
+                        rustbgpd_wire::encode_message_with_limit(&msg, notification_limit)
+                            .map(bytes::BytesMut::freeze)
+                    });
+                    if let Err(e) = encoded
+                        .map_err(crate::TransportError::from)
+                        .and_then(|pdu| self.enqueue_priority_encoded(&msg, pdu))
+                    {
+                        warn!(peer = %self.peer_label, error = %e, "failed to send NOTIFICATION");
+                        // Continue — we're tearing down anyway
                     }
                     self.emit_notification_event(
                         SessionNotificationDirection::Sent,

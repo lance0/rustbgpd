@@ -581,8 +581,6 @@ async fn received_notification_events_report_direct_and_hard_reset_shutdown_reas
     ] {
         let expected_subcode = notification.subcode;
         let mut session = make_test_session(65001, 65002);
-        let (client, _server) = connected_stream_pair().await;
-        session.test_install_stream(client);
         let (event_tx, mut event_rx) = mpsc::channel(2);
         session.session_event_tx = Some(event_tx);
         session.read_buf.buf.extend_from_slice(
@@ -688,8 +686,6 @@ async fn locally_sent_notification_events_report_direct_and_hard_reset_shutdown_
     ] {
         let expected_subcode = notification.subcode;
         let mut session = make_test_session(65001, 65002);
-        let (client, _server) = connected_stream_pair().await;
-        session.test_install_stream(client);
         let (event_tx, mut event_rx) = mpsc::channel(2);
         session.session_event_tx = Some(event_tx);
 
@@ -3464,6 +3460,23 @@ async fn a_malformed_orf_capability_rejects_the_open_before_negotiation() {
     );
 }
 
+fn oversized_bad_mp_update_frame() -> Vec<u8> {
+    let mut value = vec![0u8, 1, 0, 1, 255];
+    value.resize(5_000, 0);
+    let mut attr = vec![0x90, 14];
+    attr.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+    attr.extend_from_slice(&value);
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&u16::try_from(attr.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&attr);
+    let mut frame = Vec::with_capacity(19 + body.len());
+    frame.extend_from_slice(&[0xff; 16]);
+    frame.extend_from_slice(&u16::try_from(19 + body.len()).unwrap().to_be_bytes());
+    frame.push(2);
+    frame.extend_from_slice(&body);
+    frame
+}
+
 async fn establish_with_extended(session: &mut PeerSession, extended: bool) {
     session.drive_fsm(Event::ManualStart).await;
     let mut capabilities = vec![
@@ -3489,6 +3502,19 @@ async fn establish_with_extended(session: &mut PeerSession, extended: bool) {
     assert_eq!(session.fsm.state(), SessionState::Established);
 }
 
+async fn receive_oversized_update(session: &mut PeerSession, server: &mut TcpStream) {
+    let frame = oversized_bad_mp_update_frame();
+    assert!(frame.len() > rustbgpd_wire::MAX_MESSAGE_LEN as usize);
+    let total = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    server.write_all(&frame).await.unwrap();
+    while session.read_buf.buf.len() < total {
+        crate::session::io::read_tcp(&mut session.read_half, &mut session.read_buf.buf)
+            .await
+            .unwrap();
+    }
+    session.process_read_buffer().await;
+}
+
 #[tokio::test]
 async fn oversized_notification_without_extended_message_drops_data() {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -3499,17 +3525,7 @@ async fn oversized_notification_without_extended_message_drops_data() {
     session.session_event_tx = Some(event_tx);
     let before = session.config.neighbor_counters.notifications_sent();
 
-    let mut data = vec![0x80, 14, 0x13, 0x88, 0, 1];
-    data.resize(5_004, 0);
-    session
-        .execute_actions(vec![Action::SendNotification(
-            rustbgpd_wire::NotificationMessage::new(
-                NotificationCode::UpdateMessage,
-                rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
-                bytes::Bytes::from(data),
-            ),
-        )])
-        .await;
+    receive_oversized_update(&mut session, &mut server).await;
     let notification = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         read_until_notification(&mut server),
@@ -3521,11 +3537,14 @@ async fn oversized_notification_without_extended_message_drops_data() {
         notification.subcode,
         rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
     );
-    assert!(notification.data.is_empty(), "data must be dropped");
+    assert!(
+        notification.data.is_empty(),
+        "data must be dropped, got {} bytes",
+        notification.data.len()
+    );
     assert_eq!(
         session.config.neighbor_counters.notifications_sent(),
-        before + 1,
-        "one NOTIFICATION is recorded sent"
+        before + 1
     );
     let event = event_rx.try_recv().expect("one sent-notification event");
     assert_eq!(event.direction, SessionNotificationDirection::Sent);
@@ -3543,17 +3562,7 @@ async fn oversized_notification_with_extended_message_keeps_data() {
     session.test_install_stream(client);
     establish_with_extended(&mut session, true).await;
 
-    let mut data = vec![0x80, 14, 0x13, 0x88, 0, 1];
-    data.resize(5_004, 0);
-    session
-        .execute_actions(vec![Action::SendNotification(
-            rustbgpd_wire::NotificationMessage::new(
-                NotificationCode::UpdateMessage,
-                rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
-                bytes::Bytes::from(data),
-            ),
-        )])
-        .await;
+    receive_oversized_update(&mut session, &mut server).await;
     let raw = loop {
         let raw = read_single_raw_bgp_message(&mut server).await;
         if raw[18] == 3 {
@@ -3561,7 +3570,6 @@ async fn oversized_notification_with_extended_message_keeps_data() {
         }
     };
     assert_eq!(raw.len(), 19 + 2 + 5_004, "complete attribute is echoed");
-    assert_eq!(raw[18], 3, "NOTIFICATION message type");
     assert_eq!(raw[19], NotificationCode::UpdateMessage.as_u8());
     assert_eq!(
         raw[20],
