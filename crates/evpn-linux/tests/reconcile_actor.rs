@@ -12624,6 +12624,97 @@ async fn remote_fdb_confirm_cap_advances_cursor_and_stops_after_one_round() {
     h.shutdown().await;
 }
 
+/// A withdrawal in the middle of a round, for a MAC the round has already
+/// passed, runs after one more round and not at the next periodic read.
+#[tokio::test(start_paused = true)]
+async fn withdrawal_behind_the_confirm_cursor_gets_one_more_round() {
+    const N: u32 = 1_100;
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(50),
+        periodic_dump: Duration::from_secs(600),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let build = |first: u32| {
+        let mut b = RemoteMacTable::builder();
+        for i in first..=N {
+            b.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+                .unwrap();
+        }
+        b.build()
+    };
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), build(1)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    for i in 1..=N {
+        h.handle
+            .omit_remote_self_persistent(vni(100), None, numbered_mac(i));
+    }
+
+    let lookups0 = h.handle.remote_fdb_lookup_calls();
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), build(1)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups0, 1_000);
+    h.intent_tx
+        .send(intent(3, skipped_row_instances(), build(2)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), numbered_mac(1)));
+
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), numbered_mac(1)),
+        "the withdrawal must not wait for the periodic read"
+    );
+    assert_eq!(
+        h.handle.remote_fdb_lookup_calls() - lookups0,
+        2 * u64::from(N),
+        "one round, then one more"
+    );
+    h.handle.clear_omit_remote_self_persistent();
+    h.shutdown().await;
+}
+
+/// A kernel without single-row reads: the dump decides, so a row that lost
+/// its VXLAN half is repaired.
+#[tokio::test(start_paused = true)]
+async fn unsupported_lookup_leaves_the_repair_to_the_dump() {
+    for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            periodic_dump: Duration::from_secs(600),
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let mut b = RemoteMacTable::builder();
+        b.insert(vni(100), mac(1), entry("10.0.0.2", None)).unwrap();
+        let table = b.build();
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), table.clone()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+
+        h.handle.pre_load_fdb(vni(100), master_only_row(mac(1)));
+        h.handle.set_remote_fdb_lookup_errno(Some(errno));
+        let lookups0 = h.handle.remote_fdb_lookup_calls();
+        h.intent_tx
+            .send(intent(2, skipped_row_instances(), table))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(h.handle.remote_fdb_lookup_calls() > lookups0);
+        let snapshot = h.handle.kernel_snapshot();
+        assert_eq!(
+            snapshot.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            Some(ipa("10.0.0.2")),
+            "errno {errno}: the VXLAN half was not repaired"
+        );
+        h.shutdown().await;
+    }
+}
+
 /// Per-pass 1 s duration limit: slow successful lookups stop after ~1 s and
 /// resume via cursor on the follow-up pass.
 #[tokio::test(start_paused = true)]
@@ -12685,6 +12776,30 @@ async fn remote_fdb_confirm_respects_one_second_duration_cap() {
     h.handle.set_remote_fdb_lookup_delay(None);
     h.handle.clear_omit_remote_self_persistent();
     h.shutdown().await;
+}
+
+/// Flood rows need no lookup, so a kernel that does not answer the lookup of
+/// a suspect row must not strand them at shutdown.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_deletes_flood_rows_before_suspect_lookups() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut b = RemoteMacTable::builder();
+    b.insert(vni(100), mac(1), entry("10.0.0.2", None)).unwrap();
+    let table = b
+        .build()
+        .with_flood_vteps(BTreeMap::from([(vni(100), flood_set(&["10.0.0.2"]))]));
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table))
+        .unwrap();
+    wait_for_flood(&mut h, &["10.0.0.2"]).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+    h.handle
+        .set_remote_fdb_lookup_delay(Some(Duration::from_secs(60)));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(handle.kernel_flood_dsts(vni(100)).is_empty());
 }
 
 /// Finding 5: shutdown deletes dump-proved healthy rows BEFORE running keyed
