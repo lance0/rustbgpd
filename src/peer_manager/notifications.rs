@@ -248,6 +248,7 @@ impl PeerManager {
         let (aborted, _) = self
             .peers
             .replace_handle(peer_key, replacement, new_session_id)?;
+        let registration = aborted.rib_registration_state();
         self.transfer_restored_primary(peer_key, old_session_id, new_session_id);
         // Join cancellation before publishing PeerDown, so the old actor
         // emits nothing new behind the fence. What it already held follows
@@ -255,6 +256,11 @@ impl PeerManager {
         // Established; the RIB drops route messages from a session it no
         // longer registers.
         let panic = aborted.join_exited().await;
+        if let Some(managed) = self.peers.get(peer_key) {
+            managed
+                .handle()
+                .inherit_rib_registration(&registration, old_session_id);
+        }
 
         // The aborted session retires itself in the RIB, but this send stays:
         // it is on this actor's ordered lane, ahead of the barrier or Enable
@@ -268,17 +274,14 @@ impl PeerManager {
         // however long the mailbox delays it.
         //
         // Without `wait_for_rib` a full mailbox defers this one as a late
-        // end as well, so the replacement's `PeerUp` can reach the RIB
-        // first. The dead session's routes are still withdrawn by its own
-        // hand-off: its drop sent the open epoch's late `PeerDown` at once
-        // or through a queued mailbox reservation, ahead of the replacement's
-        // `PeerUp` a BGP handshake later, so it reaches the RIB while the
-        // dead session is still registered and runs the full teardown. The
-        // registration reset alone would not: it keeps a graceful-restart
-        // peer's Adj-RIB-In. This late end then finds the dead session no
-        // longer registered and is discarded by session ID; it purges no
-        // retention an earlier session of the peer owns. A waited send
-        // keeps reads queued while the peer's session identity is mid-swap.
+        // end as well. The replacement inherits the dead session's
+        // registration tail, so its `PeerUp` waits behind the hand-off's
+        // held messages and end. The hand-off's late `PeerDown` therefore
+        // reaches the RIB while the dead session is still registered and
+        // runs the full teardown; the registration reset alone would not,
+        // because it keeps a graceful-restart peer's Adj-RIB-In. A waited
+        // send keeps reads queued while the peer's session identity is
+        // mid-swap.
         if !wait_for_rib {
             self.defer_retired_session_down(peer_key, old_session_id);
         } else if self
@@ -455,11 +458,10 @@ impl PeerManager {
     /// does not wait for mailbox room: a policy walk serves this handler
     /// where its stall detector is not polled. With room, the dead epoch is
     /// closed in the RIB before the new one's `PeerUp`. With the mailbox
-    /// full, the `PeerDown` is deferred as a late end and the `PeerUp` can
-    /// arrive first. The dead session's routes are then withdrawn by its own
-    /// drop hand-off, whose late `PeerDown` was queued ahead of the `PeerUp`
-    /// and arrives while that session is still registered; this actor's
-    /// late end is discarded by session ID.
+    /// full, the `PeerDown` is deferred as a late end. The replacement
+    /// inherits the dead session's registration tail, so its `PeerUp` waits
+    /// for the hand-off's held messages and end; the end is then applied
+    /// while its session ID is still registered.
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered decision: which exit retires, which is replaced, and whether the replacement starts"

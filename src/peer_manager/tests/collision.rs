@@ -4254,6 +4254,83 @@ async fn replacement_names_the_last_session_the_rib_registered() {
     assert_eq!(named, Some(registered));
 }
 
+/// A crash replacement inherits the aborted primary's pending RIB hand-off
+/// tail: with the mailbox full its `PeerUp` must wait behind the held end.
+#[tokio::test]
+async fn respawn_inherits_the_aborted_primary_rib_tail() {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    // Keep the RIB mailbox full so the aborted session's hand-off publishes a
+    // tail instead of delivering its end.
+    let (rib_tx, mut rib_rx) = mpsc::channel(1);
+    let manager_rib_tx = rib_tx.clone();
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 255, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        manager_rib_tx,
+        None,
+    );
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = mgr.allocate_session_id();
+    insert_test_managed_peer_with_asn(
+        &mut mgr,
+        peer_addr,
+        65002,
+        fake_peer_handle(
+            peer_addr,
+            SessionState::Active,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+        false,
+    );
+    let (_first, _first_tx) = establish_inbound(&mut mgr, &mut rib_rx, peer_addr).await;
+    let aborted = mgr.peers[&key(peer_addr)].session_id();
+    // No RIB actor drains this: reserve the only slot.
+    rib_tx
+        .try_send(rustbgpd_rib::RibUpdate::PeerDown {
+            peer: rustbgpd_rib::PeerId::from_addr(peer_addr),
+            session_id: 0,
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    mgr.peers
+        .get_mut(&key(peer_addr))
+        .unwrap()
+        .transport_config
+        .remote_addr = listener.local_addr().unwrap();
+    mgr.replace_unstoppable_primary(&key(peer_addr), false)
+        .await;
+    let replacement = mgr.peers[&key(peer_addr)].handle().rib_registration_state();
+    tokio::time::timeout(Duration::from_millis(50), replacement.delivered())
+        .await
+        .expect_err("the replacement must wait behind the aborted session's held end");
+    assert_eq!(
+        mgr.peers[&key(peer_addr)]
+            .handle()
+            .rib_registration_owner(mgr.peers[&key(peer_addr)].session_id()),
+        Some(aborted)
+    );
+
+    // A second crash while the first replacement still waits inherits the
+    // same tail, and a gone RIB releases it instead of hanging forever.
+    mgr.replace_unstoppable_primary(&key(peer_addr), false)
+        .await;
+    let second = mgr.peers[&key(peer_addr)].handle().rib_registration_state();
+    tokio::time::timeout(Duration::from_millis(50), second.delivered())
+        .await
+        .expect_err("the second replacement still waits behind the tail");
+    drop(rib_rx);
+    tokio::time::timeout(Duration::from_secs(1), second.delivered())
+        .await
+        .expect("a gone RIB releases the tail");
+    drop(listener);
+}
+
 /// The respawn after an unstoppable primary is aborted is a replacement
 /// too: once the fresh session is started and establishes, its `PeerUp`
 /// names the aborted primary. The respawn is an active session, so the
@@ -4300,6 +4377,13 @@ async fn respawn_after_an_aborted_primary_names_the_session_it_supersedes() {
     mgr.replace_unstoppable_primary(&key(peer_addr), true).await;
     let respawned = mgr.peers[&key(peer_addr)].session_id();
     assert_ne!(respawned, aborted);
+    assert_eq!(
+        mgr.peers[&key(peer_addr)]
+            .handle()
+            .rib_registration_owner(respawned),
+        Some(aborted),
+        "the replacement inherits the aborted primary's RIB registration"
+    );
     mgr.peers[&key(peer_addr)]
         .handle()
         .start_timeout(Duration::from_secs(5))
