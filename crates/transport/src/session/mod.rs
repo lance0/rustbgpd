@@ -385,6 +385,18 @@ pub(crate) struct PeerSession {
     /// `select!` so writer-exit (clean shutdown, TCP error, or RFC 9687
     /// send-hold expiry) surfaces as a TCP-disconnect event.
     writer_join: Option<writer::WriterJoin>,
+    /// Whether a new dial has started since the current `writer_join`'s
+    /// connection was installed. A reader that sees a plain end of stream
+    /// records no error, so the writer's I/O error is the only reason that
+    /// connection ended and is kept in `last_error`. Once a dial has started
+    /// the exit is an old connection's and must not touch the new attempt.
+    /// Set at dial start, cleared when a writer is installed.
+    writer_superseded: bool,
+    /// Test-only: fired after the run loop has fully handled one observed
+    /// writer exit, so a test can order its assertions without a sleep. The
+    /// value is whether that exit was a write I/O error.
+    #[cfg(test)]
+    pub(super) writer_exit_observed: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
     read_buf: ReadBuffer,
     timers: Timers,
     metrics: BgpMetrics,
@@ -2809,6 +2821,9 @@ impl PeerSession {
             inbound_gtsm_gate_pending,
             gtsm_open_ack_gate: None,
             connect_task: None,
+            writer_superseded: false,
+            #[cfg(test)]
+            writer_exit_observed: None,
             connect_failure_episode: ConnectFailureEpisode::default(),
             outbound_rx,
             outbound_tx,
@@ -3345,6 +3360,46 @@ impl PeerSession {
         &mut self,
         join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
     ) {
+        // In Connect or Active with no connection installed, an exiting
+        // writer belongs to a connection that has already ended: a
+        // replacement dial is in flight or has failed, or the reader already
+        // recorded this connection's failure. It must not change the state,
+        // the failure count or the retry timer. Its I/O error is kept as
+        // `last_error` only if no dial has started since that connection (a
+        // plain end of stream leaves the reader with no reason); after a dial
+        // has started it says nothing about the current attempt.
+        if self.read_half.is_none()
+            && matches!(
+                self.fsm.state(),
+                SessionState::Connect | SessionState::Active
+            )
+        {
+            if matches!(&join_result, Err(error) if error.is_panic()) {
+                warn!(
+                    peer = %self.peer_label,
+                    "an ended connection's writer task panicked"
+                );
+            } else {
+                debug!(
+                    peer = %self.peer_label,
+                    "discarding an ended connection's writer exit"
+                );
+            }
+            if !self.writer_superseded
+                && let Ok(Err(writer::WriterExit::Io(error))) = &join_result
+            {
+                let cause = crate::handle::SessionFailureCause::WriterIo(error.kind());
+                self.set_last_error(cause.to_string());
+            }
+            // The expiry did happen; only its effect on the session is dropped.
+            if matches!(
+                join_result,
+                Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
+            ) {
+                self.metrics.record_send_hold_expiration(&self.peer_label);
+            }
+            return;
+        }
         // A local Cease/8 cause owns the diagnostic until the writer exit
         // resulting from that teardown is observed. Taking the latch here
         // preserves the cause through this match while allowing a later,
@@ -3834,7 +3889,13 @@ impl PeerSession {
                 // prevent the second-poll panic.
                 join_result = io::await_writer_join(writer_join), if writer_join.is_some() => {
                     self.writer_join = None;
+                    #[cfg(test)]
+                    let was_io = matches!(&join_result, Ok(Err(writer::WriterExit::Io(_))));
                     self.handle_writer_exit(join_result).await;
+                    #[cfg(test)]
+                    if let Some(observed) = &self.writer_exit_observed {
+                        let _ = observed.send(was_io);
+                    }
                 }
 
                 completed = replay::poll_completion(pending_replay, writer_completed), if pending_replay.is_some() => {
@@ -3971,6 +4032,7 @@ impl PeerSession {
         self.writer_teardown_tx = Some(handle.teardown_tx);
         self.writer_close_started = Some(handle.close_started);
         self.writer_join = Some(handle.join);
+        self.writer_superseded = false;
         self.drive_fsm(Event::TcpConnectionConfirmed).await;
     }
 }
@@ -4004,6 +4066,7 @@ impl PeerSession {
         self.writer_teardown_tx = Some(handle.teardown_tx);
         self.writer_close_started = Some(handle.close_started);
         self.writer_join = Some(handle.join);
+        self.writer_superseded = false;
     }
 }
 
