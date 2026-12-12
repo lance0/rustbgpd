@@ -498,8 +498,7 @@ async fn connection_reset_in_open_sent_counts_one_failure() {
         // Run until the reset moved the session to `Active`, then give the
         // same connection's writer a bounded window to report its exit. The
         // fast retry is one second away, so the window ends before it.
-        let mut exit = None;
-        tokio::select! {
+        let exit = tokio::select! {
             _ = session.run() => panic!("run ended"),
             observed = async {
                 loop {
@@ -511,8 +510,8 @@ async fn connection_reset_in_open_sent_counts_one_failure() {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
                 tokio::time::timeout(Duration::from_millis(400), observed_rx.recv()).await
-            } => exit = observed.ok().flatten(),
-        }
+            } => observed.ok().flatten(),
+        };
         accept.abort();
         assert_eq!(
             session.fsm.connect_retry_counter(),
