@@ -6736,9 +6736,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         });
                         let released =
                             single_dst && self.state.owned.record_withdrawn(*vni, *mac).is_some();
-                        // The repair marker is only valid with a
-                        // single-dst receipt; never leave it behind.
-                        self.state.repaired_self.remove(&(*vni, *vlan, *mac));
+                        // Never leave the marker behind without a receipt. A
+                        // MAC that was on this group before keeps both: this
+                        // pass then sees from the marker that a full pair on
+                        // the row is not ours.
+                        if self
+                            .state
+                            .owned
+                            .get(*vni, *mac)
+                            .is_none_or(|entry| entry.vlan != *vlan)
+                        {
+                            self.state.repaired_self.remove(&(*vni, *vlan, *mac));
+                        }
                         released
                     }
                     DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {

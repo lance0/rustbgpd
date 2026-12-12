@@ -718,3 +718,28 @@ async fn a_lost_install_without_a_row_does_not_disown_the_next_pair() {
     assert_eq!(rows(&h), []);
     h.shutdown().await;
 }
+
+/// The same when the MAC was on the group before the flush, and the reply to
+/// the repair is lost.
+#[tokio::test(start_paused = true)]
+async fn a_pair_over_a_lost_repair_is_not_ours() {
+    for applied in [false, true] {
+        let mut h = harness(&[]);
+        want(&mut h, 1, grouped()).await;
+        h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+        h.handle.inject_self_lost_reply(applied);
+        want(&mut h, 2, grouped()).await;
+        let mut theirs = bridge_row(1, None);
+        theirs.nh_id = Some(group_id(&h));
+        theirs.flags.self_flag = true;
+        theirs.flags.permanent = true;
+        h.handle.pre_load_fdb(vni(100), theirs.clone());
+        assert_eq!(want(&mut h, 3, None).await, (0, 1), "applied {applied}");
+        assert_eq!(rows(&h), [theirs], "applied {applied}");
+        // The group goes once no row uses it.
+        h.handle.force_remove_fdb(vni(100), None, mac(1));
+        tokio::time::sleep(Duration::from_secs(1200)).await;
+        assert!(h.handle.nexthop_ops().is_empty(), "applied {applied}");
+        h.shutdown().await;
+    }
+}
