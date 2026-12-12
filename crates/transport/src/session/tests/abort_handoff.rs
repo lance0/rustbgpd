@@ -1339,3 +1339,43 @@ async fn peer_up_admitted_after_the_sessions_teardown_still_marks_it_registered(
     assert!(s1.established.registered());
     assert_eq!(s1.established.rib_registration_owner(1), Some(1));
 }
+
+/// A down replacement must not read ahead of a crashed predecessor's queued
+/// session end, even with room in its mailbox. Delivery alone does not
+/// transfer the predecessor's registration to the replacement.
+#[tokio::test(start_paused = true)]
+async fn down_command_waits_for_the_crashed_predecessors_queued_end() {
+    async fn refuses(s: &mut PeerSession, rx: &mut mpsc::Receiver<RibUpdate>) {
+        let (reply, mut confirmation) = oneshot::channel();
+        let _ = s
+            .handle_command(PeerCommand::ConfirmDownImport { reply })
+            .await;
+        assert!(rx.try_recv().is_err(), "read bypassed predecessor");
+        assert_eq!(
+            confirmation.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    let ParkedEnd {
+        mut rib,
+        peer,
+        others,
+        registration,
+    } = abort_with_parked_end(Offer::Nothing).await;
+    let mark = rib.forwarded.len();
+    let (tx, mut rx) = mpsc::channel(8);
+    let (mut s2, _commands) = idle_session(tx, 2, Some(peer), None);
+    s2.established.registration().inherit(&registration, 1);
+    assert_eq!(s2.fsm.state(), SessionState::Idle);
+    assert!(s2.rib_tx.capacity() > 0 && s2.rib_backlog.is_empty());
+
+    assert!(s2.established.registration().pending_tail().is_some());
+    refuses(&mut s2, &mut rx).await;
+    assert_eq!(rib.forwarded_since(mark), []);
+    drop(others);
+    tokio::join!(rib.release(), s2.established.registration().delivered());
+    assert_eq!(rib.forwarded_since(mark), &s1_tail_then("PeerDown", 2)[..4]);
+    assert_eq!(s2.established.rib_registration_owner(2), Some(1));
+    refuses(&mut s2, &mut rx).await;
+}

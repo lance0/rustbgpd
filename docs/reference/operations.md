@@ -4568,8 +4568,10 @@ the session.
 > changes (via SIGHUP reload, gRPC `SetPolicy`, `SetPeerGroup`, or
 > chain mutations). Operators only need this command after manual
 > ad-hoc edits or to recover from a session-mid-restart at the time
-> of the original reload. The `pending_refresh` retry semantics on
-> `ManagedPeer` cover most of those edge cases automatically.
+> of the original reload. A dataset reload retries any outstanding import
+> refresh for an affected peer before publishing the new data. A local
+> acknowledgement means the session accepted the request, not that the
+> peer has finished replaying routes.
 
 ### Refresh outbound (re-send a peer's Adj-RIB-Out)
 

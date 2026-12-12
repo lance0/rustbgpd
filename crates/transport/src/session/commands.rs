@@ -2001,6 +2001,29 @@ impl PeerSession {
                 self.answer_state_query(reply);
                 ControlFlow::Continue(())
             }
+            PeerCommand::ConfirmDownImport { reply } => {
+                // A read from the manager could overtake a held UPDATE or End.
+                // Never bypass our backlog or a predecessor's detached delivery.
+                let session_id = self.session_identity.id;
+                let registration = self.established.registration();
+                if self.fsm.state() != SessionState::Established
+                    && self.rib_backlog.is_empty()
+                    && self.rib_reserve.is_none()
+                    && registration.pending_tail().is_none()
+                    && registration
+                        .owner(session_id)
+                        .is_none_or(|id| id == session_id)
+                {
+                    let _ = self
+                        .rib_tx
+                        .try_send(RibUpdate::ConfirmImportRollbackTeardown {
+                            peer: self.rib_peer(),
+                            session_id,
+                            reply,
+                        });
+                }
+                ControlFlow::Continue(())
+            }
             PeerCommand::QueryWarmCheckpointState { reply } => {
                 let neg = self.fsm.negotiated().or(self.negotiated.as_deref());
                 let mut negotiated_families = neg

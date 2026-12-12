@@ -344,7 +344,7 @@ impl PeerManager {
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
-        let resolved = match self.resolve_reload_generation(&candidate, &actions) {
+        let mut resolved = match self.resolve_reload_generation(&candidate, &actions) {
             Ok(resolved) => resolved,
             Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
         };
@@ -358,7 +358,7 @@ impl PeerManager {
         };
         let changed_datasets = datasets.changed_names();
         let dependents = match self
-            .prepare_dataset_dependents(&candidate, &changed_datasets)
+            .prepare_dataset_dependents(&candidate, &changed_datasets, &mut resolved.policy_targets)
             .await
         {
             Ok(dependents) => dependents,

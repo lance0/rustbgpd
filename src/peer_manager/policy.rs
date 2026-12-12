@@ -5781,6 +5781,7 @@ impl PeerManager {
         &mut self,
         candidate: &Config,
         changed: &[String],
+        targets: &mut Vec<ResolvedPeerPolicy>,
     ) -> Result<Vec<DatasetDependent>, String> {
         if changed.is_empty() {
             return Ok(Vec::new());
@@ -5823,9 +5824,9 @@ impl PeerManager {
                 }
             }
             if import || export {
-                if (import && managed.pending_refresh) || (export && managed.pending_export_apply) {
+                if export && managed.pending_export_apply {
                     return Err(format!(
-                        "dataset dependent {peer} has unsettled policy refresh work"
+                        "dataset dependent {peer} has unsettled policy refresh work (export)"
                     ));
                 }
                 dependents.push(DatasetDependent {
@@ -5836,20 +5837,126 @@ impl PeerManager {
             }
         }
         dependents.sort_by(|left, right| left.peer.cmp(&right.peer));
+        self.qualify_dataset_imports(&dependents, targets).await?;
+        Ok(dependents)
+    }
+
+    async fn qualify_dataset_imports(
+        &mut self,
+        dependents: &[DatasetDependent],
+        targets: &mut Vec<ResolvedPeerPolicy>,
+    ) -> Result<(), String> {
         let mut window = CleanStateQueryWindow::default();
         // Same shape as the policy walk: these proofs queue on the RIB's
         // primary lane one dependent at a time, so bound the fan-out in total.
         let mut rib_budget = LazyRibBudget::default();
-        for dependent in &dependents {
-            self.qualify_dataset_dependent(
-                dependent,
-                &mut window,
-                &mut rib_budget,
-                OperatorReadAdmission::Served,
-            )
-            .await?;
+        let mut repairs = Vec::new();
+        for dependent in dependents {
+            let key = &dependent.peer;
+            let peer = &self.peers[key];
+            let owner = if dependent.import && peer.pending_refresh {
+                // Resolution visits sorted live keys, excluding removals,
+                // replacements and unresolved dynamic peers.
+                if peer.import_install_unknown
+                    || peer.pending_inbound.is_some()
+                    || targets
+                        .binary_search_by(|target| {
+                            (target.address, &target.interface).cmp(&(key.address, &key.interface))
+                        })
+                        .is_err()
+                {
+                    return Err(format!(
+                        "dataset dependent {key} has unsettled policy refresh work (import)"
+                    ));
+                }
+                Some(DownImportSample::capture(
+                    peer,
+                    key,
+                    peer.transport_config.neighbor_counters.flaps(),
+                ))
+            } else {
+                None
+            };
+            let established = self
+                .qualify_dataset_dependent(
+                    dependent,
+                    &mut window,
+                    &mut rib_budget,
+                    OperatorReadAdmission::Served,
+                )
+                .await?;
+            if let Some(owner) = owner {
+                repairs.push((key, owner, established));
+            }
         }
-        Ok(dependents)
+        if !repairs.is_empty() {
+            // Finish OLD before any candidate effect or rollback snapshot.
+            // A sibling's refusal must not undo an acknowledged repair.
+            let deadline =
+                tokio::time::Instant::now() + window.remaining_retry_budget().unwrap_or_default();
+            for (key, owner, established) in repairs {
+                self.finish_dataset_import(key, &owner, established, deadline)
+                    .await?;
+            }
+            targets.retain(|target| {
+                let key = PeerKey::new(target.address, target.interface.clone());
+                !self.peers[&key]
+                    .policy_settled(target.import_policy.as_ref(), target.export_policy.as_ref())
+            });
+        }
+        Ok(())
+    }
+
+    async fn finish_dataset_import(
+        &mut self,
+        key: &PeerKey,
+        owner: &DownImportSample,
+        established: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
+        let refused =
+            || format!("dataset dependent {key} has unsettled policy refresh work (import)");
+        let current = |peer: &super::ManagedPeer| {
+            peer.pending_inbound.is_none() && owner.still_matches(peer, key)
+        };
+        let peer = self.peers.get(key).ok_or_else(refused)?;
+        if !current(peer) || tokio::time::Instant::now() >= deadline {
+            return Err(refused());
+        }
+        let served = OperatorReadAdmission::Served;
+        let accepted = if established {
+            // This is already the retry. Never start another allowance
+            // after a lost acknowledgement, even for an ending session.
+            self.send_policy_refresh(key, Some(deadline), served)
+                .await
+                .is_ok()
+        } else {
+            let commands = peer.handle().commands_sender();
+            let read = async {
+                let (reply, answer) = oneshot::channel();
+                commands
+                    .send(rustbgpd_transport::PeerCommand::ConfirmDownImport { reply })
+                    .await
+                    .ok()?;
+                answer.await.ok()
+            };
+            matches!(self.await_with_readiness(tokio::time::timeout_at(deadline, read), served).await,
+                Ok(Some(rustbgpd_rib::ImportRollbackTeardown::Confirmed { peer, session_id }))
+                    if peer != PeerId::UNASSIGNED && peer == owner.rib_peer && session_id == owner.session)
+        };
+        if !accepted
+            || tokio::time::Instant::now() >= deadline
+            || !self.peers.get(key).is_some_and(current)
+        {
+            return Err(refused());
+        }
+        // A connection that starts after confirmation accepts its routes
+        // under the installed chain. Publication still has its own refresh.
+        self.peers
+            .get_mut(key)
+            .expect("checked owner")
+            .pending_refresh = false;
+        Ok(())
     }
 
     /// Returns whether the current session owes Established refresh work.
