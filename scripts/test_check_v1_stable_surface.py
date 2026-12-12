@@ -309,8 +309,8 @@ class EvpnReflectorRoleTests(unittest.TestCase):
             (self.metric_source.replace('"bgp_rib_prefixes"', '"bgp_rib_paths"'), None,
              "pinned metric bgp_rib_prefixes disappeared"),
             (self.metric_source.replace(
-                'IntGaugeVec::new(\n            Opts::new(\n                "bgp_gr_stale_routes"',
-                'IntCounterVec::new(\n            Opts::new(\n                "bgp_gr_stale_routes"'),
+                'PeerGaugeVec::new(\n            Opts::new(\n                "bgp_gr_stale_routes"',
+                'PeerCounterVec::new(\n            Opts::new(\n                "bgp_gr_stale_routes"'),
              None, "pinned metric bgp_gr_stale_routes changed type"),
             (self.metric_source, ["peer"], "pinned metric bgp_rib_prefixes changed labels"),
         ]
