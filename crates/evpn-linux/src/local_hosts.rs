@@ -9,9 +9,8 @@
 //! One bridge FDB dump is not proof that a host is gone. The kernel walks
 //! a live list between dump batches, so deletes made during the walk can
 //! hide rows that were never touched, and the dump still ends with a clean
-//! `NLMSG_DONE`. The dump therefore only finds new hosts. A held host it
-//! does not show on its port is moved or removed only by what exact key
-//! lookups return.
+//! `NLMSG_DONE`. A held host the dump does not show on its port is
+//! therefore looked up by its exact keys before it is moved or removed.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
