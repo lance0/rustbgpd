@@ -4568,3 +4568,72 @@ held_rs_change_tests! {
     held_suppress_single_unstripped: "suppress", 0, 0, false, false;
     held_suppress_per_client_unstripped: "suppress", 0, 0, true, false;
 }
+
+/// A client joins in the hold, so the release owes it the whole table. The
+/// last page's changed rows grow its record past the budget. No later page
+/// can notice that, so this one must arrange the resync that sends the
+/// unchanged rows, ahead of the client's End-of-RIB.
+#[test]
+fn proof_refused_in_the_last_release_page_still_delivers_the_whole_table() {
+    // One page, and two pages whose second one holds the refused growth.
+    for (rows, changed, budget) in [(240_u32, 0..100_u32, 2_000), (2_000, 1_995..2_000, 40_000)] {
+        let mut manager = manager_with_dormant_waiter();
+        let source = peer_v4(SOURCE);
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        let send = |manager: &mut RibManager, range: std::ops::Range<u32>, local_pref| {
+            let routes = range
+                .map(|n| {
+                    let address = Ipv4Addr::from(0x1400_0000 + (n << 8));
+                    make_route_with_lp(Ipv4Prefix::new(address, 24), SOURCE, local_pref)
+                })
+                .collect();
+            manager.handle_update(super::lifecycle::test_session_routes_received(
+                source, 81, routes,
+            ));
+            drain_route_chunks(manager);
+        };
+        send(&mut manager, 0..rows, 100);
+        let mut waiter = connect(&mut manager, WAITER, 64, true, false);
+        manager.pending_group_admitted.set_test_peer_limit(budget);
+        let observer = peer_v4(OBSERVER);
+        let mut rx = connect(&mut manager, OBSERVER, 64, false, false);
+        assert!(manager.grouped_member_of(observer).is_some());
+        assert!(rx.try_recv().is_err(), "the hold owes the whole table");
+        send(&mut manager, changed, 130);
+        assert!(!manager.dirty_peers.contains(&observer));
+
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(WAITER),
+            session_id: 83,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        drain_unicast_release(&mut manager);
+        drain_resync_ticks(&mut manager);
+        let mut waiter_wire = std::collections::HashMap::new();
+        apply_wire(&mut waiter, &mut waiter_wire);
+        assert_eq!(waiter_wire.len(), rows as usize);
+        let mut wire = std::collections::HashMap::new();
+        let mut ended = false;
+        for update in apply_wire(&mut rx, &mut wire) {
+            assert!(!ended, "{rows} rows: nothing follows End-of-RIB");
+            ended |= update.end_of_rib.contains(&FAMILY);
+        }
+        assert!(ended, "{rows} rows: End-of-RIB is sent");
+        assert_eq!(wire.len(), rows as usize);
+        #[expect(clippy::float_cmp, reason = "the gauge holds a small integer")]
+        {
+            assert_eq!(
+                adj_out_gauge(&manager, observer, "ipv4_unicast"),
+                f64::from(rows)
+            );
+        }
+        assert!(!manager.dirty_peers.contains(&observer));
+        assert!(manager.group_recovery_fallback(observer).is_none());
+        // The waiter joined in the hold too.
+        assert_paced_fallbacks(
+            &manager.metrics,
+            &[("release_fanout", "missing_proof", 2.0)],
+        );
+    }
+}
