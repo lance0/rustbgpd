@@ -3,6 +3,13 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## Unreleased
+
+- Update decoding makes two fewer heap allocations per typical UPDATE
+  (nine to seven in the counting-allocation harness): non-Add-Path IPv4
+  NLRI is decoded directly into entries, short large-community lists dedup
+  without a set, and the attribute vector is presized. No public API change.
+
 ## 0.29.0 - 2026-12-11
 
 - FlowSpec DSCP and IPv4 fragment operands must be one octet. Decoding

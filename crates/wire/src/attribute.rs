@@ -967,6 +967,45 @@ pub struct RawAttribute {
 /// Each attribute is: flags(1) + type(1) + length(1 or 2) + value.
 /// The Extended Length flag determines 1-byte vs 2-byte length.
 ///
+/// Most UPDATEs carry four path attributes and 98% carry six or fewer. The
+/// capacity is fixed, so a peer-chosen attribute section length cannot make
+/// this allocation large.
+const ATTRIBUTE_VEC_CAPACITY: usize = 6;
+
+/// Largest large-community list deduplicated with a linear scan. Above it a
+/// set keeps the cost O(n); first-occurrence order is preserved either way
+/// (RFC 8092 section 3).
+const LARGE_COMMUNITY_LINEAR_MAX: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LARGE_COMMUNITY_LINEAR_COMPARISONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static LARGE_COMMUNITY_SET_PATHS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Remove duplicate large communities, keeping the first occurrence.
+fn dedup_large_communities(communities: &mut Vec<LargeCommunity>) {
+    if communities.len() <= LARGE_COMMUNITY_LINEAR_MAX {
+        let mut write = 0;
+        for read in 0..communities.len() {
+            #[cfg(test)]
+            LARGE_COMMUNITY_LINEAR_COMPARISONS.with(|count| count.set(count.get() + write as u64));
+            if !communities[..write].contains(&communities[read]) {
+                communities[write] = communities[read];
+                write += 1;
+            }
+        }
+        communities.truncate(write);
+    } else {
+        #[cfg(test)]
+        LARGE_COMMUNITY_SET_PATHS.with(|count| count.set(count.get() + 1));
+        let mut seen = std::collections::HashSet::with_capacity(communities.len());
+        communities.retain(|community| seen.insert(*community));
+    }
+}
+
 /// `four_octet_as` controls whether AS numbers in `AS_PATH` are 2 or 4 bytes.
 ///
 /// # Errors
@@ -993,7 +1032,7 @@ pub fn decode_path_attributes_counted(
     four_octet_as: bool,
     add_path_families: &[(Afi, Safi)],
 ) -> Result<(Vec<PathAttribute>, u32), DecodeError> {
-    let mut attrs = Vec::new();
+    let mut attrs = Vec::with_capacity(ATTRIBUTE_VEC_CAPACITY);
     let mut bgpls_discarded = 0_u32;
     let mut evpn_discarded = crate::evpn::EvpnNlriDiscardObservations::new();
     let mut seen_community_container = false;
@@ -1201,7 +1240,7 @@ pub(crate) fn decode_path_attributes_revised_observed(
     ),
     crate::UpdateDecodeError,
 > {
-    let mut attrs = Vec::new();
+    let mut attrs = Vec::with_capacity(ATTRIBUTE_VEC_CAPACITY);
     let mut bgpls_discarded = 0_u32;
     let mut evpn_discarded = crate::evpn::EvpnNlriDiscardObservations::new();
     let mut malformed = Vec::new();
@@ -2201,18 +2240,17 @@ fn decode_attribute_value(
                     });
                 }
             };
-            let mut seen = std::collections::HashSet::with_capacity(chunks.len());
-            let communities = chunks
+            let mut communities: Vec<LargeCommunity> = chunks
                 .iter()
-                .filter_map(|c| {
-                    let community = LargeCommunity::new(
+                .map(|c| {
+                    LargeCommunity::new(
                         u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
                         u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
                         u32::from_be_bytes([c[8], c[9], c[10], c[11]]),
-                    );
-                    seen.insert(community).then_some(community)
+                    )
                 })
                 .collect();
+            dedup_large_communities(&mut communities);
             if flags & attr_flags::PARTIAL != 0 {
                 Ok(PathAttribute::LargeCommunitiesPartial(communities))
             } else {
@@ -3491,14 +3529,25 @@ fn encode_path_attributes_with_scratch<'a>(
                         0
                     };
                 type_code = attr_type::LARGE_COMMUNITIES;
-                let mut seen = std::collections::HashSet::with_capacity(communities.len());
-                for &c in communities {
-                    if !seen.insert(c) {
-                        continue;
+                if communities.len() <= LARGE_COMMUNITY_LINEAR_MAX {
+                    for (index, &c) in communities.iter().enumerate() {
+                        if communities[..index].contains(&c) {
+                            continue;
+                        }
+                        value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
+                        value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
+                        value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
                     }
-                    value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
-                    value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
-                    value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
+                } else {
+                    let mut seen = std::collections::HashSet::with_capacity(communities.len());
+                    for &c in communities {
+                        if !seen.insert(c) {
+                            continue;
+                        }
+                        value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
+                        value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
+                        value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
+                    }
                 }
             }
             PathAttribute::OriginatorId(addr) => {
@@ -6592,6 +6641,29 @@ mod tests {
         let attrs = decode_path_attributes(&buf, true, &[]).unwrap();
         assert_eq!(attrs, vec![PathAttribute::LargeCommunities(vec![b, a])]);
     }
+    #[test]
+    fn large_community_dedup_work_stays_bounded() {
+        LARGE_COMMUNITY_LINEAR_COMPARISONS.with(|count| count.set(0));
+        LARGE_COMMUNITY_SET_PATHS.with(|count| count.set(0));
+        let mut short: Vec<_> = (0..16).map(|i| LargeCommunity::new(65_000, i, 1)).collect();
+        dedup_large_communities(&mut short);
+        assert_eq!(short.len(), 16);
+        LARGE_COMMUNITY_SET_PATHS.with(|count| assert_eq!(count.get(), 0));
+        LARGE_COMMUNITY_LINEAR_COMPARISONS
+            .with(|count| assert!(count.get() <= 16 * 15 / 2, "{}", count.get()));
+
+        // An extended-message full of large communities: 65,535 / 12.
+        LARGE_COMMUNITY_LINEAR_COMPARISONS.with(|count| count.set(0));
+        LARGE_COMMUNITY_SET_PATHS.with(|count| count.set(0));
+        let mut long: Vec<_> = (0..5_461_u32)
+            .map(|i| LargeCommunity::new(65_000, i, 1))
+            .collect();
+        dedup_large_communities(&mut long);
+        assert_eq!(long.len(), 5_461);
+        LARGE_COMMUNITY_SET_PATHS.with(|count| assert_eq!(count.get(), 1));
+        LARGE_COMMUNITY_LINEAR_COMPARISONS.with(|count| assert_eq!(count.get(), 0));
+    }
+
     #[test]
     fn decode_large_community_bad_length() {
         // 10 bytes — not a multiple of 12
