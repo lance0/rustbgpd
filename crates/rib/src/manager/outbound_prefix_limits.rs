@@ -1318,6 +1318,13 @@ impl RibManager {
         let Some((peer, afi)) = self.take_next_outbound_limit_recovery() else {
             return false;
         };
+        // A raise can leave a family above its limit. It has no headroom to
+        // recover, and a replay would end the blocking episode. A withdrawal
+        // that brings usage below the limit schedules another recovery.
+        if self.outbound_limit_exceeded(peer, afi) {
+            self.complete_outbound_limit_recovery(peer, afi);
+            return true;
+        }
         // Advance the rotating cursor even when this peer cannot accept a
         // replay, but retain its family intent for the ordinary retry timer.
         if self.outbound_channel_full(peer) {
@@ -1344,6 +1351,20 @@ impl RibManager {
         self.metrics
             .observe_rib_outbound_prefix_limit_recovery(started.elapsed());
         true
+    }
+
+    /// Whether `afi`'s known usage is above its installed limit. Unknown
+    /// usage (`usize::MAX`) does not count.
+    fn outbound_limit_exceeded(&self, peer: PeerId, afi: Afi) -> bool {
+        let grouped = self.grouped_member_of(peer).is_some();
+        let usage = self.outbound_family_usage(peer, afi, grouped);
+        usage != usize::MAX
+            && self
+                .outbound_prefix_limits
+                .get(&peer)
+                .and_then(|limits| limits.family(afi))
+                .and_then(|family| family.limit)
+                .is_some_and(|limit| usage > limit.get() as usize)
     }
 
     pub(in crate::manager) fn outbound_blocking(&self, peer: PeerId, afi: Afi) -> bool {

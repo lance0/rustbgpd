@@ -898,7 +898,9 @@ pub(super) fn apply(manager: &mut RibManager, txn: u64, activate: bool) -> Resul
     rx.try_recv().expect("apply replies synchronously")
 }
 
-fn outbound_limit_actor_samples(metrics: &BgpMetrics) -> std::collections::BTreeMap<String, u64> {
+pub(super) fn outbound_limit_actor_samples(
+    metrics: &BgpMetrics,
+) -> std::collections::BTreeMap<String, u64> {
     metrics
         .registry()
         .gather()

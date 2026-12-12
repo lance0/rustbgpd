@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 use super::exportability::MockExactExportEncoder;
 use super::outbound_prefix_limits::{
-    advertised_prefixes, announce, apply, apply_to_wire, fill_writer, limit_config, prepare,
-    register_peer_with_families, withdraw,
+    advertised_prefixes, announce, apply, apply_to_wire, fill_writer, limit_config,
+    outbound_limit_actor_samples, prepare, register_peer_with_families, withdraw,
 };
 use crate::update::ExactExportKey;
 
@@ -732,6 +732,58 @@ fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
         replay_wire(&mut output, &mut wire);
         assert_eq!(wire, expected);
         assert_eq!(row(&manager), (3, Some(3), Some(0), false));
+    }
+}
+
+/// A raise that stays below usage leaves nothing to recover, even when
+/// nothing has been withheld yet: the family goes on blocking and no recovery
+/// is logged or counted until usage drops below the limit.
+#[test]
+fn outbound_limit_raise_below_usage_is_not_a_recovery() {
+    for add_path_send_max in [0, 2] {
+        let (mut manager, expected) = window_fixture();
+        let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+        let late = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let config = |limit| limit_config(&[(late, Some(limit), None)], &[]);
+        prepare(&mut manager, 1, config(2)).unwrap();
+        let mut output = session_up_with_paths(&mut manager, late, 1, 0, add_path_send_max);
+        apply(&mut manager, 1, true).unwrap();
+        let mut wire = BTreeSet::new();
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected);
+        let row = |manager: &RibManager| {
+            let row = manager.outbound_prefix_limit_rows(late).swap_remove(0);
+            (row.usage, row.limit, row.headroom, row.blocking)
+        };
+        assert_eq!(row(&manager), (4, Some(2), Some(0), true));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = CaptureSubscriber {
+            level: tracing::Level::INFO,
+            events: Arc::clone(&captured),
+        }
+        .scoped();
+        let recoveries = |manager: &RibManager| {
+            let logged = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| format!("{event:?}").contains("outbound prefix limit recovered"))
+                .count();
+            let counted = outbound_limit_actor_samples(&manager.metrics)["recovery"];
+            (logged, counted)
+        };
+        prepare(&mut manager, 2, config(3)).unwrap();
+        apply(&mut manager, 2, true).unwrap();
+        while manager.drain_outbound_limit_recovery() {}
+        assert_eq!(row(&manager), (4, Some(3), Some(0), true));
+        assert_eq!(recoveries(&manager), (0, 0));
+
+        let gone = [0, 1].map(|index| (install_route(Afi::Ipv4, index, source).prefix, 0));
+        withdraw(&mut manager, source, gone.to_vec());
+        while manager.drain_outbound_limit_recovery() {}
+        assert_eq!(row(&manager), (2, Some(3), Some(1), false));
+        assert_eq!(recoveries(&manager), (1, 1));
     }
 }
 
