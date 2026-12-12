@@ -249,6 +249,124 @@ async fn partial_per_client_best_and_closed_writers_keep_healthy_members_shared(
     }
 }
 
+/// A table created for one source can gain members from another source
+/// before the batch retires unused destinations.
+#[tokio::test(start_paused = true)]
+async fn a_second_group_claims_a_destination_the_first_group_refused() {
+    for failed in [1, 2] {
+        let table = Table::one_row(N + 1);
+        let target = &table.policies[1];
+        let (mut m, mut feeds) = receivers(&table, failed, 4 - failed, Miss::Reject);
+        let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+        for &peer in &peers[1..] {
+            m.replace_peer_export_policy_synchronously(peer, Some(community_chain(77)))
+                .unwrap();
+        }
+        settle(&mut m, &mut feeds);
+        assert_ne!(m.grouped_member_of(peers[0]), m.grouped_member_of(peers[1]));
+        let mut reply = submit(&mut m, &peers, target, false);
+        let back = reply.poll().unwrap_or_else(|| finish(&mut m, reply));
+        assert_eq!(back, peers[..failed]);
+        assert_eq!(shared(&m), 4 - failed);
+        let gid = m.grouped_member_of(peers[failed]).unwrap();
+        assert!(
+            m.group_ribs.contains_key(&gid),
+            "detached a live destination"
+        );
+        for peer in back {
+            retry(&mut m, peer, target, false);
+        }
+        settle(&mut m, &mut feeds);
+        let mut want = table.wire(NEW, None);
+        exact(&feeds[failed..], &want, &[]);
+        want.remove(&Prefix::V4(row(0)));
+        exact(&feeds[..failed], &want, &[]);
+        assert!(peers.iter().all(|&p| m.grouped_member_of(p) == Some(gid)));
+        assert!(m.first_group_slot_available());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_registration_joins_the_refused_destination_without_rebuilding() {
+    for failed in [1, 2] {
+        let table = Table::one_row(N + 1);
+        let target = &table.policies[1];
+        let (mut m, mut feeds) = grouped_receivers(&table, failed, 0, Miss::Reject, |i| i);
+        let peer = joiner(9);
+        let (messages, waiting) = session(peer, 0, target, None);
+        // Queue the registration without letting it start a build of its own.
+        m.paced_policy_destination = Some(usize::MAX);
+        for message in messages {
+            m.handle_update(message);
+        }
+        m.paced_policy_destination = None;
+        assert!(m.pending_initial_registrations.contains(&peer));
+        assert!(m.first_group_build.is_none());
+        let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+        let mut reply = submit(&mut m, &peers, target, false);
+        assert_eq!(reply.poll().unwrap_or_else(|| finish(&mut m, reply)), peers);
+        let kept: Vec<_> = m
+            .group_ribs
+            .iter()
+            .filter(|(_, group)| group.members.is_empty())
+            .map(|(&gid, _)| gid)
+            .collect();
+        let [gid] = kept[..] else {
+            panic!("expected one waiting destination, got {kept:?}")
+        };
+        let before = work()[1];
+        feeds.push(waiting);
+        for turn in 0..512 {
+            feeds.iter_mut().for_each(Feed::read);
+            if m.optional_destination_retirement_active()
+                && (turn % 2 == 1 || !m.registration_runnable())
+            {
+                m.advance_optional_destination_retirement();
+            } else if m.registration_runnable()
+                || m.first_group_build.is_some()
+                || m.initial_member_replays.runnable()
+            {
+                m.advance_pending_initial_registration();
+            } else {
+                break;
+            }
+        }
+        settle(&mut m, &mut feeds);
+        assert_eq!(m.grouped_member_of(peer), Some(gid));
+        assert_eq!(work()[1], before, "rebuilt the waiting destination");
+        exact(&[feeds.pop().unwrap()], &table.wire(NEW, None), &[peer]);
+        assert!(m.group_ribs.values().all(|group| !group.members.is_empty()));
+        assert!(m.first_group_slot_available());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retiring_a_per_client_best_destination_releases_winner_source_attributes() {
+    let table = Table::one_row(N + 1);
+    let (mut m, mut feeds) = receivers(&table, 2, 0, Miss::RejectPcb);
+    // Community rewrites require retaining the original winner attributes.
+    for page in (0..table.rows).step_by(512) {
+        let rows = (page..table.rows.min(page + 512))
+            .map(|i| {
+                let mut route = make_route_with_lp(row(i), OVERLAP_SOURCE, 100);
+                let mut attrs: Vec<_> = route.attributes.iter().cloned().collect();
+                attrs.push(PathAttribute::Communities(vec![0xFC00_0001]));
+                route.attributes = AttrSet::new(attrs);
+                route
+            })
+            .collect();
+        churn_fixture_source(&mut m, rows, vec![]);
+        feeds.iter_mut().for_each(Feed::read);
+    }
+    let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+    let mut reply = submit(&mut m, &peers, &table.policies[1], false);
+    assert_eq!(reply.poll().unwrap(), peers);
+    assert!(m.optional_destination_retirement_active());
+    settle(&mut m, &mut feeds);
+    assert!(!m.optional_destination_retirement_active());
+    assert!(m.first_group_slot_available());
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_occupied_destination_keeps_serving_its_member_after_all_movers_fail() {
     let table = Table::one_row(N + 1);
