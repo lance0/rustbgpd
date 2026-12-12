@@ -309,6 +309,8 @@ fn selection_hold_keeps_recovery_even_before_the_first_denial() {
     assert!(m.drain_outbound_limit_recovery());
 }
 
+// This test sets these states directly, because each one normally occurs
+// together with another condition that also keeps the replay.
 #[test]
 fn unfinished_admission_keeps_the_family_replay() {
     let peer = receiver(1);

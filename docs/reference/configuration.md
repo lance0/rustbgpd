@@ -1191,6 +1191,9 @@ exact. The CLI renders `unknown`; API and CLI JSON retain the documented
 until recovery restores a known count; the configured maximum and blocking
 state remain visible. An episode logs once when it opens and once when a
 recovery resync proves nothing is still withheld, never per prefix.
+Raising or removing a maximum for an up-to-date peer with nothing withheld
+logs the same recovery line at the time of the edit, even if the peer never
+had an episode.
 
 Edits are live and never reset the session. Raising or removing a maximum
 sends nothing if the peer is up to date and the limit withheld no routes.

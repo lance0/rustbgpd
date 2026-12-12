@@ -2929,7 +2929,9 @@ impl RibManager {
     }
 
     /// No proof, fallback or dirt yet, and a live channel: a capture owns
-    /// this member's next episode.
+    /// this member's next episode. Also used to decide that a limit raise or
+    /// removal needs no recovery replay, so loosening this check affects that
+    /// decision too.
     pub(super) fn group_capture_fresh(&self, peer: PeerId) -> bool {
         !(self.pending_group_admitted.contains_record(peer)
             || self.group_recovery_fallback(peer).is_some()
