@@ -1026,6 +1026,29 @@ fn administrative_notifications_keep_directional_maintenance_semantics() {
         session.last_error,
         "received NOTIFICATION 6/4 (Administrative Reset)"
     );
+    let received_hard_reset = NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::HARD_RESET,
+        Bytes::from(vec![
+            NotificationCode::Cease.as_u8(),
+            cease_subcode::ADMINISTRATIVE_RESET,
+        ]),
+    );
+    session.record_notification_cause(
+        SessionNotificationDirection::Received,
+        &received_hard_reset,
+        None,
+    );
+    assert_ne!(
+        session.last_error, "previous actionable failure",
+        "a received administrative Hard Reset must not count as local maintenance"
+    );
+    let reason = session.last_error.clone();
+    session.record_transport_cause("late io".to_string());
+    assert_eq!(
+        session.last_error, reason,
+        "late io replaced the received reason"
+    );
 }
 
 #[test]
@@ -3681,6 +3704,51 @@ async fn open_confirm_accepts_a_large_cease_after_our_open() {
         state.notifications_sent, sent_before,
         "must not answer a legal large Cease with 1/2"
     );
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
+}
+
+/// RFC 8654 §4 also applies before the peer OPEN: a large Cease in `OpenSent`
+/// must be read, not rejected as 1/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_sent_accepts_a_large_cease_after_our_open() {
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, mut peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    let sent_before = session.config.neighbor_counters.notifications_sent();
+    let run = tokio::spawn(async move { session.run().await });
+    let notification = NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::ADMINISTRATIVE_RESET,
+        Bytes::from(vec![0xAA; 5000 - 21]),
+    );
+    let pdu = rustbgpd_wire::encode_message_with_limit(
+        &Message::Notification(notification),
+        rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN,
+    )
+    .unwrap();
+    peer.write_all(&pdu).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let state = loop {
+        let (reply, rx) = oneshot::channel();
+        cmd_tx
+            .send(PeerCommand::QueryState { reply })
+            .await
+            .unwrap();
+        let state = rx.await.unwrap();
+        if state.fsm_state == SessionState::Idle {
+            break state;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never Idle");
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(
+        state.last_error,
+        "received NOTIFICATION 6/4 (Administrative Reset)"
+    );
+    assert_eq!(state.notifications_sent, sent_before);
     cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
     run.await.unwrap().unwrap();
 }

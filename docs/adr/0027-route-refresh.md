@@ -104,3 +104,11 @@ A single source of truth: `proto/rustbgpd.proto`. The API crate's
   re-advertisement plus `EndOfRib` only. Family-scoped replacement using
   `BoRR` / `EoRR` is implemented only when both sides negotiate Enhanced
   Route Refresh (RFC 7313; ADR-0038).
+
+## 2026-12-12 Amendment
+
+RFC 2918 §4 makes the receiver's advertisement authorize an inbound
+ROUTE-REFRESH. rustbgpd always advertises capability 2, so an inbound request
+is accepted when the requested family is negotiated, even if the peer did not
+advertise capability 2; the old "logged and ignored" behavior and its warning
+class are gone. Outbound requests remain gated on the peer's capability.

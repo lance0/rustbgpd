@@ -1753,7 +1753,8 @@ separate from control-plane-only families advertising F=1.
 - Advertising it commits us to receive messages up to 65535 octets even if
   the peer did not advertise it (RFC 8654 §3–§4). Sending above 4096 still
   requires the peer's capability. Both limits reset to 4096 on session-down.
-- `ReadBuffer.set_max_message_len()` dynamically resizes on negotiation.
+- `ReadBuffer.set_max_message_len()` raises the inbound limit when our OPEN
+  is sent; outbound sizing follows the peer's capability.
 - See ADR-0032.
 
 ---
