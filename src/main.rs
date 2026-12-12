@@ -5542,12 +5542,7 @@ async fn run<T>(
         let (bmp_event_tx, bmp_event_rx) = mpsc::channel(4096);
         let (bmp_control_tx, bmp_control_rx) = mpsc::channel(256);
         let (bmp_reconnect_shutdown_tx, bmp_reconnect_shutdown_rx) = watch::channel(false);
-        let sys_name = bmp_config.sys_name.clone();
-        let sys_descr = if bmp_config.sys_descr.is_empty() {
-            format!("rustbgpd {}", env!("CARGO_PKG_VERSION"))
-        } else {
-            bmp_config.sys_descr.clone()
-        };
+        let (sys_name, sys_descr) = effective_bmp_initiation_strings(bmp_config);
 
         let mut collectors: Vec<(
             std::net::SocketAddr,
@@ -8706,6 +8701,26 @@ async fn drain_runtime_config<R>(
         reload,
         dampening_control,
     }
+}
+
+/// Resolve effective BMP Initiation `sysName` and `sysDescr` strings.
+///
+/// RFC 7854 §4.3 requires both `sysDescr` (type 1) and `sysName` (type 2) TLVs
+/// in every Initiation message. Serde's default only fires when `sys_name` is
+/// absent from TOML, so an explicit `sys_name = ""` falls back to the default
+/// here the same way an empty `sys_descr` does.
+fn effective_bmp_initiation_strings(bmp_config: &config::BmpConfig) -> (String, String) {
+    let sys_name = if bmp_config.sys_name.is_empty() {
+        config::DEFAULT_BMP_SYS_NAME.to_string()
+    } else {
+        bmp_config.sys_name.clone()
+    };
+    let sys_descr = if bmp_config.sys_descr.is_empty() {
+        format!("rustbgpd {}", env!("CARGO_PKG_VERSION"))
+    } else {
+        bmp_config.sys_descr.clone()
+    };
+    (sys_name, sys_descr)
 }
 
 #[cfg(test)]
@@ -14440,5 +14455,49 @@ graceful_restart = false
         assert_eq!(grpc_listener_auth_label(true, false), " (token auth)");
         assert_eq!(grpc_listener_auth_label(false, true), " (mTLS)");
         assert_eq!(grpc_listener_auth_label(true, true), " (mTLS + token auth)");
+    }
+
+    #[test]
+    fn bmp_initiation_with_empty_sys_name_emits_required_tlvs_with_default() {
+        let bmp_config: config::BmpConfig = toml::from_str(
+            r#"
+sys_name = ""
+sys_descr = ""
+"#,
+        )
+        .expect("parse BMP config with explicit empty sys_name");
+        assert!(bmp_config.sys_name.is_empty());
+
+        let (sys_name, sys_descr) = effective_bmp_initiation_strings(&bmp_config);
+        assert_eq!(sys_name, config::DEFAULT_BMP_SYS_NAME);
+        assert_eq!(sys_descr, format!("rustbgpd {}", env!("CARGO_PKG_VERSION")));
+
+        let msg = rustbgpd_bmp::codec::encode_initiation(
+            &sys_name,
+            &sys_descr,
+            rustbgpd_bmp::BmpVersion::V3,
+        );
+        // Walk Information TLVs after the 6-byte BMP common header and verify
+        // both mandatory RFC 7854 §4.3 TLVs (type 1 sysDescr, type 2 sysName)
+        // are present with their defaulted values.
+        let mut cursor = &msg[6..];
+        let mut tlvs = Vec::new();
+        while cursor.len() >= 4 {
+            let tlv_type = u16::from_be_bytes([cursor[0], cursor[1]]);
+            let tlv_len = u16::from_be_bytes([cursor[2], cursor[3]]) as usize;
+            let value = std::str::from_utf8(&cursor[4..4 + tlv_len])
+                .expect("TLV string is UTF-8")
+                .to_string();
+            tlvs.push((tlv_type, value));
+            cursor = &cursor[4 + tlv_len..];
+        }
+        assert!(cursor.is_empty(), "trailing bytes in Initiation message");
+        assert_eq!(
+            tlvs,
+            vec![
+                (1, format!("rustbgpd {}", env!("CARGO_PKG_VERSION"))),
+                (2, config::DEFAULT_BMP_SYS_NAME.to_string()),
+            ]
+        );
     }
 }
