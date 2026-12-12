@@ -1183,7 +1183,10 @@ RPKI cache and BMP collector lists share one field name, such as
 which list entries changed. If the EVPN coordinator rejects a change to an
 existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
-the drift again. Reverting the file and reloading clears the corresponding entries.
+the drift again. `[policy.explain]` and `[policy.reject_retention]` are the
+exception: the daemon adopts their new values on that reload, sessions
+established after it pick them up, and reloading the same file again lists
+neither section. Reverting the file and reloading clears the corresponding entries.
 An attempt that fails before it can compare the configuration has an empty
 list. Use the outcome and failing bucket to distinguish an early failure
 from a completed reload with no pending fields. The record's
@@ -2052,7 +2055,9 @@ or, under strict BFD, into the BFD withhold (BGP then starts on BFD Up).
 The latched peer also reads `bgp_peer_admin_enabled` = 0, so the shipped
 `BgpSessionNotEstablished` alert stays silent for it. The shipped
 `BgpMaxPrefixLimitExceeded` alert pages on the breach and resolves 10 minutes
-later; `BgpMaxPrefixLatched` keeps firing until the latch clears. For a
+later; `BgpMaxPrefixLatched` keeps firing until the latch clears. A
+session-crash latched peer is the same shape: `BgpSessionCrashLatched` holds
+until an explicit enable. For a
 `max_prefix_action = "block"` episode, the shipped `BgpMaxPrefixBlocking` alert
 warns after `bgp_max_prefix_blocking` has stayed 1 for 5 minutes, and
 `rbgp doctor` warns on each blocking `inbound_prefix_limits[]` row.
@@ -2621,6 +2626,7 @@ never removed.
 
 The exact `bgp_peer_admin_enabled{peer,interface}`,
 `bgp_max_prefix_latched{peer,interface}`,
+`bgp_session_crash_latched{peer,interface}`,
 `bgp_peer_session_established{peer,interface}`,
 `bgp_peer_session_state{peer,interface,state}`, and
 `bgp_peer_info{peer,interface,remote_asn,description,peer_group}` identity is
@@ -2638,8 +2644,9 @@ one beside it, so `group_left` joins never match two identities for one peer.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_peer_admin_enabled{peer,interface}` | Effective administrative state: 1 enabled, 0 disabled. 0 covers an operator disable, a max-prefix shutdown latch and a session-crash latch, even though the configuration still says enabled. `bgp_max_prefix_latched` separates the max-prefix latch; no gauge separates the session-crash latch, which the neighbor's `admin_state` (`session_crash_latched`) and last error name |
+| `bgp_peer_admin_enabled{peer,interface}` | Effective administrative state: 1 enabled, 0 disabled. 0 covers an operator disable, a max-prefix shutdown latch and a session-crash latch, even though the configuration still says enabled. `bgp_max_prefix_latched` and `bgp_session_crash_latched` separate the two latches |
 | `bgp_max_prefix_latched{peer,interface}` | 1 while a max-prefix shutdown latch holds the peer off, from the breach until an explicit enable, or until the timed hold-down expires into a successful restart or, under strict BFD, into the BFD withhold; 0 otherwise. Seeded and reaped with the other exact peer-identity gauges. The shipped `BgpMaxPrefixLatched` alert holds on it after the 10-minute `BgpMaxPrefixLimitExceeded` event alert resolves |
+| `bgp_session_crash_latched{peer,interface}` | 1 while a repeated session-task crash latch holds the peer off, from the third crash within the window until an explicit enable; 0 otherwise. A reconfigure keeps it, as the latch survives a reconfigure. Seeded and reaped with the other exact peer-identity gauges. The shipped `BgpSessionCrashLatched` alert holds on it, because the latched peer reads `bgp_peer_admin_enabled` = 0 and stays silent in `BgpSessionNotEstablished` |
 | `bgp_session_task_crashes_total{peer,interface}` | Session tasks of this peer, or of its inbound collision candidates, that ended without a shutdown request (a panic or a run-loop error). Seeded at 0. The peer manager restarts the session (or retires a dynamic peer or candidate as if it went Idle) after the first and second crash within ten minutes, and latches the neighbor disabled on the third, counted across dynamic reconnects; `last_error` names the latest crash while latched or for ten minutes after it. A reconfigure keeps the latch; explicit enable or deleting the neighbor clears it. Reaped with the other exact peer-identity series |
 | `bgp_peer_session_established{peer,interface}` | Current active-primary session truth: 1 Established, 0 otherwise |
 | `bgp_peer_session_state{peer,interface,state}` | Exact active-primary one-hot FSM state; `state` is `idle`, `connect`, `active`, `open_sent`, `open_confirm`, or `established` |
@@ -2655,8 +2662,10 @@ state 1 and Established state 0 for the same `(instance, peer, interface)` for
 two minutes. It therefore covers never-established and previously-down peers
 without paging on disabled peers. A max-prefix latched peer reads effective
 administrative state 0, so it is silent here and covered by
-`BgpMaxPrefixLatched` instead. Flap-rate alerting remains based on
-`bgp_session_flaps_total`. Aggregate Established counts and daemon uptime are
+`BgpMaxPrefixLatched` instead. A session-crash latched peer reads the same 0
+and is covered by `BgpSessionCrashLatched`; find the crash cause in the log
+first (the latch event carries the last error), then enable the neighbor.
+Flap-rate alerting remains based on `bgp_session_flaps_total`. Aggregate Established counts and daemon uptime are
 also available via `ControlService.GetHealth` / `rbgp health`; that RPC uses
 the same 200 ms core-actor deadline and daemon gate as `/readyz`, so during
 coordinated shutdown or the settlement recovery fence it fails and
@@ -3357,6 +3366,12 @@ of choice and apply retention outside the daemon:
   collector, use normal logrotate or collector retention controls.
 - Export logs to remote storage when `operator_only` actions, role denials, or
   authentication failures need tamper-resistant evidence.
+
+`handler_cancelled` means the handler returned `CANCELLED` or the server
+dropped the call before it received a response, for example after a client
+disconnect or deadline. The audit includes the principal and any redacted
+summary available at that point. A config transaction can still commit
+after the call ends. Check transaction status and history before retrying.
 
 Useful local queries follow. `operator_only` decisions log at WARN and most
 others at INFO, but a successful `read`-tier call (`CheckLiveness`) logs at
@@ -4672,13 +4687,16 @@ there is no per-peer or per-group override.
 - `cache_size` (default `4096`) — capacity **per session**, a fabric /
   partial-table size. For reliable full-table explain, raise it toward
   the peer's expected retained-prefix count and budget the memory: the
-  number applies to every session, so budget roughly
-  `sum over nonempty peer caches (~1 KiB + min(max(1, cache_size), recorded decisions) × ~600 B)`, plus
-  eviction memory of about 19 B per evicted key (27–34 B with a nonzero
+  number applies to every session. The default cache measured about 370 B
+  per entry including the index with four ASNs, four communities, one prefix
+  per UPDATE and no policy edits. At the same capacity, community values
+  alone can reach about 16.5 MB per session with 4,096-byte messages or
+  268 MB with Extended Messages. One UPDATE shares a community and AS-path
+  snapshot; only consecutive identical edits share a modification list.
+  Eviction memory is about 19 B per evicted key (27–34 B with a nonzero
   Add-Path identifier), capped at 2,097,152 keys per session (about 38 MB,
   or up to about 72 MB for nonzero Add-Path identifiers). The index grows
-  with entries; the minimal first-insert probe requested 1,428 heap bytes.
-  Actual memory depends on attributes and allocator. `cache_size` is capped
+  with entries. `cache_size` limits decisions, not bytes. It is capped
   at 2,097,152 and zero acts as one. See
   [`CONFIGURATION.md`](configuration.md#import-decision-explain-policyexplain).
 

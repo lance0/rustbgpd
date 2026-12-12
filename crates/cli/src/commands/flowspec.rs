@@ -110,6 +110,12 @@ fn route_to_json(route: &crate::proto::FlowSpecRouteEntry) -> serde_json::Value 
             route.lease_remaining_ms,
         );
     }
+    if route.stale {
+        value["stale"] = serde_json::json!(true);
+    }
+    if route.llgr_stale {
+        value["llgr_stale"] = serde_json::json!(true);
+    }
     value
 }
 
@@ -152,8 +158,9 @@ fn print_route(route: &crate::proto::FlowSpecRouteEntry) -> Result<(), CliError>
             output::lease_text(&route.injection_owner, route.lease_remaining_ms)
         )
     };
+    let marker = output::format_stale_marker(route.stale, route.llgr_stale);
     outln!(
-        "  match [{}] action [{}] from {} ({}){scope}{lease}",
+        "{marker} match [{}] action [{}] from {} ({}){scope}{lease}",
         components.join(", "),
         actions.join(", "),
         route.peer_address,

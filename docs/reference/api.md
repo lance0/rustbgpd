@@ -815,7 +815,7 @@ retain tonic's 4 MiB decode default.
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
 | `AbortConfigTransaction` | Abort a pending confirmed transaction and roll back immediately |
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
-| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`) (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
+| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); the adopted per-session `[policy.explain]` and `[policy.reject_retention]` values appear only on the reload that changes them (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
 | `GetEffectiveConfig` | Return the effective running config as normalized TOML — defaults resolved, selected default-empty policy lists omitted, secrets redacted (`rbgp config effective`) |
 | `ListConfigHistory` | List up to twenty mixed v2/v3 config history rows — newest row at index 0, then older entries; per-entry timestamp, normalized-TOML SHA-256, config-source SHA-256 over that TOML digest plus the canonical accepted rpol/dataset source roster, provenance status, and one-line summary; never config documents (`rbgp config history`). Payload-bearing v2 rows are `RECORDED`; accepted normalized TOML above 10 MiB produces a rollback-ineligible `METADATA_ONLY` v3 row with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with both digests empty. Retired TOML files are ignored and retained. |
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained v2 row (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
@@ -1316,7 +1316,8 @@ Disabling a session sends a Cease without replacing `last_error`, so for
 before the hold, not its cause. For the two latches it is the latch message:
 the max-prefix breach, or the crash with its time and the recovery command.
 `bgp_peer_admin_enabled` carries the same enabled or held-down state, without
-the owner; `bgp_max_prefix_latched` separates the max-prefix latch.
+the owner; `bgp_max_prefix_latched` and `bgp_session_crash_latched` separate
+the two latches.
 
 ### Interface-only neighbors
 
@@ -1648,9 +1649,9 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 | `ListPolicies` | List named TOML policy definitions; excludes `.rpol` policies |
 | `GetPolicy` | Return one named TOML policy definition; does not look up `.rpol` policies |
 | `SetPolicy` | Create or replace a named policy definition |
-| `DeletePolicy` | Delete a named policy definition (rejected while referenced) |
+| `DeletePolicy` | Delete a named policy definition (`NOT_FOUND` if absent; `FAILED_PRECONDITION` listing blocking references while referenced) |
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
-| `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set |
+| `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set (`DeleteNeighborSet` returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` while referenced) |
 | `GetGlobalPolicyChains` | Return global import/export chain assignments |
 | `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained input at commit if the connection was already down at install or dropped with a required replay still outstanding. If that connection drops after commit with replay still outstanding, it withdraws its input on disconnect instead. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart). An export-only change does not withdraw retained input. Ambiguous sessions (`SessionGone` / state-query timeout) fail closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
 | `ClearGlobalImportChain` / `ClearGlobalExportChain` | Remove the global chain assignment |
@@ -1912,7 +1913,7 @@ subset of the member's effective configured families.
 | `ListPeerGroups` | List peer-group definitions ordered by name; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` |
 | `GetPeerGroup` | Return one peer-group definition |
 | `SetPeerGroup` | Create or replace a peer-group definition |
-| `DeletePeerGroup` | Delete a peer-group definition (rejected while referenced) |
+| `DeletePeerGroup` | Delete a peer-group definition (`NOT_FOUND` if absent; `FAILED_PRECONDITION` listing blocking references while referenced by a neighbor, dynamic range, neighbor set, or FIB table allow list) |
 | `SetNeighborPeerGroup` | Assign one neighbor to a peer group |
 | `ClearNeighborPeerGroup` | Remove a neighbor's peer-group reference |
 
@@ -2622,7 +2623,17 @@ peer's retained, post-import-policy candidates instead, including nonselected
 and infeasible rules. `afi_safi` narrows all three views. Invalid peer addresses
 are rejected before the query reaches the RIB. The address `0.0.0.0` selects
 the rules injected through `InjectionService`; see the
-[FlowSpec injection contract](#flowspec-injection-contract).
+[FlowSpec injection contract](#flowspec-injection-contract). Each
+`FlowSpecRouteEntry` (including the nested `route` inside
+`ReceivedFlowSpecRouteEntry`) reports `stale: true` while retained during a
+source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` while
+retained in the RFC 9494 Long-Lived Graceful Restart stale phase; both clear
+once the peer refreshes the rule. In the advertised view, FlowSpec distribution
+commits the updated best route without an identical-attribute skip, so an
+advertised FlowSpec row reports `stale: true` as soon as the source peer enters
+GR and `llgr_stale: true` after LLGR promotion (unlike an already-advertised
+EVPN row, which keeps what was sent on the wire during GR until `LLGR_STALE`
+triggers re-advertisement).
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -2979,6 +2990,20 @@ The originator address may use either family independently. CLI JSON renders
 source and group as `"*"` or IP strings. Flags remain payload and do not form
 part of the key. Type 6 is alpha relay support; see the
 [SMET boundary](rfc-notes.md#type-6-smet-reflection).
+
+`EvpnRouteEntry` reports `stale: true` (field 19) while retained during a
+source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` (field
+20) while retained in the RFC 9494 Long-Lived Graceful Restart stale phase
+across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
+`ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. In the
+selected and received views both clear once the peer refreshes the route.
+`ListAdvertisedEvpnRoutes` shows each row as it was when last sent, and a
+change of stale state alone does not re-send a route. An already-advertised
+row therefore stays `stale: false` during GR, and updates to
+`llgr_stale: true` on LLGR promotion, when the added `LLGR_STALE` community
+triggers a re-advertisement. A row first advertised during GR, for example to
+a peer that joined then, keeps `stale: true` after a refresh with unchanged
+attributes, until the route is next re-sent or withdrawn.
 
 ### Explain an exact EVPN route
 

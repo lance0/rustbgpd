@@ -173,17 +173,18 @@ pub fn alias_resolved_next_hops(
     eth_tag: EthernetTagId,
     index: &AliasIndex,
 ) -> Vec<IpAddr> {
-    let mut out = vec![primary_next_hop];
     if esi == EthernetSegmentIdentifier::ZERO {
-        return out;
+        return vec![primary_next_hop];
     }
-    if let Some(aliases) = index.vtep_ips_for(vni, esi, eth_tag) {
-        for &ip in aliases {
-            if ip != primary_next_hop && !out.contains(&ip) {
-                out.push(ip);
-            }
-        }
-    }
+    let aliases = index.vtep_ips_for(vni, esi, eth_tag).unwrap_or_default();
+    with_primary(primary_next_hop, aliases)
+}
+
+fn with_primary<T: Copy + Eq>(primary: T, aliases: &[T]) -> Vec<T> {
+    // AliasIndex::build already sorted and deduplicated each ESI's VTEPs.
+    let mut out = Vec::with_capacity(aliases.len() + 1);
+    out.push(primary);
+    out.extend(aliases.iter().copied().filter(|ip| *ip != primary));
     out
 }
 
@@ -604,6 +605,18 @@ mod tests {
             &idx,
         );
         assert_eq!(nhs, vec![ip("10.0.0.1")]);
+    }
+
+    #[test]
+    fn thousand_aliases_do_not_rescan_earlier_hops() {
+        use crate::comparison_count::Counted;
+        let work = std::cell::Cell::new(0);
+        let aliases = (0..1000).map(|n| Counted(n, &work)).collect::<Vec<_>>();
+        let result = with_primary(aliases[481], &aliases);
+        assert_eq!(result.len(), 1000);
+        assert_eq!(result[0].0, 481);
+        assert!(result[1..].iter().all(|hop| hop.0 != 481));
+        assert!(work.get() <= 1000, "{} alias comparisons", work.get());
     }
 
     #[test]

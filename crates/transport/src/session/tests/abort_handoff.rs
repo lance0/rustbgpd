@@ -434,6 +434,17 @@ async fn abort_of_an_idle_established_session_closes_its_epoch() {
     rib.release().await;
     assert_eq!(rib.loc_rib_count().await, 1);
 
+    let metrics = s1.metrics.clone();
+    let flap_counter = s1.config.neighbor_counters.clone();
+    let peer_label = s1.peer_label.clone();
+    let flaps_before = session_counter(
+        &metrics,
+        "bgp_session_flaps_total",
+        &[("peer", &peer_label)],
+    );
+    let transitions_before = established_idle_transitions(&metrics, &peer_label);
+    let operator_flaps_before = flap_counter.flaps();
+
     let handle = owned(s1, s1_commands);
     handle.abort_for_transport_safety();
     rib.release().await;
@@ -441,6 +452,40 @@ async fn abort_of_an_idle_established_session_closes_its_epoch() {
     assert_eq!(rib.ends, [("PeerDown", 1)]);
     assert_eq!(rib.late_ends, 1, "the drop's own PeerDown is marked late");
     assert_eq!(rib.loc_rib_count().await, 0);
+    assert_eq!(
+        session_counter(
+            &metrics,
+            "bgp_session_flaps_total",
+            &[("peer", &peer_label)]
+        ),
+        flaps_before + 1.0,
+        "an aborted Established session is one flap"
+    );
+    assert_eq!(
+        established_idle_transitions(&metrics, &peer_label),
+        transitions_before + 1.0
+    );
+    assert_eq!(flap_counter.flaps(), operator_flaps_before + 1);
+}
+
+fn session_counter(metrics: &BgpMetrics, family: &str, labels: &[(&str, &str)]) -> f64 {
+    counter_samples(metrics, family)
+        .into_iter()
+        .find_map(|(row, value)| {
+            labels
+                .iter()
+                .all(|(name, expected)| row.get(*name).map(String::as_str) == Some(*expected))
+                .then_some(value)
+        })
+        .unwrap_or(0.0)
+}
+
+fn established_idle_transitions(metrics: &BgpMetrics, peer: &str) -> f64 {
+    session_counter(
+        metrics,
+        "bgp_session_state_transitions_total",
+        &[("peer", peer), ("from", "established"), ("to", "idle")],
+    )
 }
 
 /// A session task that panics inside its run loop unwinds through the
@@ -462,6 +507,17 @@ async fn panicked_session_task_withdraws_its_routes() {
     rib.release().await;
     assert_eq!(rib.loc_rib_count().await, 1);
 
+    let metrics = s1.metrics.clone();
+    let flap_counter = s1.config.neighbor_counters.clone();
+    let peer_label = s1.peer_label.clone();
+    let flaps_before = session_counter(
+        &metrics,
+        "bgp_session_flaps_total",
+        &[("peer", &peer_label)],
+    );
+    let transitions_before = established_idle_transitions(&metrics, &peer_label);
+    let operator_flaps_before = flap_counter.flaps();
+
     let (fail, failure) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let _commands = s1_commands;
@@ -477,6 +533,23 @@ async fn panicked_session_task_withdraws_its_routes() {
     fail.send(()).unwrap();
     assert!(task.await.unwrap_err().is_panic());
     rib.release().await;
+
+    // A crashed task never runs its SessionDown transition; the lease drop
+    // counts the teardown as one flap in both the metric and the neighbor's
+    // operator-facing counter.
+    assert_eq!(
+        session_counter(
+            &metrics,
+            "bgp_session_flaps_total",
+            &[("peer", &peer_label)]
+        ),
+        flaps_before + 1.0
+    );
+    assert_eq!(
+        established_idle_transitions(&metrics, &peer_label),
+        transitions_before + 1.0
+    );
+    assert_eq!(flap_counter.flaps(), operator_flaps_before + 1);
 
     assert_eq!(rib.ends, [("PeerDown", 1)]);
     assert_eq!(rib.loc_rib_count().await, 0);

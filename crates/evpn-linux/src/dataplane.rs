@@ -701,24 +701,14 @@ pub trait Dataplane: Send {
     /// lives with the rest of the reconcile-actor wiring (intent
     /// plumbing slice).
     ///
-    /// `Some` is one complete, all-or-nothing inventory: it carries a
-    /// verdict for every configured VRF (`NotReady{VrfDeviceMissing}`
-    /// when the device is genuinely absent), and is `Some(empty)` when
-    /// no IP-VRFs are configured. `None` means the link inventory
-    /// failed or was incomplete — the actor must not plan, withdraw,
-    /// reap or program L3 state from it, and must not reuse a
-    /// previously observed ifindex to do so. Same `Option` contract as
-    /// [`Self::dump_ip_vrf_routes`].
-    ///
-    /// Default returns `Some(empty)` — implementations that don't
-    /// support Gate 9 (`InMemoryDataplane`, future non-Linux impls)
-    /// silently no-op for IP-VRFs. The trait extension stays
-    /// non-breaking because of this default.
+    /// Only a complete inventory can prove a device missing. On error,
+    /// preserve the last verdicts and skip L3 planning, reap and apply.
+    /// Implementations without IP-VRF support return an empty inventory.
     fn probe_ip_vrfs(
         &mut self,
         _ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = Option<HashMap<IpVrfId, IpVrfStatus>>> + Send {
-        async { Some(HashMap::new()) }
+    ) -> impl Future<Output = Result<HashMap<IpVrfId, IpVrfStatus>, DataplaneError>> + Send {
+        async { Ok(HashMap::new()) }
     }
 
     /// Dump every kernel route in each configured IP-VRF's
@@ -727,28 +717,15 @@ pub trait Dataplane: Send {
     /// for filtered routes ride alongside on
     /// [`IpVrfRouteDump::filter_counts`].
     ///
-    /// Returns `None` on transient kernel-dump failure. The
-    /// reconciler forwards `None` to the daemon, which preserves the
-    /// last successful observation snapshot in its watch channel
-    /// rather than synthesizing an empty dump — a swallowed dump
-    /// failure would otherwise look identical to "the kernel has no
-    /// routes" and the L3 originator would withdraw every
-    /// currently-originated Type 5 (ADR-0054 §6 level-triggered
-    /// model requires "don't advance state on failure", not "publish
-    /// empty"). Implementations log the underlying error before
-    /// returning `None`.
-    ///
-    /// Default returns `Some(IpVrfRouteDump::default())` —
-    /// implementations that don't support Gate 9
-    /// (`InMemoryDataplane`, future non-Linux impls) silently no-op
-    /// for IP-VRF routes (zero VRFs configured → no observations,
-    /// no failure either). The trait extension stays non-breaking
-    /// via this default.
+    /// Return the cause on failure so the actor can warn and retry. Its
+    /// report then carries `None`, preserving the last observation rather
+    /// than withdrawing every Type 5 route. Implementations without route
+    /// observation support return a successful empty dump.
     fn dump_ip_vrf_routes(
         &mut self,
         _ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = Option<IpVrfRouteDump>> + Send {
-        async { Some(IpVrfRouteDump::default()) }
+    ) -> impl Future<Output = Result<IpVrfRouteDump, DataplaneError>> + Send {
+        async { Ok(IpVrfRouteDump::default()) }
     }
 
     /// Dump crash-leftover L3 kernel state that carries our ADR-0079

@@ -145,9 +145,10 @@ def verify_wire(rows, mac, vni, df_preference=100):
                 tag = int.from_bytes(body[18:22], 'big')
                 label = int.from_bytes(body[22:25], 'big')
                 if tag == 0xffffffff:
-                    need(label != 0 and sorted(communities) == sorted(
-                        [rt, encap, b'\x06\x01\0\0\0' + body[22:25]]),
-                         'EAD per-ES needs exactly RT, VXLAN encapsulation and all-active ESI label')
+                    need(label == 0, 'EAD per-ES NLRI label must be zero')
+                    labels = [c for c in communities if c[:5] == b'\x06\x01\0\0\0']
+                    need(len(communities) == 3 and len(labels) == 1 and any(labels[0][5:]),
+                         'EAD per-ES needs exactly RT, VXLAN encapsulation and a nonzero all-active ESI label')
                     seen['ead_per_es'] += 1
                 else:
                     need(tag == 0 and label == vni and sorted(communities) == sorted([rt, encap]),

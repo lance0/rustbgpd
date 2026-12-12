@@ -540,14 +540,9 @@ impl Dataplane for LinuxDataplane {
         // here is no evidence about any instance: report it as a typed
         // probe error so the actor skips the pass instead of treating
         // every owned row as absent and draining it.
-        let refresh = links::dump_links(&self.handle).await;
-        let mut cache = match refresh {
-            Ok(cache) => cache,
-            Err(e) => {
-                tracing::warn!(error = %e, "link inventory dump failed");
-                return Err(ProbeError::LinkInventory(e));
-            }
-        };
+        let mut cache = links::dump_links(&self.handle)
+            .await
+            .map_err(ProbeError::LinkInventory)?;
         cache.bind_local_mac_vlan_attribution(instances);
         // The AF_BRIDGE extension dump is optional for legacy
         // topologies. A bound VLAN-aware/SVD instance cannot be
@@ -640,47 +635,22 @@ impl Dataplane for LinuxDataplane {
         Ok(snap)
     }
 
-    async fn dump_ip_vrf_routes(&mut self, ip_vrfs: &IpVrfTable) -> Option<IpVrfRouteDump> {
-        // Skip the netlink dump entirely when no IP-VRFs are
-        // configured — Gate 9 is opt-in and the vast majority of
-        // deployments never reach this branch with a non-empty table.
-        // Returning `Some(empty)` is distinct from `None`: it means
-        // "we successfully observed zero VRFs," not "we couldn't
-        // observe."
+    async fn dump_ip_vrf_routes(
+        &mut self,
+        ip_vrfs: &IpVrfTable,
+    ) -> Result<IpVrfRouteDump, DataplaneError> {
         if ip_vrfs.is_empty() {
-            return Some(IpVrfRouteDump::default());
+            return Ok(IpVrfRouteDump::default());
         }
-        // Build the L3VXLAN name→ifindex map from the link inventory.
-        // `probe_ip_vrfs` runs the same link dump in its own pass; for
-        // 6a we accept the dup (one extra `RTM_GETLINK` per reconcile
-        // cycle). A shared inventory pass is a follow-up.
-        //
-        // Failures on either dump return `None` — the reconciler
-        // preserves the daemon's last successful observation snapshot
-        // rather than re-emitting empty (which would cascade into the
-        // L3 originator withdrawing every active Type 5 on a
-        // transient netlink hiccup).
         // One read budget for the link inventory and both route families.
         let deadline = Instant::now() + request::DUMP_TIMEOUT;
         let observations =
-            match ip_vrf::dump_ip_vrf_observations(&mut self.fdb_request, deadline).await {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!(error = %e, "ip-vrf link dump (route observation) failed");
-                    return None;
-                }
-            };
+            ip_vrf::dump_ip_vrf_observations(&mut self.fdb_request, deadline).await?;
         let resolution = routes::IpVrfRoutingResolution::from_table(
             ip_vrfs,
             &observations.vxlan_name_to_ifindex(),
         );
-        match routes::dump_routes(&mut self.fdb_request, &resolution, deadline).await {
-            Ok(dump) => Some(dump),
-            Err(e) => {
-                tracing::warn!(error = %e, "ip-vrf route dump failed");
-                None
-            }
-        }
+        routes::dump_routes(&mut self.fdb_request, &resolution, deadline).await
     }
 
     async fn dump_l3_adoption_candidates(
@@ -698,41 +668,21 @@ impl Dataplane for LinuxDataplane {
     async fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,
-    ) -> Option<HashMap<IpVrfId, IpVrfStatus>> {
-        // Empty config — skip the netlink dump entirely. Gate 9 is
-        // opt-in, so the vast majority of deployments never reach
-        // this branch with a non-empty table.
+    ) -> Result<HashMap<IpVrfId, IpVrfStatus>, DataplaneError> {
         if ip_vrfs.is_empty() {
-            return Some(HashMap::new());
+            return Ok(HashMap::new());
         }
-        // Run one rtnetlink link dump per reconcile pass; per-VRF the
-        // probe is pure and fast (in-memory map lookup + 7 predicate
-        // checks). A dump failure means the inventory is unknown, not
-        // that every configured device disappeared: return `None` so
-        // the actor preserves its L3 state and keeps L2 moving
-        // instead of draining routes/neighbors/FDB rows off a verdict
-        // it cannot justify.
-        let observations = match ip_vrf::dump_ip_vrf_observations(
+        let observations = ip_vrf::dump_ip_vrf_observations(
             &mut self.fdb_request,
             Instant::now() + request::DUMP_TIMEOUT,
         )
-        .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "ip-vrf link dump failed; IP-VRF state unknown for this pass"
-                );
-                return None;
-            }
-        };
+        .await?;
         let mut out: HashMap<IpVrfId, IpVrfStatus> = HashMap::with_capacity(ip_vrfs.len());
         for vrf in ip_vrfs.iter() {
             let snap = observations.snapshot_for(&vrf.vrf_device, &vrf.l3vxlan_device);
             out.insert(vrf.id, probe_ip_vrf(vrf, &snap));
         }
-        Some(out)
+        Ok(out)
     }
 
     async fn apply_remote_self(

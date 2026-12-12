@@ -7,7 +7,7 @@
 //! | Originator | Wire NLRI | Scope |
 //! |---|---|---|
 //! | [`LocalEsOriginator`] | Type 4 ES (RFC 7432 §7.4) | One per ESI |
-//! | [`LocalEadPerEsOriginator`] | Type 1 EAD-per-ES (RFC 7432 §7.1) | One per ESI |
+//! | [`LocalEadPerEsOriginator`] | Type 1 EAD-per-ES (RFC 7432 §7.1) | One per (ESI, RD) |
 //! | [`LocalEadPerEviOriginator`] | Type 1 EAD-per-EVI (RFC 7432 §7.1) | One per `(ESI, VNI)` |
 //!
 //! All three live in `crates/evpn` for the same reasons the local-MAC
@@ -158,7 +158,7 @@ impl LocalEsOriginator {
 // Type 1 — EAD per-ES route
 // ---------------------------------------------------------------------------
 
-/// Type 1 EAD-per-ES origination — one route per ESI with
+/// Type 1 EAD-per-ES origination — one route per (ESI, RD) with
 /// Ethernet Tag set to `MAX_ET`.
 ///
 /// EAD-per-ES is the per-ESI route that signals "this ES is alive at
@@ -166,11 +166,9 @@ impl LocalEsOriginator {
 /// with the per-EVI variant (one route per `(ESI, VNI)`) that the
 /// fabric uses for mass-withdraw signalling on `AS_PATH` change.
 ///
-/// The route carries the **ESI label** in its label field — a 20-bit
-/// MPLS label downstream PEs use to identify split-horizon traffic
-/// from this ES. Slice 2's state machine carries the label as
-/// configured input; the daemon (slice 3) is responsible for
-/// allocation and lifecycle.
+/// All routes for the ES share the ESI Label extended community.
+/// The NLRI label is zero (RFC 7432 §8.2.1). The daemon allocates the
+/// ESI label and partitions the export targets across distinct RDs.
 #[derive(Debug)]
 pub struct LocalEadPerEsOriginator {
     rd: RouteDistinguisher,

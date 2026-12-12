@@ -273,10 +273,13 @@ distinct prefixes keeps the cache saturated, so a query for an
 arbitrary prefix of theirs answers `evicted` rather than a decision
 (never `not_seen`: every evicted key is remembered until session reset). The
 answer ends with the session's eviction count and `cache_size`.
-Budget roughly
-`sum over nonempty peer caches (~1 KiB + min(max(1, cache_size), recorded decisions) × ~600 B)`;
-the index grows with entries. The minimal first-insert probe requested
-1,428 heap bytes; actual memory depends on attributes and allocator.
+`cache_size` is not a byte limit. The default cache measured about 370 B
+per entry including the index with one prefix, four ASNs, four communities
+and no edits per UPDATE. With one prefix per near-full UPDATE, community
+values alone can take about 16.5 MB per session for 4,096-byte messages
+or 268 MB for Extended Messages. Batching prefixes shares the communities
+and AS path within an UPDATE. Consecutive identical policy edits also
+share storage; different results can each retain a full removal list.
 Add about 19 B per evicted key (27–34 B
 with a nonzero Add-Path identifier), capped at 2,097,152 keys per session
 (about 38 MB, or up to about 72 MB for nonzero Add-Path identifiers).

@@ -732,6 +732,16 @@ enum L3Withdrawal {
     Inconclusive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InventoryRead {
+    Topology,
+    VrfReadiness,
+    RouteObservations,
+    Snapshot,
+    L2Nexthops,
+    L3Nexthops,
+}
+
 /// Internal mutable state — separated so [`ReconcileActor::reconcile_once`]
 /// borrows it disjointly from `dataplane`.
 #[derive(Debug)]
@@ -746,6 +756,8 @@ struct ActorState {
     l3_census: l3_census::L3CensusIndex,
     /// Retry schedule for FDB ops, keyed by `(VNI, MAC)`.
     retry: RetrySchedule<(EvpnInstanceId, MacAddress)>,
+    /// A failed read can precede every op, including on cold start.
+    inventory_retry: RetrySchedule<InventoryRead>,
     /// Flood-row ops keyed by `(VNI, dst)`: one VNI's zero-MAC entry
     /// holds many destinations, so they cannot share the `(VNI, MAC)`
     /// schedule without one remote's backoff gating another's.
@@ -1083,6 +1095,7 @@ impl ActorState {
             pending_fdb_attempt: None,
             l3_census: l3_census::L3CensusIndex::default(),
             retry: RetrySchedule::new(),
+            inventory_retry: RetrySchedule::new(),
             flood_retry: RetrySchedule::new(),
             flood_permanent_failures: BTreeMap::new(),
             current_apply_failures: BTreeMap::new(),
@@ -1200,14 +1213,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
 
         loop {
-            // Compute the next retry deadline across the six retry
-            // schedules — FDB ops keyed by `(VNI, MAC)`, BUM and
-            // AC-gate ops keyed by ifindex (separate schedules),
-            // FDB-NHG group-level ops keyed by `AliasGroupKey`,
-            // managed-netdev ops keyed by `ManagedNetdevOpKey` (LAN-290:
-            // previously missing, so a transiently failed managed op
-            // only retried on the next unrelated wake), and Gate 9 L3
-            // ops keyed by `L3OpKey`. The earliest wakes the actor.
+            // The earliest inventory or per-op retry wakes the actor.
             let next_fdb = self.state.retry.earliest_due();
             let next_flood = self.state.flood_retry.earliest_due();
             let next_bum = self.state.bum_retry.earliest_due();
@@ -1216,6 +1222,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let next_managed = self.state.managed_retry.earliest_due();
             let next_l3 = self.state.l3_retry.earliest_due();
             let retry_due = [
+                self.state.inventory_retry.earliest_due(),
                 next_fdb,
                 next_flood,
                 next_bum,
@@ -1337,12 +1344,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         intent: &rustbgpd_evpn::DataplaneIntent,
         error: &ProbeError,
     ) {
-        tracing::warn!(
-            error = %error,
-            instances = intent.instances.len(),
-            "instance topology probe failed; skipping reconcile pass without planning, \
-             withdrawing or programming kernel state"
-        );
+        self.retry_inventory(InventoryRead::Topology, error);
         // No apply can spend a due retry this pass; push past-due
         // deadlines to their next backoff window so the retry timer
         // does not resolve immediately and busy-loop unreadable passes.
@@ -1378,6 +1380,35 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         .await;
     }
 
+    /// An unrelated wake can recover early but must not postpone a retry.
+    fn retry_inventory(&mut self, read: InventoryRead, error: &impl std::fmt::Display) {
+        let now = self.state.now_ms();
+        if self.state.inventory_retry.next_due_for(read).is_none() {
+            tracing::warn!(?read, %error, "EVPN inventory read failed; retrying with backoff");
+            self.state.inventory_retry.record_failure(read, now);
+        }
+    }
+
+    fn inventory_ready(&mut self, read: InventoryRead) {
+        if self.state.inventory_retry.next_due_for(read).is_some() {
+            self.state.inventory_retry.record_success(read);
+            tracing::info!(?read, "EVPN inventory read recovered");
+        }
+    }
+
+    fn observed<T>(&mut self, read: InventoryRead, result: Result<T, DataplaneError>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.inventory_ready(read);
+                Some(value)
+            }
+            Err(error) => {
+                self.retry_inventory(read, &error);
+                None
+            }
+        }
+    }
+
     /// Push every retry schedule's past-due deadline to its next
     /// backoff window. Called by passes that return before apply: a
     /// due key left untouched would pin the actor's retry timer in the
@@ -1394,11 +1425,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     }
 
     /// One reconcile pass: probe → dump → diff → apply → emit report.
+    async fn reconcile_once(&mut self) {
+        self.reconcile_pass().await;
+        // A blocked read can prevent later reads from running at all.
+        // Advance every still-due key on every exit, including stale intent.
+        self.state.inventory_retry.defer_due(self.state.now_ms());
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one reconciliation pass preserves the plan's ordered safety checks"
     )]
-    async fn reconcile_once(&mut self) {
+    async fn reconcile_pass(&mut self) {
         self.state.progress.checkpoint();
         self.state.reconcile_generation = self.state.reconcile_generation.saturating_add(1);
 
@@ -1418,6 +1456,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // before anything can plan a write or withdraw an owned row.
         let probes = match self.dataplane.probe(&intent.instances).await {
             Ok(probes) => {
+                self.inventory_ready(InventoryRead::Topology);
                 let probes = Arc::new(probes);
                 self.state.last_probes = Arc::clone(&probes);
                 self.state.last_probed_instances = Arc::clone(&intent.instances);
@@ -1446,7 +1485,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // definition's Ready under the new one. Unchanged definitions
         // (the common case) take the Arc fast path and keep their row.
         self.invalidate_changed_ip_vrf_status(&intent.ip_vrfs);
-        let ip_vrf_status_map = self.dataplane.probe_ip_vrfs(&intent.ip_vrfs).await;
+        let statuses = self.dataplane.probe_ip_vrfs(&intent.ip_vrfs).await;
+        let ip_vrf_status_map = self.observed(InventoryRead::VrfReadiness, statuses);
         self.state.progress.checkpoint();
         if let Some(statuses) = &ip_vrf_status_map {
             Self::log_ip_vrf_transitions(&mut self.state.last_ip_vrf_status, statuses);
@@ -1462,11 +1502,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // when the intent's `IpVrfTable` is empty (Gate 9 opt-in via
         // `[[evpn_ip_vrfs]]`), so L2-only and RR-only deployments
         // never pay the netlink dump cost.
-        let ip_vrf_routes = self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await;
+        let routes = self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await;
+        let ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);
         self.state.progress.checkpoint();
 
         let snapshot = match self.dataplane.dump_snapshot().await {
-            Ok(s) => s,
+            Ok(s) => {
+                self.inventory_ready(InventoryRead::Snapshot);
+                s
+            }
             Err(e) => {
                 // Dump failed — emit a report with no applied/failed
                 // ops but instance_status echoing what we know, then
@@ -1475,7 +1519,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // push past-due deadlines out first: leaving them in
                 // the past would make the retry timer resolve
                 // immediately and busy-loop a persistent dump failure.
-                tracing::warn!(error = %e, "kernel snapshot dump failed");
+                self.retry_inventory(InventoryRead::Snapshot, &e);
                 self.defer_due_retries();
                 let status = build_instance_status(&intent.instances, &probes);
                 let bum_enforcement =
@@ -1594,6 +1638,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if !self.state.adoption_done {
             match self.dataplane.dump_owned_nexthops().await {
                 Ok(adopted) => {
+                    self.inventory_ready(InventoryRead::L2Nexthops);
                     for nh in adopted {
                         if self.quarantine_if_foreign_shape(&nh) {
                             continue;
@@ -1632,14 +1677,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                              FDB-NHG (slice 3b ECMP) disabled for this daemon instance, \
                              other reconcile paths continue normally"
                         );
+                        // No further adoption reads will run, including a
+                        // previously failed L3 dump.
+                        self.state
+                            .inventory_retry
+                            .record_success(InventoryRead::L2Nexthops);
+                        self.state
+                            .inventory_retry
+                            .record_success(InventoryRead::L3Nexthops);
                         self.state.adoption_done = true;
                     }
                     crate::error::FailureClass::Transient
                     | crate::error::FailureClass::Conflict => {
-                        tracing::warn!(
-                            error = %e,
-                            "adoption: dump_owned_nexthops failed transiently; deferring this reconcile pass to avoid allocator collisions"
-                        );
+                        self.retry_inventory(InventoryRead::L2Nexthops, &e);
                         // No apply this pass; keep due retries from
                         // pinning the retry timer in the past.
                         self.defer_due_retries();
@@ -1668,6 +1718,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if !self.state.adoption_done {
                 match self.dataplane.dump_owned_l3_nexthops().await {
                     Ok(adopted) => {
+                        self.inventory_ready(InventoryRead::L3Nexthops);
                         for nh in adopted {
                             if self.quarantine_if_foreign_shape(&nh) {
                                 continue;
@@ -1691,6 +1742,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     Err(e) => match e.class() {
                         crate::error::FailureClass::Permanent => {
+                            self.state
+                                .inventory_retry
+                                .record_success(InventoryRead::L3Nexthops);
                             tracing::warn!(
                                 error = %e,
                                 "adoption: dump_owned_l3_nexthops permanently failed; \
@@ -1699,10 +1753,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         }
                         crate::error::FailureClass::Transient
                         | crate::error::FailureClass::Conflict => {
-                            tracing::warn!(
-                                error = %e,
-                                "adoption: dump_owned_l3_nexthops failed transiently; deferring this reconcile pass to avoid L3 allocator collisions"
-                            );
+                            self.retry_inventory(InventoryRead::L3Nexthops, &e);
                             // No apply this pass; same retry-timer
                             // hazard as the adoption return above.
                             self.defer_due_retries();
@@ -2263,11 +2314,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // the last observed ifindex. Only a complete inventory can establish
         // that a device is genuinely missing.
         if ip_vrf_status_map.is_none() {
-            tracing::warn!(
-                vrfs = intent.ip_vrfs.len(),
-                "IP-VRF link inventory unavailable; preserving owned L3 state and \
-                 skipping L3 planning, reaping and programming this pass"
-            );
             // The skipped apply never spends a due retry, so defer it
             // to its next backoff window: leaving the past-due deadline
             // in place would make the actor's retry timer resolve

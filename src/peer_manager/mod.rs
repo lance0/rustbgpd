@@ -680,6 +680,7 @@ pub(crate) enum SequentialDeleteInput {
     Policies {
         rows: rustbgpd_api::peer_types::HonorPolicyRows,
         removed_groups: Arc<BTreeSet<String>>,
+        removed_policy: Option<String>,
     },
 }
 

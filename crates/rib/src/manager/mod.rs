@@ -746,7 +746,8 @@ pub struct RibManager {
     /// Bounded admission of single-use EVPN export outcomes into
     /// `attr_intern` once a second receiver produces an equal one.
     export_admission: distribution::ExportAdmission,
-    /// Unicast replacements/removals since the last full attribute sweep.
+    /// Displaced unicast attribute sets (including withdrawals) and other
+    /// families' replacements/removals since the last full attribute sweep.
     attr_intern_gc_displaced: usize,
     attr_intern_gc_deadline: Option<tokio::time::Instant>,
     /// See [`UnicastPrefixPeers`] for the maintenance contract.

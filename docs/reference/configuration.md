@@ -1199,7 +1199,12 @@ live peer — static or accepted dynamic, evaluated by effective value after
 peer-group inheritance — is already at or below the candidate. An over-limit
 family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
-is not a pruning tool. For a client whose table v0.61–v0.84 left wrong, see
+is not a pruning tool. An edit that keeps or raises a maximum has no usage
+condition. A session that establishes, or is still being sent its initial
+table, while the edit is being applied takes the new maximum too. If it was
+already sent more, the edit still succeeds: the session keeps those prefixes,
+net-new ones are withheld until usage drops below the maximum, and one warning
+per family names the peer, family, usage, and maximum. For a client whose table v0.61–v0.84 left wrong, see
 [Repair after v0.61–v0.84 export-policy reloads](#repair-after-v061v084-export-policy-reloads).
 Commit-confirmed transactions may only tighten, because
 their automatic undo can only loosen.
@@ -4378,14 +4383,33 @@ is one number applied to every session. "Enable it, but not on the hot
 full-table peers" is not a posture this knob offers — it is the whole
 daemon, or nothing.
 
-**Sizing the choice.** Retention at the default size is
-**partial-table**, not complete. Budget roughly:
+**Sizing the choice.** `cache_size` limits decisions, not bytes. At the
+default 4,096 entries, the [allocation probe](../../crates/transport/tools/rejected_route_store_allocation.rs)
+measured 1,515,792 bytes per session (about 370 B per entry, including
+the LRU index) on 64-bit Linux. It used one IPv4 prefix per UPDATE, four
+ASNs, four standard communities and no policy edits. These are live heap
+bytes requested, not process RSS or an upper bound.
 
-```
-sum over nonempty peer caches (
-  ~1 KiB + min(max(1, cache_size), recorded decisions for that peer) × ~600 B
-)
-```
+Decisions from one UPDATE share its communities and AS path. Consecutive
+decisions with identical policy edits also share those edits. For example,
+64 /24s and 1,000 standard communities in one **Extended Message** retain
+4,000 bytes of community values once. If policy removes all 1,000 values,
+the shared removal list adds another 4,000 bytes. Alternating policy
+results can retain separate lists for every prefix.
+
+With **one prefix per UPDATE**, even identical attributes occupy separate
+snapshots. At 4,096 live entries, near-full messages can cost the following
+**per session** for standard community values alone:
+
+| UPDATE size | Communities per UPDATE | Retained values |
+|---|---:|---:|
+| 4,096 bytes | 1,010 | 16.5 MB |
+| 65,535 bytes | 16,370 | 268 MB |
+
+rustbgpd advertises Extended Message support and accepts the larger size
+from any established peer, even if that peer did not advertise it. Budget
+separately for the index, decisions, AS paths and policy edits. A removal
+list for every community can roughly double the figures in the table.
 
 Each session also remembers every key the cap evicts, so an evicted prefix
 answers `evicted` rather than `not_seen`. That memory grows only after
@@ -4396,19 +4420,10 @@ about 72 MB if every evicted key carries a nonzero Add-Path identifier. Past
 the cap the session stops recording and answers `evicted` for any prefix it
 has no record of.
 
-The one-time term covers the LRU's list sentinels and first hash-table
-allocation. The first insertion in the minimal allocation probe requested
-1,428 heap bytes; the estimate above budgets about 1.6 KiB for one entry.
-The ~600 B term includes the growing index and entry payload at larger
-occupancy. Actual memory depends on attributes, occupancy, and allocator.
-There is no fixed 154 KiB reservation per session. The allocation discussion
-in [ADR-0073](../adr/0073-import-policy-explain.md) and the historical
-[`explain-cache opt-in receipt`](../perf/explain-cache-opt-in-2026-07.md)
-describe the previous eager index and should not be used to predict the
-memory saved by this change. The
-[October 2026 quiet-host receipt](../perf/explain-cache-quiet-host-2026-10.md)
-measures the current lazy index in a running daemon. The configured ceiling
-bounds retained decisions per session, not total daemon memory.
+The index grows as entries arrive. A withdrawal keeps a lightweight
+decision but releases its reference to the UPDATE. The last such release
+frees the snapshot. The [October 2026 quiet-host receipt](../perf/explain-cache-quiet-host-2026-10.md)
+measures the lazy index before snapshot sharing.
 
 This is **diagnostic state only** — it never affects which routes are
 accepted. Scope is IPv4 / IPv6 unicast. The cache resets on peer session
@@ -6021,9 +6036,14 @@ is running, each segment originates:
 
 - **Type 4 (ES route)** — one per `[[ethernet_segments]]` block, with
   ES-Import Route Target derived from the ESI per RFC 7432 §7.6.
-- **Type 1 EAD-per-ES** — one per ES with `ethernet_tag = MAX_ET` and
-  the ESI label (assigned by `EsiLabelAllocator`, ADR-0057 §6) in the
-  ESI Label extended community.
+- **Type 1 EAD-per-ES** — the routes for an ES cover the union of all
+  member VNIs' route targets. Each carries `ethernet_tag = MAX_ET`, a
+  zero NLRI label and the same ESI Label extended community. The first
+  route uses the lowest member VNI's RD. Above 480 distinct targets,
+  rustbgpd uses additional member RDs in VNI order to leave room in a
+  4,096-byte UPDATE. If the average exceeds 480 targets per member,
+  the set is spread across all available RDs. Large individual EVIs
+  and export policy additions can still require Extended Messages.
 - **Type 1 EAD-per-EVI** — one per `(ES, member_vni)` pair, with
   `ethernet_tag = 0` (RFC 7432 §6.1 VLAN-based service) and the member
   VNI in the route's label field (RFC 8365 §5.1.3). The per-VNI RD

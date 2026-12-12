@@ -24,9 +24,11 @@
 //!
 //! The originator subscribes to the RIB's [`EvpnRouteEvent`] broadcast
 //! (added by Gate 7c) and uses Type 2 best-path changes as wakeups for a
-//! full `QueryEvpnRoutes` projection. Ready Type 2 bursts are coalesced
-//! into one query so mass route churn does not serialize one full repoll
-//! per event. The 5 s `poll_tick` is retained as a backstop for two
+//! full `QueryEvpnRoutes` projection. The first change after an idle
+//! interval triggers an immediate query. Later changes invalidate the
+//! cached view at once but share the next refresh. Event refreshes leave
+//! a 50 ms gap after completion, including failure. The 5 s `poll_tick`
+//! is retained as a backstop for two
 //! narrow cases:
 //!   1. The broadcast subscriber lagged (capacity 4096 dropped events);
 //!      a full repoll re-establishes the cache.
@@ -78,7 +80,7 @@ use crate::evpn_originator::lifecycle::{apply_runtime_model, replay_pending_loca
 #[cfg(test)]
 use crate::evpn_originator::observation::handle_observation;
 use crate::evpn_originator::rib_polling::{
-    handle_evpn_event_coalesced, recv_evpn_event, repoll_rib, subscribe_evpn_events,
+    consume_evpn_events, recv_evpn_event, repoll_rib, subscribe_evpn_events,
 };
 use crate::evpn_originator::rib_write::{
     drain_to_withdraws, extract_ip_from_key, retry_pending_rib_ops,
@@ -107,6 +109,7 @@ use tracing::{debug, info, warn};
 pub(crate) const LOCAL_PEER: PeerId = PeerId::LOCAL;
 const ACTION_INJECT: &str = "inject";
 const ACTION_WITHDRAW: &str = "withdraw";
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Defaults for the originator actor.
 #[derive(Debug, Clone, Copy)]
@@ -816,8 +819,10 @@ async fn originator_loop(
     // query fails; no binding can advertise against an unknown ownership view.
     let batch_limit = local_mac_rx.max_capacity();
     let mut observations = Vec::with_capacity(batch_limit);
+    let mut next_event_poll = tokio::time::Instant::now();
+    let mut event_pending = false;
     loop {
-        let mut recovery_due = false;
+        let mut periodic = false;
         let batch_remaining = batch_limit - observations.len();
         tokio::select! {
             biased;
@@ -858,6 +863,9 @@ async fn originator_loop(
                 }
                 let model = runtime.model_rx.borrow_and_update().clone();
                 apply_runtime_model(model, &mut state, &mut runtime).await;
+                if state.remote_snapshot_ready {
+                    event_pending = false;
+                }
             }
             // ADR-0102: re-drive RIB operations whose acknowledgement
             // was lost (dropped reply, timeout, backpressure). Parks
@@ -872,59 +880,23 @@ async fn originator_loop(
                     &runtime.vni_to_esi,
                 ).await;
             }
-            _ = poll_tick.tick() => {
-                collect_ready_observations(&mut local_mac_rx, &mut observations);
-                if let Err(e) = repoll_rib(
-                    &runtime.instances,
-                    &runtime.rib_tx,
-                    &mut state,
-                    &runtime.metrics,
-                    &runtime.originated_local_mac_counts,
-                    &runtime.vni_to_esi,
-                ).await {
-                    warn!(error = %e, "EVPN originator: RIB poll failed");
-                } else {
-                    recovery_due = true;
-                }
-            }
+            _ = poll_tick.tick() => periodic = true,
+            () = async { tokio::time::sleep_until(next_event_poll).await }, if event_pending => {}
             event = recv_evpn_event(&mut evpn_event_rx) => {
-                collect_ready_observations(&mut local_mac_rx, &mut observations);
-                match event {
-                Ok(ev) => {
-                    handle_evpn_event_coalesced(
-                        ev,
-                        &mut evpn_event_rx,
-                        &runtime.instances,
-                        &mut state,
-                        &runtime.rib_tx,
-                        &runtime.metrics,
-                        &runtime.originated_local_mac_counts,
-                        &runtime.vni_to_esi,
-                    ).await;
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(
-                        skipped,
-                        "EVPN originator: event broadcast lagged; falling back to full repoll"
-                    );
-                    if let Err(e) = repoll_rib(
-                        &runtime.instances,
-                        &runtime.rib_tx,
-                        &mut state,
-                        &runtime.metrics,
-                        &runtime.originated_local_mac_counts,
-                        &runtime.vni_to_esi,
-                    ).await {
-                        warn!(error = %e, "EVPN originator: lag-recovery repoll failed");
+                let dirty = consume_evpn_events(Some(event), &mut evpn_event_rx);
+                if dirty || !state.remote_snapshot_ready {
+                    // Do not activate a local binding against a stale owner
+                    // while waiting. New events never slide this deadline.
+                    state.remote_snapshot_ready = false;
+                    event_pending = true;
+                    if tokio::time::Instant::now() < next_event_poll && local_mac_rx.is_empty() {
+                        // Nothing new to process. Keep deferred bindings in
+                        // place rather than copying the batch on every event.
+                        continue;
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    warn!("EVPN originator: RIB event broadcast closed; reverting to poll-only");
-                    evpn_event_rx = None;
-                    state.remote_snapshot_ready = false;
-                }
-                }
-            },
+                collect_ready_observations(&mut local_mac_rx, &mut observations);
+            }
             count = local_mac_rx.recv_many(&mut observations, batch_remaining),
                 if local_mac_rx_open && batch_remaining > 0 => {
                 if count == 0 {
@@ -937,10 +909,33 @@ async fn originator_loop(
                 }
             }
         }
+        if periodic || (event_pending && tokio::time::Instant::now() >= next_event_poll) {
+            // The authoritative read also covers events queued behind a
+            // timer tick. Never drain events that arrive during the read.
+            let dirty = consume_evpn_events(None, &mut evpn_event_rx);
+            collect_ready_observations(&mut local_mac_rx, &mut observations);
+            if let Err(e) = repoll_rib(
+                &runtime.instances,
+                &runtime.rib_tx,
+                &mut state,
+                &runtime.metrics,
+                &runtime.originated_local_mac_counts,
+                &runtime.vni_to_esi,
+            )
+            .await
+            {
+                warn!(error = %e, "EVPN originator: RIB poll failed");
+            }
+            if event_pending || dirty {
+                // Even a slow or failed read must leave room for other RIB work.
+                next_event_poll = tokio::time::Instant::now() + EVENT_POLL_INTERVAL;
+                event_pending = false;
+            }
+        }
         observation::process_observation_batch(&mut observations, &mut state, &runtime).await;
         if state.remote_snapshot_ready {
             replay_pending_local_macs(&mut state, &runtime).await;
-            if recovery_due {
+            if periodic {
                 state.duplicate_ip.expire(Instant::now());
                 recover_duplicate_macs(
                     &mut state,
@@ -1029,7 +1024,7 @@ pub(crate) fn build_originated_route(
         label2: None,
     };
 
-    let mut ext_communities = instance_extcomms(instance);
+    let mut ext_communities = instance_extcomms(&instance.route_targets);
     if let Some(seq) = mobility_seq {
         ext_communities.push(ExtendedCommunity::mac_mobility(sticky, seq));
     } else if sticky {
@@ -1059,16 +1054,15 @@ pub(crate) fn build_originated_route(
     }
 }
 
-/// Extended Communities every route originated for `instance` carries:
-/// each configured Route Target, then the BGP Encapsulation extended
+/// Extended Communities for a set of export targets:
+/// each Route Target, then the BGP Encapsulation extended
 /// community for VXLAN (tunnel type 8). RFC 8365 §5.1.3 includes the
 /// latter with all EVPN routes an egress NVE advertises (MAC/IP, EAD
 /// per EVI and per ES, IMET and ES routes); the local VTEP is
 /// VXLAN-only. Shared by the Type 1/2/3/4 builders in this module,
 /// [`crate::evpn_imet`] and [`crate::evpn_segment`].
-pub(crate) fn instance_extcomms(instance: &EvpnInstance) -> Vec<ExtendedCommunity> {
-    instance
-        .route_targets
+pub(crate) fn instance_extcomms(targets: &[rustbgpd_evpn::RouteTarget]) -> Vec<ExtendedCommunity> {
+    targets
         .iter()
         .copied()
         .map(rustbgpd_evpn::RouteTarget::to_extended_community)

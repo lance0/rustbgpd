@@ -3042,6 +3042,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
         let trace = Arc::new(Mutex::new(SighupReloadTrace {
             dynamic_replacement_pending: true,
             explain_snapshot_pending: true,
+            reject_retention_snapshot_pending: true,
             dynamic_limit_snapshot_pending: finalizer_effects_staged,
             dialout_targets_pending: finalizer_effects_staged,
             planned: [
@@ -3159,6 +3160,10 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
         assert!(applied.contains(&SighupEffect {
             bucket: "policy.explain.sync",
             target: "[policy.explain]".to_string(),
+        }));
+        assert!(applied.contains(&SighupEffect {
+            bucket: "policy.explain.sync",
+            target: "[policy.reject_retention]".to_string(),
         }));
         assert_eq!(
             applied.contains(&SighupEffect {
@@ -8653,5 +8658,411 @@ async fn failed_generation_restores_a_held_members_admin_down_and_keeps_its_inci
             .map(|(error, latched)| (error.to_string(), latched)),
         crash
     );
+    harness.shutdown().await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end sequential TOML-to-rpol reload test keeps fixture, harness, and evaluation assertions together"
+)]
+async fn run_sequential_toml_to_rpol_migration(use_global_chain: bool) {
+    use crate::config::AcceptedConfigSnapshot;
+    use crate::reload::{
+        HonorRedrive, SighupCompletion, SighupReloadOutcome, SighupReloadPlan,
+        reload_config_with_tcp_ao,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("config.toml");
+    let rpol_path = dir.path().join("foo.rpol");
+
+    let global_chain_line = if use_global_chain {
+        "import_chain = [\"foo\", \"bar\"]\n"
+    } else {
+        ""
+    };
+    let group_chain_line = if use_global_chain {
+        ""
+    } else {
+        "import_policy_chain = [\"foo\", \"bar\"]\n"
+    };
+
+    let prior_toml = format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+{global_chain_line}
+[policy.neighbor_sets.old-set]
+addresses = ["10.0.0.2"]
+
+[policy.definitions.foo]
+default_action = "permit"
+
+[[policy.definitions.foo.statements]]
+match_neighbor_set = "old-set"
+action = "permit"
+set_local_pref = 200
+
+[policy.definitions.bar]
+default_action = "permit"
+
+[[policy.definitions.bar.statements]]
+prefix = "192.0.2.0/24"
+action = "permit"
+set_med = 20
+
+[peer_groups.G]
+{group_chain_line}hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "G"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+admin_down = true
+md5_password = "old-secret"
+"#
+    );
+    std::fs::write(&config_path, &prior_toml).unwrap();
+    let prior_snapshot = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+    let prior = prior_snapshot.config();
+
+    std::fs::write(
+        &rpol_path,
+        "policy foo {\n  term set-lp { set local-pref 300; accept }\n}\n\
+         policy bar {\n  term set-med { set med 30; accept }\n}\n",
+    )
+    .unwrap();
+    let candidate_toml = format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+rpol_files = ["foo.rpol"]
+{global_chain_line}
+[peer_groups.G]
+{group_chain_line}hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "G"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+admin_down = true
+md5_password = "new-secret"
+"#
+    );
+    std::fs::write(&config_path, &candidate_toml).unwrap();
+    let candidate_snapshot = Arc::new(
+        AcceptedConfigSnapshot::load_for_reload(
+            &config_path,
+            &prior_snapshot,
+            &prior.policy.dataset_bindings,
+        )
+        .unwrap(),
+    );
+    let diff = crate::config::diff_config(&prior, candidate_snapshot.config_ref());
+    assert!(
+        matches!(
+            diff.sighup_route,
+            crate::config::SighupReloadRoute::Sequential { .. }
+        ),
+        "md5_password edit must select the sequential route, got {:?}",
+        diff.sighup_route
+    );
+
+    let mut harness = GenerationHarness::new(&prior);
+    let member_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let sample_ctx = rustbgpd_policy::RouteContext {
+        prefix: Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            "192.0.2.0".parse().unwrap(),
+            24,
+        ))),
+        next_hop: None,
+        extended_communities: &[],
+        communities: &[],
+        large_communities: &[],
+        as_path_str: "",
+        as_path: None,
+        as_path_len: 0,
+        origin_asn: None,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        peer_address: Some(member_ip),
+        peer_asn: Some(65002),
+        peer_group: Some("G"),
+        route_type: None,
+        family: None,
+        evpn_route_type: None,
+        local_pref: None,
+        med: None,
+    };
+    let initial_eval = harness.mgr.peers[&key(member_ip)]
+        .import_policy
+        .as_ref()
+        .expect("member starts with TOML import policy")
+        .evaluate(&sample_ctx);
+    assert_eq!(initial_eval.modifications.set_local_pref, Some(200));
+    assert_eq!(initial_eval.modifications.set_med, Some(20));
+
+    let member_counters = Arc::clone(&harness.counters[&member_ip]);
+    let (pm_tx, pm_rx) = mpsc::channel(16);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    harness.mgr.rx = pm_rx;
+    harness.mgr.internal_rx = Some(internal_rx);
+    let rib_task = harness.rib;
+    let manager_task = tokio::spawn(harness.mgr.run());
+
+    let (accept_tx, _accept_rx) = mpsc::channel(1);
+    let listener = rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+        .await
+        .unwrap();
+    let listener_handle = listener.tcp_ao_rotation_handle();
+    let listener_task = tokio::spawn(listener.run());
+
+    let outcome = Box::pin(reload_config_with_tcp_ao(
+        SighupReloadPlan {
+            baseline_runtime: prior.clone(),
+            desired: candidate_snapshot,
+            honor_redrive: HonorRedrive::default(),
+            running_cluster_id: None,
+        },
+        None,
+        None,
+        &pm_tx,
+        Some(&internal_tx),
+        None,
+        None,
+        None,
+        Some(&listener_handle),
+        None,
+    ))
+    .await;
+
+    listener_task.abort();
+    manager_task.abort();
+    rib_task.abort();
+
+    let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+        panic!("expected Acknowledged reload, got {outcome:?}");
+    };
+    assert!(
+        matches!(authority.completion, SighupCompletion::Complete),
+        "sequential TOML->rpol migration must complete cleanly, got {:?}",
+        authority.completion
+    );
+    for name in ["foo", "bar"] {
+        assert!(
+            !authority.runtime.policy.definitions.contains_key(name),
+            "TOML policy {name} must be removed from adopted runtime config"
+        );
+        assert!(
+            authority.runtime.policy.rpol.policies.contains_key(name),
+            "rpol policy {name} must be present in adopted runtime config"
+        );
+    }
+    assert!(
+        !authority
+            .runtime
+            .policy
+            .neighbor_sets
+            .contains_key("old-set"),
+        "retired neighbor set old-set must be removed from adopted runtime config"
+    );
+
+    let after_eval = member_counters
+        .installed_import
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("member retains an import policy after migration")
+        .evaluate(&sample_ctx);
+    assert_eq!(
+        after_eval.modifications.set_local_pref,
+        Some(300),
+        "live member must evaluate the new .rpol foo policy, not the retired TOML definition"
+    );
+    assert_eq!(
+        after_eval.modifications.set_med,
+        Some(30),
+        "live member must evaluate the new .rpol bar policy, not the retired TOML definition"
+    );
+}
+
+#[tokio::test]
+async fn sequential_reload_migrating_peer_group_policy_from_toml_to_rpol_completes_on_rpol() {
+    run_sequential_toml_to_rpol_migration(false).await;
+}
+
+#[tokio::test]
+async fn sequential_reload_migrating_global_chain_policy_from_toml_to_rpol_completes_on_rpol() {
+    run_sequential_toml_to_rpol_migration(true).await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered migration-delete-then-dynamic-accept test keeps fixture, step ack, and inbound check together"
+)]
+async fn dynamic_peer_accepted_between_migrated_delete_and_adoption_gets_rpol_policy() {
+    use crate::config::AcceptedConfigSnapshot;
+    use crate::policy_admin::CatalogKind;
+    use crate::reload::scoped_honor::delete_once;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("config.toml");
+    let rpol_path = dir.path().join("foo.rpol");
+
+    let prior_toml = r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy.definitions.foo]
+default_action = "permit"
+
+[[policy.definitions.foo.statements]]
+prefix = "192.0.2.0/24"
+action = "permit"
+set_local_pref = 200
+
+[peer_groups.G]
+import_policy_chain = ["foo"]
+hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "G"
+
+[[dynamic_neighbors]]
+prefix = "10.1.0.0/24"
+peer_group = "G"
+remote_asn = 65010
+"#;
+    std::fs::write(&config_path, prior_toml).unwrap();
+    let prior_snapshot = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+    let mut working = prior_snapshot.config();
+
+    std::fs::write(
+        &rpol_path,
+        "policy foo {\n  term set-lp { set local-pref 300; accept }\n}\n",
+    )
+    .unwrap();
+    let rpol_only_toml = format!(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nlog_format = \"json\"\n\
+         [policy]\nrpol_files = [{:?}]\n",
+        rpol_path.display().to_string()
+    );
+    let rpol_cfg =
+        Config::load_toml_with_diagnostics_at(&rpol_only_toml, "rpol.toml", Some(dir.path()))
+            .unwrap();
+
+    let mut harness = GenerationHarness::new(&working);
+    // Step 1 of the sequential reload: sync the .rpol policy set while the TOML
+    // definition is still present.
+    let sync_outcome = harness
+        .mgr
+        .sync_rpol_policies_owned(
+            rpol_cfg.policy.rpol_files.clone(),
+            rpol_cfg.policy.rpol.clone(),
+            rpol_cfg.policy.dataset_bindings.clone(),
+        )
+        .await;
+    assert!(
+        matches!(sync_outcome, OwnedCatalogMutationOutcome::Success),
+        "rpol sync must succeed: {sync_outcome:?}"
+    );
+    working.policy.rpol_files = rpol_cfg.policy.rpol_files;
+    working.policy.rpol = rpol_cfg.policy.rpol;
+    working.policy.dataset_bindings = rpol_cfg.policy.dataset_bindings;
+
+    // Step 7: acknowledge the TOML policy deletion, BEFORE adopt_sighup_catalog.
+    let deleted = Box::pin(delete_once(
+        &mut working,
+        CatalogKind::Policy,
+        "foo",
+        async |input| Box::pin(harness.mgr.sequential_catalog_delete(input)).await,
+    ))
+    .await
+    .expect("migrated TOML delete must be acknowledged");
+
+    // Immediately after the delete ack and before adoption, accept a dynamic
+    // peer in group G. It must resolve against the .rpol policy, not the
+    // retired TOML definition.
+    let dynamic_ip: IpAddr = "10.1.0.5".parse().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_fut = tokio::net::TcpStream::connect(addr);
+    let accept_fut = listener.accept();
+    let (_client, (server, _)) = tokio::try_join!(client_fut, accept_fut).unwrap();
+    harness
+        .mgr
+        .handle_inbound(
+            server,
+            std::net::SocketAddr::new(dynamic_ip, 40000),
+            None,
+            None,
+        )
+        .await;
+
+    let sample_ctx = rustbgpd_policy::RouteContext {
+        prefix: Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            "192.0.2.0".parse().unwrap(),
+            24,
+        ))),
+        next_hop: None,
+        extended_communities: &[],
+        communities: &[],
+        large_communities: &[],
+        as_path_str: "",
+        as_path: None,
+        as_path_len: 0,
+        origin_asn: None,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        peer_address: Some(dynamic_ip),
+        peer_asn: Some(65010),
+        peer_group: Some("G"),
+        route_type: None,
+        family: None,
+        evpn_route_type: None,
+        local_pref: None,
+        med: None,
+    };
+    let dynamic_key = key(dynamic_ip);
+    let eval = harness.mgr.peers[&dynamic_key]
+        .import_policy
+        .as_ref()
+        .expect("dynamic peer must inherit group G's import policy")
+        .evaluate(&sample_ctx);
+    assert_eq!(
+        eval.modifications.set_local_pref,
+        Some(300),
+        "dynamic peer accepted before final adoption must get the .rpol policy"
+    );
+
+    harness.mgr.adopt_sighup_catalog(working, vec![deleted]);
     harness.shutdown().await;
 }

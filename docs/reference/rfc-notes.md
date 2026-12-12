@@ -1912,7 +1912,11 @@ or finite.
 
 ## RFC 6811 — RPKI Origin Validation + RFC 8210 — RTR
 
-- VRP table with sorted-Vec binary search for prefix containment.
+- VRP table with sorted-Vec binary search for prefix containment. Per
+  RFC 6811 §2, an AS0 VRP covers matching prefixes (and stays visible in
+  `covering_vrps` diagnostics) but never authorizes any route, including one
+  whose origin ASN is `0` (covered AS 0 routes validate `Invalid`, matching
+  `covering_vrps`).
 - `Arc<VrpTable>` snapshot pattern for lock-free reads.
 - RTR codec: RFC 8210 v1 plus the 8210bis v2 ASPA PDU. Serial/Reset
   queries, Serial Notify, expire enforcement. Router Key PDUs (type 9,
@@ -1927,15 +1931,24 @@ or finite.
 - Cache state is one per-cache epoch `(version, session ID, serial)`,
   advanced only at a validated End of Data. Identity mismatches (session
   ID, RFC 1982 serial regression) force a Reset Query resync — never a
-  splice. Validated data is retained through reconnect/Cache Reset until
-  replaced or expired. Transactions are bounded by deadline and
-  record/byte budgets. The expire interval (§6) is enforced at all times,
-  including during an in-flight query and a hung connect.
+  splice. On a fresh transaction, Prefix or ASPA payload PDUs arriving before
+  a Cache Response are a protocol violation that tears down the session while
+  retaining previously held data (stale payload PDUs buffered behind an
+  in-transaction Cache Reset or serial-regression restart are dropped on PDU
+  boundaries until the replacement Cache Response arrives). Validated data is
+  retained through reconnect/Cache Reset until replaced or expired.
+  Transactions are bounded by deadline and record/byte budgets. The expire
+  interval (§6) is enforced at all times, including during an in-flight query
+  and a hung connect.
 - ASPA over RTR v2 uses 8210bis replacement semantics: announce replaces
   the customer's provider set; withdraw removes the customer ASN.
 - Strict acceptance limits (8210bis-27): per-PDU length is capped at
   65,535 octets (§5 — an over-limit length field is corrupt framing,
-  Error Report code 0); negotiated-v2 IPv4 and IPv6 Prefix PDUs must carry
+  Error Report code 0); outgoing Error Reports embed at least `min(8,
+  buffered)` octets of the offending frame so the 8210bis §5.8 four-octet
+  minimum holds even when a corrupt length field is below 4; Error Code 10
+  (Transport Error on transaction timeout) is emitted only on RTR v2 sessions
+  per 8210bis §12; negotiated-v2 IPv4 and IPv6 Prefix PDUs must carry
   canonical network addresses (nonzero host bits draw code 0 with the
   offending frame, close the session, flush that cache's held data, and publish
   none of the incomplete transaction; v1 still accepts nonzero host bits, while

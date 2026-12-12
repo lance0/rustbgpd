@@ -2502,81 +2502,182 @@ async fn handle_evpn_event_repolls_and_populates_remote_view() {
     assert_eq!(view.mobility_sequence, Some(5));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn slow_event_refresh_leaves_a_gap_after_success_and_failure() {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+    let (_local_tx, local_rx) = mpsc::channel(16);
+    let (events, _) = broadcast::channel(64);
+    let handle = spawn(
+        OriginatorConfig::default(),
+        &instance_table(100),
+        rib_tx,
+        Some(local_rx),
+        BgpMetrics::new(),
+        OriginatedLocalMacCounts::default(),
+        CancellationToken::new(),
+        Arc::new(BTreeMap::new()),
+    )
+    .unwrap();
+    let Some(RibUpdate::SubscribeEvpnRouteEvents { reply }) = rib_rx.recv().await else {
+        panic!("expected subscription")
+    };
+    reply.send(events.subscribe()).unwrap();
+    let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await else {
+        panic!("expected startup poll")
+    };
+    reply.send(vec![]).unwrap();
+    let event = Arc::new(evpn_event_macip(
+        100,
+        0xBB,
+        "10.0.0.2",
+        Some(1),
+        false,
+        rustbgpd_rib::RouteEventType::BestChanged,
+        None,
+    ));
+    events.send(event.clone()).unwrap();
+    let Some(RibUpdate::QueryEvpnRoutes { mut reply, .. }) = rib_rx.recv().await else {
+        panic!("expected first event query")
+    };
+    for succeeds in [true, false] {
+        // Drive changes throughout the 200 ms read, then stop: the queued
+        // changes alone must wake the next read after the cooldown.
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            events.send(event.clone()).unwrap();
+        }
+        let finished = tokio::time::Instant::now();
+        if succeeds {
+            reply.send(vec![]).unwrap();
+        } else {
+            drop(reply);
+        }
+        let Some(RibUpdate::QueryEvpnRoutes { reply: next, .. }) =
+            tokio::time::timeout(Duration::from_millis(100), rib_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected trailing refresh")
+        };
+        assert!(
+            finished.elapsed() >= Duration::from_millis(50),
+            "gap: {:?}",
+            finished.elapsed()
+        );
+        reply = next;
+    }
+    reply.send(vec![]).unwrap();
+    handle.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spaced_mac_events_share_a_refresh_and_gate_local_activation() {
+    assert_mac_event_refresh(true, 64, &[1, 32]).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn handle_evpn_event_coalesces_ready_type2_events_into_one_repoll() {
-    let instances = instance_table(100);
-    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
-    let metrics = BgpMetrics::new();
-    let counts = OriginatedLocalMacCounts::default();
-    let mut state = originator_state(&instances);
-    let query_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let query_count_clone = query_count.clone();
-    let _responder = tokio::spawn(async move {
-        while let Some(msg) = rib_rx.recv().await {
-            if let RibUpdate::QueryEvpnRoutes { reply, .. } = msg {
-                query_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = reply.send(vec![]);
+    assert_mac_event_refresh(false, 64, &[32]).await;
+    assert_mac_event_refresh(false, 4, &[32]).await; // lagged receiver
+}
+
+async fn assert_mac_event_refresh(spaced: bool, capacity: usize, expected: &[usize]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+    let (local_tx, local_rx) = mpsc::channel(16);
+    let (events, _) = broadcast::channel(capacity);
+    let sender = events.clone();
+    let (observed, mut queries) = mpsc::unbounded_channel();
+    let (injected, mut sequences) = mpsc::unbounded_channel();
+    let latest = Arc::new(AtomicUsize::new(0));
+    let snapshot = latest.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(message) = rib_rx.recv().await {
+            match message {
+                RibUpdate::SubscribeEvpnRouteEvents { reply } => {
+                    let _ = reply.send(sender.subscribe());
+                }
+                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    let seq = snapshot.load(Ordering::SeqCst);
+                    let _ = reply.send(vec![evpn_macip_route_with_ip(
+                        100,
+                        0xBB,
+                        Some("192.0.2.10"),
+                        "10.0.0.2",
+                        Some(u32::try_from(seq).unwrap()),
+                        false,
+                    )]);
+                    observed.send(seq).unwrap();
+                }
+                RibUpdate::InjectEvpn { route, reply } => {
+                    if matches!(route.key(), EvpnRouteKey::MacIp { ip: Some(_), .. }) {
+                        injected
+                            .send(extract_mac_mobility_full(&route.attributes).1)
+                            .unwrap();
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                RibUpdate::WithdrawEvpn { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
             }
         }
     });
-
-    let (event_tx, event_rx) = broadcast::channel(16);
-    let mut event_rx = Some(event_rx);
-    event_tx
-        .send(Arc::new(evpn_event_macip(
-            100,
-            0xAA,
-            "10.0.0.2",
-            Some(1),
-            false,
-            rustbgpd_rib::RouteEventType::Added,
-            None,
-        )))
-        .unwrap();
-    event_tx
-        .send(Arc::new(evpn_event_macip(
-            100,
-            0xBB,
-            "10.0.0.3",
-            Some(2),
-            false,
-            rustbgpd_rib::RouteEventType::Added,
-            None,
-        )))
-        .unwrap();
-
-    let trigger = Arc::new(evpn_event_macip(
+    let handle = spawn(
+        OriginatorConfig::default(),
+        &instance_table(100),
+        rib_tx,
+        Some(local_rx),
+        BgpMetrics::new(),
+        OriginatedLocalMacCounts::default(),
+        CancellationToken::new(),
+        Arc::new(BTreeMap::new()),
+    )
+    .unwrap();
+    assert_eq!(queries.recv().await, Some(0)); // startup
+    let event = Arc::new(evpn_event_macip(
         100,
-        0xCC,
-        "10.0.0.4",
-        Some(3),
+        0xBB,
+        "10.0.0.2",
+        Some(1),
         false,
-        rustbgpd_rib::RouteEventType::Added,
+        rustbgpd_rib::RouteEventType::BestChanged,
         None,
     ));
-    handle_evpn_event_coalesced(
-        trigger,
-        &mut event_rx,
-        &instances,
-        &mut state,
-        &rib_tx,
-        &metrics,
-        &counts,
-        &std::collections::BTreeMap::new(),
-    )
-    .await;
-
-    assert_eq!(
-        query_count.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "a ready Type-2 event burst must collapse into one full RIB repoll"
-    );
-    assert!(
-        event_rx
-            .as_mut()
-            .is_some_and(|rx| matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty))),
-        "coalescing should drain the ready broadcast queue"
-    );
+    for sequence in 1..=32 {
+        latest.store(sequence, Ordering::SeqCst);
+        events.send(event.clone()).unwrap();
+        if !spaced {
+            continue;
+        }
+        // Each invalidation has been consumed before sending the next:
+        // merely draining a ready backlog cannot satisfy this bound.
+        tokio::time::timeout(Duration::from_millis(5), async {
+            while !events.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    local_tx.send(learned_aa()).await.unwrap();
+    local_tx.send(ip_added_aa()).await.unwrap();
+    let seq = tokio::time::timeout(Duration::from_secs(1), sequences.recv())
+        .await
+        .unwrap();
+    assert!(events.is_empty(), "refresh left a pending event");
+    tokio::time::advance(Duration::from_millis(100)).await;
+    handle.shutdown().await;
+    responder.await.unwrap();
+    let mut polls = vec![];
+    while let Ok(n) = queries.try_recv() {
+        polls.push(n);
+    }
+    assert_eq!(polls, expected);
+    assert_eq!(seq, Some(Some(33)), "binding used a stale remote owner");
 }
 
 /// Regression: a lower-mobility-sequence Added event for a

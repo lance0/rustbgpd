@@ -10,7 +10,7 @@
 //!    via `Config::resolve_ethernet_segments`, hands the resulting
 //!    `Vec<EthernetSegment>` here.
 //! 2. **Startup** — for each ES: emit the Type 4 ES route (with the
-//!    auto-derived ES-Import RT extcomm) + Type 1 EAD-per-ES route
+//!    auto-derived ES-Import RT extcomm) + Type 1 EAD-per-ES routes
 //!    (with the ESI Label extcomm), run DF election with the local
 //!    PE as sole candidate (the local PE is DF for all member VNIs
 //!    at startup because no peers have been observed yet), emit one
@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use rustbgpd_evpn::{
     AcGateState, BumEnforcementTable, DfAlgorithm, DfCandidate, DfElection, DfRole,
     EthernetSegment, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, LocalEadPerEsOriginator,
-    LocalEadPerEviOriginator, LocalEsOriginator, OriginationAction, RedundancyMode,
+    LocalEadPerEviOriginator, LocalEsOriginator, OriginationAction, RedundancyMode, RouteTarget,
     SameEsiBiasTable,
 };
 use rustbgpd_rib::AttrSet;
@@ -549,7 +549,7 @@ struct SegmentRuntime {
 struct SegmentState {
     config: EthernetSegment,
     es_origin: LocalEsOriginator,
-    ead_per_es: LocalEadPerEsOriginator,
+    ead_per_es: BTreeMap<RouteDistinguisher, EadPart>,
     ead_per_evi: LocalEadPerEviOriginator,
     election: DfElection,
     /// RFC 9785 §4.3 operational advertisement, separate from admin config.
@@ -558,18 +558,60 @@ struct SegmentState {
     recovery_deadline: Option<tokio::time::Instant>,
     /// Last role assignment per member VNI. Used to detect flips.
     last_roles: BTreeMap<EvpnInstanceId, DfRole>,
-    /// Reference instance used for path-attribute construction. We
-    /// pick the first member VNI's instance — they should all share
-    /// the same `route_targets` and `local_vtep_ip` in practice; if they
-    /// don't, the user has a misconfigured deployment that no amount
-    /// of clever fanout will save.
+    /// Lowest member VNI supplies the ES next hop, Type 4 attributes
+    /// and first EAD-per-ES RD. Each per-EVI route uses its own member.
     reference_instance_id: EvpnInstanceId,
-    /// ESI label assigned by the per-ESI allocator. Shared between
-    /// the EAD-per-ES route's MPLS label field and the ESI Label
-    /// extcomm — both must agree, and both must remain stable
-    /// across reconfiguration so peers don't see split-horizon
-    /// filter-table flap.
+    /// Stable allocator reservation shared by every ESI Label community.
     esi_label: MplsLabel,
+}
+
+// 480 eight-octet targets leave 256 bytes for the rest of a 4096-byte UPDATE.
+const STANDARD_TARGETS: usize = (4096 - 256) / 8;
+
+struct EadPart {
+    originator: LocalEadPerEsOriginator,
+    targets: Vec<RouteTarget>,
+}
+
+// RFC 7432 §8.2: distinguish parts of a large RT set by RD.
+// Beyond the standard budget, never exceed the largest individual
+// member's RT count or invent a new RD. Like the per-EVI routes,
+// those advertisements may require Extended Messages.
+fn ead_parts(
+    esi: EthernetSegmentIdentifier,
+    label: MplsLabel,
+    rds: &BTreeMap<EvpnInstanceId, RouteDistinguisher>,
+    mut targets: Vec<RouteTarget>,
+) -> BTreeMap<RouteDistinguisher, EadPart> {
+    targets.sort_unstable();
+    targets.dedup();
+    let part_size = STANDARD_TARGETS.max(targets.len().div_ceil(rds.len()));
+    let count = targets.len().div_ceil(part_size);
+    let mut parts = BTreeMap::new();
+    for (index, &rd) in rds.values().take(count).enumerate().rev() {
+        let chunk = if index == 0 {
+            std::mem::take(&mut targets)
+        } else {
+            targets.split_off(index * part_size)
+        };
+        parts.insert(
+            rd,
+            EadPart {
+                originator: LocalEadPerEsOriginator::new(rd, esi, label),
+                targets: chunk,
+            },
+        );
+    }
+    parts
+}
+
+impl SegmentState {
+    fn start_ead(&mut self) -> Vec<OriginationAction> {
+        self.ead_per_es
+            .values_mut()
+            .flat_map(|part| part.originator.on_startup())
+            .collect()
+    }
 }
 
 #[expect(
@@ -871,7 +913,7 @@ fn build_segment_state(
         }
     };
     let es_origin = LocalEsOriginator::new(rd, seg.esi, seg.originator_ip);
-    let ead_per_es = LocalEadPerEsOriginator::new(rd, seg.esi, esi_label);
+    let mut targets = Vec::new();
     let mut ead_per_evi = LocalEadPerEviOriginator::new(seg.esi);
     let labels: BTreeMap<EvpnInstanceId, MplsLabel> = seg
         .member_vnis
@@ -889,7 +931,9 @@ fn build_segment_state(
             return None;
         };
         rds.insert(v, inst.rd);
+        targets.extend_from_slice(&inst.route_targets);
     }
+    let ead_per_es = ead_parts(seg.esi, esi_label, &rds, targets);
     ead_per_evi.set_rds(rds);
     ead_per_evi.set_labels(labels);
     let election = DfElection::new(seg.esi, seg.member_vnis.iter().copied());
@@ -1187,7 +1231,7 @@ async fn startup_segment_state(
         return;
     }
 
-    let actions = state.ead_per_es.on_startup();
+    let actions = state.start_ead();
     apply(runtime, state, actions, pending).await;
     if !segment_intent_is_current(runtime, state) {
         return;
@@ -1222,7 +1266,11 @@ async fn drain_segment_state(
     state.operational_df = (state.config.df_preference, state.config.df_dont_preempt);
     let actions = state.ead_per_evi.drain_to_withdraws();
     apply(runtime, state, actions, pending).await;
-    let actions = state.ead_per_es.on_shutdown();
+    let actions = state
+        .ead_per_es
+        .values_mut()
+        .flat_map(|part| part.originator.on_shutdown())
+        .collect();
     apply(runtime, state, actions, pending).await;
     let actions = state.es_origin.on_shutdown();
     apply(runtime, state, actions, pending).await;
@@ -1479,7 +1527,7 @@ async fn run_election_with_candidates(
         }
     }
     if delayed_publication {
-        let actions = state.ead_per_es.on_startup();
+        let actions = state.start_ead();
         apply(runtime, state, actions, pending).await;
         if !segment_intent_is_current(runtime, state) {
             return;
@@ -1512,7 +1560,7 @@ async fn run_election_with_candidates(
 
     for &(vni, role) in &transitions {
         let actions = state.ead_per_evi.on_vni_role_changed(vni, role);
-        let Some(inst) = runtime.instances.get(vni).cloned() else {
+        let Some(inst) = runtime.instances.get(vni) else {
             warn!(
                 esi = esi_str.as_str(),
                 vni = vni.as_u32(),
@@ -1520,18 +1568,7 @@ async fn run_election_with_candidates(
             );
             continue;
         };
-        apply_with_instance(
-            runtime,
-            &inst,
-            state.esi_label,
-            state.config.df_algorithm,
-            state.operational_df.0,
-            state.operational_df.1,
-            state.config.redundancy_mode,
-            actions,
-            pending,
-        )
-        .await;
+        apply_with_instance(runtime, state, inst, actions, pending).await;
         if !segment_intent_is_current(runtime, state) {
             return;
         }
@@ -2172,7 +2209,7 @@ async fn apply(
     actions: Vec<OriginationAction>,
     pending: &mut PendingRibOps,
 ) {
-    let Some(inst) = runtime.instances.get(state.reference_instance_id).cloned() else {
+    let Some(inst) = runtime.instances.get(state.reference_instance_id) else {
         // The reference instance is gone — e.g. a tenant teardown removed the
         // member L2VNI before this drain runs. Inject actions can't be built
         // without the instance's path attributes, but Withdraw actions only
@@ -2181,18 +2218,7 @@ async fn apply(
         apply_withdraws_only(runtime, state.reference_instance_id, actions, pending).await;
         return;
     };
-    apply_with_instance(
-        runtime,
-        &inst,
-        state.esi_label,
-        state.config.df_algorithm,
-        state.operational_df.0,
-        state.operational_df.1,
-        state.config.redundancy_mode,
-        actions,
-        pending,
-    )
-    .await;
+    apply_with_instance(runtime, state, inst, actions, pending).await;
 }
 
 /// Emit only the Withdraw actions from `actions`, dropping any Inject (which
@@ -2219,41 +2245,31 @@ async fn apply_withdraws_only(
 /// retries never re-inject under stale fields.
 struct EsRouteBuildCtx<'a> {
     inst: &'a EvpnInstance,
-    esi_label: MplsLabel,
-    df_algorithm: DfAlgorithm,
-    df_preference: u32,
-    df_dont_preempt: bool,
-    redundancy_mode: RedundancyMode,
+    state: &'a SegmentState,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-ES origination context (esi_label + DF algorithm/preference/don't-preempt + redundancy mode) is threaded positionally; bundling it is a larger refactor than this slice warrants"
-)]
 async fn apply_with_instance(
     runtime: &SegmentRuntime,
+    state: &SegmentState,
     inst: &EvpnInstance,
-    esi_label: MplsLabel,
-    df_algorithm: DfAlgorithm,
-    df_preference: u32,
-    df_dont_preempt: bool,
-    redundancy_mode: RedundancyMode,
     actions: Vec<OriginationAction>,
     pending: &mut PendingRibOps,
 ) {
-    let ctx = EsRouteBuildCtx {
-        inst,
-        esi_label,
-        df_algorithm,
-        df_preference,
-        df_dont_preempt,
-        redundancy_mode,
-    };
-    for action in actions {
+    let ctx = EsRouteBuildCtx { inst, state };
+    for (index, action) in actions.into_iter().enumerate() {
         let key = match &action {
             OriginationAction::Inject { key, .. } | OriginationAction::Withdraw { key, .. } => *key,
         };
         let generation = pending.submit(key, inst.id, action.clone());
+        // Startup marked every part advertised before the first await.
+        // Leave skipped parts due for retry after a binding change; a
+        // drain or rebuild supersedes them by key before the retry arm.
+        if index != 0
+            && matches!(action, OriginationAction::Inject { .. })
+            && !segment_intent_is_current(runtime, state)
+        {
+            continue;
+        }
         attempt_es_action(runtime, pending, generation, &action, Some(&ctx)).await;
     }
 }
@@ -2284,14 +2300,23 @@ async fn attempt_es_action(
                 );
                 return;
             };
+            let targets = if let EvpnRouteKey::EadPerEs { rd, .. } = key {
+                let Some(part) = ctx.state.ead_per_es.get(&rd) else {
+                    pending.forget(key, generation);
+                    return;
+                };
+                &part.targets
+            } else {
+                &ctx.inst.route_targets
+            };
             let Some(route) = build_es_route(
                 ctx.inst,
+                targets,
                 &key,
-                ctx.esi_label,
-                ctx.df_algorithm,
-                ctx.df_preference,
-                ctx.df_dont_preempt,
-                ctx.redundancy_mode,
+                ctx.state.esi_label,
+                ctx.state.config.df_algorithm,
+                ctx.state.operational_df,
+                ctx.state.config.redundancy_mode,
             ) else {
                 // Wrong key shape is a programming bug (already logged at
                 // warn by the builder) — retrying cannot fix it, so drop
@@ -2387,14 +2412,10 @@ async fn retry_pending_rib_ops(
                     .filter(|esi| !runtime.drained_esis.contains(esi))
                     .and_then(|esi| by_esi.get(&esi));
                 let ctx = segment.and_then(|state| {
-                    runtime.instances.get(op.vni).map(|inst| EsRouteBuildCtx {
-                        inst,
-                        esi_label: state.esi_label,
-                        df_algorithm: state.config.df_algorithm,
-                        df_preference: state.operational_df.0,
-                        df_dont_preempt: state.operational_df.1,
-                        redundancy_mode: state.config.redundancy_mode,
-                    })
+                    runtime
+                        .instances
+                        .get(op.vni)
+                        .map(|inst| EsRouteBuildCtx { inst, state })
                 });
                 attempt_es_action(runtime, pending, op.generation, &op.action, ctx.as_ref()).await;
             }
@@ -2404,8 +2425,8 @@ async fn retry_pending_rib_ops(
 
 /// Build the wire-shaped `EvpnRibRoute` for a Type 1/4 origination.
 ///
-/// Path attributes: Origin, empty `AsPath`, plus the instance's
-/// configured RT extcomms and the VXLAN BGP Encapsulation extcomm
+/// Path attributes: Origin, empty `AsPath`, plus the route's share
+/// of the export RTs and the VXLAN BGP Encapsulation extcomm
 /// (RFC 8365 §5.1.3 lists ES and both EAD routes). The VTEP IP is carried separately as the
 /// route's `next_hop` and encoded only in `MP_REACH_NLRI`; no `NEXT_HOP`
 /// attribute is stored. Per RFC 7432, Gate 8b prep
@@ -2434,11 +2455,11 @@ async fn retry_pending_rib_ops(
 /// undecodable bytes.
 fn build_es_route(
     instance: &EvpnInstance,
+    targets: &[RouteTarget],
     key: &EvpnRouteKey,
     esi_label: MplsLabel,
     df_algorithm: DfAlgorithm,
-    df_preference: u32,
-    df_dont_preempt: bool,
+    (df_preference, df_dont_preempt): (u32, bool),
     redundancy_mode: RedundancyMode,
 ) -> Option<EvpnRibRoute> {
     let (route, key_specific_extcomms): (EvpnRoute, Vec<rustbgpd_wire::ExtendedCommunity>) =
@@ -2469,15 +2490,9 @@ fn build_es_route(
                     rd: *rd,
                     esi: *esi,
                     ethernet_tag: *ethernet_tag,
-                    label: esi_label,
+                    // RFC 7432 §8.2.1: the label is carried only in the community.
+                    label: MplsLabel::new(0),
                 }),
-                // RFC 7432 §7.5: ESI Label extcomm carries the label
-                // peers will match against the inner VXLAN/MPLS label
-                // for split-horizon enforcement. Single source of
-                // truth: the per-ESI allocator's reservation, threaded
-                // through `apply_with_instance` so the route's
-                // `EvpnEadPerEs.label` field and this extcomm always
-                // agree.
                 vec![rustbgpd_wire::ExtendedCommunity::esi_label(
                     redundancy_mode.is_single_active(),
                     esi_label.value(),
@@ -2522,7 +2537,7 @@ fn build_es_route(
             }
         };
 
-    let mut ext_communities = instance_extcomms(instance);
+    let mut ext_communities = instance_extcomms(targets);
     ext_communities.extend(key_specific_extcomms);
 
     let attributes: Vec<PathAttribute> = vec![
@@ -2608,7 +2623,17 @@ mod tests {
             recovery_deadline: None,
             config,
             es_origin: LocalEsOriginator::new(rd(65000, 100), id, ipa("10.0.0.1")),
-            ead_per_es: LocalEadPerEsOriginator::new(rd(65000, 100), id, MplsLabel::new(123)),
+            ead_per_es: BTreeMap::from([(
+                rd(65000, 100),
+                EadPart {
+                    originator: LocalEadPerEsOriginator::new(
+                        rd(65000, 100),
+                        id,
+                        MplsLabel::new(123),
+                    ),
+                    targets: instance(100).route_targets,
+                },
+            )]),
             ead_per_evi: {
                 let mut ead = LocalEadPerEviOriginator::new(id);
                 ead.set_rds(BTreeMap::from([(vni(100), rd(65000, 100))]));
@@ -2751,11 +2776,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -2803,11 +2828,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         );
         assert!(route.is_none(), "unexpected key shape must be skipped");
@@ -2823,11 +2848,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -2852,11 +2877,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -2894,11 +2919,11 @@ mod tests {
         for key in keys {
             let route = build_es_route(
                 &inst,
+                &inst.route_targets,
                 &key,
                 MplsLabel::new(123),
                 DfAlgorithm::DefaultModulo,
-                32_768,
-                false,
+                (32_768, false),
                 RedundancyMode::AllActive,
             )
             .expect("ES route builder accepts Type 1/4 keys");
@@ -2972,11 +2997,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3007,11 +3032,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::HighestRandomWeight,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3047,11 +3072,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::HighestPreference,
-            500,
-            false,
+            (500, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3086,11 +3111,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::HighestPreference,
-            500,
-            true, // df_dont_preempt
+            (500, true),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3125,11 +3150,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::LowestPreference,
-            42,
-            true, // df_dont_preempt
+            (42, true),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3168,11 +3193,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3333,11 +3358,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3359,13 +3384,13 @@ mod tests {
         // build_es_route, so the test asserts the round-trip rather
         // than a specific synth value.
         assert_eq!(label, 123);
-        // The EAD-per-ES NLRI's MPLS label field must agree with
-        // the extcomm — single source of truth via `esi_label`.
-        let EvpnRoute::EadPerEs(ead) = &route.route else {
-            panic!("expected EadPerEs route, got {:?}", route.route);
-        };
-        assert_eq!(ead.label.value(), 123);
-        let _ = id; // ESI not asserted here; covered by other tests.
+        let mut nlri = Vec::new();
+        rustbgpd_wire::encode_evpn_nlri(std::slice::from_ref(&route.route), &mut nlri).unwrap();
+        assert_eq!(&nlri[nlri.len() - 3..], &[0; 3], "RFC 7432 §8.2.1");
+        let decoded = rustbgpd_wire::decode_evpn_nlri(&nlri).unwrap();
+        assert!(
+            matches!(&decoded[..], [EvpnRoute::EadPerEs(ead)] if ead.esi == id && ead.label.value() == 0)
+        );
     }
 
     #[test]
@@ -3379,11 +3404,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::SingleActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -3414,11 +3439,11 @@ mod tests {
         };
         let route = build_es_route(
             &inst,
+            &inst.route_targets,
             &key,
             MplsLabel::new(123),
             DfAlgorithm::DefaultModulo,
-            32_768,
-            false,
+            (32_768, false),
             RedundancyMode::AllActive,
         )
         .expect("ES route builder accepts Type 1/4 keys");
@@ -4620,10 +4645,14 @@ mod tests {
     fn scripted_runtime(rib: &ScriptedRib) -> SegmentRuntime {
         let mut table = EvpnInstanceTable::new();
         table.insert(instance(100)).unwrap();
+        test_runtime(rib.rib_tx.clone(), table)
+    }
+
+    fn test_runtime(rib_tx: mpsc::Sender<RibUpdate>, table: EvpnInstanceTable) -> SegmentRuntime {
         SegmentRuntime {
             watches: None,
             instances: Arc::new(table),
-            rib_tx: rib.rib_tx.clone(),
+            rib_tx,
             bum_enforcement_tx: None,
             same_esi_bias_tx: None,
             metrics: BgpMetrics::new(),
@@ -4869,7 +4898,15 @@ mod tests {
             for member in [101, 103, 105] {
                 instances.insert(instance(member)).unwrap();
             }
-            let mut config = segment(esi(1), &[101]);
+            Self::with_members(algorithm, instances, &[101])
+        }
+
+        fn with_members(
+            algorithm: DfAlgorithm,
+            instances: EvpnInstanceTable,
+            members: &[u32],
+        ) -> Self {
+            let mut config = segment(esi(1), members);
             config.df_algorithm = algorithm;
             config.df_preference = 100;
             config.redundancy_mode = RedundancyMode::SingleActive;
@@ -5056,6 +5093,138 @@ mod tests {
             // Closing the fake RIB lets the actor's bounded drain settle.
             drop(self.rib_rx);
             self.handle.shutdown().await;
+        }
+    }
+
+    fn split_members(last_target: u32) -> EvpnInstanceTable {
+        let mut table = EvpnInstanceTable::new();
+        for (member, targets) in [(101, 1..=240), (103, 241..=last_target)] {
+            let mut inst = instance(member);
+            inst.route_targets = targets
+                .map(|value| RouteTarget::TwoOctetAs { asn: 65000, value })
+                .collect();
+            table.insert(inst).unwrap();
+        }
+        table
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_ead_survives_binding_change_during_first_ack() {
+        for flap in [false, true] {
+            let mut actor = DfWaitActor::with_members(
+                DfAlgorithm::HighestPreference,
+                split_members(481),
+                &[101, 103],
+            );
+            let control = actor.handle.runtime_control();
+            let RibUpdate::SubscribeEvpnRouteEvents { reply } = actor.rib_rx.recv().await.unwrap()
+            else {
+                panic!("expected subscription")
+            };
+            reply.send(actor.events.subscribe()).unwrap();
+            let mut advertised = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while advertised.len() < 2 {
+                    match actor.rib_rx.recv().await.unwrap() {
+                        RibUpdate::InjectEvpn { route, reply } => {
+                            if let EvpnRouteKey::EadPerEs { rd, .. } = route.key() {
+                                advertised.push(rd);
+                                if advertised.len() == 1 {
+                                    if flap {
+                                        assert!(
+                                            control.replace_drained_esis(drained_set(&[esi(1)]))
+                                        );
+                                        assert!(control.replace_drained_esis(drained_set(&[])));
+                                    } else {
+                                        actor.bindings.send_modify(|bindings| {
+                                            Arc::make_mut(bindings)
+                                                .get_mut(&esi(1))
+                                                .unwrap()
+                                                .interface = "es-new".into();
+                                        });
+                                    }
+                                }
+                            }
+                            reply.send(Ok(())).unwrap();
+                        }
+                        RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                            reply.send(Vec::new()).unwrap();
+                        }
+                        _ => panic!("unexpected operation during split startup"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing split EAD: {advertised:?}, flap={flap}"));
+            assert_eq!(advertised, [rd(65000, 101), rd(65000, 103)]);
+            actor.finish().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_member_rt_edit_shrinks_split_and_withdraws_old_rd() {
+        let (tx, rx) = mpsc::channel(8);
+        let record = tokio::spawn(record_with_first_ead_reply_dropped(rx));
+        let mut runtime = test_runtime(tx, split_members(481));
+        let id = esi(1);
+        let config = segment(id, &[101, 103]);
+        let mut allocator = rustbgpd_evpn::EsiLabelAllocator::new();
+        let mut state = build_segment_state(&runtime, config.clone(), &mut allocator).unwrap();
+        let mut pending = PendingRibOps::new();
+        prepare_segment_startup(&runtime, &mut state, false);
+        startup_segment_state(&runtime, &mut state, &mut pending).await;
+        let mut states = HashMap::from([(id, state)]);
+        apply_test_runtime_snapshot(
+            &mut runtime,
+            &mut states,
+            &mut allocator,
+            Arc::new(split_members(480)),
+            vec![config],
+            &mut pending,
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(35)).await;
+        retry_pending_rib_ops(&runtime, &states, &mut pending).await;
+        assert!(pending.is_empty());
+        drop(runtime);
+        let (injects, withdrawn) = record.await.unwrap();
+        let ads: Vec<_> = injects
+            .iter()
+            .filter(|route| matches!(route.route, EvpnRoute::EadPerEs(_)))
+            .collect();
+        assert_eq!(ads.len(), 3);
+        assert!(withdrawn.contains(&ads[1].key()));
+        assert_eq!(ads[2].key(), ads[0].key());
+        let targets: Vec<_> = crate::test_support::wire_extcomms(ads[2])
+            .into_iter()
+            .map(ExtendedCommunity::new)
+            .filter_map(ExtendedCommunity::route_target)
+            .collect();
+        assert_eq!(targets, (1..=480).map(|v| (65000, v)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ead_parts_use_distinct_member_rds_at_standard_boundary() {
+        let rds = [101, 103, 105]
+            .map(|v| (vni(v), rd(65000, v)))
+            .into_iter()
+            .collect();
+        for (count, expected) in [
+            (480, vec![480]),
+            (481, vec![480, 1]),
+            (961, vec![480, 480, 1]),
+        ] {
+            let targets = (1..=count)
+                .map(|value| RouteTarget::TwoOctetAs { asn: 65000, value })
+                .collect();
+            let parts = ead_parts(esi(1), MplsLabel::new(123), &rds, targets);
+            assert_eq!(
+                parts
+                    .values()
+                    .map(|part| part.targets.len())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
@@ -7409,6 +7578,141 @@ mod tests {
         }
         drop(runtime);
         recorder.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ead_per_es_advertises_every_member_target() {
+        check_es_targets(vec![100], vec![200], 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ead_per_es_splits_large_union_and_withdraws_every_part() {
+        // Each member fits a standard UPDATE, the union does not. Overlap
+        // must not duplicate targets, either within or across advertisements.
+        check_es_targets((1..=300).collect(), (200..=600).collect(), 2).await;
+        check_es_targets((1..=600).collect(), (601..=1200).collect(), 2).await;
+    }
+
+    async fn record_with_first_ead_reply_dropped(
+        mut rx: mpsc::Receiver<RibUpdate>,
+    ) -> (Vec<EvpnRibRoute>, BTreeSet<EvpnRouteKey>) {
+        let mut injects = Vec::new();
+        let mut withdrawn = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        while let Some(op) = rx.recv().await {
+            match op {
+                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    reply.send(vec![]).unwrap();
+                }
+                RibUpdate::InjectEvpn { route, reply } => {
+                    let drop_ack =
+                        matches!(route.route, EvpnRoute::EadPerEs(_)) && seen.insert(route.key());
+                    injects.push(route);
+                    if !drop_ack {
+                        reply.send(Ok(())).unwrap();
+                    }
+                }
+                RibUpdate::WithdrawEvpn { key, reply } => {
+                    if matches!(key, EvpnRouteKey::EadPerEs { .. }) {
+                        withdrawn.insert(key);
+                    }
+                    reply.send(Ok(())).unwrap();
+                }
+                _ => panic!("unexpected ES operation"),
+            }
+        }
+        (injects, withdrawn)
+    }
+
+    async fn check_es_targets(first: Vec<u32>, second: Vec<u32>, parts: usize) {
+        use crate::test_support::wire_extcomms;
+        let (tx, rx) = mpsc::channel(8);
+        let record = tokio::spawn(record_with_first_ead_reply_dropped(rx));
+        let mut table = EvpnInstanceTable::new();
+        for (member, values) in [(100, &first), (200, &second)] {
+            let mut inst = instance(member);
+            inst.route_targets = values
+                .iter()
+                .map(|&value| rustbgpd_evpn::RouteTarget::TwoOctetAs { asn: 65000, value })
+                .collect();
+            table.insert(inst).unwrap();
+        }
+        let runtime = test_runtime(tx, table);
+        let id = esi(1);
+        let mut state = build_segment_state(
+            &runtime,
+            segment(id, &[100, 200]),
+            &mut rustbgpd_evpn::EsiLabelAllocator::new(),
+        )
+        .unwrap();
+        let label = state.esi_label;
+        let mut pending = PendingRibOps::new();
+        prepare_segment_startup(&runtime, &mut state, false);
+        startup_segment_state(&runtime, &mut state, &mut pending).await;
+        assert_eq!(pending.len(), parts);
+        tokio::time::advance(Duration::from_secs(35)).await;
+        let mut states = HashMap::from([(id, state)]);
+        retry_pending_rib_ops(&runtime, &states, &mut pending).await;
+        assert!(pending.is_empty());
+        drain(&runtime, &mut states, &mut pending).await;
+        drop(runtime);
+        let (injects, withdrawn) = record.await.unwrap();
+        let mut by_key = BTreeMap::new();
+        let mut evi = BTreeMap::new();
+        for route in injects {
+            let ecs = wire_extcomms(&route);
+            let targets = ecs
+                .iter()
+                .map(|&v| ExtendedCommunity::new(v))
+                .filter_map(ExtendedCommunity::route_target)
+                .map(|(asn, value)| {
+                    assert_eq!(asn, 65000);
+                    value
+                })
+                .collect::<Vec<_>>();
+            match &route.route {
+                EvpnRoute::EadPerEs(_) => {
+                    assert_wire_vxlan_encapsulation(&route);
+                    assert!(
+                        ecs.contains(&ExtendedCommunity::esi_label(false, label.value()).as_u64())
+                    );
+                    let limit = if first.len().max(second.len()) > STANDARD_TARGETS {
+                        65535
+                    } else {
+                        4096
+                    };
+                    assert!(ecs.len() * 8 + 128 <= limit);
+                    by_key
+                        .entry(route.key())
+                        .or_insert_with(Vec::new)
+                        .push(targets);
+                }
+                EvpnRoute::EadPerEvi(row) => {
+                    evi.insert(row.label.value(), targets);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(evi[&100], first);
+        assert_eq!(evi[&200], second);
+        assert_eq!(withdrawn, by_key.keys().copied().collect());
+        assert_eq!(by_key.len(), parts);
+        let mut advertised = Vec::new();
+        for attempts in by_key.values() {
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0], attempts[1]);
+            advertised.extend_from_slice(&attempts[0]);
+        }
+        advertised.sort_unstable();
+        assert_eq!(
+            advertised,
+            first
+                .into_iter()
+                .chain(second)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test(start_paused = true)]

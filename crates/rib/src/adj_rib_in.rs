@@ -1110,13 +1110,10 @@ impl AdjRibIn {
     /// `route.attributes` through its global
     /// [`crate::attr_intern::AttrInternTable`] before insertion.
     ///
-    /// Returns `true` if an existing route at the same `(prefix, path_id)` was
-    /// replaced. A replacement may strand the previous route's interned
-    /// attribute set, so a caller processing a batch should run
-    /// [`crate::attr_intern::AttrInternTable::gc`] once afterwards when any
-    /// insert returned `true` (see the unicast announce path in the RIB
-    /// manager). A first-time insert orphans nothing, so the initial-load
-    /// flood skips the GC.
+    /// Returns `true` if replacing `(prefix, path_id)` displaced an
+    /// attribute allocation. Count these towards deferred intern GC.
+    /// Reannouncements sharing the old allocation still replace the row
+    /// (including next hop and freshness) but cannot orphan the set.
     ///
     /// # Panics
     ///
@@ -1143,6 +1140,7 @@ impl AdjRibIn {
                 .get(handle)
                 .expect("Adj-RIB-In prefix index references a live route");
             let previous_state = previous.validation_state;
+            let displaced = !std::sync::Arc::ptr_eq(&previous.attributes, &route.attributes);
             // A re-advertisement replaces a stale path with a fresh one.
             self.unicast_stale
                 .shift(previous.retention(), route.retention());
@@ -1155,7 +1153,7 @@ impl AdjRibIn {
                 counts.increment(route.validation_state);
             }
             self.routes.set(handle, route);
-            true
+            displaced
         } else {
             match prefix {
                 Prefix::V4(_) => self.rpki_counts_v4.increment(route.validation_state),
