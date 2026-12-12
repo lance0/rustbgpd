@@ -3845,6 +3845,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_local_origination_errors_total{action="withdraw"}` | Failed local Type 2 withdraw attempts: RIB channel closed, RIB rejected the withdraw, or the reply was dropped |
 | `evpn_local_observations_dropped_total{reason="channel_full"}` | Kernel local-MAC observations classified by the netlink notify loop but dropped because the originator channel was full |
 | `evpn_local_observations_dropped_total{reason="channel_closed"}` | Kernel local-MAC observations classified by the netlink notify loop after the originator receiver was gone |
+| `evpn_local_observations_dropped_total{reason="netlink_overrun"}` | Times the kernel dropped notifications because the socket buffer was full; each one can stand for many lost local-MAC observations. Local hosts are compared with the kernel within about a second, see [local MAC origination](../how-to/evpn-vtep-setup.md#local-mac-origination-and-static-host-fdb-entries) |
 | `evpn_duplicate_ip_moves_total{vni}` | Conflicting IPv4/IPv6 ownership observations counted by the optional detect-only IP detector |
 | `evpn_duplicate_ip_threshold_exceeded_total{vni}` | Per-IP M/N threshold crossings; each crossing logs the VNI, IP, observed MAC, threshold, and window without changing routes |
 | `evpn_duplicate_mac_moves_total{vni,mac}` | MAC moves detected by local learning (RFC 7432 §15.1): a local learn or local port move of a MAC that another segment advertises. Remote announcements and withdrawals alone do not count |

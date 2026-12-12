@@ -79,6 +79,7 @@ use crate::evpn_originator::duplicate_mac::{handle_originator_command, recover_d
 use crate::evpn_originator::lifecycle::{apply_runtime_model, replay_pending_local_macs};
 #[cfg(test)]
 use crate::evpn_originator::observation::handle_observation;
+use crate::evpn_originator::resync::LocalHostResync;
 use crate::evpn_originator::rib_polling::{
     consume_evpn_events, recv_evpn_event, repoll_rib, subscribe_evpn_events,
 };
@@ -91,6 +92,7 @@ use rustbgpd_evpn::{
     LocalMacOriginator, MacAddress, OriginationAction, ProjectedEvpnRoute, RemoteMacIpView,
     RemoteMacView, project_evpn_routes,
 };
+use rustbgpd_evpn_linux::LocalHostReader;
 use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::{EvpnRouteEvent, RibUpdate, route::EvpnRibRoute};
 use rustbgpd_telemetry::BgpMetrics;
@@ -451,6 +453,7 @@ pub fn spawn(
         evpn_instances,
         rib_tx,
         local_mac_rx,
+        None,
         metrics,
         originated_local_mac_counts,
         daemon_shutdown,
@@ -475,6 +478,7 @@ pub fn spawn_with_quarantine(
     evpn_instances: &Arc<EvpnInstanceTable>,
     rib_tx: mpsc::Sender<RibUpdate>,
     local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    local_host_reader: Option<LocalHostReader>,
     metrics: BgpMetrics,
     originated_local_mac_counts: OriginatedLocalMacCounts,
     daemon_shutdown: CancellationToken,
@@ -514,6 +518,7 @@ pub fn spawn_with_quarantine(
         config,
         runtime,
         local_mac_rx,
+        LocalHostResync::new(local_host_reader),
         command_rx,
         state,
     ));
@@ -794,6 +799,7 @@ async fn originator_loop(
     config: OriginatorConfig,
     mut runtime: OriginatorRuntime,
     mut local_mac_rx: mpsc::Receiver<LocalMacObservation>,
+    mut resync: LocalHostResync,
     mut command_rx: mpsc::Receiver<OriginatorCommand>,
     mut state: OriginatorState,
 ) {
@@ -863,6 +869,7 @@ async fn originator_loop(
                 }
                 let model = runtime.model_rx.borrow_and_update().clone();
                 apply_runtime_model(model, &mut state, &mut runtime).await;
+                resync.restart();
                 if state.remote_snapshot_ready {
                     event_pending = false;
                 }
@@ -894,6 +901,15 @@ async fn originator_loop(
                         // place rather than copying the batch on every event.
                         continue;
                     }
+                }
+                collect_ready_observations(&mut local_mac_rx, &mut observations);
+            }
+            // Ahead of the live channel so a steady event stream cannot
+            // hold a read or its differences back.
+            new_changes = resync.ready(state.remote_snapshot_ready) => {
+                if new_changes && evpn_event_rx.is_none() {
+                    // Without events the owner view may be old, as below.
+                    state.remote_snapshot_ready = false;
                 }
                 collect_ready_observations(&mut local_mac_rx, &mut observations);
             }
@@ -932,8 +948,11 @@ async fn originator_loop(
                 event_pending = false;
             }
         }
+        resync.note_live(&observations);
         observation::process_observation_batch(&mut observations, &mut state, &runtime).await;
         if state.remote_snapshot_ready {
+            let mut changes = resync.next_changes();
+            observation::process_observation_batch(&mut changes, &mut state, &runtime).await;
             replay_pending_local_macs(&mut state, &runtime).await;
             if periodic {
                 state.duplicate_ip.expire(Instant::now());
@@ -949,6 +968,7 @@ async fn originator_loop(
                 .await;
             }
         }
+        resync.start_if_due(&runtime.instances, &state.local_macs);
     }
 }
 
@@ -1085,6 +1105,7 @@ mod duplicate_ip;
 mod duplicate_mac;
 mod lifecycle;
 mod observation;
+mod resync;
 mod rib_polling;
 mod rib_write;
 #[cfg(test)]

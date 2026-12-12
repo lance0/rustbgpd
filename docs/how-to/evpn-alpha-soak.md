@@ -44,6 +44,8 @@ as last recorded here; current EVPN status is in the pages linked above.
   when a classified kernel local-MAC observation cannot be forwarded
   to the originator. This distinguishes kernel-event loss before the
   originator sees an observation from RIB-side origination failures.
+  `reason="netlink_overrun"` counts full kernel socket buffers; each one
+  can stand for many lost events.
 - [x] **`ListEvpnInstances` exposes `originated_local_macs_count`
   per instance.** Gives operators a fast "is the loop alive?" view
   via `rbgp evpn instances` without scraping logs. Human output

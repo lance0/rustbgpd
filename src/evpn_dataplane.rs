@@ -221,6 +221,9 @@ pub struct EvpnDataplaneHandle {
     /// (e.g., during testing) it can drop the receiver and observations
     /// will fall on the floor.
     pub local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    /// Handle that compares the originator's local hosts with the kernel,
+    /// taken once from the dataplane like `local_mac_rx`.
+    pub local_host_reader: Option<rustbgpd_evpn_linux::LocalHostReader>,
     /// Broadcast handle for [`DataplaneReport`] subscribers. The
     /// log-only consumer attached at spawn time is one subscriber;
     /// the SVI-MAC origination task gated by `advertise_svi_mac` is
@@ -359,6 +362,7 @@ impl EvpnDataplaneHandle {
             supervisor_progress: _,
             reconciler_progress: _,
             local_mac_rx: _,
+            local_host_reader: _,
             report_tx: _,
             bum_enforcement_tx: _,
             same_esi_bias_tx: _,
@@ -419,6 +423,7 @@ pub async fn spawn_with_quarantine(
         {
             Ok(mut dataplane) => {
                 let local_mac_rx = dataplane.take_local_mac_rx();
+                let local_host_reader = dataplane.take_local_host_reader();
                 let mut handle = spawn_with_dataplane_and_quarantine(
                     config,
                     evpn_instances,
@@ -431,6 +436,7 @@ pub async fn spawn_with_quarantine(
                     duplicate_mac_quarantine_rx,
                 );
                 handle.local_mac_rx = local_mac_rx;
+                handle.local_host_reader = local_host_reader;
                 Some(handle)
             }
             Err(e) => {
@@ -604,6 +610,7 @@ where
         supervisor_progress,
         reconciler_progress,
         local_mac_rx: None,
+        local_host_reader: None,
         report_tx: report_broadcast_tx,
         bum_enforcement_tx,
         same_esi_bias_tx,
@@ -3032,6 +3039,7 @@ mod tests {
             supervisor_join: tokio::spawn(async {}),
             actor_join: tokio::spawn(async {}),
             local_mac_rx: None,
+            local_host_reader: None,
             report_tx,
             bum_enforcement_tx,
             same_esi_bias_tx,

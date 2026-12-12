@@ -31,13 +31,16 @@
 
 use std::net::IpAddr;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_evpn::{
     BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress,
     RouteDistinguisher, RouteTarget,
 };
-use rustbgpd_evpn_linux::{Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane, ReapOutcome};
+use rustbgpd_evpn_linux::{
+    Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane, LocalHostReader, LocalHosts, ReapOutcome,
+};
 
 fn netns_gate() -> bool {
     std::env::var("EVPN_LINUX_NETNS").as_deref() == Ok("1")
@@ -2015,18 +2018,64 @@ fn send_ethernet_frames_batch(dev: &str, start: u32, count: u32) {
     run("python3", &["-c", &script]);
 }
 
-/// Real-kernel reproducer 1: hosts learned by the Linux bridge BEFORE the
-/// daemon connects to netlink must still be discovered and advertised once the
-/// instance is ready, while permanent port MACs and `extern_learn` entries
-/// stay excluded.
+/// Local hosts a test holds in the originator's place.
+#[derive(Default)]
+struct HeldHosts(LocalHosts);
+
+impl HeldHosts {
+    fn apply(&mut self, observation: &LocalMacObservation) {
+        match *observation {
+            LocalMacObservation::Learned { vni, mac, ifindex } => {
+                self.0.entry(vni).or_default().insert(mac, ifindex);
+            }
+            LocalMacObservation::Aged { vni, mac }
+            | LocalMacObservation::ObservedOnVxlanPort { vni, mac } => {
+                self.0.entry(vni).or_default().remove(&mac);
+            }
+            LocalMacObservation::IpAdded { .. } | LocalMacObservation::IpRemoved { .. } => {}
+        }
+    }
+
+    /// Apply live events until none has come for 500 ms.
+    async fn drain(&mut self, rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>) {
+        while let Ok(Some(observation)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            self.apply(&observation);
+        }
+    }
+
+    /// One comparison with the kernel, applied. Returns the differences.
+    async fn compare(
+        &mut self,
+        reader: &LocalHostReader,
+        instances: &Arc<EvpnInstanceTable>,
+    ) -> Vec<LocalMacObservation> {
+        let changes = reader
+            .request(Arc::clone(instances), self.0.clone())
+            .expect("reader is idle")
+            .await
+            .expect("reader replies")
+            .expect("read succeeds");
+        for change in &changes {
+            self.apply(change);
+        }
+        changes
+    }
+}
+
+/// Hosts the Linux bridge learned before the daemon connected have no
+/// event. The reader must find them on VLAN-unaware and VLAN-aware bridges,
+/// without port addresses and controller rows, and its exact lookups must
+/// work on both kinds of bridge.
 #[tokio::test]
-async fn linux_dataplane_resyncs_prelearned_local_hosts_on_startup() {
+async fn linux_dataplane_finds_hosts_learned_before_startup() {
     if !netns_gate() {
         eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
         return;
     }
     if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("prelearned-hosts") {
-        linux_dataplane_resyncs_prelearned_local_hosts_inner().await;
+        linux_dataplane_finds_hosts_learned_before_startup_inner().await;
         return;
     }
 
@@ -2037,7 +2086,7 @@ async fn linux_dataplane_resyncs_prelearned_local_hosts_on_startup() {
         .args([
             "--exact",
             "--nocapture",
-            "linux_dataplane_resyncs_prelearned_local_hosts_on_startup",
+            "linux_dataplane_finds_hosts_learned_before_startup",
         ])
         .env("RUSTBGPD_NETNS_INNER", "prelearned-hosts")
         .env("EVPN_LINUX_NETNS", "1")
@@ -2046,7 +2095,7 @@ async fn linux_dataplane_resyncs_prelearned_local_hosts_on_startup() {
     assert!(status.success(), "inner prelearned-hosts test failed");
 }
 
-async fn linux_dataplane_resyncs_prelearned_local_hosts_inner() {
+async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
     let local_ip = "10.255.0.10";
 
     // VLAN-unaware bridge (VNI 100) + access veth0/host0.
@@ -2157,8 +2206,6 @@ async fn linux_dataplane_resyncs_prelearned_local_hosts_inner() {
     // Learn both hosts and plant a foreign `extern_learn` entry BEFORE connecting.
     let prelearned_0 = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x01]);
     let prelearned_1 = MacAddress::new([0x02, 0xff, 0x00, 0x00, 0x00, 0x01]);
-    let foreign_ext = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x99]);
-    let port_perm = MacAddress::new([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]);
     send_ethernet_frame("host0", "02:ee:00:00:00:01");
     send_ethernet_frame("host1", "02:ff:00:00:00:01");
     run(
@@ -2178,7 +2225,7 @@ async fn linux_dataplane_resyncs_prelearned_local_hosts_inner() {
     let mut dp = LinuxDataplane::connect()
         .await
         .expect("LinuxDataplane::connect");
-    let mut rx = dp.take_local_mac_rx().expect("local_mac_rx");
+    let reader = dp.take_local_host_reader().expect("local host reader");
 
     let mut table = EvpnInstanceTable::new();
     let vni100 = EvpnInstanceId::new(100).unwrap();
@@ -2226,44 +2273,99 @@ async fn linux_dataplane_resyncs_prelearned_local_hosts_inner() {
         probes.get(EvpnInstanceId::new(200).unwrap()),
         Some(&InstanceProbe::Ready)
     );
-    let _ = dp.dump_snapshot().await.expect("initial dump_snapshot");
+    let table = Arc::new(table);
+    let port = |name: &str| {
+        let path = format!("/sys/class/net/{name}/ifindex");
+        let text = std::fs::read_to_string(path).unwrap();
+        text.trim().parse::<u32>().unwrap()
+    };
+    let learned = |vni, mac, ifindex| LocalMacObservation::Learned { vni, mac, ifindex };
 
-    // Another frame from the same port emits no kernel RTM_NEWNEIGH; discovery
-    // must come from the startup table read, not from hoping the host moves.
-    send_ethernet_frame("host0", "02:ee:00:00:00:01");
+    let mut held = HeldHosts::default();
+    let mut changes = held.compare(&reader, &table).await;
+    changes.sort_by_key(|change| format!("{change:?}"));
+    let on_100 = learned(vni100, prelearned_0, port("veth0"));
+    let on_200 = learned(vni200, prelearned_1, port("veth1"));
+    assert_eq!(
+        changes,
+        vec![on_100.clone(), on_200.clone()],
+        "the learned hosts, without port addresses and the controller row"
+    );
+    assert!(held.compare(&reader, &table).await.is_empty());
 
-    let mut seen_learned = std::collections::BTreeSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while let Ok(Some(obs)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-        if let LocalMacObservation::Learned { vni, mac, .. } = obs {
-            assert_ne!(mac, port_perm, "permanent port MAC must stay excluded");
-            assert_ne!(mac, foreign_ext, "extern_learn row must stay excluded");
-            seen_learned.insert((vni.as_u32(), mac));
-        }
+    // A host held on a port the dump does not confirm goes through an exact
+    // lookup, and so does one the kernel does not have.
+    let absent = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x77]);
+    for (vni, mac) in [(vni100, prelearned_0), (vni200, prelearned_1)] {
+        held.apply(&learned(vni, mac, 9_999));
+        held.apply(&learned(vni, absent, 9_999));
+    }
+    let changes = held.compare(&reader, &table).await;
+    assert_eq!(changes.len(), 4, "{changes:?}");
+    for expected in [
+        on_100,
+        on_200,
+        LocalMacObservation::Aged {
+            vni: vni100,
+            mac: absent,
+        },
+        LocalMacObservation::Aged {
+            vni: vni200,
+            mac: absent,
+        },
+    ] {
+        assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
     }
 
-    assert!(
-        seen_learned.contains(&(100, prelearned_0)),
-        "pre-learned VLAN-unaware host must be discovered on startup; seen={seen_learned:?}"
+    // On the VLAN-unaware bridge a static host can exist under a VLAN key
+    // only. No live event ends it when a permanent entry takes that key.
+    let vlan_host = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x55]);
+    let set_vlan_host = |state| {
+        run(
+            "bridge",
+            &[
+                "fdb",
+                "replace",
+                "02:ee:00:00:00:55",
+                "dev",
+                "veth0",
+                "master",
+                state,
+                "vlan",
+                "1",
+            ],
+        );
+    };
+    set_vlan_host("static");
+    assert_eq!(
+        held.compare(&reader, &table).await,
+        vec![learned(vni100, vlan_host, port("veth0"))]
     );
-    assert!(
-        seen_learned.contains(&(200, prelearned_1)),
-        "pre-learned VLAN-aware host must be discovered on startup; seen={seen_learned:?}"
+    set_vlan_host("permanent");
+    assert_eq!(
+        held.compare(&reader, &table).await,
+        vec![LocalMacObservation::Aged {
+            vni: vni100,
+            mac: vlan_host,
+        }]
     );
 }
 
-/// Real-kernel reproducer 2: flushing 3,000 learned hosts in one port-down
-/// burst overflows the netlink receive buffer (kernel `ENOBUFS`) or the upward
-/// channel. The dataplane must report the loss and resync so no vanished host
-/// remains stranded as locally live.
+/// Flushing 3,000 hosts at once overflows the netlink receive buffer or the
+/// observation channel. The loss must be counted and must ask for a
+/// comparison, and the comparison must end every host whose event was lost.
+///
+/// The kernel flushes the port inside the `ip` call, which blocks this
+/// single-threaded runtime, so nothing reads the socket during the burst
+/// and the overflow does not depend on the machine's speed.
 #[tokio::test]
-async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow() {
+async fn linux_dataplane_recovers_hosts_after_burst_overflow() {
     if !netns_gate() {
         eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
         return;
     }
     if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("burst-overflow") {
-        linux_dataplane_resyncs_local_hosts_after_burst_overflow_inner().await;
+        linux_dataplane_recovers_hosts_after_burst_overflow_inner().await;
         return;
     }
 
@@ -2274,7 +2376,7 @@ async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow() {
         .args([
             "--exact",
             "--nocapture",
-            "linux_dataplane_resyncs_local_hosts_after_burst_overflow",
+            "linux_dataplane_recovers_hosts_after_burst_overflow",
         ])
         .env("RUSTBGPD_NETNS_INNER", "burst-overflow")
         .env("EVPN_LINUX_NETNS", "1")
@@ -2283,8 +2385,8 @@ async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow() {
     assert!(status.success(), "inner burst-overflow test failed");
 }
 
-async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow_inner() {
-    use std::sync::{Arc, Mutex};
+async fn linux_dataplane_recovers_hosts_after_burst_overflow_inner() {
+    use std::sync::Mutex;
 
     let local_ip = "10.255.0.10";
     run("ip", &["link", "add", "br100", "type", "bridge"]);
@@ -2328,6 +2430,8 @@ async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow_inner() {
     .expect("LinuxDataplane::connect_with_observation_drop_hook");
     let mut rx = dp.take_local_mac_rx().expect("local_mac_rx");
 
+    let reader = dp.take_local_host_reader().expect("local host reader");
+
     let mut table = EvpnInstanceTable::new();
     let vni100 = EvpnInstanceId::new(100).unwrap();
     table
@@ -2347,75 +2451,30 @@ async fn linux_dataplane_resyncs_local_hosts_after_burst_overflow_inner() {
         )
         .unwrap();
     let _ = dp.probe(&table).await.expect("probe");
-    let _ = dp.dump_snapshot().await.expect("dump_snapshot");
+    let table = Arc::new(table);
 
-    // Learn 3,000 hosts in paced batches of 200 so every learn arrives cleanly.
-    let mut live_macs = std::collections::BTreeSet::new();
-    let total_hosts = 3_000u32;
-    for batch_start in (1..=total_hosts).step_by(200) {
-        let count = (total_hosts - batch_start + 1).min(200);
-        send_ethernet_frames_batch("host0", batch_start, count);
-        let expected_total = (batch_start + count - 1) as usize;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while live_macs.len() < expected_total {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(LocalMacObservation::Learned { vni, mac, .. }))
-                    if vni.as_u32() == 100
-                        && mac.octets()[0] == 0x02
-                        && mac.octets()[1] == 0xd0 =>
-                {
-                    live_macs.insert(mac);
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
-            }
-        }
-    }
-    assert_eq!(
-        live_macs.len(),
-        total_hosts as usize,
-        "all 3,000 test hosts must be learned before port-down burst"
-    );
+    // Learning may itself lose events, so start from a comparison.
+    let total_hosts = 3_000;
+    send_ethernet_frames_batch("host0", 0, total_hosts);
+    let mut held = HeldHosts::default();
+    held.drain(&mut rx).await;
+    held.compare(&reader, &table).await;
+    assert_eq!(held.0[&vni100].len(), total_hosts as usize);
+    let _ = tokio::time::timeout(Duration::ZERO, reader.resync_needed()).await;
+    drops.lock().unwrap().clear();
 
-    // Drop the port: the kernel flushes all 3,000 bridge FDB rows in one burst.
     run("ip", &["link", "set", "veth0", "down"]);
+    held.drain(&mut rx).await;
+    let lost = held.0[&vni100].len();
+    let reasons = drops.lock().unwrap().clone();
+    assert!(lost > 0, "the burst must lose events");
+    assert!(!reasons.is_empty(), "{lost} lost events were not counted");
+    tokio::time::timeout(Duration::from_secs(1), reader.resync_needed())
+        .await
+        .expect("a loss asks for a comparison");
 
-    // Drain any live Aged events that survived the burst.
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-    while let Ok(Some(obs)) = tokio::time::timeout_at(drain_deadline, rx.recv()).await {
-        if let LocalMacObservation::Aged { vni, mac } = obs
-            && vni.as_u32() == 100
-        {
-            live_macs.remove(&mac);
-        }
-    }
-
-    // Trigger a post-burst probe + snapshot resync pass and drain again.
-    let _ = dp.probe(&table).await.expect("post-burst probe");
-    let _ = dp.dump_snapshot().await.expect("post-burst dump_snapshot");
-    let resync_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-    while let Ok(Some(obs)) = tokio::time::timeout_at(resync_deadline, rx.recv()).await {
-        if let LocalMacObservation::Aged { vni, mac } = obs
-            && vni.as_u32() == 100
-        {
-            live_macs.remove(&mac);
-        }
-    }
-
-    let recorded_drops = drops.lock().unwrap().clone();
-    eprintln!(
-        "burst-overflow result: remaining_stranded={}, drop_events={} ({:?})",
-        live_macs.len(),
-        recorded_drops.len(),
-        recorded_drops.first()
-    );
-    assert!(
-        !recorded_drops.is_empty(),
-        "3,000-MAC port-down burst loss must be surfaced through the observation-drop hook"
-    );
-    assert!(
-        live_macs.is_empty(),
-        "all 3,000 vanished hosts must be reconciled away after burst overflow; {} remain stranded",
-        live_macs.len()
-    );
+    let changes = held.compare(&reader, &table).await;
+    eprintln!("burst overflow: {lost} hosts recovered after {reasons:?}");
+    assert_eq!(changes.len(), lost);
+    assert!(held.0[&vni100].is_empty(), "{:?}", held.0);
 }

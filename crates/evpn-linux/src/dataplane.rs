@@ -848,6 +848,16 @@ pub trait Dataplane: Send {
         // trait extension non-breaking for downstream impls.
         None
     }
+
+    /// Take ownership of the handle that compares the originator's local
+    /// hosts with the kernel, if the implementation has one.
+    ///
+    /// Called **once**, like [`Self::take_local_mac_rx`]. The observation
+    /// channel carries changes only; this read recovers hosts the kernel
+    /// learned before the subscription and observations that were lost.
+    fn take_local_host_reader(&mut self) -> Option<crate::local_hosts::LocalHostReader> {
+        None
+    }
 }
 
 /// Sibling trait providing the ADR-0059 FDB nexthop group surface.

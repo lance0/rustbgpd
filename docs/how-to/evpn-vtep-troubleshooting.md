@@ -86,7 +86,18 @@ Expected signals:
    Non-zero `reason="channel_full"` means local MAC events are arriving
    faster than the originator channel can drain. Non-zero
    `reason="channel_closed"` means the dataplane notify loop is still
-   classifying events after the originator receiver is gone.
+   classifying events after the originator receiver is gone. Non-zero
+   `reason="netlink_overrun"` means the kernel dropped notifications
+   because the daemon read them too slowly, for example when a port with
+   thousands of hosts went down.
+
+   After a `channel_full` or `netlink_overrun` loss the daemon compares its
+   local hosts with the kernel, so missing or stale MAC routes correct
+   themselves. IP bindings are not compared: after a loss, a MAC+IP route
+   can be stale or missing until the next neighbor event for that IP. A
+   growing counter means the host is too busy for its rate of FDB changes.
+   A repeated `local host read failed` warning means the comparison itself
+   cannot complete.
 
 4. Check RIB handoff failures:
 

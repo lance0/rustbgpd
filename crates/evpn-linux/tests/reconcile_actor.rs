@@ -10365,62 +10365,60 @@ mod l3_removed_vrf_cleanup {
     }
 }
 
+/// A host learned before anyone subscribed has no event. The reader finds
+/// it, reports it gone once the kernel drops it, and ignores a controller's
+/// row.
 #[tokio::test]
-async fn prelearned_local_host_surfaces_on_startup_dump() {
+async fn prelearned_local_host_surfaces_through_the_reader() {
     use rustbgpd_evpn::LocalMacObservation;
-    use rustbgpd_evpn_linux::Dataplane;
+    use rustbgpd_evpn_linux::{Dataplane, LocalHosts};
 
     let mut dp = InMemoryDataplane::new();
     let handle = dp.handle();
-    let mut local_mac_rx = dp
-        .take_local_mac_rx()
-        .expect("InMemoryDataplane exposes local_mac_rx once");
-    handle.set_probe(vni(100), InstanceProbe::Ready);
-    let prelearned_mac = mac(0x41);
-    let entry = KernelFdbEntry {
-        mac: prelearned_mac,
-        vlan: None,
-        dst: None,
-        nh_id: None,
-        protocol: None,
-        flags: KernelFdbFlags {
-            master: true,
-            ..Default::default()
-        },
+    let reader = dp.take_local_host_reader().expect("reader");
+    let (host, controller) = (mac(0x41), mac(0x42));
+    for (mac, extern_learn) in [(host, false), (controller, true)] {
+        let entry = KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: None,
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                master: true,
+                extern_learn,
+                ..Default::default()
+            },
+        };
+        handle.pre_load_local_fdb(vni(100), 22, entry);
+    }
+    let instances = Arc::new(one_instance_table(instance(100, Some("br100"), "10.0.0.1")));
+    let compare = async |held: LocalHosts| {
+        reader
+            .request(Arc::clone(&instances), held)
+            .expect("reader is idle")
+            .await
+            .expect("reader replies")
+            .expect("read succeeds")
     };
-    handle.pre_load_local_fdb(vni(100), 22, entry);
+    let held = LocalHosts::from([(vni(100), BTreeMap::from([(host, 22)]))]);
 
-    let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
-    let (intent_tx, intent_rx) = watch::channel(intent(1, inst, RemoteMacTable::new()));
-    let (report_tx, mut report_rx) = mpsc::channel(16);
-    let shutdown = CancellationToken::new();
-    let actor = ReconcileActor::new(
-        ReconcileActorConfig::for_tests(),
-        dp,
-        intent_rx,
-        report_tx,
-        shutdown.clone(),
+    assert_eq!(
+        compare(LocalHosts::new()).await,
+        vec![LocalMacObservation::Learned {
+            vni: vni(100),
+            mac: host,
+            ifindex: 22,
+        }]
     );
-    let join = tokio::spawn(actor.run());
-
-    let report = tokio::time::timeout(Duration::from_secs(2), report_rx.recv())
-        .await
-        .expect("initial reconcile report")
-        .expect("report channel open");
-    assert_eq!(report.intent_generation, 1);
-
-    let obs = tokio::time::timeout(Duration::from_millis(200), local_mac_rx.recv()).await;
-    drop(intent_tx);
-    shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
-
-    assert!(
-        matches!(
-            obs,
-            Ok(Some(LocalMacObservation::Learned { vni: v, mac: m, ifindex: 22 }))
-                if v == vni(100) && m == prelearned_mac
-        ),
-        "startup dump must surface a host already learned on a bridge port; got {obs:?}"
+    assert!(compare(held.clone()).await.is_empty());
+    handle.force_remove_local_fdb(vni(100), None, host);
+    assert_eq!(
+        compare(held).await,
+        vec![LocalMacObservation::Aged {
+            vni: vni(100),
+            mac: host,
+        }]
     );
 }
 

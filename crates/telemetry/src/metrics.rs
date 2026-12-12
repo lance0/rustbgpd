@@ -3376,7 +3376,7 @@ impl BgpMetrics {
         let evpn_local_observations_dropped = IntCounterVec::new(
             Opts::new(
                 "evpn_local_observations_dropped_total",
-                "Kernel local-MAC observations dropped before reaching the EVPN originator by reason",
+                "Kernel local-MAC observations dropped before reaching the EVPN originator by reason (netlink_overrun counts overruns, each of which can lose many observations)",
             ),
             &["reason"],
         )
@@ -7974,7 +7974,9 @@ impl BgpMetrics {
     /// Record a kernel local-MAC observation dropped before the
     /// originator received it.
     ///
-    /// `reason` is expected to be `channel_full` or `channel_closed`.
+    /// `reason` is expected to be `channel_full`, `channel_closed` or
+    /// `netlink_overrun`. An overrun counts once, however many observations
+    /// the kernel dropped.
     pub fn record_evpn_local_observation_drop(&self, reason: &str) {
         self.0
             .evpn_local_observations_dropped
