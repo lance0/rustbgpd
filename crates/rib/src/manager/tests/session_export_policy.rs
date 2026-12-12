@@ -301,28 +301,98 @@ async fn export_roster_entries_always_hold_the_evaluated_instance() {
     );
 }
 
-/// How the peer is missing from the RIB when a rollback reaches it.
+/// How the session waits for its registration when a command names its peer.
 #[derive(Clone, Copy, Debug)]
 enum Absent {
     /// Its registration waits behind queued work.
     Deferred,
-    /// Its registered session is about to lose a connection collision, so
-    /// the surviving session's record is what gets installed next.
+    /// Another session of the peer is registered and about to lose a
+    /// connection collision, so this session registers next.
     Survivor,
 }
 
-/// A rollback puts `old` back for a peer whose session already recorded
-/// `new`, and the session's own report of `old` is still on its way. What
-/// the RIB installs next must be `old`, whichever message names it first.
-async fn a_rollback_reaches_the_next_registration(absent: Absent) {
-    use crate::update::PeerExportPolicyRestoreReceipt as Receipt;
+/// Every command that changes or restores a peer's export policy.
+#[derive(Clone, Copy, Debug)]
+enum Command {
+    Replace,
+    ReplaceCohort,
+    ReplaceAuthoritatively,
+    ApplyPaced,
+    RestoreCohort,
+    RestoreAuthoritatively,
+    RestorePaced,
+}
+
+const COMMANDS: [Command; 7] = [
+    Command::Replace,
+    Command::ReplaceCohort,
+    Command::ReplaceAuthoritatively,
+    Command::ApplyPaced,
+    Command::RestoreCohort,
+    Command::RestoreAuthoritatively,
+    Command::RestorePaced,
+];
+
+/// Run `command` with `policy` for [`peer`]. `gone` drops its reply first.
+fn run(manager: &mut RibManager, command: Command, policy: PolicyChain, gone: bool) {
+    fn reply<T: 'static>(gone: bool, held: &mut Vec<Box<dyn std::any::Any>>) -> oneshot::Sender<T> {
+        let (reply, response) = oneshot::channel();
+        if !gone {
+            held.push(Box::new(response));
+        }
+        reply
+    }
+    let held = &mut Vec::new();
+    let replacements = vec![crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
+        peer: peer(),
+        export_policy: Some(policy.clone()),
+    }];
+    manager.handle_update(match command {
+        Command::Replace => RibUpdate::ReplacePeerExportPolicy {
+            peer: peer(),
+            expected_registration: None,
+            export_policy: Some(policy),
+            reply: reply(gone, held),
+        },
+        Command::ReplaceCohort => RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::ReplaceAuthoritatively => RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::ApplyPaced => RibUpdate::ApplyPacedExportPolicies {
+            replacements,
+            cost: None,
+            reply: reply(gone, held),
+        },
+        Command::RestoreCohort => RibUpdate::RestorePeerExportPolicies {
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::RestoreAuthoritatively => RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply: reply(gone, held),
+        },
+        Command::RestorePaced => RibUpdate::RestorePacedExportPolicies {
+            replacements,
+            cost: None,
+            reply: reply(gone, held),
+        },
+    });
+}
+
+/// Session 7 waits for its registration as `absent` describes, with
+/// `recorded` as the last policy it reported.
+fn waiting_session(absent: Absent, recorded: PolicyChain) -> RibManager {
     let (tx, rx) = mpsc::channel(16);
-    let old = chain(PolicyAction::Deny);
-    let new = chain(PolicyAction::Permit);
     let mut manager = RibManager::new(
         rx,
         dummy_query_rx(),
-        Some(old.clone()),
+        Some(chain(PolicyAction::Deny)),
         None,
         BgpMetrics::new(),
     );
@@ -347,30 +417,20 @@ async fn a_rollback_reaches_the_next_registration(absent: Absent) {
         manager.pending_initial_registrations.len(),
         usize::from(matches!(absent, Absent::Deferred))
     );
-    record(&mut manager, 7, Some(new));
+    record(&mut manager, 7, Some(recorded));
+    manager
+}
 
-    let (reply, response) = tokio::sync::oneshot::channel();
-    manager.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-        replacements: vec![crate::update::PeerExportPolicyReplacement {
-            original_registration: None,
-            peer: peer(),
-            export_policy: Some(old.clone()),
-        }],
-        reply,
-    });
-    // Either receipt tells the manager that the rollback is complete.
-    let receipts = response.await.unwrap().unwrap();
-    assert!(
-        matches!(
-            (absent, receipts.as_slice()),
-            (Absent::Deferred, [Receipt::NotFound { .. }])
-                | (Absent::Survivor, [Receipt::Restored { .. }])
-        ),
-        "{absent:?}: {receipts:?}"
-    );
-
+/// The session last reported `Permit`, and its report of `Deny` is still on
+/// its way when `command` names `Deny` for the peer. The next registration
+/// must install `Deny`, whichever message names it first.
+async fn a_command_reaches_the_next_registration(command: Command, absent: Absent) {
+    let commanded = chain(PolicyAction::Deny);
+    let mut manager = waiting_session(absent, chain(PolicyAction::Permit));
+    run(&mut manager, command, commanded.clone(), false);
     match absent {
         Absent::Deferred => {
+            assert!(!manager.outbound_peers.contains_key(&peer()));
             while manager.drain_ready_updates().await {}
             manager.advance_pending_initial_registration();
         }
@@ -382,21 +442,71 @@ async fn a_rollback_reaches_the_next_registration(absent: Absent) {
     assert!(manager.outbound_peers.contains_key(&peer()));
     let installed = manager.export_chains[&peer()].clone();
     // The late report changes only the record.
-    record(&mut manager, 7, Some(old.clone()));
+    record(&mut manager, 7, Some(commanded.clone()));
     assert_eq!(manager.export_chains[&peer()], installed);
     assert_eq!(
         installed,
-        Some(old),
-        "{absent:?}: the next registration installs the policy rolled back to"
+        Some(commanded),
+        "{command:?}, {absent:?}: the next registration installs the commanded policy"
     );
 }
 
 #[tokio::test]
-async fn a_rollback_reaches_a_deferred_registration() {
-    a_rollback_reaches_the_next_registration(Absent::Deferred).await;
+async fn every_export_policy_command_reaches_a_deferred_registration() {
+    for command in COMMANDS {
+        a_command_reaches_the_next_registration(command, Absent::Deferred).await;
+    }
 }
 
+/// The two cohort commands move a registered member only when they commit:
+/// `clean_transition_records_the_policy_it_commits` covers them.
 #[tokio::test]
-async fn a_rollback_reaches_a_collision_survivor() {
-    a_rollback_reaches_the_next_registration(Absent::Survivor).await;
+async fn every_export_policy_command_reaches_a_collision_survivor() {
+    for command in COMMANDS {
+        if !matches!(command, Command::ReplaceCohort | Command::RestoreCohort) {
+            a_command_reaches_the_next_registration(command, Absent::Survivor).await;
+        }
+    }
+}
+
+/// Two forward commands are skipped once their caller has gone: the caller's
+/// rollback is already queued. They leave the recorded policy alone; every
+/// other command applies and records without a caller.
+#[tokio::test]
+async fn a_skipped_command_leaves_the_recorded_policy() {
+    for command in COMMANDS {
+        let recorded = chain(PolicyAction::Permit);
+        let commanded = chain(PolicyAction::Deny);
+        let mut manager = waiting_session(Absent::Deferred, recorded.clone());
+        run(&mut manager, command, commanded.clone(), true);
+        let expected = match command {
+            Command::ReplaceAuthoritatively | Command::ApplyPaced => recorded,
+            _ => commanded,
+        };
+        assert_eq!(
+            manager.live_sessions[&peer()][0].export_policy,
+            Some(expected),
+            "{command:?}"
+        );
+    }
+}
+
+/// A retry for one registration does not touch its successor.
+#[tokio::test]
+async fn a_retry_for_another_registration_leaves_the_recorded_policy() {
+    let recorded = chain(PolicyAction::Permit);
+    let mut manager = waiting_session(Absent::Survivor, recorded.clone());
+    let (writer, _rx) = mpsc::channel(1);
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        peer: peer(),
+        expected_registration: Some(crate::update::ExportRegistration::new(peer(), 7, &writer)),
+        export_policy: Some(chain(PolicyAction::Deny)),
+        reply,
+    });
+    assert!(response.await.unwrap().is_err());
+    assert_eq!(
+        manager.live_sessions[&peer()][0].export_policy,
+        Some(recorded)
+    );
 }
