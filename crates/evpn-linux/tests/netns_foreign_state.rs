@@ -1550,6 +1550,10 @@ fn l3_prefix() -> rustbgpd_evpn::EvpnIpPrefixValue {
 }
 
 fn l3_ip_vrfs() -> IpVrfTable {
+    l3_ip_vrfs_at(L3_LOCAL_IP)
+}
+
+fn l3_ip_vrfs_at(local_vtep: &str) -> IpVrfTable {
     let mut table = IpVrfTable::new();
     table
         .insert(
@@ -1558,7 +1562,7 @@ fn l3_ip_vrfs() -> IpVrfTable {
                 IpVrfId::new(L3_VNI).unwrap(),
                 RouteDistinguisher::new([0, 0, 0xfd, 0xe8, 0, 0, 0, 101]),
                 vec!["65000:101".parse::<RouteTarget>().unwrap()],
-                L3_LOCAL_IP.parse().unwrap(),
+                local_vtep.parse().unwrap(),
                 l3_local_mac(),
                 "vrf-test".to_string(),
                 "l3vxlan-test".to_string(),
@@ -1672,6 +1676,112 @@ fn assert_foreign_l3_triple_present(context: &str) {
         fdb_line.contains("10.0.0.9") && !fdb_line.contains("extern_learn"),
         "{context}: foreign FDB row must keep its identity:\n{fdb}"
     );
+}
+
+/// A prefix, our gateway and another program's gateway, for each family.
+const L3_FAMILIES: [(&str, &str, &str, &str); 2] = [
+    ("-4", "198.51.100.0/24", "10.0.0.2", "10.0.0.9"),
+    ("-6", "2001:db8:100::/64", "fd00::2", "fd00::9"),
+];
+
+/// Run one `ip` command line in the IP-VRF's table.
+fn ip_line(line: &str) -> String {
+    shell("ip", &line.split_whitespace().collect::<Vec<_>>())
+}
+
+fn l3_family_prefix(family: &str) -> rustbgpd_evpn::EvpnIpPrefixValue {
+    if family == "-4" {
+        return l3_prefix();
+    }
+    rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+        "2001:db8:100::".parse().unwrap(),
+        64,
+    ))
+}
+
+/// Give the L3VXLAN device a local address of this family.
+fn l3_family_vtep(family: &str) -> &'static str {
+    if family == "-4" {
+        return L3_LOCAL_IP;
+    }
+    ip_line("link del l3vxlan-test");
+    ip_line("addr add fd00::1/128 dev lo nodad");
+    ip_line(&format!(
+        "link add l3vxlan-test address {} type vxlan id {L3_VNI} local fd00::1 dstport 4789 \
+         nolearning",
+        mac_str(l3_local_mac())
+    ));
+    ip_line("link set l3vxlan-test master vrf-test up");
+    "fd00::1"
+}
+
+/// Our own route with two paths stays ours in the next read, is adopted after
+/// a restart and is removed when it is no longer wanted.
+#[tokio::test]
+async fn l3_own_multipath_route_is_adopted_and_withdrawn() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-multipath");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_own_multipath_route_is_adopted_and_withdrawn");
+        return;
+    }
+    for (family, prefix, ours, other) in L3_FAMILIES {
+        let local_vtep = l3_family_vtep(family);
+        // A path change must reach the kernel, too.
+        let third = if family == "-4" {
+            "10.0.0.3"
+        } else {
+            "fd00::3"
+        };
+        let intent = |generation, paths: &[&str]| {
+            let mut intent = (*l3_intent(generation, false)).clone();
+            intent.ip_vrfs = Arc::new(l3_ip_vrfs_at(local_vtep));
+            let mut routes = RemoteIpPrefixTable::new();
+            if !paths.is_empty() {
+                let entry = RemoteIpPrefixEntry::all_active(
+                    l3_family_prefix(family),
+                    paths
+                        .iter()
+                        .map(|path| path.parse().unwrap())
+                        .collect::<Vec<IpAddr>>(),
+                    L3_VNI,
+                    l3_router_mac(),
+                );
+                routes.insert_resolved(IpVrfId::new(L3_VNI).unwrap(), entry.unwrap());
+            }
+            intent.remote_ip_prefixes = Arc::new(routes);
+            Arc::new(intent)
+        };
+        let show = format!("{family} route show table {L3_TABLE_ID} {prefix}");
+
+        let (intent_tx, mut report_rx, _, actor_join) = spawn_reconcile_actor().await;
+        for (generation, second) in [(1, other), (2, other), (3, third)] {
+            intent_tx.send(intent(generation, &[ours, second])).unwrap();
+            let report = wait_for_report_generation(&mut report_rx, generation).await;
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            let counters = report.foreign_state_counters;
+            assert_eq!(counters.owned_relinquished, 0, "{family}");
+            assert!(ip_line(&show).contains(second), "{family} {generation}");
+        }
+        // A crash: the rows stay.
+        actor_join.abort();
+        let _ = actor_join.await;
+
+        let (intent_tx, mut report_rx, shutdown, actor_join) = spawn_reconcile_actor().await;
+        intent_tx.send(intent(1, &[ours, third])).unwrap();
+        let report = wait_for_report_generation(&mut report_rx, 1).await;
+        assert_eq!(report.l3_adoption_counters.routes_adopted, 1, "{family}");
+        intent_tx.send(intent(2, &[])).unwrap();
+        let report = wait_for_report_generation(&mut report_rx, 2).await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(ip_line(&show), "", "{family}");
+        shutdown.cancel();
+        actor_join.await.unwrap();
+    }
 }
 
 /// LAN-283 L3: foreign rows that replace the owned route / neighbor /

@@ -137,8 +137,16 @@ pub(crate) fn classify_adoption_route(
 }
 
 /// ADR-0079 route marker: `RTPROT_BGP` and `RTNH_F_ONLINK` together.
+///
+/// For an IPv6 multipath route the kernel sets `onlink` only on the paths.
 fn has_route_marker(msg: &RouteMessage) -> bool {
-    msg.header.protocol == RouteProtocol::Bgp && msg.header.flags.contains(RouteFlags::Onlink)
+    msg.header.protocol == RouteProtocol::Bgp
+        && (msg.header.flags.contains(RouteFlags::Onlink)
+            || msg.attributes.iter().any(|attribute| {
+                matches!(attribute, RouteAttribute::MultiPath(paths) if paths
+                    .iter()
+                    .all(|path| path.flags.contains(RouteNextHopFlags::Onlink)))
+            }))
 }
 
 fn extract_route_targets(msg: &RouteMessage) -> Option<(Vec<IpAddr>, u32)> {
@@ -895,6 +903,32 @@ mod tests {
     }
 
     // ── LAN-283 foreign classifiers ──
+
+    /// Recorded from an IPv6 route with two paths: no `onlink` in the header.
+    #[test]
+    fn ipv6_multipath_route_with_onlink_paths_is_ours() {
+        let path = |last: u16, onlink| {
+            let mut path = RouteNextHop::default();
+            path.interface_index = 7;
+            if onlink {
+                path.flags = RouteNextHopFlags::Onlink;
+            }
+            path.attributes
+                .push(RouteAttribute::Gateway(RouteAddress::Inet6(
+                    std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last),
+                )));
+            path
+        };
+        for (onlink, marked) in [(true, true), (false, false)] {
+            let mut msg = route_msg(200, RouteProtocol::Bgp, false, None, None, None);
+            msg.header.address_family = AddressFamily::Inet6;
+            msg.attributes.push(RouteAttribute::MultiPath(vec![
+                path(2, true),
+                path(9, onlink),
+            ]));
+            assert_eq!(has_route_marker(&msg), marked);
+        }
+    }
 
     #[test]
     fn foreign_route_in_configured_table_is_keyed() {
