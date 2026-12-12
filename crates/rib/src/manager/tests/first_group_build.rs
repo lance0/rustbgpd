@@ -39,6 +39,9 @@ fn route(prefix: Prefix, source: Ipv4Addr, pref: u32) -> Route {
 fn fixture(per_family: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Inventory) {
     let (tx, rx) = mpsc::channel(32);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // Whether a small message shares its turn with the next one must not
+    // depend on the host's speed: the tests here count owner turns.
+    super::distribution_window::untimed_window(&mut manager);
     manager.first_group_build_min_routes = 1;
     manager.initial_member_replays.min_routes = Some(usize::MAX);
     manager.outbound_row_credit_override = None;
