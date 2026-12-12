@@ -385,6 +385,10 @@ pub(crate) struct PeerSession {
     /// `select!` so writer-exit (clean shutdown, TCP error, or RFC 9687
     /// send-hold expiry) surfaces as a TCP-disconnect event.
     writer_join: Option<writer::WriterJoin>,
+    /// Test-only: fired after the run loop has fully handled one observed
+    /// writer exit, so a test can order its assertions without a sleep.
+    #[cfg(test)]
+    pub(super) writer_exit_observed: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     read_buf: ReadBuffer,
     timers: Timers,
     metrics: BgpMetrics,
@@ -2809,6 +2813,8 @@ impl PeerSession {
             inbound_gtsm_gate_pending,
             gtsm_open_ack_gate: None,
             connect_task: None,
+            #[cfg(test)]
+            writer_exit_observed: None,
             connect_failure_episode: ConnectFailureEpisode::default(),
             outbound_rx,
             outbound_tx,
@@ -3345,6 +3351,16 @@ impl PeerSession {
         &mut self,
         join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
     ) {
+        // A dial in flight has not installed its writer yet, so a join that
+        // resolves now belongs to the connection the previous teardown left
+        // behind. Its error says nothing about the new dial.
+        if self.connect_task.is_some() {
+            debug!(
+                peer = %self.peer_label,
+                "discarding an earlier connection's writer exit while a dial is in progress"
+            );
+            return;
+        }
         // A local Cease/8 cause owns the diagnostic until the writer exit
         // resulting from that teardown is observed. Taking the latch here
         // preserves the cause through this match while allowing a later,
@@ -3835,6 +3851,10 @@ impl PeerSession {
                 join_result = io::await_writer_join(writer_join), if writer_join.is_some() => {
                     self.writer_join = None;
                     self.handle_writer_exit(join_result).await;
+                    #[cfg(test)]
+                    if let Some(observed) = &self.writer_exit_observed {
+                        let _ = observed.send(());
+                    }
                 }
 
                 completed = replay::poll_completion(pending_replay, writer_completed), if pending_replay.is_some() => {

@@ -153,3 +153,148 @@ async fn received_notification_ends_stalled_writer_within_close_budget() {
     // Peer socket is still open throughout.
     drop(peer);
 }
+
+/// The old connection's writer can still be finishing when a new dial starts.
+/// It must not be mistaken for the new connection's writer.
+#[tokio::test]
+async fn stale_writer_exits_do_not_disturb_a_dial_in_flight() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    let _ = session.handle_command(PeerCommand::Start).await;
+    assert!(session.connect_task.is_some(), "a dial is in flight");
+    assert_eq!(session.fsm.state(), SessionState::Connect);
+    let last_error = session.last_error.clone();
+
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::TornDown)))
+        .await;
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        ))))
+        .await;
+
+    assert_eq!(session.fsm.state(), SessionState::Connect);
+    assert_eq!(session.last_error, last_error);
+}
+
+/// A writer exit that belongs to the current connection still ends it.
+#[tokio::test]
+async fn current_writer_io_exit_in_established_ends_the_session() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ))))
+        .await;
+
+    assert_ne!(session.fsm.state(), SessionState::Established);
+    assert!(
+        session.last_error.contains("TCP writer I/O failure"),
+        "{}",
+        session.last_error
+    );
+}
+
+/// An RFC 9687 send-hold expiry still ends the session.
+#[tokio::test]
+async fn current_writer_send_hold_expiry_ends_the_session() {
+    let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+
+    session
+        .handle_writer_exit(Ok(Err(super::super::writer::WriterExit::SendHoldExpired {
+            limit: Duration::from_secs(2),
+        })))
+        .await;
+
+    assert_ne!(session.fsm.state(), SessionState::Established);
+    assert!(session.last_error.contains("send hold timer expired"));
+}
+
+/// Real sockets and the run loop: the peer resets the old connection while
+/// the replacement dial is in flight. The session must stay in `Connect`.
+#[tokio::test]
+async fn old_writer_io_exit_during_new_connect_is_ignored() {
+    let (mut session, cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    // Fill the socket until the writer is parked in its write.
+    let frame = Bytes::from(vec![0u8; 4096]);
+    let mut admitted = 0;
+    for _ in 0..200 {
+        while admitted < 3_000 && session.enqueue_bulk_encoded(frame.clone(), false).is_ok() {
+            admitted += 1;
+            if admitted % 64 == 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(admitted > 0);
+    assert_eq!(session.fsm.state(), SessionState::Established);
+
+    // A dial that stays in flight: a listener whose accept queue is full.
+    let hole = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    hole.bind(
+        &"127.0.0.1:0"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into(),
+    )
+    .unwrap();
+    hole.listen(0).unwrap();
+    let addr = hole.local_addr().unwrap().as_socket().unwrap();
+    let _fill = std::net::TcpStream::connect(addr).unwrap();
+    session.config.remote_addr = addr;
+    let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+    session.writer_exit_observed = Some(observed_tx);
+
+    cmd_tx
+        .send(PeerCommand::Stop { reason: None })
+        .await
+        .unwrap();
+    cmd_tx.send(PeerCommand::Start).await.unwrap();
+    let run = tokio::spawn(async move { session.run().await });
+    let state = |tx: mpsc::Sender<PeerCommand>| async move {
+        let (reply, rx) = oneshot::channel();
+        tx.send(PeerCommand::QueryState { reply }).await.unwrap();
+        let state = rx.await.unwrap();
+        (state.fsm_state, state.last_error)
+    };
+    let before = state(cmd_tx.clone()).await;
+    assert_eq!(before.0, SessionState::Connect);
+    while observed_rx.try_recv().is_ok() {}
+
+    // The peer resets the old connection while the new dial is in flight.
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+        .await
+        .expect("the old writer exit is observed")
+        .expect("observation channel stays open");
+
+    let after = state(cmd_tx.clone()).await;
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
+    assert_eq!(
+        after.0,
+        SessionState::Connect,
+        "old writer exit aborted the new dial"
+    );
+    assert_eq!(after.1, before.1, "old writer exit overwrote last_error");
+}
