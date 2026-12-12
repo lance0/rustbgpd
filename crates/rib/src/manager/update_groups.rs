@@ -594,6 +594,25 @@ fn merge_owned_maps<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher + Defa
 }
 
 impl RegroupBaseline {
+    /// Keep the withdrawal duty without suppressing equal announcements.
+    /// VPN may still need its own baseline for the next resync.
+    pub(in crate::manager) fn move_unicast_to_extras(
+        &mut self,
+        extras: &mut ExtraWithdraws,
+        mut checkpoint: impl FnMut(bool),
+    ) {
+        crate::adj_rib_out::release_hash_map(&mut self.next_hop_overrides, &mut || {
+            checkpoint(false);
+        });
+        let mut keys = std::mem::take(&mut self.unicast).into_keys();
+        extras
+            .unicast
+            .extend(keys.by_ref().inspect(|_| checkpoint(false)));
+        checkpoint(true);
+        drop(keys);
+        checkpoint(true);
+    }
+
     fn merge_prior(&mut self, prior: Self, checkpoint: &mut impl FnMut()) {
         // An absent override means the prior wire used the stored next hop.
         // On overlap that None must replace a newer speculative override too.

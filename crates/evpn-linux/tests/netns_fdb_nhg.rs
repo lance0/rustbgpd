@@ -34,8 +34,8 @@ use std::net::IpAddr;
 use std::process::Command;
 
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
-use rustbgpd_evpn_linux::LinuxDataplane;
 use rustbgpd_evpn_linux::dataplane::{KernelNexthopKind, NexthopOps};
+use rustbgpd_evpn_linux::{Dataplane, LinuxDataplane};
 
 fn netns_gate() -> bool {
     std::env::var("EVPN_LINUX_NETNS").as_deref() == Ok("1")
@@ -305,6 +305,21 @@ async fn round_trip_install_and_remove_fdb_nhg() {
         has_marked_vlan_copy(&fdb),
         "missing marked VLAN 1 master copy: {fdb}"
     );
+    // Every FDB-NHG row in dump_snapshot must match lookup_remote_fdb.
+    let fdb_snap = dp.dump_snapshot().await.expect("NHG dump_snapshot");
+    assert!(fdb_snap.find_fdb_in_vlan(vni, test_mac, None).is_some());
+    for ((row_vni, row_mac), row) in fdb_snap.iter_fdb() {
+        let looked = dp
+            .lookup_remote_fdb(row_vni, row_mac, row.vlan)
+            .await
+            .expect("NHG lookup_remote_fdb");
+        assert_eq!(
+            looked.as_ref(),
+            Some(row),
+            "NHG lookup_remote_fdb must match dump_snapshot for ({row_vni:?}, {:?}, {row_mac})",
+            row.vlan
+        );
+    }
     // dump_owned_nexthops should see both entries (filtered by tag bits).
     let dumped = dp.dump_owned_nexthops().await.expect("dump_owned_nexthops");
     let ids: Vec<u32> = dumped.iter().map(|n| n.id).collect();
@@ -334,6 +349,12 @@ async fn round_trip_install_and_remove_fdb_nhg() {
     assert!(
         !has_marked_vlan_copy(&bridge_fdb_show()),
         "withdrawal left the membership copy"
+    );
+    assert_eq!(
+        dp.lookup_remote_fdb(vni, test_mac, None)
+            .await
+            .expect("NHG absent lookup_remote_fdb"),
+        None
     );
     assert_partial_pair_is_preserved(&mut dp, vni, test_mac, &expected_nhid).await;
 

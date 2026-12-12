@@ -1039,6 +1039,9 @@ jobs:
       - name: ADR-0089 VLAN-scoped FDB netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_vlan_fdb
 
+      - name: Live ports kept while others are replaced netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_port_churn
+
       - name: Peer-synchronized local FDB forwarding netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh peer_sync_local_fdb
 
@@ -1145,6 +1148,10 @@ jobs:
       - name: LAN-76 all-active Type 5 L3 writer netns proof
         if: steps.vrf.outputs.vrf-available == 'true'
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_all_active_writer
+
+      - name: Skipped-route lookup netns test
+        if: steps.vrf.outputs.vrf-available == 'true'
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh route_dump_skip_decision
 
       - name: L3 foreign-takeover preservation netns test
         if: steps.vrf.outputs.vrf-available == 'true'

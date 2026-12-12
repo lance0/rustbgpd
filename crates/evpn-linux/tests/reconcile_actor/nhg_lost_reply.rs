@@ -568,3 +568,196 @@ async fn skipped_adopted_row_after_a_lost_conversion_is_still_reaped() {
     );
     h.shutdown().await;
 }
+
+/// The grace ends before the dump that misses the adopted row, so the
+/// cleanup itself has to find the row again.
+#[tokio::test(start_paused = true)]
+async fn adopted_row_skipped_after_the_grace_and_a_lost_conversion_is_still_reaped() {
+    let grace = Duration::from_secs(30);
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        fdb_adoption_reap_deferral: grace,
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle
+        .pre_load_fdb(vni(100), extern_learn_row(mac(1), VTEPS[0]));
+    h.handle.inject_lost_reply(remove(1), false);
+    let report = publish(&mut h, 1, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+
+    // Withdraw, and let the grace end before the next dump runs.
+    let lookups = h.handle.remote_fdb_lookup_calls();
+    let row = h
+        .handle
+        .kernel_snapshot()
+        .find_fdb(vni(100), mac(1))
+        .cloned();
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    let (dumped, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, instances(), grouped(&[])))
+        .unwrap();
+    tokio::time::advance(grace).await;
+    dumped.await.unwrap();
+    h.handle
+        .pre_load_fdb(vni(100), row.expect("the row is live"));
+    resume.send(()).unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups, 1);
+    assert_eq!(report.fdb_nhg_drift_counters.single_dst_reaped, 1);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "one incomplete dump ended the claim on the adopted row"
+    );
+    h.shutdown().await;
+}
+
+/// A dump that shows only the bridge half of the row must not settle the
+/// lost write as a takeover.
+#[tokio::test(start_paused = true)]
+async fn half_skipped_row_after_a_lost_write_is_still_deleted() {
+    for op in ["remove", "install"] {
+        let mut h = spawn();
+        publish(&mut h, 1, grouped(&[2])).await;
+        if op == "remove" {
+            publish(&mut h, 2, grouped(&[1, 2])).await;
+            h.handle.inject_lost_reply(remove(1), false);
+            publish(&mut h, 3, grouped(&[2])).await;
+        } else {
+            h.handle.inject_lost_reply(install(1, false), true);
+            publish(&mut h, 3, grouped(&[1, 2])).await;
+        }
+        h.handle
+            .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+        publish(&mut h, 4, grouped(&[2])).await;
+        for g in 5..10 {
+            publish(&mut h, g, grouped(&[2])).await;
+        }
+        let left = h.handle.kernel_has_fdb(vni(100), mac(1));
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert!(!left, "lost {op}: withdrawn row stayed in the kernel");
+        assert!(!handle.kernel_has_fdb(vni(100), mac(1)));
+    }
+}
+
+/// A failed lookup leaves the lost write unsettled: the dump that shows only
+/// the bridge half of the row must not end the claim.
+#[tokio::test(start_paused = true)]
+async fn failed_lookup_of_a_half_skipped_row_keeps_the_lost_write_pending() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1, 2])).await;
+    h.handle.inject_lost_reply(remove(1), false);
+    publish(&mut h, 2, grouped(&[2])).await;
+
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+    h.handle.set_remote_fdb_lookup_failing_mac(Some(mac(1)));
+    let dumps = h.handle.snapshot_dump_calls();
+    publish(&mut h, 3, grouped(&[2])).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        (3..30).contains(&(h.handle.snapshot_dump_calls() - dumps)),
+        "a failing lookup must retry with the backoff of a failed dump"
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    h.handle.set_remote_fdb_lookup_failing_mac(None);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "a failed lookup ended the claim on the withdrawn row"
+    );
+    h.shutdown().await;
+}
+
+/// A VNI whose VXLAN device is gone must settle the write, not stop the passes.
+#[tokio::test(start_paused = true)]
+async fn missing_vxlan_device_does_not_keep_the_lost_write_pending() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1, 2])).await;
+    h.handle.inject_lost_reply(remove(1), true);
+    publish(&mut h, 2, grouped(&[2])).await;
+    h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+    publish(&mut h, 3, grouped(&[2, 3])).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(3)));
+    h.shutdown().await;
+}
+
+/// At shutdown the lookup for the lost write comes after the deletes, so a
+/// kernel that does not answer it strands only that one row.
+#[tokio::test(start_paused = true)]
+async fn shutdown_deletes_proved_rows_before_the_lookup_of_a_lost_write() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1, 2, 3])).await;
+    h.handle.inject_lost_reply(remove(1), false);
+    publish(&mut h, 2, grouped(&[2, 3])).await;
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+    h.handle
+        .set_remote_fdb_lookup_delay(Some(Duration::from_secs(60)));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(!handle.kernel_has_fdb(vni(100), mac(2)));
+    assert!(!handle.kernel_has_fdb(vni(100), mac(3)));
+}
+
+/// The lookup of a lost write still runs at shutdown: without it the write
+/// stays unsettled and every nexthop object stays in the kernel.
+#[tokio::test(start_paused = true)]
+async fn shutdown_settles_a_lost_delete_before_the_nexthop_cleanup() {
+    let mut h = spawn();
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry(VTEPS[0], None))
+        .unwrap();
+    macs.insert(
+        vni(100),
+        mac(2),
+        entry_multi_homed(VTEPS[0], &[VTEPS[1]], 7),
+    )
+    .unwrap();
+    publish(&mut h, 1, macs.build()).await;
+    let plain = DataplaneOp::RemoveRemoteFdb {
+        vni: vni(100),
+        mac: mac(1),
+        vlan: None,
+    };
+    h.handle.inject_lost_reply(plain, true);
+    let report = publish(&mut h, 2, grouped(&[2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert!(!h.handle.nexthop_ops().is_empty());
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(!handle.kernel_has_fdb(vni(100), mac(2)));
+    assert!(handle.nexthop_ops().is_empty(), "nexthops left at shutdown");
+}
+
+/// The row of a lost install that the shutdown read shows only in part is
+/// deleted once its lookup has settled the write.
+#[tokio::test(start_paused = true)]
+async fn shutdown_deletes_a_lost_install_that_the_read_skipped() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[2])).await;
+    h.handle.inject_lost_reply(install(1, false), true);
+    let report = publish(&mut h, 2, grouped(&[1, 2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(!handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(handle.nexthop_ops().is_empty(), "nexthops left at shutdown");
+}
+
+/// A kernel without single-row reads gives the same answer every time, so
+/// the dump has to settle the lost write.
+#[tokio::test(start_paused = true)]
+async fn unsupported_lookup_does_not_keep_the_lost_write_pending() {
+    for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+        let mut h = spawn();
+        publish(&mut h, 1, grouped(&[1, 2])).await;
+        h.handle.inject_lost_reply(remove(1), true);
+        publish(&mut h, 2, grouped(&[2])).await;
+        h.handle.set_remote_fdb_lookup_errno(Some(errno));
+        publish(&mut h, 3, grouped(&[2, 3])).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(3)), "errno {errno}");
+        h.shutdown().await;
+    }
+}

@@ -24,6 +24,7 @@ class ReceiptTest(unittest.TestCase):
                 "blackhole_discard",
                 "bfd_runtime",
                 "dataplane_vlan_fdb",
+                "dataplane_port_churn",
                 "peer_sync_local_fdb",
                 "dataplane_remote_mac",
                 "vlan_local_mac_attribution",
@@ -65,6 +66,7 @@ class ReceiptTest(unittest.TestCase):
                 "l3_single_path_cycle",
                 "l3_foreign_route_cycle",
                 "l3_router_mac_fdb_drift",
+                "route_dump_skip_decision",
             ),
         )
 

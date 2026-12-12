@@ -753,7 +753,7 @@ pub(super) fn extract_mac(msg: &NeighbourMessage) -> Option<MacAddress> {
     None
 }
 
-fn extract_vlan(msg: &NeighbourMessage) -> Option<u16> {
+pub(super) fn extract_vlan(msg: &NeighbourMessage) -> Option<u16> {
     for attr in &msg.attributes {
         if let NeighbourAttribute::Vlan(vlan) = attr {
             return Some(*vlan);

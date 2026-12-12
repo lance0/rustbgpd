@@ -10,7 +10,7 @@ from pathlib import Path
 
 BASE = (
     "fdb_nhg", "fib_runtime", "blackhole_discard", "bfd_runtime", "dataplane_vlan_fdb",
-    "peer_sync_local_fdb", "dataplane_remote_mac", "vlan_local_mac_attribution",
+    "dataplane_port_churn", "peer_sync_local_fdb", "dataplane_remote_mac", "vlan_local_mac_attribution",
     "macip_vlan_attribution", "port_permanent_mac_filter",
     "local_hosts_startup", "local_hosts_overflow", "svd_fdb_vni", "flood_list", "svd_flood_list",
     "managed_bridge",
@@ -24,7 +24,7 @@ BASE = (
 VRF = (
     "l3_multipath", "managed_ip_vrf_ready", "l3_all_active_writer",
     "foreign_state_l3", "l3_route_event", "l3_single_path_cycle",
-    "l3_foreign_route_cycle", "l3_router_mac_fdb_drift",
+    "l3_foreign_route_cycle", "l3_router_mac_fdb_drift", "route_dump_skip_decision",
 )
 
 

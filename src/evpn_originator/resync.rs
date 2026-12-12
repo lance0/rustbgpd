@@ -99,7 +99,7 @@ impl LocalHostResync {
     }
 
     fn retry(&mut self) {
-        self.due = self.due.min(Instant::now() + RETRY_DELAY);
+        self.due = Instant::now() + RETRY_DELAY;
     }
 
     fn forget_touched_when_idle(&mut self) {
@@ -269,6 +269,26 @@ mod tests {
                 waited,
                 MIN_READ_GAP.saturating_sub(Duration::from_millis(600))
             );
+        }
+    }
+
+    /// A loss during the read, or a read longer than the interval, leaves a
+    /// due time in the past. The pause after a failure counts from now.
+    #[tokio::test(start_paused = true)]
+    async fn failed_read_is_retried_after_the_full_pause() {
+        for (loss, read_time) in [(true, 2), (false, 90)] {
+            let (mut resync, mut queries, needed) = resync();
+            start(&mut resync);
+            let query = queries.recv().await.unwrap();
+            if loss {
+                needed.notify_one();
+                resync.ready(true).await;
+            }
+            tokio::time::advance(Duration::from_secs(read_time)).await;
+            let error = rustbgpd_evpn_linux::DataplaneError::Other("refused".to_owned());
+            query.reply.send(Err(error)).unwrap();
+            resync.ready(true).await;
+            assert_eq!(next_read(&mut resync).await, RETRY_DELAY, "loss {loss}");
         }
     }
 
