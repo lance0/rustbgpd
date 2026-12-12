@@ -26,6 +26,8 @@ struct Front {
     rib: mpsc::Sender<RibUpdate>,
     /// Each export policy the session gave the RIB, oldest first.
     reported: Arc<Mutex<Vec<Option<PolicyChain>>>>,
+    /// How often the session told the RIB that a family can now be sent.
+    unlocks: Arc<AtomicUsize>,
 }
 
 /// What is left once the mailbox has drained: the settlement class, and
@@ -57,12 +59,17 @@ impl Front {
         mgr.rib_tx = mailbox.clone();
         let reported = Arc::new(Mutex::new(Vec::new()));
         let (seen, next) = (Arc::clone(&reported), rib.clone());
+        let unlocks = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::clone(&unlocks);
         tokio::spawn(async move {
             while let Some(update) = queued.recv().await {
                 if let RibUpdate::PeerUp { export_policy, .. }
                 | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } = &update
                 {
                     seen.lock().unwrap().push(export_policy.clone());
+                }
+                if matches!(update, RibUpdate::PeerFamilySendable { .. }) {
+                    unlocked.fetch_add(1, Ordering::SeqCst);
                 }
                 if next.send(update).await.is_err() {
                     break;
@@ -81,6 +88,7 @@ impl Front {
             mailbox,
             rib,
             reported,
+            unlocks,
         }
     }
 
@@ -935,4 +943,26 @@ async fn an_aborted_shared_commit_is_undone_while_a_session_holds_routes() {
         false,
     ))
     .await;
+}
+
+/// A neighbor edit that gives an eBGP session over IPv4 its first IPv6 next
+/// hop queues the family's resync, which needs mailbox room as well.
+#[tokio::test]
+async fn an_ipv6_next_hop_edit_waits_out_a_full_mailbox() {
+    let mut config = plain();
+    config.families.push((Afi::Ipv6, Safi::Unicast));
+    let mut front = Box::pin(Front::new(config.clone())).await;
+    config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+    let (mailbox, next_hop) = (front.mailbox.clone(), config.local_ipv6_nexthop);
+    let change = front.f.mgr.hot_update_peer_owned(config);
+    let outcome = Box::pin(over_a_full_mailbox(&mailbox, PAST_THE_ANSWER, change)).await;
+    let class = hot_class(&outcome);
+    assert_eq!(
+        front.left(class).await,
+        undone(Class::Applied),
+        "{outcome:?}"
+    );
+    let managed = &front.f.mgr.peers[&key(SOURCE)];
+    assert_eq!(managed.transport_config.local_ipv6_nexthop, next_hop);
+    assert_eq!(front.unlocks.load(Ordering::SeqCst), 1);
 }
