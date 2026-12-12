@@ -126,6 +126,15 @@ pub(crate) async fn apply_remove_ip_route(
     l3vxlan_ifindex: u32,
     next_hop: IpAddr,
 ) -> Result<(), DataplaneError> {
+    // Only call this for a route that a current read or lookup showed to be
+    // ours. The kernel checks the protocol, but not always the gateways.
+    // What a delete that names gateway A does to another program's
+    // `proto bgp` route for the same prefix:
+    //
+    // - IPv6 via a nexthop object or group: removes it, whatever A is.
+    // - IPv4 multipath with A first: removes the whole route.
+    // - IPv6 multipath with A: removes that one path.
+    // - Anything else: ESRCH, the route stays.
     let msg = build_ip_route_message(prefix, table_id, l3vxlan_ifindex, next_hop)?;
     match handle.route().del(msg).execute().await {
         Ok(()) => Ok(()),

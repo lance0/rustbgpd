@@ -36,7 +36,7 @@ use crate::dataplane::{
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    PriorTableRoute,
+    L3RowKey, PriorTableRoute,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -69,8 +69,29 @@ pub struct InMemoryDataplane {
     local_mac_tx: mpsc::Sender<LocalMacObservation>,
 }
 
+/// Changes one dump.
+type DumpEdit<T> = Box<dyn FnOnce(&mut T) + Send>;
+
+/// Edits that tests queue, one for each following dump.
+struct DumpEdits<T>(VecDeque<DumpEdit<T>>);
+
+impl<T> std::fmt::Debug for DumpEdits<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} dump edits", self.0.len())
+    }
+}
+
+/// What keeps `lookup_l3_row` from proving that a route is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum L3RouteCover {
+    UnreachableDefault,
+    /// Another program's route with a better metric for each prefix.
+    Foreign,
+}
+
 #[derive(Debug)]
 struct State {
+    next_l3_dump_edits: DumpEdits<L3AdoptionDump>,
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
     snapshot_dump_calls: u64,
@@ -157,6 +178,12 @@ struct State {
     add_nexthop_group_calls: u64,
     l3_fdb_lookup_calls: u64,
     l3_fdb_lookup_failures: u32,
+    /// Answer of every `lookup_l3_row` instead of the simulated kernel's.
+    /// `Err` holds an errno.
+    l3_row_lookup_answer: Option<Result<bool, i32>>,
+    l3_row_lookup_hanging: Option<L3RowKey>,
+    l3_route_cover: Option<L3RouteCover>,
+    l3_row_lookups: Vec<L3RowKey>,
     l3_fdb_lookup_failing_mac: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
@@ -346,6 +373,10 @@ impl InMemoryDataplane {
                 add_nexthop_group_calls: 0,
                 l3_fdb_lookup_calls: 0,
                 l3_fdb_lookup_failures: 0,
+                l3_row_lookup_answer: None,
+                l3_row_lookup_hanging: None,
+                l3_route_cover: None,
+                l3_row_lookups: Vec::new(),
                 l3_fdb_lookup_failing_mac: None,
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
@@ -353,6 +384,7 @@ impl InMemoryDataplane {
                 omit_remote_self_in_next_dump: BTreeSet::new(),
                 omit_remote_self_persistent: BTreeSet::new(),
                 omit_remote_fdb_in_next_dump: BTreeSet::new(),
+                next_l3_dump_edits: DumpEdits(VecDeque::new()),
                 remote_fdb_lookup_calls: 0,
                 remote_fdb_lookup_failures: 0,
                 remote_fdb_lookup_missing_vnis: BTreeSet::new(),
@@ -619,6 +651,28 @@ impl Dataplane for InMemoryDataplane {
         async move {
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
+            }
+            result
+        }
+    }
+
+    fn lookup_l3_row(
+        &mut self,
+        vrf_id: IpVrfId,
+        row: L3RowKey,
+        live: &mut L3AdoptionDump,
+    ) -> impl Future<Output = Result<bool, DataplaneError>> + Send {
+        let hangs = self.state.lock().expect("poisoned").l3_row_lookup_hanging == Some(row);
+        let result = if hangs {
+            Err(DataplaneError::Other(
+                "injected late L3 row lookup".to_owned(),
+            ))
+        } else {
+            self.lookup_l3_row_inner(vrf_id, row, live)
+        };
+        async move {
+            if hangs {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             result
         }
@@ -1580,6 +1634,51 @@ impl InMemoryDataplane {
     /// census uses. Only a pair whose device names the inventory does
     /// not know at all falls back to a `Ready` verdict; a partial or
     /// wrong-kind staging is never completed from the verdict.
+    fn lookup_l3_row_inner(
+        &self,
+        vrf_id: IpVrfId,
+        row: L3RowKey,
+        live: &mut L3AdoptionDump,
+    ) -> Result<bool, DataplaneError> {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_row_lookups.push(row);
+        if let Some(answer) = state.l3_row_lookup_answer {
+            return answer
+                .map_err(|errno| DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
+        }
+        match row {
+            L3RowKey::Route(_) if state.l3_route_cover == Some(L3RouteCover::Foreign) => {
+                live.foreign_in_lookup.insert(row);
+                return Ok(false);
+            }
+            L3RowKey::Route((table_id, prefix)) => {
+                if let Some(found) = state.l3_routes.get(&(table_id, prefix)) {
+                    if found.marked {
+                        live.routes
+                            .insert((vrf_id, prefix), adopted_route(table_id, found));
+                    } else {
+                        // It can hide one of ours with a worse metric.
+                        live.foreign_in_lookup.insert(row);
+                        return Ok(false);
+                    }
+                } else if state.l3_route_cover.is_some() {
+                    return Ok(false);
+                }
+            }
+            L3RowKey::Neighbor(key) => {
+                if let Some(&found) = state.l3_neighbors.get(&key) {
+                    collect_l3_neighbor(key, found, vrf_id, live);
+                }
+            }
+            L3RowKey::Fdb(key) => {
+                if let Some(found) = state.l3_vxlan_fdb.get(&key) {
+                    collect_l3_vxlan_fdb(key, found, vrf_id, live);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn dump_l3_adoption_candidates_inner(
         &self,
         ip_vrfs: &IpVrfTable,
@@ -1646,17 +1745,7 @@ impl InMemoryDataplane {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
                 continue;
             };
-            if !row.marked {
-                out.foreign_neighbors.insert((ifindex, next_hop));
-                continue;
-            }
-            out.neighbors.insert(
-                (ifindex, next_hop),
-                AdoptedL3Neighbor {
-                    vrf_id,
-                    router_mac: Some(row.router_mac),
-                },
-            );
+            collect_l3_neighbor((ifindex, next_hop), *row, vrf_id, &mut out);
         }
         let omitted = std::mem::take(&mut state.omit_l3_fdb_in_next_dump);
         for (&(ifindex, router_mac), row) in &state.l3_vxlan_fdb {
@@ -1666,26 +1755,10 @@ impl InMemoryDataplane {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
                 continue;
             };
-            if !row.marked {
-                out.foreign_fdb.insert((ifindex, router_mac));
-                continue;
-            }
-            let target = match row.target {
-                InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
-                    AdoptedL3VxlanFdbTarget::SingleDst {
-                        dst: Some(next_hop),
-                    }
-                }
-                InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
-                    if !crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(nh_id) {
-                        out.foreign_fdb.insert((ifindex, router_mac));
-                        continue;
-                    }
-                    AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
-                }
-            };
-            out.l3vxlan_fdb
-                .insert((ifindex, router_mac), AdoptedL3VxlanFdb { vrf_id, target });
+            collect_l3_vxlan_fdb((ifindex, router_mac), row, vrf_id, &mut out);
+        }
+        if let Some(edit) = state.next_l3_dump_edits.0.pop_front() {
+            edit(&mut out);
         }
         Some(out)
     }
@@ -1810,17 +1883,62 @@ fn destroy_netdev(state: &mut State, ifindex: u32) {
     state.l3_vxlan_fdb.retain(|&(dev, _), _| dev != ifindex);
 }
 
+fn adopted_route(table_id: u32, row: &InMemoryL3Route) -> AdoptedL3Route {
+    AdoptedL3Route {
+        table_id,
+        l3vxlan_ifindex: row.l3vxlan_ifindex,
+        next_hop: row.next_hop,
+        next_hops: match &row.targets {
+            InMemoryL3RouteTargets::Single { next_hop } => vec![*next_hop],
+            InMemoryL3RouteTargets::Ecmp { next_hops } => next_hops.clone(),
+        },
+    }
+}
+
+fn collect_l3_neighbor(
+    key: (u32, IpAddr),
+    row: InMemoryL3Neighbor,
+    vrf_id: IpVrfId,
+    out: &mut L3AdoptionDump,
+) {
+    if !row.marked {
+        out.foreign_neighbors.insert(key);
+        return;
+    }
+    out.neighbors.insert(
+        key,
+        AdoptedL3Neighbor {
+            vrf_id,
+            router_mac: Some(row.router_mac),
+        },
+    );
+}
+
+fn collect_l3_vxlan_fdb(
+    key: (u32, MacAddress),
+    row: &InMemoryL3VxlanFdb,
+    vrf_id: IpVrfId,
+    out: &mut L3AdoptionDump,
+) {
+    let target = match row.target {
+        InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => AdoptedL3VxlanFdbTarget::SingleDst {
+            dst: Some(next_hop),
+        },
+        InMemoryL3VxlanFdbTarget::Nhg { nh_id } => AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id },
+    };
+    let foreign_group = matches!(target, AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
+        if !crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(nh_id));
+    if !row.marked || foreign_group {
+        out.foreign_fdb.insert(key);
+        return;
+    }
+    out.l3vxlan_fdb
+        .insert(key, AdoptedL3VxlanFdb { vrf_id, target });
+}
+
 fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDump) {
     for (&(table_id, prefix), row) in &state.l3_routes {
-        let observed = || AdoptedL3Route {
-            table_id,
-            l3vxlan_ifindex: row.l3vxlan_ifindex,
-            next_hop: row.next_hop,
-            next_hops: match &row.targets {
-                InMemoryL3RouteTargets::Single { next_hop } => vec![*next_hop],
-                InMemoryL3RouteTargets::Ecmp { next_hops } => next_hops.clone(),
-            },
-        };
+        let observed = || adopted_route(table_id, row);
         if let Some(vrf) = ip_vrfs.get_by_table_id(table_id) {
             if row.marked {
                 out.routes.insert((vrf.id, prefix), observed());
@@ -3031,6 +3149,55 @@ impl InMemoryHandle {
             .expect("poisoned")
             .omit_l3_fdb_in_next_dump
             .insert((l3vxlan_ifindex, router_mac));
+    }
+
+    /// Change what the next `dump_l3_adoption_candidates` reports, not the
+    /// simulated kernel. A Linux dump can skip live rows without an error.
+    /// Further calls queue edits for the dumps after it.
+    pub fn edit_next_l3_dump(&self, edit: impl FnOnce(&mut L3AdoptionDump) + Send + 'static) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .next_l3_dump_edits
+            .0
+            .push_back(Box::new(edit));
+    }
+
+    /// Give every `lookup_l3_row` this answer, or an errno, until cleared.
+    pub fn set_l3_row_lookup_answer(&self, answer: Option<Result<bool, i32>>) {
+        self.state.lock().expect("poisoned").l3_row_lookup_answer = answer;
+    }
+
+    /// Drop every L3 route and neighbor, as the kernel does when the L3VXLAN
+    /// device goes down.
+    pub fn flush_l3_routes_and_neighbors(&self) {
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_routes.clear();
+        state.l3_neighbors.clear();
+    }
+
+    /// Give the VRF an `unreachable default` route: no lookup proves that
+    /// another route is gone.
+    pub fn set_l3_unreachable_default(&self) {
+        self.state.lock().expect("poisoned").l3_route_cover =
+            Some(L3RouteCover::UnreachableDefault);
+    }
+
+    /// Put another program's route with a better metric in front of each VRF
+    /// route: lookups show only that one.
+    pub fn set_l3_hidden_by_foreign(&self) {
+        self.state.lock().expect("poisoned").l3_route_cover = Some(L3RouteCover::Foreign);
+    }
+
+    /// Let every `lookup_l3_row` for `row` fail after one second.
+    pub fn set_l3_row_lookup_hanging(&self, row: Option<L3RowKey>) {
+        self.state.lock().expect("poisoned").l3_row_lookup_hanging = row;
+    }
+
+    /// Every `lookup_l3_row` so far.
+    #[must_use]
+    pub fn l3_row_lookups(&self) -> Vec<L3RowKey> {
+        self.state.lock().expect("poisoned").l3_row_lookups.clone()
     }
 
     /// Queue one keyed `lookup_l3_vxlan_fdb` failure.
