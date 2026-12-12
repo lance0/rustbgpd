@@ -28,7 +28,7 @@ def transport(peers, rows):
             {"peer": str(IPv4Address("127.32.0.1") + i), "session_id": i + 1, "wire": {
                 "present": rows + 2, "withdrawals": 1, "announcements": 2 * rows + 4, "empty_initial_eors": 1,
                 "replacement_version": 3, "intermediate_fill_seen": True, "trigger_present": True,
-                "probe_present": True, "recovery_probe_present": True,
+                "probe_present": True, "recovery_probe_present": True, "recovery_probe_announcements": 1,
             }} for i in range(peers)
         ],
     }
@@ -241,7 +241,28 @@ class GroupedOldReceipt(unittest.TestCase):
             with self.subTest(announcements=sent):
                 verdict, detail = self.seeded("raw/transport/receivers/3/wire/announcements", sent)
                 self.assertEqual(verdict, "INVALID", detail)
-                self.assertIn(f"{sent} announcements, expected exactly {2 * rows + 4}", detail)
+                self.assertIn(f"{sent - 1} announcements besides the recovery probe, expected exactly {2 * rows + 3}", detail)
+
+    def test_only_the_recovery_probe_may_repeat_and_only_once(self):
+        rows = 64
+        for probes, total, verdict, why in (
+            (2, 2 * rows + 5, "PASS", "which 1 got twice"),  # A repair, then the scan.
+            (3, 2 * rows + 6, "INVALID", "3 recovery probe announcements"),
+            (0, 2 * rows + 3, "INVALID", "0 recovery probe announcements"),
+            (1, 2 * rows + 5, "INVALID", "besides the recovery probe"),  # Another key repeated.
+            (2, 3 * rows + 5, "INVALID", "besides the recovery probe"),  # The table replayed twice.
+        ):
+            with self.subTest(probes=probes, total=total):
+                raw = copy.deepcopy(self.raw)
+                raw["transport"]["receivers"][3]["wire"].update(recovery_probe_announcements=probes, announcements=total)
+                got, detail = self.check(raw)
+                self.assertEqual(got, verdict, detail)
+                self.assertIn(why, detail)
+        raw = {"transport": transport(65, rows)}
+        for member in raw["transport"]["receivers"]:
+            member["wire"].update(recovery_probe_announcements=2, announcements=2 * rows + 5)
+        with self.assertRaisesRegex(ValueError, "65 receivers got the recovery probe twice"):
+            cell.announcements(raw, rows)
 
     def test_harness_starvation_is_not_a_daemon_reset(self):
         # A reset with a serviced session runtime is the daemon's.
