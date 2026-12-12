@@ -2659,7 +2659,6 @@ async fn ipv6_unlock_answers_at_once_and_holds_family_sendable_until_room() {
         !session.holds_for_rib(),
         "a held unlock does not make the session look backed up"
     );
-    assert!(session.has_pending_family_unlock());
 
     // ReplayOutbound still refuses until the held unlock enters the RIB.
     let (replay_tx, mut replay_rx) = oneshot::channel();

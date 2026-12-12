@@ -209,7 +209,7 @@ servicing above; the whole session waits on channel admission:
 - an export-policy update, which reserves a slot before acknowledging the
   peer manager (superseded by the 2026-12-12 amendment);
 - the runtime-config IPv6 unicast unlock, which reserves a slot before its
-  acknowledgement;
+  acknowledgement (superseded by the 2026-12-12 amendment);
 - an operator replay's `ReplayPeerOutbound`, which runs only with nothing
   held, waits under the replay deadline and answers state snapshots
   meanwhile.
@@ -500,10 +500,15 @@ replace them.
   yet to register, so the report's position no longer matters. If the RIB has
   exited, the session restores its previous policy and the update fails.
 
-A session that holds only its own export-policy report holds no peer input, so
-it refuses no change. New peer input stays unread meanwhile, as with anything
-held. An operator replay is still refused until the report is in: it restarts
-the collector's view of the neighbor before it waits for a slot of its own.
+The IPv6 unicast unlock follows the same rule: the session answers at once,
+the unlock waits for room in order, and the peer manager no longer asks the RIB
+to confirm it. The family's table follows when the RIB takes the unlock.
+
+A session that holds only its own export-policy report or IPv6 unlock holds no
+peer input, so it refuses no change. New peer input stays unread meanwhile, as
+with anything held. An operator replay is still refused until both are in: it
+restarts the collector's view of the neighbor before it waits for a slot of its
+own.
 
 A session held only for the fleet-wide bound applies every change, as the
 2026-11-28 amendment says; its export-policy update is now acknowledged at

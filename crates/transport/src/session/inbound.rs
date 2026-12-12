@@ -1501,11 +1501,7 @@ impl PeerSession {
     /// its End-of-RIB, and withdrawn once the held route is applied. The
     /// peer's final Adj-RIB-Out is the same as in strict order.
     /// `tests/held_route_overtake.rs` compares all three orders.
-    pub(super) fn send_to_rib_ahead_of_held_routes(
-        &mut self,
-        update: RibUpdate,
-        then: OnRibAdmission,
-    ) -> Result<(), ()> {
+    pub(super) fn send_to_rib_ahead_of_held_routes(&mut self, update: RibUpdate) -> Result<(), ()> {
         let only_routes = !self.rib_backlog.is_empty()
             && self.rib_backlog.iter().all(|(held, _)| {
                 matches!(
@@ -1514,15 +1510,12 @@ impl PeerSession {
                 )
             });
         if !only_routes {
-            return self.send_to_rib_then(update, then);
+            return self.send_to_rib_then(update, OnRibAdmission::Nothing);
         }
         match self.rib_tx.try_send(update) {
-            Ok(()) => {
-                self.on_rib_admission(then);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(tokio::sync::mpsc::error::TrySendError::Full(update)) => {
-                self.send_to_rib_then(update, then)
+                self.send_to_rib_then(update, OnRibAdmission::Nothing)
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(()),
         }
@@ -1540,14 +1533,6 @@ impl PeerSession {
                 RibUpdate::SetPeerSessionExportPolicy { .. } | RibUpdate::PeerFamilySendable { .. }
             )
         })
-    }
-
-    /// Whether a `PeerFamilySendable` unlock is still waiting in `rib_backlog`
-    /// for RIB admission.
-    pub(super) fn has_pending_family_unlock(&self) -> bool {
-        self.rib_backlog
-            .iter()
-            .any(|(held, _)| matches!(held, RibUpdate::PeerFamilySendable { .. }))
     }
 
     /// Tell the RIB which export policy this session now holds. A message
@@ -1571,14 +1556,11 @@ impl PeerSession {
         if reported {
             return Ok(());
         }
-        self.send_to_rib_ahead_of_held_routes(
-            RibUpdate::SetPeerSessionExportPolicy {
-                peer: self.rib_peer(),
-                session_id: self.session_identity.id,
-                export_policy: self.export_policy.clone(),
-            },
-            OnRibAdmission::Nothing,
-        )
+        self.send_to_rib_ahead_of_held_routes(RibUpdate::SetPeerSessionExportPolicy {
+            peer: self.rib_peer(),
+            session_id: self.session_identity.id,
+            export_policy: self.export_policy.clone(),
+        })
     }
 
     /// Give `update` the fleet rows it needs before it may be sent, without
@@ -1691,8 +1673,6 @@ impl PeerSession {
     fn on_rib_admission(&mut self, then: OnRibAdmission) {
         match then {
             OnRibAdmission::Nothing => {}
-            #[cfg(test)]
-            OnRibAdmission::Acknowledge(reply) => reply(),
             OnRibAdmission::Registered(registration) => {
                 self.established.publish_registered();
                 if self.rib_epoch == Some(registration.peer)
@@ -4955,10 +4935,6 @@ impl PeerSession {
 /// admitted it, as it did right after the blocking send it replaces.
 pub(super) enum OnRibAdmission {
     Nothing,
-    /// A command whose caller acts on the RIB next: reply once the RIB has
-    /// admitted its message. Dropped unsent when the message is.
-    #[cfg(test)]
-    Acknowledge(Box<dyn FnOnce() + Send>),
     /// The session's `PeerUp`: the RIB now knows this session.
     Registered(rustbgpd_rib::update::ExportRegistration),
     /// A peer `BoRR`: open the local refresh window when the RIB opens its own.

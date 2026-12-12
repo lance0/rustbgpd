@@ -3911,30 +3911,21 @@ impl PeerManager {
             .map_err(|failure| failure.error)
     }
 
-    /// With `bound`, refresh admission and acknowledgement share one absolute
+    /// Refresh admission and acknowledgement share one `RIB_REPLY_TIMEOUT`
     /// deadline. Finish an already-admitted read before returning, even if
-    /// that deadline expires meanwhile. Without it, both halves wait for the
-    /// RIB: the caller's settlement owner bounds the operation, and a timer
-    /// here could only turn a slow but live RIB into a fence. Either way both
-    /// halves run under `await_with_readiness`, so readiness is served while
-    /// the mailbox is full or the reply is pending. Keep transport failures
-    /// separate from the RIB's result: callers retain their existing
-    /// partial-effect semantics.
+    /// that deadline expires meanwhile. Both halves run under
+    /// `await_with_readiness`, so readiness is served while the mailbox is
+    /// full or the reply is pending. Keep transport failures separate from
+    /// the RIB's result: callers retain their existing partial-effect
+    /// semantics.
     async fn refresh_peer_outbound_in_rib(
         &mut self,
         peer: &PeerKey,
-        admission: OperatorReadAdmission,
-        bound: Option<std::time::Duration>,
     ) -> Result<Result<(), RibCommandError>, String> {
-        let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
+        let bound = super::RIB_REPLY_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + bound;
         let rib_peer = self.rib_peer_of(peer);
-        // Only reachable with a bound.
-        let timed_out = || {
-            format!(
-                "outbound refresh for peer {peer} timed out after {:?}",
-                bound.unwrap_or_default()
-            )
-        };
+        let timed_out = || format!("outbound refresh for peer {peer} timed out after {bound:?}");
         let rib_tx = self.rib_tx.clone();
         let round_trip = async {
             let permit = rib_tx.reserve().await.map_err(|_| {
@@ -3942,7 +3933,7 @@ impl PeerManager {
             })?;
             // Never admit after the absolute deadline when capacity returns
             // during read servicing.
-            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(timed_out());
             }
             let (reply, response) = oneshot::channel();
@@ -3955,16 +3946,14 @@ impl PeerManager {
                 .map_err(|_| format!("RIB dropped reply for outbound refresh of peer {peer}"))
         };
         let bounded = async {
-            let Some(deadline) = deadline else {
-                return round_trip.await;
-            };
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => Err(timed_out()),
                 result = round_trip => result,
             }
         };
-        self.await_with_readiness(bounded, admission).await
+        self.await_with_readiness(bounded, OperatorReadAdmission::Served)
+            .await
     }
 
     /// Queue a forced outbound refresh for `peers` on the outbound refresher,
@@ -3990,11 +3979,7 @@ impl PeerManager {
         }
 
         match self
-            .refresh_peer_outbound_in_rib(
-                &peer,
-                OperatorReadAdmission::Served,
-                Some(super::RIB_REPLY_TIMEOUT),
-            )
+            .refresh_peer_outbound_in_rib(&peer)
             .await
             .map_err(OutboundRefreshError::Internal)?
         {

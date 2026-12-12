@@ -1841,13 +1841,6 @@ impl PeerSession {
                 // and terminal commands retain their actual acknowledgements.
                 _ => {}
             }
-        } else if self.has_pending_family_unlock()
-            && let PeerCommand::ReplayOutbound { reply } = cmd
-        {
-            let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
-                "outbound replay requires pending RIB admission to finish".into(),
-            )));
-            return ControlFlow::Continue(());
         }
         match cmd {
             PeerCommand::Start => {
@@ -2307,8 +2300,8 @@ impl PeerSession {
                                 .get(&(Afi::Ipv4, Safi::Unicast))
                                 == Some(&Afi::Ipv6);
                         let family = (Afi::Ipv6, Safi::Unicast);
-                        let queued = self.send_to_rib_ahead_of_held_routes(
-                            RibUpdate::PeerFamilySendable {
+                        let queued =
+                            self.send_to_rib_ahead_of_held_routes(RibUpdate::PeerFamilySendable {
                                 peer: self.rib_peer(),
                                 session_id: self.session_identity.id,
                                 family,
@@ -2317,9 +2310,7 @@ impl PeerSession {
                                     .get(&family)
                                     .copied()
                                     .filter(|_| self.config.peer.add_path_send),
-                            },
-                            super::inbound::OnRibAdmission::Nothing,
-                        );
+                            });
                         if queued.is_ok() {
                             self.ipv6_unicast_withheld = false;
                             info!(
