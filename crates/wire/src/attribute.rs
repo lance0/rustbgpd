@@ -962,15 +962,11 @@ pub struct RawAttribute {
     /// Raw attribute value bytes.
     pub data: Bytes,
 }
-/// Decode path attributes from wire bytes (RFC 4271 §4.3).
-///
-/// Each attribute is: flags(1) + type(1) + length(1 or 2) + value.
-/// The Extended Length flag determines 1-byte vs 2-byte length.
-///
-/// Most UPDATEs carry four path attributes and 98% carry six or fewer. The
-/// capacity is fixed, so a peer-chosen attribute section length cannot make
-/// this allocation large.
-const ATTRIBUTE_VEC_CAPACITY: usize = 6;
+/// Most UPDATEs carry four to six path attributes; eight also covers the
+/// seven-attribute tail seen on the RIS rrc03 replay. The capacity is fixed,
+/// so a peer-chosen attribute section length cannot make this allocation
+/// large.
+const ATTRIBUTE_VEC_CAPACITY: usize = 8;
 
 /// Largest large-community list deduplicated with a linear scan. Above it a
 /// set keeps the cost O(n); first-occurrence order is preserved either way
@@ -1006,6 +1002,11 @@ fn dedup_large_communities(communities: &mut Vec<LargeCommunity>) {
     }
 }
 
+/// Decode path attributes from wire bytes (RFC 4271 §4.3).
+///
+/// Each attribute is: flags(1) + type(1) + length(1 or 2) + value.
+/// The Extended Length flag determines 1-byte vs 2-byte length.
+///
 /// `four_octet_as` controls whether AS numbers in `AS_PATH` are 2 or 4 bytes.
 ///
 /// # Errors
@@ -1032,7 +1033,11 @@ pub fn decode_path_attributes_counted(
     four_octet_as: bool,
     add_path_families: &[(Afi, Safi)],
 ) -> Result<(Vec<PathAttribute>, u32), DecodeError> {
-    let mut attrs = Vec::with_capacity(ATTRIBUTE_VEC_CAPACITY);
+    let mut attrs = if buf.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(ATTRIBUTE_VEC_CAPACITY)
+    };
     let mut bgpls_discarded = 0_u32;
     let mut evpn_discarded = crate::evpn::EvpnNlriDiscardObservations::new();
     let mut seen_community_container = false;
@@ -1240,7 +1245,11 @@ pub(crate) fn decode_path_attributes_revised_observed(
     ),
     crate::UpdateDecodeError,
 > {
-    let mut attrs = Vec::with_capacity(ATTRIBUTE_VEC_CAPACITY);
+    let mut attrs = if buf.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(ATTRIBUTE_VEC_CAPACITY)
+    };
     let mut bgpls_discarded = 0_u32;
     let mut evpn_discarded = crate::evpn::EvpnNlriDiscardObservations::new();
     let mut malformed = Vec::new();
@@ -3529,25 +3538,14 @@ fn encode_path_attributes_with_scratch<'a>(
                         0
                     };
                 type_code = attr_type::LARGE_COMMUNITIES;
-                if communities.len() <= LARGE_COMMUNITY_LINEAR_MAX {
-                    for (index, &c) in communities.iter().enumerate() {
-                        if communities[..index].contains(&c) {
-                            continue;
-                        }
-                        value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
-                        value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
-                        value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
+                let mut seen = std::collections::HashSet::with_capacity(communities.len());
+                for &c in communities {
+                    if !seen.insert(c) {
+                        continue;
                     }
-                } else {
-                    let mut seen = std::collections::HashSet::with_capacity(communities.len());
-                    for &c in communities {
-                        if !seen.insert(c) {
-                            continue;
-                        }
-                        value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
-                        value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
-                        value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
-                    }
+                    value_scratch.extend_from_slice(&c.global_admin.to_be_bytes());
+                    value_scratch.extend_from_slice(&c.local_data1.to_be_bytes());
+                    value_scratch.extend_from_slice(&c.local_data2.to_be_bytes());
                 }
             }
             PathAttribute::OriginatorId(addr) => {

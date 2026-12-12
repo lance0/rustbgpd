@@ -76,53 +76,20 @@ impl fmt::Display for Ipv4Prefix {
 ///
 /// Returns `DecodeError` if a prefix length exceeds 32 or the buffer is
 /// truncated mid-prefix.
-pub fn decode_nlri(mut buf: &[u8]) -> Result<Vec<Ipv4Prefix>, DecodeError> {
-    let mut prefixes = Vec::new();
-
-    while !buf.is_empty() {
-        let field_start = buf;
-        let prefix_len = buf[0];
-        buf = &buf[1..];
-
-        if prefix_len > 32 {
-            // Include the length byte + available address bytes in error data
-            let addr_bytes = usize::from(prefix_len.div_ceil(8)).min(buf.len());
-            return Err(DecodeError::InvalidNetworkField {
-                detail: format!("NLRI prefix length {prefix_len} exceeds 32"),
-                data: field_start[..=addr_bytes].to_vec(),
-            });
-        }
-
-        let byte_count = usize::from(prefix_len.div_ceil(8));
-        if buf.len() < byte_count {
-            // Truncated NLRI is also an Invalid Network Field, not a header
-            // framing error. Include the length byte + available bytes.
-            return Err(DecodeError::InvalidNetworkField {
-                detail: format!(
-                    "NLRI truncated: prefix length {prefix_len} requires \
-                     {byte_count} bytes, have {}",
-                    buf.len()
-                ),
-                data: field_start[..=buf.len()].to_vec(),
-            });
-        }
-
-        let mut octets = [0u8; 4];
-        octets[..byte_count].copy_from_slice(&buf[..byte_count]);
-        buf = &buf[byte_count..];
-
-        prefixes.push(Ipv4Prefix::new(Ipv4Addr::from(octets), prefix_len));
-    }
-
-    Ok(prefixes)
+pub fn decode_nlri(buf: &[u8]) -> Result<Vec<Ipv4Prefix>, DecodeError> {
+    decode_nlri_mapped(buf, |prefix| prefix)
 }
 
 /// Decode non-Add-Path IPv4 NLRI directly into entries with `path_id` 0.
-///
-/// Same bytes, same errors, and the same prefix value as [`decode_nlri`];
-/// this shape avoids the intermediate `Vec<Ipv4Prefix>` on the hot UPDATE
-/// path.
-pub(crate) fn decode_nlri_entries(mut buf: &[u8]) -> Result<Vec<Ipv4NlriEntry>, DecodeError> {
+pub(crate) fn decode_nlri_entries(buf: &[u8]) -> Result<Vec<Ipv4NlriEntry>, DecodeError> {
+    decode_nlri_mapped(buf, |prefix| Ipv4NlriEntry { path_id: 0, prefix })
+}
+
+/// Shared non-Add-Path IPv4 NLRI loop; `map` picks the output element.
+fn decode_nlri_mapped<T>(
+    mut buf: &[u8],
+    mut map: impl FnMut(Ipv4Prefix) -> T,
+) -> Result<Vec<T>, DecodeError> {
     let mut entries = Vec::new();
     while !buf.is_empty() {
         let field_start = buf;
@@ -149,10 +116,7 @@ pub(crate) fn decode_nlri_entries(mut buf: &[u8]) -> Result<Vec<Ipv4NlriEntry>, 
         let mut octets = [0u8; 4];
         octets[..byte_count].copy_from_slice(&buf[..byte_count]);
         buf = &buf[byte_count..];
-        entries.push(Ipv4NlriEntry {
-            path_id: 0,
-            prefix: Ipv4Prefix::new(Ipv4Addr::from(octets), prefix_len),
-        });
+        entries.push(map(Ipv4Prefix::new(Ipv4Addr::from(octets), prefix_len)));
     }
     Ok(entries)
 }
@@ -497,46 +461,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_nlri_entries_matches_prefix_decoding_and_errors() {
-        let mut cases: Vec<Vec<u8>> = vec![
-            vec![],
-            vec![0],
-            vec![0, 24, 203, 0, 113],
-            vec![24, 203, 0, 113, 32, 198, 51, 100, 0],
-            vec![33, 0, 0, 0, 0],
-            vec![24, 203, 0],
-            (0_u16..256)
-                .map(|i| u8::try_from(i % 256).unwrap())
-                .collect(),
-        ];
-        let mut state = 0x1234_5678_u32;
-        for _ in 0..256 {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let len = usize::try_from(state % 48).unwrap();
-            let mut bytes = Vec::with_capacity(len);
-            let mut value = state;
-            for _ in 0..len {
-                value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                bytes.push((value >> 24) as u8);
-            }
-            cases.push(bytes);
-        }
-        for bytes in cases {
-            match (decode_nlri(&bytes), decode_nlri_entries(&bytes)) {
-                (Ok(prefixes), Ok(entries)) => assert_eq!(
-                    entries,
-                    prefixes
-                        .into_iter()
-                        .map(|prefix| Ipv4NlriEntry { path_id: 0, prefix })
-                        .collect::<Vec<_>>(),
-                    "{bytes:?}"
-                ),
-                (Err(prefix_error), Err(entry_error)) => {
-                    assert_eq!(format!("{prefix_error:?}"), format!("{entry_error:?}"));
-                }
-                (prefixes, entries) => panic!("{bytes:?}: {prefixes:?} vs {entries:?}"),
-            }
-        }
+    fn decode_nlri_entries_has_the_expected_values_and_errors() {
+        let entry = |prefix: Ipv4Prefix| Ipv4NlriEntry { path_id: 0, prefix };
+        assert_eq!(decode_nlri_entries(&[]).unwrap(), vec![]);
+        assert_eq!(
+            decode_nlri_entries(&[0]).unwrap(),
+            vec![entry(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]
+        );
+        assert_eq!(
+            decode_nlri_entries(&[24, 203, 0, 113]).unwrap(),
+            vec![entry(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24))]
+        );
+        assert_eq!(
+            decode_nlri_entries(&[24, 203, 0, 113, 32, 198, 51, 100, 0]).unwrap(),
+            vec![
+                entry(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+                entry(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 32)),
+            ]
+        );
+        assert_eq!(
+            decode_nlri_entries(&[24, 203, 0, 113, 0]).unwrap(),
+            vec![
+                entry(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+                entry(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
+            ]
+        );
+        assert_eq!(
+            decode_nlri_entries(&[22, 10, 0, 0]).unwrap(),
+            vec![entry(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 22))]
+        );
+        let over_long = decode_nlri_entries(&[33, 0, 0, 0, 0]).unwrap_err();
+        assert!(
+            format!("{over_long:?}").contains("exceeds 32"),
+            "{over_long:?}"
+        );
+        let truncated = decode_nlri_entries(&[24, 203, 0]).unwrap_err();
+        assert!(
+            format!("{truncated:?}").contains("NLRI truncated"),
+            "{truncated:?}"
+        );
     }
 
     #[test]
