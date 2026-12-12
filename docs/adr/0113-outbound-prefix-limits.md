@@ -216,6 +216,21 @@ preflight/apply transaction; an unavailable member rejects it instead of
 creating mixed effective limits. Down children inherit the committed value on
 reconnect, and the receipt names every affected live peer.
 
+#### 2026-12-12 amendment: skip recovery for an up-to-date family
+
+A raise or removal needs no new replay if the peer has the complete table,
+the old limit withheld nothing and the family owes no recovery. Decide before
+changing the old limit. In particular, removing a blocking maximum and
+reinstalling it before recovery can leave a clear blocking flag while the
+peer still lacks routes. Keep that queued recovery. The recovery line is
+still logged for such a peer, at the time of the edit, including when no
+episode was open.
+
+If delivery is incomplete or uncertain, retain the coalesced peer/family
+resync. It can repeat advertisements because we do not store a list of
+withheld prefixes. A skipped replay preserves the recovery notice and
+capacity gauges but records no recovery batch.
+
 ### Blocking episodes, lifecycle, and observability
 
 The first blocked net-new prefix starts a family-specific blocking episode and
@@ -480,4 +495,7 @@ The peer manager's reply settles the same transaction. Acceptance releases
 the candidate's raises and removals. A confirmed rejection releases any
 temporary tightening. Neither outcome requires a lowering, and both use the
 normal recovery replay when capacity opens. An unconfirmed outcome still
-fences. Sequential reloads and persisted transactions keep their own ordering.
+fences. Sequential reloads and persisted transactions keep their own
+ordering. An up-to-date peer with nothing withheld skips that replay, as
+described in the "2026-12-12 amendment: skip recovery for an up-to-date
+family" section.

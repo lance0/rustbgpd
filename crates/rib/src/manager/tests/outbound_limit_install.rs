@@ -418,24 +418,15 @@ fn outbound_limit_install_retires_only_removed_family_and_keeps_recovery_idempot
             .limit,
         NonZeroU32::new(64)
     );
-    assert_eq!(manager.outbound_limit_recovery_for(peer), [Afi::Ipv4]);
+    assert!(!manager.outbound_limit_recovery_pending());
     prepare(&mut manager, 4, limit_config(&[], &[])).unwrap();
     let removed_v6 = observe_apply(&mut manager, 4);
     assert_eq!(removed_v6["outbound_limit_inventory_retirement"], 6);
     assert!(!manager.outbound_prefix_limits.contains_key(&peer));
-    assert_eq!(
-        manager.outbound_limit_recovery_for(peer),
-        [Afi::Ipv4, Afi::Ipv6]
-    );
+    assert!(!manager.outbound_limit_recovery_pending());
     observe_apply(&mut manager, 4);
-    assert_eq!(
-        manager.outbound_limit_recovery_for(peer),
-        [Afi::Ipv4, Afi::Ipv6]
-    );
-    assert!(
-        output.try_recv().is_err(),
-        "install/removal schedules recovery without rewriting wire state inline"
-    );
+    assert!(!manager.outbound_limit_recovery_pending());
+    assert!(output.try_recv().is_err(), "no change to advertised routes");
 }
 
 #[test]
@@ -455,7 +446,7 @@ fn outbound_limit_install_empty_inventory_still_services_allocation_and_retireme
     let removed = observe_apply(&mut manager, 2);
     assert_eq!(removed["outbound_limit_inventory_retirement"], 2);
     assert!(!manager.outbound_prefix_limits.contains_key(&peer));
-    assert_eq!(manager.outbound_limit_recovery_for(peer), [Afi::Ipv4]);
+    assert!(!manager.outbound_limit_recovery_pending());
 }
 
 /// Bring `peer` up on the RIB's real registration path as `session_id`,
