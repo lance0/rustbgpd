@@ -607,6 +607,12 @@ pub(super) fn spawn_stalled(
 /// exercise saturation paths quickly. `send_hold_time` is the RFC 9687
 /// `SendHoldTime` (`None` = disabled): a single write/flush that cannot
 /// complete within it ends the task with [`WriterExit::SendHoldExpired`].
+///
+/// Enables `TCP_NODELAY` on the shared session socket so small UPDATE and
+/// End-of-RIB frames are not held behind Nagle's algorithm waiting for a
+/// peer's delayed ACK while bulk writes still coalesce in [`coalesce_bulk`].
+/// Setting `TCP_NODELAY` is best-effort: a kernel error is logged at `warn`
+/// and does not tear down the session.
 pub(super) fn spawn(
     write_half: OwnedWriteHalf,
     bulk_buffer: usize,
@@ -614,6 +620,13 @@ pub(super) fn spawn(
     peer_label: String,
     send_hold_time: Option<Duration>,
 ) -> WriterHandle {
+    if let Err(error) = write_half.as_ref().set_nodelay(true) {
+        warn!(
+            peer = %peer_label,
+            error = %error,
+            "failed to enable TCP_NODELAY on BGP session; continuing with kernel default"
+        );
+    }
     #[cfg(test)]
     let write_half: WriterSink = Box::new(write_half);
     spawn_with(write_half, bulk_buffer, metrics, peer_label, send_hold_time)
