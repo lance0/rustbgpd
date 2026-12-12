@@ -4668,9 +4668,10 @@ policy counter. The cache is **diagnostic session state**, not durable
 history — it resets on peer flap and daemon restart.
 
 Text output ends with the session's eviction count and `cache_size`
-(`cache: N decision(s) evicted since session reset (cache_size C)`); JSON and
-gRPC carry `cache_size` and `evictions_since_reset`, absent when the daemon
-predates them. `bgp_import_explain_cache_evictions_total{peer}` counts the same
+(`cache: N decision(s) evicted since session reset (cache_size C)`). JSON
+shows `cache_size` and `evictions_since_reset` as `null`, and gRPC leaves
+them unset, when the daemon predates those fields or no enabled cache
+answered the request. `bgp_import_explain_cache_evictions_total{peer}` counts the same
 evictions: a steadily rising value means that peer announces more distinct
 prefixes than `cache_size` holds, so most of its prefixes answer `evicted`.
 

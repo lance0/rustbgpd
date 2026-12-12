@@ -152,12 +152,12 @@ pub fn from_bmp_to(opts: &FromBmpOpts<'_>, writer: &mut dyn std::io::Write) -> i
     match prepare(opts, Limits::default()) {
         Ok(snapshot) => {
             for note in &snapshot.notes {
-                eprintln!("note: {note}");
+                crate::report_err!("note: {note}");
             }
             write_streamed(writer, "BMP snapshot output", |w| snapshot.write_to(w))
         }
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             EXIT_REFUSED
         }
     }
@@ -171,12 +171,12 @@ fn emit_bmp_snapshot(
     match result {
         Ok((snapshot, notes)) => {
             for note in notes {
-                eprintln!("note: {note}");
+                crate::report_err!("note: {note}");
             }
             crate::ribsnap::write_snapshot(writer, snapshot.as_bytes(), "BMP snapshot output")
         }
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             EXIT_REFUSED
         }
     }
