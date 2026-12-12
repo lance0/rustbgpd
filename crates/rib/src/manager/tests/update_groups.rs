@@ -16622,6 +16622,46 @@ fn route_refreshed_member_keeps_cohort_on_clean_policy_transition() {
     assert_eq!(outcome.1, "committed", "terminal poll was {outcome:?}");
 }
 
+/// A session displaced by a collision registers again from its recorded
+/// policy, so a commit records the policy for it as well as for the registered
+/// session. A transition handed off before its commit records nothing.
+#[test]
+fn clean_transition_records_the_policy_it_commits() {
+    let old = community_chain(0xFDE8_2101);
+    let next = community_chain(0xFDE8_2102);
+    for commits in [true, false] {
+        let (mut manager, peers, _receivers) = direct_clean_transition_manager(2, 2, None);
+        let mut displaced =
+            crate::manager::LiveSessionRecord::test_record(65_000, mpsc::channel(1).0);
+        displaced.export_policy = Some(old.clone());
+        manager
+            .live_sessions
+            .get_mut(&peers[0])
+            .unwrap()
+            .insert(0, displaced);
+        let _response = start_clean_transition(&mut manager, &peers, &next);
+        let outcome = loop {
+            if !commits {
+                manager.outbound_peers.remove(&peers[1]);
+            }
+            let (_, outcome) = step_parked_transition(&mut manager);
+            if outcome != "continue" {
+                break outcome;
+            }
+        };
+        assert_eq!(outcome, if commits { "committed" } else { "fallback" });
+        let recorded: Vec<_> = peers
+            .iter()
+            .flat_map(|peer| &manager.live_sessions[peer])
+            .map(|record| record.export_policy.clone())
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![Some(if commits { &next } else { &old }.clone()); 3]
+        );
+    }
+}
+
 #[test]
 fn parked_classification_preserves_policy_id_until_terminal_discard() {
     let (mut manager, peers, _receivers) = direct_clean_transition_manager(2, 2, None);

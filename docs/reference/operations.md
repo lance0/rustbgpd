@@ -4016,7 +4016,8 @@ records for a later outage.
    daemon is waiting out the deferred reconnect that follows an unplanned
    teardown. Each consecutive NOTIFICATION teardown (sent or received,
    including an OPEN exchange that ends in one, such as an ASN mismatch or
-   a repeated hold-timer expiry), and each time the peer drops TCP without a
+   a repeated hold-timer expiry, as well as automated EVPN recovery resets
+   on provenance exhaustion), and each time the peer drops TCP without a
    NOTIFICATION in `OpenConfirm` or `Established`, doubles that wait, starting from
    `connect_retry_secs` (default 5 s) and capped at 300 s. The wait is also
    `reconnect_in_seconds` in the JSON output and in `NeighborState`. The API
@@ -4034,7 +4035,7 @@ records for a later outage.
    one restarting with graceful restart, is not refused.
    The streak clears after the session stays Established for five minutes, on
    `rbgp neighbor <addr> enable` while the session is in Idle, or on an
-   administrative reset. In `Connect` or `Active`, a refused dial gets two
+   operator administrative reset (`rbgp neighbor <addr> reset`). In `Connect` or `Active`, a refused dial gets two
    1 s retries and then the same doubling curve; a dial that gets no answer
    doubles the interval from `connect_retry_secs` on each miss, up to 300 s.
    A dial that times out first (the 30 s connect timeout or the kernel's SYN

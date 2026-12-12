@@ -1617,14 +1617,25 @@ pub enum InjectOutcome {
 }
 
 /// Who owns a locally-originated EVPN route in `LOCAL_PEER`'s Adj-RIB-In.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalEvpnOrigin {
     /// Injected through `InjectionService::AddEvpnRoute` / removed through
     /// `InjectionService::DeleteEvpnRoute`.
     Api,
     /// Originated and withdrawn by the daemon's own EVPN actors (IMET, local
-    /// Type 2, SVI gateway, Type 5 IP-VRF, Ethernet Segment Type 1/4).
+    /// Type 2, Type 5 IP-VRF, Ethernet Segment Type 1/4).
     Native,
+    /// Originated and withdrawn by the daemon's EVPN SVI gateway MAC actor
+    /// (`advertise_svi_mac`).
+    NativeSvi,
+}
+
+impl LocalEvpnOrigin {
+    /// True for any daemon-owned EVPN origin (as opposed to API injection).
+    #[must_use]
+    pub const fn is_native(self) -> bool {
+        matches!(self, Self::Native | Self::NativeSvi)
+    }
 }
 
 /// Typed error for API-visible RIB command replies.
@@ -4608,7 +4619,9 @@ pub enum RibUpdate {
         /// Whether the withdrawal comes from the injection API or a native
         /// daemon originator.
         origin: LocalEvpnOrigin,
-        /// Completion reply.
+        /// `Ok` once this origin no longer claims the key, even if the other
+        /// daemon role's route stays or takes its place. `NotFound` if this
+        /// origin had no claim.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
     },
     /// Query `FlowSpec` routes from the Loc-RIB.

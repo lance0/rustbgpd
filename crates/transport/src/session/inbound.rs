@@ -1732,27 +1732,59 @@ impl PeerSession {
     /// (see [`Self::predecessor_tail`]).
     ///
     /// A `PeerUp` still held was never admitted, so the RIB never saw that
-    /// epoch and has nothing of it to close. It is dropped with the
-    /// registration context staged ahead of it and everything behind it:
-    /// delivered late, it would replace a successor's registration and reset
-    /// the routes the successor installed.
+    /// epoch. The `PeerUp` is dropped with the registration context staged
+    /// ahead of it and everything behind it: delivered late, it would replace
+    /// a successor's registration and reset the routes the successor
+    /// installed. Every session end still queued for the session is kept in
+    /// order; if none carries this session's id, its own `PeerDown` is
+    /// appended. The RIB removes only that id's staged context, except that a
+    /// restart end for a session that still owns retained routes keeps them. A
+    /// newer session's settings stay as they are.
     pub(super) fn hand_off_rib_backlog(&mut self) {
-        if let Some(mut unseen) = self
-            .rib_backlog
-            .iter()
-            .position(|(update, _)| matches!(update, RibUpdate::PeerUp { .. }))
+        if let Some((peer_up, peer)) =
+            self.rib_backlog
+                .iter()
+                .enumerate()
+                .find_map(|(index, (update, _))| match update {
+                    RibUpdate::PeerUp { peer, .. } => Some((index, *peer)),
+                    _ => None,
+                })
         {
+            let mut unseen = peer_up;
             while unseen > 0 && is_registration_context(&self.rib_backlog[unseen - 1].0) {
                 unseen -= 1;
             }
-            self.rib_backlog.truncate(unseen);
+            // A session keeps its id across a reconnect, so every session end
+            // still queued behind the held `PeerUp` matters: a restart end
+            // keeps its retained routes, and an owner purge removes them.
+            // Keep each end in order; if this session's own id is absent, add
+            // its end so its staged context is cleared.
+            let mut kept_own_end = false;
+            let own_id = self.session_identity.id;
+            let drained: Vec<RibUpdate> = self
+                .rib_backlog
+                .drain(unseen..)
+                .map(|(update, _)| update)
+                .collect();
+            for update in drained {
+                let Some(id) = session_end_id(&update) else {
+                    continue;
+                };
+                kept_own_end |= id == own_id;
+                self.queue_session_end(peer, update, id, own_id);
+            }
+            if !kept_own_end {
+                self.rib_backlog.push_back((
+                    late_session_end(RibUpdate::PeerDown {
+                        peer,
+                        session_id: own_id,
+                    }),
+                    OnRibAdmission::Nothing,
+                ));
+            }
             self.established.rollback().replace(None);
             self.rollback_read = None;
             self.rib_epoch = None;
-            if self.rib_backlog.is_empty() {
-                self.rib_reserve = None;
-                self.fleet_acquire = None;
-            }
         }
         if let Some(peer) = self.rib_epoch.take() {
             self.rollback_read = self
@@ -1816,6 +1848,31 @@ impl PeerSession {
                 read.finish(&mut reserve).await;
             }
         });
+    }
+
+    /// Queue one end still behind the held `PeerUp`. An own `PeerDown` is a
+    /// purge of the retained routes; the RIB never saw this session's `PeerUp`,
+    /// so also name the predecessor that may own them. A graceful-restart end
+    /// keeps those routes and names nobody.
+    fn queue_session_end(
+        &mut self,
+        peer: rustbgpd_rib::PeerId,
+        update: RibUpdate,
+        id: u64,
+        own_id: u64,
+    ) {
+        let purge = is_peer_down_end(&update);
+        let predecessor = (purge && id == own_id)
+            .then(|| self.established.supersedes())
+            .flatten();
+        self.rib_backlog
+            .push_back((late_session_end(update), OnRibAdmission::Nothing));
+        if let Some(session_id) = predecessor {
+            self.rib_backlog.push_back((
+                late_session_end(RibUpdate::PeerDown { peer, session_id }),
+                OnRibAdmission::Nothing,
+            ));
+        }
     }
 
     /// The RIB manager is gone: like a failed blocking send, the held
@@ -4884,6 +4941,29 @@ pub(super) enum OnRibAdmission {
     BeginRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     /// A peer `EoRR` or a local refresh timeout: close and sweep the window.
     EndRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
+}
+
+/// Whether an update is a plain peer-down end, looking through the late wrapper.
+fn is_peer_down_end(update: &RibUpdate) -> bool {
+    match update {
+        RibUpdate::PeerDown { .. } => true,
+        RibUpdate::LateSessionEnd(end) => matches!(end.as_ref(), RibUpdate::PeerDown { .. }),
+        _ => false,
+    }
+}
+
+/// The session id an end update names, looking through the late wrapper.
+pub(crate) fn session_end_id(update: &RibUpdate) -> Option<u64> {
+    match update {
+        RibUpdate::PeerDown { session_id, .. }
+        | RibUpdate::PeerGracefulRestart { session_id, .. } => Some(*session_id),
+        RibUpdate::LateSessionEnd(end) => match end.as_ref() {
+            RibUpdate::PeerDown { session_id, .. }
+            | RibUpdate::PeerGracefulRestart { session_id, .. } => Some(*session_id),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Mark a session end the hand-off delivers as late, so the RIB does not
