@@ -1038,10 +1038,15 @@ is close to one table per policy pair. Peers whose export change is their own
 table, so the change scales with distinct policy chains times table size: at
 a full table, on the order of a second per such peer.
 
-The change is applied one step at a time. A step is the peers of one policy
-pair, at most 100 of them; a larger pair takes several steps in a row. Steps
-run in the order in which the first peer of each pair appears in the
-change. Each step does three things before the next one starts: the peers'
+The largest eligible pair goes first. The other pairs follow in order of
+first appearance. A step can include all Established peers of a pair, even
+more than 100. For additional pairs this requires an export-only change,
+single best path, no dataset references in either export chain and a
+successful destination preparation. Otherwise the manager takes up to 100
+peers per step. If the RIB commit fails, every session in the current step
+may already have switched and need its old policy restored.
+
+Each step does three things before the next one starts: the peers'
 sessions take their new import and export policies, the RIB commits the
 step's export change, and a Route Refresh is sent to each of its peers whose
 import policy changed. Each of these peers is a step of its own: a peer with

@@ -99,10 +99,8 @@ impl ReloadPolicyBatches {
 /// lines instead of either silence or one line per peer.
 const COHORT_SETUP_PROGRESS_INTERVAL: usize = 64;
 
-/// The most members of one export pair that the authoritative remainder
-/// sends in one RIB batch. A shared cohort's batch turn grows with its
-/// members, so a larger pair is sent as several batches and other RIB work
-/// runs between them.
+/// Bound authoritative remainder and compensation commands. A clean
+/// transition can take the whole pair because it commits in slices.
 const PAIR_BATCH_MEMBERS: usize = 100;
 
 /// The union is retained even if a candidate chain stops referencing a dataset.
@@ -1019,7 +1017,7 @@ const RESTORE_PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::
 ///
 /// `replacements` are the captured priors in forward order; the restore runs
 /// newest first. Members returning to the same prior chain go back in
-/// batches of at most `PAIR_BATCH_MEMBERS`, as the forward walk sends them.
+/// batches of at most `PAIR_BATCH_MEMBERS`, even after a whole-pair commit.
 /// A batch of two or more is offered first as `RestorePeerExportPolicies`,
 /// the clean transition the forward reload commits in. Its commit is final
 /// and is never resent; members it hands back come back `Deferred`. A
@@ -2509,6 +2507,7 @@ impl PeerManager {
                 context,
                 require_clean_convergence,
                 phases,
+                false,
             )
             .await
         else {
@@ -2665,8 +2664,8 @@ impl PeerManager {
     /// partitions. Only the winning pair is queried for Established state. The
     /// RIB independently revalidates runtime group identity, ownership,
     /// generation, and session state. If fewer than two winning members remain
-    /// Established, the caller takes the wholly authoritative path rather than
-    /// trying a runner-up cohort.
+    /// Established, the caller keeps first-occurrence order rather than
+    /// electing a runner-up. A remainder pair can qualify at its own turn.
     pub(super) async fn export_only_policy_cohort_mask(
         &mut self,
         targets: &[ResolvedPeerPolicy],
@@ -2890,13 +2889,103 @@ impl PeerManager {
         }
     }
 
+    /// At this pair's turn only, promote its Established members. The
+    /// representative's Prepare must succeed before any session switches;
+    /// otherwise the ordinary 100-member exposure bound still applies.
+    async fn promote_export_pair(
+        &mut self,
+        members: &mut Vec<ResolvedPeerPolicy>,
+        context: &mut PolicySnapshotContext,
+        require_clean_convergence: bool,
+        applied: &mut Vec<CapturedResolvedPolicy>,
+    ) -> Result<(), PolicySnapshotFailure> {
+        if members.len() < 2
+            || context.install != rustbgpd_transport::ImportPolicyInstall::Change
+            || members.iter().any(|target| {
+                let key = PeerKey::new(target.address, target.interface.clone());
+                self.peers.get(&key).is_none_or(|peer| {
+                    peer.transport_config.per_client_best
+                        || peer.import_policy != target.import_policy
+                })
+            })
+        {
+            return Ok(());
+        }
+        // The unit groups equal installed and target chains. Never borrow
+        // an occupied table on the strength of mutable dataset identity.
+        let Some((old, new)) = self.local_export_only_policy_pair(&members[0]) else {
+            return Ok(());
+        };
+        if old
+            .iter()
+            .chain(new)
+            .any(|chain| chain.compiled().referenced_datasets().next().is_some())
+        {
+            return Ok(());
+        }
+        let mask = self
+            .export_only_policy_cohort_mask(members, context.operator_reads)
+            .await;
+        let cohort: Vec<_> = members
+            .iter()
+            .zip(&mask)
+            .filter_map(|(target, &selected)| selected.then_some(target))
+            .collect();
+        // The outer phase timer already charges this work to the remainder.
+        let result = Box::pin(self.try_apply_export_only_policy_cohort(
+            &cohort,
+            context,
+            require_clean_convergence,
+            &mut PolicySnapshotPhaseTimings::default(),
+            true,
+        ))
+        .await;
+        self.operator_read_seam = super::OperatorReadSeam::CommitBatches;
+        match result {
+            None => return Ok(()),
+            Some(Ok(priors)) => applied.extend(priors),
+            Some(Err(error)) => {
+                // The cohort has already unwound itself. Restore only earlier
+                // units here; the caller still owns the initial winner.
+                if applied.is_empty() {
+                    return Err(error);
+                }
+                let earlier = std::mem::take(applied);
+                if let Err(rollback) = self
+                    .restore_resolved_policies(earlier, context, require_clean_convergence)
+                    .await
+                {
+                    return Err(PolicySnapshotFailure::ambiguous_code(
+                        rollback.code,
+                        format!(
+                            "{error}; restoring earlier pairs also failed: {rollback}",
+                            error = error.message
+                        ),
+                    ));
+                }
+                if error.kind == PolicySnapshotFailureKind::RejectedNoEffect {
+                    return Err(PolicySnapshotFailure::compensated_code(
+                        error.code,
+                        error.message,
+                    ));
+                }
+                return Err(error);
+            }
+        }
+        let mut selected = mask.into_iter();
+        members.retain(|_| !selected.next().expect("one selection per member"));
+        context.forward.progressed();
+        Ok(())
+    }
+
     /// Apply targets as units, in the supplied order of each unit's first
     /// target. This is the authoritative transaction used for an
     /// unpartitioned snapshot and for a partition's stable remainder. It
-    /// never recursively selects a cohort.
+    /// offers each eligible export-only pair one clean transition before
+    /// batching any remaining members. No recursive election or retry.
     ///
-    /// Every Established target eligible for a batched RIB step (see
-    /// [`Self::batched_export_pairs`]) is planned. The targets of one export
+    /// After promotion, every remaining Established target eligible for a
+    /// batched RIB step is planned. The remaining targets of one export
     /// pair run together where the pair's first member stands, in groups of
     /// at most `PAIR_BATCH_MEMBERS`; a peer alone in its pair is a group of
     /// one. A group is one unit: its members' session legs, then their RIB
@@ -2916,10 +3005,6 @@ impl PeerManager {
     /// which the walk renews after each completed step of a unit: the walk
     /// rolls back when a peer fails its step or the RIB completes nothing
     /// for `RIB_BATCH_REPLY_TIMEOUT`, never on elapsed time alone.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the walk keeps prior capture, the session legs, the deferred RIB steps and their refreshes in one rollback owner"
-    )]
     async fn apply_resolved_policy_snapshot_authoritatively(
         &mut self,
         targets: Vec<ResolvedPeerPolicy>,
@@ -2947,20 +3032,48 @@ impl PeerManager {
         }
         // Captured priors, in application order, for peers actually mutated.
         let mut applied: Vec<CapturedResolvedPolicy> = Vec::new();
-        // A pair goes in groups of at most `PAIR_BATCH_MEMBERS`, and each
-        // group completes before the next starts: its members' session legs,
-        // its RIB batch, then its Route Refreshes. A failure therefore finds
-        // the candidate chains only on the sessions of the groups reached so
-        // far, and `applied` holds exactly those.
-        let groups: Vec<(Option<usize>, &[ResolvedPeerPolicy])> = units
-            .iter()
-            .flat_map(|(pair, members)| {
-                members
-                    .chunks(PAIR_BATCH_MEMBERS)
-                    .map(move |group| (*pair, group))
-            })
-            .collect();
-        for (pair, group) in groups {
+        for (pair, mut members) in units {
+            if pair.is_some() {
+                self.promote_export_pair(
+                    &mut members,
+                    context,
+                    require_clean_convergence,
+                    &mut applied,
+                )
+                .await?;
+            }
+            if !members.is_empty() {
+                applied = self
+                    .apply_remaining_policy_unit(
+                        (pair, members),
+                        applied,
+                        context,
+                        require_clean_convergence,
+                        refresh_count,
+                        (total_targets, &mut progress),
+                    )
+                    .await?;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// A singleton or the members not promoted. Each batch completes its
+    /// refreshes before the next batch starts, under the same walk budget.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the walk keeps prior capture, the session legs, the deferred RIB steps and their refreshes in one rollback owner"
+    )]
+    async fn apply_remaining_policy_unit(
+        &mut self,
+        (pair, members): (Option<usize>, Vec<ResolvedPeerPolicy>),
+        mut applied: Vec<CapturedResolvedPolicy>,
+        context: &mut PolicySnapshotContext,
+        require_clean_convergence: bool,
+        refresh_count: &mut usize,
+        (total_targets, progress): (usize, &mut WalkProgressLog),
+    ) -> Result<Vec<CapturedResolvedPolicy>, PolicySnapshotFailure> {
+        for group in members.chunks(PAIR_BATCH_MEMBERS) {
             let mut planned: Vec<(&ResolvedPeerPolicy, PolicyRollbackPeerPlan)> = Vec::new();
             for target in group {
                 let peer_key = PeerKey::new(target.address, target.interface.clone());
@@ -3273,6 +3386,7 @@ impl PeerManager {
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
         phase_timings: &mut PolicySnapshotPhaseTimings,
+        remainder: bool,
     ) -> Option<Result<Vec<CapturedResolvedPolicy>, PolicySnapshotFailure>> {
         if targets.len() < 2 {
             return None;
@@ -3360,6 +3474,9 @@ impl PeerManager {
             elapsed_ms = u64::try_from(setup_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "cohort destination prestage round trip"
         );
+        if remainder && !prestaged {
+            return None;
+        }
 
         let mut captured = Vec::with_capacity(targets.len());
         for ((target, peer_key), &import_changed) in
@@ -3725,6 +3842,9 @@ impl PeerManager {
                 .export_policy
                 .clone_from(&target.export_policy);
             captured.push(prior);
+            if remainder {
+                context.forward.progressed();
+            }
             self.drain_operator_queries(context.operator_reads).await;
             // Between two members: no handler removes a peer, so the
             // members still to set up stay in the table.
@@ -3761,23 +3881,19 @@ impl PeerManager {
             .reload_policy_batches
             .as_ref()
             .map(|b| b.begin(&self.metrics));
-        let send_result = self
-            .send_rib_update(
-                RibUpdate::ReplacePeerExportPolicies {
-                    preparation: preparation.filter(|_| prestaged),
-                    replacements: replacements.clone(),
-                    reply: reply_tx,
-                },
+        let command = RibUpdate::ReplacePeerExportPolicies {
+            preparation: preparation.filter(|_| prestaged),
+            replacements: replacements.clone(),
+            reply: reply_tx,
+        };
+        let cohort_result = self
+            .await_export_policy_cohort_rib_reply(
+                command,
+                reply_rx,
                 context.operator_reads,
+                remainder.then(|| context.forward.deadline()),
             )
             .await;
-        let cohort_result = match send_result {
-            Err(()) => Err("RIB manager unavailable".to_string()),
-            Ok(()) => {
-                self.await_export_policy_cohort_rib_reply(reply_rx, context.operator_reads)
-                    .await
-            }
-        };
         if cohort_result.is_ok()
             && let Some((b, stamp)) = self.reload_policy_batches.as_ref().zip(observation)
         {
@@ -3818,16 +3934,29 @@ impl PeerManager {
                     self.discard_prepared_export_destination(targets[0], None)
                         .await;
                 }
-                // The cohort's own budget: the remainder walk anchors the
-                // forward budget at its first command, so it is not charged
-                // for this one.
-                self.apply_export_policy_replacements_authoritatively(
-                    &peer_keys,
-                    &replacements,
-                    &mut LazyRibBudget::default(),
-                    context.operator_reads,
-                )
-                .await
+                // A refused promotion still bounds each synchronous RIB
+                // command. The session legs have already run exactly once.
+                let width = if remainder {
+                    PAIR_BATCH_MEMBERS
+                } else {
+                    replacements.len()
+                };
+                let mut budget = LazyRibBudget::default();
+                let mut result = Ok(());
+                for (keys, batch) in peer_keys.chunks(width).zip(replacements.chunks(width)) {
+                    result = self
+                        .apply_export_policy_replacements_authoritatively(
+                            keys,
+                            batch,
+                            &mut budget,
+                            context.operator_reads,
+                        )
+                        .await;
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                result
             }
             Err(error) => Err(error),
         };
@@ -4175,13 +4304,38 @@ impl PeerManager {
     /// returning to the normal lane.
     async fn await_export_policy_cohort_rib_reply(
         &mut self,
+        command: RibUpdate,
         reply_rx: oneshot::Receiver<Result<ExportPolicyCohortOutcome, String>>,
         operator_reads: OperatorReadAdmission,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<ExportPolicyCohortOutcome, String> {
-        match self.await_with_readiness(reply_rx, operator_reads).await {
-            Err(_) => Err("RIB manager dropped cohort reply".to_string()),
-            Ok(result) => result,
-        }
+        // Never leave a timed-out command in the manager's deferred queue:
+        // it could run after compensation. Use the walk's bounded admission.
+        let pending = if let Some(deadline) = deadline {
+            Some((self.rib_tx.clone(), deadline, command))
+        } else {
+            self.send_rib_update(command, operator_reads)
+                .await
+                .map_err(|()| "RIB manager unavailable".to_string())?;
+            None
+        };
+        let reply = async {
+            reply_rx
+                .await
+                .map_err(|_| "RIB manager dropped cohort reply".to_string())?
+        };
+        let transition = async {
+            let Some((tx, deadline, command)) = pending else {
+                return reply.await;
+            };
+            tokio::time::timeout_at(deadline, async {
+                admit_rib_command_before(&tx, deadline, command).await?;
+                reply.await
+            })
+            .await
+            .map_err(|_| "policy-walk stall timeout applying a promoted export pair".to_string())?
+        };
+        self.await_with_readiness(transition, operator_reads).await
     }
 
     /// Complete a cohort handoff through the batched authoritative RIB seam.

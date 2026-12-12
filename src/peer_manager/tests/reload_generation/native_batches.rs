@@ -54,6 +54,154 @@ async fn relay_policy_batches(
     }
 }
 
+/// Both edits retag every route. Thus inventory announces count actual rows
+/// compared, including the cold batch, not the number of mailbox commands.
+async fn two_pair_inventory(members: usize) -> (u64, u64) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let size = (members * 2).to_string();
+    let fixture = generated_scenario_fixture(&size, &size, &[("GEN_EXPORT_PAIRS", "2")]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    harness.rib.abort();
+    let (tx, rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = tx.clone();
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            harness.mgr.metrics.clone(),
+        )
+        .run(),
+    );
+    let mut receivers = Vec::new();
+    for (key, managed) in &harness.mgr.peers {
+        let peer = harness.mgr.rib_peer_of(key);
+        let session_id = managed.session_id();
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id,
+            encoder: Arc::new(crate::test_support::AnyExport),
+        })
+        .await
+        .unwrap();
+        let (registration, receiver) =
+            generation_peer_up(peer, session_id, managed.export_policy.clone());
+        managed
+            .handle()
+            .rib_registration_state()
+            .send_test_lifecycle(&tx, registration)
+            .await
+            .unwrap();
+        receivers.push(receiver);
+    }
+    let _source = seed_inventory(&tx).await;
+    let check_rows = |receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>]| {
+        for receiver in receivers {
+            let mut received = 0;
+            while let Ok(update) = receiver.try_recv() {
+                received += update.announce.len();
+            }
+            assert_eq!(
+                received,
+                usize::from(INVENTORY_ROWS),
+                "one table per client"
+            );
+        }
+    };
+    check_rows(&mut receivers);
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(receipt.policy_updated, members * 2);
+    check_rows(&mut receivers);
+    harness.shutdown().await;
+    rib.abort();
+
+    let mut synchronous = 0;
+    let mut prestaged = 0;
+    for line in std::fs::read_to_string(log.path()).unwrap().lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        let fields = &event["fields"];
+        if event["target"] == "authoritative_batch_phase" {
+            synchronous += fields["inventory_announces"].as_u64().unwrap();
+        } else if fields["message"]
+            == "clean policy transition entering ProbeAndPrepare with prestaged inventory"
+        {
+            prestaged += fields["announce_len"].as_u64().unwrap();
+        }
+    }
+    (synchronous, prestaged)
+}
+
+const INVENTORY_ROWS: u8 = 128;
+
+async fn seed_inventory(
+    tx: &mpsc::Sender<RibUpdate>,
+) -> mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate> {
+    let mut routes = condition_route_update();
+    let RibUpdate::RoutesReceived {
+        peer,
+        session_id,
+        announced,
+        ..
+    } = &mut routes
+    else {
+        unreachable!();
+    };
+    let source = *peer;
+    *session_id = 9001;
+    let (source_up, source_rx) = generation_peer_up(source, *session_id, None);
+    tx.send(source_up).await.unwrap();
+    let route = announced.pop().unwrap();
+    for i in 0..INVENTORY_ROWS {
+        let mut row = route.clone();
+        row.prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(20, 0, i, 0),
+            24,
+        ));
+        announced.push(row);
+    }
+    tx.send(routes).await.unwrap();
+    assert!(rib_installed_export_chain(tx, source).await.is_none());
+    source_rx
+}
+
+#[tokio::test]
+async fn two_export_pairs_compare_once_each_from_the_first_batch() {
+    let mut work = Vec::new();
+    for members in [8, 32, 201] {
+        work.push(
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                Box::pin(two_pair_inventory(members)),
+            )
+            .await
+            .expect("two-pair reload stalled"),
+        );
+    }
+    assert_eq!(
+        work,
+        [(0, 2 * u64::from(INVENTORY_ROWS)); 3],
+        "(synchronous, prestaged) rows per reload"
+    );
+}
+
 async fn native_batch_rows(overlap: bool) -> Vec<Value> {
     let log = tempfile::NamedTempFile::new().unwrap();
     let writer = log.reopen().unwrap();

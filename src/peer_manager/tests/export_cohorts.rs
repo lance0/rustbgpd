@@ -1276,6 +1276,7 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
             .send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed))
             .unwrap();
 
+        skip_destination_prestage(&mut rib_rx).await;
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
@@ -2026,6 +2027,158 @@ async fn authoritative_remainder_batches_each_shared_export_pair() {
             ("batch", vec![single]),
         ],
         "one RIB batch per export pair, not one command per member, in first-target order"
+    );
+}
+
+/// After two successful pairs, the next clean transition fails. The failed
+/// pair owns its own undo, then earlier units unwind in reverse order.
+#[tokio::test]
+async fn promoted_failure_restores_prior_units_and_skips_later_pairs() {
+    let mut manager = test_peer_manager();
+    let (tx, mut rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let peers = [1, 2, 3, 4, 5, 6, 7, 8].map(rollback_peer);
+    let installs = peers.map(|_| Arc::new(AtomicUsize::new(0)));
+    for (address, attempts) in peers.into_iter().zip(&installs) {
+        insert_test_managed_peer(
+            &mut manager,
+            address,
+            established_export_policy_test_session(address, Arc::clone(attempts), None),
+            false,
+        );
+    }
+    let rib = tokio::spawn(async move {
+        let mut steps = Vec::new();
+        while let Some(update) = recv_after_clean_restore(&mut rx).await {
+            match update {
+                RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                    reply.send(Ok(())).unwrap();
+                }
+                RibUpdate::ReplacePeerExportPolicies {
+                    replacements,
+                    reply,
+                    ..
+                } => {
+                    let pair = replacement_addrs(&replacements);
+                    let fail = pair == peers[4..6];
+                    steps.push(("forward", pair));
+                    reply
+                        .send(if fail {
+                            Err("third pair rejected".into())
+                        } else {
+                            Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed)
+                        })
+                        .unwrap();
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    steps.push(("undo", replacement_addrs(&replacements)));
+                    reply.send(Ok(restored_receipts(&replacements))).unwrap();
+                }
+                _ => {}
+            }
+        }
+        steps
+    });
+    let result = manager
+        .apply_resolved_policy_snapshot(
+            peers
+                .into_iter()
+                .enumerate()
+                .map(|(i, peer)| export_pair_target(peer, i / 2))
+                .collect(),
+        )
+        .await;
+    assert!(result.unwrap_err().contains("third pair rejected"));
+    for peer in peers {
+        assert!(manager.peers[&key(peer)].export_policy.is_none());
+        manager.delete_peer(key(peer), false).await.unwrap();
+    }
+    drop(manager);
+    assert_eq!(
+        installs.map(|n| n.load(Ordering::SeqCst)),
+        [2, 2, 2, 2, 2, 2, 0, 0]
+    );
+    assert_eq!(
+        rib.await.unwrap(),
+        vec![
+            ("forward", peers[..2].to_vec()),
+            ("forward", peers[2..4].to_vec()),
+            ("forward", peers[4..6].to_vec()),
+            ("undo", peers[4..6].to_vec()),
+            ("undo", peers[2..4].to_vec()),
+            ("undo", peers[..2].to_vec()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
+    let mut manager = test_peer_manager();
+    let (tx, mut rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let peers = [1, 2, 3, 4, 5, 6, 7, 8].map(rollback_peer);
+    let dataset = super::wait_sites::dataset_policy_chain();
+    let mut targets = Vec::new();
+    for (i, address) in peers.into_iter().enumerate() {
+        insert_test_managed_peer(
+            &mut manager,
+            address,
+            established_export_policy_test_session(address, Arc::default(), None),
+            false,
+        );
+        let mut target = export_pair_target(address, i / 2);
+        let peer = manager.peers.get_mut(&key(address)).unwrap();
+        match i / 2 {
+            1 => peer.export_policy = Some(dataset.clone()),
+            2 => target.export_policy = Some(dataset.clone()),
+            3 => peer.transport_config.per_client_best = true,
+            _ => {}
+        }
+        targets.push(target);
+    }
+    let rib = tokio::spawn(async move {
+        let mut batches = Vec::new();
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                RibUpdate::PrepareExportPolicyDestination { peer, reply, .. } => {
+                    assert_eq!(peer.addr(), peers[0]);
+                    reply.send(Ok(())).unwrap();
+                }
+                RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
+                    reply
+                        .send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed))
+                        .unwrap();
+                }
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    batches.push(replacement_addrs(&replacements));
+                    reply.send(Ok(Vec::new())).unwrap();
+                }
+                _ => {}
+            }
+        }
+        batches
+    });
+    manager
+        .apply_resolved_policy_snapshot(targets)
+        .await
+        .unwrap();
+    for peer in peers {
+        manager.delete_peer(key(peer), false).await.unwrap();
+    }
+    drop(manager);
+    assert_eq!(
+        rib.await.unwrap(),
+        vec![
+            peers[2..4].to_vec(),
+            peers[4..6].to_vec(),
+            peers[6..].to_vec()
+        ]
     );
 }
 
@@ -3171,9 +3324,18 @@ async fn remainder_pair_deferred_refresh_failure_rolls_the_walk_back() {
     );
 }
 
+#[derive(Clone, Copy, Default)]
+enum PairPreparation {
+    #[default]
+    Refused,
+    LoseCommitReply,
+    HandBack,
+}
+
 /// How [`run_large_remainder_pair`] lays out its snapshot.
 #[derive(Clone, Copy, Default)]
 struct LargePairLayout {
+    preparation: PairPreparation,
     /// The pair's batch that starts at this member is refused.
     fail_batch_from: Option<usize>,
     /// The pair's import chain moves too, so each member owes a Route
@@ -3229,6 +3391,7 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
         Vec::new()
     };
     let refused = layout.fail_batch_from.map(|member| pair[member]);
+    let first = pair[0];
     let pair_counters = Arc::new(FakePeerCounters::default());
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
     let rib_task = tokio::spawn({
@@ -3236,10 +3399,41 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
         async move {
             let mut seen: RecordedRibCommands = Vec::new();
             let mut refreshes_at_batch = Vec::new();
+            let mut late = None;
             while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 match update {
-                    RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
-                        let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
+                    RibUpdate::PrepareExportPolicyDestination { peer, reply, .. } => {
+                        if peer.addr() == first
+                            && !matches!(layout.preparation, PairPreparation::Refused)
+                        {
+                            reply.send(Ok(())).unwrap();
+                        } else {
+                            reply.send(Err("no preparation".into())).unwrap();
+                        }
+                    }
+                    RibUpdate::ReplacePeerExportPolicies {
+                        replacements,
+                        reply,
+                        ..
+                    } => {
+                        use rustbgpd_rib::ExportPolicyCohortOutcome;
+                        let members = replacement_addrs(&replacements);
+                        if members[0] != first {
+                            reply
+                                .send(Ok(ExportPolicyCohortOutcome::Committed))
+                                .unwrap();
+                            continue;
+                        }
+                        seen.push(("promoted", members));
+                        match layout.preparation {
+                            PairPreparation::Refused => panic!("promoted without preparation"),
+                            PairPreparation::LoseCommitReply => late = Some(reply),
+                            PairPreparation::HandBack => reply
+                                .send(Ok(
+                                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                                ))
+                                .unwrap(),
+                        }
                     }
                     RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                         replacements,
@@ -3287,6 +3481,9 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
                     }
                     _ => {}
                 }
+            }
+            if let Some(reply) = late {
+                assert!(reply.is_closed(), "the stalled commit was not acknowledged");
             }
             (seen, refreshes_at_batch)
         }
@@ -3353,6 +3550,56 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
         third_batch_installs: third_batch_installs.load(Ordering::SeqCst),
         between_installs: between_installs.load(Ordering::SeqCst),
     }
+}
+
+/// Even a lost acknowledgement may follow a committed RIB move. The entire
+/// promoted pair has taken the candidate, but no later unit has started.
+#[tokio::test(start_paused = true)]
+async fn promoted_pair_timeout_restores_every_switched_session_once() {
+    let run = run_large_remainder_pair(LargePairLayout {
+        preparation: PairPreparation::LoseCommitReply,
+        units_between: true,
+        ..LargePairLayout::default()
+    })
+    .await;
+    assert!(run.result.unwrap_err().contains("stall timeout"));
+    assert_eq!(
+        run.third_batch_installs, 100,
+        "50 sessions switched and restored"
+    );
+    assert_eq!(run.between_installs, 0);
+    assert_eq!(
+        run.commands,
+        vec![
+            ("promoted", run.pair.clone()),
+            ("restore", run.pair[150..].to_vec()),
+            ("restore", run.pair[50..150].to_vec()),
+            ("restore", run.pair[..50].to_vec()),
+            ("restore", run.cohort[151..].to_vec()),
+            ("restore", run.cohort[51..151].to_vec()),
+            ("restore", run.cohort[..51].to_vec()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn refused_promotion_hands_back_bounded_batches_without_reinstalling_sessions() {
+    let run = run_large_remainder_pair(LargePairLayout {
+        preparation: PairPreparation::HandBack,
+        ..LargePairLayout::default()
+    })
+    .await;
+    run.result.unwrap();
+    assert_eq!(run.third_batch_installs, 50);
+    assert_eq!(
+        run.commands,
+        vec![
+            ("promoted", run.pair.clone()),
+            ("batch", run.pair[..100].to_vec()),
+            ("batch", run.pair[100..200].to_vec()),
+            ("batch", run.pair[200..].to_vec()),
+        ]
+    );
 }
 
 /// A large pair whose import chain also moves sends each group's Route

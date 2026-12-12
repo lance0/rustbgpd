@@ -1182,3 +1182,28 @@ prefix limit. Each limited move requires a full-table resync on large tables
 and can hold up the entire RIB actor. Unlimited movers still follow the
 usual time budget. When a second limited mover would enter the command,
 it and the remaining clients stay in caller order for the next command.
+
+### 2026-12-12 amendment — serial clean transitions for additional export pairs
+
+The initial cohort selection is unchanged. In a forward apply the peer
+manager considers each remaining pair at its first occurrence, before
+switching any of its sessions. If only export changes, neither chain reads
+a dataset and no member uses per-client best, it can prepare one destination
+for two or more Established members. It runs one clean transition for those
+members, then finishes the rest of the pair before starting another. Only
+one transition owns the comparison at a time.
+
+The 100-session bound from November does **not** apply to a promoted pair.
+Otherwise a 300-member pair would compare the same two tables three times.
+As for the initial cohort, all 300 sessions can have switched by the time
+the RIB reports a failure. No later pair has switched. The failed pair
+unwinds first, then earlier units in reverse order, then the initial cohort.
+Compensation still restores at most 100 members per batch, newest first.
+
+If preparation fails, the pair keeps the previous 100-member steps. If
+the RIB hands the clean transition back before moving anyone, the manager
+sends the already switched members in authoritative batches of at most 100
+without reinstalling session policy. A partial commit sends only deferred
+members to the paced walk. A missing commit reply is not a handoff: the
+manager restores all captured priors. This amendment does not promote
+additional pairs during restore or change the RIB's eligibility checks.
