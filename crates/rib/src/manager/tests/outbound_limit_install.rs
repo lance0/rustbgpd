@@ -642,7 +642,10 @@ fn outbound_limit_apply_ignores_a_peer_that_went_down_after_prepare() {
     }
 }
 
-fn replay_wire(output: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut BTreeSet<Prefix>) {
+pub(super) fn replay_wire(
+    output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut BTreeSet<Prefix>,
+) {
     while let Ok(update) = output.try_recv() {
         for &(prefix, _) in update.unicast_withdrawals() {
             wire.remove(&prefix);
@@ -874,6 +877,140 @@ fn outbound_limit_member_above_its_limit_tracks_its_wire() {
         while manager.drain_outbound_limit_recovery() {}
         apply_to_wire(&mut output, &mut wire);
         assert!(wire.is_empty(), "stale after withdrawal: {wire:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PrivateMove {
+    Slow,
+    Policy,
+    Family,
+}
+
+#[test]
+fn limited_dirty_slow_peer_keeps_its_admissions() {
+    check_dirty_limit_move(PrivateMove::Slow);
+}
+
+#[test]
+fn limited_dirty_policy_change_keeps_its_admissions() {
+    check_dirty_limit_move(PrivateMove::Policy);
+}
+
+#[test]
+fn limited_dirty_family_unlock_keeps_its_admissions() {
+    check_dirty_limit_move(PrivateMove::Family);
+}
+
+fn settle_limit_move(
+    manager: &mut RibManager,
+    peer: PeerId,
+    output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut std::collections::HashMap<(Prefix, u32), Route>,
+) {
+    while manager.resync_dirty_peers_bounded() {}
+    while manager.drain_outbound_limit_recovery() {}
+    super::selection_deferral_dirty_rtbh::apply_wire(output, wire);
+    let sent = wire
+        .keys()
+        .map(|key| key.0)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(sent, advertised_prefixes(manager, peer));
+    assert!(!manager.dirty_peers.contains(&peer));
+}
+
+fn check_dirty_limit_move(trigger: PrivateMove) {
+    use super::selection_deferral_dirty_rtbh::{apply_wire, private_policy};
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for initial in [2, 1] {
+            let (_tx, rx) = mpsc::channel(1);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+            let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+            let mut output =
+                register_peer_with_families(&mut manager, peer, &[(afi, Safi::Unicast)]);
+            assert!(manager.grouped_member_of(peer).is_some());
+            prepare(&mut manager, 1, selected_config(peer, afi, Some(2))).unwrap();
+            apply(&mut manager, 1, true).unwrap();
+            let mut wire = std::collections::HashMap::new();
+            let routes = |n| {
+                (0..n)
+                    .map(|i| install_route(afi, i, source))
+                    .collect::<Vec<_>>()
+            };
+            announce(&mut manager, source, routes(initial));
+            apply_wire(&mut output, &mut wire);
+            assert_eq!(wire.len(), initial as usize);
+            let original = wire.keys().copied().collect::<Vec<_>>();
+            let held = fill_writer(&manager, peer);
+            let mut replacements = routes(10);
+            let next_hop = if afi == Afi::Ipv4 {
+                "192.0.2.228".parse().unwrap()
+            } else {
+                "2001:db8::228".parse().unwrap()
+            };
+            for route in &mut replacements {
+                route.next_hop = next_hop;
+            }
+            announce(&mut manager, source, replacements);
+            assert!(manager.dirty_peers.contains(&peer));
+            drop(held);
+            let slow = |slow| RibUpdate::PeerSlowState {
+                peer,
+                session_id: 0,
+                slow,
+            };
+            let policy = |manager: &mut RibManager, export_policy| {
+                let (reply, mut result) = oneshot::channel();
+                manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
+                    peer,
+                    export_policy,
+                    reply,
+                });
+                result.try_recv().unwrap().unwrap();
+            };
+            match trigger {
+                PrivateMove::Slow => manager.handle_update(slow(true)),
+                PrivateMove::Policy => policy(&mut manager, Some(private_policy(None))),
+                PrivateMove::Family => manager.handle_update(RibUpdate::PeerFamilySendable {
+                    peer,
+                    session_id: 0,
+                    family: (
+                        if afi == Afi::Ipv4 {
+                            Afi::Ipv6
+                        } else {
+                            Afi::Ipv4
+                        },
+                        Safi::Unicast,
+                    ),
+                    add_path_send_limit: Some(2),
+                }),
+            }
+            assert!(manager.grouped_member_of(peer).is_none(), "{trigger:?}");
+            settle_limit_move(&mut manager, peer, &mut output, &mut wire);
+            assert_eq!(wire.len(), 2);
+            for key in original {
+                assert_eq!(wire[&key].next_hop, next_hop);
+            }
+            match trigger {
+                PrivateMove::Slow => manager.handle_update(slow(false)),
+                PrivateMove::Policy => policy(&mut manager, None),
+                PrivateMove::Family => {}
+            }
+            if !matches!(trigger, PrivateMove::Family) {
+                assert!(manager.grouped_member_of(peer).is_some());
+                settle_limit_move(&mut manager, peer, &mut output, &mut wire);
+                assert_eq!(wire.len(), 2);
+            }
+            withdraw(
+                &mut manager,
+                source,
+                routes(10).iter().map(|r| (r.prefix, 0)).collect(),
+            );
+            settle_limit_move(&mut manager, peer, &mut output, &mut wire);
+            assert!(wire.is_empty());
+        }
     }
 }
 

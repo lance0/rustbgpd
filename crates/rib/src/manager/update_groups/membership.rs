@@ -519,10 +519,10 @@ impl RibManager {
                 }
             }
             if prev_gid.is_some() && new_gid.is_none() {
-                // Leaving for the per-peer path: the private Adj-RIB-Out is
-                // re-seeded below and becomes authoritative again, so the
-                // bounded member set is released rather than double-counted.
-                if !self.retain_initial_group_admitted(peer) {
+                // Only an actual baseline seeds the private table below.
+                // A dirty leaver still owns its admitted prefixes until
+                // clear_grouped_member_synced commits the private resync.
+                if baseline_actual && !self.retain_initial_group_admitted(peer) {
                     self.carry_outbound_admitted_across_regroup(peer, false);
                 }
             }

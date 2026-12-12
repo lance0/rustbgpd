@@ -532,7 +532,7 @@ impl OutboundPrefixLimits {
         let mut episodes = Vec::new();
         for family_verdict in verdicts {
             checkpoint(false);
-            if grouped {
+            if grouped || self.grouped_len(family_verdict.afi) != 0 {
                 for prefix in &family_verdict.freed {
                     checkpoint(false);
                     self.grouped_remove(prefix);
@@ -633,6 +633,9 @@ impl RibManager {
             let Some(limit) = limits.family(afi).and_then(|family| family.limit) else {
                 continue;
             };
+            // A dirty group leaver has no private baseline. Its bounded
+            // member set remains the authority until the resync commits.
+            let grouped = grouped || limits.grouped_len(afi) != 0;
             let is_admitted = |prefix: &Prefix| {
                 if grouped {
                     limits.grouped_contains(prefix)
@@ -678,19 +681,30 @@ impl RibManager {
                     // proof, rather than its incomplete body, proves the last
                     // path left; an unavailable proof never frees capacity.
                     receipt_freed
-                        || self.initial_group_admitted(peer).is_some_and(|proof| {
-                            let mut found = false;
-                            let mut retained = false;
-                            proof.visit_unicast_prefix_paths(
-                                prefix,
-                                &mut |force| self.replacement_checkpoint(force),
-                                &mut |path_id| {
-                                    found = true;
-                                    retained |= !path_ids.contains(&path_id);
-                                },
-                            );
-                            found && !retained
-                        })
+                        || self.pending_group_admitted.get(&peer).map_or_else(
+                            || {
+                                // A missed single-best group send can leave the
+                                // limiter as the only exact prefix inventory.
+                                is_admitted(&prefix)
+                                    && path_ids.contains(&0)
+                                    && !self.peer_add_path_send_families.get(&peer).is_some_and(
+                                        |families| families.contains(&(afi, Safi::Unicast)),
+                                    )
+                            },
+                            |proof| {
+                                let mut found = false;
+                                let mut retained = false;
+                                proof.visit_unicast_prefix_paths(
+                                    prefix,
+                                    &mut |force| self.replacement_checkpoint(force),
+                                    &mut |path_id| {
+                                        found = true;
+                                        retained |= !path_ids.contains(&path_id);
+                                    },
+                                );
+                                found && !retained
+                            },
+                        )
                 } else {
                     rib_out.is_some_and(|rib| {
                         // Borrow each path so a large Add-Path inventory stays checkpointed.
@@ -946,7 +960,13 @@ impl RibManager {
         grouped: bool,
     ) -> usize {
         let incomplete = self.private_unicast_admission_incomplete(peer);
-        if !grouped && !incomplete {
+        if !grouped
+            && !incomplete
+            && self
+                .outbound_prefix_limits
+                .get(&peer)
+                .is_none_or(|limits| limits.grouped_len(afi) == 0)
+        {
             return self
                 .adj_ribs_out
                 .get(&peer)
@@ -1665,7 +1685,7 @@ impl RibManager {
             .get(&peer)
             .and_then(|limits| limits.family(afi))
             .is_none_or(|family| family.limit.is_none());
-        (grouped && unlimited)
+        ((grouped || self.dirty_peers.contains(&peer)) && unlimited)
             .then(|| self.pending_group_admitted.get(&peer))
             .flatten()
     }
@@ -1770,60 +1790,53 @@ impl RibManager {
         // One above its limit holds everything the member was sent, so while
         // the member stays grouped a withdrawal of any of it still reaches
         // the peer; it can only shrink until it is back under the limit.
-        let materialized =
-            ((grouped || incomplete) && limit.is_some() && previous.is_none()).then(|| {
-                if incomplete {
-                    let capacity = self
-                        .initial_group_admitted_counts(peer)
-                        .map(|counts| counts[4 + usize::from(afi == Afi::Ipv6)])
-                        // An unknown count has no proof to collect from.
-                        .filter(|count| *count != usize::MAX)
-                        .unwrap_or(0);
+        let materialized = (limit.is_some() && previous.is_none()).then(|| {
+            if let Some(admitted) = self.grouped_admitted_from_proof(peer, afi, grouped, seeded) {
+                return admitted;
+            }
+            if !grouped {
+                // A refused proof can leave only local provenance for
+                // rows admitted before the handoff. These keys still
+                // occupy slots even without a private route body.
+                if incomplete && let Some(rib) = self.adj_ribs_out.get(&peer) {
+                    let known = rib
+                        .iter()
+                        .map(|r| r.prefix)
+                        .chain(rib.local_export_sources().map(|(&(prefix, _), _)| prefix))
+                        .inspect(|_| self.replacement_checkpoint(false));
                     return TypedGroupedAdmitted::collect_with_capacity(
                         afi,
-                        self.initial_group_admitted(peer)
-                            .into_iter()
-                            .flat_map(|view| {
-                                view.iter_with_checkpoint(|force| {
-                                    self.replacement_checkpoint(force);
-                                })
-                            })
-                            .filter_map(|key| match key {
-                                crate::update::ExactExportKey::Unicast(prefix, _) => Some(prefix),
-                                _ => None,
-                            }),
-                        capacity,
+                        known,
+                        rib.unicast_prefix_count(afi) + rib.local_unicast_key_count(afi),
                     );
                 }
-                if let Some(admitted) = self.grouped_admitted_from_proof(peer, afi, grouped, seeded)
-                {
-                    return admitted;
-                }
-                // Every projected route keeps its staged prefix, including lane
-                // substitutions and Add-Path slots. Exclusions only reduce this
-                // distinct-family-prefix upper bound. Without a proof the
-                // checks measured this projection, and later admissions cannot
-                // pass the limit, so the larger of the two bounds this
-                // retained set for its lifetime.
-                let capacity = self
-                    .grouped_member_of(peer)
-                    .and_then(|gid| self.group_ribs.get(&gid))
-                    .map_or(0, |group| group.table.unicast_prefix_count(afi))
-                    .min(limit.map_or(usize::MAX, |limit| seeded.max(limit.get() as usize)));
-                self.replacement_checkpoint_at("outbound_limit_install_inventory", true);
-                let admitted = self.grouped_advertised_routes_iter(peer).map_or_else(
-                    || TypedGroupedAdmitted::collect(afi, std::iter::empty()),
-                    |routes| {
-                        TypedGroupedAdmitted::collect_with_capacity(
-                            afi,
-                            routes.map(|route| route.prefix),
-                            capacity,
-                        )
-                    },
-                );
-                self.replacement_checkpoint_at("outbound_limit_install_inventory", true);
-                admitted
-            });
+                return TypedGroupedAdmitted::collect(afi, std::iter::empty());
+            }
+            // Every projected route keeps its staged prefix, including lane
+            // substitutions and Add-Path slots. Exclusions only reduce this
+            // distinct-family-prefix upper bound. Without a proof the
+            // checks measured this projection, and later admissions cannot
+            // pass the limit, so the larger of the two bounds this
+            // retained set for its lifetime.
+            let capacity = self
+                .grouped_member_of(peer)
+                .and_then(|gid| self.group_ribs.get(&gid))
+                .map_or(0, |group| group.table.unicast_prefix_count(afi))
+                .min(limit.map_or(usize::MAX, |limit| seeded.max(limit.get() as usize)));
+            self.replacement_checkpoint_at("outbound_limit_install_inventory", true);
+            let admitted = self.grouped_advertised_routes_iter(peer).map_or_else(
+                || TypedGroupedAdmitted::collect(afi, std::iter::empty()),
+                |routes| {
+                    TypedGroupedAdmitted::collect_with_capacity(
+                        afi,
+                        routes.map(|route| route.prefix),
+                        capacity,
+                    )
+                },
+            );
+            self.replacement_checkpoint_at("outbound_limit_install_inventory", true);
+            admitted
+        });
 
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
@@ -1866,8 +1879,8 @@ impl RibManager {
     ///
     /// Entering a group, the private Adj-RIB-Out prefix index is about to be
     /// cleared, so its unicast prefixes become the bounded member set.
-    /// Leaving one, the private table is re-seeded in the same pass and
-    /// becomes authoritative again, so the member set is released. Existing
+    /// A clean leave releases the set immediately; a dirty leave keeps it
+    /// through the first complete private resync or a rejoin. Existing
     /// regroup baselines and tombstones still own the withdrawals: the
     /// limiter neither forgets an old advertisement nor treats a regroup as
     /// fresh capacity.
@@ -1922,7 +1935,7 @@ impl RibManager {
                 .family(afi)
                 .is_some_and(|family| family.limit.is_some());
             super::replacement_readiness_checkpoint(&readiness, true);
-            if limited {
+            if limited && !(entering_group && entry.grouped_len(afi) != 0) {
                 entry.replace_grouped_with_checkpoint(admitted, &mut checkpoint);
             } else {
                 admitted.retire_with(&mut checkpoint);
