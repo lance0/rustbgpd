@@ -273,6 +273,7 @@ fn flapped_of(
         Open::HelperOnly
     };
     drop(old_rx);
+    drain_source_departure(manager);
     if old == Open::NoGr {
         rib.clear();
     } else {

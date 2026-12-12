@@ -8175,19 +8175,8 @@ async fn run<T>(
         None => {}
     }
 
-    match runtime_config_drain.dampening_control {
-        Some(ShutdownWait::Completed(Ok(Ok(dampening_control::Outcome::Stopped)))) | None => {}
-        Some(ShutdownWait::Completed(result)) => {
-            error!(?result, "dampening capacity adapter failed during shutdown");
-            component_failed = true;
-        }
-        Some(abandoned) => {
-            error!(
-                reason = abandoned.abandoned(),
-                "dampening capacity adapter did not finish after owned settlement drained"
-            );
-            component_failed = true;
-        }
+    if dampening_control_drain_failed(runtime_config_drain.dampening_control) {
+        component_failed = true;
     }
 
     // Drop the profiler now while all data structures are still alive,
@@ -8700,6 +8689,37 @@ async fn drain_runtime_config<R>(
         coordinator,
         reload,
         dampening_control,
+    }
+}
+
+/// Log how the dampening capacity adapter's shutdown wait ended; true when the
+/// adapter failed. A wait a second signal skipped is not a failure: the
+/// operator asked to stop waiting, so the daemon still exits cleanly.
+fn dampening_control_drain_failed(
+    wait: Option<
+        ShutdownWait<Result<Result<dampening_control::Outcome, String>, tokio::task::JoinError>>,
+    >,
+) -> bool {
+    match wait {
+        Some(ShutdownWait::Completed(Ok(Ok(dampening_control::Outcome::Stopped)))) | None => false,
+        Some(ShutdownWait::Completed(result)) => {
+            error!(?result, "dampening capacity adapter failed during shutdown");
+            true
+        }
+        Some(ShutdownWait::SecondSignal) => {
+            warn!(
+                reason = "second_signal",
+                "stopped waiting for the dampening capacity adapter"
+            );
+            false
+        }
+        Some(ShutdownWait::DeadlineExpired) => {
+            error!(
+                reason = "deadline_expired",
+                "dampening capacity adapter did not finish after owned settlement drained"
+            );
+            true
+        }
     }
 }
 
@@ -11138,6 +11158,60 @@ mod tests {
             drain.dampening_control,
             Some(ShutdownWait::DeadlineExpired)
         ));
+    }
+
+    #[tokio::test]
+    async fn second_signal_skipping_the_dampening_wait_is_not_a_failure() {
+        let settlement = RuntimeConfigSettlementWatchdog::new();
+        let coordinator = RuntimeConfigCoordinator::new();
+        coordinator.close();
+        let adapter = tokio::spawn(std::future::pending::<
+            Result<dampening_control::Outcome, String>,
+        >());
+        let stop_waiting = tokio_util::sync::CancellationToken::new();
+        stop_waiting.cancel();
+        let drain = tokio::time::timeout(
+            DRAIN_TEST_GUARD,
+            drain_runtime_config::<()>(
+                &settlement,
+                &coordinator,
+                None,
+                Some(adapter),
+                Duration::from_secs(3600),
+                &stop_waiting,
+            ),
+        )
+        .await
+        .expect("shutdown drain hung on a cancelled wait");
+        assert!(matches!(
+            drain.dampening_control,
+            Some(ShutdownWait::SecondSignal)
+        ));
+        assert!(!dampening_control_drain_failed(drain.dampening_control));
+    }
+
+    #[tokio::test]
+    async fn dampening_wait_outcomes_set_the_failure_flag() {
+        let stopped = Ok(Ok(dampening_control::Outcome::Stopped));
+        assert!(!dampening_control_drain_failed(None));
+        assert!(!dampening_control_drain_failed(Some(
+            ShutdownWait::Completed(stopped)
+        )));
+        assert!(!dampening_control_drain_failed(Some(
+            ShutdownWait::SecondSignal
+        )));
+        assert!(dampening_control_drain_failed(Some(
+            ShutdownWait::DeadlineExpired
+        )));
+        assert!(dampening_control_drain_failed(Some(
+            ShutdownWait::Completed(Ok(Err("boom".to_string())))
+        )));
+        let panicked = tokio::spawn(async { panic!("adapter panic") })
+            .await
+            .map(|()| Ok(dampening_control::Outcome::Stopped));
+        assert!(dampening_control_drain_failed(Some(
+            ShutdownWait::Completed(panicked)
+        )));
     }
 
     #[tokio::test]

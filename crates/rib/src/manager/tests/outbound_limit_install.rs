@@ -642,7 +642,10 @@ fn outbound_limit_apply_ignores_a_peer_that_went_down_after_prepare() {
     }
 }
 
-fn replay_wire(output: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut BTreeSet<Prefix>) {
+pub(super) fn replay_wire(
+    output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut BTreeSet<Prefix>,
+) {
     while let Ok(update) = output.try_recv() {
         for &(prefix, _) in update.unicast_withdrawals() {
             wire.remove(&prefix);
@@ -809,16 +812,14 @@ fn outbound_limit_raise_below_usage_is_not_a_recovery() {
 
 /// A grouped member above its limit keeps its advertised state in step with
 /// what the peer holds when it answers a route refresh, when its writer falls
-/// behind, and when it leaves its group with nothing unsent: every prefix it
-/// was sent is withdrawn once its route goes.
+/// behind, and when it leaves its group, behind or not: every prefix it was
+/// sent is withdrawn once its route goes.
 ///
-/// A member that is behind when it leaves its group is not covered, because
-/// that case does not work for any member at or above its limit. Its private
-/// table starts empty, so the limit admits a new set of prefixes, and ones the
-/// peer already holds can be withheld without a withdrawal.
+/// [`check_dirty_limit_move`] covers a member at or below its limit that is
+/// behind when it leaves its group.
 #[test]
 fn outbound_limit_member_above_its_limit_tracks_its_wire() {
-    for leaves_group in [false, true] {
+    for (behind, leaves_group) in [(true, false), (false, true), (true, true)] {
         let (mut manager, expected) = window_fixture();
         let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
         let late = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
@@ -843,27 +844,29 @@ fn outbound_limit_member_above_its_limit_tracks_its_wire() {
         assert_eq!(refreshed, wire);
 
         let mut remaining: Vec<u32> = (0..4).collect();
-        if leaves_group {
-            manager.test_force_ungrouped = true;
-            manager.recompute_update_group(late);
-            assert!(manager.grouped_member_of(late).is_none());
-        } else {
-            let held = fill_writer(&manager, late);
+        let mut held = Vec::new();
+        if behind {
+            held = fill_writer(&manager, late);
             let gone = install_route(Afi::Ipv4, remaining.remove(0), source).prefix;
             withdraw(&mut manager, source, vec![(gone, 0)]);
             let added = install_route(Afi::Ipv4, 4, source);
             announce(&mut manager, source, vec![added]);
             remaining.push(4);
             assert!(manager.dirty_peers.contains(&late));
-            drop(held);
         }
+        if leaves_group {
+            manager.test_force_ungrouped = true;
+            manager.recompute_update_group(late);
+            assert!(manager.grouped_member_of(late).is_none());
+        }
+        drop(held);
         while manager.resync_dirty_peers_bounded() {}
         while manager.drain_outbound_limit_recovery() {}
         apply_to_wire(&mut output, &mut wire);
         assert_eq!(
             wire,
             advertised_prefixes(&mut manager, late),
-            "leaves_group={leaves_group}"
+            "behind={behind} leaves_group={leaves_group}"
         );
 
         for index in remaining {
@@ -874,6 +877,319 @@ fn outbound_limit_member_above_its_limit_tracks_its_wire() {
         while manager.drain_outbound_limit_recovery() {}
         apply_to_wire(&mut output, &mut wire);
         assert!(wire.is_empty(), "stale after withdrawal: {wire:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PrivateMove {
+    Slow,
+    Policy,
+    Family,
+}
+
+#[test]
+fn limited_dirty_slow_peer_keeps_its_admissions() {
+    check_dirty_limit_move(PrivateMove::Slow);
+}
+
+#[test]
+fn limited_dirty_policy_change_keeps_its_admissions() {
+    check_dirty_limit_move(PrivateMove::Policy);
+}
+
+#[test]
+fn limited_dirty_family_unlock_keeps_its_admissions() {
+    check_dirty_limit_move(PrivateMove::Family);
+}
+
+fn settle_limit_move(
+    manager: &mut RibManager,
+    peer: PeerId,
+    output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut std::collections::HashMap<(Prefix, u32), Route>,
+) {
+    while manager.resync_dirty_peers_bounded() {}
+    while manager.drain_outbound_limit_recovery() {}
+    super::selection_deferral_dirty_rtbh::apply_wire(output, wire);
+    let sent = wire
+        .keys()
+        .map(|key| key.0)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(sent, advertised_prefixes(manager, peer));
+    assert!(!manager.dirty_peers.contains(&peer));
+}
+
+fn check_dirty_limit_move(trigger: PrivateMove) {
+    use super::selection_deferral_dirty_rtbh::{apply_wire, private_policy};
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for initial in [2, 1] {
+            let (_tx, rx) = mpsc::channel(1);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+            let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+            let mut output =
+                register_peer_with_families(&mut manager, peer, &[(afi, Safi::Unicast)]);
+            assert!(manager.grouped_member_of(peer).is_some());
+            prepare(&mut manager, 1, selected_config(peer, afi, Some(2))).unwrap();
+            apply(&mut manager, 1, true).unwrap();
+            let mut wire = std::collections::HashMap::new();
+            let routes = |n| {
+                (0..n)
+                    .map(|i| install_route(afi, i, source))
+                    .collect::<Vec<_>>()
+            };
+            announce(&mut manager, source, routes(initial));
+            apply_wire(&mut output, &mut wire);
+            assert_eq!(wire.len(), initial as usize);
+            let original = wire.keys().copied().collect::<Vec<_>>();
+            let held = fill_writer(&manager, peer);
+            let mut replacements = routes(10);
+            let next_hop = if afi == Afi::Ipv4 {
+                "192.0.2.228".parse().unwrap()
+            } else {
+                "2001:db8::228".parse().unwrap()
+            };
+            for route in &mut replacements {
+                route.next_hop = next_hop;
+            }
+            announce(&mut manager, source, replacements);
+            assert!(manager.dirty_peers.contains(&peer));
+            drop(held);
+            let slow = |slow| RibUpdate::PeerSlowState {
+                peer,
+                session_id: 0,
+                slow,
+            };
+            let policy = |manager: &mut RibManager, export_policy| {
+                let (reply, mut result) = oneshot::channel();
+                manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
+                    peer,
+                    export_policy,
+                    reply,
+                });
+                result.try_recv().unwrap().unwrap();
+            };
+            match trigger {
+                PrivateMove::Slow => manager.handle_update(slow(true)),
+                PrivateMove::Policy => policy(&mut manager, Some(private_policy(None))),
+                PrivateMove::Family => manager.handle_update(RibUpdate::PeerFamilySendable {
+                    peer,
+                    session_id: 0,
+                    family: (
+                        if afi == Afi::Ipv4 {
+                            Afi::Ipv6
+                        } else {
+                            Afi::Ipv4
+                        },
+                        Safi::Unicast,
+                    ),
+                    add_path_send_limit: Some(2),
+                }),
+            }
+            assert!(manager.grouped_member_of(peer).is_none(), "{trigger:?}");
+            settle_limit_move(&mut manager, peer, &mut output, &mut wire);
+            assert_eq!(wire.len(), 2);
+            for key in original {
+                assert_eq!(wire[&key].next_hop, next_hop);
+            }
+            match trigger {
+                PrivateMove::Slow => manager.handle_update(slow(false)),
+                PrivateMove::Policy => policy(&mut manager, None),
+                PrivateMove::Family => {}
+            }
+            if !matches!(trigger, PrivateMove::Family) {
+                assert!(manager.grouped_member_of(peer).is_some());
+                settle_limit_move(&mut manager, peer, &mut output, &mut wire);
+                assert_eq!(wire.len(), 2);
+            }
+            withdraw(
+                &mut manager,
+                source,
+                routes(10).iter().map(|r| (r.prefix, 0)).collect(),
+            );
+            settle_limit_move(&mut manager, peer, &mut output, &mut wire);
+            assert!(wire.is_empty());
+        }
+    }
+}
+
+/// A limited member that misses an IPv6 route behind a full writer and then
+/// leaves its group, still dirty. It holds `held` IPv4 prefixes, indexes from
+/// zero, under an IPv4 limit of two.
+struct DirtyLeaver {
+    manager: RibManager,
+    source: PeerId,
+    peer: PeerId,
+    output: mpsc::Receiver<OutboundRouteUpdate>,
+    wire: std::collections::HashMap<(Prefix, u32), Route>,
+    occupied: Vec<mpsc::OwnedPermit<OutboundRouteUpdate>>,
+}
+
+impl DirtyLeaver {
+    fn new(held: u32, refuse_proofs: bool) -> Self {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        if refuse_proofs {
+            manager.pending_group_admitted =
+                crate::manager::update_groups::admitted_recovery::AdmittedRecovery::with_test_limits(
+                    0,
+                    512 * 1024 * 1024,
+                );
+        }
+        let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let output = register_peer_with_families(&mut manager, peer, &dual_stack_sendable());
+        prepare(&mut manager, 1, selected_config(peer, Afi::Ipv4, Some(2))).unwrap();
+        apply(&mut manager, 1, true).unwrap();
+        let mut leaver = Self {
+            manager,
+            source,
+            peer,
+            output,
+            wire: std::collections::HashMap::new(),
+            occupied: Vec::new(),
+        };
+        leaver.announce(Afi::Ipv4, 0..held);
+        super::selection_deferral_dirty_rtbh::apply_wire(&mut leaver.output, &mut leaver.wire);
+        assert_eq!(leaver.held(), (0..held).collect());
+        leaver.occupied = fill_writer(&leaver.manager, peer);
+        leaver.announce(Afi::Ipv6, 0..1);
+        assert!(leaver.manager.dirty_peers.contains(&peer));
+        leaver.set_slow(true);
+        assert!(leaver.manager.grouped_member_of(peer).is_none());
+        assert!(leaver.manager.dirty_peers.contains(&peer));
+        assert_eq!(
+            leaver.manager.pending_group_admitted.get(&peer).is_none(),
+            refuse_proofs
+        );
+        leaver
+    }
+
+    fn set_slow(&mut self, slow: bool) {
+        self.manager.handle_update(RibUpdate::PeerSlowState {
+            peer: self.peer,
+            session_id: 0,
+            slow,
+        });
+    }
+
+    fn announce(&mut self, afi: Afi, indexes: std::ops::Range<u32>) {
+        let routes = indexes
+            .map(|index| install_route(afi, index, self.source))
+            .collect();
+        announce(&mut self.manager, self.source, routes);
+    }
+
+    fn withdraw(&mut self, index: u32) {
+        let gone = install_route(Afi::Ipv4, index, self.source).prefix;
+        withdraw(&mut self.manager, self.source, vec![(gone, 0)]);
+    }
+
+    fn ipv4_usage(&self) -> u64 {
+        self.manager.outbound_prefix_limit_rows(self.peer)[0].usage
+    }
+
+    /// Free the writer, finish every resync, and return the IPv4 indexes the
+    /// peer then holds. Its wire must equal its Adj-RIB-Out.
+    fn settle(&mut self) -> BTreeSet<u32> {
+        self.occupied.clear();
+        settle_limit_move(
+            &mut self.manager,
+            self.peer,
+            &mut self.output,
+            &mut self.wire,
+        );
+        self.held()
+    }
+
+    fn held(&self) -> BTreeSet<u32> {
+        (0..16)
+            .filter(|&index| {
+                let prefix = install_route(Afi::Ipv4, index, self.source).prefix;
+                self.wire.contains_key(&(prefix, 0))
+            })
+            .collect()
+    }
+}
+
+/// Explain reads the set that admission reads. Reading the empty private table
+/// instead reports a prefix the peer holds as withheld by its limit.
+#[test]
+fn limited_dirty_leaver_explains_its_held_prefixes() {
+    let mut leaver = DirtyLeaver::new(2, false);
+    leaver.announce(Afi::Ipv4, 2..3);
+    for (index, expected) in [
+        (0, crate::update::ExplainDecision::Advertise),
+        (1, crate::update::ExplainDecision::Advertise),
+        (2, crate::update::ExplainDecision::Deny),
+    ] {
+        let prefix = install_route(Afi::Ipv4, index, leaver.source).prefix;
+        let explained =
+            super::outbound_prefix_limits::explain_export(&mut leaver.manager, leaver.peer, prefix);
+        assert_eq!(
+            explained.decision, expected,
+            "{prefix}: {:?}",
+            explained.reasons
+        );
+    }
+}
+
+/// The neighbor row counts what the peer holds, not its empty private table.
+#[test]
+fn limited_dirty_leaver_reports_its_held_usage() {
+    for refuse_proofs in [false, true] {
+        let mut leaver = DirtyLeaver::new(2, refuse_proofs);
+        assert_eq!(leaver.ipv4_usage(), 2, "refuse_proofs={refuse_proofs}");
+        assert_eq!(leaver.settle(), BTreeSet::from([0, 1]));
+        assert_eq!(leaver.ipv4_usage(), 2, "refuse_proofs={refuse_proofs}");
+    }
+}
+
+/// A commit during recovery moves the set, so the next one counts the
+/// prefixes it admitted. Raising the limit queues a recovery of this one
+/// family, which commits before the resync of the whole table.
+#[test]
+fn limited_dirty_leaver_counts_prefixes_admitted_during_recovery() {
+    for refuse_proofs in [false, true] {
+        let mut leaver = DirtyLeaver::new(2, refuse_proofs);
+        leaver.announce(Afi::Ipv4, 2..8);
+        let raised = selected_config(leaver.peer, Afi::Ipv4, Some(3));
+        prepare(&mut leaver.manager, 2, raised).unwrap();
+        apply(&mut leaver.manager, 2, true).unwrap();
+        leaver.occupied.clear();
+        while leaver.manager.drain_outbound_limit_recovery() {}
+        super::selection_deferral_dirty_rtbh::apply_wire(&mut leaver.output, &mut leaver.wire);
+        assert!(leaver.manager.dirty_peers.contains(&leaver.peer));
+        assert_eq!(leaver.ipv4_usage(), 3, "refuse_proofs={refuse_proofs}");
+        let held = leaver.settle();
+        assert_eq!(held.len(), 3, "refuse_proofs={refuse_proofs}: {held:?}");
+        assert!(held.is_superset(&BTreeSet::from([0, 1])));
+    }
+}
+
+/// Without a proof, the set alone shows that a withdrawal frees a slot.
+#[test]
+fn limited_dirty_leaver_without_a_proof_reuses_a_freed_slot() {
+    let mut leaver = DirtyLeaver::new(2, true);
+    leaver.announce(Afi::Ipv4, 2..5);
+    leaver.withdraw(0);
+    let held = leaver.settle();
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.contains(&1));
+}
+
+/// A peer that rejoins a group before its private resync keeps its set. The
+/// private table it would otherwise seed from is still empty.
+#[test]
+fn limited_dirty_leaver_keeps_its_held_prefixes_on_rejoin() {
+    for refuse_proofs in [false, true] {
+        let mut leaver = DirtyLeaver::new(2, refuse_proofs);
+        leaver.announce(Afi::Ipv4, 2..5);
+        leaver.set_slow(false);
+        assert!(leaver.manager.grouped_member_of(leaver.peer).is_some());
+        assert_eq!(leaver.ipv4_usage(), 2, "refuse_proofs={refuse_proofs}");
+        assert_eq!(leaver.settle(), BTreeSet::from([0, 1]));
     }
 }
 

@@ -1247,6 +1247,54 @@ fn initialize_route_safety_metric_series(
     metrics.initialize_update_malformed_series(peer_label);
 }
 
+#[cfg(test)]
+thread_local! {
+    static IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_import_nexthop_local_addr_lookups() {
+    IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn import_nexthop_local_addr_lookups() -> usize {
+    IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// Per-UPDATE lazy lookup for the session's local TCP address.
+///
+/// Lives on the stack for a single `process_update` call rather than on
+/// `PeerSession`, so it cannot go stale across reconnects, never invokes
+/// `getsockname(2)` when no route uses `NextHopAction::Self_`, and calls
+/// `getsockname(2)` at most once per UPDATE even when many routes rewrite
+/// their next hop to self.
+#[derive(Clone, Copy, Default)]
+enum LazyLocalAddr {
+    #[default]
+    Unresolved,
+    Resolved(Option<IpAddr>),
+}
+
+impl LazyLocalAddr {
+    fn get(&mut self, read_half: Option<&OwnedReadHalf>) -> Option<IpAddr> {
+        match *self {
+            Self::Resolved(addr) => addr,
+            Self::Unresolved => {
+                let addr = read_half
+                    .and_then(|h| {
+                        #[cfg(test)]
+                        IMPORT_NEXTHOP_LOCAL_ADDR_LOOKUPS.with(|count| count.set(count.get() + 1));
+                        h.local_addr().ok()
+                    })
+                    .map(|a| a.ip());
+                *self = Self::Resolved(addr);
+                addr
+            }
+        }
+    }
+}
+
 /// Resolve next-hop for import policy modifications.
 ///
 /// `NextHopAction::Self_` uses the local TCP address (or router-id as
@@ -1260,16 +1308,20 @@ fn resolve_import_nexthop(
     original: IpAddr,
     prefix: Prefix,
     read_half: Option<&OwnedReadHalf>,
+    local_addr: &mut LazyLocalAddr,
     config: &TransportConfig,
 ) -> IpAddr {
-    let local = read_half.and_then(|h| h.local_addr().ok()).map(|a| a.ip());
     match nh_action {
-        Some(rustbgpd_policy::NextHopAction::Self_) if matches!(prefix, Prefix::V6(_)) => local
-            .filter(IpAddr::is_ipv6)
-            .or(config.local_ipv6_nexthop.map(IpAddr::V6))
-            .unwrap_or(original),
         Some(rustbgpd_policy::NextHopAction::Self_) => {
-            local.unwrap_or(IpAddr::V4(config.peer.local_router_id))
+            let local = local_addr.get(read_half);
+            if matches!(prefix, Prefix::V6(_)) {
+                local
+                    .filter(IpAddr::is_ipv6)
+                    .or(config.local_ipv6_nexthop.map(IpAddr::V6))
+                    .unwrap_or(original)
+            } else {
+                local.unwrap_or(IpAddr::V4(config.peer.local_router_id))
+            }
         }
         Some(rustbgpd_policy::NextHopAction::Specific(addr)) => *addr,
         None => original,
@@ -3763,48 +3815,7 @@ impl PeerSession {
                     self.connect_task = None;
                     match result {
                         Ok(Ok((stream, tcp_ao_info))) => {
-                            // The actor owns a different TCP connection from
-                            // here, even if it never completes OPEN negotiation.
-                            self.established.rollback().replace(None);
-                            self.rollback_read = None;
-                            self.reset_connect_failure_episode();
-                            info!(peer = %self.peer_label, "TCP connected");
-                            // Split the stream and spawn the writer task.
-                            // Read half stays here for the read_tcp arm; the
-                            // write half lives inside the writer task,
-                            // reachable via the cached bulk_tx/priority_tx
-                            // senders.
-                            let (rh, wh) = stream.into_split();
-                            let handle = writer::spawn(
-                                wh,
-                                OUTBOUND_BUFFER,
-                                self.metrics.clone(),
-                                self.peer_label.clone(),
-                                send_hold_duration(&self.config),
-                            );
-                            self.connection = ConnectionStamp::of(&rh, &self.config.link_state);
-                            self.read_half = Some(rh);
-                            self.tcp_ao_info = tcp_ao_info;
-                            self.tcp_ao_key_metadata =
-                                tcp_ao_key_metadata(&self.config, None, None);
-                            self.tcp_ao_stream_was_accepted = false;
-                            self.tcp_ao_accept_only_session = false;
-                            self.tcp_ao_selected_owner = None;
-                            self.tcp_ao_successor_baseline = None;
-                            self.tcp_ao_selection_observed = false;
-                            self.cancel_outbound_replay();
-                            self.writer_bulk_admitted = 0;
-                            self.replay_eor_suppressed = false;
-                            self.writer_completed = Some(handle.completed);
-                            self.writer_bytes = Some(handle.bytes);
-                            self.writer_bulk_tx = Some(handle.bulk_tx);
-                            self.writer_priority_tx = Some(handle.priority_tx);
-                            self.writer_refresh_pending = Some(handle.refresh_pending);
-                            self.writer_keepalive_tx = Some(handle.keepalive_tx);
-                            self.writer_teardown_tx = Some(handle.teardown_tx);
-                            self.writer_close_started = Some(handle.close_started);
-                            self.writer_join = Some(handle.join);
-                            self.drive_fsm(Event::TcpConnectionConfirmed).await;
+                            self.handle_connect_success(stream, tcp_ao_info).await;
                         }
                         Ok(Err(e)) => self.handle_connect_error(&e).await,
                         Err(e) => {
@@ -3916,6 +3927,51 @@ impl PeerSession {
             self.advance_pending_outbound();
         }
         pending_ready
+    }
+    async fn handle_connect_success(
+        &mut self,
+        stream: TcpStream,
+        tcp_ao_info: Option<crate::TcpAoInfoSnapshot>,
+    ) {
+        // The actor owns a different TCP connection from here, even if it
+        // never completes OPEN negotiation.
+        self.established.rollback().replace(None);
+        self.rollback_read = None;
+        self.reset_connect_failure_episode();
+        info!(peer = %self.peer_label, "TCP connected");
+        // Split the stream and spawn the writer task. Read half stays here for
+        // the read_tcp arm; the write half lives inside the writer task,
+        // reachable via the cached bulk_tx/priority_tx senders.
+        let (rh, wh) = stream.into_split();
+        let handle = writer::spawn(
+            wh,
+            OUTBOUND_BUFFER,
+            self.metrics.clone(),
+            self.peer_label.clone(),
+            send_hold_duration(&self.config),
+        );
+        self.connection = ConnectionStamp::of(&rh, &self.config.link_state);
+        self.read_half = Some(rh);
+        self.tcp_ao_info = tcp_ao_info;
+        self.tcp_ao_key_metadata = tcp_ao_key_metadata(&self.config, None, None);
+        self.tcp_ao_stream_was_accepted = false;
+        self.tcp_ao_accept_only_session = false;
+        self.tcp_ao_selected_owner = None;
+        self.tcp_ao_successor_baseline = None;
+        self.tcp_ao_selection_observed = false;
+        self.cancel_outbound_replay();
+        self.writer_bulk_admitted = 0;
+        self.replay_eor_suppressed = false;
+        self.writer_completed = Some(handle.completed);
+        self.writer_bytes = Some(handle.bytes);
+        self.writer_bulk_tx = Some(handle.bulk_tx);
+        self.writer_priority_tx = Some(handle.priority_tx);
+        self.writer_refresh_pending = Some(handle.refresh_pending);
+        self.writer_keepalive_tx = Some(handle.keepalive_tx);
+        self.writer_teardown_tx = Some(handle.teardown_tx);
+        self.writer_close_started = Some(handle.close_started);
+        self.writer_join = Some(handle.join);
+        self.drive_fsm(Event::TcpConnectionConfirmed).await;
     }
 }
 

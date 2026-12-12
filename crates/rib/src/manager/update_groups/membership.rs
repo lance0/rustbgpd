@@ -318,9 +318,18 @@ impl RibManager {
             None
         };
         if previous.is_some() && (prev_gid.is_some() || new_gid.is_some()) {
+            let private_receipt = self.private_join_receipt(peer);
             self.capture_group_admitted_keys(peer);
             if prev_gid.is_none() {
                 self.seed_dirty_private_join_proof(peer);
+            }
+            // Counts need no proof memory, so they outlive a refused capture.
+            // Without them the RIB cannot prove any new blackhole absent
+            // from this writer until the hold releases.
+            if let Some(counts) = private_receipt
+                && self.admission_proof_refused(peer)
+            {
+                self.set_initial_group_admitted_counts(peer, counts);
             }
         }
         // Read the OLD membership's live flags before the registry below
@@ -519,10 +528,10 @@ impl RibManager {
                 }
             }
             if prev_gid.is_some() && new_gid.is_none() {
-                // Leaving for the per-peer path: the private Adj-RIB-Out is
-                // re-seeded below and becomes authoritative again, so the
-                // bounded member set is released rather than double-counted.
-                if !self.retain_initial_group_admitted(peer) {
+                // Only an actual baseline seeds the private table below.
+                // A dirty leaver still owns its admitted prefixes until
+                // clear_grouped_member_synced commits the private resync.
+                if baseline_actual && !self.retain_initial_group_admitted(peer) {
                     self.carry_outbound_admitted_across_regroup(peer, false);
                 }
             }
