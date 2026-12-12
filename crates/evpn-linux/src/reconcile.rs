@@ -934,6 +934,9 @@ struct ActorState {
     /// it still names the same port, so an ifindex recycled by an
     /// unrelated link is never touched.
     last_bum_port_names: BTreeMap<u32, Option<String>>,
+    /// Last accepted route read, used to retry once when a read silently
+    /// leaves out a live prefix.
+    last_ip_vrf_routes: Option<rustbgpd_evpn::ip_vrf::IpVrfRouteDump>,
     /// Last `IpVrfStatus` we observed for each configured IP-VRF, used
     /// to detect transitions (`Ready` ↔ `NotReady`, or a change in the
     /// failing-predicate set) so the per-pass `probe_ip_vrfs` call
@@ -1153,6 +1156,7 @@ impl ActorState {
             epoch: Instant::now(),
             last_bum_plan: BTreeMap::new(),
             last_bum_port_names: BTreeMap::new(),
+            last_ip_vrf_routes: None,
             last_ip_vrf_status: BTreeMap::new(),
             last_ip_vrf_definitions: None,
             last_probes: Arc::new(InstanceProbes::new()),
@@ -1551,8 +1555,32 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // when the intent's `IpVrfTable` is empty (Gate 9 opt-in via
         // `[[evpn_ip_vrfs]]`), so L2-only and RR-only deployments
         // never pay the netlink dump cost.
-        let routes = self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await;
+        let routes = match self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await {
+            Ok(first) => {
+                // A kernel dump can silently leave out live prefixes when the
+                // table changes during the walk. Re-read once when the last
+                // good read had a prefix this one lacks; a prefix is gone only
+                // when both reads miss it.
+                let retry = self
+                    .state
+                    .last_ip_vrf_routes
+                    .as_ref()
+                    .is_some_and(|previous| first.misses_any(previous));
+                if retry {
+                    match self.dataplane.dump_ip_vrf_routes(&intent.ip_vrfs).await {
+                        Ok(second) => Ok(first.merged_with(second)),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(first)
+                }
+            }
+            Err(error) => Err(error),
+        };
         let ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);
+        if let Some(routes) = &ip_vrf_routes {
+            self.state.last_ip_vrf_routes = Some(routes.clone());
+        }
         self.state.progress.checkpoint();
 
         let snapshot = match self.dataplane.dump_snapshot().await {

@@ -78,6 +78,9 @@ struct State {
     probe_dump_failures: u32,
     l3_nexthop_dump_failure: bool,
     route_observation_failure: bool,
+    /// Scripted route observations, one per read. `None` fails the read.
+    route_observation_dumps: VecDeque<Option<rustbgpd_evpn::IpVrfRouteDump>>,
+    route_observation_reads: usize,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
@@ -277,6 +280,8 @@ impl InMemoryDataplane {
                 probe_dump_failures: 0,
                 l3_nexthop_dump_failure: false,
                 route_observation_failure: false,
+                route_observation_dumps: VecDeque::new(),
+                route_observation_reads: 0,
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
@@ -453,6 +458,15 @@ impl Dataplane for InMemoryDataplane {
         _ip_vrfs: &IpVrfTable,
     ) -> impl Future<Output = Result<rustbgpd_evpn::IpVrfRouteDump, DataplaneError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
+        state.route_observation_reads += 1;
+        if let Some(scripted) = state.route_observation_dumps.pop_front() {
+            return std::future::ready(match scripted {
+                Some(dump) => Ok(dump),
+                None => Err(DataplaneError::Io(std::io::Error::other(
+                    "scripted route observation failure",
+                ))),
+            });
+        }
         std::future::ready(if std::mem::take(&mut state.route_observation_failure) {
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected route observation failure",
@@ -2010,6 +2024,22 @@ impl InMemoryHandle {
     /// Fail the L3 adoption read after the L2 nexthop dump succeeded.
     pub fn inject_l3_nexthop_dump_failure(&self) {
         self.state.lock().expect("poisoned").l3_nexthop_dump_failure = true;
+    }
+
+    /// Script the next route observation; `None` fails it. Entries are
+    /// consumed before the one-shot failure injection.
+    pub fn push_route_observation(&self, dump: Option<rustbgpd_evpn::IpVrfRouteDump>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .route_observation_dumps
+            .push_back(dump);
+    }
+
+    /// Route observation reads performed so far.
+    #[must_use]
+    pub fn route_observation_reads(&self) -> usize {
+        self.state.lock().expect("poisoned").route_observation_reads
     }
 
     /// Fail one route observation without changing the VRF readiness probe.

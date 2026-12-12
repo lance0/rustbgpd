@@ -10728,3 +10728,102 @@ mod census_work_count;
 
 #[path = "reconcile_actor/held_delete_wakeup.rs"]
 mod held_delete_wakeup;
+
+fn l3_route_dump(prefixes: &[EvpnIpPrefixValue]) -> rustbgpd_evpn::IpVrfRouteDump {
+    let rows = prefixes
+        .iter()
+        .map(|prefix| rustbgpd_evpn::ip_vrf::LocalIpRouteObservation {
+            vrf_id: l3_vrf_id(),
+            prefix: *prefix,
+            source: rustbgpd_evpn::ip_vrf::RouteSource::Static,
+            via: None,
+        })
+        .collect();
+    let mut observations = std::collections::HashMap::new();
+    observations.insert(l3_vrf_id(), rows);
+    rustbgpd_evpn::IpVrfRouteDump {
+        observations,
+        filter_counts: std::collections::HashMap::new(),
+    }
+}
+
+fn report_has_l3_prefix(report: &rustbgpd_evpn::DataplaneReport) -> bool {
+    report
+        .ip_vrf_routes
+        .as_ref()
+        .and_then(|dump| dump.observations.get(&l3_vrf_id()))
+        .is_some_and(|rows| rows.iter().any(|row| row.prefix == l3_prefix()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_l3_prefix_is_re_read_once_and_kept() {
+    let mut h = spawn_l3_harness();
+    h.handle
+        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(report_has_l3_prefix(&report), "first read has the prefix");
+
+    let before = h.handle.route_observation_reads();
+    h.handle.push_route_observation(Some(l3_route_dump(&[])));
+    h.handle
+        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.route_observation_reads() - before, 2, "one retry");
+    assert!(
+        report_has_l3_prefix(&report),
+        "a prefix in either read stays"
+    );
+
+    let before = h.handle.route_observation_reads();
+    h.handle.push_route_observation(Some(l3_route_dump(&[])));
+    h.handle.push_route_observation(Some(l3_route_dump(&[])));
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert_eq!(h.handle.route_observation_reads() - before, 2);
+    assert!(!report_has_l3_prefix(&report), "missing from both is gone");
+
+    h.handle
+        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
+    h.intent_tx
+        .send(l3_intent(4, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 4).await;
+    assert!(report_has_l3_prefix(&report), "seed a good read");
+
+    let before = h.handle.route_observation_reads();
+    h.handle.push_route_observation(Some(l3_route_dump(&[])));
+    h.handle.push_route_observation(None);
+    h.intent_tx
+        .send(l3_intent(5, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 5).await;
+    assert_eq!(h.handle.route_observation_reads() - before, 2);
+    assert!(
+        report.ip_vrf_routes.is_none(),
+        "a failed second read publishes nothing new"
+    );
+
+    let before = h.handle.route_observation_reads();
+    h.handle
+        .push_route_observation(Some(l3_route_dump(&[l3_prefix()])));
+    h.intent_tx
+        .send(l3_intent(6, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 6).await;
+    assert_eq!(
+        h.handle.route_observation_reads() - before,
+        1,
+        "no retry needed"
+    );
+    assert!(report_has_l3_prefix(&report));
+
+    h.shutdown().await;
+}
