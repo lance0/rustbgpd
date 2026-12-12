@@ -849,6 +849,22 @@ pub trait Dataplane: Send {
         None
     }
 
+    /// Confirm one L2 remote FDB entry `(vni, vlan, mac)` with keyed kernel
+    /// lookups (`bridge fdb get` for both the bridge-master leg and the VXLAN
+    /// self leg, merged into one [`crate::snapshot::KernelFdbEntry`]).
+    ///
+    /// Full `AF_BRIDGE` FDB dumps can silently omit a live VXLAN row when
+    /// another row is deleted during the dump, finishing with a clean
+    /// `NLMSG_DONE` and no `NLM_F_DUMP_INTR`. The actor calls this before
+    /// relinquishing ownership or retiring a receipt based on a missing or
+    /// partial dump row.
+    fn lookup_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+    ) -> impl Future<Output = Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError>> + Send;
+
     /// Confirm one L3VXLAN Router-MAC FDB row with a keyed kernel lookup
     /// (`bridge fdb get <router_mac> dev <l3vxlan> self`).
     ///

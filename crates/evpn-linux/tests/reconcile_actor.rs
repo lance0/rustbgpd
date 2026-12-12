@@ -11509,6 +11509,583 @@ async fn l3_install_preserves_crash_leftover_on_group_create_failure_and_spares_
     }
 }
 
+fn skipped_row_instances() -> EvpnInstanceTable {
+    one_instance_table(instance(100, Some("br100"), "10.0.0.1"))
+}
+
+fn numbered_mac(idx: u32) -> MacAddress {
+    MacAddress::new([
+        0x02,
+        0x00,
+        ((idx >> 24) & 0xff) as u8,
+        ((idx >> 16) & 0xff) as u8,
+        ((idx >> 8) & 0xff) as u8,
+        (idx & 0xff) as u8,
+    ])
+}
+
+fn skipped_row_nhg_entry(primary: &str, alias: &str) -> RemoteMacEntry {
+    RemoteMacEntry {
+        remote_vtep_ip: ipa(primary),
+        mobility_sequence: None,
+        alias_vtep_ips: vec![ipa(alias)],
+        alias_group_key: Some((
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([7; 10]),
+            rustbgpd_evpn::EthernetTagId(0),
+        )),
+        single_active_backup_vtep_ip: None,
+        source: RemoteMacSource::EvpnRibBestPath,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_vxlan_self_row_on_withdraw_does_not_leak_single_dst_row() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    // Withdraw the MAC in a pass whose full dump omits the VXLAN `self` leg
+    // (leaving only the bridge-master row in the snapshot). The daemon must
+    // confirm via keyed lookup and delete the live row rather than dropping
+    // its ownership record and leaking the VXLAN row.
+    h.handle
+        .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.foreign_state_counters.owned_relinquished, 0);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "withdrawn single-dst row whose VXLAN self leg was skipped by the dump must be deleted, not leaked"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_vxlan_self_row_on_wanted_mac_does_not_report_false_takeover() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // While the MAC is still wanted, the full dump omits the VXLAN `self` leg.
+    // The daemon must confirm the live row via keyed lookup and keep ownership
+    // with zero false takeover reports and zero writes.
+    let applies_before = h.handle.apply_count();
+    h.handle
+        .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), table))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        report.foreign_state_counters.owned_relinquished, 0,
+        "skipped VXLAN self leg on a wanted MAC must not report a false takeover"
+    );
+    assert_eq!(
+        h.handle.apply_count(),
+        applies_before,
+        "confirmed live wanted MAC must not issue any write"
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_vxlan_self_row_on_fdb_nhg_mac_neither_relinquishes_nor_leaks() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(100),
+        mac(1),
+        skipped_row_nhg_entry("10.0.0.2", "10.0.0.3"),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    // 1. Wanted FdbNhg MAC whose VXLAN self leg is omitted by the dump must
+    //    NOT be relinquished as a false takeover.
+    h.handle
+        .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), table))
+        .unwrap();
+    let wanted_report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        wanted_report.foreign_state_counters.owned_relinquished, 0,
+        "skipped VXLAN self leg on a wanted FdbNhg MAC must not relinquish ownership"
+    );
+
+    // 2. Withdrawn FdbNhg MAC whose VXLAN self leg is omitted by the dump must
+    //    still be deleted cleanly, not relinquished and leaked.
+    h.handle
+        .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+    h.intent_tx
+        .send(intent(3, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let withdraw_report = wait_for_generation(&mut h, 3).await;
+    assert_eq!(withdraw_report.foreign_state_counters.owned_relinquished, 0);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "withdrawn FdbNhg row whose VXLAN self leg was skipped by the dump must be deleted"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_vxlan_self_row_on_adopted_reap_still_reaps_leftover_row() {
+    let cfg = ReconcileActorConfig {
+        fdb_adoption_reap_deferral: Duration::from_secs(10),
+        ..ReconcileActorConfig::for_tests()
+    };
+    let mut h = Harness::spawn(cfg);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle.pre_load_fdb(
+        vni(100),
+        KernelFdbEntry {
+            mac: mac(1),
+            vlan: None,
+            dst: Some(ipa("10.0.0.2")),
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                permanent: true,
+                noarp: true,
+                master: true,
+                self_flag: true,
+                self_repair: false,
+            },
+        },
+    );
+
+    // Pass 1 adopts the leftover row during the deferral window.
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    // After deferral expires, the reap pass's full dump omits the VXLAN self leg.
+    // The daemon must confirm via keyed lookup and reap the live leftover row
+    // instead of forgetting it.
+    tokio::time::advance(Duration::from_secs(11)).await;
+    h.handle
+        .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let reap_report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(reap_report.fdb_nhg_drift_counters.single_dst_reaped, 1);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "adopted row whose VXLAN self leg was skipped by the reap dump must still be reaped"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_foreign_row_is_preserved_after_keyed_confirmation() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    macs.insert(
+        vni(100),
+        mac(2),
+        skipped_row_nhg_entry("10.0.0.2", "10.0.0.3"),
+    )
+    .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // A normal healthy pass must issue zero keyed lookups.
+    let lookups_before = h.handle.remote_fdb_lookup_calls();
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle.remote_fdb_lookup_calls() - lookups_before,
+        0,
+        "a normal pass with no suspect rows must issue zero keyed lookups"
+    );
+
+    // Replace both owned rows with real unmarked foreign entries in the kernel.
+    for m in [mac(1), mac(2)] {
+        h.handle.pre_load_fdb(
+            vni(100),
+            KernelFdbEntry {
+                mac: m,
+                vlan: None,
+                dst: Some(ipa("10.0.0.99")),
+                nh_id: None,
+                protocol: None,
+                flags: KernelFdbFlags {
+                    extern_learn: false,
+                    permanent: true,
+                    noarp: true,
+                    master: true,
+                    self_flag: true,
+                    self_repair: false,
+                },
+            },
+        );
+    }
+
+    // Keyed confirmation observes the real foreign rows, relinquishes
+    // ownership cleanly, and leaves both foreign rows untouched.
+    h.intent_tx
+        .send(intent(3, skipped_row_instances(), table))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert_eq!(report.foreign_state_counters.owned_relinquished, 2);
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups_before, 2);
+
+    // Withdrawing afterwards must also preserve both foreign rows.
+    h.intent_tx
+        .send(intent(4, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 4).await;
+    let snap = h.handle.kernel_snapshot();
+    for m in [mac(1), mac(2)] {
+        let row = snap
+            .find_fdb_in_vlan(vni(100), m, None)
+            .expect("real foreign row must remain in the kernel");
+        assert_eq!(row.dst, Some(ipa("10.0.0.99")));
+        assert!(!row.flags.extern_learn);
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn flushed_wanted_macs_recover_without_keyed_lookups_in_one_pass() {
+    const COUNT: u32 = 10_000;
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    for i in 1..=COUNT {
+        macs.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+            .unwrap();
+    }
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), COUNT as usize);
+
+    // Simulate `bridge fdb flush` of the VXLAN device: every wanted row is
+    // completely gone from the kernel. Recovery must issue ZERO keyed lookups
+    // and restore all 10,000 rows in the same single pass as before.
+    for i in 1..=COUNT {
+        h.handle.force_remove_fdb(vni(100), None, numbered_mac(i));
+    }
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), 0);
+    let dumps_before = h.handle.snapshot_dump_calls();
+    let lookups_before = h.handle.remote_fdb_lookup_calls();
+
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), table))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.foreign_state_counters.owned_relinquished, 0);
+    assert_eq!(
+        h.handle.remote_fdb_lookup_calls() - lookups_before,
+        0,
+        "completely missing wanted rows must not trigger keyed confirmation lookups"
+    );
+    assert_eq!(
+        h.handle.snapshot_dump_calls() - dumps_before,
+        1,
+        "all 10,000 flushed wanted rows must recover in one reconcile pass"
+    );
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), COUNT as usize);
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawn_completely_missing_single_dst_does_no_lookup_and_keeps_record() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    // Pass 2: withdraw while the whole row is missing from the full dump.
+    // On a normal pass, completely missing rows are NOT looked up; the record
+    // stays owned so the next read that sees the row still deletes it.
+    let lookups_before = h.handle.remote_fdb_lookup_calls();
+    h.handle
+        .omit_remote_fdb_in_next_dump(vni(100), None, mac(1));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let report2 = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report2.foreign_state_counters.owned_relinquished, 0);
+    assert_eq!(
+        h.handle.remote_fdb_lookup_calls() - lookups_before,
+        0,
+        "completely missing withdrawn single-dst row must not trigger a normal-pass lookup"
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    // Pass 3: full dump sees the live row again; the retained ownership record
+    // deletes it cleanly.
+    h.intent_tx
+        .send(intent(3, skipped_row_instances(), RemoteMacTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_cap_splits_work_without_backoff_or_blocking() {
+    const TOTAL: u32 = 1_050;
+    const CAP: u64 = 1_000;
+    let cfg = ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(50),
+        periodic_dump: Duration::from_secs(600),
+        ..ReconcileActorConfig::for_tests()
+    };
+    let mut h = Harness::spawn(cfg);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    for i in 1..=TOTAL {
+        macs.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+            .unwrap();
+    }
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), TOTAL as usize);
+
+    // Omit VXLAN self leg persistently on all 1,050 owned MACs while
+    // withdrawing all 1,050 and adding one unrelated MAC (TOTAL + 1).
+    for i in 1..=TOTAL {
+        h.handle
+            .omit_remote_self_persistent(vni(100), None, numbered_mac(i));
+    }
+    let unrelated = numbered_mac(TOTAL + 1);
+    let mut next_macs = RemoteMacTable::builder();
+    next_macs
+        .insert(vni(100), unrelated, entry("10.0.0.5", None))
+        .unwrap();
+
+    let lookups_before = h.handle.remote_fdb_lookup_calls();
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), next_macs.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+
+    // Pass 1 capped at 1,000 lookups; remaining 50 stay owned with zero false
+    // takeovers, and the unrelated MAC, report, and instance readiness are not
+    // blocked.
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups_before, CAP);
+    assert_eq!(report.foreign_state_counters.owned_relinquished, 0);
+    assert_eq!(
+        report.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::Ready,
+        "over-cap confirmation keys must not block readiness"
+    );
+    assert!(
+        h.handle.kernel_has_fdb(vni(100), unrelated),
+        "over-cap confirmation keys must not block unrelated keys"
+    );
+    // 50 unconfirmed withdrawn rows + 1 unrelated row remain after pass 1.
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), 51);
+
+    // Advance only one coalesce_window (+ margin) — proves over-cap keys take a
+    // fast follow-up pass with no growing backoff — and confirm the last 50.
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let followup = h.report_rx.recv().await.expect("follow-up report");
+    assert_eq!(followup.foreign_state_counters.owned_relinquished, 0);
+    assert_eq!(
+        h.handle.remote_fdb_lookup_calls() - lookups_before,
+        u64::from(TOTAL)
+    );
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), 1);
+    assert!(h.handle.kernel_has_fdb(vni(100), unrelated));
+
+    h.handle.clear_omit_remote_self_persistent();
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_fdb_confirm_lookup_error_backs_off_without_blocking_or_hot_loop() {
+    let cfg = ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(10),
+        periodic_dump: Duration::from_secs(600),
+        ..ReconcileActorConfig::for_tests()
+    };
+    let mut h = Harness::spawn(cfg);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    macs.insert(vni(100), mac(2), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    // Both owned MACs persistently lose their VXLAN self leg in full dumps,
+    // and keyed lookups fail repeatedly. Withdraw mac(1) & mac(2) while adding
+    // an unrelated mac(3).
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(1));
+    h.handle.omit_remote_self_persistent(vni(100), None, mac(2));
+    h.handle.set_remote_fdb_lookup_failures(100);
+
+    let mut next_macs = RemoteMacTable::builder();
+    next_macs
+        .insert(vni(100), mac(3), entry("10.0.0.5", None))
+        .unwrap();
+    let lookups_before = h.handle.remote_fdb_lookup_calls();
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), next_macs.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+
+    // Stopped at the FIRST failed lookup (1 call, not 2), kept both records
+    // untouched with 0 false takeovers, and did NOT block mac(3), report, or
+    // readiness.
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups_before, 1);
+    assert_eq!(report.foreign_state_counters.owned_relinquished, 0);
+    assert_eq!(
+        report.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::Ready
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(3)));
+
+    // Advance 30 seconds of virtual time while lookups keep failing: backoff
+    // must keep dump & lookup count bounded (no hot loop).
+    let dumps_after_pass1 = h.handle.snapshot_dump_calls();
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let dumps_during_backoff = h.handle.snapshot_dump_calls() - dumps_after_pass1;
+    assert!(
+        (1..=15).contains(&dumps_during_backoff),
+        "failed keyed confirmation lookups must back off without a hot loop; saw {dumps_during_backoff} dumps in 30s"
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+
+    // Once keyed lookups start succeeding again, the next backoff wake confirms
+    // and deletes both withdrawn rows cleanly.
+    h.handle.set_remote_fdb_lookup_failures(0);
+    for _ in 0..65 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        if !h.handle.kernel_has_fdb(vni(100), mac(1)) && !h.handle.kernel_has_fdb(vni(100), mac(2))
+        {
+            break;
+        }
+    }
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)) && !h.handle.kernel_has_fdb(vni(100), mac(2)),
+        "both skipped withdrawn rows must be deleted once keyed lookup recovers"
+    );
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(3)));
+
+    h.handle.clear_omit_remote_self_persistent();
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_confirms_above_per_pass_cap_without_leaving_rows() {
+    const TOTAL: u32 = 1_050;
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+
+    let mut macs = RemoteMacTable::builder();
+    for i in 1..=TOTAL {
+        macs.insert(vni(100), numbered_mac(i), entry("10.0.0.2", None))
+            .unwrap();
+    }
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.kernel_snapshot().fdb_len(), TOTAL as usize);
+
+    // At shutdown, omit the VXLAN self leg on 600 rows and omit the whole row
+    // on the other 450 rows (total 1,050 > per-pass cap of 1,000).
+    for i in 1..=600 {
+        h.handle
+            .omit_remote_self_in_next_dump(vni(100), None, numbered_mac(i));
+    }
+    for i in 601..=TOTAL {
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), None, numbered_mac(i));
+    }
+
+    let handle = h.handle.clone();
+    let lookups_before = handle.remote_fdb_lookup_calls();
+    h.shutdown().await;
+
+    assert_eq!(
+        handle.remote_fdb_lookup_calls() - lookups_before,
+        u64::from(TOTAL),
+        "shutdown drain must confirm every partial and missing row without the per-pass cap"
+    );
+    assert_eq!(
+        handle.kernel_snapshot().fdb_len(),
+        0,
+        "shutdown drain must remove every confirmed row, leaving zero rows behind"
+    );
+}
+
 #[path = "reconcile_actor/edited_vrf.rs"]
 mod edited_vrf;
 #[path = "reconcile_actor/rekey_vrf.rs"]

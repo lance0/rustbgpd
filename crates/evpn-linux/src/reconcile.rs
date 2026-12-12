@@ -451,6 +451,50 @@ fn unproven_master_only(entry: &crate::snapshot::KernelFdbEntry) -> bool {
 /// `(VNI, MAC)` key set used by the scoped tracked-SELF ledger.
 type FdbKeySet = BTreeSet<(EvpnInstanceId, MacAddress)>;
 
+/// Maximum keyed `RTM_GETNEIGH` confirmation lookups issued per normal
+/// reconcile pass when a full `AF_BRIDGE` dump returns partial or suspect
+/// entries for owned/adopted remote MACs. Remaining keys wait for one
+/// soon follow-up pass without growing backoff.
+const MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS: usize = 1_000;
+
+/// Outcome of `ReconcileActor::confirm_missing_owned_remote_fdb`.
+struct RemoteFdbConfirm {
+    /// Owned `(VNI, MAC)` keys that could not be confirmed this pass (above
+    /// the per-pass cap, lookup failed, or backing off from a prior lookup
+    /// error). Kept untouched in `owned`, excluded from relinquish/retire/plan.
+    unconfirmed: FdbKeySet,
+    /// Keys whose keyed lookup failed or is backing off in `state.retry`, so
+    /// `apply_plan` preserves their retry entries.
+    retry_keys: FdbKeySet,
+    /// Remaining keyed-lookup budget for this pass (shared with `reap_adopted_fdb`).
+    remaining_budget: Option<usize>,
+    /// True once a lookup error stopped further confirmation lookups this pass.
+    lookup_failed: bool,
+}
+
+/// True when the full-dump `row` for an owned remote MAC would cause this pass
+/// to drop ownership or report a foreign takeover, so a keyed lookup must
+/// confirm kernel truth first.
+fn needs_remote_fdb_confirm(
+    owned: &OwnedEntry,
+    self_only: bool,
+    row: Option<&crate::snapshot::KernelFdbEntry>,
+    confirm_absent: bool,
+) -> bool {
+    match row {
+        None => confirm_absent || self_only,
+        Some(r) if r.is_owned_remote() => false,
+        Some(r) if self_only => {
+            let receipt_dst = match owned.kind {
+                OwnedEntryKind::SingleDst { dst, .. } => Some(dst),
+                OwnedEntryKind::FdbNhg { .. } => None,
+            };
+            !(r.is_repaired_self() && r.dst == receipt_dst)
+        }
+        Some(_) => true,
+    }
+}
+
 /// `(VNI, MAC)` targeted by a remote-FDB plan op, if the op programs one.
 /// Used to suppress pair planning for a key whose self-only receipt was
 /// relinquished this pass.
@@ -1113,6 +1157,10 @@ struct ActorState {
     /// would spin the biased select branch and starve the
     /// periodic / retry / shutdown work that follows it.
     event_stream_open: bool,
+    /// When keyed remote-FDB confirmation hits the per-pass lookup cap
+    /// (`MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS`), schedule one soon follow-up
+    /// pass (no growing backoff) to finish confirming the remaining keys.
+    confirm_remote_fdb_followup: Option<Instant>,
 }
 
 impl ActorState {
@@ -1166,6 +1214,7 @@ impl ActorState {
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
             event_stream_open: true,
+            confirm_remote_fdb_followup: None,
             nh_id_alloc: crate::nh_id_alloc::NhIdAllocator::new(),
             groups: crate::group_state::GroupOwnedMap::new(),
             l3_groups: crate::group_state::L3FdbNhgOwnedMap::new(),
@@ -1276,7 +1325,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         .any(|state| *state == PendingDeleteState::HeldByReference)
                 })
                 .map(|last| last + self.config.periodic_dump);
-            let retry_due = retry_due.into_iter().chain(held_delete_due).min();
+            let retry_due = retry_due
+                .into_iter()
+                .chain(held_delete_due)
+                .chain(self.state.confirm_remote_fdb_followup)
+                .min();
 
             tokio::select! {
                 biased;
@@ -1469,15 +1522,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// One reconcile pass: probe → dump → diff → apply → emit report.
     async fn reconcile_once(&mut self, from_periodic_tick: bool) {
         let pass_start_ms = self.state.now_ms();
+        self.state.confirm_remote_fdb_followup = None;
         self.reconcile_pass(from_periodic_tick).await;
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
         self.state.inventory_retry.defer_due(self.state.now_ms());
-        // A due L3 retry skipped by a guard (foreign block, lookup failure,
-        // unverified scope, or non-ready VRF) would otherwise stay past-due
-        // and re-wake the actor immediately in a hot loop. Use `pass_start_ms`
-        // so a retry that only became due while a slow pass was running is
-        // never pushed back before it had a chance to run.
+        // A due L2 or L3 retry skipped by a guard (foreign block, lookup
+        // failure, unverified scope, or non-ready instance/VRF) would
+        // otherwise stay past-due and re-wake the actor immediately in a hot
+        // loop. Use `pass_start_ms` so a retry that only became due while a
+        // slow pass was running is never pushed back before it had a chance
+        // to run.
+        self.state.retry.defer_due(pass_start_ms);
         self.state.l3_retry.defer_due(pass_start_ms);
         // The run loop wakes at the held-delete deadline. A pass that ends
         // without a counted check (unreadable inventory, failed check next to
@@ -1567,7 +1623,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let ip_vrf_routes = self.observed(InventoryRead::RouteObservations, routes);
         self.state.progress.checkpoint();
 
-        let snapshot = match self.dataplane.dump_snapshot().await {
+        let mut snapshot = match self.dataplane.dump_snapshot().await {
             Ok(s) => {
                 self.inventory_ready(InventoryRead::Snapshot);
                 s
@@ -1842,6 +1898,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
+        // Confirm owned remote MACs whose snapshot row would cause this pass
+        // to drop ownership or report a foreign takeover (e.g. a full
+        // `AF_BRIDGE` dump that silently skipped the VXLAN `self` leg while
+        // returning the bridge-master leg). Confirmed live rows are spliced
+        // back into `snapshot` once before any ownership or diff decision.
+        let remote_fdb_confirm = self
+            .confirm_missing_owned_remote_fdb(
+                &mut snapshot,
+                Some(MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS),
+                false,
+            )
+            .await;
+
         // Scoped tracked-SELF repair runs before the normal failing
         // pass: a tracked scalar MAC whose VXLAN SELF leg vanished
         // leaves only unproven `extern_learn` masters behind, which the
@@ -1850,14 +1919,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // are excluded from later foreign-takeover counting, and a
         // receipt relinquished here keeps its key out of pair planning
         // so a replacement is never promoted.
-        let (scoped_self, suppressed_self) = self
+        let (mut scoped_self, mut suppressed_self) = self
             .reconcile_tracked_self_legs(
                 intent.remote_macs.as_ref(),
                 intent.instances.as_ref(),
                 &snapshot,
                 &probes,
+                &remote_fdb_confirm.unconfirmed,
             )
             .await;
+        scoped_self.extend(remote_fdb_confirm.unconfirmed.iter().copied());
+        suppressed_self.extend(remote_fdb_confirm.unconfirmed.iter().copied());
 
         // LAN-283 rule 2 (relinquish on foreign replacement): a key
         // we own whose live kernel row is no longer extern_learned
@@ -2154,7 +2226,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             )
         });
         let (applied, failed) = self
-            .apply_plan(&plan, intent.remote_macs.as_ref(), &snapshot)
+            .apply_plan(
+                &plan,
+                intent.remote_macs.as_ref(),
+                &snapshot,
+                &remote_fdb_confirm.retry_keys,
+            )
             .await;
         // Runs after apply so a group torn down this pass (intent
         // withdrawal → RemoveFdbNhg) is already gone from owned state
@@ -2289,6 +2366,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
             !failed.is_empty(),
+            remote_fdb_confirm.remaining_budget,
+            remote_fdb_confirm.lookup_failed,
         )
         .await;
 
@@ -3303,6 +3382,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         plan: &Plan,
         desired: &RemoteMacTable,
         snapshot: &KernelSnapshot,
+        lookup_retry_keys: &FdbKeySet,
     ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
@@ -3361,7 +3441,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
-        self.state.retry.retain(|key| planned_fdb.contains(key));
+        self.state
+            .retry
+            .retain(|key| planned_fdb.contains(key) || lookup_retry_keys.contains(key));
         self.state
             .flood_retry
             .retain(|key| planned_flood.contains(key));
@@ -5148,6 +5230,116 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// Returns the keys this pass took responsibility for and the keys
     /// whose plan must be suppressed because their receipt was
     /// relinquished.
+    /// Confirm owned remote MACs whose full-dump entry in `snapshot` would
+    /// cause ownership retirement or a foreign-takeover relinquish.
+    ///
+    /// - When `confirm_absent` is `false` (normal reconcile pass), completely
+    ///   missing non-`repaired_self` rows are NOT looked up: wanted rows
+    ///   re-install via `compute_diff` (so a whole-device flush recovers at
+    ///   full speed), withdrawn `SingleDst` rows keep ownership, and withdrawn
+    ///   `FdbNhg` rows issue `RemoveFdbNhg` directly.
+    /// - When `confirm_absent` is `true` (shutdown drain, where there is no
+    ///   later pass), completely missing rows are also confirmed so shutdown
+    ///   does not leave omitted rows behind; `repaired_self` keys are skipped
+    ///   because shutdown drains them directly via `apply_remote_self`.
+    async fn confirm_missing_owned_remote_fdb(
+        &mut self,
+        snapshot: &mut KernelSnapshot,
+        limit: Option<usize>,
+        confirm_absent: bool,
+    ) -> RemoteFdbConfirm {
+        let candidates: Vec<(EvpnInstanceId, Option<u16>, MacAddress)> = self
+            .state
+            .owned
+            .iter()
+            .filter_map(|(&(vni, mac), owned)| {
+                let self_only = self.state.repaired_self.contains(&(vni, owned.vlan, mac));
+                if confirm_absent && self_only {
+                    return None;
+                }
+                let row = snapshot.find_fdb_in_vlan(vni, mac, owned.vlan);
+                needs_remote_fdb_confirm(owned, self_only, row, confirm_absent)
+                    .then_some((vni, owned.vlan, mac))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return RemoteFdbConfirm {
+                unconfirmed: BTreeSet::new(),
+                retry_keys: BTreeSet::new(),
+                remaining_budget: limit,
+                lookup_failed: false,
+            };
+        }
+
+        let now_ms = self.state.now_ms();
+        let mut unconfirmed = BTreeSet::new();
+        let mut retry_keys = BTreeSet::new();
+        let mut remaining_budget = limit;
+        let mut lookup_failed = false;
+
+        for (idx, (vni, vlan, mac)) in candidates.iter().copied().enumerate() {
+            self.state.progress.checkpoint();
+            if remaining_budget == Some(0) {
+                for &(rem_vni, _, rem_mac) in &candidates[idx..] {
+                    unconfirmed.insert((rem_vni, rem_mac));
+                }
+                self.state.confirm_remote_fdb_followup =
+                    Some(Instant::now() + self.config.coalesce_window);
+                break;
+            }
+            if !confirm_absent
+                && self
+                    .state
+                    .retry
+                    .next_due_for((vni, mac))
+                    .is_some_and(|due| due > now_ms)
+            {
+                unconfirmed.insert((vni, mac));
+                retry_keys.insert((vni, mac));
+                continue;
+            }
+            if let Some(rem) = remaining_budget.as_mut() {
+                *rem = rem.saturating_sub(1);
+            }
+            match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
+                Ok(Some(entry)) => {
+                    snapshot.insert_fdb(vni, entry);
+                    self.state.retry.record_success((vni, mac));
+                }
+                Ok(None) => {
+                    snapshot.remove_fdb_in_vlan(vni, mac, vlan);
+                    self.state.retry.record_success((vni, mac));
+                }
+                Err(error) => {
+                    lookup_failed = true;
+                    if !confirm_absent {
+                        self.state.retry.record_failure((vni, mac), now_ms);
+                        retry_keys.insert((vni, mac));
+                    }
+                    for &(rem_vni, _, rem_mac) in &candidates[idx..] {
+                        unconfirmed.insert((rem_vni, rem_mac));
+                    }
+                    tracing::warn!(
+                        %error,
+                        ?vni,
+                        %mac,
+                        ?vlan,
+                        remaining = candidates.len().saturating_sub(idx + 1),
+                        "remote FDB keyed confirmation lookup failed; keeping owned records until next read"
+                    );
+                    break;
+                }
+            }
+        }
+
+        RemoteFdbConfirm {
+            unconfirmed,
+            retry_keys,
+            remaining_budget,
+            lookup_failed,
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one receipt ledger keeps repair, withdrawal and retirement policy together"
@@ -5158,6 +5350,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         instances: &EvpnInstanceTable,
         snapshot: &KernelSnapshot,
         probes: &InstanceProbes,
+        unconfirmed: &FdbKeySet,
     ) -> (FdbKeySet, FdbKeySet) {
         enum Step {
             Apply {
@@ -5175,6 +5368,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut scoped = BTreeSet::new();
         let mut steps = Vec::new();
         for (&(vni, mac), owned) in self.state.owned.iter() {
+            if unconfirmed.contains(&(vni, mac)) {
+                continue;
+            }
             let OwnedEntryKind::SingleDst {
                 dst: receipt_dst, ..
             } = owned.kind
@@ -5453,12 +5649,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "adopted FDB reap combines claim pruning, keyed confirmation, and guarded removal in one pass"
+    )]
     async fn reap_adopted_fdb(
         &mut self,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
         pass_had_failures: bool,
+        mut remaining_budget: Option<usize>,
+        lookup_failed: bool,
     ) {
         // Any FDB-family write whose reply was lost leaves the pass's
         // view behind the kernel; no adopted-row delete may aim from it.
@@ -5517,12 +5719,46 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // eventual claim exempts it.
                 continue;
             }
-            if !snapshot
-                .find_fdb_in_vlan(vni, mac, vlan)
-                .is_some_and(|row| row.matches_adopted(dst))
-            {
-                self.state.adopted_fdb.remove(&key);
-                continue;
+            let snap_row = snapshot.find_fdb_in_vlan(vni, mac, vlan);
+            if !snap_row.is_some_and(|row| row.matches_adopted(dst)) {
+                if snap_row.is_some_and(crate::snapshot::KernelFdbEntry::is_owned_remote) {
+                    // The full dump already returned a complete owned row with
+                    // a different destination or nexthop shape: it was replaced,
+                    // not skipped by the dump. Release the adopted claim now.
+                    self.state.adopted_fdb.remove(&key);
+                    continue;
+                }
+                // The full dump returned either no row or an incomplete/unproven
+                // row (e.g. the VXLAN `self` leg was skipped during flaps);
+                // confirm via keyed lookup before forgetting it.
+                if lookup_failed {
+                    break;
+                }
+                if remaining_budget == Some(0) {
+                    self.state.confirm_remote_fdb_followup =
+                        Some(Instant::now() + self.config.coalesce_window);
+                    break;
+                }
+                if let Some(rem) = remaining_budget.as_mut() {
+                    *rem = rem.saturating_sub(1);
+                }
+                match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
+                    Ok(Some(row)) if row.matches_adopted(dst) => {}
+                    Ok(_) => {
+                        self.state.adopted_fdb.remove(&key);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            ?vni,
+                            %mac,
+                            ?vlan,
+                            "adopted FDB keyed confirmation lookup failed; keeping record until next read"
+                        );
+                        break;
+                    }
+                }
             }
             let current = || matches!(self.intent_rx.has_changed(), Ok(false));
             match self
@@ -6895,7 +7131,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // failure, fail closed: skip the FDB drain entirely (the
             // rows carry our durable extern_learn marker, so the next
             // startup's adoption sweep owns the cleanup).
-            let drain_snapshot = match self.dataplane.dump_snapshot().await {
+            let mut drain_snapshot = match self.dataplane.dump_snapshot().await {
                 Ok(s) => Some(s),
                 Err(e) => {
                     tracing::warn!(
@@ -6981,6 +7217,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 } else {
                     Vec::new()
                 };
+            let drain_unconfirmed =
+                if !fdb_drain_stopped && let Some(snapshot) = drain_snapshot.as_mut() {
+                    // No later pass after shutdown: confirm every missing or
+                    // partial owned row within the shutdown drain timeout (no
+                    // per-pass cap; stops at the first lookup error).
+                    self.confirm_missing_owned_remote_fdb(snapshot, None, true)
+                        .await
+                        .unconfirmed
+                } else {
+                    BTreeSet::new()
+                };
             let owned_drain: Vec<(EvpnInstanceId, MacAddress, Option<u16>, OwnedEntryKind)> =
                 if drain_snapshot.is_some() && !fdb_drain_stopped {
                     self.state
@@ -6989,6 +7236,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         .filter(|entry| {
                             let (&(vni, mac), owned) = *entry;
                             !self.state.repaired_self.contains(&(vni, owned.vlan, mac))
+                                && !drain_unconfirmed.contains(&(vni, mac))
                         })
                         .map(|(&(vni, mac), entry)| (vni, mac, entry.vlan, entry.kind.clone()))
                         .collect()

@@ -665,6 +665,16 @@ impl Dataplane for LinuxDataplane {
         l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs, prior_tables).await
     }
 
+    async fn lookup_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+    ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
+        let cache = self.link_cache.lock().await.clone();
+        fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan).await
+    }
+
     async fn lookup_l3_vxlan_fdb(
         &mut self,
         vrf_id: IpVrfId,

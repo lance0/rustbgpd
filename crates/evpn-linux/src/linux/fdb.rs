@@ -491,6 +491,31 @@ async fn read_guard_rows(
     Ok(rows.finish())
 }
 
+/// Confirm one L2 remote FDB entry `(vni, vlan, mac)` via two keyed
+/// `RTM_GETNEIGH` lookups (`bridge` master leg + VXLAN `self` leg) folded
+/// through the same [`DumpRows`] parser as a full dump. Does not fall back
+/// to a full dump, because a full dump can omit the live row being confirmed.
+pub(crate) async fn lookup_remote_fdb(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
+    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    let read = GuardRead::pair(&target, vni, mac, GuardScope::Exact(vlan));
+    let Ok(result) =
+        tokio::time::timeout(DUMP_TIMEOUT, read_guard_rows(fdb_request, cache, read)).await
+    else {
+        fdb_request.retire().await;
+        return Err(DataplaneError::Other(format!(
+            "remote FDB keyed lookup exceeded {DUMP_TIMEOUT:?}"
+        )));
+    };
+    let mut dump = result?;
+    Ok(dump.unicast.remove(&(vni, vlan, mac)))
+}
+
 /// Recheck every foreign row in the mutation's scope before writing.
 ///
 /// The bridge key is shared across ports, so the exact lookup returns a
