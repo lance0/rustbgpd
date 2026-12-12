@@ -19,19 +19,20 @@ use prometheus::{
 // A deletion must not collect a whole family: a `PeerVec` keeps a
 // peer-label -> child index that the prometheus builder fills on a miss
 // (`MetricVecBuilder::build` runs once per child, under the live vec's
-// write lock). A hit costs what it did before: one hash and one read
-// lock. The registered vec is the one exposed to `gather()`; the live vec
-// only serves `with_label_values` and mirrors the same children.
+// write lock). A hit costs what it did before: one hash and one read lock.
+// The live vec is what the registry gathers. The factory vec only builds
+// the child; `build` removes it from the factory at once, so the factory
+// holds nothing between builds, and every series exists once, in the live
+// vec and in the index.
 //
-// Lock order: a build takes the live vec, then the registered vec, then the
-// index. Reaping takes the index (removing the peer's entry) and releases
-// it before touching either vec. Never hold the index across a vec lock.
+// Lock order: a build takes the live vec, then the factory vec, then the
+// index. Reaping selects the peer's entries under the index lock, releases
+// it, then removes from the live vec. Never hold the index across a vec
+// lock.
 //
-// Reap order: remove from the registered vec first, then from the live vec.
-// Reversed, a writer between the two removals misses in the live vec, and
-// its build pulls the still-registered child; the second removal then
-// detaches it and the series never shows again. With registered first, a
-// racing write is lost at worst, exactly as before.
+// Removal order is index first, then the live vec: a child rebuilt between
+// the two is indexed and live; the reverse order can leave it live but no
+// longer indexed.
 
 type PeerChildIndex<M> = Arc<Mutex<std::collections::HashMap<Box<str>, Vec<M>>>>;
 
@@ -39,13 +40,10 @@ fn peer_label_position(label_names: &[&str]) -> usize {
     label_names
         .iter()
         .position(|name| *name == "peer")
-        .expect("peer-labelled metric vector must declare a peer label")
+        .expect("peer-labeled metric vector must declare a peer label")
 }
 
-fn rebuild_label_values<M: prometheus::core::Metric>(
-    child: &M,
-    label_names: &[String],
-) -> Vec<String> {
+fn rebuild_label_values<M: Metric>(child: &M, label_names: &[String]) -> Vec<String> {
     let metric = child.metric();
     label_names
         .iter()
@@ -60,7 +58,7 @@ fn rebuild_label_values<M: prometheus::core::Metric>(
         .collect()
 }
 
-fn child_has_label<M: prometheus::core::Metric>(child: &M, name: &str, value: &str) -> bool {
+fn child_has_label<M: Metric>(child: &M, name: &str, value: &str) -> bool {
     child
         .metric()
         .get_label()
@@ -68,261 +66,263 @@ fn child_has_label<M: prometheus::core::Metric>(child: &M, name: &str, value: &s
         .any(|label| label.name() == name && label.value() == value)
 }
 
-#[derive(Clone)]
-struct RecordingCounter {
-    registered: IntCounterVec,
-    index: PeerChildIndex<IntCounter>,
-    peer_index: usize,
+fn index_child<M>(index: &PeerChildIndex<M>, peer: &str, child: M) {
+    match index
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(Box::<str>::from(peer))
+    {
+        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().push(child),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(vec![child]);
+        }
+    }
 }
 
-impl prometheus::core::MetricVecBuilder for RecordingCounter {
-    type M = IntCounter;
-    type P = Opts;
+/// The concrete vec a peer family builds children from. It holds no child
+/// between builds.
+pub(crate) trait PeerFactory<M>: Clone + Send + Sync + Sized {
+    fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self>;
+    fn child(&self, vals: &[&str]) -> prometheus::Result<M>;
+    fn metric_type() -> prometheus::proto::MetricType;
+}
 
-    fn build<V: AsRef<str>>(&self, _: &Opts, vals: &[V]) -> prometheus::Result<IntCounter> {
-        let vals: Vec<&str> = vals.iter().map(AsRef::as_ref).collect();
-        let child = self.registered.get_metric_with_label_values(&vals)?;
-        let peer = vals[self.peer_index];
-        match self
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(Box::<str>::from(peer))
-        {
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                slot.get_mut().push(child.clone());
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(vec![child.clone()]);
-            }
-        }
+impl PeerFactory<IntCounter> for IntCounterVec {
+    fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
+        IntCounterVec::new(opts, label_names)
+    }
+
+    fn child(&self, vals: &[&str]) -> prometheus::Result<IntCounter> {
+        let child = self.get_metric_with_label_values(vals)?;
+        self.remove_label_values(vals)?;
         Ok(child)
+    }
+
+    fn metric_type() -> prometheus::proto::MetricType {
+        prometheus::proto::MetricType::COUNTER
+    }
+}
+
+impl PeerFactory<IntGauge> for IntGaugeVec {
+    fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
+        IntGaugeVec::new(opts, label_names)
+    }
+
+    fn child(&self, vals: &[&str]) -> prometheus::Result<IntGauge> {
+        let child = self.get_metric_with_label_values(vals)?;
+        self.remove_label_values(vals)?;
+        Ok(child)
+    }
+
+    fn metric_type() -> prometheus::proto::MetricType {
+        prometheus::proto::MetricType::GAUGE
     }
 }
 
 #[derive(Clone)]
-struct RecordingGauge {
-    registered: IntGaugeVec,
-    index: PeerChildIndex<IntGauge>,
+struct Recording<F, M> {
+    factory: F,
+    index: PeerChildIndex<M>,
     peer_index: usize,
 }
 
-impl prometheus::core::MetricVecBuilder for RecordingGauge {
-    type M = IntGauge;
+impl<F, M> prometheus::core::MetricVecBuilder for Recording<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    type M = M;
     type P = Opts;
 
-    fn build<V: AsRef<str>>(&self, _: &Opts, vals: &[V]) -> prometheus::Result<IntGauge> {
+    fn build<V: AsRef<str>>(&self, _: &Opts, vals: &[V]) -> prometheus::Result<M> {
         let vals: Vec<&str> = vals.iter().map(AsRef::as_ref).collect();
-        let child = self.registered.get_metric_with_label_values(&vals)?;
+        let child = self.factory.child(&vals)?;
         let peer = vals[self.peer_index];
-        match self
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(Box::<str>::from(peer))
-        {
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                slot.get_mut().push(child.clone());
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(vec![child.clone()]);
-            }
-        }
+        index_child(&self.index, peer, child.clone());
         Ok(child)
     }
 }
 
-macro_rules! define_peer_vec {
-    ($name:ident, $child:ty, $registered:ty, $recording:ident, $metric_type:expr) => {
-        #[derive(Clone)]
-        pub(crate) struct $name {
-            registered: $registered,
-            live: prometheus::core::MetricVec<$recording>,
-            index: PeerChildIndex<$child>,
-            label_names: Arc<Vec<String>>,
-            peer_index: usize,
-        }
-
-        impl $name {
-            pub(crate) fn new(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
-                let opts = opts
-                    .variable_labels(label_names.iter().map(|name| (*name).to_owned()).collect());
-                let registered = <$registered>::new(opts.clone(), label_names)?;
-                let peer_index = peer_label_position(label_names);
-                let index: PeerChildIndex<$child> =
-                    Arc::new(Mutex::new(std::collections::HashMap::new()));
-                let live = prometheus::core::MetricVec::create(
-                    $metric_type,
-                    $recording {
-                        registered: registered.clone(),
-                        index: Arc::clone(&index),
-                        peer_index,
-                    },
-                    opts,
-                )?;
-                Ok(Self {
-                    registered,
-                    live,
-                    index,
-                    label_names: Arc::new(
-                        label_names.iter().map(|name| (*name).to_owned()).collect(),
-                    ),
-                    peer_index,
-                })
-            }
-
-            pub(crate) fn with_label_values<V: AsRef<str> + std::fmt::Debug>(
-                &self,
-                vals: &[V],
-            ) -> $child {
-                self.live.with_label_values(vals)
-            }
-
-            pub(crate) fn remove_label_values<V: AsRef<str> + std::fmt::Debug>(
-                &self,
-                vals: &[V],
-            ) -> prometheus::Result<()> {
-                let peer = vals[self.peer_index].as_ref().to_owned();
-                {
-                    let mut index = self
-                        .index
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(children) = index.get_mut(peer.as_str()) {
-                        let names = &self.label_names;
-                        children.retain(|child| {
-                            let metric = child.metric();
-                            !names.iter().zip(vals).all(|(name, value)| {
-                                metric.get_label().iter().any(|label| {
-                                    label.name() == name.as_str() && label.value() == value.as_ref()
-                                })
-                            })
-                        });
-                        if children.is_empty() {
-                            index.remove(peer.as_str());
-                        }
-                    }
-                }
-                self.registered.remove_label_values(vals)?;
-                let _ = self.live.remove_label_values(vals);
-                Ok(())
-            }
-
-            fn take_index(&self, peer: &str) -> Vec<$child> {
-                self.index
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(peer)
-                    .unwrap_or_default()
-            }
-
-            /// Remove every series this peer owns in the family.
-            pub(crate) fn reap_peer(&self, peer: &str) -> usize {
-                let entries = self.take_index(peer);
-                self.reap_entries(&entries)
-            }
-
-            fn reap_entries(&self, entries: &[$child]) -> usize {
-                let mut removed = 0;
-                for child in entries {
-                    #[cfg(test)]
-                    REAP_SERIES_VISITED.set(REAP_SERIES_VISITED.get() + 1);
-                    let vals = rebuild_label_values(child, &self.label_names);
-                    if self.registered.remove_label_values(&vals).is_ok() {
-                        removed += 1;
-                    }
-                    let _ = self.live.remove_label_values(&vals);
-                }
-                removed
-            }
-
-            #[cfg(test)]
-            #[allow(
-                dead_code,
-                reason = "the macro emits this for both metric kinds; tests drive one"
-            )]
-            pub(crate) fn index_len(&self, peer: &str) -> usize {
-                self.index
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(peer)
-                    .map_or(0, Vec::len)
-            }
-
-            #[cfg(test)]
-            #[allow(
-                dead_code,
-                reason = "the macro emits this for both metric kinds; tests drive one"
-            )]
-            pub(crate) fn reap_peer_with_hook<F: FnOnce()>(&self, peer: &str, hook: F) -> usize {
-                let entries = self.take_index(peer);
-                let mut hook = Some(hook);
-                let mut removed = 0;
-                for child in &entries {
-                    REAP_SERIES_VISITED.set(REAP_SERIES_VISITED.get() + 1);
-                    let vals = rebuild_label_values(child, &self.label_names);
-                    if self.registered.remove_label_values(&vals).is_ok() {
-                        removed += 1;
-                    }
-                    if let Some(hook) = hook.take() {
-                        hook();
-                    }
-                    let _ = self.live.remove_label_values(&vals);
-                }
-                removed
-            }
-        }
-
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(stringify!($name))
-            }
-        }
-
-        impl Collector for $name {
-            fn desc(&self) -> Vec<&Desc> {
-                self.live.desc()
-            }
-
-            fn collect(&self) -> Vec<MetricFamily> {
-                self.live.collect()
-            }
-        }
-    };
+pub(crate) struct PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    live: prometheus::core::MetricVec<Recording<F, M>>,
+    index: PeerChildIndex<M>,
+    label_names: Arc<Vec<String>>,
+    peer_index: usize,
 }
 
-define_peer_vec!(
-    PeerCounterVec,
-    IntCounter,
-    IntCounterVec,
-    RecordingCounter,
-    prometheus::proto::MetricType::COUNTER
-);
-define_peer_vec!(
-    PeerGaugeVec,
-    IntGauge,
-    IntGaugeVec,
-    RecordingGauge,
-    prometheus::proto::MetricType::GAUGE
-);
+pub(crate) type PeerCounterVec = PeerVec<IntCounterVec, IntCounter>;
+pub(crate) type PeerGaugeVec = PeerVec<IntGaugeVec, IntGauge>;
 
-impl PeerCounterVec {
+impl<F, M> Clone for PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            live: self.live.clone(),
+            index: Arc::clone(&self.index),
+            label_names: Arc::clone(&self.label_names),
+            peer_index: self.peer_index,
+        }
+    }
+}
+
+impl<F, M> std::fmt::Debug for PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerVec")
+    }
+}
+
+impl<F, M> Collector for PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    fn desc(&self) -> Vec<&Desc> {
+        self.live.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.live.collect()
+    }
+}
+
+impl<F, M> PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    pub(crate) fn new(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
+        let peer_index = peer_label_position(label_names);
+        let index: PeerChildIndex<M> = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let opts =
+            opts.variable_labels(label_names.iter().map(|name| (*name).to_owned()).collect());
+        let factory = F::create_factory(opts.clone(), label_names)?;
+        let live = prometheus::core::MetricVec::create(
+            F::metric_type(),
+            Recording {
+                factory,
+                index: Arc::clone(&index),
+                peer_index,
+            },
+            opts,
+        )?;
+        Ok(Self {
+            live,
+            index,
+            label_names: Arc::new(label_names.iter().map(|name| (*name).to_owned()).collect()),
+            peer_index,
+        })
+    }
+
+    pub(crate) fn with_label_values<V: AsRef<str> + std::fmt::Debug>(&self, vals: &[V]) -> M {
+        self.live.with_label_values(vals)
+    }
+
+    pub(crate) fn remove_label_values<V: AsRef<str> + std::fmt::Debug>(
+        &self,
+        vals: &[V],
+    ) -> prometheus::Result<()> {
+        let peer = vals[self.peer_index].as_ref().to_owned();
+        {
+            let mut index = self
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(children) = index.get_mut(peer.as_str()) {
+                let names = &self.label_names;
+                children.retain(|child| {
+                    let metric = child.metric();
+                    !names.iter().zip(vals).all(|(name, value)| {
+                        metric.get_label().iter().any(|label| {
+                            label.name() == name.as_str() && label.value() == value.as_ref()
+                        })
+                    })
+                });
+                if children.is_empty() {
+                    index.remove(peer.as_str());
+                }
+            }
+        }
+        self.live.remove_label_values(vals)
+    }
+
+    fn take_index(&self, peer: &str) -> Vec<M> {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(peer)
+            .unwrap_or_default()
+    }
+
+    /// Take this family's children matching `label == value` out of `peer`'s
+    /// index entry, leaving the rest in place. Releasing the key only when
+    /// the entry is empty lets another actor's reap of the same peer
+    /// proceed without either one restoring the other's children.
+    fn take_where(&self, peer: &str, label: &str, value: &str) -> Vec<M> {
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(children) = index.get_mut(peer) else {
+            return Vec::new();
+        };
+        let mut matching = Vec::new();
+        children.retain(|child| {
+            if child_has_label(child, label, value) {
+                matching.push(child.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if children.is_empty() {
+            index.remove(peer);
+        }
+        matching
+    }
+
+    /// Remove every series this peer owns in the family.
+    pub(crate) fn reap_peer(&self, peer: &str) -> usize {
+        let entries = self.take_index(peer);
+        self.reap_entries(&entries)
+    }
+
     /// Remove this peer's series whose `label` equals `value`.
     pub(crate) fn reap_peer_where(&self, peer: &str, label: &str, value: &str) -> usize {
-        let entries = self.take_index(peer);
-        let (matching, remaining): (Vec<_>, Vec<_>) = entries
-            .into_iter()
-            .partition(|child| child_has_label(child, label, value));
-        let removed = self.reap_entries(&matching);
-        if !remaining.is_empty() {
-            self.index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(Box::<str>::from(peer))
-                .or_default()
-                .extend(remaining);
+        let matching = self.take_where(peer, label, value);
+        self.reap_entries(&matching)
+    }
+
+    fn reap_entries(&self, entries: &[M]) -> usize {
+        let mut removed = 0;
+        for child in entries {
+            #[cfg(test)]
+            REAP_SERIES_VISITED.set(REAP_SERIES_VISITED.get() + 1);
+            let vals = rebuild_label_values(child, &self.label_names);
+            if self.live.remove_label_values(&vals).is_ok() {
+                removed += 1;
+            }
         }
         removed
+    }
+
+    #[cfg(test)]
+    fn index_len(&self, peer: &str) -> usize {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .map_or(0, Vec::len)
     }
 }
 
@@ -12274,8 +12274,6 @@ mod tests {
             .collect()
     }
 
-    /// Deleting one peer must not visit series that belong to other peers:
-    /// the work is the same with 8 and with 32 peers present.
     /// The per-peer index must not grow when one series is repeatedly
     /// created and removed.
     #[test]
@@ -12291,20 +12289,31 @@ mod tests {
         assert_eq!(m.0.state_transitions.index_len("10.0.0.1"), 1);
     }
 
-    /// A write between the registered and live removals must not revive the
-    /// detached child: registered goes first.
+    /// The peer manager reaps the import direction while the RIB actor reaps
+    /// the export direction of the same peer. Selecting one direction must
+    /// leave the other's index entry in place so neither reap restores the
+    /// other's removed series.
     #[test]
-    fn reap_removes_the_registered_series_before_the_live_one() {
+    fn direction_reaps_of_one_peer_do_not_restore_each_other() {
         let m = BgpMetrics::with_registry(Registry::new());
         let peer = "10.0.0.1";
-        m.record_message_sent(peer, "update");
-        m.0.messages_sent.reap_peer_with_hook(peer, || {
-            m.record_message_sent(peer, "update");
-        });
+        m.record_policy_routes(peer, "ingress-filter", "import", "permit");
+        m.record_policy_routes(peer, "egress-filter", "export", "permit");
+        // The peer manager selects import; the RIB actor's export reap runs
+        // before the import removal, then the import removal runs.
+        let import = m.0.policy_routes.take_where(peer, "direction", "import");
+        m.0.policy_routes
+            .reap_peer_where(peer, "direction", "export");
+        m.0.policy_routes.reap_entries(&import);
         assert_eq!(
-            m.0.messages_sent.with_label_values(&[peer, "update"]).get(),
+            m.0.policy_routes.index_len(peer),
             0,
-            "a racing write must not leave the old child live"
+            "neither direction may stay in the index"
+        );
+        assert!(
+            series_for_peer(&m, peer).is_empty(),
+            "neither direction may stay in the scrape: {:?}",
+            series_for_peer(&m, peer)
         );
     }
 
@@ -12329,6 +12338,8 @@ mod tests {
         assert!(gather_text(&m).contains("bgp_messages_sent_total{"));
     }
 
+    /// Deleting one peer must not visit series that belong to other peers:
+    /// the work is the same with 8 and with 32 peers present.
     #[test]
     fn reap_visits_no_more_series_as_the_fleet_grows() {
         fn visited(peers: usize) -> usize {
