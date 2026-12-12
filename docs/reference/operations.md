@@ -888,6 +888,18 @@ What happens:
    request means the session accepted it, not that the peer has finished
    replaying its routes.
 
+   A session that missed its state query has 500 ms to accept the request,
+   then one retry from two seconds of retry time that all peers of the
+   operation share. Readiness is served during the wait. If the session has
+   ended, the change stands and the refresh stays owed. If a live session
+   never answers, a policy edit fails and is rolled back. A rollback gives
+   the remaining peers their prior policy back before it reports such a
+   failure. A rollback or an in-place neighbor update that ends this way is
+   `known_divergence`, because routes accepted under the other policy may
+   remain, and takes the
+   [recovery fence](../how-to/settlement-watchdog.md#the-fence-reasons).
+   An honor-knob change names the peer in its partial receipt instead.
+
 Outside configuration transactions, a pending neighbor inventory or detail
 snapshot allows a bounded batch of policy-statistics reads to proceed while
 session-state replies are outstanding. Additional neighbor snapshots wait their

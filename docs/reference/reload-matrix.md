@@ -348,8 +348,10 @@ effective import policy. If the connection drops before replay finishes,
 rustbgpd withdraws routes from **every family on that peer**, even if only one
 family still owes a replay. It withdraws on disconnect if the change already
 committed, or at commit if the connection dropped first. The same rule applies
-when a state query timed out and the refresh was deferred. Rollback cancels
-the withdrawal for that edit, not a replay still due for an earlier commit.
+when the session was already ending and did not accept the refresh request. A
+missed state query alone does not defer the request: the daemon asks the
+session anyway. Rollback cancels the withdrawal for that edit, not a replay
+still due for an earlier commit.
 
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when
@@ -617,8 +619,9 @@ is left behind when:
   or
 - it took the new chains but still owes follow-up work: the RIB rejected its
   new export chain, or the Route Refresh that re-evaluates its `Adj-RIB-In`
-  was rejected or withheld because its session state query was not
-  answered. A peer positively known to be down owes no refresh and is not
+  was rejected, was not answered, or is still owed because the session ended
+  first. A missed session state query alone does not leave a peer behind. A
+  peer positively known to be down owes no refresh and is not
   reported; it re-establishes under the new chains.
 
 The reload receipt reports that step as `known_partial`. The step's `[global]`
