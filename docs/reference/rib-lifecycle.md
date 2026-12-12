@@ -985,8 +985,11 @@ changed sessions to the RIB, which moves them by one of three paths.
     an outbound prefix limit.
 - **Shared cohort in an authoritative batch.** When a reload or rollback
   moves one group to a new destination and the Loc-RIB holds at least
-  10,000 winners, the RIB can build the destination across several turns. The movers must export a single best path and send
-  only IPv4 unicast or only IPv6 unicast. Each export chain can contain
+  10,000 winners, the RIB can build the destination across several turns.
+  The movers must export a single best path and send the same families:
+  IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
+  one page budget. A selection deferral that can hold either sendable
+  family rules out this build. Each export chain can contain
   at most one policy with up to two terms. A term can test an inline prefix,
   local preference, MED or RPKI state, or match unconditionally. It can deny
   the route or permit it with up to two literal standard-community additions.
@@ -1014,7 +1017,7 @@ changed sessions to the RIB, which moves them by one of three paths.
   the destination. Inventory comparison, membership and outbound commit
   still run together, and the batch replies after that work finishes.
   An occupied destination already has its table. Below 10,000 winners, and
-  for larger or more complex policies, dual-stack and multi-pair batches,
+  for larger or more complex policies or batches spanning multiple groups,
   one turn builds any missing destination table, compares the tables and
   commits the members (`apply_batched_group_transition` in
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
