@@ -86,6 +86,9 @@ const NOFILE_SOFT_MIN: u64 = 4096;
 /// Number of lines tailed from `--log-file` into `logs/tail-1000.jsonl`.
 const LOG_TAIL_LINES: usize = 1000;
 
+/// Most bytes read from a seekable `--log-file` for the tail.
+const LOG_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 /// At most this many panic reports are swept into `crashes/` and each is
 /// size-capped, so a pathological crash directory cannot bloat the bundle.
 const MAX_CRASH_REPORTS: usize = 10;
@@ -626,6 +629,41 @@ fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
     lines[start..].join("\n")
+}
+
+/// Last `n` lines of `path`, reading at most `max_bytes` from a seekable
+/// file. Returns the tail and whether the byte cap left it with fewer than
+/// `n` lines. A non-seekable file (a FIFO or `/dev/stdin`) is read whole, as
+/// before; it cannot be bounded without discarding the oldest bytes.
+fn tail_file(path: &Path, n: usize, max_bytes: u64) -> std::io::Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path)?;
+    if file.stream_position().is_err() {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        return Ok((tail_lines(&text, n), false));
+    }
+    let start = file.metadata()?.len().saturating_sub(max_bytes);
+    // Start one byte early so a newline exactly at the window boundary is
+    // read and dropped, instead of dropping the complete line after it.
+    let window = if start == 0 { 0 } else { start - 1 };
+    file.seek(SeekFrom::Start(window))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = if start == 0 {
+        text.as_ref()
+    } else {
+        // The window may open inside a line and inside a multi-byte
+        // character; lossy decoding replaces the latter, and both are dropped
+        // with the partial first line.
+        text.find('\n').map_or("", |index| &text[index + 1..])
+    };
+    // Count the window's lines before joining: joining drops a final empty line.
+    let short = start > 0 && text.lines().count() < n;
+    Ok((tail_lines(text, n), short))
 }
 
 /// `[global] runtime_state_dir` from the daemon's effective-config TOML.
@@ -5393,18 +5431,25 @@ async fn run_with_deadlines(
 
     // ---- logs/ -----------------------------------------------------------
     match opts.log_file {
-        Some(log_file) => match fs::read_to_string(log_file) {
-            Ok(contents) => {
-                bundle.add(
-                    "logs/tail-1000.jsonl",
-                    redact_text(&tail_lines(&contents, LOG_TAIL_LINES)).into_bytes(),
-                );
+        Some(log_file) => match tail_file(log_file, LOG_TAIL_LINES, LOG_TAIL_MAX_BYTES) {
+            Ok((contents, short)) => {
+                let lines = contents.lines().count();
+                bundle.add("logs/tail-1000.jsonl", redact_text(&contents).into_bytes());
                 sections.insert(
                     "logs",
-                    format!(
-                        "collected (last {LOG_TAIL_LINES} lines of {})",
-                        log_file.display()
-                    ),
+                    if short {
+                        format!(
+                            "collected ({lines} lines of {}; a {LOG_TAIL_LINES}-line tail \
+                             needs more than {} MiB)",
+                            log_file.display(),
+                            LOG_TAIL_MAX_BYTES / (1024 * 1024)
+                        )
+                    } else {
+                        format!(
+                            "collected (last {LOG_TAIL_LINES} lines of {})",
+                            log_file.display()
+                        )
+                    },
                 );
             }
             Err(e) => {
@@ -7576,6 +7621,95 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             .join("\n");
         assert_eq!(tail_lines(&text, 2), "line 4\nline 5");
         assert_eq!(tail_lines(&text, 10), text);
+    }
+
+    fn write_log(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn tail_file_returns_the_last_markers_under_the_cap() {
+        let mut bytes = vec![b'f'; 1024 * 1024];
+        bytes.push(b'\n');
+        for i in 1..=5 {
+            bytes.extend_from_slice(format!("marker {i}\n").as_bytes());
+        }
+        let (_dir, path) = write_log("daemon.log", &bytes);
+        let (tail, short) = tail_file(&path, 5, 4096).unwrap();
+        let expected = (1..=5)
+            .map(|i| format!("marker {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(tail, expected);
+        assert!(!short, "five lines fit in the cap");
+    }
+
+    #[test]
+    fn tail_file_keeps_a_line_that_starts_right_after_the_window() {
+        let (_dir, path) = write_log("boundary.log", b"head\none\ntwo\n");
+        let (tail, short) = tail_file(&path, 2, 8).unwrap();
+        assert_eq!(tail, "one\ntwo");
+        assert!(!short, "the window holds both requested lines");
+    }
+
+    #[test]
+    fn tail_file_counts_a_final_empty_line_in_the_window() {
+        let (_dir, path) = write_log("empty-last.log", b"head\none\n\n");
+        let (tail, short) = tail_file(&path, 2, 5).unwrap();
+        assert_eq!(tail, "one\n");
+        assert!(!short, "the window holds both requested lines");
+    }
+
+    #[test]
+    fn tail_file_keeps_the_tail_of_invalid_utf8() {
+        let (_dir, path) = write_log("daemon.log", b"head\n\xff\nlast line\n");
+        let (tail, _) = tail_file(&path, 1000, 4096).unwrap();
+        assert!(tail.contains("last line"));
+    }
+
+    #[test]
+    fn tail_file_drops_a_partial_multibyte_first_line() {
+        let bytes = b"first\n\xc3\xa9rest\nlast\n";
+        let (_dir, path) = write_log("daemon.log", bytes);
+        let (tail, short) = tail_file(&path, 1000, 11).unwrap();
+        assert_eq!(tail, "last");
+        assert!(short, "one line cannot fill a thousand-line tail");
+    }
+
+    #[test]
+    fn tail_file_reads_a_short_file_and_an_empty_one() {
+        let (_dir, path) = write_log("short.log", b"one\ntwo\nthree\n");
+        assert_eq!(
+            tail_file(&path, 2, 4096).unwrap(),
+            ("two\nthree".to_string(), false)
+        );
+        let (_dir, empty) = write_log("empty.log", b"");
+        assert_eq!(
+            tail_file(&empty, 1000, 4096).unwrap(),
+            (String::new(), false)
+        );
+    }
+
+    #[test]
+    fn tail_file_reads_a_non_seekable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || std::fs::write(&path, b"one\ntwo\n").unwrap()
+        });
+        let (tail, short) = tail_file(&path, 1, 4096).unwrap();
+        writer.join().unwrap();
+        assert_eq!(tail, "two");
+        assert!(!short);
     }
 
     #[test]
