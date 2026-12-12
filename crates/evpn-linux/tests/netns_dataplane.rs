@@ -2319,9 +2319,11 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
 
     // An operator's static entries on a second port. The first host also
     // forwards through veth0, whose row decides. The second host's entry
-    // outlives its VLAN on the port, and has no other row.
+    // outlives its VLAN on the port, and has no other row. The third entry
+    // has the MAC that the bridge then takes as its own address.
     let split = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x31]);
     let outlived = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x32]);
+    let bridge_address = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x33]);
     for command in [
         "ip link add veth2 type veth peer name host2",
         "ip link set veth2 master br100",
@@ -2329,7 +2331,9 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
         "bridge vlan add vid 5 dev veth2",
         "bridge fdb add 02:ee:00:00:00:31 dev veth2 master static vlan 5",
         "bridge fdb add 02:ee:00:00:00:32 dev veth2 master static vlan 5",
+        "bridge fdb add 02:ee:00:00:00:33 dev veth2 master static vlan 5",
         "bridge vlan del vid 5 dev veth2",
+        "ip link set br100 address 02:ee:00:00:00:33",
     ] {
         let words: Vec<_> = command.split(' ').collect();
         run(words[0], &words[1..]);
@@ -2428,7 +2432,7 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
             learned(vni100, outlived, port("veth2")),
             on_200.clone(),
         ],
-        "the learned hosts, without port addresses and the controller row"
+        "the learned hosts, without interface addresses and the controller row"
     );
     assert!(held.compare(&reader, &table).await.is_empty());
 
@@ -2443,8 +2447,9 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
     // lost move. The dump does show the first one on that port.
     held.apply(&learned(vni100, split, port("veth2")));
     held.apply(&learned(vni100, outlived, port("veth0")));
+    held.apply(&learned(vni100, bridge_address, port("veth2")));
     let changes = held.compare(&reader, &table).await;
-    assert_eq!(changes.len(), 6, "{changes:?}");
+    assert_eq!(changes.len(), 7, "{changes:?}");
     for expected in [
         on_100,
         on_200,
@@ -2453,6 +2458,10 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
         LocalMacObservation::Aged {
             vni: vni100,
             mac: absent,
+        },
+        LocalMacObservation::Aged {
+            vni: vni100,
+            mac: bridge_address,
         },
         LocalMacObservation::Aged {
             vni: vni200,

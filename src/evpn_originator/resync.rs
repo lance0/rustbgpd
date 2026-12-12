@@ -35,6 +35,8 @@ pub(super) struct LocalHostResync {
     reader: Option<LocalHostReader>,
     /// When the next read starts.
     due: Instant,
+    /// No read before this after one that failed.
+    retry_at: Instant,
     reply: Option<oneshot::Receiver<LocalHostChanges>>,
     /// Differences still to apply, in FIFO order.
     changes: VecDeque<LocalMacObservation>,
@@ -52,6 +54,7 @@ impl LocalHostResync {
         Self {
             reader,
             due: Instant::now(),
+            retry_at: Instant::now(),
             reply: None,
             changes: VecDeque::new(),
             touched_mac: HashSet::new(),
@@ -76,9 +79,7 @@ impl LocalHostResync {
         };
         tokio::select! {
             biased;
-            () = reader.resync_needed() => {
-                self.due = self.due.min(Instant::now() + MIN_READ_GAP);
-            }
+            // First, so that constant losses cannot hold a finished read back.
             result = reply => {
                 self.reply = None;
                 match result {
@@ -92,6 +93,10 @@ impl LocalHostResync {
                 self.forget_touched_when_idle();
                 return !self.changes.is_empty();
             }
+            () = reader.resync_needed() => {
+                let soonest = self.retry_at.max(Instant::now() + MIN_READ_GAP);
+                self.due = self.due.min(soonest);
+            }
             () = std::future::ready(()), if can_apply && !self.changes.is_empty() => {}
             () = tokio::time::sleep_until(self.due), if idle && can_apply => {}
         }
@@ -99,7 +104,8 @@ impl LocalHostResync {
     }
 
     fn retry(&mut self) {
-        self.due = Instant::now() + RETRY_DELAY;
+        self.retry_at = Instant::now() + RETRY_DELAY;
+        self.due = self.retry_at;
     }
 
     fn forget_touched_when_idle(&mut self) {
@@ -276,12 +282,14 @@ mod tests {
     /// due time in the past. The pause after a failure counts from now.
     #[tokio::test(start_paused = true)]
     async fn failed_read_is_retried_after_the_full_pause() {
-        for (loss, read_time) in [(true, 2), (false, 90)] {
+        for (loss, noted, read_time) in [(true, true, 2), (true, false, 2), (false, false, 90)] {
             let (mut resync, mut queries, needed) = resync();
             start(&mut resync);
             let query = queries.recv().await.unwrap();
             if loss {
                 needed.notify_one();
+            }
+            if noted {
                 resync.ready(true).await;
             }
             tokio::time::advance(Duration::from_secs(read_time)).await;
@@ -290,6 +298,19 @@ mod tests {
             resync.ready(true).await;
             assert_eq!(next_read(&mut resync).await, RETRY_DELAY, "loss {loss}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constant_losses_do_not_hold_a_finished_read_back() {
+        let (mut resync, mut queries, needed) = resync();
+        start(&mut resync);
+        let query = queries.recv().await.unwrap();
+        query.reply.send(Ok(vec![aged(1)])).unwrap();
+        needed.notify_one();
+        assert!(resync.ready(true).await, "the read is handled first");
+        assert_eq!(resync.next_changes(), vec![aged(1)]);
+        // The loss still causes another read.
+        assert_eq!(next_read(&mut resync).await, MIN_READ_GAP);
     }
 
     #[tokio::test(start_paused = true)]

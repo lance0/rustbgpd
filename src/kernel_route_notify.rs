@@ -412,6 +412,7 @@ mod tests {
                 NetlinkSubscriber::GeneralFib,
                 NetlinkSubscriber::BlackholeDiscard,
                 NetlinkSubscriber::FastExternalFailover,
+                NetlinkSubscriber::Evpn,
             ]
             .into_iter()
             .map(|candidate| {

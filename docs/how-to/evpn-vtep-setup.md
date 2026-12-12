@@ -307,10 +307,10 @@ tried again after 10 seconds.
 
 Limits of the comparison:
 
-- A host that the read no longer finds, or that moved here from a remote
-  VTEP, is confirmed with a single-entry bridge FDB lookup, which needs
-  Linux 4.20. On an older kernel one such host makes the whole read fail, so
-  nothing is corrected while it exists.
+- A host that the read no longer finds, or finds only under a VLAN on a
+  VLAN-unaware bridge, is confirmed with a single-entry bridge FDB lookup,
+  which needs Linux 4.20. On an older kernel one such host makes the whole
+  read fail, so nothing is corrected while it exists.
 - A held IP binding that the read no longer finds, or that moved to another
   MAC, is confirmed with a single-entry `RTM_GETNEIGH` lookup, which needs
   Linux 5.0. On an older kernel the daemon logs a warning once, keeps unseen
