@@ -103,6 +103,10 @@ pub(super) fn manager_with_peer() -> PeerManager {
         .transport_config
         .remote_addr = SocketAddr::new(PEER, 9);
     mgr.next_session_id = 2;
+    // The provisioning path seeds the exact peer-identity gauges (including
+    // the crash latch at 0); the direct-insert helper bypasses it.
+    let enabled = mgr.peers[&key(PEER)].enabled;
+    mgr.seed_peer_truth_metrics(&key(PEER), enabled);
     mgr
 }
 
@@ -336,6 +340,11 @@ async fn repeated_crashes_latch_the_peer_until_enable() {
         let trigger = install_crashing_primary(&mut mgr, &key(PEER));
         crash_primary(&mut mgr, trigger).await;
         assert!(mgr.peers[&key(PEER)].enabled, "crash {crash} restarts");
+        assert_eq!(
+            peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+            Some(0.0),
+            "crash {crash} does not latch"
+        );
         tokio::time::advance(Duration::from_secs(60)).await;
     }
     let trigger = install_crashing_primary(&mut mgr, &key(PEER));
@@ -351,6 +360,11 @@ async fn repeated_crashes_latch_the_peer_until_enable() {
         peer_identity_gauge(&mgr.metrics, "bgp_peer_admin_enabled", "127.0.0.1", ""),
         Some(0.0)
     );
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        Some(1.0),
+        "the third crash latches the gauge"
+    );
     let info = mgr.get_peer_info(&key(PEER)).await.unwrap();
     assert!(
         info.last_error.contains("latched disabled")
@@ -362,8 +376,51 @@ async fn repeated_crashes_latch_the_peer_until_enable() {
     mgr.enable_peer(key(PEER)).await.unwrap();
     assert!(mgr.peers[&key(PEER)].enabled);
     assert!(!mgr.session_crash_latched(&key(PEER)));
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        Some(0.0),
+        "enable clears the latch gauge"
+    );
     let info = mgr.get_peer_info(&key(PEER)).await.unwrap();
     assert!(!info.last_error.contains("session task crashed"));
+}
+
+/// An operator disable never sets the crash-latch gauge, even after
+/// unlatched crashes.
+#[tokio::test(start_paused = true)]
+async fn an_operator_disable_does_not_set_the_crash_latch_gauge() {
+    let mut mgr = manager_with_peer();
+    for _ in 1..SESSION_CRASH_LATCH {
+        let trigger = install_crashing_primary(&mut mgr, &key(PEER));
+        crash_primary(&mut mgr, trigger).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    mgr.disable_peer(key(PEER), None).await.unwrap();
+    assert!(!mgr.session_crash_latched(&key(PEER)));
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        Some(0.0)
+    );
+}
+
+/// Deleting the peer reaps its latch gauge with the other identity series.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_crash_latched_peer_reaps_its_latch_gauge() {
+    let mut mgr = manager_with_peer();
+    for _ in 0..SESSION_CRASH_LATCH {
+        let trigger = install_crashing_primary(&mut mgr, &key(PEER));
+        crash_primary(&mut mgr, trigger).await;
+    }
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        Some(1.0)
+    );
+    mgr.delete_peer_runtime(key(PEER), true).await.unwrap();
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        None,
+        "the delete reaps the row"
+    );
 }
 
 /// A crash older than the window no longer counts toward the latch, and no
@@ -418,6 +475,11 @@ async fn a_reconfigure_keeps_the_crash_latch_and_its_error() {
     assert_eq!(mgr.peers[&key(PEER)].hold_time, Some(45));
     assert!(!mgr.peers[&key(PEER)].enabled);
     assert!(mgr.session_crash_latched(&key(PEER)));
+    assert_eq!(
+        peer_identity_gauge(&mgr.metrics, "bgp_session_crash_latched", "127.0.0.1", ""),
+        Some(1.0),
+        "the latch survives the reconfigure and its gauge is reseeded"
+    );
     let info = mgr.get_peer_info(&key(PEER)).await.unwrap();
     assert!(
         info.last_error.contains("latched disabled"),

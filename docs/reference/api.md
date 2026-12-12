@@ -1316,7 +1316,8 @@ Disabling a session sends a Cease without replacing `last_error`, so for
 before the hold, not its cause. For the two latches it is the latch message:
 the max-prefix breach, or the crash with its time and the recovery command.
 `bgp_peer_admin_enabled` carries the same enabled or held-down state, without
-the owner; `bgp_max_prefix_latched` separates the max-prefix latch.
+the owner; `bgp_max_prefix_latched` and `bgp_session_crash_latched` separate
+the two latches.
 
 ### Interface-only neighbors
 

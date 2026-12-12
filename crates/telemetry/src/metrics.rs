@@ -750,6 +750,7 @@ struct BgpMetricsInner {
     session_established: IntCounterVec,
     peer_admin_enabled: IntGaugeVec,
     max_prefix_latched: IntGaugeVec,
+    session_crash_latched: IntGaugeVec,
     session_task_crashes: IntCounterVec,
     peer_session_established: IntGaugeVec,
     peer_session_state: IntGaugeVec,
@@ -1207,6 +1208,16 @@ impl BgpMetrics {
                 "Peer latched off by a max-prefix shutdown (1 = latched until explicit \
                  enable, or until the timed hold-down expires into a successful restart \
                  or, under strict BFD, into the BFD withhold; 0 = not latched)",
+            ),
+            &["peer", "interface"],
+        )
+        .expect("valid metric definition");
+
+        let session_crash_latched = IntGaugeVec::new(
+            Opts::new(
+                "bgp_session_crash_latched",
+                "Peer latched off by repeated session-task crashes (1 = latched disabled \
+                 until an explicit enable; 0 = not latched)",
             ),
             &["peer", "interface"],
         )
@@ -3531,6 +3542,9 @@ impl BgpMetrics {
             .register(Box::new(max_prefix_latched.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(session_crash_latched.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(session_task_crashes.clone()))
             .expect("metric not already registered");
         registry
@@ -4306,6 +4320,7 @@ impl BgpMetrics {
             session_established,
             peer_admin_enabled,
             max_prefix_latched,
+            session_crash_latched,
             session_task_crashes,
             peer_session_established,
             peer_session_state,
@@ -4765,6 +4780,7 @@ impl BgpMetrics {
         Self::reap_peer_series_from_vec(&self.0.session_established, peer);
         Self::reap_peer_series_from_vec(&self.0.peer_admin_enabled, peer);
         Self::reap_peer_series_from_vec(&self.0.max_prefix_latched, peer);
+        Self::reap_peer_series_from_vec(&self.0.session_crash_latched, peer);
         Self::reap_peer_series_from_vec(&self.0.session_task_crashes, peer);
         Self::reap_peer_series_from_vec(&self.0.peer_session_established, peer);
         Self::reap_peer_series_from_vec(&self.0.peer_session_state, peer);
@@ -4997,6 +5013,7 @@ impl BgpMetrics {
         let labels = &[peer, interface];
         let _ = self.0.peer_admin_enabled.remove_label_values(labels);
         let _ = self.0.max_prefix_latched.remove_label_values(labels);
+        let _ = self.0.session_crash_latched.remove_label_values(labels);
         let _ = self.0.session_task_crashes.remove_label_values(labels);
         let _ = self.0.peer_session_established.remove_label_values(labels);
         // The provisionally seeded event counters belong to the same
@@ -5136,6 +5153,15 @@ impl BgpMetrics {
     pub fn set_max_prefix_latched(&self, peer: &str, interface: &str, latched: bool) {
         self.0
             .max_prefix_latched
+            .with_label_values(&[peer, interface])
+            .set(i64::from(latched));
+    }
+
+    /// Publish whether a repeated session-task crash latch holds this exact
+    /// peer off.
+    pub fn set_session_crash_latched(&self, peer: &str, interface: &str, latched: bool) {
+        self.0
+            .session_crash_latched
             .with_label_values(&[peer, interface])
             .set(i64::from(latched));
     }
@@ -11807,6 +11833,7 @@ mod tests {
         m.record_state_transition(peer, "established", "idle");
         m.set_peer_admin_enabled(peer, "", true);
         m.set_max_prefix_latched(peer, "", false);
+        m.set_session_crash_latched(peer, "", false);
         m.set_peer_session_established(peer, "", false);
         m.set_peer_session_state(peer, "", "established");
         m.set_peer_info(peer, "", 64496, "Example Member", "members");
@@ -11933,10 +11960,10 @@ mod tests {
         let m = BgpMetrics::new();
         populate_all_peer_families(&m, "10.0.0.1");
         populate_all_peer_families(&m, "10.0.0.2");
-        // 86 peer-labeled series; state transitions, EVPN discard types
+        // 87 peer-labeled series; state transitions, EVPN discard types
         // and dynamic-neighbor retentions hold two each, while exact
         // state and down-reason vocabularies materialize six rows each.
-        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 86);
+        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 87);
 
         m.reap_peer_series("10.0.0.1");
 
@@ -11946,7 +11973,7 @@ mod tests {
             "peer-labeled families not reaped: {leftovers:?}"
         );
         // The other peer's series are untouched.
-        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 86);
+        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 87);
     }
 
     /// The sample lines of the families a [`RibPeerSeries`] writes.
@@ -12635,7 +12662,7 @@ mod tests {
     // `gather()`, so no runtime check can catch one that is added and
     // left unpopulated; this list plus the struct doc comment is the
     // practical ceiling.
-    const PEER_LABELED_FAMILIES: [&str; 73] = [
+    const PEER_LABELED_FAMILIES: [&str; 74] = [
         "bfd_session_flaps_total",
         "bfd_session_up",
         "bgp_as_path_loop_detected_total",
@@ -12697,6 +12724,7 @@ mod tests {
         "bgp_route_refresh_stale_entries",
         "bgp_rr_loop_detected_total",
         "bgp_send_hold_expirations_total",
+        "bgp_session_crash_latched",
         "bgp_session_down_total",
         "bgp_session_established_total",
         "bgp_session_flaps_total",

@@ -396,6 +396,7 @@ impl PeerManager {
         managed.enabled = false;
         let pending = managed.pending_inbound.take();
         self.publish_peer_admin_enabled_metric(peer_key, false);
+        self.publish_session_crash_latched_metric(peer_key);
         self.set_bfd_peer_disabled(peer_key.address, true);
         let sessions: Vec<_> = pending
             .into_iter()

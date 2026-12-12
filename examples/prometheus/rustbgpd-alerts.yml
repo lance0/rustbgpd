@@ -289,6 +289,31 @@ groups:
             into a successful restart or, under strict BFD, into the BFD
             withhold.
 
+      - alert: BgpSessionCrashLatched
+        # Level alert for the session-task crash latch: 1 from the third crash
+        # in the window until an explicit enable. The latched peer reads
+        # bgp_peer_admin_enabled == 0, so BgpSessionNotEstablished stays silent
+        # for it by design. The `bgp_peer_info` join names the member; the
+        # `or ignoring` fallback keeps a peer without an identity row firing.
+        expr: >-
+          (bgp_session_crash_latched == 1)
+          * on (instance, peer, interface)
+            group_left(remote_asn, description, peer_group)
+            bgp_peer_info
+          or ignoring(remote_asn, description, peer_group)
+          (bgp_session_crash_latched == 1)
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Peer {{ $labels.peer }} is latched off after repeated session crashes"
+          description: >-
+            Peer {{ $labels.peer }} on interface "{{ $labels.interface }}" at
+            {{ $labels.instance }} is held down after repeated session-task
+            crashes. Find the crash cause in the log first (the latch event
+            carries the last error), then run `rbgp neighbor <addr> enable`
+            to restart it.
+
       - alert: BgpMaxPrefixBlocking
         # Inbound sibling of BgpOutboundPrefixBlocking. Under
         # max_prefix_action = "block" the session stays Established while

@@ -2243,6 +2243,7 @@ impl PeerManager {
         // Nothing stays under the retired endpoint's key: a later binding
         // there is a new peer for the same neighbor.
         held.crashes = self.take_session_crashes(&key);
+        self.publish_session_crash_latched_metric(&key);
         if held
             .crashes
             .as_ref()
@@ -2816,6 +2817,7 @@ impl PeerManager {
         let had_crashes = carried_crashes.is_some();
         if let Some(crashes) = carried_crashes {
             self.restore_session_crashes(&key, crashes);
+            self.publish_session_crash_latched_metric(&key);
         }
         if let Some(rib_peer) = rib_peer {
             self.rib_peers.insert(
@@ -2837,6 +2839,7 @@ impl PeerManager {
             }
             if had_crashes {
                 self.clear_session_crashes(&key);
+                self.publish_session_crash_latched_metric(&key);
             }
             if rib_peer.is_some() {
                 self.rib_peers.remove(&key);

@@ -1910,6 +1910,15 @@ async fn a_session_crash_latch_moves_with_a_new_learned_address() {
         super::session_crash::crash_primary(&mut h.mgr, crash).await;
     }
     assert!(h.mgr.session_crash_latched(&old));
+    assert_eq!(
+        super::peer_identity_gauge(
+            &h.mgr.metrics,
+            "bgp_session_crash_latched",
+            &rustbgpd_telemetry::interface_peer_label("swp1"),
+            "swp1",
+        ),
+        Some(1.0)
+    );
 
     h.links_changed(snapshot(true, &[("swp1", 7, false)]));
     h.reconcile().await;
@@ -1938,6 +1947,16 @@ async fn a_session_crash_latch_moves_with_a_new_learned_address() {
     assert!(!h.mgr.peers[&new].enabled);
     assert!(h.mgr.session_crash_latched(&new), "carried");
     assert!(!h.mgr.session_crash_latched(&old), "nothing left behind");
+    assert_eq!(
+        super::peer_identity_gauge(
+            &h.mgr.metrics,
+            "bgp_session_crash_latched",
+            &rustbgpd_telemetry::interface_peer_label("swp1"),
+            "swp1",
+        ),
+        Some(1.0),
+        "the restored row shows the latch again"
+    );
     // The recovery names the neighbor by its interface, which `rbgp
     // neighbor` selects, not the endpoint the latch was recorded at.
     // Mutation-red: naming the key gives `fe80::2%swp1`.
@@ -1958,6 +1977,16 @@ async fn a_session_crash_latch_moves_with_a_new_learned_address() {
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert!(h.mgr.peers[&old].enabled);
     assert!(!h.mgr.session_crash_latched(&old));
+    assert_eq!(
+        super::peer_identity_gauge(
+            &h.mgr.metrics,
+            "bgp_session_crash_latched",
+            &rustbgpd_telemetry::interface_peer_label("swp1"),
+            "swp1",
+        ),
+        Some(0.0),
+        "enable cleared the latch gauge"
+    );
 }
 
 /// An operator disable alone (no latch) also survives a carrier flap.

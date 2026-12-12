@@ -561,3 +561,55 @@ async fn role_mismatch_labels_unrecognized_remote_role_apart_from_absent() {
         assert_sample(row.3, value, format_args!("remote_role={remote}"));
     }
 }
+
+/// The ordinary teardown records the transition and the flap in the FSM; the
+/// lease drop must not count that same teardown again.
+#[tokio::test]
+async fn ordinary_established_teardown_is_not_counted_twice_by_the_lease_drop() {
+    let metrics = BgpMetrics::new();
+    let (mut session, _rib_rx) =
+        make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(21));
+    let flap_counter = session.config.neighbor_counters.clone();
+    let peer = session.peer_label.clone();
+
+    transition(&mut session, SessionState::Idle, SessionState::Established).await;
+    // SessionDown closes the lease's epoch, then the FSM transition records
+    // the flap exactly once.
+    session.execute_actions(vec![Action::SessionDown]).await;
+    transition(&mut session, SessionState::Established, SessionState::Idle).await;
+    drop(session);
+
+    let flaps = counter_samples(&metrics, "bgp_session_flaps_total")
+        .into_iter()
+        .find_map(|(labels, value)| {
+            (labels.get("peer").map(String::as_str) == Some(peer.as_str())).then_some(value)
+        })
+        .unwrap_or(0.0);
+    assert!(
+        (flaps - 1.0).abs() < f64::EPSILON,
+        "one ordinary teardown is one flap, got {flaps}"
+    );
+    assert_eq!(flap_counter.flaps(), 1, "the operator counter agrees");
+}
+
+/// A session that drops before Established has no flap to count.
+#[tokio::test]
+async fn lease_drop_before_established_counts_no_flap() {
+    let metrics = BgpMetrics::new();
+    let (mut session, _rib_rx) =
+        make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(22));
+    let flap_counter = session.config.neighbor_counters.clone();
+    let peer = session.peer_label.clone();
+
+    transition(&mut session, SessionState::Idle, SessionState::Connect).await;
+    drop(session);
+
+    let flaps = counter_samples(&metrics, "bgp_session_flaps_total")
+        .into_iter()
+        .find_map(|(labels, value)| {
+            (labels.get("peer").map(String::as_str) == Some(peer.as_str())).then_some(value)
+        })
+        .unwrap_or(0.0);
+    assert_eq!(flaps, 0.0);
+    assert_eq!(flap_counter.flaps(), 0);
+}

@@ -142,7 +142,8 @@ the member identity for routing and notification templates. A peer with no
 identity row still fires through an `or ignoring(...)` fallback without those
 labels; the join can add labels but never suppress the alert.
 `BgpMaxPrefixLatched` uses the same join for a peer held off by a max-prefix
-shutdown latch, which `BgpSessionNotEstablished` deliberately skips.
+shutdown latch, which `BgpSessionNotEstablished` deliberately skips;
+`BgpSessionCrashLatched` does the same for the session-task crash latch.
 
 The loss alerts use a 10-minute counter-increase window and clear after
 the last increment ages out:
@@ -205,7 +206,9 @@ inside the bounded window does.
   empty `interface`. The shipped session-down alert joins these exact labels,
   so enabled peers that never Established are visible while disabled peers do
   not page. The admin series is the effective administrative state, so a
-  max-prefix latched peer also reads 0 there; `BgpMaxPrefixLatched` covers it.
+  max-prefix latched peer also reads 0 there; `BgpMaxPrefixLatched` covers it,
+and `BgpSessionCrashLatched` covers a peer held off by repeated session-task
+crashes.
 - For exact session state, query the one-hot `bgp_peer_session_state` vector
   directly (no shipped panel plots it); preserving
   `interface` keeps scoped siblings distinct and summing the six rows provides

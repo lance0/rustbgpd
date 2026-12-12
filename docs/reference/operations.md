@@ -2052,7 +2052,9 @@ or, under strict BFD, into the BFD withhold (BGP then starts on BFD Up).
 The latched peer also reads `bgp_peer_admin_enabled` = 0, so the shipped
 `BgpSessionNotEstablished` alert stays silent for it. The shipped
 `BgpMaxPrefixLimitExceeded` alert pages on the breach and resolves 10 minutes
-later; `BgpMaxPrefixLatched` keeps firing until the latch clears. For a
+later; `BgpMaxPrefixLatched` keeps firing until the latch clears. A
+session-crash latched peer is the same shape: `BgpSessionCrashLatched` holds
+until an explicit enable. For a
 `max_prefix_action = "block"` episode, the shipped `BgpMaxPrefixBlocking` alert
 warns after `bgp_max_prefix_blocking` has stayed 1 for 5 minutes, and
 `rbgp doctor` warns on each blocking `inbound_prefix_limits[]` row.
@@ -2632,8 +2634,9 @@ one beside it, so `group_left` joins never match two identities for one peer.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_peer_admin_enabled{peer,interface}` | Effective administrative state: 1 enabled, 0 disabled. 0 covers an operator disable, a max-prefix shutdown latch and a session-crash latch, even though the configuration still says enabled. `bgp_max_prefix_latched` separates the max-prefix latch; no gauge separates the session-crash latch, which the neighbor's `admin_state` (`session_crash_latched`) and last error name |
+| `bgp_peer_admin_enabled{peer,interface}` | Effective administrative state: 1 enabled, 0 disabled. 0 covers an operator disable, a max-prefix shutdown latch and a session-crash latch, even though the configuration still says enabled. `bgp_max_prefix_latched` and `bgp_session_crash_latched` separate the two latches |
 | `bgp_max_prefix_latched{peer,interface}` | 1 while a max-prefix shutdown latch holds the peer off, from the breach until an explicit enable, or until the timed hold-down expires into a successful restart or, under strict BFD, into the BFD withhold; 0 otherwise. Seeded and reaped with the other exact peer-identity gauges. The shipped `BgpMaxPrefixLatched` alert holds on it after the 10-minute `BgpMaxPrefixLimitExceeded` event alert resolves |
+| `bgp_session_crash_latched{peer,interface}` | 1 while a repeated session-task crash latch holds the peer off, from the third crash within the window until an explicit enable; 0 otherwise. A reconfigure keeps it, as the latch survives a reconfigure. Seeded and reaped with the other exact peer-identity gauges. The shipped `BgpSessionCrashLatched` alert holds on it, because the latched peer reads `bgp_peer_admin_enabled` = 0 and stays silent in `BgpSessionNotEstablished` |
 | `bgp_session_task_crashes_total{peer,interface}` | Session tasks of this peer, or of its inbound collision candidates, that ended without a shutdown request (a panic or a run-loop error). Seeded at 0. The peer manager restarts the session (or retires a dynamic peer or candidate as if it went Idle) after the first and second crash within ten minutes, and latches the neighbor disabled on the third, counted across dynamic reconnects; `last_error` names the latest crash while latched or for ten minutes after it. A reconfigure keeps the latch; explicit enable or deleting the neighbor clears it. Reaped with the other exact peer-identity series |
 | `bgp_peer_session_established{peer,interface}` | Current active-primary session truth: 1 Established, 0 otherwise |
 | `bgp_peer_session_state{peer,interface,state}` | Exact active-primary one-hot FSM state; `state` is `idle`, `connect`, `active`, `open_sent`, `open_confirm`, or `established` |
@@ -2649,8 +2652,10 @@ state 1 and Established state 0 for the same `(instance, peer, interface)` for
 two minutes. It therefore covers never-established and previously-down peers
 without paging on disabled peers. A max-prefix latched peer reads effective
 administrative state 0, so it is silent here and covered by
-`BgpMaxPrefixLatched` instead. Flap-rate alerting remains based on
-`bgp_session_flaps_total`. Aggregate Established counts and daemon uptime are
+`BgpMaxPrefixLatched` instead. A session-crash latched peer reads the same 0
+and is covered by `BgpSessionCrashLatched`; find the crash cause in the log
+first (the latch event carries the last error), then enable the neighbor.
+Flap-rate alerting remains based on `bgp_session_flaps_total`. Aggregate Established counts and daemon uptime are
 also available via `ControlService.GetHealth` / `rbgp health`; that RPC uses
 the same 200 ms core-actor deadline and daemon gate as `/readyz`, so during
 coordinated shutdown or the settlement recovery fence it fails and
