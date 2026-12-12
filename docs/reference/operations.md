@@ -2192,10 +2192,11 @@ Per-peer state is in `rbgp neighbor <addr>` and `NeighborState`:
 - `Recovery Fallback: <cause>` (`update_group_recovery_fallback`) until the
   member's resync completes.
 - `Prefixes Sent: <n> (pending outbound resync)` (`prefixes_sent_pending`)
-  while `<n>` is the group's desired count rather than delivered state. The
-  neighbor table shows the same count as `~<n>`. `rbgp rib advertised <addr>`
-  lists the member's admitted baseline in this window, or refuses when it has
-  none.
+  while `<n>` is the group's desired count rather than delivered state, or
+  leaves out routes whose withdrawal the resync still owes. The neighbor table
+  shows the same count as `~<n>`. In this window, `rbgp rib advertised <addr>`
+  refuses if the peer has no admitted baseline or its resync still owes unicast
+  withdrawals. Otherwise it lists the baseline.
 
 `rbgp doctor` adds two checks. `peer.<scoped-address>.outbound_resync` is
 yellow while a fallback cause is set or a resync has been pending for 60

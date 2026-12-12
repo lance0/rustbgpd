@@ -1126,6 +1126,29 @@ fn limited_dirty_leaver_explains_its_held_prefixes() {
     }
 }
 
+/// The private table is empty until the resync, while the peer still holds
+/// its rows. The list must refuse rather than report that nothing was sent.
+#[test]
+fn limited_dirty_leaver_list_refuses_until_its_resync() {
+    for (refuse_proofs, rejoin) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("refuse_proofs={refuse_proofs} rejoin={rejoin}");
+        let mut leaver = DirtyLeaver::new(2, refuse_proofs);
+        if rejoin {
+            leaver.set_slow(false);
+        }
+        assert_eq!(leaver.wire.len(), 2, "{case}");
+        let prefix = install_route(Afi::Ipv4, 0, leaver.source).prefix;
+        let listed = |leaver: &mut DirtyLeaver| {
+            super::export_explain::grouped_resync_views(&mut leaver.manager, leaver.peer, prefix)
+                .1
+                .map(|rows| rows.len())
+        };
+        assert_eq!(listed(&mut leaver), None, "{case}");
+        leaver.settle();
+        assert_eq!(listed(&mut leaver), Some(leaver.wire.len()), "{case}");
+    }
+}
+
 /// The neighbor row counts what the peer holds, not its empty private table.
 #[test]
 fn limited_dirty_leaver_reports_its_held_usage() {

@@ -324,3 +324,119 @@ fn first_limit_during_held_registration_does_not_admit_unsent_rows() {
         check(&mut m, peer, &wire, 3);
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Later {
+    Nothing,
+    LimitRemoved,
+    LeftTheGroup,
+    Rejoined,
+}
+
+/// A first limit turns the recorded unicast rows into withdrawals the resync
+/// owes, while the client still holds all of them. A baseline kept for its
+/// VPN rows must not make the list and explain views read as "nothing sent",
+/// and the VPN view keeps reading it.
+#[test]
+fn unicast_views_refuse_while_a_first_limit_rebuilds_the_rows() {
+    for (limits, later) in [
+        ((Some(5), None), Later::Nothing),
+        ((None, Some(5)), Later::Nothing),
+        ((Some(5), None), Later::LimitRemoved),
+        ((Some(5), None), Later::LeftTheGroup),
+        ((Some(5), None), Later::Rejoined),
+    ] {
+        let case = format!("{limits:?} {later:?}");
+        let (_tx, input) = mpsc::channel(16);
+        let mut m = RibManager::new(input, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(TARGET);
+        let (writer, mut rx) = mpsc::channel(64);
+        let mut up = crate::manager::tests::update_groups_recovery::peer_up(
+            peer,
+            writer,
+            Some(crate::manager::tests::update_groups::peer_context_chain()),
+        );
+        if let RibUpdate::PeerUp {
+            sendable_families,
+            is_ebgp,
+            ..
+        } = &mut up
+        {
+            *is_ebgp = true;
+            *sendable_families = dual_stack_sendable();
+            sendable_families.push((Afi::Ipv4, Safi::MplsVpn));
+        }
+        m.handle_update(up);
+        assert!(m.grouped_member_of(peer).is_none());
+        let rows = (0..5)
+            .map(|n| make_route_with_lp(prefix(n), IP, 100))
+            .collect();
+        announce(&mut m, peer_v4(IP), rows);
+        let vpn = make_vpn_rib_route(IP, 1, 100, 100);
+        m.handle_vpn_routes_received(peer_v4(IP), vec![vpn.clone()], vec![]);
+        let mut wire = Received::new();
+        receive(&mut rx, &mut wire);
+        assert_eq!(wire.len(), 5);
+
+        m.pending_group_admitted.set_test_peer_limit(0);
+        let full = fill_writer(&m, peer);
+        m.replace_peer_export_policy_synchronously(peer, None)
+            .unwrap();
+        let baseline = &m.pending_regroup_baseline[&peer];
+        assert_eq!((baseline.unicast.len(), baseline.vpn.len()), (5, 1));
+        let views = |m: &mut RibManager| {
+            let (explain, list) = crate::manager::tests::export_explain::grouped_resync_views(
+                m,
+                peer,
+                Prefix::V4(prefix(0)),
+            );
+            (explain, list.map(|rows| rows.len()))
+        };
+        assert_eq!(views(&mut m), (Some(true), Some(5)), "{case}");
+        let edit = |m: &mut RibManager, txn, (v4, v6)| {
+            prepare(m, txn, limit_config(&[(peer, v4, v6)], &[])).unwrap();
+            apply(m, txn, true).unwrap();
+        };
+        edit(&mut m, 1, limits);
+        match later {
+            Later::Nothing => {}
+            Later::LimitRemoved => edit(&mut m, 2, (None, None)),
+            Later::LeftTheGroup => set_slow(&mut m, peer, true),
+            Later::Rejoined => {
+                set_slow(&mut m, peer, true);
+                set_slow(&mut m, peer, false);
+            }
+        }
+        assert_eq!(views(&mut m), (None, None), "{case}");
+        let (reply, mut response) = oneshot::channel();
+        m.handle_update(RibUpdate::ExplainAdvertisedRoute {
+            peer,
+            prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24)),
+            rd: Some(vpn.nlri.route_distinguisher),
+            labeled: false,
+            source: None,
+            reply,
+        });
+        let explained = response.try_recv().unwrap().unwrap();
+        if m.pending_regroup_baseline
+            .get(&peer)
+            .is_some_and(|baseline| !baseline.vpn.is_empty())
+        {
+            assert!(explained.already_advertised, "{case}");
+        } else {
+            assert!(
+                matches!(later, Later::LeftTheGroup | Later::Rejoined),
+                "{case}"
+            );
+        }
+
+        drop(full);
+        for _ in 0..4 {
+            m.distribute_resync_request();
+            drain_resync_ticks(&mut m);
+            receive(&mut rx, &mut wire);
+        }
+        assert_eq!(wire.len(), 5, "{case}");
+        assert_eq!(views(&mut m), (Some(true), Some(5)), "{case}");
+    }
+}

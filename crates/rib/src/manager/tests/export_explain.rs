@@ -1636,7 +1636,7 @@ fn grouped_resync_peer_up(
 /// Explain and the advertised listing for one peer, read in the same actor
 /// state. `None` is a refusal: `FAILED_PRECONDITION` from explain, or
 /// `ResyncInProgress` from the listing.
-fn grouped_resync_views(
+pub(super) fn grouped_resync_views(
     manager: &mut RibManager,
     peer: PeerId,
     prefix: Prefix,
