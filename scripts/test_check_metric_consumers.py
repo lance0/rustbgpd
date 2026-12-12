@@ -171,6 +171,21 @@ mod tests {
             {"a": ("bgp_a", "ordinary"), "b": ("bgp_b", "ordinary")},
         )
 
+    def test_raw_vec_with_a_peer_label_is_refused(self):
+        raw = 'let g = IntGaugeVec::new(Opts::new("bgp_raw", "help"), &["{}"]).unwrap();\n'
+        with self.assertRaisesRegex(ValueError, "bgp_raw.*PeerGaugeVec"):
+            CHECK.static_metric_definitions(raw.format("peer"))
+        self.assertEqual(
+            CHECK.static_metric_definitions(raw.format("peer_group")),
+            {"g": ("bgp_raw", "ordinary")},
+        )
+        self.assertEqual(
+            CHECK.static_metric_definitions(
+                'let g = PeerGaugeVec::new(Opts::new("bgp_ok", "help"), &["peer"]).unwrap();\n'
+            ),
+            {"g": ("bgp_ok", "ordinary")},
+        )
+
     def test_dynamic_metric_name_is_rejected(self):
         sources = dict(self.sources)
         sources[CHECK.TELEMETRY] = self.before_tests(

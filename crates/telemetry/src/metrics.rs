@@ -13127,7 +13127,8 @@ mod tests {
     // A family declared but never recorded is invisible to
     // `gather()`, so no runtime check can catch one that is added and
     // left unpopulated; this list plus the struct doc comment is the
-    // practical ceiling.
+    // practical ceiling. The metric-consumer check refuses a raw vec
+    // with a peer label.
     const PEER_LABELED_FAMILIES: [&str; 79] = [
         "bfd_session_flaps_total",
         "bfd_session_up",
