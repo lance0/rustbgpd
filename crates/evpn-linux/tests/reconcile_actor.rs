@@ -10404,6 +10404,147 @@ mod fdb_request_recovery {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_repaired_self_unanswered_check_stops_remaining_fdb_drain() {
+        let (mut h, instances) = tracked_self("10.0.0.2").await;
+        h.intent_tx
+            .send(intent(
+                3,
+                instances,
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+
+        let handle = h.handle.clone();
+        let before = handle.apply_count();
+        handle.set_self_unanswered_mac(Some(mac(1)));
+        h.shutdown().await;
+        assert_eq!(handle.apply_count() - before, 1);
+        assert!(handle.kernel_has_fdb(vni(100), mac(2)));
+    }
+
+    /// Full kernel reads while nothing changes, after every backoff has
+    /// passed and before the periodic read.
+    async fn idle_reads(h: &mut Harness) -> u64 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let before = h.handle.snapshot_dump_calls();
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+            while h.report_rx.try_recv().is_ok() {}
+        }
+        h.handle.snapshot_dump_calls() - before
+    }
+
+    /// A failed SELF check leaves a retry entry. When a later pass has no SELF
+    /// work for that MAC, nothing would clear the entry, and its past deadline
+    /// must not start one full kernel read after another.
+    #[tokio::test(start_paused = true)]
+    async fn failed_self_check_without_further_work_leaves_the_actor_idle() {
+        let not_ready = || InstanceProbe::NotReady {
+            reason: "link down".into(),
+        };
+        let both = [(1, "10.0.0.2"), (2, "10.0.0.3")];
+        for case in ["moved back", "VNI not ready", "device deleted"] {
+            let (mut h, instances) = tracked_self("10.0.0.2").await;
+            let handle = h.handle.clone();
+            h.intent_tx
+                .send(intent(3, instances.clone(), desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+
+            // MAC 1 has a repaired row already; MAC 2 needs its first repair.
+            let failing = if case == "VNI not ready" {
+                let mut master = extern_learn_row(mac(2), "10.0.0.3");
+                master.dst = None;
+                handle.pre_load_fdb(vni(100), master);
+                handle.set_self_unanswered_mac(Some(mac(2)));
+                both
+            } else {
+                handle.set_self_unanswered_mac(Some(mac(1)));
+                [(1, "10.0.0.9"), both[1]]
+            };
+            let before = handle.apply_count();
+            h.intent_tx
+                .send(intent(4, instances.clone(), desired(&failing)))
+                .unwrap();
+            wait_for_generation(&mut h, 4).await;
+            assert_eq!(handle.apply_count() - before, 1, "{case}: no SELF check");
+
+            match case {
+                "moved back" => handle.set_self_unanswered_mac(None),
+                "VNI not ready" => handle.set_probe(vni(100), not_ready()),
+                _ => {
+                    for id in [1, 2] {
+                        handle.force_remove_fdb(vni(100), None, mac(id));
+                    }
+                    handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+                    handle.set_probe(vni(100), not_ready());
+                }
+            }
+            h.intent_tx
+                .send(intent(5, instances, desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 5).await;
+            let reads = idle_reads(&mut h).await;
+            assert!(reads <= 2, "{case}: {reads} full reads while idle");
+            h.shutdown().await;
+        }
+    }
+
+    /// Another program replaced the row of repaired MAC 2, and the SELF check
+    /// of MAC 1 gets no answer in the same pass. The receipt for MAC 2 must
+    /// still be dropped before the plan, or the plan deletes or overwrites the
+    /// new row as if it were ours.
+    #[tokio::test(start_paused = true)]
+    async fn replaced_row_survives_an_unanswered_self_check_of_another_mac() {
+        for target in [None, Some("10.0.0.7")] {
+            let (mut h, instances) = tracked_self("10.0.0.2").await;
+            let both = [(1, "10.0.0.2"), (2, "10.0.0.3")];
+            let master_only = |id, dst| {
+                let mut row = extern_learn_row(mac(id), dst);
+                row.dst = None;
+                row
+            };
+            h.intent_tx
+                .send(intent(3, instances.clone(), desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+            h.handle.pre_load_fdb(vni(100), master_only(2, "10.0.0.3"));
+            h.intent_tx
+                .send(intent(4, instances.clone(), desired(&both)))
+                .unwrap();
+            wait_for_generation(&mut h, 4).await;
+            let row = |h: &Harness| {
+                h.handle
+                    .kernel_snapshot()
+                    .find_fdb(vni(100), mac(2))
+                    .cloned()
+            };
+            assert!(row(&h).unwrap().is_repaired_self());
+
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(mac(2), "10.0.0.8"));
+            h.handle.pre_load_fdb(vni(100), master_only(1, "10.0.0.2"));
+            h.handle.set_self_unanswered_mac(Some(mac(1)));
+            let before = h.handle.apply_count();
+            let mut wanted = vec![(1, "10.0.0.2")];
+            wanted.extend(target.map(|dst| (2, dst)));
+            h.intent_tx
+                .send(intent(5, instances, desired(&wanted)))
+                .unwrap();
+            let report = wait_for_generation(&mut h, 5).await;
+            assert_eq!(
+                h.handle.apply_count() - before,
+                1,
+                "only the SELF check of MAC 1 may run"
+            );
+            assert_eq!(report.foreign_state_counters.owned_relinquished, 1);
+            assert_eq!(row(&h).unwrap().dst, Some(ipa("10.0.0.8")), "{target:?}");
+            h.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_repaired_self_lost_ack_stops_remaining_fdb_drain() {
         let (mut h, instances) = tracked_self("10.0.0.2").await;
         h.intent_tx
@@ -12807,6 +12948,44 @@ async fn shutdown_drain_deletes_flood_rows_before_suspect_lookups() {
     let handle = h.handle.clone();
     h.shutdown().await;
     assert!(handle.kernel_flood_dsts(vni(100)).is_empty());
+}
+
+/// One unanswered peer-sync or flood removal ends the FDB part of shutdown:
+/// no other removal and no keyed lookup may wait again.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_stops_after_an_unanswered_peer_sync_or_flood_removal() {
+    for peer_sync in [true, false] {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        setup_peer_sync(&h);
+        let mut b = RemoteMacTable::builder();
+        b.insert(vni(100), mac(2), entry("10.0.0.2", None)).unwrap();
+        let mut table = b.build().with_flood_vteps(BTreeMap::from([(
+            vni(100),
+            flood_set(&["10.0.0.2", "10.0.0.3"]),
+        )]));
+        if peer_sync {
+            table.set_peer_sync_fdb(vni(100), mac(1), "es0".into());
+        }
+        h.intent_tx
+            .send(intent(1, skipped_row_instances(), table))
+            .unwrap();
+        wait_for_flood(&mut h, &["10.0.0.2", "10.0.0.3"]).await;
+        let handle = h.handle.clone();
+        assert_eq!(
+            !handle.kernel_snapshot().local_fdb.is_empty(),
+            peer_sync,
+            "peer-sync row"
+        );
+        // MAC 2 is missing from the shutdown dump, so it waits for a lookup.
+        handle.omit_remote_self_persistent(vni(100), None, mac(2));
+
+        let (applies, lookups) = (handle.apply_count(), handle.remote_fdb_lookup_calls());
+        handle.inject_failure_unanswered(None, "silent kernel");
+        h.shutdown().await;
+        assert_eq!(handle.apply_count() - applies, 1, "peer_sync={peer_sync}");
+        assert_eq!(handle.remote_fdb_lookup_calls(), lookups);
+        assert_eq!(handle.kernel_flood_dsts(vni(100)).len(), 2);
+    }
 }
 
 /// Finding 5: shutdown deletes dump-proved healthy rows BEFORE running keyed

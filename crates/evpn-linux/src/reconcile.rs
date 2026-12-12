@@ -292,6 +292,25 @@ fn bounded_apply_error(error: &str) -> String {
     error[..end].chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Move FDB work that failed before behind the rest, so that a device or MAC
+/// whose check never gets an answer cannot stop every pass ahead of it. VNIs
+/// without a failure run first, then the VNI whose last failure is oldest; the
+/// same order applies inside a VNI. `retry` gives an item's VNI and its retry
+/// deadline, or `None` for work that is never moved.
+fn sort_failed_last<T>(
+    items: &mut [T],
+    retry: impl Fn(&T) -> Option<(EvpnInstanceId, Option<u64>)>,
+) {
+    let mut last_failure: BTreeMap<EvpnInstanceId, Option<u64>> = BTreeMap::new();
+    for (vni, due) in items.iter().filter_map(&retry) {
+        let last = last_failure.entry(vni).or_default();
+        *last = (*last).max(due);
+    }
+    items.sort_by_key(|item| {
+        retry(item).map_or((None, None), |(vni, due)| (last_failure[&vni], due))
+    });
+}
+
 /// Every mutation that writes an FDB row or flood destination. An
 /// unknown outcome is held for the next snapshot to settle and withholds
 /// the rest of that pass's FDB plan.
@@ -2141,15 +2160,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // are excluded from later foreign-takeover counting, and a
         // receipt relinquished here keeps its key out of pair planning
         // so a replacement is never promoted.
-        let mut fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
-        let (mut scoped_self, mut suppressed_self) = self
+        let (mut scoped_self, mut suppressed_self, self_legs) = self
             .reconcile_tracked_self_legs(
                 intent.remote_macs.as_ref(),
                 intent.instances.as_ref(),
                 &snapshot,
                 &probes,
                 &unconfirmed_owned,
-                &mut fdb_pass_stopped,
             )
             .await;
         scoped_self.extend(unconfirmed_owned.iter().copied());
@@ -2450,13 +2467,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             )
         });
         let (applied, failed) = self
-            .apply_plan(
-                &plan,
-                intent.remote_macs.as_ref(),
-                &snapshot,
-                &scoped_self,
-                &mut fdb_pass_stopped,
-            )
+            .apply_plan(&plan, intent.remote_macs.as_ref(), &snapshot, &self_legs)
             .await;
         // Runs after apply so a group torn down this pass (intent
         // withdrawal → RemoveFdbNhg) is already gone from owned state
@@ -3579,15 +3590,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         plan: &Plan,
         desired: &RemoteMacTable,
         snapshot: &KernelSnapshot,
-        scoped_self: &FdbKeySet,
-        fdb_pass_stopped: &mut bool,
+        self_legs: &FdbKeySet,
     ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
         let now_ms = self.state.now_ms();
         // Every later FDB write in this pass is withheld once an FDB write
         // outcome is unknown or a pre-write check stopped getting answers.
-        *fdb_pass_stopped |= self.state.pending_fdb_attempt.is_some();
+        let mut fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
 
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
@@ -3641,7 +3651,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         self.state
             .retry
-            .retain(|key| planned_fdb.contains(key) || scoped_self.contains(key));
+            .retain(|key| planned_fdb.contains(key) || self_legs.contains(key));
         self.state
             .flood_retry
             .retain(|key| planned_flood.contains(key));
@@ -3654,25 +3664,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .managed_retry
             .retain(|key| planned_managed.contains(key));
 
-        // One op whose check never gets an answer must not stop the pass ahead
-        // of the rest every time: FDB writes that failed before run last.
+        // The sort is stable and all operations of one MAC share a retry
+        // entry, so a Remove stays directly before its Add.
         let mut ops: Vec<&DataplaneOp> = plan.ops.iter().collect();
-        ops.sort_by_key(|op| match op {
+        sort_failed_last(&mut ops, |op| match op {
             DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
-                self.state.flood_retry.next_due_for((*vni, *dst)).is_some()
+                Some((*vni, self.state.flood_retry.next_due_for((*vni, *dst))))
             }
-            op => {
-                is_fdb_write(op)
-                    && self
-                        .state
-                        .retry
-                        .next_due_for((fdb_op_vni(op), fdb_op_mac(op)))
-                        .is_some()
-            }
+            op => is_fdb_write(op).then(|| {
+                let key = (fdb_op_vni(op), fdb_op_mac(op));
+                (key.0, self.state.retry.next_due_for(key))
+            }),
         });
         for op in ops {
             self.state.progress.checkpoint();
-            if *fdb_pass_stopped && is_fdb_write(op) {
+            if fdb_pass_stopped && is_fdb_write(op) {
                 tracing::debug!(
                     ?op,
                     "FDB write withheld after an unanswered or unconfirmed FDB call in this pass"
@@ -3813,7 +3819,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op.clone()));
                     }
                     if err.stops_fdb_pass() {
-                        *fdb_pass_stopped = true;
+                        fdb_pass_stopped = true;
                     }
                     let class = err.class();
                     self.state.current_failure_sequence =
@@ -5631,9 +5637,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// full-pair ownership. A missing whole row is left to normal
     /// planning, which installs a full pair on the now-unoccupied slot.
     ///
-    /// Returns the keys this pass took responsibility for and the keys
-    /// whose plan must be suppressed because their receipt was
-    /// relinquished.
+    /// Returns the keys this pass took responsibility for, the keys whose
+    /// plan must be suppressed because their receipt was relinquished, and
+    /// the keys with SELF work. Only the last may keep a retry entry that no
+    /// planned op has: a due entry that nothing clears would wake the actor
+    /// without end.
     #[expect(
         clippy::too_many_lines,
         reason = "one receipt ledger keeps repair, withdrawal and retirement policy together"
@@ -5645,8 +5653,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         probes: &InstanceProbes,
         unconfirmed: &FdbKeySet,
-        fdb_pass_stopped: &mut bool,
-    ) -> (FdbKeySet, FdbKeySet) {
+    ) -> (FdbKeySet, FdbKeySet, FdbKeySet) {
         enum Step {
             Apply {
                 key: (EvpnInstanceId, Option<u16>, MacAddress),
@@ -5753,14 +5760,24 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // A SELF leg whose check keeps timing out must not stop healthy SELF
-        // legs ahead of it on every pass: previously failed ones run last.
-        steps.sort_by_key(|step| match step {
+        sort_failed_last(&mut steps, |step| match step {
             Step::Apply {
                 key: (vni, _, mac), ..
-            } => self.state.retry.next_due_for((*vni, *mac)).is_some(),
-            Step::Retire { .. } => false,
+            } => Some((*vni, self.state.retry.next_due_for((*vni, *mac)))),
+            Step::Retire { .. } => None,
         });
+        // Retirements come first: an unanswered check ends this loop, and the
+        // plan must not touch a row whose receipt is still to be dropped.
+        steps.sort_by_key(|step| matches!(step, Step::Apply { .. }));
+        let legs: FdbKeySet = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Apply {
+                    key: (vni, _, mac), ..
+                } => Some((*vni, *mac)),
+                Step::Retire { .. } => None,
+            })
+            .collect();
         let mut suppressed = BTreeSet::new();
         for step in steps {
             match step {
@@ -5788,15 +5805,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     receipt,
                 } => {
                     let (vni, vlan, mac) = key;
-                    // Stop once an FDB write outcome is unknown or a
-                    // pre-write check timed out in this pass.
-                    if *fdb_pass_stopped {
+                    // Another attempted write already has an unknown
+                    // outcome; nothing planned from the pre-attempt view
+                    // may run in this pass.
+                    if self.state.pending_fdb_attempt.is_some() {
                         tracing::debug!(
                             ?vni,
                             %mac,
                             ?vlan,
-                            "tracked VXLAN SELF write withheld after an unanswered or unconfirmed \
-                             FDB call in this pass"
+                            "tracked VXLAN SELF write withheld until the unconfirmed attempt \
+                             is settled"
                         );
                         continue;
                     }
@@ -5849,7 +5867,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                      writes this pass"
                                 );
                             }
-                            *fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
                             break;
                         }
                         Err(error) => match (error.class(), want.is_none()) {
@@ -5899,7 +5916,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
-        (scoped, suppressed)
+        (scoped, suppressed, legs)
     }
 
     /// LAN-283 rule 2 for the L2 FDB surface: drop every owned

@@ -114,7 +114,6 @@ pub(super) const NUD_NOARP_PERMANENT: u16 = NUD_NOARP | NUD_PERMANENT;
 /// `(VNI, VLAN, MAC)` map, which would collapse them into one row.
 /// The accumulator is local, so a dump that never reaches a clean
 /// `NLMSG_DONE` cannot escape as a partial or empty snapshot.
-/// Dump `AF_BRIDGE` FDB entries via the reconciler's `FdbRequest` socket.
 ///
 /// An incomplete dump (timeout, closed reply stream, or `NLM_F_DUMP_INTR` /
 /// `NLMSG_OVERRUN`, surfaced as `DumpError::Incomplete`) returns
@@ -3499,105 +3498,126 @@ mod tests {
         assert!(timeout_err.stops_fdb_pass());
     }
 
-    /// One VNI or MAC whose check never answers must not starve healthy VNIs
-    /// or MACs across passes: previously failed FDB writes move to the end of
-    /// the plan on later passes so healthy entries install promptly.
-    #[tokio::test(start_paused = true)]
-    async fn one_hanging_vni_or_mac_does_not_starve_other_vnis_or_macs() {
+    /// Run one actor over VNIs 100 and 200 with three MACs each. `silent`
+    /// decides which requests stay unanswered, given the number of silent
+    /// requests so far. Returns that number once every MAC that `wanted`
+    /// accepts is installed, or `None` when ten waits weren't enough. The last
+    /// counted request is the one that the same pass waits for afterward.
+    async fn waits_until_installed(
+        silent: impl Fn(&RouteNetlinkMessage, usize) -> bool + Send + Sync + 'static,
+        wanted: impl Fn(u32, MacAddress) -> bool,
+    ) -> Option<usize> {
+        use netlink_packet_core::NetlinkPayload::InnerMessage;
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::sync::{mpsc, watch};
 
-        for hang_vni in [false, true] {
-            let inner = crate::InMemoryDataplane::new();
-            let handle = inner.handle();
-            for v in [100, 200] {
-                handle.set_probe(EvpnInstanceId::new(v).unwrap(), crate::InstanceProbe::Ready);
-            }
-            let first = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
-            let dp = ScriptedFdbDataplane {
-                inner,
-                cache: test_link_cache_for_vnis(&[(100, 10, 11), (200, 20, 21)]),
-                answer: Arc::new(move |msg| match &msg.payload {
-                    netlink_packet_core::NetlinkPayload::InnerMessage(
-                        RouteNetlinkMessage::GetLink(link),
-                    ) => {
-                        if link.header.index == 11 {
-                            if hang_vni {
-                                return Vec::new();
-                            }
-                            vec![vxlan_link_reply(11, 10, 100)]
-                        } else {
-                            vec![vxlan_link_reply(21, 20, 200)]
-                        }
-                    }
-                    netlink_packet_core::NetlinkPayload::InnerMessage(
-                        RouteNetlinkMessage::GetNeighbour(neigh),
-                    ) => {
-                        if neigh.attributes.iter().any(|attr| {
-                            matches!(
-                                attr,
-                                NeighbourAttribute::LinkLayerAddress(mac)
-                                    if mac[..] == first.octets()
-                            )
-                        }) {
-                            Vec::new()
-                        } else {
-                            vec![netlink_errno_reply(libc::ENOENT)]
-                        }
-                    }
-                    _ => vec![netlink_ack_reply()],
-                }),
-                record_in_inner: Arc::new(AtomicBool::new(true)),
-            };
-            let intent = Arc::new(test_intent(&[100, 200], 3));
-            let (_tx, rx) = watch::channel(intent);
-            let (report_tx, mut report_rx) = mpsc::channel(16);
-            let reports = tokio::spawn(async move { while report_rx.recv().await.is_some() {} });
-            let stop = tokio_util::sync::CancellationToken::new();
-            let config = crate::ReconcileActorConfig {
-                periodic_dump: std::time::Duration::from_secs(60),
-                ..crate::ReconcileActorConfig::for_tests()
-            };
-            let actor = crate::ReconcileActor::new(config, dp, rx, report_tx, stop.clone());
-            let task = tokio::spawn(actor.run());
-
-            let expected_healthy = if hang_vni { 3 } else { 5 };
-            let t0 = tokio::time::Instant::now();
-            let mut settled_at = None;
-            while t0.elapsed() < std::time::Duration::from_secs(180) {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                if handle.kernel_snapshot().iter_fdb().count() >= expected_healthy {
-                    settled_at = Some(t0.elapsed());
-                    break;
-                }
-            }
-            stop.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(120), task).await;
-            let _ = reports.await;
-
-            assert!(
-                settled_at.is_some(),
-                "hang_vni={hang_vni}: healthy MACs never installed within 180 s (installed={})",
-                handle.kernel_snapshot().iter_fdb().count()
-            );
-            let vni200_installed = (1..=3u8)
-                .filter(|b| {
-                    handle
-                        .kernel_snapshot()
-                        .find_fdb_in_vlan(
-                            EvpnInstanceId::new(200).unwrap(),
-                            MacAddress::new([0x02, 200, 0, 0, 0, *b]),
-                            Some(10),
-                        )
-                        .is_some()
-                })
-                .count();
-            assert_eq!(
-                vni200_installed, 3,
-                "hang_vni={hang_vni}: all 3 healthy VNI 200 MACs must install"
+        let inner = crate::InMemoryDataplane::new();
+        let handle = inner.handle();
+        for vni in [100, 200] {
+            handle.set_probe(
+                EvpnInstanceId::new(vni).unwrap(),
+                crate::InstanceProbe::Ready,
             );
         }
+        let waits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&waits);
+        let dp = ScriptedFdbDataplane {
+            inner,
+            cache: test_link_cache_for_vnis(&[(100, 10, 11), (200, 20, 21)]),
+            answer: Arc::new(move |msg| {
+                let InnerMessage(request) = &msg.payload else {
+                    return Vec::new();
+                };
+                if silent(request, counter.load(Ordering::Relaxed)) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    return Vec::new();
+                }
+                match request {
+                    RouteNetlinkMessage::GetLink(link) if link.header.index == 11 => {
+                        vec![vxlan_link_reply(11, 10, 100)]
+                    }
+                    RouteNetlinkMessage::GetLink(_) => vec![vxlan_link_reply(21, 20, 200)],
+                    RouteNetlinkMessage::GetNeighbour(_) => {
+                        vec![netlink_errno_reply(libc::ENOENT)]
+                    }
+                    _ => vec![netlink_ack_reply()],
+                }
+            }),
+            record_in_inner: Arc::new(AtomicBool::new(true)),
+        };
+        let intent = test_intent(&[100, 200], 3);
+        let wanted: Vec<_> = intent
+            .remote_macs
+            .iter()
+            .map(|(&(vni, mac), _)| (vni, mac))
+            .filter(|&(vni, mac)| wanted(vni.as_u32(), mac))
+            .collect();
+        let (_intent_tx, intent_rx) = watch::channel(Arc::new(intent));
+        let (report_tx, mut report_rx) = mpsc::channel(16);
+        let reports = tokio::spawn(async move { while report_rx.recv().await.is_some() {} });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let actor = crate::ReconcileActor::new(
+            crate::ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            stop.clone(),
+        );
+        let task = tokio::spawn(actor.run());
+
+        let mut installed_after = None;
+        while installed_after.is_none() && waits.load(Ordering::Relaxed) <= 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let kernel = handle.kernel_snapshot();
+            if wanted
+                .iter()
+                .all(|&(vni, mac)| kernel.find_fdb_in_vlan(vni, mac, Some(10)).is_some())
+            {
+                installed_after = Some(waits.load(Ordering::Relaxed));
+            }
+        }
+        stop.cancel();
+        task.await.unwrap();
+        reports.await.unwrap();
+        installed_after
+    }
+
+    fn checks_link(request: &RouteNetlinkMessage, ifindex: u32) -> bool {
+        matches!(request, RouteNetlinkMessage::GetLink(link) if link.header.index == ifindex)
+    }
+
+    /// A device or MAC that never answers costs the healthy MACs one wait, no
+    /// matter how many of its MACs are still to be written.
+    #[tokio::test(start_paused = true)]
+    async fn healthy_macs_wait_once_for_a_silent_device_or_mac() {
+        let device =
+            waits_until_installed(|request, _| checks_link(request, 11), |vni, _| vni == 200);
+        assert_eq!(device.await, Some(2), "silent device");
+
+        let silent_mac = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
+        let one_mac = waits_until_installed(
+            move |request, _| {
+                matches!(request, RouteNetlinkMessage::GetNeighbour(row)
+                if row.attributes.contains(&NeighbourAttribute::LinkLayerAddress(
+                    silent_mac.octets().to_vec(),
+                )))
+            },
+            move |_, mac| mac != silent_mac,
+        );
+        assert_eq!(one_mac.await, Some(2), "silent MAC");
+    }
+
+    /// Both devices are silent once, then only the first one stays silent. It
+    /// must not run ahead of the recovered one in every later pass.
+    #[tokio::test(start_paused = true)]
+    async fn recovered_device_gets_its_turn_while_another_stays_silent() {
+        let waits = waits_until_installed(
+            |request, waits| checks_link(request, 11) || waits < 2 && checks_link(request, 21),
+            |vni, _| vni == 200,
+        );
+        // One failure each, then device 100 again, whose failure is older.
+        assert_eq!(waits.await, Some(4));
     }
 
     /// Guard dump (`load_guard_dump`) and keyed lookup (`lookup_remote_fdb`)
