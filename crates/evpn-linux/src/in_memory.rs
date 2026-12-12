@@ -2456,6 +2456,20 @@ impl InMemoryHandle {
             .contains_key(&(l3vxlan_ifindex, next_hop))
     }
 
+    /// Delete an L3VXLAN FDB row directly from the simulated kernel
+    /// behind the actor's back (simulating an out-of-band `bridge fdb del`).
+    pub fn force_remove_l3_vxlan_fdb(
+        &self,
+        l3vxlan_ifindex: u32,
+        router_mac: MacAddress,
+    ) -> Option<InMemoryL3VxlanFdb> {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .l3_vxlan_fdb
+            .remove(&(l3vxlan_ifindex, router_mac))
+    }
+
     /// `true` if the kernel has an L3VXLAN FDB row at
     /// `(l3vxlan_ifindex, router_mac)`.
     #[must_use]

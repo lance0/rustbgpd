@@ -954,6 +954,150 @@ async fn linux_reconcile_actor_restarts_and_adopts_all_active_l3_writer() {
         .expect("actor join");
 }
 
+/// Real-kernel proof: deleting either a group-backed or single-destination
+/// Router-MAC FDB row on an L3VXLAN device behind the daemon's back must
+/// be repaired on the next periodic drift tick without a restart,
+/// membership change, or VRF readiness flap.
+#[tokio::test]
+async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 FDB drift test");
+        return;
+    }
+    let local_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]);
+    let single_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe1]);
+    let group_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe2]);
+    let nh_a = "10.0.0.2";
+    let nh_b = "10.0.0.3";
+
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-fdb-drift");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, local_router_mac);
+        run_inner(
+            &ns,
+            "linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows",
+        );
+        return;
+    }
+
+    let dataplane = LinuxDataplane::connect()
+        .await
+        .expect("netlink connect inside netns");
+    let (intent_tx, intent_rx) = watch::channel(Arc::new(DataplaneIntent::empty()));
+    let (report_tx, mut report_rx) = mpsc::channel(16);
+    let shutdown = CancellationToken::new();
+    let cfg = ReconcileActorConfig {
+        periodic_dump: std::time::Duration::from_millis(500),
+        ..ReconcileActorConfig::for_tests()
+    };
+    let actor = ReconcileActor::new(cfg, dataplane, intent_rx, report_tx, shutdown.clone());
+    let actor_join = tokio::spawn(actor.run());
+
+    let ip_vrfs = actor_ip_vrfs(local_router_mac);
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::single(
+            v4_prefix([198, 51, 100, 0], 24),
+            nh_a.parse().unwrap(),
+            L3VNI,
+            single_router_mac,
+        ),
+    );
+    prefixes.insert_resolved(
+        vrf_id,
+        RemoteIpPrefixEntry::all_active(
+            v4_prefix([203, 0, 113, 0], 24),
+            vec![nh_a.parse().unwrap(), nh_b.parse().unwrap()],
+            L3VNI,
+            group_router_mac,
+        )
+        .expect("valid all-active entry"),
+    );
+
+    intent_tx
+        .send(actor_intent(1, ip_vrfs, prefixes))
+        .expect("send L3 intent");
+    let install_report = wait_for_report_generation(&mut report_rx, 1).await;
+    assert!(
+        install_report.failed.is_empty(),
+        "install failures: {:?}",
+        install_report.failed
+    );
+    assert_eq!(
+        install_report.ip_vrf_installed_routes.get(&vrf_id),
+        Some(&2)
+    );
+
+    let fdb_before = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    let fdb_json_before = shell_capture(
+        "bridge",
+        &["-j", "-d", "fdb", "show", "dev", "l3vxlan-test"],
+    );
+    eprintln!("=== kernel L3VXLAN FDB before delete ===\n{fdb_before}\nJSON: {fdb_json_before}");
+    assert_fdb_present(&fdb_before, &format_mac(single_router_mac), nh_a);
+    assert_fdb_nhid_present(&fdb_before, &format_mac(group_router_mac), L3_AA_GROUP_NHID);
+
+    // Delete both Router-MAC FDB rows behind the daemon's back while leaving
+    // the VRF routes, L3 neighbors, and nexthop group IDs intact.
+    let single_mac_str = format_mac(single_router_mac);
+    let group_mac_str = format_mac(group_router_mac);
+    let out1 = run(
+        "bridge",
+        &["fdb", "del", &single_mac_str, "dev", "l3vxlan-test", "self"],
+    );
+    assert!(
+        out1.status.success(),
+        "bridge fdb del single failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let out2 = run(
+        "bridge",
+        &["fdb", "del", &group_mac_str, "dev", "l3vxlan-test", "self"],
+    );
+    assert!(
+        out2.status.success(),
+        "bridge fdb del group failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let fdb_deleted = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&fdb_deleted, &single_mac_str);
+    assert_fdb_absent(&fdb_deleted, &group_mac_str);
+
+    // Drain any stale queued reports, then wait for two full periodic drift
+    // ticks (> 2 * 500 ms) so at least one steady-state drift pass executes
+    // after the deletions.
+    while report_rx.try_recv().is_ok() {}
+    let mut drift_reports = 0u32;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while drift_reports < 2 {
+        let report = tokio::time::timeout_at(deadline, report_rx.recv())
+            .await
+            .expect("periodic drift tick timed out")
+            .expect("report channel open");
+        assert_eq!(
+            report.ip_vrf_installed_routes.get(&vrf_id),
+            Some(&2),
+            "installed route count stays 2 while Router-MAC FDB rows are gone"
+        );
+        drift_reports += 1;
+    }
+
+    let fdb_after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    eprintln!("=== kernel L3VXLAN FDB after 2 periodic drift ticks ===\n{fdb_after}");
+
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), actor_join)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor join");
+
+    assert_fdb_present(&fdb_after, &single_mac_str, nh_a);
+    assert_fdb_nhid_present(&fdb_after, &group_mac_str, L3_AA_GROUP_NHID);
+}
+
 /// Slice 6a kernel-event wake: an `ip route add` / `ip route del`
 /// in a custom IP-VRF table must wake the reconcile actor via the
 /// `RTNLGRP_IPV4_ROUTE` subscription, not wait for the 60 s periodic

@@ -10365,6 +10365,124 @@ mod l3_removed_vrf_cleanup {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_restores_deleted_group_router_mac_row() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    h.intent_tx
+        .send(l3_intent(
+            1,
+            l3_ip_vrfs(),
+            l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")]),
+        ))
+        .unwrap();
+    let initial = wait_for_generation(&mut h, 1).await;
+    assert_eq!(initial.ip_vrf_installed_routes.get(&l3_vrf_id()), Some(&1));
+
+    let group_id = h
+        .handle
+        .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac())
+        .expect("group-backed Router-MAC FDB row installed");
+
+    // Delete the Router-MAC FDB row behind the actor's back (the NHG ID
+    // itself stays intact in `ip nexthop`, only the FDB row is lost).
+    assert!(
+        h.handle
+            .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+            .is_some(),
+        "expected installed FDB row to remove"
+    );
+    assert!(
+        !h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+    );
+
+    // Advance past a periodic drift interval so the actor runs a full
+    // drift tick and emits its report.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let drift_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("periodic drift tick should emit a report")
+        .expect("report channel open");
+    assert_eq!(
+        drift_report.ip_vrf_installed_routes.get(&l3_vrf_id()),
+        Some(&1),
+        "route stays installed while its Router-MAC FDB row is repaired"
+    );
+    assert_eq!(
+        h.handle
+            .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+        Some(group_id),
+        "next periodic drift tick must restore the deleted group-backed Router-MAC FDB row"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_restores_deleted_single_dst_router_mac_row() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            l3_prefix(),
+            ipa("10.0.0.2"),
+            l3_vrf_id().as_u32(),
+            l3_router_mac(),
+        ),
+    );
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    let initial = wait_for_generation(&mut h, 1).await;
+    assert_eq!(initial.ip_vrf_installed_routes.get(&l3_vrf_id()), Some(&1));
+    assert!(
+        h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac()),
+        "single-dst Router-MAC FDB row installed"
+    );
+
+    assert!(
+        h.handle
+            .force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+            .is_some(),
+        "expected installed FDB row to remove"
+    );
+    assert!(
+        !h.handle
+            .kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_router_mac())
+    );
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let drift_report = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("periodic drift tick should emit a report")
+        .expect("report channel open");
+    assert_eq!(
+        drift_report.ip_vrf_installed_routes.get(&l3_vrf_id()),
+        Some(&1),
+        "route stays installed while its Router-MAC FDB row is repaired"
+    );
+    let restored = h.handle.l3_vxlan_fdb();
+    let row = restored
+        .get(&(L3_IFINDEX, l3_router_mac()))
+        .expect("next periodic drift tick must restore the deleted single-dst Router-MAC FDB row");
+    assert_eq!(
+        row.target,
+        rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
+            next_hop: ipa("10.0.0.2"),
+        }
+    );
+
+    h.shutdown().await;
+}
+
 #[path = "reconcile_actor/edited_vrf.rs"]
 mod edited_vrf;
 #[path = "reconcile_actor/rekey_vrf.rs"]
