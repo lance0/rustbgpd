@@ -1258,12 +1258,13 @@ async fn first_auto_lacp_segment_apply_starts_the_probe_then_the_segment_actor()
     apply.start_auto_esi_probe_if_needed(&baseline);
     assert!(!probe.started(), "no auto-lacp bond, no probe");
 
-    // Not ready yet: the runtime plan is empty, but the config commits.
+    // Not ready yet: the runtime plan is empty, but the config commits and
+    // the new binding is applied.
     let applied = apply
         .apply_config(&candidate)
         .await
         .expect("auto-lacp applies");
-    assert_eq!(applied.outcome, EvpnRuntimeReloadOutcome::Noop);
+    assert_eq!(applied.outcome, EvpnRuntimeReloadOutcome::Committed);
     assert!(
         probe.started(),
         "committing the first auto-lacp bond starts the probe"
@@ -1858,7 +1859,7 @@ async fn removing_an_unready_auto_lacp_segment_drops_its_operator_drain() {
         .apply_config(&removed)
         .await
         .expect("removal applies");
-    assert_eq!(applied.outcome, EvpnRuntimeReloadOutcome::Noop);
+    assert_eq!(applied.outcome, EvpnRuntimeReloadOutcome::Committed);
     assert!(
         rig.es_drain.reasons_for(rig.esi).is_empty(),
         "a segment removed from config must not leave its drain behind"
@@ -3521,6 +3522,50 @@ async fn managed_svd_api_checks_startup_devices_even_when_omitted() {
 }
 
 #[tokio::test]
+async fn binding_only_edit_is_reported_as_applied_and_validated_as_bindings() {
+    let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
+    );
+    let candidate_toml = baseline_toml.replace("interface = \"bond0\"", "interface = \"bond1\"");
+    let baseline = load_runtime_test_config(&baseline_toml, "binding-baseline");
+    let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+    let request = |validate_only| proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: crate::test_support::tier_authorized_uds_test_config(&candidate_toml),
+        validate_only,
+    };
+
+    let validated = apply.apply_request(&request(true), None).await.unwrap();
+    assert_eq!(
+        validated.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
+    );
+    assert!(
+        validated.message.contains("bindings"),
+        "{}",
+        validated.message
+    );
+
+    let applied = apply.apply_request(&request(false), None).await.unwrap();
+    assert_eq!(
+        applied.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32,
+        "a binding-only edit is applied, not a no-op"
+    );
+    assert!(
+        applied.message.contains("bindings") && applied.message.contains("updated"),
+        "{}",
+        applied.message
+    );
+}
+
+#[tokio::test]
 async fn apply_evpn_runtime_validate_only_plans_without_advancing() {
     let coordinator = empty_evpn_runtime_coordinator();
     let apply_lock = tokio::sync::Mutex::new(());
@@ -4571,7 +4616,7 @@ async fn committed_config_advance_republishes_es_link_bindings() {
 
     assert!(bindings_rx.borrow_and_update().is_empty());
 
-    // Bind: SIGHUP-shaped apply commits (Noop) and republishes.
+    // Bind: SIGHUP-shaped apply commits the binding and republishes.
     let attempt = reload_apply
         .apply_config_if_changed(&bound, evpn_runtime_changed_for_test, || {
             panic!("planner no-op must remain preflight")
@@ -4580,7 +4625,7 @@ async fn committed_config_advance_republishes_es_link_bindings() {
     assert!(matches!(
         attempt.terminal,
         EvpnRuntimeReloadTerminal::Applied(EvpnRuntimeReloadApplyResult {
-            outcome: EvpnRuntimeReloadOutcome::Noop,
+            outcome: EvpnRuntimeReloadOutcome::Committed,
             ..
         })
     ));
@@ -4648,7 +4693,7 @@ async fn committed_config_advance_republishes_core_isolation() {
     assert!(matches!(
         attempt.terminal,
         EvpnRuntimeReloadTerminal::Applied(EvpnRuntimeReloadApplyResult {
-            outcome: EvpnRuntimeReloadOutcome::Noop,
+            outcome: EvpnRuntimeReloadOutcome::Committed,
             ..
         })
     ));

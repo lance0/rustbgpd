@@ -787,6 +787,10 @@ impl EvpnRuntimeReloadApply {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shutdown, SVD, binding-seed, converge and rollback order is one critical section"
+    )]
     async fn apply_candidate_config_locked<M>(
         &self,
         config: &Config,
@@ -853,6 +857,22 @@ impl EvpnRuntimeReloadApply {
                 .collect();
             self.converger.seed_link_drain(&added)
         };
+        let bindings_changed = {
+            let committed = self
+                .committed_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bindings_differ = match (
+                committed.resolve_es_link_bindings(&self.auto_lacp_esis),
+                config.resolve_es_link_bindings(&self.auto_lacp_esis),
+            ) {
+                (Ok(old), Ok(new)) => old != new,
+                _ => true,
+            };
+            let core_differs = committed.core_isolation_snapshot(&self.auto_lacp_esis)
+                != config.core_isolation_snapshot(&self.auto_lacp_esis);
+            bindings_differ || core_differs
+        };
         let result = apply_evpn_runtime_candidate_locked(
             candidate,
             validate_only,
@@ -862,7 +882,27 @@ impl EvpnRuntimeReloadApply {
             begin_mutation,
             self.forwarding_state.as_deref(),
         )
-        .await;
+        .await
+        .map(|mut response| {
+            let noop =
+                response.outcome == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32;
+            let validated = response.outcome
+                == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32;
+            if bindings_changed && (noop || validated) {
+                if validate_only {
+                    response.message =
+                        "candidate EVPN runtime model validated: Ethernet Segment bindings \
+                         and core-isolation settings updated; generation not advanced"
+                            .to_string();
+                } else {
+                    response.outcome =
+                        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32;
+                    response.message =
+                        "Ethernet Segment bindings and core-isolation settings updated".to_string();
+                }
+            }
+            response
+        });
         // Undo the seed only when the apply provably left the committed
         // model in place (a no-effect status). A converge that left
         // candidate segments published (known divergence, or cut off once
