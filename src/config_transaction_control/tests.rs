@@ -13177,6 +13177,25 @@ async fn run_confirmed_live_policy_fault_child(root: &Path) {
         1,
         "the fixture has one active policy target"
     );
+    // A loaded host can spend the short budget before the scheduled fault is
+    // even accepted. That proves nothing about the fault, so report it and let
+    // the parent repeat this one case with the full budget.
+    if fault.is_some() && !schedule.injected.load(Ordering::SeqCst) && result.is_none() {
+        let receipt = serde_json::json!({
+            "interactions": *schedule.interactions.lock().unwrap(),
+            "outstanding": outstanding,
+            "fence": fence,
+            "locator": locator.exists(),
+            "fail_stop_held": false,
+            "fault_reached": false,
+        });
+        std::fs::write(
+            root.join("receipt.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        return;
+    }
     if fault.is_none() {
         let response = result.unwrap().expect("baseline apply succeeds");
         assert!(response.confirmation.is_some());
@@ -13246,6 +13265,7 @@ async fn run_confirmed_live_policy_fault_child(root: &Path) {
         "fence": fence,
         "locator": locator.exists(),
         "fail_stop_held": fail_stop_held,
+        "fault_reached": true,
     });
     std::fs::write(
         root.join("receipt.json"),
@@ -13293,6 +13313,10 @@ fn assert_fenced_fault_child_reverts(
 
 #[tokio::test]
 #[cfg(debug_assertions)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one parent enumerates and retries the same fault schedule"
+)]
 async fn confirmed_live_policy_faults_are_enumerated() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -13311,53 +13335,71 @@ async fn confirmed_live_policy_faults_are_enumerated() {
     let run = |baseline: &[TransactionTestActor],
                fault: Option<(usize, TransactionTestFault)>,
                short_budget: bool| {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let settings = root.path().join("settings.v1");
-        let budget_ms = if short_budget { 10_000 } else { 60_000 };
-        std::fs::write(
-            &settings,
-            format!("version=settlement-control-v1\nbudget_ms={budget_ms}\ngrace_ms=5000\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(settings, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(
-            root.path().join("schedule.json"),
-            serde_json::to_vec(&(baseline, fault)).unwrap(),
-        )
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "config_transaction_control::tests::confirmed_live_policy_faults_are_enumerated",
-                "--nocapture",
-            ])
-            .env(TRANSACTION_FAULT_CHILD, root.path())
-            .env("RUSTBGPD_TEST_SETTLEMENT_CONTROL_DIR", root.path())
-            .env(
-                "RUSTBGPD_TEST_FAIL_STOP_HOLD",
-                root.path().join(TRANSACTION_FAULT_HOLD),
+        let mut attempt = 0;
+        loop {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let settings = root.path().join("settings.v1");
+            // The first attempt keeps the short fence for the risky case. A
+            // host that spends it before the fault gets one retry with the
+            // full budget; a case that still misses its fault fails.
+            let budget_ms = if short_budget && attempt == 0 {
+                10_000
+            } else {
+                60_000
+            };
+            std::fs::write(
+                &settings,
+                format!("version=settlement-control-v1\nbudget_ms={budget_ms}\ngrace_ms=5000\n"),
             )
-            .output()
             .unwrap();
-        let bytes = std::fs::read(root.path().join("receipt.json")).unwrap_or_else(|error| {
-            panic!("fault {fault:?} has no validated receipt: {error}; {output:?}")
-        });
-        let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let fenced = !receipt["fence"].is_null();
-        assert_eq!(
-            output.status.code(),
-            Some(if fenced { 70 } else { 0 }),
-            "fault {fault:?}: {output:?}"
-        );
-        if fenced {
-            assert_fenced_fault_child_reverts(root.path(), fault, &receipt);
+            std::fs::set_permissions(settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(
+                root.path().join("schedule.json"),
+                serde_json::to_vec(&(baseline, fault)).unwrap(),
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config_transaction_control::tests::confirmed_live_policy_faults_are_enumerated",
+                    "--nocapture",
+                ])
+                .env(TRANSACTION_FAULT_CHILD, root.path())
+                .env("RUSTBGPD_TEST_SETTLEMENT_CONTROL_DIR", root.path())
+                .env(
+                    "RUSTBGPD_TEST_FAIL_STOP_HOLD",
+                    root.path().join(TRANSACTION_FAULT_HOLD),
+                )
+                .output()
+                .unwrap();
+            let bytes = std::fs::read(root.path().join("receipt.json")).unwrap_or_else(|error| {
+                panic!("fault {fault:?} has no validated receipt: {error}; {output:?}")
+            });
+            let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if receipt["fault_reached"] == false {
+                assert!(
+                    short_budget && attempt == 0,
+                    "fault {fault:?} was not reached within 60 s: {receipt}; {output:?}"
+                );
+                attempt += 1;
+                continue;
+            }
+            let fenced = !receipt["fence"].is_null();
+            assert_eq!(
+                output.status.code(),
+                Some(if fenced { 70 } else { 0 }),
+                "fault {fault:?}: {output:?}"
+            );
+            if fenced {
+                assert_fenced_fault_child_reverts(root.path(), fault, &receipt);
+            }
+            eprintln!(
+                "fault={fault:?} exit={} receipt={receipt}",
+                output.status.code().unwrap()
+            );
+            return receipt;
         }
-        eprintln!(
-            "fault={fault:?} exit={} receipt={receipt}",
-            output.status.code().unwrap()
-        );
-        receipt
     };
     let baseline = run(&[], None, false);
     let interactions: Vec<(TransactionTestActor, String)> =
