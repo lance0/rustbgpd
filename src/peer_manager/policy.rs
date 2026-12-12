@@ -635,6 +635,9 @@ struct PolicySnapshotContext {
     /// the compensation's budget.
     rollback: LazyRibBudget,
     clean_state_window: CleanStateQueryWindow,
+    /// Peers a restore gave their chain back but could not refresh. The
+    /// restore goes on to the later peers and then fails with these.
+    unrefreshed_restores: Vec<String>,
     down_imports: BTreeMap<PeerKey, DownImportSample>,
     /// Recheck receipt ownership at settlement, including across rollback partitions.
     settled_imports: Vec<(PeerKey, SettledImport)>,
@@ -656,6 +659,55 @@ struct PolicySnapshotContext {
     /// not be refreshed ([`PeerManager::reset_unrefreshable_restore`]), in
     /// the order they were reset.
     reset_sessions: Vec<PeerKey>,
+}
+
+impl PolicySnapshotContext {
+    /// Whether this walk restores `address` and only its Route Refresh
+    /// failed. The session already runs the restored chain and the refresh
+    /// stays armed, so the later peers can still get theirs back; the restore
+    /// then fails with every peer recorded here.
+    fn restored_without_refresh(&mut self, address: IpAddr, failure: &PolicyApplyFailure) -> bool {
+        if self.install != rustbgpd_transport::ImportPolicyInstall::Restore
+            || failure.code != RuntimeConfigPolicyFailureCode::RouteRefreshRejected
+        {
+            return false;
+        }
+        warn!(
+            peer = %address,
+            error = %failure,
+            "restored the prior import policy, but its Route Refresh failed; restoring the \
+             remaining peers"
+        );
+        self.unrefreshed_restores
+            .push(format!("{address}: {failure}"));
+        true
+    }
+
+    /// Fail a walk that restored every peer it reached but could not refresh
+    /// all of them.
+    fn fail_unrefreshed_restores<T>(
+        &self,
+        outcome: Result<T, PolicySnapshotFailure>,
+    ) -> Result<T, PolicySnapshotFailure> {
+        if self.unrefreshed_restores.is_empty() {
+            return outcome;
+        }
+        let unrefreshed = format!(
+            "the Route Refresh under the restored policy failed: {}; the restored chains are left \
+             in place",
+            self.unrefreshed_restores.join("; ")
+        );
+        Err(match outcome {
+            Ok(_) => PolicySnapshotFailure::ambiguous_code(
+                RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
+                unrefreshed,
+            ),
+            Err(mut failure) => {
+                failure.message = format!("{}; {unrefreshed}", failure.message);
+                failure
+            }
+        })
+    }
 }
 
 /// One peer's policy apply, stopped after its session legs and before its RIB
@@ -770,12 +822,14 @@ struct PolicyRollbackFailure {
     detail: String,
 }
 
-/// Retry time spent so far against [`CLEAN_STATE_QUERY_WINDOW`]. Only the
-/// retries themselves are charged: the export, import and RIB legs between
-/// state checks are bounded by their own budgets and the owner's settlement
-/// budget, and a legitimately long leg must not use up the retries.
+/// Retry time one operation has spent so far against
+/// [`CLEAN_STATE_QUERY_WINDOW`], on state checks and on Route Refreshes a
+/// session left unanswered. Only the retries themselves are charged: the
+/// export, import and RIB legs between state checks are bounded by their own
+/// budgets and the owner's settlement budget, and a legitimately long leg
+/// must not use up the retries.
 #[derive(Default)]
-struct CleanStateQueryWindow {
+pub(super) struct CleanStateQueryWindow {
     spent: std::time::Duration,
 }
 
@@ -1772,6 +1826,7 @@ impl PeerManager {
                 import_policy,
                 export_policy,
                 rustbgpd_transport::ImportPolicyInstall::Change,
+                &mut CleanStateQueryWindow::default(),
             )
             .await;
         match result {
@@ -1791,13 +1846,14 @@ impl PeerManager {
     /// gRPC chain-edit paths (session hot-apply, Route Refresh,
     /// Adj-RIB-Out re-emit, `pending_*` retry carry). It owns no retention
     /// scope: the standalone hot-update entry, cohort, or generation decides
-    /// the commit point.
+    /// the commit point. `window` is the operation's shared retry allowance.
     pub(super) async fn update_runtime_policies_in_place(
         &mut self,
         peer_key: PeerKey,
         import_policy: Option<PolicyChain>,
         export_policy: Option<PolicyChain>,
         install: rustbgpd_transport::ImportPolicyInstall,
+        window: &mut CleanStateQueryWindow,
     ) -> Result<(), PolicyApplyFailure> {
         self.update_runtime_policies_for_peer_key(
             peer_key,
@@ -1806,7 +1862,8 @@ impl PeerManager {
             RefreshFailureHandling::Fatal,
             install,
             None,
-            None,
+            false,
+            window,
             // A single-peer inline edit, not a walk step. Every production
             // caller is a settlement-owned hot update whose failure fences,
             // so its RIB steps wait for the RIB instead of a fixed deadline.
@@ -1960,6 +2017,7 @@ impl PeerManager {
             forward: LazyRibBudget::default(),
             rollback: LazyRibBudget::default(),
             clean_state_window: CleanStateQueryWindow::default(),
+            unrefreshed_restores: Vec::new(),
             down_imports: BTreeMap::new(),
             settled_imports: Vec::new(),
             carried_exports: Vec::new(),
@@ -1975,6 +2033,7 @@ impl PeerManager {
                 &mut context,
             )
             .await;
+        let applied = context.fail_unrefreshed_restores(applied);
         let outcome = self.settle_policy_snapshot(&mut context, applied);
         let service = if owns_actor {
             self.end_owned_walk()
@@ -2839,13 +2898,15 @@ impl PeerManager {
                         RefreshFailureHandling::Fatal,
                         context.install,
                         pair.map(|_| (applied_idx, &mut plan)),
-                        require_clean_convergence.then_some(&mut context.clean_state_window),
+                        require_clean_convergence,
+                        &mut context.clean_state_window,
                         Some(&mut context.forward),
                         context.operator_reads,
                         Some(&mut context.reset_sessions),
                         Some(&mut applied[applied_idx].work),
                     )
                     .await
+                    && !context.restored_without_refresh(target.address, &apply_error)
                 {
                     // A failure at the Route Refresh step may have left one family
                     // already re-requested under the candidate chain, so this
@@ -2958,6 +3019,7 @@ impl PeerManager {
                                 refresh_count,
                             )
                             .await
+                        && !context.restored_without_refresh(plan.peer_key.address, &apply_error)
                     {
                         applied[plan.prior_index].adj_rib_in_may_have_moved =
                             apply_error.refresh_delivery_began;
@@ -3706,6 +3768,7 @@ impl PeerManager {
                         &mut phase_timings.refresh_count,
                     )
                     .await
+                && !context.restored_without_refresh(target.address, &failure)
             {
                 // This member's own refresh failed at the refresh step, so an
                 // earlier family may already have been requested under the
@@ -3825,6 +3888,8 @@ impl PeerManager {
                 peer_key,
                 missed,
                 context.install,
+                &mut context.clean_state_window,
+                context.operator_reads,
                 &mut context.reset_sessions,
             )
             .await
@@ -3846,19 +3911,24 @@ impl PeerManager {
 
     /// The session checks Established and negotiation at command handling.
     /// A missed state read is not evidence that its accepted routes are gone.
+    /// It does show a slow session, so that request gets the retry from the
+    /// operation's shared allowance that a missed strict state check gets.
     async fn request_policy_refresh(
         &mut self,
         peer: &PeerKey,
         missed: bool,
         install: rustbgpd_transport::ImportPolicyInstall,
+        window: &mut CleanStateQueryWindow,
+        operator_reads: OperatorReadAdmission,
         reset_sessions: &mut Vec<PeerKey>,
     ) -> Result<(), super::lifecycle::SoftResetFailure> {
-        let deadline =
-            missed.then(|| tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT);
-        let refreshed = self
-            .soft_reset_target(peer)?
-            .send(Vec::new(), deadline)
-            .await;
+        let refreshed = if missed {
+            let deadline = tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT;
+            self.send_policy_refresh_with_retry(peer, Some(deadline), window, operator_reads)
+                .await
+        } else {
+            self.send_policy_refresh(peer, None, operator_reads).await
+        };
         if install == rustbgpd_transport::ImportPolicyInstall::Restore {
             self.reset_unrefreshable_restore(peer, refreshed, reset_sessions)
                 .await
@@ -4569,8 +4639,9 @@ impl PeerManager {
         } else {
             let session_started = tokio::time::Instant::now();
             let mut refreshed = self
-                .send_policy_rollback_refresh(
+                .send_policy_refresh_with_retry(
                     &plan.peer_key,
+                    None,
                     &mut context.clean_state_window,
                     context.operator_reads,
                 )
@@ -4609,19 +4680,34 @@ impl PeerManager {
         failed
     }
 
-    /// A rollback Route Refresh, retried once when the session may have
-    /// taken the request without answering: the same bounded retry, from the
-    /// same shared allowance, as the transaction's state probes
-    /// ([`Self::query_clean_session_state`]). A repeated request is
-    /// harmless; the session queues at most one per family.
-    async fn send_policy_rollback_refresh(
+    /// One whole-peer Route Refresh. Readiness, and the reads the owner
+    /// admits, are served while the session is awaited. `deadline` is shared
+    /// by every family; without it each family has its own command allowance.
+    async fn send_policy_refresh(
         &mut self,
         peer_key: &PeerKey,
+        deadline: Option<tokio::time::Instant>,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), super::lifecycle::SoftResetFailure> {
+        let target = self.soft_reset_target(peer_key)?;
+        self.await_with_readiness(target.send(Vec::new(), deadline), operator_reads)
+            .await
+    }
+
+    /// A Route Refresh retried once when the session may have taken the
+    /// request without answering: the same bounded retry, from the same
+    /// shared allowance, as the operation's state probes
+    /// ([`Self::query_clean_session_state`]). A repeated request is
+    /// harmless; the session queues at most one per family.
+    async fn send_policy_refresh_with_retry(
+        &mut self,
+        peer_key: &PeerKey,
+        deadline: Option<tokio::time::Instant>,
         window: &mut CleanStateQueryWindow,
         operator_reads: OperatorReadAdmission,
     ) -> Result<(), super::lifecycle::SoftResetFailure> {
         let failure = match self
-            .soft_reset_in_reporting_delivery(peer_key.clone(), Vec::new())
+            .send_policy_refresh(peer_key, deadline, operator_reads)
             .await
         {
             Ok(()) => return Ok(()),
@@ -4635,16 +4721,16 @@ impl PeerManager {
         let Some(remaining) = window.remaining_retry_budget() else {
             return Err(failure);
         };
-        let target = self.soft_reset_target(peer_key)?;
         let retry_started = tokio::time::Instant::now();
         let retried = self
-            .await_with_readiness(
-                tokio::time::timeout(remaining, target.send(Vec::new(), None)),
-                operator_reads,
-            )
+            .send_policy_refresh(peer_key, Some(retry_started + remaining), operator_reads)
             .await;
         window.charge_retry_since(retry_started);
-        retried.unwrap_or(Err(failure))
+        // The unanswered first request may still have reached the peer.
+        retried.map_err(|retry| super::lifecycle::SoftResetFailure {
+            delivery_began: true,
+            ..retry
+        })
     }
 
     /// Called only after installing a primary constructed with both managed
@@ -4872,10 +4958,11 @@ impl PeerManager {
                     refresh_failure,
                     rustbgpd_transport::ImportPolicyInstall::Restore,
                     Some((prior_index, &mut plan)),
-                    // One timed-out probe is not proof the session is down:
-                    // the transaction's bounded probe retry applies here too.
-                    // A rollback never requires a clean state.
-                    Some(&mut context.clean_state_window),
+                    // A rollback never requires a clean state, but one
+                    // timed-out probe is not proof the session is down: the
+                    // transaction's bounded probe retry applies here too.
+                    false,
+                    &mut context.clean_state_window,
                     // Rollback planning returns before the RIB step; the
                     // restore task registered below is awaited under the
                     // rollback's stall detector.
@@ -6080,7 +6167,8 @@ impl PeerManager {
         refresh_failure: RefreshFailureHandling,
         install: rustbgpd_transport::ImportPolicyInstall,
         rollback_plan: Option<(usize, &mut Option<PolicyRollbackPeerPlan>)>,
-        clean_state_window: Option<&mut CleanStateQueryWindow>,
+        require_clean_state: bool,
+        window: &mut CleanStateQueryWindow,
         rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
         reset_sessions: Option<&mut Vec<PeerKey>>,
@@ -6094,7 +6182,8 @@ impl PeerManager {
                 refresh_failure,
                 install,
                 rollback_plan,
-                clean_state_window,
+                require_clean_state,
+                window,
                 rib_budget,
                 operator_reads,
                 reset_sessions,
@@ -6150,7 +6239,8 @@ impl PeerManager {
         refresh_failure: RefreshFailureHandling,
         install: rustbgpd_transport::ImportPolicyInstall,
         rollback_plan: Option<(usize, &mut Option<PolicyRollbackPeerPlan>)>,
-        clean_state_window: Option<&mut CleanStateQueryWindow>,
+        require_clean_state: bool,
+        window: &mut CleanStateQueryWindow,
         mut rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
         reset_sessions: Option<&mut Vec<PeerKey>>,
@@ -6366,9 +6456,7 @@ impl PeerManager {
             operator_reads
         };
         self.drain_operator_queries(state_reads).await;
-        let require_clean_state = clean_state_window.is_some()
-            && matches!(refresh_failure, RefreshFailureHandling::Fatal);
-        let session_state = if let Some(window) = clean_state_window {
+        let session_state = if require_clean_state || is_rollback {
             self.query_clean_session_state(commands, window, state_reads)
                 .await
         } else {
@@ -6764,8 +6852,9 @@ impl PeerManager {
         // `self.peers`, which includes dynamic peers.
         //
         // Skip only a peer known to be down. For an ambiguous observation
-        // the session itself can still answer the refresh within one command
-        // allowance. Strict state checks have already failed closed above.
+        // the session itself can still answer the refresh, within one command
+        // allowance and then the operation's shared retry allowance. Strict
+        // state checks have already failed closed above.
         //
         // Failure for an Established peer bubbles up to
         // `apply_policy_change_owned`'s caller — for SIGHUP reloads, that
@@ -6788,6 +6877,8 @@ impl PeerManager {
                     &peer_key,
                     !is_established,
                     install,
+                    window,
+                    operator_reads,
                     reset_sessions.unwrap_or(&mut unreported),
                 )
                 .await;
@@ -7502,6 +7593,8 @@ impl PeerManager {
         // One absolute RIB budget for the whole fan-out, for the same reason
         // the authoritative snapshot walk has one.
         let mut rib_budget = LazyRibBudget::default();
+        // Likewise one retry allowance for the sessions slow to answer.
+        let mut window = CleanStateQueryWindow::default();
         for peer_key in targets {
             let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
@@ -7558,7 +7651,8 @@ impl PeerManager {
                     RefreshFailureHandling::Fatal,
                     rustbgpd_transport::ImportPolicyInstall::Change,
                     None,
-                    None,
+                    false,
+                    &mut window,
                     Some(&mut rib_budget),
                     // Honor-only edits change implicit import tails, not the
                     // transport metadata reported alongside live session state.
@@ -7647,6 +7741,8 @@ impl PeerManager {
         // One absolute RIB budget for the whole fan-out, for the same reason
         // the authoritative snapshot walk has one.
         let mut rib_budget = LazyRibBudget::default();
+        // Likewise one retry allowance for the sessions slow to answer.
+        let mut window = CleanStateQueryWindow::default();
         for peer_key in targets {
             let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
@@ -7703,7 +7799,8 @@ impl PeerManager {
                     RefreshFailureHandling::Fatal,
                     rustbgpd_transport::ImportPolicyInstall::Change,
                     None,
-                    None,
+                    false,
+                    &mut window,
                     Some(&mut rib_budget),
                     // Honor-only edits change implicit import tails, not the
                     // transport metadata reported alongside live session state.
@@ -8154,11 +8251,17 @@ impl PeerManager {
         };
         let members = cohort.len();
         let mut applied = Vec::new();
+        // One retry allowance for the whole edit, its compensation included.
+        let mut window = CleanStateQueryWindow::default();
         for (next, prior) in cohort {
             let peer = PeerKey::new(next.address, next.interface.clone());
             let latch = self.max_prefix_latches.get(&peer).cloned();
             let Err(error) = self
-                .hot_update_peer_in_place(next, rustbgpd_transport::ImportPolicyInstall::Change)
+                .hot_update_peer_in_place(
+                    next,
+                    rustbgpd_transport::ImportPolicyInstall::Change,
+                    &mut window,
+                )
                 .await
             else {
                 applied.push((prior, latch));
@@ -8172,6 +8275,7 @@ impl PeerManager {
                     .hot_update_peer_in_place(
                         prior,
                         rustbgpd_transport::ImportPolicyInstall::Restore,
+                        &mut window,
                     )
                     .await
                 {

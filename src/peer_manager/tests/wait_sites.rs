@@ -228,6 +228,13 @@ fn stall_then_hold_state(command: &PeerCommand, index: usize) -> SessionAction {
     }
 }
 
+fn hold_first_refresh(command: &PeerCommand, index: usize) -> SessionAction {
+    match command {
+        PeerCommand::SendRouteRefresh { .. } if index == 0 => SessionAction::Hold,
+        _ => SessionAction::Answer,
+    }
+}
+
 fn stall_then_hold_refresh(command: &PeerCommand, index: usize) -> SessionAction {
     match (command, index) {
         (PeerCommand::SendRouteRefresh { .. }, 0) => SessionAction::Stall,
@@ -662,7 +669,7 @@ const WAIT_SITES: &[WaitSite] = &[
     },
     // The retry shares the probe retry's allowance and its read admission.
     WaitSite {
-        site: "policy.rs::send_policy_rollback_refresh",
+        site: "policy.rs::send_policy_refresh",
         awaits: "PeerCommand::SendRouteRefresh, the rollback refresh's bounded retry",
         drive: Drive::ForwardCohort {
             import_delta: true,
@@ -674,6 +681,20 @@ const WAIT_SITES: &[WaitSite] = &[
         window: HELD_FOREVER,
         contract: Contract::Served,
         completion: Completion::ExportRestored,
+    },
+    WaitSite {
+        site: "policy.rs::send_policy_refresh",
+        awaits: "PeerCommand::SendRouteRefresh after a committed RIB step",
+        drive: Drive::ForwardCohort {
+            import_delta: true,
+            cohort_reply: CohortReply::Committed,
+        },
+        rib: RibHold::None,
+        session: hold_first_refresh,
+        additional_entry: Some("the forward refresh of a changed import chain"),
+        window: Duration::from_millis(250),
+        contract: Contract::Served,
+        completion: Completion::ExportApplied,
     },
     WaitSite {
         site: "policy.rs::revalidate_import_validation_dependents",
@@ -1760,7 +1781,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
             config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
             manager
-                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
+                .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change, &mut super::super::policy::CleanStateQueryWindow::default())
                 .await
                 .map_err(|error| error.to_string())
         }

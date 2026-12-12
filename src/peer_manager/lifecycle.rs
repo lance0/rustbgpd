@@ -2022,7 +2022,12 @@ impl PeerManager {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
         self.begin_import_retention_scope();
-        let outcome = self.hot_update_peer_in_place_owned_inner(config).await;
+        let outcome = self
+            .hot_update_peer_in_place_owned_inner(
+                config,
+                &mut super::policy::CleanStateQueryWindow::default(),
+            )
+            .await;
         let committed = matches!(outcome, OwnedHotUpdatePeerOutcome::Success);
         match self.end_import_retention_scope(committed).await {
             Ok(()) => outcome,
@@ -2037,6 +2042,7 @@ impl PeerManager {
     pub(super) async fn hot_update_peer_in_place_owned_inner(
         &mut self,
         config: PeerManagerNeighborConfig,
+        window: &mut super::policy::CleanStateQueryWindow,
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
@@ -2064,7 +2070,11 @@ impl PeerManager {
             ));
         }
         match self
-            .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
+            .hot_update_peer_in_place(
+                config,
+                rustbgpd_transport::ImportPolicyInstall::Change,
+                window,
+            )
             .await
         {
             Ok(()) => OwnedHotUpdatePeerOutcome::Success,
@@ -2090,11 +2100,13 @@ impl PeerManager {
     )]
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
-    /// prior (compensation), which no session refuses.
+    /// prior (compensation), which no session refuses. `window` is the
+    /// retry allowance the owning operation shares across its peers.
     pub(super) async fn hot_update_peer_in_place(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
+        window: &mut super::policy::CleanStateQueryWindow,
     ) -> Result<(), PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         #[cfg(test)]
@@ -2165,6 +2177,7 @@ impl PeerManager {
                 config.import_policy.clone(),
                 config.export_policy.clone(),
                 install,
+                window,
             )
             .await
             .map_err(|failure| {
@@ -4154,10 +4167,15 @@ impl SoftResetTarget {
                         delivery_began,
                         acknowledgement_lost,
                         session: match e {
+                            // The channel closes with the task that held the
+                            // request, so that session has ended. On an open
+                            // channel a lost reply proves nothing.
+                            PeerCommandError::ReplyDropped if self.commands.is_closed() => {
+                                SoftResetSession::Ending
+                            }
                             PeerCommandError::RouteRefreshUnsupported => {
                                 SoftResetSession::Unsupported
                             }
-                            // Losing a reply is not proof that the session ended.
                             PeerCommandError::SessionExited
                             | PeerCommandError::NotEstablished
                             | PeerCommandError::SendFailed(_) => SoftResetSession::Ending,
