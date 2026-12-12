@@ -10,9 +10,356 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::reason_labels::{PacedFallbackCause, PacedJob};
 use prometheus::{
     HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    core::{Collector, Desc},
+    core::{Collector, Desc, Metric},
     proto::MetricFamily,
 };
+
+// ── Indexed per-peer metric vectors ───────────────────────────────
+//
+// A deletion must not collect a whole family: a `PeerVec` keeps a
+// peer-label -> child index that the prometheus builder fills on a miss
+// (`MetricVecBuilder::build` runs once per child, under the live vec's
+// write lock). A hit costs what it did before: one hash and one read lock.
+// The live vec is what the registry gathers. The factory vec only builds
+// the child; `build` removes it from the factory at once, so the factory
+// holds nothing between builds, and every series exists once, in the live
+// vec and in the index.
+//
+// Lock order: a build takes the live vec, then the factory vec, then the
+// index. Reaping selects the peer's entries under the index lock, releases
+// it, then removes from the live vec. Never hold the index across a vec
+// lock.
+//
+// Removal order is index first, then the live vec: a child rebuilt between
+// the two is indexed and live; the reverse order can leave it live but no
+// longer indexed.
+//
+// A series removed by one caller while another is re-creating it can leave a
+// detached child in the index until that peer's next reap. It is never
+// scraped, and a later removal of the same labels drops it.
+
+type PeerChildIndex<M> = Arc<Mutex<std::collections::HashMap<Box<str>, Vec<M>>>>;
+
+fn peer_label_position(label_names: &[&str]) -> usize {
+    label_names
+        .iter()
+        .position(|name| *name == "peer")
+        .expect("peer-labeled metric vector must declare a peer label")
+}
+
+fn rebuild_label_values<M: Metric>(child: &M, label_names: &[String]) -> Vec<String> {
+    let metric = child.metric();
+    label_names
+        .iter()
+        .map(|name| {
+            metric
+                .get_label()
+                .iter()
+                .find(|label| label.name() == name.as_str())
+                .map(|label| label.value().to_owned())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn child_has_label<M: Metric>(child: &M, name: &str, value: &str) -> bool {
+    child
+        .metric()
+        .get_label()
+        .iter()
+        .any(|label| label.name() == name && label.value() == value)
+}
+
+fn index_child<M>(index: &PeerChildIndex<M>, peer: &str, child: M) {
+    match index
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(Box::<str>::from(peer))
+    {
+        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().push(child),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(vec![child]);
+        }
+    }
+}
+
+/// The concrete vec a peer family builds children from. It holds no child
+/// between builds.
+pub(crate) trait PeerFactory<M>: Clone + Send + Sync + Sized {
+    fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self>;
+    fn child(&self, vals: &[&str]) -> prometheus::Result<M>;
+    fn metric_type() -> prometheus::proto::MetricType;
+}
+
+impl PeerFactory<IntCounter> for IntCounterVec {
+    fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
+        Self::new(opts, label_names)
+    }
+
+    fn child(&self, vals: &[&str]) -> prometheus::Result<IntCounter> {
+        let child = self.get_metric_with_label_values(vals)?;
+        self.remove_label_values(vals)?;
+        Ok(child)
+    }
+
+    fn metric_type() -> prometheus::proto::MetricType {
+        prometheus::proto::MetricType::COUNTER
+    }
+}
+
+impl PeerFactory<IntGauge> for IntGaugeVec {
+    fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
+        Self::new(opts, label_names)
+    }
+
+    fn child(&self, vals: &[&str]) -> prometheus::Result<IntGauge> {
+        let child = self.get_metric_with_label_values(vals)?;
+        self.remove_label_values(vals)?;
+        Ok(child)
+    }
+
+    fn metric_type() -> prometheus::proto::MetricType {
+        prometheus::proto::MetricType::GAUGE
+    }
+}
+
+#[derive(Clone)]
+struct Recording<F, M> {
+    factory: F,
+    index: PeerChildIndex<M>,
+    peer_index: usize,
+}
+
+impl<F, M> prometheus::core::MetricVecBuilder for Recording<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    type M = M;
+    type P = Opts;
+
+    fn build<V: AsRef<str>>(&self, _: &Opts, vals: &[V]) -> prometheus::Result<M> {
+        let vals: Vec<&str> = vals.iter().map(AsRef::as_ref).collect();
+        let child = self.factory.child(&vals)?;
+        let peer = vals[self.peer_index];
+        index_child(&self.index, peer, child.clone());
+        Ok(child)
+    }
+}
+
+pub(crate) struct PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    live: prometheus::core::MetricVec<Recording<F, M>>,
+    index: PeerChildIndex<M>,
+    label_names: Arc<Vec<String>>,
+    peer_index: usize,
+}
+
+pub(crate) type PeerCounterVec = PeerVec<IntCounterVec, IntCounter>;
+pub(crate) type PeerGaugeVec = PeerVec<IntGaugeVec, IntGauge>;
+
+impl<F, M> Clone for PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            live: self.live.clone(),
+            index: Arc::clone(&self.index),
+            label_names: Arc::clone(&self.label_names),
+            peer_index: self.peer_index,
+        }
+    }
+}
+
+impl<F, M> std::fmt::Debug for PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerVec")
+    }
+}
+
+impl<F, M> Collector for PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    fn desc(&self) -> Vec<&Desc> {
+        self.live.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.live.collect()
+    }
+}
+
+impl<F, M> PeerVec<F, M>
+where
+    F: PeerFactory<M>,
+    M: Metric + Clone,
+{
+    pub(crate) fn new(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
+        let peer_index = peer_label_position(label_names);
+        let index: PeerChildIndex<M> = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let opts =
+            opts.variable_labels(label_names.iter().map(|name| (*name).to_owned()).collect());
+        let factory = F::create_factory(opts.clone(), label_names)?;
+        let live = prometheus::core::MetricVec::create(
+            F::metric_type(),
+            Recording {
+                factory,
+                index: Arc::clone(&index),
+                peer_index,
+            },
+            opts,
+        )?;
+        Ok(Self {
+            live,
+            index,
+            label_names: Arc::new(label_names.iter().map(|name| (*name).to_owned()).collect()),
+            peer_index,
+        })
+    }
+
+    pub(crate) fn with_label_values<V: AsRef<str> + std::fmt::Debug>(&self, vals: &[V]) -> M {
+        self.live.with_label_values(vals)
+    }
+
+    pub(crate) fn remove_label_values<V: AsRef<str> + std::fmt::Debug>(
+        &self,
+        vals: &[V],
+    ) -> prometheus::Result<()> {
+        let peer = vals[self.peer_index].as_ref().to_owned();
+        {
+            let mut index = self
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(children) = index.get_mut(peer.as_str()) {
+                let names = &self.label_names;
+                children.retain(|child| {
+                    #[cfg(test)]
+                    INDEX_CHILD_READS.set(INDEX_CHILD_READS.get() + 1);
+                    let metric = child.metric();
+                    !names.iter().zip(vals).all(|(name, value)| {
+                        metric.get_label().iter().any(|label| {
+                            label.name() == name.as_str() && label.value() == value.as_ref()
+                        })
+                    })
+                });
+                if children.is_empty() {
+                    index.remove(peer.as_str());
+                }
+            }
+        }
+        self.live.remove_label_values(vals)
+    }
+
+    fn take_index(&self, peer: &str) -> Vec<M> {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(peer)
+            .unwrap_or_default()
+    }
+
+    /// Take this family's children matching `label == value` out of `peer`'s
+    /// index entry, leaving the rest in place. Releasing the key only when
+    /// the entry is empty lets another actor's reap of the same peer
+    /// proceed without either one restoring the other's children.
+    fn take_where(&self, peer: &str, label: &str, value: &str) -> Vec<M> {
+        self.take_by(peer, |child| child_has_label(child, label, value))
+    }
+
+    /// Take the children of `peer` whose full label tuple, in declaration
+    /// order, is in `identities`: one pass under the index lock however many
+    /// identities are asked for.
+    fn take_identities(
+        &self,
+        peer: &str,
+        identities: &std::collections::HashSet<Vec<String>>,
+    ) -> Vec<M> {
+        self.take_by(peer, |child| {
+            identities.contains(&rebuild_label_values(child, &self.label_names))
+        })
+    }
+
+    fn take_by(&self, peer: &str, mut selected: impl FnMut(&M) -> bool) -> Vec<M> {
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(children) = index.get_mut(peer) else {
+            return Vec::new();
+        };
+        let mut matching = Vec::new();
+        children.retain(|child| {
+            #[cfg(test)]
+            INDEX_CHILD_READS.set(INDEX_CHILD_READS.get() + 1);
+            if selected(child) {
+                matching.push(child.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if children.is_empty() {
+            index.remove(peer);
+        }
+        matching
+    }
+
+    /// Remove every series this peer owns in the family.
+    pub(crate) fn reap_peer(&self, peer: &str) -> usize {
+        let entries = self.take_index(peer);
+        self.reap_entries(&entries)
+    }
+
+    /// Remove this peer's series whose `label` equals `value`.
+    pub(crate) fn reap_peer_where(&self, peer: &str, label: &str, value: &str) -> usize {
+        let matching = self.take_where(peer, label, value);
+        self.reap_entries(&matching)
+    }
+
+    /// Remove `peer`'s series whose label tuples are in `identities`.
+    pub(crate) fn reap_peer_identities(
+        &self,
+        peer: &str,
+        identities: &std::collections::HashSet<Vec<String>>,
+    ) -> usize {
+        let matching = self.take_identities(peer, identities);
+        self.reap_entries(&matching)
+    }
+
+    fn reap_entries(&self, entries: &[M]) -> usize {
+        let mut removed = 0;
+        for child in entries {
+            #[cfg(test)]
+            REAP_SERIES_VISITED.set(REAP_SERIES_VISITED.get() + 1);
+            let vals = rebuild_label_values(child, &self.label_names);
+            if self.live.remove_label_values(&vals).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn index_len(&self, peer: &str) -> usize {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .map_or(0, Vec::len)
+    }
+}
 
 /// Compatibility view of the canonical decisions that handed an owed cursor to resync.
 struct OwingFallbacks {
@@ -727,6 +1074,8 @@ thread_local! {
 thread_local! {
     // Count wildcard-reap work without relying on load-sensitive timings.
     static REAP_SERIES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Count child label reads made while holding a peer index lock.
+    static INDEX_CHILD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Registered metric handles shared by each public handle clone.
@@ -745,21 +1094,21 @@ struct BgpMetricsInner {
     series_resolves: AtomicU64,
 
     // ── Session ────────────────────────────────────────────────────
-    state_transitions: IntCounterVec,
-    session_flaps: IntCounterVec,
-    session_established: IntCounterVec,
-    peer_admin_enabled: IntGaugeVec,
-    max_prefix_latched: IntGaugeVec,
-    session_crash_latched: IntGaugeVec,
-    session_task_crashes: IntCounterVec,
-    peer_session_established: IntGaugeVec,
-    peer_session_state: IntGaugeVec,
-    peer_info: IntGaugeVec,
+    state_transitions: PeerCounterVec,
+    session_flaps: PeerCounterVec,
+    session_established: PeerCounterVec,
+    peer_admin_enabled: PeerGaugeVec,
+    max_prefix_latched: PeerGaugeVec,
+    session_crash_latched: PeerGaugeVec,
+    session_task_crashes: PeerCounterVec,
+    peer_session_established: PeerGaugeVec,
+    peer_session_state: PeerGaugeVec,
+    peer_info: PeerGaugeVec,
     // Exact last-published labels, owned with the family across peer replacements.
     // Always lock this map before modifying peer_info; no family scans under the lock.
     peer_info_labels: Mutex<BTreeMap<(String, String), [String; 3]>>,
-    session_down: IntCounterVec,
-    stale_timer_events: IntCounterVec,
+    session_down: PeerCounterVec,
+    stale_timer_events: PeerCounterVec,
     session_notification_outstanding_value: Arc<AtomicI64>,
     session_notification_outstanding_high_watermark_value: Arc<AtomicI64>,
 
@@ -767,21 +1116,21 @@ struct BgpMetricsInner {
     dynamic_neighbor_slots_used: IntGauge,
     dynamic_neighbor_slots_limit: IntGauge,
     dynamic_neighbor_slots_headroom: IntGauge,
-    dynamic_neighbor_retained_until: IntGaugeVec,
+    dynamic_neighbor_retained_until: PeerGaugeVec,
     inbound_connections_dropped: IntCounterVec,
     bmp_identity_conflicts: IntCounterVec,
     bmp_identity_excluded_neighbors: IntGauge,
 
     // ── Interface-only neighbors (ADR-0142) ───────────────────────
-    unnumbered_peer_address_info: IntGaugeVec,
-    unnumbered_address_changes: IntCounterVec,
-    unnumbered_ra_conflicts: IntCounterVec,
+    unnumbered_peer_address_info: PeerGaugeVec,
+    unnumbered_address_changes: PeerCounterVec,
+    unnumbered_ra_conflicts: PeerCounterVec,
     unnumbered_ra_dropped: IntCounterVec,
     unnumbered_ra_socket_open_failures: IntCounter,
 
     // ── BFD (RFC 5880, ADR-0067) ───────────────────────────────────
-    bfd_session_up: IntGaugeVec,
-    bfd_session_flaps_total: IntCounterVec,
+    bfd_session_up: PeerGaugeVec,
+    bfd_session_flaps_total: PeerCounterVec,
 
     // ── gNMI dial-out (LAN-471) ────────────────────────────────────
     gnmi_dialout_connected: IntGaugeVec,
@@ -790,28 +1139,28 @@ struct BgpMetricsInner {
     gnmi_dialout_last_publish_timestamp: IntGaugeVec,
 
     // ── Notifications ──────────────────────────────────────────────
-    notifications_sent: IntCounterVec,
-    notifications_received: IntCounterVec,
+    notifications_sent: PeerCounterVec,
+    notifications_received: PeerCounterVec,
 
     // ── Messages ───────────────────────────────────────────────────
-    messages_sent: IntCounterVec,
-    messages_received: IntCounterVec,
+    messages_sent: PeerCounterVec,
+    messages_received: PeerCounterVec,
 
     // ── Outbound queue (per-peer writer back-pressure) ─────────────
-    peer_outbound_queue_depth: IntGaugeVec,
-    peer_outbound_writer_bytes: IntGaugeVec,
+    peer_outbound_queue_depth: PeerGaugeVec,
+    peer_outbound_writer_bytes: PeerGaugeVec,
     outbound_writer_bytes: IntGauge,
-    peer_slow: IntGaugeVec,
-    bmp_stream_diverged: IntGaugeVec,
-    rejected_routes_retained: IntGaugeVec,
-    rejected_route_retention_evictions: IntCounterVec,
-    import_explain_cache_evictions: IntCounterVec,
-    rfc8212_missing_import_policy: IntGaugeVec,
-    rfc8212_missing_export_policy: IntGaugeVec,
+    peer_slow: PeerGaugeVec,
+    bmp_stream_diverged: PeerGaugeVec,
+    rejected_routes_retained: PeerGaugeVec,
+    rejected_route_retention_evictions: PeerCounterVec,
+    import_explain_cache_evictions: PeerCounterVec,
+    rfc8212_missing_import_policy: PeerGaugeVec,
+    rfc8212_missing_export_policy: PeerGaugeVec,
 
     // ── RIB ──────────────────────────────────────────────────────
-    rib_prefixes: IntGaugeVec,
-    rib_adj_out_prefixes: IntGaugeVec,
+    rib_prefixes: PeerGaugeVec,
+    rib_adj_out_prefixes: PeerGaugeVec,
     rib_loc_prefixes: IntGaugeVec,
     /// `rib_loc_prefixes` children for IPv4 then IPv6 unicast, which every
     /// selection pass republishes. The family set is closed and nothing
@@ -842,35 +1191,35 @@ struct BgpMetricsInner {
     config_transaction_lifecycle: IntCounterVec,
 
     // ── Policy ──────────────────────────────────────────────────
-    max_prefix_usage: IntGaugeVec,
-    max_prefix_limit: IntGaugeVec,
-    max_prefix_headroom: IntGaugeVec,
-    max_prefix_exceeded: IntCounterVec,
-    max_prefix_blocking: IntGaugeVec,
-    max_prefix_blocked: IntCounterVec,
-    max_prefix_warning: IntCounterVec,
-    add_path_receive_limit_attempts: IntCounterVec,
-    outbound_prefix_usage: IntGaugeVec,
-    outbound_prefix_limit: IntGaugeVec,
-    outbound_prefix_headroom: IntGaugeVec,
-    outbound_prefix_blocking: IntGaugeVec,
-    outbound_prefix_blocked: IntCounterVec,
-    orf_capacity_rejections: IntCounterVec,
+    max_prefix_usage: PeerGaugeVec,
+    max_prefix_limit: PeerGaugeVec,
+    max_prefix_headroom: PeerGaugeVec,
+    max_prefix_exceeded: PeerCounterVec,
+    max_prefix_blocking: PeerGaugeVec,
+    max_prefix_blocked: PeerCounterVec,
+    max_prefix_warning: PeerCounterVec,
+    add_path_receive_limit_attempts: PeerCounterVec,
+    outbound_prefix_usage: PeerGaugeVec,
+    outbound_prefix_limit: PeerGaugeVec,
+    outbound_prefix_headroom: PeerGaugeVec,
+    outbound_prefix_blocking: PeerGaugeVec,
+    outbound_prefix_blocked: PeerCounterVec,
+    orf_capacity_rejections: PeerCounterVec,
 
     // ── RIB drops ───────────────────────────────────────────────
-    outbound_route_drops: IntCounterVec,
-    outbound_eor_deferrals: IntCounterVec,
-    outbound_commit_refusals: IntCounterVec,
-    inbound_rib_backpressure: IntCounterVec,
-    hold_timer_rearmed_pending_input: IntCounterVec,
-    send_hold_expirations: IntCounterVec,
+    outbound_route_drops: PeerCounterVec,
+    outbound_eor_deferrals: PeerCounterVec,
+    outbound_commit_refusals: PeerCounterVec,
+    inbound_rib_backpressure: PeerCounterVec,
+    hold_timer_rearmed_pending_input: PeerCounterVec,
+    send_hold_expirations: PeerCounterVec,
 
     // ── RIB distribution health ─────────────────────────────────
     rib_outbound_registered_peers: IntGauge,
-    rib_outbound_registration_replaced: IntCounterVec,
-    rib_stale_peer_down_ignored: IntCounterVec,
-    rib_stale_session_message_ignored: IntCounterVec,
-    rib_outbound_registration_failover: IntCounterVec,
+    rib_outbound_registration_replaced: PeerCounterVec,
+    rib_stale_peer_down_ignored: PeerCounterVec,
+    rib_stale_session_message_ignored: PeerCounterVec,
+    rib_outbound_registration_failover: PeerCounterVec,
     rib_dirty_resync: IntCounterVec,
     rib_outbound_owing_flips: IntCounter,
     rib_outbound_eviction_recovery_seconds: HistogramVec,
@@ -906,7 +1255,7 @@ struct BgpMetricsInner {
     // ── Update groups (shared outbound staging) ─────────────────
     update_groups: IntGauge,
     update_group_members: IntGaugeVec,
-    peer_update_group: IntGaugeVec,
+    peer_update_group: PeerGaugeVec,
     update_group_regroups: IntCounter,
     update_group_fallback_peers: IntGauge,
     update_group_residue_entries: IntGauge,
@@ -920,8 +1269,8 @@ struct BgpMetricsInner {
     update_group_runner_up_entries: IntGauge,
     update_group_interned_chains: IntGauge,
     update_group_keys: IntGauge,
-    exact_export_rejections: IntCounterVec,
-    export_family_suppressed: IntCounterVec,
+    exact_export_rejections: PeerCounterVec,
+    export_family_suppressed: PeerCounterVec,
     blackhole_discard_installed: IntCounter,
     blackhole_discard_withdrawn: IntCounter,
     blackhole_discard_adopted: IntCounter,
@@ -942,27 +1291,27 @@ struct BgpMetricsInner {
     netlink_subscription_overruns: IntCounterVec,
 
     // ── Loop detection ─────────────────────────────────────────
-    as_path_loop_detected: IntCounterVec,
-    rr_loop_detected: IntCounterVec,
-    bgpls_nlri_discarded: IntCounterVec,
-    vpn_flowspec_nlri_discarded: IntCounterVec,
-    path_attribute_discarded: IntCounterVec,
-    evpn_nlri_discarded: IntCounterVec,
-    evpn_nlri_discarded_by_type: IntCounterVec,
+    as_path_loop_detected: PeerCounterVec,
+    rr_loop_detected: PeerCounterVec,
+    bgpls_nlri_discarded: PeerCounterVec,
+    vpn_flowspec_nlri_discarded: PeerCounterVec,
+    path_attribute_discarded: PeerCounterVec,
+    evpn_nlri_discarded: PeerCounterVec,
+    evpn_nlri_discarded_by_type: PeerCounterVec,
     evpn_recovery_provenance_exhausted: IntCounterVec,
-    update_malformed: IntCounterVec,
-    update_malformed_causes: IntCounterVec,
-    otc_routes_blocked: IntCounterVec,
-    role_mismatch: IntCounterVec,
+    update_malformed: PeerCounterVec,
+    update_malformed_causes: PeerCounterVec,
+    otc_routes_blocked: PeerCounterVec,
+    role_mismatch: PeerCounterVec,
 
     // ── Policy chain evaluation ────────────────────────────────
-    policy_routes: IntCounterVec,
+    policy_routes: PeerCounterVec,
 
     // ── Graceful Restart ──────────────────────────────────────
-    gr_active_peers: IntGaugeVec,
-    gr_stale_routes: IntGaugeVec,
-    gr_timer_expired: IntCounterVec,
-    gr_eor_grace_released: IntCounterVec,
+    gr_active_peers: PeerGaugeVec,
+    gr_stale_routes: PeerGaugeVec,
+    gr_timer_expired: PeerCounterVec,
+    gr_eor_grace_released: PeerCounterVec,
     selection_deferral_active: IntGaugeVec,
     selection_deferral_waiters: IntGaugeVec,
     selection_deferral_releases: IntCounterVec,
@@ -997,8 +1346,8 @@ struct BgpMetricsInner {
     conditional_advertisement_transitions: IntCounterVec,
 
     // ── Enhanced Route Refresh ────────────────────────────────
-    route_refresh_in_progress: IntGaugeVec,
-    route_refresh_stale_entries: IntGaugeVec,
+    route_refresh_in_progress: PeerGaugeVec,
+    route_refresh_stale_entries: PeerGaugeVec,
 
     // ── EVPN ───────────────────────────────────────────────────
     evpn_local_originations: IntCounterVec,
@@ -1050,7 +1399,7 @@ struct BgpMetricsInner {
     evpn_runtime_decomposed_fail_stops: IntCounter,
 
     // ── BMP exporter ───────────────────────────────────────────
-    bmp_source_drops: IntCounterVec,
+    bmp_source_drops: PeerCounterVec,
     bmp_loc_rib_source_drops: IntCounterVec,
     bmp_collector_drops: IntCounterVec,
     bmp_replay_attempts: IntCounterVec,
@@ -1153,7 +1502,7 @@ impl BgpMetrics {
             ))
             .expect("process collector registration");
 
-        let state_transitions = IntCounterVec::new(
+        let state_transitions = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_state_transitions_total",
                 "Total BGP session state transitions",
@@ -1164,7 +1513,7 @@ impl BgpMetrics {
         let session_notification_outstanding_value = Arc::new(AtomicI64::new(0));
         let session_notification_outstanding_high_watermark_value = Arc::new(AtomicI64::new(0));
 
-        let session_flaps = IntCounterVec::new(
+        let session_flaps = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_flaps_total",
                 "Total BGP session flaps (transitions out of Established)",
@@ -1173,7 +1522,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let session_established = IntCounterVec::new(
+        let session_established = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_established_total",
                 "Total times a BGP session reached Established",
@@ -1182,7 +1531,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_admin_enabled = IntGaugeVec::new(
+        let peer_admin_enabled = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_admin_enabled",
                 "Effective peer administrative state (1 = enabled, 0 = disabled by \
@@ -1193,7 +1542,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let session_task_crashes = IntCounterVec::new(
+        let session_task_crashes = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_task_crashes_total",
                 "Session tasks of this peer that ended without a shutdown request \
@@ -1203,7 +1552,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_latched = IntGaugeVec::new(
+        let max_prefix_latched = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_latched",
                 "Peer latched off by a max-prefix shutdown (1 = latched until explicit \
@@ -1214,7 +1563,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let session_crash_latched = IntGaugeVec::new(
+        let session_crash_latched = PeerGaugeVec::new(
             Opts::new(
                 "bgp_session_crash_latched",
                 "Peer latched off by repeated session-task crashes (1 = latched disabled \
@@ -1224,7 +1573,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_session_established = IntGaugeVec::new(
+        let peer_session_established = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_session_established",
                 "Active-primary BGP session state (1 = Established, 0 = not Established)",
@@ -1233,7 +1582,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_session_state = IntGaugeVec::new(
+        let peer_session_state = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_session_state",
                 "Active-primary BGP FSM state as an exact six-row one-hot gauge",
@@ -1242,7 +1591,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_info = IntGaugeVec::new(
+        let peer_info = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_info",
                 "Configured peer identity for dashboard and alert joins (always 1)",
@@ -1257,7 +1606,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let session_down = IntCounterVec::new(
+        let session_down = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_down_total",
                 "Established active-primary sessions that ended, by bounded teardown reason",
@@ -1266,7 +1615,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let bfd_session_up = IntGaugeVec::new(
+        let bfd_session_up = PeerGaugeVec::new(
             Opts::new(
                 "bfd_session_up",
                 "BFD session state per peer (1 = Up, 0 = not Up)",
@@ -1312,7 +1661,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let bfd_session_flaps_total = IntCounterVec::new(
+        let bfd_session_flaps_total = PeerCounterVec::new(
             Opts::new(
                 "bfd_session_flaps_total",
                 "Total BFD session flaps (transitions out of Up)",
@@ -1321,7 +1670,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let stale_timer_events = IntCounterVec::new(
+        let stale_timer_events = PeerCounterVec::new(
             Opts::new(
                 "bgp_fsm_stale_timer_events_total",
                 "FSM timer-expired events that arrived in a state where the corresponding timer should not be running. Non-zero values point at a daemon-side timer-management bug; the FSM ignores these events rather than tearing the session down.",
@@ -1348,7 +1697,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let dynamic_neighbor_retained_until = IntGaugeVec::new(
+        let dynamic_neighbor_retained_until = PeerGaugeVec::new(
             Opts::new(
                 "bgp_dynamic_neighbor_retained_until_timestamp_seconds",
                 "An idle dynamic neighbor kept with its admission slot for graceful restart retention, \
@@ -1391,7 +1740,7 @@ impl BgpMetrics {
             inbound_connections_dropped.with_label_values(&[reason.as_str()]);
         }
 
-        let unnumbered_peer_address_info = IntGaugeVec::new(
+        let unnumbered_peer_address_info = PeerGaugeVec::new(
             Opts::new(
                 "bgp_unnumbered_peer_address_info",
                 "The IPv6 link-local address bound to an interface-only neighbor (ADR-0142); always 1, one series while an address is bound.",
@@ -1399,7 +1748,7 @@ impl BgpMetrics {
             &["peer", "interface", "address"],
         )
         .expect("valid metric definition");
-        let unnumbered_address_changes = IntCounterVec::new(
+        let unnumbered_address_changes = PeerCounterVec::new(
             Opts::new(
                 "bgp_unnumbered_address_changes_total",
                 "Times an interface-only neighbor was bound to a different peer address than the one it last used.",
@@ -1407,7 +1756,7 @@ impl BgpMetrics {
             &["peer"],
         )
         .expect("valid metric definition");
-        let unnumbered_ra_conflicts = IntCounterVec::new(
+        let unnumbered_ra_conflicts = PeerCounterVec::new(
             Opts::new(
                 "bgp_unnumbered_ra_conflicts_total",
                 "A second router seen on an interface-only neighbor's link, from a Router Advertisement or an inbound connection, while another address holds the binding.",
@@ -1429,7 +1778,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let notifications_sent = IntCounterVec::new(
+        let notifications_sent = PeerCounterVec::new(
             Opts::new(
                 "bgp_notifications_sent_total",
                 "Total BGP NOTIFICATION messages sent",
@@ -1438,7 +1787,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let notifications_received = IntCounterVec::new(
+        let notifications_received = PeerCounterVec::new(
             Opts::new(
                 "bgp_notifications_received_total",
                 "Total BGP NOTIFICATION messages received",
@@ -1447,13 +1796,13 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let messages_sent = IntCounterVec::new(
+        let messages_sent = PeerCounterVec::new(
             Opts::new("bgp_messages_sent_total", "Total BGP messages sent by type"),
             &["peer", "type"],
         )
         .expect("valid metric definition");
 
-        let messages_received = IntCounterVec::new(
+        let messages_received = PeerCounterVec::new(
             Opts::new(
                 "bgp_messages_received_total",
                 "Total BGP messages received by type",
@@ -1462,7 +1811,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rib_prefixes = IntGaugeVec::new(
+        let rib_prefixes = PeerGaugeVec::new(
             Opts::new(
                 "bgp_rib_prefixes",
                 "Paths in a peer's Adj-RIB-In by canonical family, with each \
@@ -1476,7 +1825,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rib_adj_out_prefixes = IntGaugeVec::new(
+        let rib_adj_out_prefixes = PeerGaugeVec::new(
             Opts::new(
                 "bgp_rib_adj_out_prefixes",
                 "Number of prefixes in Adj-RIB-Out per peer and canonical family",
@@ -1494,7 +1843,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_outbound_queue_depth = IntGaugeVec::new(
+        let peer_outbound_queue_depth = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_outbound_queue_depth",
                 "Coalesced update frames buffered for a peer's outbound writer. \
@@ -1507,7 +1856,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_outbound_writer_bytes = IntGaugeVec::new(
+        let peer_outbound_writer_bytes = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_outbound_writer_bytes",
                 "Encoded UPDATE and marker bytes a peer's session has handed its \
@@ -1524,7 +1873,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_slow = IntGaugeVec::new(
+        let peer_slow = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_slow",
                 "1 while a peer is flagged slow: Established and alive but \
@@ -1536,7 +1885,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let bmp_stream_diverged = IntGaugeVec::new(
+        let bmp_stream_diverged = PeerGaugeVec::new(
             Opts::new(
                 "bmp_stream_diverged",
                 "1 while a peer's BMP RouteMonitoring stream is known to have diverged and is awaiting a peer-state reset.",
@@ -1545,7 +1894,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rejected_routes_retained = IntGaugeVec::new(
+        let rejected_routes_retained = PeerGaugeVec::new(
             Opts::new(
                 "bgp_rejected_routes_retained",
                 "Rejected inbound routes currently retained for the \
@@ -1557,7 +1906,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rejected_route_retention_evictions = IntCounterVec::new(
+        let rejected_route_retention_evictions = PeerCounterVec::new(
             Opts::new(
                 "bgp_rejected_route_retention_evictions_total",
                 "Rejected inbound routes displaced from the bounded retention store, per peer.",
@@ -1566,7 +1915,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let import_explain_cache_evictions = IntCounterVec::new(
+        let import_explain_cache_evictions = PeerCounterVec::new(
             Opts::new(
                 "bgp_import_explain_cache_evictions_total",
                 "Import-policy decisions evicted from the bounded explain cache, per peer.",
@@ -1575,7 +1924,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rfc8212_missing_import_policy = IntGaugeVec::new(
+        let rfc8212_missing_import_policy = PeerGaugeVec::new(
             Opts::new(
                 "bgp_rfc8212_missing_import_policy",
                 "1 when [global] ebgp_requires_policy is on, this session is \
@@ -1591,7 +1940,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rfc8212_missing_export_policy = IntGaugeVec::new(
+        let rfc8212_missing_export_policy = PeerGaugeVec::new(
             Opts::new(
                 "bgp_rfc8212_missing_export_policy",
                 "1 when [global] ebgp_requires_policy is on, this session is \
@@ -1763,7 +2112,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_exceeded = IntCounterVec::new(
+        let max_prefix_exceeded = PeerCounterVec::new(
             Opts::new(
                 "bgp_max_prefix_exceeded_total",
                 "Number of times a peer exceeded its max-prefix limit",
@@ -1772,7 +2121,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_blocking = IntGaugeVec::new(
+        let max_prefix_blocking = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_blocking",
                 "1 while an inbound max-prefix block episode is open for this peer, family and stage.",
@@ -1781,7 +2130,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_blocked = IntCounterVec::new(
+        let max_prefix_blocked = PeerCounterVec::new(
             Opts::new(
                 "bgp_max_prefix_blocked_total",
                 "Inbound max-prefix block episodes opened for this peer, family and stage, counted once when the first net-new prefix is withheld.",
@@ -1790,7 +2139,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_warning = IntCounterVec::new(
+        let max_prefix_warning = PeerCounterVec::new(
             Opts::new(
                 "bgp_max_prefix_warning_total",
                 "Max-prefix warning-threshold crossings, one per crossing per family and stage.",
@@ -1799,7 +2148,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let add_path_receive_limit_attempts = IntCounterVec::new(
+        let add_path_receive_limit_attempts = PeerCounterVec::new(
             Opts::new(
                 "bgp_add_path_receive_limit_attempts_total",
                 "Net-new Add-Path receive IDs attempted beyond the per-prefix cap; repeated withheld IDs count again, admitted-ID replacements do not.",
@@ -1808,7 +2157,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_usage = IntGaugeVec::new(
+        let max_prefix_usage = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_usage",
                 "Accepted NLRI identities currently counted toward max-prefix enforcement.",
@@ -1817,7 +2166,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_limit = IntGaugeVec::new(
+        let max_prefix_limit = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_limit",
                 "Finite configured maximum for max-prefix enforcement; absent when unlimited.",
@@ -1826,7 +2175,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let max_prefix_headroom = IntGaugeVec::new(
+        let max_prefix_headroom = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_headroom",
                 "Remaining accepted NLRI identities before the finite max-prefix limit; absent when unlimited.",
@@ -1838,7 +2187,7 @@ impl BgpMetrics {
         // ADR-0113 outbound unicast capacity. Bounded to peer × the two
         // limited unicast families; a per-prefix label would reproduce the
         // unbounded state the limit exists to contain.
-        let outbound_prefix_usage = IntGaugeVec::new(
+        let outbound_prefix_usage = PeerGaugeVec::new(
             Opts::new(
                 "bgp_outbound_prefix_usage",
                 "Distinct prefixes admitted into this peer's advertised unicast state; absent while recovery leaves usage unknown.",
@@ -1847,7 +2196,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_prefix_limit = IntGaugeVec::new(
+        let outbound_prefix_limit = PeerGaugeVec::new(
             Opts::new(
                 "bgp_outbound_prefix_limit",
                 "Finite configured outbound prefix maximum; absent when unlimited.",
@@ -1856,7 +2205,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_prefix_headroom = IntGaugeVec::new(
+        let outbound_prefix_headroom = PeerGaugeVec::new(
             Opts::new(
                 "bgp_outbound_prefix_headroom",
                 "Remaining admissible prefixes before the finite outbound maximum; absent when unlimited or recovery leaves usage unknown.",
@@ -1865,7 +2214,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_prefix_blocking = IntGaugeVec::new(
+        let outbound_prefix_blocking = PeerGaugeVec::new(
             Opts::new(
                 "bgp_outbound_prefix_blocking",
                 "1 while an outbound prefix-limit blocking episode is open for this peer and family.",
@@ -1874,7 +2223,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_prefix_blocked = IntCounterVec::new(
+        let outbound_prefix_blocked = PeerCounterVec::new(
             Opts::new(
                 "bgp_outbound_prefix_blocked_total",
                 "Net-new prefixes dropped from a peer's outbound vector by its configured maximum.",
@@ -1883,7 +2232,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let orf_capacity_rejections = IntCounterVec::new(
+        let orf_capacity_rejections = PeerCounterVec::new(
             Opts::new(
                 "bgp_orf_capacity_rejections_total",
                 "Address-Prefix ORF updates rejected because an ADD would exceed the per-peer family entry cap; the installed filter is retained.",
@@ -1892,7 +2241,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_route_drops = IntCounterVec::new(
+        let outbound_route_drops = PeerCounterVec::new(
             Opts::new(
                 "bgp_outbound_route_drops_total",
                 "Outbound BGP work of any address family not handed to the peer writer because its channel was full or closed; the RIB marks the peer dirty and resyncs it.",
@@ -1901,7 +2250,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_eor_deferrals = IntCounterVec::new(
+        let outbound_eor_deferrals = PeerCounterVec::new(
             Opts::new(
                 "bgp_outbound_eor_deferrals_total",
                 "End-of-RIB markers not handed to the peer writer because its channel was full or closed; the marker stays pending and is retried after the peer's next resync.",
@@ -1910,7 +2259,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let outbound_commit_refusals = IntCounterVec::new(
+        let outbound_commit_refusals = PeerCounterVec::new(
             Opts::new(
                 "bgp_outbound_commit_refusals_total",
                 "Outbound transactions refused fail-closed before reaching the peer writer, by bounded reason; the RIB marks the peer dirty and resyncs it once the condition clears.",
@@ -1919,7 +2268,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let inbound_rib_backpressure = IntCounterVec::new(
+        let inbound_rib_backpressure = PeerCounterVec::new(
             Opts::new(
                 "bgp_inbound_rib_backpressure_total",
                 "Park episodes started by an inbound route batch the session had to hold: the \
@@ -1932,7 +2281,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let hold_timer_rearmed_pending_input = IntCounterVec::new(
+        let hold_timer_rearmed_pending_input = PeerCounterVec::new(
             Opts::new(
                 "bgp_hold_timer_rearmed_pending_input_total",
                 "Hold-timer expiries converted to re-arms because unprocessed peer input was \
@@ -1943,7 +2292,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let send_hold_expirations = IntCounterVec::new(
+        let send_hold_expirations = PeerCounterVec::new(
             Opts::new(
                 "bgp_send_hold_expirations_total",
                 "Sessions torn down because the RFC 9687 send hold timer expired: the peer \
@@ -1964,7 +2313,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rib_outbound_registration_replaced = IntCounterVec::new(
+        let rib_outbound_registration_replaced = PeerCounterVec::new(
             Opts::new(
                 "bgp_rib_outbound_registration_replaced_total",
                 "PeerUp re-registrations that replaced a still-registered outbound \
@@ -1977,7 +2326,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rib_stale_peer_down_ignored = IntCounterVec::new(
+        let rib_stale_peer_down_ignored = PeerCounterVec::new(
             Opts::new(
                 "bgp_rib_stale_peer_down_ignored_total",
                 "PeerDown / PeerGracefulRestart events discarded because their \
@@ -1990,7 +2339,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rib_stale_session_message_ignored = IntCounterVec::new(
+        let rib_stale_session_message_ignored = PeerCounterVec::new(
             Opts::new(
                 "bgp_rib_stale_session_message_ignored_total",
                 format!(
@@ -2016,7 +2365,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rib_outbound_registration_failover = IntCounterVec::new(
+        let rib_outbound_registration_failover = PeerCounterVec::new(
             Opts::new(
                 "bgp_rib_outbound_registration_failover_total",
                 "Outbound registrations failed over to another live session for \
@@ -2314,7 +2663,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let peer_update_group = IntGaugeVec::new(
+        let peer_update_group = PeerGaugeVec::new(
             Opts::new(
                 "bgp_peer_update_group",
                 "The live update-group id a peer currently belongs to \
@@ -2446,7 +2795,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let exact_export_rejections = IntCounterVec::new(
+        let exact_export_rejections = PeerCounterVec::new(
             Opts::new(
                 "bgp_exact_export_rejections_total",
                 "Post-policy route announcements rejected before Adj-RIB-Out commit because their exact one-route wire form is not exportable, by peer, negotiated AFI/SAFI family, and bounded reason.",
@@ -2455,7 +2804,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let export_family_suppressed = IntCounterVec::new(
+        let export_family_suppressed = PeerCounterVec::new(
             Opts::new(
                 "bgp_export_family_suppressed_total",
                 "Session establishments at which a negotiated address family was withheld from export, by peer, family, and bounded reason. Counted once per establishment, not per route; a reload that restores the family's export does not reset the session or move the counter.",
@@ -2613,7 +2962,7 @@ impl BgpMetrics {
             netlink_subscription_overruns.with_label_values(&[subscriber.as_str()]);
         }
 
-        let as_path_loop_detected = IntCounterVec::new(
+        let as_path_loop_detected = PeerCounterVec::new(
             Opts::new(
                 "bgp_as_path_loop_detected_total",
                 "Total announced NLRI of any address family rejected due to AS_PATH loop detection",
@@ -2622,7 +2971,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let rr_loop_detected = IntCounterVec::new(
+        let rr_loop_detected = PeerCounterVec::new(
             Opts::new(
                 "bgp_rr_loop_detected_total",
                 "Total updates rejected due to route reflector loop detection",
@@ -2631,7 +2980,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let bgpls_nlri_discarded = IntCounterVec::new(
+        let bgpls_nlri_discarded = PeerCounterVec::new(
             Opts::new(
                 "bgp_bgpls_nlri_discarded_total",
                 "Total known BGP-LS NLRIs discarded for out-of-order descriptor TLVs (RFC 9552); the session is preserved",
@@ -2640,7 +2989,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let vpn_flowspec_nlri_discarded = IntCounterVec::new(
+        let vpn_flowspec_nlri_discarded = PeerCounterVec::new(
             Opts::new(
                 "bgp_vpn_flowspec_nlri_discarded_total",
                 "Total received VPN FlowSpec (AFI 1 or 2 / SAFI 134) NLRIs decoded and discarded; only local origination is supported",
@@ -2649,7 +2998,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let path_attribute_discarded = IntCounterVec::new(
+        let path_attribute_discarded = PeerCounterVec::new(
             Opts::new(
                 "bgp_path_attribute_discarded_total",
                 "Inbound path-attribute occurrences discarded by configured route-server policy or the RFC 7606 external-neighbor rule",
@@ -2658,7 +3007,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let evpn_nlri_discarded = IntCounterVec::new(
+        let evpn_nlri_discarded = PeerCounterVec::new(
             Opts::new(
                 "bgp_evpn_nlri_discarded_total",
                 "Total unrecognized or unsupported EVPN NLRIs discarded by peer while the session is preserved (RFC 7606 §5.4)",
@@ -2667,7 +3016,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let evpn_nlri_discarded_by_type = IntCounterVec::new(
+        let evpn_nlri_discarded_by_type = PeerCounterVec::new(
             Opts::new(
                 "bgp_evpn_nlri_discarded_by_type_total",
                 "Unrecognized or unsupported EVPN NLRIs discarded by peer and decimal wire route type (RFC 7606 §5.4)",
@@ -2688,7 +3037,7 @@ impl BgpMetrics {
             evpn_recovery_provenance_exhausted.with_label_values(&[cause.as_str()]);
         }
 
-        let update_malformed = IntCounterVec::new(
+        let update_malformed = PeerCounterVec::new(
             Opts::new(
                 "bgp_update_malformed_total",
                 "Malformed UPDATE messages by the RFC 7606 disposition applied: \
@@ -2702,7 +3051,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let update_malformed_causes = IntCounterVec::new(
+        let update_malformed_causes = PeerCounterVec::new(
             Opts::new(
                 "bgp_update_malformed_causes_total",
                 "Reported malformed UPDATE causes by attribute type, bounded reason, and final applied disposition. Multiple causes may be reported per UPDATE.",
@@ -2710,7 +3059,7 @@ impl BgpMetrics {
             &["peer", "type_code", "reason", "disposition"],
         ).expect("valid metric definition");
 
-        let otc_routes_blocked = IntCounterVec::new(
+        let otc_routes_blocked = PeerCounterVec::new(
             Opts::new(
                 "bgp_otc_routes_blocked_total",
                 "RFC 9234 Only-to-Customer unicast routes blocked by bounded peer and reason labels.",
@@ -2719,7 +3068,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let role_mismatch = IntCounterVec::new(
+        let role_mismatch = PeerCounterVec::new(
             Opts::new(
                 "bgp_role_mismatch_total",
                 "RFC 9234 OPEN-time Role-Mismatch rejections (NOTIFICATION 2/11). \
@@ -2732,7 +3081,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let policy_routes = IntCounterVec::new(
+        let policy_routes = PeerCounterVec::new(
             Opts::new(
                 "bgp_policy_routes_total",
                 "Routes evaluated through a policy chain, attributed to the denying \
@@ -2747,7 +3096,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let gr_active_peers = IntGaugeVec::new(
+        let gr_active_peers = PeerGaugeVec::new(
             Opts::new(
                 "bgp_gr_active_peers",
                 "Number of peers currently in graceful restart",
@@ -2756,7 +3105,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let gr_stale_routes = IntGaugeVec::new(
+        let gr_stale_routes = PeerGaugeVec::new(
             Opts::new(
                 "bgp_gr_stale_routes",
                 "Number of stale routes during graceful restart",
@@ -2765,7 +3114,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let gr_timer_expired = IntCounterVec::new(
+        let gr_timer_expired = PeerCounterVec::new(
             Opts::new(
                 "bgp_gr_timer_expired_total",
                 "Number of graceful restart timer expirations",
@@ -2774,7 +3123,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let gr_eor_grace_released = IntCounterVec::new(
+        let gr_eor_grace_released = PeerCounterVec::new(
             Opts::new(
                 "bgp_gr_eor_grace_released_total",
                 "End-of-RIB grace windows that ended after a planned restart and released any held End-of-RIB toward the peer, by bounded reason (deadline, replay_complete).",
@@ -2987,7 +3336,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let route_refresh_in_progress = IntGaugeVec::new(
+        let route_refresh_in_progress = PeerGaugeVec::new(
             Opts::new(
                 "bgp_route_refresh_in_progress",
                 "Active inbound Enhanced Route Refresh windows by peer and AFI/SAFI (1 = active, 0 = inactive).",
@@ -2996,7 +3345,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let route_refresh_stale_entries = IntGaugeVec::new(
+        let route_refresh_stale_entries = PeerGaugeVec::new(
             Opts::new(
                 "bgp_route_refresh_stale_entries",
                 "Routes still awaiting replacement during an inbound Enhanced Route Refresh window by peer and AFI/SAFI.",
@@ -3422,7 +3771,7 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
-        let bmp_source_drops = IntCounterVec::new(
+        let bmp_source_drops = PeerCounterVec::new(
             Opts::new(
                 "bmp_source_drops_total",
                 "Per-peer BMP events or periodic reports dropped before BmpManager by reason (channel_full, channel_closed, state_query_timeout)",
@@ -4776,15 +5125,15 @@ impl BgpMetrics {
     /// replacing a retained dynamic member reaps these before its session
     /// starts, and leaves the member's RIB series to the member.
     pub fn reap_non_rib_peer_series(&self, peer: &str) {
-        Self::reap_peer_series_from_vec(&self.0.state_transitions, peer);
-        Self::reap_peer_series_from_vec(&self.0.session_flaps, peer);
-        Self::reap_peer_series_from_vec(&self.0.session_established, peer);
-        Self::reap_peer_series_from_vec(&self.0.peer_admin_enabled, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_latched, peer);
-        Self::reap_peer_series_from_vec(&self.0.session_crash_latched, peer);
-        Self::reap_peer_series_from_vec(&self.0.session_task_crashes, peer);
-        Self::reap_peer_series_from_vec(&self.0.peer_session_established, peer);
-        Self::reap_peer_series_from_vec(&self.0.peer_session_state, peer);
+        self.0.state_transitions.reap_peer(peer);
+        self.0.session_flaps.reap_peer(peer);
+        self.0.session_established.reap_peer(peer);
+        self.0.peer_admin_enabled.reap_peer(peer);
+        self.0.max_prefix_latched.reap_peer(peer);
+        self.0.session_crash_latched.reap_peer(peer);
+        self.0.session_task_crashes.reap_peer(peer);
+        self.0.peer_session_established.reap_peer(peer);
+        self.0.peer_session_state.reap_peer(peer);
         {
             let mut identities = self
                 .0
@@ -4808,55 +5157,55 @@ impl BgpMetrics {
                 }
             }
         }
-        Self::reap_peer_series_from_vec(&self.0.session_down, peer);
-        Self::reap_peer_series_from_vec(&self.0.stale_timer_events, peer);
-        Self::reap_peer_series_from_vec(&self.0.bfd_session_up, peer);
-        Self::reap_peer_series_from_vec(&self.0.bfd_session_flaps_total, peer);
-        Self::reap_peer_series_from_vec(&self.0.unnumbered_peer_address_info, peer);
-        Self::reap_peer_series_from_vec(&self.0.unnumbered_address_changes, peer);
-        Self::reap_peer_series_from_vec(&self.0.unnumbered_ra_conflicts, peer);
-        Self::reap_peer_series_from_vec(&self.0.notifications_sent, peer);
-        Self::reap_peer_series_from_vec(&self.0.notifications_received, peer);
-        Self::reap_peer_series_from_vec(&self.0.messages_sent, peer);
-        Self::reap_peer_series_from_vec(&self.0.messages_received, peer);
-        Self::reap_peer_series_from_vec(&self.0.peer_outbound_queue_depth, peer);
-        Self::reap_peer_series_from_vec(&self.0.peer_outbound_writer_bytes, peer);
-        Self::reap_peer_series_from_vec(&self.0.peer_slow, peer);
-        Self::reap_peer_series_from_vec(&self.0.bmp_stream_diverged, peer);
-        Self::reap_peer_series_from_vec(&self.0.rejected_routes_retained, peer);
-        Self::reap_peer_series_from_vec(&self.0.rejected_route_retention_evictions, peer);
-        Self::reap_peer_series_from_vec(&self.0.import_explain_cache_evictions, peer);
-        Self::reap_peer_series_from_vec(&self.0.rfc8212_missing_import_policy, peer);
-        Self::reap_peer_series_from_vec(&self.0.rfc8212_missing_export_policy, peer);
-        Self::reap_peer_series_from_vec(&self.0.dynamic_neighbor_retained_until, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_usage, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_limit, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_headroom, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_exceeded, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_blocking, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_blocked, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_warning, peer);
-        Self::reap_peer_series_from_vec(&self.0.add_path_receive_limit_attempts, peer);
-        Self::reap_peer_series_from_vec(&self.0.inbound_rib_backpressure, peer);
-        Self::reap_peer_series_from_vec(&self.0.hold_timer_rearmed_pending_input, peer);
-        Self::reap_peer_series_from_vec(&self.0.send_hold_expirations, peer);
-        Self::reap_peer_series_from_vec(&self.0.export_family_suppressed, peer);
-        Self::reap_peer_series_from_vec(&self.0.as_path_loop_detected, peer);
-        Self::reap_peer_series_from_vec(&self.0.rr_loop_detected, peer);
-        Self::reap_peer_series_from_vec(&self.0.bgpls_nlri_discarded, peer);
-        Self::reap_peer_series_from_vec(&self.0.vpn_flowspec_nlri_discarded, peer);
-        Self::reap_peer_series_from_vec(&self.0.path_attribute_discarded, peer);
-        Self::reap_peer_series_from_vec(&self.0.evpn_nlri_discarded, peer);
-        Self::reap_peer_series_from_vec(&self.0.evpn_nlri_discarded_by_type, peer);
-        Self::reap_peer_series_from_vec(&self.0.update_malformed, peer);
-        Self::reap_peer_series_from_vec(&self.0.update_malformed_causes, peer);
-        Self::reap_peer_series_from_vec(&self.0.otc_routes_blocked, peer);
-        Self::reap_peer_series_from_vec(&self.0.role_mismatch, peer);
-        let policy_routes_removed = Self::reap_label_series_from_vec(
-            &self.0.policy_routes,
-            &[("peer", peer), ("direction", "import")],
-        );
-        Self::reap_peer_series_from_vec(&self.0.bmp_source_drops, peer);
+        self.0.session_down.reap_peer(peer);
+        self.0.stale_timer_events.reap_peer(peer);
+        self.0.bfd_session_up.reap_peer(peer);
+        self.0.bfd_session_flaps_total.reap_peer(peer);
+        self.0.unnumbered_peer_address_info.reap_peer(peer);
+        self.0.unnumbered_address_changes.reap_peer(peer);
+        self.0.unnumbered_ra_conflicts.reap_peer(peer);
+        self.0.notifications_sent.reap_peer(peer);
+        self.0.notifications_received.reap_peer(peer);
+        self.0.messages_sent.reap_peer(peer);
+        self.0.messages_received.reap_peer(peer);
+        self.0.peer_outbound_queue_depth.reap_peer(peer);
+        self.0.peer_outbound_writer_bytes.reap_peer(peer);
+        self.0.peer_slow.reap_peer(peer);
+        self.0.bmp_stream_diverged.reap_peer(peer);
+        self.0.rejected_routes_retained.reap_peer(peer);
+        self.0.rejected_route_retention_evictions.reap_peer(peer);
+        self.0.import_explain_cache_evictions.reap_peer(peer);
+        self.0.rfc8212_missing_import_policy.reap_peer(peer);
+        self.0.rfc8212_missing_export_policy.reap_peer(peer);
+        self.0.dynamic_neighbor_retained_until.reap_peer(peer);
+        self.0.max_prefix_usage.reap_peer(peer);
+        self.0.max_prefix_limit.reap_peer(peer);
+        self.0.max_prefix_headroom.reap_peer(peer);
+        self.0.max_prefix_exceeded.reap_peer(peer);
+        self.0.max_prefix_blocking.reap_peer(peer);
+        self.0.max_prefix_blocked.reap_peer(peer);
+        self.0.max_prefix_warning.reap_peer(peer);
+        self.0.add_path_receive_limit_attempts.reap_peer(peer);
+        self.0.inbound_rib_backpressure.reap_peer(peer);
+        self.0.hold_timer_rearmed_pending_input.reap_peer(peer);
+        self.0.send_hold_expirations.reap_peer(peer);
+        self.0.export_family_suppressed.reap_peer(peer);
+        self.0.as_path_loop_detected.reap_peer(peer);
+        self.0.rr_loop_detected.reap_peer(peer);
+        self.0.bgpls_nlri_discarded.reap_peer(peer);
+        self.0.vpn_flowspec_nlri_discarded.reap_peer(peer);
+        self.0.path_attribute_discarded.reap_peer(peer);
+        self.0.evpn_nlri_discarded.reap_peer(peer);
+        self.0.evpn_nlri_discarded_by_type.reap_peer(peer);
+        self.0.update_malformed.reap_peer(peer);
+        self.0.update_malformed_causes.reap_peer(peer);
+        self.0.otc_routes_blocked.reap_peer(peer);
+        self.0.role_mismatch.reap_peer(peer);
+        let policy_routes_removed =
+            self.0
+                .policy_routes
+                .reap_peer_where(peer, "direction", "import");
+        self.0.bmp_source_drops.reap_peer(peer);
         // Invalidate memoized policy-routes handles AFTER the removal:
         // every memo taken before this point (including one resolved
         // mid-reap, whose series the loop above may just have removed)
@@ -4899,41 +5248,40 @@ impl BgpMetrics {
         // retired right after their children are removed rather than after
         // the scans of every other family: a write between the two lands on
         // a removed child.
-        let rib_in = Self::reap_peer_series_from_vec(&inner.rib_prefixes, peer);
-        let adj_rib_out = Self::reap_peer_series_from_vec(&inner.rib_adj_out_prefixes, peer);
-        let update_group = Self::reap_peer_series_from_vec(&inner.peer_update_group, peer);
-        let usage = Self::reap_peer_series_from_vec(&inner.outbound_prefix_usage, peer);
-        let blocking = Self::reap_peer_series_from_vec(&inner.outbound_prefix_blocking, peer);
+        let rib_in = inner.rib_prefixes.reap_peer(peer);
+        let adj_rib_out = inner.rib_adj_out_prefixes.reap_peer(peer);
+        let update_group = inner.peer_update_group.reap_peer(peer);
+        let usage = inner.outbound_prefix_usage.reap_peer(peer);
+        let blocking = inner.outbound_prefix_blocking.reap_peer(peer);
         // As in `reap_peer_series`: invalidate memoized handles after the
         // removal.
-        let policy_routes = Self::reap_label_series_from_vec(
-            &inner.policy_routes,
-            &[("peer", peer), ("direction", "export")],
-        );
+        let policy_routes = inner
+            .policy_routes
+            .reap_peer_where(peer, "direction", "export");
         if policy_routes > 0 {
             POLICY_ROUTES_REAP_EPOCH.fetch_add(1, Ordering::Release);
         }
         if rib_in + adj_rib_out + usage + blocking + update_group + policy_routes > 0 {
             self.retire_peer_series_bindings();
         }
-        Self::reap_peer_series_from_vec(&inner.gr_active_peers, peer);
-        Self::reap_peer_series_from_vec(&inner.gr_stale_routes, peer);
-        Self::reap_peer_series_from_vec(&inner.gr_timer_expired, peer);
-        Self::reap_peer_series_from_vec(&inner.gr_eor_grace_released, peer);
-        Self::reap_peer_series_from_vec(&inner.route_refresh_in_progress, peer);
-        Self::reap_peer_series_from_vec(&inner.route_refresh_stale_entries, peer);
-        Self::reap_peer_series_from_vec(&inner.outbound_prefix_limit, peer);
-        Self::reap_peer_series_from_vec(&inner.outbound_prefix_headroom, peer);
-        Self::reap_peer_series_from_vec(&inner.outbound_prefix_blocked, peer);
-        Self::reap_peer_series_from_vec(&inner.orf_capacity_rejections, peer);
-        Self::reap_peer_series_from_vec(&inner.outbound_route_drops, peer);
-        Self::reap_peer_series_from_vec(&inner.outbound_eor_deferrals, peer);
-        Self::reap_peer_series_from_vec(&inner.outbound_commit_refusals, peer);
-        Self::reap_peer_series_from_vec(&inner.rib_outbound_registration_replaced, peer);
-        Self::reap_peer_series_from_vec(&inner.rib_outbound_registration_failover, peer);
-        Self::reap_peer_series_from_vec(&inner.rib_stale_peer_down_ignored, peer);
-        Self::reap_peer_series_from_vec(&inner.rib_stale_session_message_ignored, peer);
-        Self::reap_peer_series_from_vec(&inner.exact_export_rejections, peer);
+        inner.gr_active_peers.reap_peer(peer);
+        inner.gr_stale_routes.reap_peer(peer);
+        inner.gr_timer_expired.reap_peer(peer);
+        inner.gr_eor_grace_released.reap_peer(peer);
+        inner.route_refresh_in_progress.reap_peer(peer);
+        inner.route_refresh_stale_entries.reap_peer(peer);
+        inner.outbound_prefix_limit.reap_peer(peer);
+        inner.outbound_prefix_headroom.reap_peer(peer);
+        inner.outbound_prefix_blocked.reap_peer(peer);
+        inner.orf_capacity_rejections.reap_peer(peer);
+        inner.outbound_route_drops.reap_peer(peer);
+        inner.outbound_eor_deferrals.reap_peer(peer);
+        inner.outbound_commit_refusals.reap_peer(peer);
+        inner.rib_outbound_registration_replaced.reap_peer(peer);
+        inner.rib_outbound_registration_failover.reap_peer(peer);
+        inner.rib_stale_peer_down_ignored.reap_peer(peer);
+        inner.rib_stale_session_message_ignored.reap_peer(peer);
+        inner.exact_export_rejections.reap_peer(peer);
     }
 
     /// Make every [`RibPeerSeries`] binding of this registry resolve its
@@ -4958,7 +5306,7 @@ impl BgpMetrics {
             .iter()
             .map(|((peer, direction), set)| ((peer.clone(), direction.clone()), set))
             .collect();
-        let mut retired = Vec::new();
+        let mut retired: BTreeMap<String, std::collections::HashSet<Vec<String>>> = BTreeMap::new();
         for family in self.0.policy_routes.collect() {
             for metric in family.get_metric() {
                 let labels = metric.get_label();
@@ -4981,7 +5329,7 @@ impl BgpMetrics {
                     continue;
                 };
                 if !scope_reachable.contains(&(policy.to_owned(), action.to_owned())) {
-                    retired.push([
+                    retired.entry(peer.to_owned()).or_default().insert(vec![
                         peer.to_owned(),
                         policy.to_owned(),
                         direction.to_owned(),
@@ -4991,13 +5339,10 @@ impl BgpMetrics {
             }
         }
 
-        let mut removed = 0;
-        for labels in retired {
-            let labels = labels.iter().map(String::as_str).collect::<Vec<_>>();
-            if self.0.policy_routes.remove_label_values(&labels).is_ok() {
-                removed += 1;
-            }
-        }
+        let removed: usize = retired
+            .iter()
+            .map(|(peer, identities)| self.0.policy_routes.reap_peer_identities(peer, identities))
+            .sum();
         if removed > 0 {
             POLICY_ROUTES_REAP_EPOCH.fetch_add(1, Ordering::Release);
             self.retire_peer_series_bindings();
@@ -5052,13 +5397,6 @@ impl BgpMetrics {
                 .session_down
                 .remove_label_values(&[peer, interface, reason.as_str()]);
         }
-    }
-
-    fn reap_peer_series_from_vec<T: prometheus::core::MetricVecBuilder>(
-        vec: &prometheus::core::MetricVec<T>,
-        peer: &str,
-    ) -> usize {
-        Self::reap_label_series_from_vec(vec, &[("peer", peer)])
     }
 
     /// Remove every series of one Vec metric whose labels equal every
@@ -5399,8 +5737,8 @@ impl BgpMetrics {
     /// Remove BFD series when an attachment is removed, preserving the peer's
     /// BGP history. Do not call for a session flap or neighbor admin disable.
     pub fn reap_bfd_series(&self, peer: &str) {
-        Self::reap_peer_series_from_vec(&self.0.bfd_session_up, peer);
-        Self::reap_peer_series_from_vec(&self.0.bfd_session_flaps_total, peer);
+        self.0.bfd_session_up.reap_peer(peer);
+        self.0.bfd_session_flaps_total.reap_peer(peer);
     }
 
     /// Record a BFD session state change: set the per-peer up gauge and count a
@@ -5480,7 +5818,7 @@ impl BgpMetrics {
             "notification",
             "route_refresh",
         ];
-        let sum = |vec: &IntCounterVec| -> u64 {
+        let sum = |vec: &PeerCounterVec| -> u64 {
             MESSAGE_TYPES
                 .iter()
                 .map(|ty| vec.with_label_values(&[peer, ty]).get())
@@ -6035,10 +6373,10 @@ impl BgpMetrics {
     /// This is narrower than [`Self::reap_peer_series`]: session teardown
     /// must not erase durable peer counters such as max-prefix exceed events.
     pub fn reap_max_prefix_capacity(&self, peer: &str) {
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_usage, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_limit, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_headroom, peer);
-        Self::reap_peer_series_from_vec(&self.0.max_prefix_blocking, peer);
+        self.0.max_prefix_usage.reap_peer(peer);
+        self.0.max_prefix_limit.reap_peer(peer);
+        self.0.max_prefix_headroom.reap_peer(peer);
+        self.0.max_prefix_blocking.reap_peer(peer);
     }
 
     /// Publish one peer's outbound unicast capacity for one family
@@ -11829,6 +12167,19 @@ mod tests {
     /// if a future peer-labeled family is added here but not to
     /// `reap_peer_series`, `reap_peer_series_removes_every_peer_labeled_family`
     /// fails.
+    /// The families added after the original census helper.
+    fn populate_recent_peer_families(m: &BgpMetrics, peer: &str) {
+        m.record_add_path_receive_limit_attempt(peer, "ipv4_unicast", "shutdown");
+        m.set_max_prefix_blocking(peer, "aggregate", "accepted", true);
+        m.record_max_prefix_blocked(peer, "aggregate", "accepted");
+        m.record_max_prefix_warning(peer, "ipv4_unicast", "accepted");
+        m.seed_session_task_crashes(peer, "");
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the census helper lists each peer family once"
+    )]
     fn populate_all_peer_families(m: &BgpMetrics, peer: &str) {
         // state_transitions + session_flaps + session_established
         m.record_state_transition(peer, "open_confirm", "established");
@@ -11871,6 +12222,7 @@ mod tests {
         m.record_outbound_prefix_blocked(peer, "ipv4_unicast", 2);
         m.record_orf_capacity_rejection(peer, "ipv4_unicast");
         m.record_max_prefix_exceeded(peer);
+        populate_recent_peer_families(m, peer);
         m.record_outbound_route_drop(peer);
         m.record_outbound_eor_deferral(peer);
         m.record_outbound_commit_refusal(
@@ -11956,16 +12308,128 @@ mod tests {
             .collect()
     }
 
+    /// The per-peer index must not grow when one series is repeatedly
+    /// created and removed.
+    #[test]
+    fn creating_and_removing_one_series_keeps_at_most_one_index_entry() {
+        let m = BgpMetrics::with_registry(Registry::new());
+        let vals = ["10.0.0.1", "idle", "connect"];
+        for _ in 0..1000 {
+            m.0.state_transitions.with_label_values(&vals).inc();
+            m.0.state_transitions.remove_label_values(&vals).unwrap();
+        }
+        assert_eq!(m.0.state_transitions.index_len("10.0.0.1"), 0);
+        m.0.state_transitions.with_label_values(&vals).inc();
+        assert_eq!(m.0.state_transitions.index_len("10.0.0.1"), 1);
+    }
+
+    /// The peer manager reaps the import direction while the RIB actor reaps
+    /// the export direction of the same peer. Selecting one direction must
+    /// leave the other's index entry in place so neither reap restores the
+    /// other's removed series.
+    #[test]
+    fn direction_reaps_of_one_peer_do_not_restore_each_other() {
+        let m = BgpMetrics::with_registry(Registry::new());
+        let peer = "10.0.0.1";
+        m.record_policy_routes(peer, "ingress-filter", "import", "permit");
+        m.record_policy_routes(peer, "egress-filter", "export", "permit");
+        // The peer manager selects import; the RIB actor's export reap runs
+        // before the import removal, then the import removal runs.
+        let import = m.0.policy_routes.take_where(peer, "direction", "import");
+        m.0.policy_routes
+            .reap_peer_where(peer, "direction", "export");
+        m.0.policy_routes.reap_entries(&import);
+        assert_eq!(
+            m.0.policy_routes.index_len(peer),
+            0,
+            "neither direction may stay in the index"
+        );
+        assert!(
+            series_for_peer(&m, peer).is_empty(),
+            "neither direction may stay in the scrape: {:?}",
+            series_for_peer(&m, peer)
+        );
+    }
+
+    /// Re-adding a reaped peer starts its counters at zero and gathers
+    /// again.
+    #[test]
+    fn reaped_peer_series_restarts_at_zero_and_gathers_again() {
+        let m = BgpMetrics::with_registry(Registry::new());
+        let peer = "10.0.0.1";
+        m.record_message_sent(peer, "update");
+        m.record_message_sent(peer, "update");
+        m.reap_peer_series(peer);
+        assert!(
+            !gather_text(&m).contains("bgp_messages_sent_total{"),
+            "the reaped series is gone from the scrape"
+        );
+        m.record_message_sent(peer, "update");
+        assert_eq!(
+            m.0.messages_sent.with_label_values(&[peer, "update"]).get(),
+            1
+        );
+        assert!(gather_text(&m).contains("bgp_messages_sent_total{"));
+    }
+
+    /// Retiring every policy series of one peer reads each indexed child once
+    /// under the index lock, not once per retired identity.
+    #[test]
+    fn policy_routes_batch_reap_reads_each_child_once() {
+        let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
+        let reads = |identities: usize| {
+            let m = BgpMetrics::with_registry(Registry::new());
+            for n in 0..identities {
+                m.record_policy_routes("10.0.0.2", &format!("old-{n}"), "import", "deny");
+            }
+            let reachable = PolicyRoutesReachability::from([(
+                ("10.0.0.2".to_string(), "import".to_string()),
+                BTreeSet::new(),
+            )]);
+            INDEX_CHILD_READS.set(0);
+            assert_eq!(m.reap_unreachable_policy_routes(&reachable), identities);
+            assert_eq!(m.0.policy_routes.index_len("10.0.0.2"), 0);
+            INDEX_CHILD_READS.get()
+        };
+        for identities in [32, 128] {
+            assert!(
+                reads(identities) <= identities,
+                "retiring {identities} identities must read each child at most once"
+            );
+        }
+    }
+
+    /// Deleting one peer must not visit series that belong to other peers:
+    /// the work is the same with 8 and with 32 peers present.
+    #[test]
+    fn reap_visits_no_more_series_as_the_fleet_grows() {
+        fn visited(peers: usize) -> usize {
+            let m = BgpMetrics::with_registry(Registry::new());
+            for index in 0..peers {
+                populate_all_peer_families(&m, &format!("10.0.{}.{}", index / 250, index % 250));
+            }
+            REAP_SERIES_VISITED.set(0);
+            m.reap_peer_series("10.0.0.0");
+            REAP_SERIES_VISITED.get()
+        }
+        let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
+        assert_eq!(
+            visited(8),
+            visited(32),
+            "one deletion must not scan the whole fleet's series"
+        );
+    }
+
     #[test]
     fn reap_peer_series_removes_every_peer_labeled_family() {
         let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
         let m = BgpMetrics::new();
         populate_all_peer_families(&m, "10.0.0.1");
         populate_all_peer_families(&m, "10.0.0.2");
-        // 87 peer-labeled series; state transitions, EVPN discard types
+        // 92 peer-labeled series; state transitions, EVPN discard types
         // and dynamic-neighbor retentions hold two each, while exact
         // state and down-reason vocabularies materialize six rows each.
-        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 87);
+        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 92);
 
         m.reap_peer_series("10.0.0.1");
 
@@ -11975,7 +12439,7 @@ mod tests {
             "peer-labeled families not reaped: {leftovers:?}"
         );
         // The other peer's series are untouched.
-        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 87);
+        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 92);
     }
 
     /// The sample lines of the families a [`RibPeerSeries`] writes.
@@ -12663,10 +13127,12 @@ mod tests {
     // A family declared but never recorded is invisible to
     // `gather()`, so no runtime check can catch one that is added and
     // left unpopulated; this list plus the struct doc comment is the
-    // practical ceiling.
-    const PEER_LABELED_FAMILIES: [&str; 74] = [
+    // practical ceiling. The metric-consumer check refuses a raw vec
+    // with a peer label.
+    const PEER_LABELED_FAMILIES: [&str; 79] = [
         "bfd_session_flaps_total",
         "bfd_session_up",
+        "bgp_add_path_receive_limit_attempts_total",
         "bgp_as_path_loop_detected_total",
         "bgp_bgpls_nlri_discarded_total",
         "bgp_dynamic_neighbor_retained_until_timestamp_seconds",
@@ -12682,11 +13148,14 @@ mod tests {
         "bgp_hold_timer_rearmed_pending_input_total",
         "bgp_import_explain_cache_evictions_total",
         "bgp_inbound_rib_backpressure_total",
+        "bgp_max_prefix_blocked_total",
+        "bgp_max_prefix_blocking",
         "bgp_max_prefix_exceeded_total",
         "bgp_max_prefix_headroom",
         "bgp_max_prefix_latched",
         "bgp_max_prefix_limit",
         "bgp_max_prefix_usage",
+        "bgp_max_prefix_warning_total",
         "bgp_messages_received_total",
         "bgp_messages_sent_total",
         "bgp_notifications_received_total",
@@ -12731,6 +13200,7 @@ mod tests {
         "bgp_session_established_total",
         "bgp_session_flaps_total",
         "bgp_session_state_transitions_total",
+        "bgp_session_task_crashes_total",
         "bgp_unnumbered_address_changes_total",
         "bgp_unnumbered_peer_address_info",
         "bgp_unnumbered_ra_conflicts_total",
@@ -12836,6 +13306,7 @@ mod tests {
     /// can take over the other's series.
     #[test]
     fn same_address_neighbors_keep_separate_series_in_every_family() {
+        let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
         let m = BgpMetrics::with_registry(Registry::new());
         let address: IpAddr = "fe80::1".parse().unwrap();
         let eth0 = scoped_peer_label(address, Some("eth0"));
