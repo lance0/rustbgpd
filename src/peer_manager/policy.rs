@@ -6980,12 +6980,12 @@ impl PeerManager {
         if let ConfigEvent::SetPolicy { name, .. } = &event
             && let Some(entry) = self.current_config.policy.rpol.policies.get(name)
         {
-            return OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::internal(
-                format!(
+            return OwnedCatalogMutationOutcome::RejectedNoEffect(
+                CatalogMutationError::FailedPrecondition(format!(
                     "policy {name:?} is defined by rpol file {:?}; rpol and TOML policies share one namespace",
                     entry.path
-                ),
-            ));
+                )),
+            );
         }
 
         let mut next_config = self.current_config.clone();

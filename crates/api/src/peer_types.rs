@@ -2037,6 +2037,9 @@ pub enum DynamicRangeError {
     /// The request was invalid — bad prefix or BFD-enabled peer group
     /// (→ `INVALID_ARGUMENT`).
     Invalid(String),
+    /// The request is valid but the live listener or peer-group state forbids
+    /// it right now (→ `FAILED_PRECONDITION`).
+    Precondition(String),
     /// The edit would enable behavior this process cannot adopt without a
     /// restart (→ `FAILED_PRECONDITION`).
     RestartRequired(String),
@@ -2048,6 +2051,7 @@ impl std::fmt::Display for DynamicRangeError {
             Self::AlreadyExists(m)
             | Self::NotFound(m)
             | Self::Invalid(m)
+            | Self::Precondition(m)
             | Self::RestartRequired(m) => f.write_str(m),
         }
     }

@@ -619,7 +619,9 @@ fn dynamic_range_error_status(error: DynamicRangeError) -> Status {
         DynamicRangeError::AlreadyExists(message) => Status::already_exists(message),
         DynamicRangeError::NotFound(message) => Status::not_found(message),
         DynamicRangeError::Invalid(message) => Status::invalid_argument(message),
-        DynamicRangeError::RestartRequired(message) => Status::failed_precondition(message),
+        DynamicRangeError::Precondition(message) | DynamicRangeError::RestartRequired(message) => {
+            Status::failed_precondition(message)
+        }
     }
 }
 
@@ -4137,6 +4139,19 @@ mod tests {
         .await;
         let err = call.await.unwrap().unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[test]
+    fn dynamic_precondition_maps_failed_precondition_and_bad_input_stays_invalid() {
+        assert_eq!(
+            dynamic_range_error_status(DynamicRangeError::Precondition("pinned".to_string()))
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            dynamic_range_error_status(DynamicRangeError::Invalid("bad prefix".to_string())).code(),
+            tonic::Code::InvalidArgument
+        );
     }
 
     #[tokio::test]

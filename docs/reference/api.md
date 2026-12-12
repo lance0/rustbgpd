@@ -1648,7 +1648,7 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 |-----|-------------|
 | `ListPolicies` | List named TOML policy definitions; excludes `.rpol` policies |
 | `GetPolicy` | Return one named TOML policy definition; does not look up `.rpol` policies |
-| `SetPolicy` | Create or replace a named policy definition |
+| `SetPolicy` | Create or replace a named policy definition (`FAILED_PRECONDITION` when the name belongs to an `.rpol` file; no change) |
 | `DeletePolicy` | Delete a named policy definition (`NOT_FOUND` if absent; `FAILED_PRECONDITION` listing blocking references while referenced) |
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
 | `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set (`DeleteNeighborSet` returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` while referenced) |

@@ -200,7 +200,7 @@ fn add_dynamic_range_rejects_listener_enforced_group_auth() {
         assert!(
             matches!(
                 &err,
-                rustbgpd_api::peer_types::DynamicRangeError::Invalid(reason)
+                rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
                     if reason.contains("startup-pinned BGP listener")
                         || reason.contains("static neighbors only")
             ),
@@ -302,7 +302,7 @@ fn add_dynamic_range_rejects_overlap_with_md5_protected_range() {
     assert!(
         matches!(
             &err,
-            rustbgpd_api::peer_types::DynamicRangeError::Invalid(reason)
+            rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
                 if reason.contains("startup-pinned MD5-protected range")
         ),
         "{err}"
@@ -437,7 +437,7 @@ fn delete_dynamic_range_rejects_listener_enforced_group_auth() {
         assert!(
             matches!(
                 &err,
-                rustbgpd_api::peer_types::DynamicRangeError::Invalid(reason)
+                rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
                     if reason.contains("runtime range CRUD")
             ),
             "{err}"
