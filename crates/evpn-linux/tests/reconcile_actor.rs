@@ -3585,34 +3585,34 @@ fn extern_learn_row(m: MacAddress, dst: &str) -> KernelFdbEntry {
 }
 
 #[tokio::test(start_paused = true)]
-async fn master_only_remote_reap_requires_our_stamp_at_adoption_and_delete() {
+async fn master_only_remote_row_is_neither_adopted_nor_reaped() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
-    let row = |id, stamp| KernelFdbEntry {
+    let pair = |id| extern_learn_row(mac(id), "10.0.0.2");
+    let master_only = |id| KernelFdbEntry {
         dst: None,
-        protocol: stamp,
-        ..extern_learn_row(mac(id), "10.0.0.2")
+        ..pair(id)
     };
-    for (id, stamp) in [(1, None), (2, Some(11)), (3, Some(186)), (4, Some(186))] {
-        h.handle.pre_load_fdb(vni(100), row(id, stamp));
+    for row in [master_only(1), pair(2), pair(3)] {
+        h.handle.pre_load_fdb(vni(100), row);
     }
     h.intent_tx
         .send(intent(1, instances.clone(), RemoteMacTable::new()))
         .unwrap();
     let adopted = wait_for_generation(&mut h, 1).await;
     assert_eq!(adopted.fdb_nhg_drift_counters.single_dst_adopted, 2);
-    // The row under the fourth claim changed before the deferral expired.
-    h.handle.pre_load_fdb(vni(100), row(4, None));
+    // The second row lost its VXLAN leg before the deferral expired.
+    h.handle.pre_load_fdb(vni(100), master_only(2));
     tokio::time::advance(Duration::from_secs(501)).await;
     h.intent_tx
         .send(intent(2, instances, RemoteMacTable::new()))
         .unwrap();
     wait_for_generation(&mut h, 2).await;
-    for id in [1, 2, 3, 4] {
+    for id in [1, 2, 3] {
         assert_eq!(
             h.handle.kernel_has_fdb(vni(100), mac(id)),
             id != 3,
-            "master-only row {id}"
+            "row {id}"
         );
     }
     h.shutdown().await;
@@ -9984,14 +9984,9 @@ mod fdb_request_recovery {
     }
 
     // Adoption with a lost reap reply: settlement must keep the row
-    // tracked and the next pass must reap it. `master_only` is the
-    // crash leftover that landed only the bridge-master leg.
-    async fn adopted_reap_retry(master_only: bool) {
-        let mut row = extern_learn_row(mac(1), "10.0.0.2");
-        if master_only {
-            row.dst = None;
-            row.protocol = Some(186); // RTPROT_BGP: a marker alone is not ownership.
-        }
+    // tracked and the next pass must reap it.
+    async fn adopted_reap_retry() {
+        let row = extern_learn_row(mac(1), "10.0.0.2");
         let (mut h, instances) = adopted_harness(Duration::ZERO, row).await;
         h.handle.inject_lost_reply(
             DataplaneOp::RemoveRemoteFdb {
@@ -10080,9 +10075,7 @@ mod fdb_request_recovery {
     #[tokio::test(start_paused = true)]
     async fn adopted_unicast_reap_keeps_prior_vtep_and_spares_other_vtep() {
         // Unchanged target: the lost reply settles Retry, then the reap lands.
-        adopted_reap_retry(false).await;
-        // A positively stamped master-only leftover has no VTEP.
-        adopted_reap_retry(true).await;
+        adopted_reap_retry().await;
         // The actor guard sees the replacement; the backend would see the
         // restored original, so removing either the guard or its release
         // leaves the row to the managed follow-up pass.
@@ -13143,3 +13136,6 @@ mod held_delete_wakeup;
 
 #[path = "reconcile_actor/nhg_lost_reply.rs"]
 mod nhg_lost_reply;
+
+#[path = "reconcile_actor/lone_bridge_row.rs"]
+mod lone_bridge_row;

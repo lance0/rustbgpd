@@ -417,8 +417,8 @@ fn rows_for<'a>(rows: &'a str, mac: &MacAddress) -> Vec<&'a str> {
         .collect()
 }
 
-// Exercise startup cleanup on real bridge rows. AF_BRIDGE does not echo
-// the protocol stamp on mainline kernels; the stamped case is an actor test.
+// Exercise startup cleanup on real bridge rows. The kernel does not say
+// which program wrote them.
 async fn prove_svd_startup_cleanup(
     mut dp: LinuxDataplane,
     table: EvpnInstanceTable,
@@ -1061,4 +1061,269 @@ async fn prove_svd_settlement(
     }
     stop.cancel();
     actor.await.unwrap();
+}
+
+// ─── wanted MAC with only a bridge row ───────────────────────────────
+
+/// One VXLAN device for VNI 100 on a bridge without VLAN filtering.
+fn setup_fixed_vni_topology(ns: &NetnsFixture) {
+    for line in [
+        "addr add 10.255.0.10/32 dev lo",
+        "link add name brvlan type bridge",
+        "link set brvlan up",
+        "link add name vxlan0 type vxlan id 100 local 10.255.0.10 dstport 4789 nolearning",
+        "link set vxlan0 master brvlan",
+        "link set vxlan0 up",
+    ] {
+        ns.exec("ip", &line.split(' ').collect::<Vec<_>>());
+    }
+}
+
+fn bridge(line: &str) {
+    run("bridge", &line.split_whitespace().collect::<Vec<_>>());
+}
+
+/// The rows of `mac`, sorted: the bridge row and the VXLAN row.
+fn rows_of(mac: MacAddress) -> Vec<String> {
+    let rows = run("bridge", &["-d", "fdb", "show"]).stdout;
+    let rows = String::from_utf8(rows).unwrap();
+    let mut rows: Vec<_> = rows_for(&rows, &mac)
+        .iter()
+        .map(|row| row.trim().to_string())
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The VXLAN row of `mac`, if there is one.
+fn self_row(mac: MacAddress) -> Option<String> {
+    rows_of(mac).into_iter().find(|row| row.contains(" self "))
+}
+
+/// The bridge rows of `mac`.
+fn master_rows(mac: MacAddress) -> Vec<String> {
+    let mut rows = rows_of(mac);
+    rows.retain(|row| row.contains(" master "));
+    rows
+}
+
+/// A running reconcile actor and what it reported so far.
+struct Actor {
+    table: EvpnInstanceTable,
+    intents: tokio::sync::watch::Sender<Arc<DataplaneIntent>>,
+    reports: tokio::sync::mpsc::Receiver<rustbgpd_evpn::DataplaneReport>,
+    stop: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+    generation: u64,
+    blocked: u64,
+    relinquished: u64,
+}
+
+impl Actor {
+    async fn start(table: &EvpnInstanceTable) -> Self {
+        let dp = LinuxDataplane::connect().await.unwrap();
+        let (intents, rx) = tokio::sync::watch::channel(Arc::new(DataplaneIntent::empty()));
+        let (tx, reports) = tokio::sync::mpsc::channel(64);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cfg = ReconcileActorConfig::for_tests();
+        let task = tokio::spawn(ReconcileActor::new(cfg, dp, rx, tx, stop.clone()).run());
+        Self {
+            table: table.clone(),
+            intents,
+            reports,
+            stop,
+            task,
+            generation: 0,
+            blocked: 0,
+            relinquished: 0,
+        }
+    }
+
+    /// Publish the wanted MACs of VNI 100 and wait for two passes.
+    async fn want(&mut self, macs: &[(MacAddress, &str)]) {
+        let mut remote = RemoteMacTable::builder();
+        for &(mac, dst) in macs {
+            let entry = RemoteMacEntry {
+                alias_vtep_ips: vec![],
+                alias_group_key: None,
+                ..alias_entry(dst, dst, 1)
+            };
+            remote.insert(vni(100), mac, entry).unwrap();
+        }
+        let remote_macs = Arc::new(remote.build());
+        for _ in 0..2 {
+            self.generation += 1;
+            let intent = DataplaneIntent {
+                generation: self.generation,
+                instances: Arc::new(self.table.clone()),
+                remote_macs: remote_macs.clone(),
+                ..DataplaneIntent::empty()
+            };
+            self.intents.send(Arc::new(intent)).unwrap();
+            loop {
+                let report = wait_for_generation(&mut self.reports, 0).await;
+                assert!(report.failed.is_empty(), "{:?}", report.failed);
+                self.blocked += report.foreign_state_counters.replaces_blocked;
+                self.relinquished += report.foreign_state_counters.owned_relinquished;
+                if report.intent_generation == self.generation {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        self.task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wanted_mac_with_only_a_bridge_row_is_installed() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "wanted_mac_with_only_a_bridge_row_is_installed";
+    match std::env::var("RUSTBGPD_NETNS_INNER").as_deref() {
+        Ok("shared") => return lone_bridge_row(&table_with_svd_instances(), "vlan 10").await,
+        Ok("fixed") => return lone_bridge_row(&fixed_vni_table(), "").await,
+        _ => {}
+    }
+    for (topology, setup) in [
+        ("shared", setup_svd_topology as fn(&NetnsFixture)),
+        ("fixed", setup_fixed_vni_topology),
+    ] {
+        let ns = NetnsFixture::create(topology);
+        setup(&ns);
+        let status = Command::new("ip")
+            .args(["netns", "exec", &ns.name])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test_name])
+            .env("RUSTBGPD_NETNS_INNER", topology)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{topology}");
+    }
+}
+
+fn fixed_vni_table() -> EvpnInstanceTable {
+    let mut table = EvpnInstanceTable::new();
+    let instance = table_with_svd_instances()
+        .get(vni(100))
+        .unwrap()
+        .clone()
+        .with_bridge_vlan(None);
+    table.insert(instance).unwrap();
+    table
+}
+
+/// `vlan` scopes bridge rows to the VLAN of VNI 100, if it has one.
+async fn lone_bridge_row(table: &EvpnInstanceTable, vlan: &str) {
+    const DST: &str = "127.0.0.20";
+    const OTHER: &str = "127.0.0.99";
+    let shared = !vlan.is_empty();
+    let src_vni = if shared { "src_vni 100" } else { "" };
+    let goes_to = |mac, dst| self_row(mac).is_some_and(|row| row.contains(dst));
+
+    // Our own leftover: the VXLAN row is lost and repaired, then the MAC is
+    // withdrawn. Only the bridge row stays.
+    let ours = mac(0x51);
+    let mut actor = Actor::start(table).await;
+    actor.want(&[(ours, DST)]).await;
+    let leftover = master_rows(ours);
+    assert!(!leftover.is_empty() && goes_to(ours, DST));
+    bridge(&format!(
+        "fdb del {ours} dev vxlan0 self dst {DST} {src_vni}"
+    ));
+    assert_eq!(rows_of(ours), leftover);
+    actor.want(&[(ours, DST)]).await;
+    assert!(goes_to(ours, DST), "lost row was not repaired");
+    actor.want(&[]).await;
+    assert_eq!(rows_of(ours), leftover, "withdrawal");
+    actor.want(&[(ours, DST)]).await;
+    assert!(goes_to(ours, DST), "not installed again");
+    actor.want(&[(ours, OTHER)]).await;
+    assert!(goes_to(ours, OTHER), "new VTEP");
+    assert_eq!((actor.blocked, actor.relinquished), (0, 0));
+    actor.stop().await;
+    assert_eq!(rows_of(ours), leftover, "shutdown");
+
+    let mut actor = Actor::start(table).await;
+    actor.want(&[(ours, DST)]).await;
+    assert!(goes_to(ours, DST), "not installed after a restart");
+    assert_eq!(master_rows(ours), leftover);
+
+    // Another program's bridge row can look the same. It stays as it is.
+    let theirs = mac(0x52);
+    bridge(&format!(
+        "fdb add {theirs} dev vxlan0 master {vlan} extern_learn"
+    ));
+    let before = rows_of(theirs);
+    actor.want(&[(theirs, DST)]).await;
+    assert!(goes_to(theirs, DST));
+    assert_eq!(master_rows(theirs), before);
+    actor.want(&[]).await;
+    assert_eq!(rows_of(theirs), before);
+
+    // That program then writes its own VXLAN row over ours: it wins.
+    actor.want(&[(theirs, DST)]).await;
+    assert_eq!((actor.blocked, actor.relinquished), (0, 0));
+    bridge(&format!(
+        "fdb replace {theirs} dev vxlan0 self dst {OTHER} {src_vni} permanent"
+    ));
+    let before = rows_of(theirs);
+    assert!(goes_to(theirs, OTHER));
+    actor.want(&[(theirs, DST)]).await;
+    assert_eq!(rows_of(theirs), before);
+    assert_eq!(actor.relinquished, 1);
+    actor.want(&[]).await;
+    assert_eq!(rows_of(theirs), before);
+
+    // A static row and a row on another port block the MAC.
+    run("ip", &["link", "add", "port0", "type", "dummy"]);
+    run("ip", &["link", "set", "port0", "master", "brvlan", "up"]);
+    if shared {
+        bridge("vlan add vid 10 dev port0");
+    }
+    let (fixed, marked, elsewhere) = (mac(0x53), mac(0x54), mac(0x55));
+    bridge(&format!("fdb add {fixed} dev vxlan0 master {vlan} static"));
+    bridge(&format!(
+        "fdb add {marked} dev vxlan0 master {vlan} extern_learn"
+    ));
+    bridge(&format!(
+        "fdb replace {marked} dev vxlan0 master {vlan} static"
+    ));
+    bridge(&format!(
+        "fdb add {elsewhere} dev port0 master {vlan} static"
+    ));
+    let mut blocking = vec![fixed, marked, elsewhere];
+    let other_vlan = mac(0x56);
+    if shared {
+        bridge(&format!(
+            "fdb add {other_vlan} dev vxlan0 master vlan 20 extern_learn"
+        ));
+    } else {
+        // Without VLAN filtering our write also reaches VLAN 1.
+        bridge(&format!(
+            "fdb add {other_vlan} dev vxlan0 master vlan 1 extern_learn"
+        ));
+        blocking.push(other_vlan);
+    }
+    for mac in blocking {
+        let before = rows_of(mac);
+        eprintln!("{before:?}");
+        let blocked = actor.blocked;
+        actor.want(&[(mac, DST)]).await;
+        assert_eq!(rows_of(mac), before);
+        assert_eq!(actor.blocked, blocked + 1, "{before:?}");
+    }
+    if shared {
+        let before = rows_of(other_vlan);
+        actor.want(&[(other_vlan, DST)]).await;
+        assert!(goes_to(other_vlan, DST));
+        actor.want(&[]).await;
+        assert_eq!(rows_of(other_vlan), before);
+    }
+    actor.stop().await;
 }

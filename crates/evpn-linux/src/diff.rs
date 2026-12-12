@@ -715,7 +715,7 @@ fn all_same_family(entry: &RemoteMacEntry) -> bool {
         .all(|ip| ip.is_ipv4() == primary_is_v4)
 }
 
-fn desired_vlan(instances: &EvpnInstanceTable, vni: EvpnInstanceId) -> Option<u16> {
+pub(crate) fn desired_vlan(instances: &EvpnInstanceTable, vni: EvpnInstanceId) -> Option<u16> {
     instances
         .get(vni)
         .and_then(|inst| inst.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16))
@@ -1662,43 +1662,6 @@ mod tests {
             &EvpnInstanceTable::new(),
         );
         assert!(plan.is_noop(), "expected no-op, got {:?}", plan.ops);
-    }
-
-    #[test]
-    fn update_when_stamped_master_leg_remains_and_desired_dst_changes() {
-        let desired = desired_one(vni(100), mac(1), entry("10.0.0.3", None));
-        let mut snapshot = KernelSnapshot::new();
-        let mut e = ours("10.0.0.2");
-        e.mac = mac(1);
-        e.dst = None;
-        e.protocol = Some(186);
-        e.vlan = Some(10);
-        snapshot.insert_fdb(vni(100), e);
-        let mut applied = OwnedSet::new();
-        applied.record_applied(
-            vni(100),
-            mac(1),
-            OwnedEntry::single_dst_in_vlan(ip("10.0.0.2"), None, Some(10)),
-        );
-        let probes = ready_probes(&[vni(100)]);
-        let instances = instances_with_vlan(10, &[vni(100)]);
-        let plan = compute_diff(
-            &desired,
-            &snapshot,
-            &applied,
-            &probes,
-            &GroupOwnedMap::new(),
-            &instances,
-        );
-        assert_eq!(
-            plan.ops,
-            vec![DataplaneOp::UpdateRemoteFdb {
-                vni: vni(100),
-                mac: mac(1),
-                vlan: Some(10),
-                dst: ip("10.0.0.3"),
-            }]
-        );
     }
 
     // 3. Mobility — same `(VNI, MAC)`, dst changed → UpdateRemoteFdb.

@@ -65,9 +65,9 @@ use crate::error::{DataplaneError, FailureClass, ProbeError};
 use crate::l3_adoption::AdoptedL3VxlanFdbTarget;
 use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
-    InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo, KernelSnapshot,
-    KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, OwnedEntry, OwnedEntryKind,
-    OwnedSet, peer_sync_vlan_members, svd_vlan_bindings_present,
+    ForeignFdbEntries, InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo,
+    KernelSnapshot, KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, OwnedEntry,
+    OwnedEntryKind, OwnedSet, peer_sync_vlan_members, svd_vlan_bindings_present,
 };
 use crate::worker_progress::{WorkerProgress, WorkerProgressState};
 
@@ -484,8 +484,8 @@ fn fdb_attempt_outcome(
 /// bridge-master legs: no VXLAN SELF destination, no nexthop ID, and
 /// no positive ownership stamp on either leg. Mainline kernels never
 /// round-trip `NDA_PROTOCOL` for FDB rows, so a master-only row after
-/// our SELF leg disappears matches this shape exactly. Only a tracked
-/// key may use it to repair the SELF leg; the masters themselves are
+/// our SELF leg disappears matches this shape exactly. A tracked or
+/// wanted key may use it to add the SELF leg; the masters themselves are
 /// never written, adopted, stamped or deleted.
 fn unproven_master_only(entry: &crate::snapshot::KernelFdbEntry) -> bool {
     entry.flags.master
@@ -1978,14 +1978,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &mut snapshot,
                 intent.remote_macs.as_ref(),
                 intent.instances.as_ref(),
+                &probes,
             )
             .await;
-        let unconfirmed_owned: FdbKeySet = self
-            .state
-            .owned
+        // Adopted keys are in the set only while they are not wanted here.
+        let unconfirmed_keys: FdbKeySet = unconfirmed
             .iter()
-            .filter(|&(&(vni, mac), owned)| unconfirmed.contains(&(vni, owned.vlan, mac)))
-            .map(|(&key, _)| key)
+            .filter(|&&(vni, vlan, mac)| match self.state.owned.get(vni, mac) {
+                Some(owned) => owned.vlan == vlan,
+                None => {
+                    intent.remote_macs.get(vni, mac).is_some()
+                        && crate::diff::desired_vlan(&intent.instances, vni) == vlan
+                }
+            })
+            .map(|&(vni, _, mac)| (vni, mac))
             .collect();
 
         // Scoped tracked-SELF repair runs before the normal failing
@@ -2002,11 +2008,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 intent.instances.as_ref(),
                 &snapshot,
                 &probes,
-                &unconfirmed_owned,
+                &unconfirmed_keys,
             )
             .await;
-        scoped_self.extend(unconfirmed_owned.iter().copied());
-        suppressed_self.extend(unconfirmed_owned.iter().copied());
+        scoped_self.extend(unconfirmed_keys.iter().copied());
+        suppressed_self.extend(unconfirmed_keys.iter().copied());
 
         // LAN-283 rule 2 (relinquish on foreign replacement): a key
         // we own whose live kernel row is no longer extern_learned
@@ -5222,7 +5228,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Confirm owned and eligible adopted remote MACs whose full-dump entry in
     /// `snapshot` would cause ownership retirement or a foreign-takeover
-    /// relinquish.
+    /// relinquish, and wanted MACs that seem to have only a bridge row.
     ///
     /// Completely missing non-`repaired_self` owned rows are NOT looked up in
     /// a normal pass: wanted rows re-install via `compute_diff` (so a
@@ -5248,6 +5254,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &mut KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
     ) -> BTreeSet<FdbVlanKey> {
         let mut suspects: BTreeSet<FdbVlanKey> = self
             .state
@@ -5259,6 +5266,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 needs_remote_fdb_confirm(owned, self_only, row).then_some((vni, owned.vlan, mac))
             })
             .collect();
+        suspects.extend(self.wanted_lone_bridge_rows(snapshot, desired, instances, probes));
 
         let adopted_eligible = self.state.pending_fdb_attempt.is_none()
             && self
@@ -5431,7 +5439,48 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         unconfirmed
     }
 
-    /// Scoped VXLAN SELF-leg reconciliation for tracked scalar MACs.
+    /// Wanted MACs without a receipt whose only row is a bridge row that a
+    /// VXLAN SELF leg of ours can complete.
+    ///
+    /// The kernel does not say who wrote that row. It can be what our own
+    /// withdrawal or shutdown left under a repaired SELF leg, or another
+    /// program's. So it is never written or deleted. A static row, or any
+    /// other foreign row that the write would reach, still blocks the MAC.
+    fn wanted_lone_bridge_rows(
+        &self,
+        snapshot: &KernelSnapshot,
+        desired: &RemoteMacTable,
+        instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
+    ) -> Vec<FdbVlanKey> {
+        let lone = |vni: EvpnInstanceId, row: &KernelFdbEntry| {
+            unproven_master_only(row)
+                && !row.flags.is_static_or_permanent()
+                && row.vlan == crate::diff::desired_vlan(instances, vni)
+        };
+        let mut keys: Vec<FdbVlanKey> = snapshot
+            .iter_fdb()
+            .filter(|&((vni, mac), row)| {
+                lone(vni, row)
+                    && probes.is_ready(vni)
+                    && desired.get(vni, mac).is_some()
+                    && !self.state.owned.contains(vni, mac)
+            })
+            .map(|((vni, mac), row)| (vni, row.vlan, mac))
+            .collect();
+        if !keys.is_empty() {
+            let foreign = ForeignFdbEntries::new(
+                snapshot
+                    .iter_fdb()
+                    .filter(|&((vni, _), row)| !lone(vni, row)),
+            );
+            keys.retain(|&(vni, vlan, mac)| !foreign.contains(vni, mac, vlan));
+        }
+        keys
+    }
+
+    /// Scoped VXLAN SELF-leg reconciliation for tracked scalar MACs, and
+    /// for wanted ones that find only a bridge row.
     ///
     /// A full-pair write installs both the VXLAN SELF (encapsulation)
     /// leg and the bridge-master leg. If the SELF leg disappears, the
@@ -5571,6 +5620,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
+        // A wanted MAC without a receipt, for example after a restart, can
+        // find its bridge row already there. It needs only our SELF leg.
+        for key in self.wanted_lone_bridge_rows(snapshot, desired, instances, probes) {
+            let (vni, _, mac) = key;
+            let Some(entry) = desired.get(vni, mac).filter(|entry| {
+                !unconfirmed.contains(&(vni, mac))
+                    && crate::diff::desired_programs_single_dst(entry, instances.get(vni))
+            }) else {
+                continue;
+            };
+            scoped.insert((vni, mac));
+            steps.push(Step::Apply {
+                key,
+                expected: None,
+                want: Some(entry.remote_vtep_ip),
+                receipt: SelfReceiptAction::Own,
+            });
+        }
+
         let mut suppressed = BTreeSet::new();
         for step in steps {
             match step {
@@ -5650,6 +5718,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 receipt,
                             });
                             break;
+                        }
+                        Err(error)
+                            if error.class() != FailureClass::Transient
+                                && !self.state.owned.contains(vni, mac) =>
+                        {
+                            // No receipt to give up: the planner reports
+                            // the bridge row as blocking.
+                            scoped.remove(&(vni, mac));
+                            tracing::debug!(
+                                error = %error,
+                                ?vni,
+                                %mac,
+                                ?vlan,
+                                "VXLAN SELF leg not added to an existing bridge row"
+                            );
                         }
                         Err(error) => match (error.class(), want.is_none()) {
                             (FailureClass::Transient, _) | (FailureClass::Conflict, true) => {
