@@ -404,9 +404,8 @@ impl RibManager {
         self.authoritative_reload.is_some()
     }
 
-    /// Session events wait behind the build, but a writer can close between
-    /// pages. Neither it nor its successor may take the shared delta. Apply
-    /// the same test when choosing the commit exemplar and on either commit.
+    /// Match the registration, not its liveness. The exemplar must be open;
+    /// the commit counts a closed accepted writer, but not its replacement.
     pub(super) fn reload_session_member(&self, peer: PeerId) -> bool {
         self.authoritative_reload.as_ref().is_none_or(|reload| {
             let Ok(i) = reload
@@ -416,8 +415,7 @@ impl RibManager {
                 return false;
             };
             let waiter = &reload.sessions[i].1;
-            !waiter.sender.is_closed()
-                && self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
+            self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
                 && self
                     .outbound_peers
                     .get(&peer)

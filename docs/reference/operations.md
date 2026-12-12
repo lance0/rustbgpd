@@ -2417,13 +2417,13 @@ when other members move together. These decisions are separate from an earlier
 
 With at least 10,000 routes in the local RIB, a grouped unicast client
 that needs its own retry stays on its previous export policy until its
-turn. If the shared move proceeds, the other clients receive the shared
-update and the counter records one event per client handed back:
-`already_dirty` for missed updates or outstanding withdrawals,
-`writer_unavailable` for a full or closed writer, or `exact_export` for
-an export check that failed. If the whole group is refused, no client
-receives a shared update and the counter rises once. The paced walk moves at
-most one such client per command, including during rollback. One retry can
+turn. If a precheck or inventory failure rules out the shared update for
+the whole group, the counter rises once. Individual refusals count once
+per client, even if every client is refused: `already_dirty` for missed
+updates or outstanding withdrawals, `writer_unavailable` for a full or
+closed writer, or `exact_export` for an export check that failed. Other
+eligible clients receive the shared update. The paced walk moves at most
+one client per retry command, including during rollback. One retry can
 still read the whole table. If the writer remains full, ordinary recovery
 takes over rather than holding up the policy change.
 

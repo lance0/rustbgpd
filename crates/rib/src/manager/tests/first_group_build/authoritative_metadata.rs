@@ -222,7 +222,7 @@ fn losing_the_last_session_or_changing_aspa_retires_the_reload() {
             assert_eq!(back, [receiver(1)]);
             crate::manager::tests::assert_paced_fallbacks(
                 &manager.metrics,
-                &[lost, ("authoritative_cohort", "ineligible_shape", 1.0)],
+                &[lost, ("authoritative_cohort", "writer_unavailable", 1.0)],
             );
         } else {
             assert_eq!(back, Vec::<PeerId>::new());

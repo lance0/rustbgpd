@@ -8925,15 +8925,18 @@ impl RibManager {
                 {
                     // Keep OLD authoritative until this member's paced
                     // command can move it and give it one retry.
-                    let cause = if self.held_policy_mask(peer) != 0
-                        && let Some(cause) = self.admission_proof_refusal(peer)
-                    {
-                        cause.into()
-                    } else if defer_retries && self.policy_member_lagging(peer) {
-                        PacedFallbackCause::AlreadyDirty
-                    } else {
-                        return true;
-                    };
+                    let cause =
+                        if self.accepted_reload_build() && self.outbound_peers[&peer].is_closed() {
+                            PacedFallbackCause::WriterUnavailable
+                        } else if self.held_policy_mask(peer) != 0
+                            && let Some(cause) = self.admission_proof_refusal(peer)
+                        {
+                            cause.into()
+                        } else if defer_retries && self.policy_member_lagging(peer) {
+                            PacedFallbackCause::AlreadyDirty
+                        } else {
+                            return true;
+                        };
                     self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
                     counted_refusal = true;
                 }

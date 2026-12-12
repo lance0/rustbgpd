@@ -237,6 +237,12 @@ async fn partial_per_client_best_and_closed_writers_keep_healthy_members_shared(
             };
             assert_eq!(back, peers[..2]);
             assert_eq!(shared(&m), 3);
+            if closed {
+                assert_eq!(
+                    metrics(&m.metrics).get("writer_unavailable/authoritative_cohort"),
+                    Some(&2.0)
+                );
+            }
             for peer in back {
                 assert_eq!(m.grouped_member_of(peer), Some(gid));
                 retry(&mut m, peer, target, restore);
@@ -254,6 +260,34 @@ async fn partial_per_client_best_and_closed_writers_keep_healthy_members_shared(
             exact(&feeds[..feeds.len() - 3], &expected, &[]);
             assert!(m.dirty_peers.is_empty());
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_closed_writers_from_the_accepted_registration_count() {
+    let table = Table::one_row(N + 1);
+    for replaced in [false, true] {
+        let (mut m, feeds) = receivers(&table, 2, 0, Miss::Full);
+        let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+        let reply = submit(&mut m, &peers, &table.policies[1], false);
+        assert!(m.accepted_reload_build());
+        m.advance_first_group_build();
+        drop(feeds);
+        if replaced {
+            // Same peer and session ID, but not the channel the build accepted.
+            let (replacement, rx) = mpsc::channel(1);
+            drop(rx);
+            m.outbound_peers.insert(peers[0], replacement);
+        }
+        assert_eq!(finish(&mut m, reply), peers);
+        let closed = if replaced { 1.0 } else { 2.0 };
+        crate::manager::tests::assert_paced_fallbacks(
+            &m.metrics,
+            &[
+                ("reload_build", "source_changed", 1.0),
+                ("authoritative_cohort", "writer_unavailable", closed),
+            ],
+        );
     }
 }
 
