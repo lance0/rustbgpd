@@ -39,7 +39,8 @@ use rustbgpd_evpn::{
     RouteDistinguisher, RouteTarget,
 };
 use rustbgpd_evpn_linux::{
-    Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane, LocalHostReader, LocalHosts, ReapOutcome,
+    Dataplane, DataplaneOp, InstanceProbe, KernelEvent, LinuxDataplane, LocalHostReader,
+    LocalHosts, ReapOutcome,
 };
 
 fn netns_gate() -> bool {
@@ -2221,6 +2222,23 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
         ],
     );
 
+    // A crash leaves remote MACs on the VXLAN port. The kernel gives each a
+    // row per VLAN of the port, and this host moved here before the restart.
+    let leftover = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x21]);
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            "02:ee:00:00:00:21",
+            "dev",
+            "vxlan100",
+            "master",
+            "extern_learn",
+        ],
+    );
+    send_ethernet_frame("host0", "02:ee:00:00:00:21");
+
     // Connect AFTER the hosts are already in the kernel FDB.
     let mut dp = LinuxDataplane::connect()
         .await
@@ -2273,6 +2291,23 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
         probes.get(EvpnInstanceId::new(200).unwrap()),
         Some(&InstanceProbe::Ready)
     );
+    // This one moves here from a remote VTEP while the daemon runs.
+    let migrated = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x22]);
+    dp.apply(&DataplaneOp::AddRemoteFdb {
+        vni: vni100,
+        mac: migrated,
+        vlan: None,
+        dst: "10.255.0.2".parse().unwrap(),
+    })
+    .await
+    .expect("program the remote MAC");
+    send_ethernet_frame("host0", "02:ee:00:00:00:22");
+    for mac in [leftover, migrated] {
+        let rows = fdb_dump_for_dev("vxlan100");
+        let rows = fdb_rows_for_mac(&rows, mac);
+        assert!(rows.iter().any(|row| row_has_vlan(row, 1)), "{rows:?}");
+    }
+
     let table = Arc::new(table);
     let port = |name: &str| {
         let path = format!("/sys/class/net/{name}/ifindex");
@@ -2288,7 +2323,12 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
     let on_200 = learned(vni200, prelearned_1, port("veth1"));
     assert_eq!(
         changes,
-        vec![on_100.clone(), on_200.clone()],
+        vec![
+            on_100.clone(),
+            learned(vni100, leftover, port("veth0")),
+            learned(vni100, migrated, port("veth0")),
+            on_200.clone(),
+        ],
         "the learned hosts, without port addresses and the controller row"
     );
     assert!(held.compare(&reader, &table).await.is_empty());
@@ -2472,6 +2512,18 @@ async fn linux_dataplane_recovers_hosts_after_burst_overflow_inner() {
     tokio::time::timeout(Duration::from_secs(1), reader.resync_needed())
         .await
         .expect("a loss asks for a comparison");
+
+    // Every wake asks for the same full pass, so a burst must not queue more
+    // than a few. Each `ip` call blocks the runtime, so all come at once.
+    for state in ["up", "down"].repeat(20) {
+        run("ip", &["link", "set", "veth0", state]);
+    }
+    let mut wakes = 0;
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(500), dp.next_event()).await {
+        assert_eq!(event, Some(KernelEvent::KernelStateChanged));
+        wakes += 1;
+    }
+    assert!((1..=4).contains(&wakes), "{wakes} passes for one burst");
 
     let changes = held.compare(&reader, &table).await;
     eprintln!("burst overflow: {lost} hosts recovered after {reasons:?}");

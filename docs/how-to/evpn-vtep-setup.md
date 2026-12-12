@@ -312,7 +312,9 @@ Limits of the comparison:
   event removes that host.
 - On a VLAN-unaware bridge the lookup covers every VLAN configured on the
   host ports. If many hosts disappear at once from a bridge whose ports carry
-  thousands of VLANs, the read can reach its 60-second limit and fail.
+  thousands of VLANs, one read may not get through all of them in 60 seconds.
+  The hosts it checked are corrected, and the next read continues with the
+  rest.
 
 ### MAC+IP origination (ARP/ND suppression)
 

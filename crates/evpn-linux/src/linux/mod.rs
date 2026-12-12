@@ -177,7 +177,8 @@ impl LinuxDataplane {
 
     /// Open a netlink socket and install a hook called whenever a
     /// classified local-MAC observation cannot be forwarded to the
-    /// daemon originator.
+    /// daemon originator, and with `netlink_overrun` when the kernel
+    /// dropped messages of any subscribed group.
     ///
     /// The hook keeps `rustbgpd-evpn-linux` independent of the
     /// daemon's telemetry crate while still allowing the binary to
@@ -297,13 +298,10 @@ impl LinuxDataplane {
         // `resync_needed` and the originator compares its local hosts
         // with the kernel.
         let (local_mac_tx, local_mac_rx) = mpsc::channel(1024);
-        // Smaller (64-slot) channel for the kernel-event wake feed.
-        // The reconcile actor's coalesce window folds bursts into a
-        // single pass, so back-pressure here is irrelevant — what
-        // matters is the next reconcile pass running, not the queue
-        // depth. Overflow drops silently and the next periodic dump
-        // recovers regardless.
-        let (kernel_event_tx, kernel_event_rx) = mpsc::channel(64);
+        // One slot for the kernel-event wake feed. Every wake asks for
+        // the same full pass, so one that is waiting covers all that come
+        // before it is taken, and a burst cannot queue up passes.
+        let (kernel_event_tx, kernel_event_rx) = mpsc::channel(1);
         let cache_for_notify = Arc::clone(&link_cache);
         let on_observation_drop: ObservationDropHook = Arc::new(on_observation_drop);
         let resync_needed = Arc::new(Notify::new());
@@ -320,6 +318,7 @@ impl LinuxDataplane {
             request::FdbRequest::connect()?,
             Arc::clone(&link_cache),
             queries,
+            Arc::clone(&resync_needed),
         ));
 
         // ADR-0059 slice 3b: open the dedicated NETLINK_ROUTE socket
@@ -407,7 +406,6 @@ async fn notify_loop(
             // the reconcile actor re-reads its state too.
             NetlinkPayload::Overrun(_) => {
                 on_observation_drop("netlink_overrun");
-                warn!("netlink notification socket overran; re-reading local hosts");
                 let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
                 continue;
             }
@@ -1763,11 +1761,15 @@ mod tests {
         publish_link_cache(&mut published, before, &resync_needed);
         assert!(resync_needed.notified().now_or_never().is_none());
 
-        let mut with_port = notify::tests::cache_for(100, 11, 22);
-        with_port.bridge_port_to_vni.insert(23, 100);
-        publish_link_cache(&mut published, Arc::new(with_port), &resync_needed);
+        let mut changed = notify::tests::cache_for(100, 11, 22);
+        changed.bridge_port_to_vni.insert(23, 100);
+        publish_link_cache(&mut published, Arc::new(changed.clone()), &resync_needed);
         assert!(resync_needed.notified().now_or_never().is_some());
         assert_eq!(published.bridge_port_to_vni.get(&23), Some(&100));
+
+        changed.bridge_port_vlan_to_vni.insert((24, 10), 100);
+        publish_link_cache(&mut published, Arc::new(changed), &resync_needed);
+        assert!(resync_needed.notified().now_or_never().is_some());
     }
 
     #[test]

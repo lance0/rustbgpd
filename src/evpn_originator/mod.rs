@@ -920,11 +920,11 @@ async fn originator_loop(
             // Ahead of the live channel so a steady event stream cannot
             // hold a read or its differences back.
             new_changes = resync.ready(state.remote_snapshot_ready) => {
-                if new_changes && evpn_event_rx.is_none() {
+                collect_ready_observations(&mut local_mac_rx, &mut observations);
+                if evpn_event_rx.is_none() && (new_changes || !observations.is_empty()) {
                     // Without events the owner view may be old, as below.
                     state.remote_snapshot_ready = false;
                 }
-                collect_ready_observations(&mut local_mac_rx, &mut observations);
             }
             count = local_mac_rx.recv_many(&mut observations, batch_remaining),
                 if local_mac_rx_open && batch_remaining > 0 => {
@@ -980,8 +980,10 @@ async fn originator_loop(
                 )
                 .await;
             }
+            // Only here: without a snapshot, learned hosts may still wait in
+            // `observations`, and the comparison would not cover them.
+            resync.start_if_due(&runtime.instances, &state.local_macs);
         }
-        resync.start_if_due(&runtime.instances, &state.local_macs);
     }
 }
 

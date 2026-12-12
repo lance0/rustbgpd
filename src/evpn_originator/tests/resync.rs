@@ -498,3 +498,38 @@ async fn poll_only_originator_reads_the_rib_before_applying_differences() {
     assert_eq!(r.h.advertised(), vec![key(1)]);
     r.h.originator.shutdown().await;
 }
+
+/// A learned host can wait for a RIB snapshot. A read that started without
+/// it would not notice that it is gone.
+#[tokio::test(start_paused = true)]
+async fn read_waits_until_deferred_hosts_are_held() {
+    let mut r = ManualReader::spawn_with_events(&instance_table(100), false);
+    let (startup, _) = r.query().await;
+    startup.reply.send(Ok(Vec::new())).unwrap();
+    settle().await;
+    // Without RIB events, this one waits for the next poll.
+    r.live(learned(1, 22)).await;
+    assert_eq!(r.h.advertised(), Vec::new());
+    r.needed.notify_one();
+    let (query, _) = r.query().await;
+    assert!(query.held[&vni(100)].contains_key(&mac(1)));
+    query.reply.send(Ok(vec![aged(1)])).unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(r.h.advertised(), Vec::new());
+    r.h.originator.shutdown().await;
+}
+
+/// A live host picked up together with a reply still needs a fresh look at
+/// the other owners.
+#[tokio::test(start_paused = true)]
+async fn poll_only_live_host_next_to_a_reply_waits_for_the_rib() {
+    let mut r = ManualReader::spawn_with_events(&instance_table(100), false);
+    let (query, _) = r.query().await;
+    settle().await;
+    query.reply.send(Ok(Vec::new())).unwrap();
+    r.live(learned(1, 22)).await;
+    assert_eq!(r.h.advertised(), Vec::new());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(r.h.advertised(), vec![key(1)]);
+    r.h.originator.shutdown().await;
+}

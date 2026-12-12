@@ -66,6 +66,8 @@ use rustbgpd_evpn_linux::worker_progress::{WorkerProgress, WorkerProgressState};
 use rustbgpd_evpn_linux::{Dataplane, ReconcileActor, ReconcileActorConfig};
 use rustbgpd_rib::{RibUpdate, route::EvpnRibRoute};
 use rustbgpd_telemetry::BgpMetrics;
+#[cfg(target_os = "linux")]
+use rustbgpd_telemetry::metrics::NetlinkSubscriber;
 use rustbgpd_wire::{EvpnRoute, PathAttribute};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -384,6 +386,17 @@ impl EvpnDataplaneHandle {
     }
 }
 
+/// Count a loss the dataplane's drop hook reports. An overrun can lose
+/// messages of every subscribed group, so it is no local-MAC drop.
+#[cfg(target_os = "linux")]
+fn record_lost_observation(metrics: &BgpMetrics, reason: &str) {
+    if reason == "netlink_overrun" {
+        metrics.record_netlink_subscription_overrun(NetlinkSubscriber::Evpn);
+    } else {
+        metrics.record_evpn_local_observation_drop(reason);
+    }
+}
+
 /// Spawn the EVPN dataplane stack with an external duplicate-MAC
 /// quarantine feed from the local originator.
 ///
@@ -415,9 +428,7 @@ pub async fn spawn_with_quarantine(
     {
         let observation_drop_metrics = metrics.clone();
         match rustbgpd_evpn_linux::LinuxDataplane::connect_with_observation_drop_hook(
-            move |reason| {
-                observation_drop_metrics.record_evpn_local_observation_drop(reason);
-            },
+            move |reason| record_lost_observation(&observation_drop_metrics, reason),
         )
         .await
         {
@@ -2275,6 +2286,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::test_support::{evpn_instance, gather_metrics_text, ip as ipa, mac, rd, vni};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overrun_counts_as_a_subscription_overrun_not_a_local_mac_drop() {
+        let metrics = BgpMetrics::new();
+        record_lost_observation(&metrics, "netlink_overrun");
+        record_lost_observation(&metrics, "channel_full");
+        let text = gather_metrics_text(&metrics);
+        for line in [
+            "bgp_netlink_subscription_overruns_total{actor=\"evpn\"} 1",
+            "evpn_local_observations_dropped_total{reason=\"channel_full\"} 1",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        assert!(!text.contains("reason=\"netlink_overrun\""));
+    }
 
     /// Empty single-active index: `project_one`'s ADR-0083 swap arm
     /// never fires, so the mass-withdraw gate behaves exactly as it

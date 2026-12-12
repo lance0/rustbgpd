@@ -24,7 +24,8 @@ const RESYNC_INTERVAL: Duration = Duration::from_mins(1);
 /// Wait after a read that failed, so a kernel that keeps failing is not
 /// asked in a loop.
 const RETRY_DELAY: Duration = Duration::from_secs(10);
-/// Least time between the starts of two reads while losses continue.
+/// Wait after a lost-event signal, so reads start at most this often while
+/// losses continue.
 const MIN_READ_GAP: Duration = Duration::from_secs(1);
 /// Differences applied per actor turn, between turns for live events.
 const CHANGES_PER_TURN: usize = 256;
@@ -33,8 +34,6 @@ pub(super) struct LocalHostResync {
     reader: Option<LocalHostReader>,
     /// When the next read starts.
     due: Instant,
-    /// Earliest start a lost-event signal may ask for.
-    earliest: Instant,
     reply: Option<oneshot::Receiver<LocalHostChanges>>,
     /// Differences still to apply.
     changes: Vec<LocalMacObservation>,
@@ -45,20 +44,18 @@ pub(super) struct LocalHostResync {
 
 impl LocalHostResync {
     pub(super) fn new(reader: Option<LocalHostReader>) -> Self {
-        let now = Instant::now();
         Self {
             reader,
-            due: now,
-            earliest: now,
+            due: Instant::now(),
             reply: None,
             changes: Vec::new(),
             touched: HashSet::new(),
         }
     }
 
-    /// Resolve when the actor has resync work: a reply arrived, a read is
-    /// due, or (when `can_apply`) differences are waiting. Returns whether
-    /// new differences arrived. Cancel safe.
+    /// Resolve when the actor has resync work: a reply arrived or, when
+    /// `can_apply`, differences are waiting or a read is due. Returns
+    /// whether new differences arrived. Cancel safe.
     pub(super) async fn ready(&mut self, can_apply: bool) -> bool {
         let Some(reader) = &self.reader else {
             return std::future::pending().await;
@@ -73,7 +70,7 @@ impl LocalHostResync {
         tokio::select! {
             biased;
             () = reader.resync_needed() => {
-                self.due = self.due.min(self.earliest);
+                self.due = self.due.min(Instant::now() + MIN_READ_GAP);
             }
             result = reply => {
                 self.reply = None;
@@ -89,7 +86,7 @@ impl LocalHostResync {
                 return !self.changes.is_empty();
             }
             () = std::future::ready(()), if can_apply && !self.changes.is_empty() => {}
-            () = tokio::time::sleep_until(self.due), if idle => {}
+            () = tokio::time::sleep_until(self.due), if idle && can_apply => {}
         }
         false
     }
@@ -123,7 +120,8 @@ impl LocalHostResync {
         batch
     }
 
-    /// Start a read if one is due and none is open.
+    /// Start a read if one is due and none is open. `held` must include
+    /// every live observation received so far.
     pub(super) fn start_if_due(&mut self, instances: &Arc<EvpnInstanceTable>, held: &LocalHosts) {
         let Some(reader) = &self.reader else { return };
         let now = Instant::now();
@@ -132,12 +130,11 @@ impl LocalHostResync {
         }
         // Set the next due time before the read: a loss signaled while it
         // runs moves `due` forward again and causes another read.
-        self.earliest = now + MIN_READ_GAP;
         self.due = now + RESYNC_INTERVAL;
         self.reply = reader.request(Arc::clone(instances), held.clone());
         if self.reply.is_none() {
             debug!("EVPN originator: local host reader is busy or stopped");
-            self.due = self.earliest;
+            self.due = now + MIN_READ_GAP;
         }
     }
 
@@ -174,13 +171,87 @@ mod tests {
         }
     }
 
+    type Queries = tokio::sync::mpsc::Receiver<rustbgpd_evpn_linux::LocalHostQuery>;
+
+    fn resync() -> (LocalHostResync, Queries, Arc<Notify>) {
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        (LocalHostResync::new(Some(reader)), queries, needed)
+    }
+
+    fn start(resync: &mut LocalHostResync) {
+        resync.start_if_due(&Arc::new(EvpnInstanceTable::new()), &LocalHosts::new());
+    }
+
+    /// Run until a read starts, and return how long that took.
+    async fn next_read(resync: &mut LocalHostResync) -> Duration {
+        let begin = Instant::now();
+        while resync.reply.is_none() {
+            resync.ready(true).await;
+            start(resync);
+        }
+        begin.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losses_start_at_most_one_read_per_second() {
+        let (mut resync, mut queries, needed) = resync();
+        start(&mut resync);
+        for _ in 0..3 {
+            let query = queries.recv().await.unwrap();
+            query.reply.send(Ok(Vec::new())).unwrap();
+            resync.ready(true).await;
+            // Losses keep coming, and do not put the read off either.
+            needed.notify_one();
+            resync.ready(true).await;
+            tokio::time::advance(Duration::from_millis(600)).await;
+            needed.notify_one();
+            let waited = next_read(&mut resync).await;
+            assert_eq!(
+                waited,
+                MIN_READ_GAP.saturating_sub(Duration::from_millis(600))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_reader_is_asked_again_after_a_pause() {
+        let (mut resync, mut queries, _needed) = resync();
+        start(&mut resync);
+        // The model changes while the reader has not taken the request.
+        resync.restart();
+        start(&mut resync);
+        assert!(resync.reply.is_none());
+        let abandoned = queries.recv().await.unwrap();
+        assert!(abandoned.reply.is_closed());
+        assert_eq!(next_read(&mut resync).await, MIN_READ_GAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_drops_old_differences_and_touched_hosts() {
+        let (mut resync, mut queries, _needed) = resync();
+        start(&mut resync);
+        resync.note_live(&[aged(1)]);
+        let query = queries.recv().await.unwrap();
+        query.reply.send(Ok(vec![aged(1), aged(2)])).unwrap();
+        assert!(resync.ready(true).await);
+        resync.restart();
+        assert_eq!(resync.next_changes(), Vec::new());
+
+        // Host 1 was touched before the restart, which no longer counts.
+        start(&mut resync);
+        let query = queries.recv().await.unwrap();
+        query.reply.send(Ok(vec![aged(1)])).unwrap();
+        assert!(resync.ready(true).await);
+        assert_eq!(resync.next_changes(), vec![aged(1)]);
+    }
+
     /// Differences are applied over several turns, so live events between
     /// those turns still win.
     #[tokio::test(start_paused = true)]
     async fn live_events_win_until_the_last_difference_is_applied() {
-        let (reader, mut queries) = LocalHostReader::channel(Arc::new(Notify::new()));
-        let mut resync = LocalHostResync::new(Some(reader));
-        resync.start_if_due(&Arc::new(EvpnInstanceTable::new()), &LocalHosts::new());
+        let (mut resync, mut queries, _needed) = resync();
+        start(&mut resync);
         let query = queries.recv().await.unwrap();
         let hosts = 600u16;
         query

@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::Arc;
 use std::time::Duration;
 
 use netlink_packet_route::neighbour::NeighbourMessage;
 use rustbgpd_evpn::{EvpnInstance, LocalMacObservation, MacAddress};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::SharedLinkCache;
 use super::fdb;
@@ -18,11 +19,11 @@ use super::links::LinkCache;
 use super::notify::{self, HostRow};
 use super::request::FdbRequest;
 use crate::error::DataplaneError;
-use crate::local_hosts::{HostComparison, LocalHostChanges, LocalHostQuery};
+use crate::local_hosts::{HostComparison, HostId, LocalHostChanges, LocalHostQuery};
 use crate::snapshot::vlan_rows_contain;
 
 /// Longest one comparison may take, so a bridge with very many VLAN keys
-/// cannot hold the reader.
+/// cannot hold the reader. The next one continues where it stopped.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Kernel reads one comparison needs. Tests substitute a kernel whose dump
@@ -65,13 +66,18 @@ pub(super) async fn serve(
     mut source: impl HostSource,
     link_cache: SharedLinkCache,
     mut queries: mpsc::Receiver<LocalHostQuery>,
+    resync_needed: Arc<Notify>,
 ) {
+    let mut resume = None;
     while let Some(query) = queries.recv().await {
         if query.reply.is_closed() {
             continue;
         }
         let cache = link_cache_snapshot(&link_cache).await;
-        let mut result = read(&mut source, &cache, &query).await;
+        let mut result = read(&mut source, &cache, &query, &mut resume).await;
+        if resume.is_some() {
+            resync_needed.notify_one();
+        }
         // Rows attributed through a port map that has changed since may
         // name the wrong VNI.
         if !link_cache_snapshot(&link_cache)
@@ -86,10 +92,13 @@ pub(super) async fn serve(
     }
 }
 
+/// Compare once. `resume` is the host to look up first; it is set when the
+/// time ran out before every host was checked.
 async fn read(
     source: &mut impl HostSource,
     cache: &LinkCache,
     query: &LocalHostQuery,
+    resume: &mut Option<HostId>,
 ) -> LocalHostChanges {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut hosts = HostComparison::new(&query.held);
@@ -102,12 +111,23 @@ async fn read(
             _ => {}
         })
         .await?;
-    let (mut changes, unseen) = hosts.finish();
+    let (mut changes, mut unseen) = hosts.finish();
+    unseen.sort_by_key(|host| (Some((host.vni, host.mac)) < *resume, host.vni, host.mac));
+    *resume = None;
 
     let mut keys = BTreeMap::new();
-    let mut kept = 0usize;
-    for host in &unseen {
+    for (checked, host) in unseen.iter().enumerate() {
         let (vni, mac) = (host.vni, host.mac);
+        // Check at least one host, so that every comparison gets further.
+        if checked > 0 && Instant::now() >= deadline {
+            warn!(
+                checked,
+                left = unseen.len() - checked,
+                "local host read ran out of time; the next one continues"
+            );
+            *resume = Some((vni, mac));
+            break;
+        }
         let Some(instance) = query.instances.get(vni) else {
             continue;
         };
@@ -117,17 +137,15 @@ async fn read(
         let mut keep = keys[&vni].is_none();
         let mut moved_to = None;
         for &key in keys[&vni].iter().flatten() {
-            if Instant::now() >= deadline {
-                return Err(DataplaneError::Other(format!(
-                    "local host read exceeded {READ_TIMEOUT:?}"
-                )));
-            }
             let Some(row) = source.lookup(key, mac).await? else {
                 continue;
             };
             match notify::host_row(&row, cache) {
-                HostRow::Live { ifindex, .. } if ifindex != host.held_on => {
-                    moved_to = Some(ifindex);
+                HostRow::Live { ifindex, .. } if Some(ifindex) != host.held_on => {
+                    moved_to.get_or_insert(ifindex);
+                    if host.held_on.is_none() {
+                        break;
+                    }
                 }
                 // Only the first key decides this: it is the one the bridge
                 // forwards by.
@@ -142,17 +160,20 @@ async fn read(
             }
         }
         if keep {
-            kept += 1;
-        } else if let Some(ifindex) = moved_to {
+            continue;
+        }
+        if let Some(ifindex) = moved_to {
             changes.push(LocalMacObservation::Learned { vni, mac, ifindex });
-        } else {
+        } else if host.elsewhere.is_none() {
             changes.push(LocalMacObservation::Aged { vni, mac });
         }
+        // Otherwise the dump showed a live row that no key finds: it went
+        // away since, which is a live event, or its VLAN has left the port.
+        // Neither proves a held host gone.
     }
     debug!(
         changes = changes.len(),
         looked_up = unseen.len(),
-        kept,
         "compared local hosts with the kernel bridge FDB"
     );
     Ok(changes)
@@ -218,12 +239,14 @@ mod tests {
 
     use netlink_packet_route::AddressFamily;
     use netlink_packet_route::neighbour::{NeighbourFlags, NeighbourState};
-    use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, RouteDistinguisher, RouteTarget};
+    use rustbgpd_evpn::{
+        BridgeVlan, EvpnInstanceId, EvpnInstanceTable, RouteDistinguisher, RouteTarget,
+    };
     use tokio::sync::{Mutex, Notify};
 
     use super::notify::tests::{cache_for, neigh_msg, with_vlan};
     use super::*;
-    use crate::local_hosts::LocalHostReader;
+    use crate::local_hosts::{LocalHostReader, LocalHosts};
     use crate::snapshot::{KernelBridgePortVlanInfo, KernelBridgeVlanFlags, KernelBridgeVlanInfo};
 
     const VXLAN: u32 = 11;
@@ -273,6 +296,9 @@ mod tests {
     struct FakeKernel {
         rows: Vec<NeighbourMessage>,
         omitted: Vec<(MacAddress, u32)>,
+        /// Rows deleted between the dump and the lookups.
+        deleted: Vec<NeighbourMessage>,
+        lookup_time: Duration,
         dump_fails: bool,
         lookup_fails: bool,
         bridge: Option<u32>,
@@ -285,6 +311,8 @@ mod tests {
             Self {
                 rows,
                 omitted: Vec::new(),
+                deleted: Vec::new(),
+                lookup_time: Duration::ZERO,
                 dump_fails: false,
                 lookup_fails: false,
                 bridge: Some(BRIDGE),
@@ -306,7 +334,7 @@ mod tests {
             &mut self,
             mut row: impl FnMut(&NeighbourMessage),
         ) -> Result<(), DataplaneError> {
-            for msg in &self.rows {
+            for msg in self.rows.iter().chain(&self.deleted) {
                 if !self
                     .omitted
                     .contains(&(notify::extract_mac(msg).unwrap(), msg.header.ifindex))
@@ -329,7 +357,7 @@ mod tests {
             mac: MacAddress,
         ) -> Result<Option<NeighbourMessage>, DataplaneError> {
             assert_eq!(bridge, BRIDGE);
-            tokio::task::yield_now().await;
+            tokio::time::sleep(self.lookup_time).await;
             if self.lookup_fails {
                 return Err(DataplaneError::Other("no answer".to_owned()));
             }
@@ -368,25 +396,37 @@ mod tests {
         cache
     }
 
+    fn instance(vni: u8) -> EvpnInstance {
+        EvpnInstance::new(
+            EvpnInstanceId::new(vni.into()).unwrap(),
+            RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, vni]),
+            vec![RouteTarget::TwoOctetAs {
+                asn: 65001,
+                value: vni.into(),
+            }],
+            "10.0.0.1".parse().unwrap(),
+            Some("br100".to_owned()),
+            false,
+        )
+        .unwrap()
+    }
+
     fn instances() -> Arc<EvpnInstanceTable> {
         let mut table = EvpnInstanceTable::new();
-        table
-            .insert(
-                EvpnInstance::new(
-                    vni(),
-                    RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, 100]),
-                    vec![RouteTarget::TwoOctetAs {
-                        asn: 65001,
-                        value: 100,
-                    }],
-                    "10.0.0.1".parse().unwrap(),
-                    Some("br100".to_owned()),
-                    false,
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        table.insert(instance(100)).unwrap();
         Arc::new(table)
+    }
+
+    async fn request(
+        reader: &LocalHostReader,
+        instances: Arc<EvpnInstanceTable>,
+        held: &LocalHosts,
+    ) -> LocalHostChanges {
+        reader
+            .request(instances, held.clone())
+            .expect("idle reader accepts a request")
+            .await
+            .expect("reader replies")
     }
 
     /// Run one comparison through the reader task.
@@ -395,17 +435,11 @@ mod tests {
         kernel: FakeKernel,
         held: &[(u8, u32)],
     ) -> LocalHostChanges {
-        let (reader, queries) = LocalHostReader::channel(Arc::new(Notify::new()));
-        let task = tokio::spawn(serve(kernel, shared, queries));
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        tokio::spawn(serve(kernel, shared, queries, needed));
         let held = held.iter().map(|&(last, port)| (mac(last), port)).collect();
-        let reply = reader
-            .request(instances(), BTreeMap::from([(vni(), held)]))
-            .expect("idle reader accepts a request")
-            .await
-            .expect("reader replies");
-        drop(reader);
-        task.await.unwrap();
-        reply
+        request(&reader, instances(), &BTreeMap::from([(vni(), held)])).await
     }
 
     async fn compare(kernel: FakeKernel, held: &[(u8, u32)]) -> LocalHostChanges {
@@ -569,6 +603,102 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A remote MAC programmed on a VLAN-unaware bridge has a row per VLAN.
+    /// When the host moves here, the kernel moves only the row it forwards
+    /// by and leaves the others on the VXLAN port.
+    #[tokio::test]
+    async fn host_that_moved_here_from_a_remote_vtep_is_learned() {
+        let rows = || vec![with_vlan(row(VXLAN, 1), 1), row(PORT, 1)];
+        assert_eq!(
+            compare(FakeKernel::new(rows()), &[]).await.unwrap(),
+            vec![learned(1, PORT)]
+        );
+        assert_eq!(
+            compare(FakeKernel::new(rows()), &[(1, PORT)])
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+    }
+
+    /// The dump saw the host live on another port, so finding no key is a
+    /// contradiction, not proof. It does not hold back the other hosts.
+    #[tokio::test]
+    async fn host_the_dump_saw_elsewhere_is_not_gone_without_a_key() {
+        let mut kernel = FakeKernel::new(Vec::new());
+        kernel.deleted = vec![row(OTHER_PORT, 1)];
+        let changes = compare(kernel, &[(1, PORT), (2, PORT)]).await.unwrap();
+        assert_eq!(changes, vec![aged(2)]);
+    }
+
+    /// With more lookups than fit in one read, each read returns what it
+    /// proved, says nothing about the rest, and the next one gets further,
+    /// even past hosts that are kept and so need a lookup every time.
+    #[tokio::test(start_paused = true)]
+    async fn read_out_of_time_returns_what_it_proved_and_the_next_one_continues() {
+        let live: Vec<u8> = (1..=6).collect();
+        let mut kernel =
+            FakeKernel::new(live.iter().map(|&m| with_vlan(row(PORT, m), 1)).collect());
+        kernel.omitted = live.iter().map(|&m| (mac(m), PORT)).collect();
+        // Two keys per host: ten seconds each, so six hosts per read.
+        kernel.lookup_time = Duration::from_secs(5);
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        let shared = Arc::new(Mutex::new(Arc::new(cache())));
+        tokio::spawn(serve(kernel, shared, queries, needed));
+
+        let mut held = LocalHosts::from([(vni(), (1..=15).map(|m| (mac(m), PORT)).collect())]);
+        for (left, unfinished) in [(15, true), (9, true), (6, true), (6, false)] {
+            for change in request(&reader, instances(), &held).await.unwrap() {
+                let LocalMacObservation::Aged { mac: gone, .. } = change else {
+                    panic!("unexpected {change:?}");
+                };
+                assert!(!live.iter().any(|&m| mac(m) == gone), "{gone} is live");
+                held.get_mut(&vni()).unwrap().remove(&gone);
+            }
+            assert_eq!(held[&vni()].len(), left);
+            let again = tokio::time::timeout(Duration::ZERO, reader.resync_needed()).await;
+            assert_eq!(again.is_ok(), unfinished, "{left} hosts left");
+        }
+    }
+
+    /// One MAC can be a host in two VLANs of a VLAN-aware bridge. Each
+    /// instance looks up its own VLAN only.
+    #[tokio::test]
+    async fn same_mac_in_two_vlans_is_decided_per_vlan() {
+        let mut aware = cache();
+        aware.bridge_port_to_vni.clear();
+        aware.bridge_ports_requiring_vlan_attribution.insert(PORT);
+        aware.bridge_port_vlan_to_vni = HashMap::from([((PORT, 10), 100), ((PORT, 20), 200)]);
+        aware.bridges.get_mut("br100").unwrap().vlan_filtering = true;
+        let mut table = EvpnInstanceTable::new();
+        let mut held = LocalHosts::new();
+        for (vni, vlan) in [(100, 10), (200, 20)] {
+            let instance = instance(vni).with_bridge_vlan(Some(BridgeVlan::new(vlan).unwrap()));
+            held.insert(instance.id, BTreeMap::from([(mac(1), PORT)]));
+            table.insert(instance).unwrap();
+        }
+        let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 20)]);
+        kernel.omitted = vec![(mac(1), PORT)];
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        let shared = Arc::new(Mutex::new(Arc::new(aware)));
+        tokio::spawn(serve(kernel, shared, queries, needed));
+        let changes = request(&reader, Arc::new(table), &held).await.unwrap();
+        assert_eq!(changes, vec![aged(1)]);
+    }
+
+    /// The port map can name VNIs that are not configured instances.
+    #[tokio::test]
+    async fn rows_of_an_unconfigured_vni_are_ignored() {
+        let mut other = cache();
+        other.bridge_port_to_vni.insert(OTHER_PORT, 200);
+        let shared = Arc::new(Mutex::new(Arc::new(other)));
+        let kernel = FakeKernel::new(vec![row(PORT, 1), row(OTHER_PORT, 2)]);
+        let changes = compare_in(shared, kernel, &[]).await.unwrap();
+        assert_eq!(changes, vec![learned(1, PORT)]);
     }
 
     #[tokio::test]

@@ -25,7 +25,9 @@ use crate::error::DataplaneError;
 pub type LocalHosts = BTreeMap<EvpnInstanceId, BTreeMap<MacAddress, u32>>;
 
 /// Differences that bring the held hosts in line with the kernel, as the
-/// `Learned` and `Aged` observations live events would have produced.
+/// `Learned` and `Aged` observations live events would have produced. A
+/// held host without an observation is either unchanged or not checked yet;
+/// the reader asks for another comparison when it ran out of time.
 pub type LocalHostChanges = Result<Vec<LocalMacObservation>, DataplaneError>;
 
 /// One comparison request.
@@ -85,7 +87,7 @@ impl LocalHostReader {
     }
 }
 
-type HostId = (EvpnInstanceId, MacAddress);
+pub(crate) type HostId = (EvpnInstanceId, MacAddress);
 
 /// Held hosts checked off against the live rows of one dump.
 pub(crate) struct HostComparison {
@@ -96,12 +98,12 @@ pub(crate) struct HostComparison {
     not_local: BTreeSet<HostId>,
 }
 
-/// A held host that the dump did not show on its port.
+/// A host the dump alone does not decide.
 pub(crate) struct UnseenHost {
     pub(crate) vni: EvpnInstanceId,
     pub(crate) mac: MacAddress,
-    pub(crate) held_on: u32,
-    /// Another port the dump showed it on.
+    pub(crate) held_on: Option<u32>,
+    /// Port the dump showed it on, other than `held_on`.
     pub(crate) elsewhere: Option<u32>,
 }
 
@@ -132,8 +134,9 @@ impl HostComparison {
         }
     }
 
-    /// Record a row that rules the host out even if another row of the same
-    /// MAC looks live.
+    /// Record a row that gives the MAC to something other than a local host.
+    /// Another row of the same MAC may still be live: a host that moved here
+    /// from a remote VTEP leaves the VTEP's per-VLAN rows behind.
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "only Linux reads rows")
@@ -142,22 +145,33 @@ impl HostComparison {
         self.not_local.insert((vni, mac));
     }
 
-    /// Hosts that are not held, then the held hosts the dump did not show
-    /// on their port.
+    /// Hosts that are new beyond doubt, then the hosts that need a lookup:
+    /// held ones the dump did not show on their port, and any with rows
+    /// that contradict each other.
     pub(crate) fn finish(mut self) -> (Vec<LocalMacObservation>, Vec<UnseenHost>) {
-        let unseen = self
+        let mut unseen: Vec<_> = self
             .held
             .iter()
             .filter(|(id, (_, seen))| !seen || self.not_local.contains(id))
             .map(|(id, &(held_on, _))| UnseenHost {
                 vni: id.0,
                 mac: id.1,
-                held_on,
+                held_on: Some(held_on),
                 elsewhere: self.elsewhere.get(id).copied(),
             })
             .collect();
-        self.elsewhere
-            .retain(|id, _| !self.held.contains_key(id) && !self.not_local.contains(id));
+        self.elsewhere.retain(|id, _| !self.held.contains_key(id));
+        let disputed = |id: &HostId, _: &mut u32| self.not_local.contains(id);
+        unseen.extend(
+            self.elsewhere
+                .extract_if(.., disputed)
+                .map(|((vni, mac), port)| UnseenHost {
+                    vni,
+                    mac,
+                    held_on: None,
+                    elsewhere: Some(port),
+                }),
+        );
         let new = self
             .elsewhere
             .into_iter()
