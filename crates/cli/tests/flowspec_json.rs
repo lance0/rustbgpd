@@ -118,6 +118,8 @@ async fn flowspec_json_covers_proto_fields() {
                 admission_revision: None,
                 rd: String::new(),
                 route_targets: vec![],
+                stale: false,
+                llgr_stale: false,
             },
             proto::FlowSpecRouteEntry::default(),
         ],
@@ -189,6 +191,75 @@ async fn flowspec_json_covers_proto_fields() {
         String::from_utf8(output.stdout).unwrap(),
         "  match [dest=2001:db8::/32, src=::1234:5678:9a00:0/104, port==443, unknown=opaque] action [drop, rate=1024, sample, terminal, mark-dscp=46, redirect=65000:200, none, redirect-to-ip=192.0.2.10, copy-to-ip=2001:db8::10] from 192.0.2.1 (ipv6_flowspec)\n"
     );
+
+    // GR-stale and LLGR-stale flags render as S/L in human output and conditional
+    // JSON keys on both selected/advertised and received FlowSpec views.
+    let mut gr_route = server.state.list_flowspec_response.lock().await.routes[0].clone();
+    gr_route.stale = true;
+    let mut llgr_route = gr_route.clone();
+    llgr_route.stale = false;
+    llgr_route.llgr_stale = true;
+    server.state.list_flowspec_response.lock().await.routes =
+        vec![gr_route.clone(), llgr_route.clone()];
+
+    let output = run(&["flowspec"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].starts_with("S match ["), "{text}");
+    assert!(lines[1].starts_with("L match ["), "{text}");
+
+    let output = run(&["--json", "flowspec"]);
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["stale"], true);
+    assert!(rows[0].get("llgr_stale").is_none());
+    assert!(rows[1].get("stale").is_none());
+    assert_eq!(rows[1]["llgr_stale"], true);
+
+    *server.state.list_flowspec_response.lock().await = proto::ListFlowSpecResponse {
+        routes: Vec::new(),
+        received_view: true,
+        received_routes: vec![
+            proto::ReceivedFlowSpecRouteEntry {
+                route: Some(gr_route),
+                path_id: 0,
+                selected: true,
+                validation: proto::FlowSpecValidationStatus::Feasible.into(),
+                reason: String::new(),
+                pending: false,
+                stale: true,
+                llgr_stale: false,
+            },
+            proto::ReceivedFlowSpecRouteEntry {
+                route: Some(llgr_route),
+                path_id: 1,
+                selected: false,
+                validation: proto::FlowSpecValidationStatus::Feasible.into(),
+                reason: String::new(),
+                pending: false,
+                stale: false,
+                llgr_stale: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let output = run(&["flowspec", "received", "192.0.2.1"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("S match ["), "{text}");
+    assert!(text.contains("L match ["), "{text}");
+
+    let output = run(&["--json", "flowspec", "received", "192.0.2.1"]);
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["stale"], true);
+    assert_eq!(rows[0]["route"]["stale"], true);
+    assert!(rows[0].get("llgr_stale").is_none());
+    assert_eq!(rows[1]["llgr_stale"], true);
+    assert_eq!(rows[1]["route"]["llgr_stale"], true);
+    assert!(rows[1].get("stale").is_none());
     server
         .state
         .list_flowspec_response
@@ -476,6 +547,8 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
                     admission_revision: None,
                     rd: String::new(),
                     route_targets: vec![],
+                    stale: false,
+                    llgr_stale: false,
                 }),
                 path_id: u32::MAX,
                 selected: *status == proto::FlowSpecValidationStatus::Feasible,
@@ -486,6 +559,8 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
                     String::new()
                 },
                 pending: *pending,
+                stale: false,
+                llgr_stale: false,
             })
             .collect(),
         received_view: true,
@@ -594,6 +669,8 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
             validation: 99,
             reason: String::new(),
             pending: false,
+            stale: false,
+            llgr_stale: false,
         }],
         received_view: true,
         advertised_view: false,

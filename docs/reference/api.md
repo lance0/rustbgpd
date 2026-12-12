@@ -2622,7 +2622,11 @@ peer's retained, post-import-policy candidates instead, including nonselected
 and infeasible rules. `afi_safi` narrows all three views. Invalid peer addresses
 are rejected before the query reaches the RIB. The address `0.0.0.0` selects
 the rules injected through `InjectionService`; see the
-[FlowSpec injection contract](#flowspec-injection-contract).
+[FlowSpec injection contract](#flowspec-injection-contract). Both
+`FlowSpecRouteEntry` and `ReceivedFlowSpecRouteEntry` carry additive `stale`
+(RFC 4724 Graceful Restart) and `llgr_stale` (RFC 9494 Long-Lived Graceful
+Restart) booleans matching `Route`, `VpnRouteEntry`, `LabeledRouteEntry`, and
+`RtcRouteEntry`.
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -2979,6 +2983,15 @@ The originator address may use either family independently. CLI JSON renders
 source and group as `"*"` or IP strings. Flags remain payload and do not form
 part of the key. Type 6 is alpha relay support; see the
 [SMET boundary](rfc-notes.md#type-6-smet-reflection).
+
+`EvpnRouteEntry` also carries additive `stale` (field 19, RFC 4724 Graceful
+Restart) and `llgr_stale` (field 20, RFC 9494 Long-Lived Graceful Restart)
+booleans across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
+`ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. As in
+unicast `ListAdvertisedRoutes`, an already-advertised row keeps what was sent
+on the wire during GR (when attributes do not change) and updates to
+`llgr_stale: true` on LLGR promotion when `LLGR_STALE` triggers a
+re-advertisement.
 
 ### Explain an exact EVPN route
 

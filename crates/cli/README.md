@@ -376,6 +376,9 @@ the last completed result; a candidate with no completed result reports
 `validation: "pending"`. This command requires a daemon that acknowledges the
 received view and does not fall back to selected routes on older servers.
 Ordinary `rbgp flowspec` and its JSON shape remain the selected-route view.
+Rows retained under Graceful Restart or Long-Lived Graceful Restart show the
+`S` (GR stale) or `L` (LLGR stale) marker in human output and include `"stale":
+true` or `"llgr_stale": true` in JSON when set (omitted when fresh).
 
 `rbgp flowspec advertised PEER` shows the committed post-export-policy rules
 toward one destination peer. Each row's `peer_address` is the source peer,
@@ -751,7 +754,10 @@ Best, received, advertised, and exact-explain JSON route rows include
 `communities` as strings (`65000:100`, `NO_EXPORT`) and `extended_communities`
 as [extended-community strings](#extended-communities-in-json), preserving
 route-target and other extended community values. Both fields are empty arrays
-when the route has none.
+when the route has none. Routes retained under Graceful Restart or Long-Lived
+Graceful Restart display `S` (GR stale) or `L` (LLGR stale) markers in human
+output (aligned when any row in the table is stale, leaving fresh tables
+unchanged) and include `"stale": true` or `"llgr_stale": true` in JSON when set.
 
 `evpn explain` selects one exact `mac-ip`, `imet`, `es`, `ip-prefix`,
 `ead-per-es`, `ead-per-evi`, or `smet` key. Type 6 `smet` takes `--source`,
