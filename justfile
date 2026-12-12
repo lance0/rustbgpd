@@ -209,7 +209,7 @@ test-feature-gated:
     cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke
     cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec
     cargo check --locked -p rustbgpd --all-features --lib
-    cargo test --locked -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation shared_set_batch_allocations_do_not_scale_per_peer -- --exact
+    cargo test --locked -p rustbgpd --no-default-features --features bench-internals --test policy_set_store_allocation
     cargo check --locked -p rustbgpd --no-default-features --all-targets
     cargo test --locked -p rustbgpd-wire --features tokio-codec
     cargo doc --locked -p rustbgpd-wire --lib --no-deps --features tokio-codec
