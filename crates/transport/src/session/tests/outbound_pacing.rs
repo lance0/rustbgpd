@@ -4084,18 +4084,7 @@ async fn send_hold_expiry_after_stop_does_not_label_the_next_remote_close() {
         .await
         .expect("the session dials after start")
         .unwrap();
-    let mut bytes = Vec::new();
-    let mut read = [0u8; 4096];
-    let opened = loop {
-        let n = client.read(&mut read).await.unwrap();
-        bytes.extend_from_slice(&read[..n]);
-        if let Ok(message) = rustbgpd_wire::decode_message(
-            &mut Bytes::from(bytes.clone()),
-            rustbgpd_wire::MAX_MESSAGE_LEN,
-        ) {
-            break message;
-        }
-    };
+    let opened = read_single_bgp_message(&mut client).await;
     assert!(matches!(opened, Message::Open(_)));
     let mut reply = rustbgpd_wire::encode_message(&Message::Open(rustbgpd_wire::OpenMessage {
         version: 4,
