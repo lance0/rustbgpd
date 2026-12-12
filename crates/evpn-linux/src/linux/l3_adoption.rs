@@ -139,6 +139,9 @@ pub(crate) fn classify_adoption_route(
 /// ADR-0079 route marker: `RTPROT_BGP` and `RTNH_F_ONLINK` together.
 ///
 /// For an IPv6 multipath route the kernel sets `onlink` only on the paths.
+/// A route via a nexthop object is never ours: our routes name their
+/// gateways. The kernel deletes such an IPv6 route whatever gateway the
+/// request names.
 fn has_route_marker(msg: &RouteMessage) -> bool {
     msg.header.protocol == RouteProtocol::Bgp
         && (msg.header.flags.contains(RouteFlags::Onlink)
@@ -147,6 +150,10 @@ fn has_route_marker(msg: &RouteMessage) -> bool {
                     .iter()
                     .all(|path| path.flags.contains(RouteNextHopFlags::Onlink)))
             }))
+        && !msg
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, RouteAttribute::NhId(_)))
 }
 
 fn extract_route_targets(msg: &RouteMessage) -> Option<(Vec<IpAddr>, u32)> {
@@ -928,6 +935,22 @@ mod tests {
             ]));
             assert_eq!(has_route_marker(&msg), marked);
         }
+    }
+
+    #[test]
+    fn route_via_a_nexthop_object_is_foreign() {
+        let mut msg = route_msg(
+            200,
+            RouteProtocol::Bgp,
+            true,
+            Some(Ipv4Addr::new(203, 0, 113, 0)),
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            Some(7),
+        );
+        assert!(has_route_marker(&msg));
+        msg.attributes.push(RouteAttribute::NhId(20));
+        assert!(!has_route_marker(&msg));
+        assert!(classify_foreign_route(&msg, &tables(&[(200, 100)])).is_some());
     }
 
     #[test]

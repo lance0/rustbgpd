@@ -1715,6 +1715,31 @@ fn l3_family_vtep(family: &str) -> &'static str {
     "fd00::1"
 }
 
+/// Routes with our protocol and flags that another program can put in place
+/// of ours. Our delete would remove some of them.
+fn l3_similar_routes(ours: &str, other: &str) -> Vec<String> {
+    let path = |gateway| format!("nexthop via {gateway} dev l3vxlan-test onlink");
+    vec![
+        "nhid 1".into(),
+        "nhid 2".into(),
+        "nhid 3".into(),
+        format!("{} {}", path(ours), path(other)),
+        format!("{} {}", path(other), path(ours)),
+        format!("via {other} dev l3vxlan-test onlink"),
+    ]
+}
+
+/// Nexthop 1 is our gateway, 2 the other one and 3 the group of both.
+fn l3_add_nexthops(ours: &str, other: &str) {
+    ip_line(&format!(
+        "nexthop add id 1 via {ours} dev l3vxlan-test onlink"
+    ));
+    ip_line(&format!(
+        "nexthop add id 2 via {other} dev l3vxlan-test onlink"
+    ));
+    ip_line("nexthop add id 3 group 1/2");
+}
+
 /// Our own route with two paths stays ours in the next read, is adopted after
 /// a restart and is removed when it is no longer wanted.
 #[tokio::test]
@@ -1781,6 +1806,66 @@ async fn l3_own_multipath_route_is_adopted_and_withdrawn() {
         assert_eq!(ip_line(&show), "", "{family}");
         shutdown.cancel();
         actor_join.await.unwrap();
+    }
+}
+
+/// Another program's `proto bgp` route at our key stays when we withdraw
+/// ours, whatever gateways it names.
+#[tokio::test]
+async fn l3_similar_foreign_routes_survive_withdrawal() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-similar");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_similar_foreign_routes_survive_withdrawal");
+        return;
+    }
+    for (family, prefix, ours, other) in L3_FAMILIES {
+        let local_vtep = l3_family_vtep(family);
+        let (intent_tx, mut report_rx, shutdown, actor_join) = spawn_reconcile_actor().await;
+        let mut generation = 0;
+        l3_add_nexthops(ours, other);
+        for route in l3_similar_routes(ours, other) {
+            let mut desired = RemoteIpPrefixTable::new();
+            desired.insert_resolved(
+                IpVrfId::new(L3_VNI).unwrap(),
+                RemoteIpPrefixEntry::single(
+                    l3_family_prefix(family),
+                    ours.parse().unwrap(),
+                    L3_VNI,
+                    l3_router_mac(),
+                ),
+            );
+            let show = format!("{family} route show table {L3_TABLE_ID} {prefix}");
+            for desired in [desired, RemoteIpPrefixTable::new()] {
+                generation += 1;
+                let withdrawal = desired.iter().next().is_none();
+                if withdrawal {
+                    assert!(ip_line(&show).contains(ours), "{family} {route}");
+                    ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+                    ip_line(&format!(
+                        "{family} route add {prefix} proto bgp table {L3_TABLE_ID} {route}"
+                    ));
+                }
+                let before = ip_line(&show);
+                let mut intent = (*l3_intent(generation, false)).clone();
+                intent.ip_vrfs = Arc::new(l3_ip_vrfs_at(local_vtep));
+                intent.remote_ip_prefixes = Arc::new(desired);
+                intent_tx.send(Arc::new(intent)).unwrap();
+                let report = wait_for_report_generation(&mut report_rx, generation).await;
+                assert!(report.failed.is_empty(), "{route}: {:?}", report.failed);
+                if withdrawal {
+                    assert_eq!(ip_line(&show), before, "{family} {route}");
+                    ip_line(&format!("{family} route del {prefix} table {L3_TABLE_ID}"));
+                }
+            }
+        }
+        shutdown.cancel();
+        actor_join.await.unwrap();
+        ip_line("nexthop flush");
     }
 }
 
