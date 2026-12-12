@@ -60,7 +60,7 @@ use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_
 use super::links::{
     FdbVxlanTarget, LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni,
 };
-use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite};
+use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite, LOOKUP_TIMEOUT};
 
 /// `NDA_NH_ID` neighbour attribute (kind = 13). Not exposed as a typed
 /// variant by `netlink-packet-route 0.32.1`; we read it via the
@@ -127,16 +127,26 @@ pub(crate) async fn dump_fdb(
     cache: &LinkCache,
 ) -> Result<FdbDump, DataplaneError> {
     let mut rows = DumpRows::new(cache);
+    dump_bridge_rows(fdb_request, &mut rows, |msg, rows| rows.absorb(msg)).await?;
+    Ok(rows.finish())
+}
+
+/// Run one complete bridge FDB dump, passing every row to `ingest`.
+pub(super) async fn dump_bridge_rows<T>(
+    fdb_request: &mut FdbRequest,
+    out: &mut T,
+    mut ingest: impl FnMut(&NeighbourMessage, &mut T),
+) -> Result<(), DataplaneError> {
     fdb_request
         .dump(
             "FDB",
             request::neighbour_dump(AddressFamily::Bridge),
             |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
             Instant::now() + DUMP_TIMEOUT,
-            &mut rows,
-            |message, rows| {
+            out,
+            |message, out| {
                 if let RouteNetlinkMessage::NewNeighbour(msg) = message {
-                    rows.absorb(msg);
+                    ingest(msg, out);
                 }
             },
         )
@@ -146,8 +156,12 @@ pub(crate) async fn dump_fdb(
                 DataplaneError::Unanswered(format!("FDB dump: {detail}"))
             }
             other => DataplaneError::Other(format!("FDB dump: {other}")),
-        })?;
-    Ok(rows.finish())
+        })
+}
+
+/// Lookup body for one local host key on the bridge `ifindex`.
+pub(super) fn host_lookup(ifindex: u32, mac: MacAddress, vlan: Option<u16>) -> NeighbourMessage {
+    bridge_lookup_message(GuardRoot::Bridge(ifindex), mac, vlan)
 }
 
 /// Accumulated rows for one bridge FDB dump.
@@ -484,7 +498,11 @@ async fn read_guard_rows(
     }
     for vlan in vids {
         if let Some(row) = fdb_request
-            .lookup_neighbour("bridge FDB", bridge_lookup_message(root, mac, vlan))
+            .lookup_neighbour(
+                "bridge FDB",
+                bridge_lookup_message(root, mac, vlan),
+                Instant::now() + LOOKUP_TIMEOUT,
+            )
             .await?
         {
             rows.absorb(&row);
@@ -492,7 +510,11 @@ async fn read_guard_rows(
     }
     if let Some((ifindex, vni)) = self_leg
         && let Some(row) = fdb_request
-            .lookup_neighbour("VXLAN self FDB", self_lookup_message(ifindex, mac, vni))
+            .lookup_neighbour(
+                "VXLAN self FDB",
+                self_lookup_message(ifindex, mac, vni),
+                Instant::now() + LOOKUP_TIMEOUT,
+            )
             .await?
     {
         rows.absorb(&row);
@@ -3058,6 +3080,15 @@ mod tests {
         ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
             let mut req = self.make_request();
             lookup_remote_fdb(&mut req, &self.cache, vni, mac, vlan).await
+        }
+
+        async fn lookup_l3_row(
+            &mut self,
+            vrf_id: rustbgpd_evpn::IpVrfId,
+            row: crate::l3_adoption::L3RowKey,
+            live: &mut crate::l3_adoption::L3AdoptionDump,
+        ) -> Result<bool, DataplaneError> {
+            self.inner.lookup_l3_row(vrf_id, row, live).await
         }
 
         async fn lookup_l3_vxlan_fdb(

@@ -86,6 +86,7 @@ pub mod group_state;
 pub mod in_memory;
 pub mod l3_adoption;
 pub mod l3_diff;
+pub mod local_hosts;
 pub mod nh_id_alloc;
 pub mod reconcile;
 pub mod snapshot;
@@ -129,8 +130,9 @@ pub use error::{DataplaneError, FailureClass, ProbeError};
 pub use in_memory::{InMemoryDataplane, InMemoryHandle};
 pub use l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    PriorTableRoute,
+    L3RowKey, PriorTableRoute,
 };
+pub use local_hosts::{LocalHostChanges, LocalHostQuery, LocalHostReader, LocalHosts};
 pub use reconcile::{ReconcileActor, ReconcileActorConfig};
 pub use snapshot::{
     InstanceProbe, InstanceProbes, KernelBridgePortInfo, KernelFdbEntry, KernelFdbFlags,

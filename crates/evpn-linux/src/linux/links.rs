@@ -538,6 +538,19 @@ impl LinkCache {
             .map(|bridge| bridge.ifindex)
     }
 
+    /// Whether both inventories assign every bridge FDB row to the same
+    /// VNI and role.
+    pub(crate) fn attributes_hosts_like(&self, other: &Self) -> bool {
+        self.bridge_port_to_vni == other.bridge_port_to_vni
+            && self.bridge_port_vlan_to_vni == other.bridge_port_vlan_to_vni
+            && self.bridge_ports_requiring_vlan_attribution
+                == other.bridge_ports_requiring_vlan_attribution
+            && self.vxlan_ifindex_to_vni == other.vxlan_ifindex_to_vni
+            && self.vxlan_port_vlan_to_vni == other.vxlan_port_vlan_to_vni
+            && self.vxlan_ports_requiring_vlan_attribution
+                == other.vxlan_ports_requiring_vlan_attribution
+    }
+
     /// Rebuild VLAN-aware local-MAC attribution from the configured EVPN
     /// instances. The raw link inventory is intentionally not enough:
     /// a Linux port may carry default or extra VLANs that rustbgpd did

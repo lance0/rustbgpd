@@ -179,6 +179,7 @@ async fn a_final_stop_hard_resets_under_notification_gr() {
                 let rib_peer = session.rib_peer();
                 let (event_tx, mut events) = mpsc::channel(8);
                 session.session_event_tx = Some(event_tx);
+                session.last_error = "prior actionable failure".to_string();
 
                 let _ = session
                     .handle_command(PeerCommand::Stop {
@@ -189,6 +190,10 @@ async fn a_final_stop_hard_resets_under_notification_gr() {
 
                 let wire = read_until_notification(&mut peer).await;
                 let event = events.try_recv().expect("the sent NOTIFICATION event");
+                assert_eq!(
+                    session.last_error, "prior actionable failure",
+                    "the administrative Hard Reset replaced the prior cause"
+                );
                 let (metrics, label) = (session.metrics.clone(), session.peer_label.clone());
                 let sent = |subcode: u8| {
                     counter(

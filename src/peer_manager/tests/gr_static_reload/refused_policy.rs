@@ -94,6 +94,12 @@ async fn live_source(
 ) -> (Retained, TcpStream) {
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::RouteRefresh);
+    if config.families.contains(&(Afi::Ipv6, Safi::Unicast)) {
+        open.capabilities.push(Capability::MultiProtocol {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        });
+    }
     let (mut f, mut source) =
         Box::pin(established_source_on(mgr, rib.clone(), task, config, open)).await;
     send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
