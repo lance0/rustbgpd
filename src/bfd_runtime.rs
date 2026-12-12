@@ -538,7 +538,7 @@ impl BfdRuntimeConfig {
                         Err(nix::errno::Errno::ENODEV)
                             if startup && valid_waiting_interface(interface) =>
                         {
-                            u32::MAX
+                            WAITING_INTERFACE_SCOPE
                         }
                         Err(error) => {
                             return Err(BfdRuntimeConfigError(format!(
@@ -571,7 +571,7 @@ impl BfdRuntimeConfig {
                 strict: bfd.strict,
                 // A placeholder scope waits for the interface without
                 // running a session; the link monitor fills it in.
-                enabled: scope_id != Some(u32::MAX),
+                enabled: scope_id != Some(WAITING_INTERFACE_SCOPE),
                 multihop: bfd.multihop,
                 source,
             });
@@ -736,6 +736,16 @@ pub(crate) fn bfd_destination(
             "global BFD peer {peer} unexpectedly carries interface scope {scope_id}"
         ))),
         (_, None) => Ok(SocketAddr::new(peer, port)),
+    }
+}
+
+/// Scope placeholder for a startup session whose interface does not exist yet.
+pub(crate) const WAITING_INTERFACE_SCOPE: u32 = u32::MAX;
+
+impl BfdSessionParams {
+    /// True while a valid configured interface name has not appeared yet.
+    pub(crate) fn waits_for_interface(&self) -> bool {
+        self.scope_id == Some(WAITING_INTERFACE_SCOPE)
     }
 }
 
@@ -3905,7 +3915,7 @@ bfd = { profile = "p" }
         let runtime = BfdRuntimeConfig::from_config(&config).expect("missing interface waits");
         assert_eq!(runtime.sessions.len(), 1);
         let session = &runtime.sessions[0];
-        assert_eq!(session.scope_id, Some(u32::MAX));
+        assert_eq!(session.scope_id, Some(super::WAITING_INTERFACE_SCOPE));
         assert!(
             !session.enabled,
             "no BFD session before the interface exists"

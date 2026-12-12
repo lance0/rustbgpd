@@ -3119,3 +3119,86 @@ async fn waiting_placeholder_starts_when_the_interface_appears() {
     assert_ne!(params.scope_id, Some(u32::MAX));
     assert!(!mgr.bfd_withholding(&peer), "BFD Up releases BGP");
 }
+
+fn make_waiting(mgr: &mut PeerManager, peer: IpAddr) {
+    let coupling = mgr.bfd_coupling.as_mut().expect("coupling");
+    let params = coupling
+        .configured
+        .get_mut(&peer)
+        .expect("configured session");
+    params.scope_id = Some(crate::bfd_runtime::WAITING_INTERFACE_SCOPE);
+    params.destination = crate::bfd_runtime::bfd_destination(peer, params.scope_id, false).unwrap();
+    params.enabled = false;
+}
+
+fn resolve_waiting(mgr: &mut PeerManager, peer: IpAddr, scope: u32) {
+    let coupling = mgr.bfd_coupling.as_mut().expect("coupling");
+    let params = coupling
+        .configured
+        .get_mut(&peer)
+        .expect("configured session");
+    params.scope_id = Some(scope);
+    params.destination = crate::bfd_runtime::bfd_destination(peer, Some(scope), false).unwrap();
+}
+
+/// Every publication recomputes `enabled`; a waiting placeholder must stay
+/// off with its revision unchanged, and strict BGP stays held.
+#[tokio::test]
+async fn waiting_placeholder_survives_republish_switched_off() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, mut desired, _reload_rx) =
+        link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(counters));
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    make_waiting(&mut mgr, peer);
+    mgr.mark_bfd_withheld(peer);
+    let revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
+
+    mgr.republish_bfd_desired();
+    let sent = desired.borrow_and_update().clone();
+    assert_eq!(sent.sessions.len(), 1);
+    assert!(!sent.sessions[0].enabled, "waiting session must stay off");
+    assert_eq!(sent.sessions[0].revision, revision, "no false replacement");
+    assert!(mgr.bfd_withholding(&peer), "strict BGP stays held");
+
+    mgr.set_bfd_peer_disabled(peer, true);
+    assert!(!desired.borrow_and_update().sessions[0].enabled);
+    mgr.set_bfd_peer_disabled(peer, false);
+    assert!(
+        !desired.borrow_and_update().sessions[0].enabled,
+        "enabling a peer does not start a waiting session"
+    );
+}
+
+/// A waiting non-strict peer does not withhold BGP.
+#[tokio::test]
+async fn waiting_placeholder_does_not_block_non_strict_bgp() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, mut desired, _reload_rx) =
+        link_local_bfd_mgr("eth1", false, fake_bfd_peer_handle(counters));
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    make_waiting(&mut mgr, peer);
+    mgr.republish_bfd_desired();
+    assert!(!desired.borrow_and_update().sessions[0].enabled);
+    assert!(!mgr.bfd_withholding(&peer));
+}
+
+/// Disabling the neighbor while waiting keeps BFD off after the interface
+/// appears; enabling it then starts the session.
+#[tokio::test]
+async fn waiting_placeholder_honors_peer_disable_across_resolution() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, mut desired, _reload_rx) =
+        link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(counters));
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    make_waiting(&mut mgr, peer);
+    mgr.set_bfd_peer_disabled(peer, true);
+    resolve_waiting(&mut mgr, peer, 9);
+    mgr.republish_bfd_desired();
+    assert!(
+        !desired.borrow_and_update().sessions[0].enabled,
+        "a disabled neighbor stays off"
+    );
+    mgr.set_bfd_peer_disabled(peer, false);
+    mgr.republish_bfd_desired();
+    assert!(desired.borrow_and_update().sessions[0].enabled);
+}

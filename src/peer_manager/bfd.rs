@@ -994,7 +994,8 @@ impl PeerManager {
                 .configured
                 .values()
                 .map(|params| BfdSessionParams {
-                    enabled: !coupling.disabled.contains(&params.peer),
+                    enabled: !coupling.disabled.contains(&params.peer)
+                        && !params.waits_for_interface(),
                     ..params.clone()
                 })
                 .collect(),
@@ -1313,9 +1314,8 @@ impl PeerManager {
             );
             params.scope_id = Some(ifindex);
             params.destination = destination;
-            // The placeholder opened the socket family; the first real
-            // interface now starts the session.
-            params.enabled = true;
+            // The first real interface ends the wait; publication derives
+            // enabled from the scope, not this field.
             params.revision = coupling.next_revision;
             coupling.next_revision = coupling.next_revision.saturating_add(1);
             // An undelivered stop for this peer's BGP session belongs to the
@@ -1572,7 +1572,7 @@ impl PeerManager {
             .configured
             .values()
             .map(|params| BfdSessionParams {
-                enabled: !disabled.contains(&params.peer),
+                enabled: !disabled.contains(&params.peer) && !params.waits_for_interface(),
                 ..params.clone()
             })
             .collect();
