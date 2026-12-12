@@ -53,6 +53,16 @@ pub(crate) struct OrfFilterEntry {
 pub(crate) struct OrfFilterSet {
     inner: Arc<OrfFilterState>,
     generation: u64,
+    warn_counts: [u64; 3],
+}
+
+/// RIB-side ORF WARN classes. Counters live in the per-session filter set,
+/// which is removed with the session.
+#[derive(Clone, Copy)]
+pub(crate) enum OrfWarnKind {
+    Capacity = 0,
+    Malformed = 1,
+    Unmatchable = 2,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,6 +90,15 @@ impl OrfFilterSet {
 
     pub(crate) fn len(&self) -> usize {
         self.inner.entries.len()
+    }
+
+    /// The session's per-class WARN schedule: first occurrence and then each
+    /// power of two. A session reset starts a fresh filter set, so it logs
+    /// again.
+    pub(crate) fn warning_due(&mut self, kind: OrfWarnKind) -> (bool, u64) {
+        let count = &mut self.warn_counts[kind as usize];
+        *count = count.saturating_add(1);
+        (count.is_power_of_two(), *count)
     }
 
     /// Apply a batch of wire ORF entries (in wire order).
@@ -928,5 +947,27 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod warning_schedule_tests {
+    use super::{OrfFilterSet, OrfWarnKind};
+
+    #[test]
+    fn orf_warning_schedule_logs_powers_of_two_and_resets_with_the_session() {
+        let mut set = OrfFilterSet::default();
+        let due: Vec<bool> = (0..9)
+            .map(|_| set.warning_due(OrfWarnKind::Capacity).0)
+            .collect();
+        assert_eq!(
+            due,
+            [true, true, false, true, false, false, false, true, false]
+        );
+        // The session teardown path removes peer_orf_filters; a replacement
+        // starts from a default set and logs its first occurrence again.
+        let mut replacement = OrfFilterSet::default();
+        assert!(replacement.warning_due(OrfWarnKind::Capacity).0);
+        assert!(replacement.warning_due(OrfWarnKind::Malformed).0);
     }
 }

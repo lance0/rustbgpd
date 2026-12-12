@@ -111,6 +111,10 @@ impl PeerSession {
     /// RIB admission. The RIB owns the filter, gate, resync and End-of-RIB.
     /// A missing reply is not cancellation: a second, plain refresh would
     /// make a new gate decision rather than finish the first request.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ORF negotiation, one RIB command and its reply handling stay in wire order"
+    )]
     pub(super) async fn process_inbound_orf(
         &mut self,
         afi: rustbgpd_wire::Afi,
@@ -192,33 +196,43 @@ impl PeerSession {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ORF update held for RIB admission");
             return true;
         }
+        let (warn, warning_messages) = self.inbound_warning_due(InboundWarningClass::OrfRibReply);
         match tokio::time::timeout(ORF_RIB_REPLY_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(err))) => {
-                warn!(
-                    peer = %self.peer_label,
-                    ?afi, ?safi,
-                    error = %err,
-                    plain_refresh_fallback = false,
-                    "RIB rejected ORF update"
-                );
+                if warn {
+                    warn!(
+                        warning_messages,
+                        peer = %self.peer_label,
+                        ?afi, ?safi,
+                        error = %err,
+                        plain_refresh_fallback = false,
+                        "RIB rejected ORF update"
+                    );
+                }
             }
             Ok(Err(_)) => {
-                warn!(
-                    peer = %self.peer_label,
-                    ?afi, ?safi,
-                    plain_refresh_fallback = false,
-                    "RIB dropped ORF update reply"
-                );
+                if warn {
+                    warn!(
+                        warning_messages,
+                        peer = %self.peer_label,
+                        ?afi, ?safi,
+                        plain_refresh_fallback = false,
+                        "RIB dropped ORF update reply"
+                    );
+                }
             }
             Err(_) => {
-                warn!(
-                    peer = %self.peer_label,
-                    ?afi, ?safi,
-                    timeout_ms = %ORF_RIB_REPLY_TIMEOUT.as_millis(),
-                    plain_refresh_fallback = false,
-                    "RIB ORF update reply timed out"
-                );
+                if warn {
+                    warn!(
+                        warning_messages,
+                        peer = %self.peer_label,
+                        ?afi, ?safi,
+                        timeout_ms = %ORF_RIB_REPLY_TIMEOUT.as_millis(),
+                        plain_refresh_fallback = false,
+                        "RIB ORF update reply timed out"
+                    );
+                }
             }
         }
         true

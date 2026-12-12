@@ -10887,18 +10887,34 @@ impl RibManager {
                             })
                             .collect();
                         if !unmatchable.is_empty() {
-                            warn!(
-                                %peer,
-                                ?family,
-                                entries = ?unmatchable,
-                                "ORF entry installed but can never match — max length below prefix length"
-                            );
+                            let (warn, warning_messages) =
+                                filter.warning_due(crate::orf::OrfWarnKind::Unmatchable);
+                            if warn {
+                                let examples: Vec<&String> = unmatchable.iter().take(3).collect();
+                                warn!(
+                                    warning_messages,
+                                    %peer,
+                                    ?family,
+                                    examples = ?examples,
+                                    omitted = unmatchable.len().saturating_sub(examples.len()),
+                                    "ORF entries installed but can never match — max length below prefix length"
+                                );
+                            }
                         }
                     }
                     Err(crate::orf::OrfApplyError::Malformed) => {
                         applied = true;
                         reset = true;
-                        warn!(%peer, ?family, "malformed ORF entry — installed ORF list for this type reset");
+                        let (warn, warning_messages) =
+                            filter.warning_due(crate::orf::OrfWarnKind::Malformed);
+                        if warn {
+                            warn!(
+                                warning_messages,
+                                %peer,
+                                ?family,
+                                "malformed ORF entry — installed ORF list for this type reset"
+                            );
+                        }
                     }
                     Err(crate::orf::OrfApplyError::Capacity) => {
                         rejected = true;
@@ -10906,13 +10922,18 @@ impl RibManager {
                             &peer.label(),
                             rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
                         );
-                        warn!(
-                            %peer,
-                            ?family,
-                            limit = crate::orf::MAX_ORF_ENTRIES,
-                            installed = filter.len(),
-                            "ORF entry limit exceeded — update rejected, installed filter retained"
-                        );
+                        let (warn, warning_messages) =
+                            filter.warning_due(crate::orf::OrfWarnKind::Capacity);
+                        if warn {
+                            warn!(
+                                warning_messages,
+                                %peer,
+                                ?family,
+                                limit = crate::orf::MAX_ORF_ENTRIES,
+                                installed = filter.len(),
+                                "ORF entry limit exceeded — update rejected, installed filter retained"
+                            );
+                        }
                     }
                 }
             }
