@@ -7826,6 +7826,13 @@ impl PeerManager {
                      advances anyway; the next SIGHUP retargets it"
                 );
                 failures.push((peer_key, format!("hot-apply: {e}")));
+                // The failed peer's retry intent is settled; serve queued
+                // operator reads before moving to the next neighbor, and keep
+                // read servicing out of the shared RIB budget.
+                let reads_started = tokio::time::Instant::now();
+                self.drain_operator_queries(OperatorReadAdmission::Served)
+                    .await;
+                rib_budget.exclude_since(reads_started);
             } else {
                 let retention_started = tokio::time::Instant::now();
                 let retention = self.commit_standalone_import_retention().await;
@@ -7980,6 +7987,13 @@ impl PeerManager {
                      advances anyway; the next SIGHUP retargets it"
                 );
                 failures.push((peer_key, format!("hot-apply: {e}")));
+                // The failed peer's retry intent is settled; serve queued
+                // operator reads before moving to the next neighbor, and keep
+                // read servicing out of the shared RIB budget.
+                let reads_started = tokio::time::Instant::now();
+                self.drain_operator_queries(OperatorReadAdmission::Served)
+                    .await;
+                rib_budget.exclude_since(reads_started);
             } else {
                 let retention_started = tokio::time::Instant::now();
                 let retention = self.commit_standalone_import_retention().await;

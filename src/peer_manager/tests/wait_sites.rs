@@ -4393,6 +4393,8 @@ impl HonorKnobKind {
 enum HonorMiddleMode {
     /// Park every command (install + post-install state query time out).
     Silent,
+    /// Park `UpdateImportPolicy` so install times out, while still answering `QueryState`.
+    ParkImportInstall,
     /// Accept install and report Established, then park `SendRouteRefresh` (Route Refresh).
     StallRouteRefresh,
     /// Delay 400 ms on `UpdateImportPolicy`, then refuse with `RouteRefreshUnsupported`.
@@ -4420,6 +4422,10 @@ fn spawn_honor_test_session(
             let mode = *middle_mode.lock().unwrap();
             match (mode, command) {
                 (Some(HonorMiddleMode::Silent), cmd)
+                | (
+                    Some(HonorMiddleMode::ParkImportInstall),
+                    cmd @ PeerCommand::UpdateImportPolicy { .. },
+                )
                 | (
                     Some(HonorMiddleMode::StallRouteRefresh),
                     cmd @ PeerCommand::SendRouteRefresh { .. },
@@ -4834,5 +4840,368 @@ async fn honor_walk_cumulative_rib_waits_still_hit_two_minute_budget() {
         }
         drop(manager);
         rib.await.unwrap();
+    }
+}
+
+fn honor_walk_command(
+    kind: HonorKnobKind,
+    enabled: bool,
+) -> (
+    PeerManagerCommand,
+    oneshot::Receiver<Result<(), rustbgpd_api::peer_types::HonorKnobPartial>>,
+) {
+    let (reply, rx) = oneshot::channel();
+    let cmd = match kind {
+        HonorKnobKind::GracefulShutdown => {
+            PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }
+        }
+        HonorKnobKind::Blackhole => PeerManagerCommand::SetHonorBlackhole { enabled, reply },
+    };
+    (cmd, rx)
+}
+
+fn honor_manager_with_operator_lane() -> (
+    PeerManager,
+    mpsc::Sender<PeerManagerCommand>,
+    mpsc::Sender<rustbgpd_api::peer_types::EnqueuedOperatorQuery>,
+    mpsc::Receiver<RibUpdate>,
+) {
+    let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(32);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PeerManagerCommand>(8);
+    let (operator_tx, operator_rx) = mpsc::channel(16);
+    let manager = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    )
+    .with_operator_queries(operator_rx);
+    (manager, cmd_tx, operator_tx, rib_rx)
+}
+
+/// With 700 silent sessions, an operator read sent during an honor-knob walk
+/// must be answered after the current peer finishes (~600 ms, plus at most one
+/// 100 ms snapshot fan-out for `ListPeers`), while queued mutations still wait
+/// for the whole walk to finish.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_silent_sessions_serve_operator_reads_between_failed_peers() {
+    use rustbgpd_api::peer_types::{EnqueuedOperatorQuery, PeerManagerOperatorQuery};
+
+    const SILENT_COUNT: usize = 700;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let (mut manager, cmd_tx, operator_tx, _rib_rx) = honor_manager_with_operator_lane();
+        for index in 0..SILENT_COUNT {
+            let addr = honor_walk_peer_ip(index);
+            let mode = Arc::new(std::sync::Mutex::new(Some(HonorMiddleMode::Silent)));
+            insert_test_managed_peer(
+                &mut manager,
+                addr,
+                spawn_honor_test_session(addr, mode),
+                false,
+            );
+        }
+        let target_peer = honor_walk_peer_ip(0);
+        let manager_task = tokio::spawn(manager.run());
+
+        let (walk_cmd, mut walk_rx) = honor_walk_command(kind, true);
+        cmd_tx.send(walk_cmd).await.unwrap();
+        let (mut_tx, mut mut_rx) = oneshot::channel();
+        cmd_tx
+            .send(PeerManagerCommand::DisablePeer {
+                peer: key(target_peer),
+                reason: None,
+                reply: mut_tx,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let read_1s_started = tokio::time::Instant::now();
+        let (list_tx, list_rx) = oneshot::channel();
+        operator_tx
+            .send(EnqueuedOperatorQuery::from(
+                PeerManagerOperatorQuery::ListPeers { reply: list_tx },
+            ))
+            .await
+            .unwrap();
+        let peers = list_rx.await.unwrap();
+        let wait_1s = read_1s_started.elapsed();
+        assert_eq!(peers.len(), SILENT_COUNT);
+        assert!(
+            wait_1s <= Duration::from_millis(750),
+            "1 s operator read waited too long during 700 silent sessions: wait_1s={wait_1s:?}"
+        );
+        assert!(
+            mut_rx.try_recv().is_err(),
+            "queued mutation must not run ahead of the active honor walk"
+        );
+        assert!(
+            walk_rx.try_recv().is_err(),
+            "honor walk must still be in progress when the 1 s read answers"
+        );
+
+        let boundary_started = tokio::time::Instant::now();
+        let (has_tx, has_rx) = oneshot::channel();
+        operator_tx
+            .send(EnqueuedOperatorQuery::from(
+                PeerManagerOperatorQuery::HasPeerAddress {
+                    address: target_peer,
+                    reply: has_tx,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(has_rx.await.unwrap());
+        let wait_boundary = boundary_started.elapsed();
+        let longest_wait = wait_1s.max(wait_boundary);
+        assert!(
+            longest_wait <= Duration::from_millis(750),
+            "operator read waited too long during 700 silent sessions: wait_1s={wait_1s:?}, \
+             wait_boundary={wait_boundary:?}, longest={longest_wait:?}"
+        );
+        assert!(
+            mut_rx.try_recv().is_err(),
+            "queued mutation must remain behind the walk after the second read"
+        );
+
+        let partial = walk_rx
+            .await
+            .unwrap()
+            .expect_err("all 700 silent peers must report failure");
+        assert_eq!(partial.failed.len(), SILENT_COUNT);
+        let _ = mut_rx.await.unwrap();
+
+        drop(cmd_tx);
+        drop(operator_tx);
+        manager_task.await.unwrap();
+    }
+}
+
+async fn query_operator_peer_state(
+    operator_tx: &mpsc::Sender<rustbgpd_api::peer_types::EnqueuedOperatorQuery>,
+    peer: &PeerKey,
+) -> rustbgpd_api::peer_types::PeerInfo {
+    use rustbgpd_api::peer_types::{EnqueuedOperatorQuery, PeerManagerOperatorQuery};
+
+    let (reply, rx) = oneshot::channel();
+    operator_tx
+        .send(EnqueuedOperatorQuery::from(
+            PeerManagerOperatorQuery::GetPeerState {
+                peer: peer.clone(),
+                reply,
+            },
+        ))
+        .await
+        .unwrap();
+    rx.await.unwrap().expect("peer exists")
+}
+
+/// An operator read answered right after a peer fails its import-policy install
+/// must observe that peer's old policy (not a half-applied state) while the
+/// rest of the walk is still running.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_operator_read_after_failed_peer_shows_old_policy() {
+    use rustbgpd_api::peer_types::Rfc8212PolicyStatus;
+
+    const SILENT_TAIL: usize = 10;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let (mut manager, cmd_tx, operator_tx, _rib_rx) = honor_manager_with_operator_lane();
+        manager.current_config.global.ebgp_requires_policy = Some(true);
+
+        let mut modes = HashMap::new();
+        for index in 0..=SILENT_TAIL {
+            let addr = honor_walk_peer_ip(index);
+            let mode = Arc::new(std::sync::Mutex::new(Some(HonorMiddleMode::Silent)));
+            insert_test_managed_peer(
+                &mut manager,
+                addr,
+                spawn_honor_test_session(addr, Arc::clone(&mode)),
+                false,
+            );
+            modes.insert(addr, mode);
+        }
+
+        let order: Vec<PeerKey> = manager.peers.iter().map(|(k, _)| k.clone()).collect();
+        let failed_key = order[0].clone();
+        *modes[&failed_key.address].lock().unwrap() = Some(HonorMiddleMode::ParkImportInstall);
+        manager.peers.get_mut(&failed_key).unwrap().import_policy =
+            Some(crate::config::reserved_rfc8212_deny_chain(
+                crate::config::RFC8212_MISSING_IMPORT_POLICY,
+            ));
+        for peer_key in &order {
+            let addr = peer_key.address;
+            let cfg_neighbor: crate::config::Neighbor = toml::from_str(&format!(
+                "address = \"{addr}\"\nremote_asn = 65002\n\
+                 [[import_policy]]\naction = \"permit\"\nprefix = \"0.0.0.0/0\"\n"
+            ))
+            .unwrap();
+            manager.current_config.neighbors.push(cfg_neighbor);
+            let state = manager.peers.get_mut(peer_key).unwrap();
+            state.export_policy = Some(crate::config::reserved_rfc8212_deny_chain(
+                crate::config::RFC8212_MISSING_EXPORT_POLICY,
+            ));
+            if *peer_key != failed_key {
+                state.import_policy = Some(PolicyChain::new(vec![]));
+            }
+        }
+        let manager_task = tokio::spawn(manager.run());
+
+        let before_info = query_operator_peer_state(&operator_tx, &failed_key).await;
+        assert_eq!(
+            before_info.rfc8212_import_policy,
+            Rfc8212PolicyStatus::Missing
+        );
+        assert!(!before_info.stale);
+
+        let (walk_cmd, mut walk_rx) = honor_walk_command(kind, true);
+        cmd_tx.send(walk_cmd).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let read_started = tokio::time::Instant::now();
+        let mid_info = query_operator_peer_state(&operator_tx, &failed_key).await;
+        let read_wait = read_started.elapsed();
+
+        assert!(
+            read_wait <= Duration::from_millis(350),
+            "read must be answered right after the first peer fails (wait={read_wait:?})"
+        );
+        assert!(
+            walk_rx.try_recv().is_err(),
+            "walk must still be visiting the remaining {SILENT_TAIL} silent peers"
+        );
+        assert_eq!(mid_info.rfc8212_import_policy, Rfc8212PolicyStatus::Missing);
+        assert_eq!(mid_info.address, before_info.address);
+        assert_eq!(mid_info.state, before_info.state);
+        assert_eq!(mid_info.stale, before_info.stale);
+        assert_eq!(mid_info.enabled, before_info.enabled);
+        assert_eq!(
+            mid_info.rfc8212_export_policy,
+            before_info.rfc8212_export_policy
+        );
+        assert_eq!(
+            mid_info.import_policy_routes_permitted,
+            before_info.import_policy_routes_permitted
+        );
+        assert_eq!(
+            mid_info.import_policy_routes_denied,
+            before_info.import_policy_routes_denied
+        );
+
+        let partial = walk_rx
+            .await
+            .unwrap()
+            .expect_err("failed peer and silent tail must report failure");
+        assert_eq!(partial.failed.len(), SILENT_TAIL + 1);
+        assert!(
+            partial
+                .failed
+                .iter()
+                .all(|(_, msg)| msg.starts_with("hot-apply:"))
+        );
+        assert!(partial.failed.iter().any(|(peer, _)| *peer == failed_key));
+
+        drop(cmd_tx);
+        drop(operator_tx);
+        manager_task.await.unwrap();
+    }
+}
+
+/// Read servicing after a failed peer is not RIB time: 1,230 silent sessions
+/// with one 100 ms read each spend 123 s on reads alone, and the last healthy
+/// peer must still get its RIB step.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_reads_after_failed_peers_do_not_exhaust_rib_budget() {
+    const SILENT_COUNT: usize = 1_230;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let (mut manager, _cmd_tx, operator_tx, mut rib_rx) = honor_manager_with_operator_lane();
+        let rib = tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        });
+        let (_first, last) = populate_honor_walk_peers(&mut manager, SILENT_COUNT);
+        let silent = manager.peers.iter().nth(1).unwrap().0.clone();
+        // One read is always waiting, and a silent session costs it 100 ms.
+        let reader = tokio::spawn(async move {
+            let mut served = 0_usize;
+            loop {
+                let info = query_operator_peer_state(&operator_tx, &silent).await;
+                assert!(info.stale);
+                served += 1;
+                if served == SILENT_COUNT {
+                    return;
+                }
+            }
+        });
+
+        let partial = kind.apply(&mut manager, true).await.unwrap_err();
+        assert_eq!(partial.failed.len(), SILENT_COUNT);
+        assert!(
+            !partial.failed.iter().any(|(peer, _)| peer.address == last),
+            "healthy peer {last} must not lose its RIB step to served reads"
+        );
+        tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("one read is served after every failed peer")
+            .unwrap();
+
+        for (_, managed) in manager.peers.drain() {
+            managed.into_parts().0.shutdown().await.unwrap().unwrap();
+        }
+        drop(manager);
+        rib.await.unwrap();
+    }
+}
+
+/// Reads whose callers gave up are discarded without spending the one answer
+/// a seam allows, so a live read in the last slot of a full lane is still
+/// served at the next one. Each discarded read still reports its queue wait.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_abandoned_reads_do_not_delay_a_live_one() {
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let (mut manager, cmd_tx, operator_tx, _rib_rx) = honor_manager_with_operator_lane();
+        for index in 0..20 {
+            let addr = honor_walk_peer_ip(index);
+            let mode = Arc::new(std::sync::Mutex::new(Some(HonorMiddleMode::Silent)));
+            let session = spawn_honor_test_session(addr, mode);
+            insert_test_managed_peer(&mut manager, addr, session, false);
+        }
+        let metrics = manager.metrics.clone();
+        let manager_task = tokio::spawn(manager.run());
+        let (walk_cmd, walk_rx) = honor_walk_command(kind, true);
+        cmd_tx.send(walk_cmd).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let started = tokio::time::Instant::now();
+        let abandoned = operator_tx.max_capacity() - 1;
+        for index in 0..abandoned {
+            if index % 2 == 0 {
+                drop(list_peers(&operator_tx).await);
+            } else {
+                drop(has_peer_address(&operator_tx, honor_walk_peer_ip(0)).await);
+            }
+        }
+        let live = has_peer_address(&operator_tx, honor_walk_peer_ip(0)).await;
+        assert!(live.await.unwrap());
+        let waited = started.elapsed();
+        assert!(
+            waited <= Duration::from_millis(750),
+            "abandoned reads delayed a live one: {waited:?}"
+        );
+        let (observed, _, _) = super::operator_read_wait::wait_series(&metrics, "unfenced");
+        assert_eq!(observed, u64::try_from(abandoned + 1).unwrap());
+
+        walk_rx.await.unwrap().unwrap_err();
+        drop((cmd_tx, operator_tx));
+        manager_task.await.unwrap();
     }
 }

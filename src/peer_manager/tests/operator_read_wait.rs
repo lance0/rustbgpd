@@ -8,7 +8,7 @@ use rustbgpd_api::peer_types::{PeerManagerOperatorQuery, ResolvedPeerPolicy};
 
 /// Sample count, sample sum, and `(upper_bound, cumulative_count)` buckets of
 /// one seam series.
-fn wait_series(metrics: &BgpMetrics, seam: &str) -> (u64, f64, Vec<(f64, u64)>) {
+pub(super) fn wait_series(metrics: &BgpMetrics, seam: &str) -> (u64, f64, Vec<(f64, u64)>) {
     metrics
         .registry()
         .gather()
