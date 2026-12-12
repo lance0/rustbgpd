@@ -663,7 +663,11 @@ impl Controller {
             return;
         };
         if !self.reconciled {
-            self.reconcile_at_start(&links);
+            if let Err(error) = self.reconcile_at_start(&links).await {
+                warn!(%error, "core-isolation receipt check failed; retrying on the next poll");
+                self.publish_states();
+                return;
+            }
             self.reconciled = true;
         }
         self.plan(&links, peers);
@@ -821,31 +825,41 @@ impl Controller {
     /// publication and the write); raise entries whose binding is gone or
     /// whose feature is off. Matching admin-down entries are adopted into
     /// the startup hold by the first hold pass.
-    fn reconcile_at_start(&mut self, links: &[AdminLinkState]) {
+    ///
+    /// # Errors
+    /// The kernel did not answer for one link; the receipt is unchanged.
+    async fn reconcile_at_start(&mut self, links: &[AdminLinkState]) -> Result<(), String> {
         let Some(host) = self.host.clone() else {
-            return;
+            return Ok(());
         };
-        let before = self.receipt.len();
-        self.receipt
-            .retain(|entry| match classify_entry(entry, &host, links) {
+        let mut kept = Vec::new();
+        for entry in &self.receipt {
+            match classify_entry(entry, &host, links) {
                 Guard::ForeignBoot => {
                     info!(
                         interface = %entry.link.name,
                         "core-isolation receipt entry from an earlier boot discarded"
                     );
-                    false
                 }
-                Guard::Matched { admin_up: true, .. } => false,
-                Guard::Ambiguous(_) if receipt::ambiguous_entry_is_stale(entry, links) => {
+                Guard::Matched { admin_up: true, .. } => {}
+                Guard::Ambiguous(_)
+                    if receipt::ambiguous_entry_is_stale(entry, links)
+                        && receipt::link_is_gone_or_up(
+                            entry,
+                            self.links.as_ref().ok_or("netlink unavailable")?,
+                        )
+                        .await? =>
+                {
                     info!(
                         interface = %entry.link.name,
                         "core-isolation ambiguous entry dropped: its link is gone or was raised"
                     );
-                    false
                 }
-                _ => true,
-            });
-        if self.receipt.len() != before {
+                _ => kept.push(entry.clone()),
+            }
+        }
+        if self.receipt.len() != kept.len() {
+            self.receipt = kept;
             self.persist();
         }
         if !self.receipt.is_empty() {
@@ -854,6 +868,7 @@ impl Controller {
                 "core-isolation receipt found at startup; reconciling owned links"
             );
         }
+        Ok(())
     }
 
     async fn act(&mut self, links: &[AdminLinkState]) {
@@ -1557,11 +1572,26 @@ async fn release_entries(
                 println!("raised {} (binding {})", entry.link.name, entry.binding);
             }
             Guard::Ambiguous(_) if receipt::ambiguous_entry_is_stale(&entry, dump) => {
-                println!(
-                    "dropped the entry for {} (ifindex {}, binding {}): its link is gone or \
-                     already up",
-                    entry.link.name, entry.link.ifindex, entry.binding
-                );
+                let (name, ifindex) = (&entry.link.name, entry.link.ifindex);
+                match receipt::link_is_gone_or_up(&entry, links).await {
+                    Ok(true) => println!(
+                        "dropped the entry for {name} (ifindex {ifindex}, binding {}): its link \
+                         is gone or already up",
+                        entry.binding
+                    ),
+                    Ok(false) => {
+                        eprintln!(
+                            "{name} (ifindex {ifindex}, binding {}) was missing from the \
+                             interface list but is still down; run this again to raise it",
+                            entry.binding
+                        );
+                        kept.push(entry);
+                    }
+                    Err(error) => {
+                        eprintln!("error: cannot check {name}: {error}; its entry is kept");
+                        kept.push(entry);
+                    }
+                }
             }
             Guard::Ambiguous(reason) => {
                 eprintln!(

@@ -1692,16 +1692,12 @@ pub(super) fn classify_apply_error(err: &rtnetlink::Error) -> DataplaneError {
     DataplaneError::Other(format!("rtnetlink: {err:?}"))
 }
 
-/// `true` when the netlink error is the kernel's `EINVAL` reply.
+/// `true` when the netlink error is the kernel's reply `errno`.
 /// Used by the L3 neighbor install path's ADR-0082 retry-once shape
 /// (a strict-validation kernel without the `NDA_PROTOCOL` neighbor
 /// attribute rejects the stamped message with `EINVAL`).
-pub(super) fn is_einval(err: &rtnetlink::Error) -> bool {
-    if let rtnetlink::Error::NetlinkError(msg) = err {
-        i32::try_from(msg.raw_code().unsigned_abs()).unwrap_or(0) == libc::EINVAL
-    } else {
-        false
-    }
+pub(super) fn is_errno(err: &rtnetlink::Error, errno: i32) -> bool {
+    matches!(err, rtnetlink::Error::NetlinkError(msg) if msg.raw_code() == -errno)
 }
 
 /// Variant of [`classify_apply_error`] for **remove** ops:

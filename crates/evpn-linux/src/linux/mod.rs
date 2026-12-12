@@ -83,6 +83,7 @@ mod routes;
 mod scripted_socket;
 mod vlan_tunnel;
 
+pub use links::{read_addresses, read_links};
 #[cfg(debug_assertions)]
 pub use request::FdbRequestCounts;
 
@@ -260,6 +261,8 @@ impl LinuxDataplane {
         // the connection task read/write the netlink socket while the
         // Handle issues commands; both must run for any request to
         // make progress.
+        // `read_links` waits for the end of a dump.
+        connection.set_forward_done(true);
         tokio::spawn(connection);
 
         let link_cache: SharedLinkCache =
@@ -555,6 +558,12 @@ impl Dataplane for LinuxDataplane {
         let cache = {
             let mut guard = self.link_cache.lock().await;
             cache.inherit_local_mac_vlan_attribution_from(&guard);
+            // The same rule as in the probe, whose inventory was another read.
+            if let Some(reason) = cache.older_row_hiding_a_binding() {
+                return Err(DataplaneError::Other(format!(
+                    "bridge VLAN inventory is incomplete: {reason}"
+                )));
+            }
             let cache = Arc::new(cache);
             publish_link_cache(&mut guard, Arc::clone(&cache), &self.resync_needed);
             cache
@@ -678,6 +687,10 @@ impl Dataplane for LinuxDataplane {
     ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
         let cache = self.link_cache.lock().await.clone();
         fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan).await
+    }
+
+    async fn add_missing_ip_route(&mut self, op: &DataplaneOp) -> Result<bool, DataplaneError> {
+        l3::add_missing_ip_route(&self.handle, op).await
     }
 
     async fn lookup_l3_row(

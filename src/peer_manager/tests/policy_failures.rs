@@ -2298,7 +2298,17 @@ async fn replay_outbound_scheduling_reply_is_bounded() {
     let error = replay_outbound_result(&mut mgr, key(address))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("timed out"), "{error}");
+    let rustbgpd_api::peer_types::OutboundRefreshError::Internal(message) = error else {
+        panic!("a timeout is not a refusal: {error:?}");
+    };
+    assert!(message.contains("timed out after 5s"), "{message}");
+    assert!(
+        message.ends_with(
+            "; the collector's view of this neighbor may be empty until a replay succeeds \
+             or a new session starts; repeat the replay"
+        ),
+        "{message}"
+    );
 }
 
 /// Dropping the API acknowledgement before scheduling must reach the exact
