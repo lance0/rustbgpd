@@ -2414,11 +2414,23 @@ jobs:
         uses: ./.github/actions/stage-gobgp-source-artifact
         id: gobgp_source_archive
       - name: Build pinned instrumented peer and capture tools
+        shell: bash
         run: |
-          docker build --build-arg TARGETARCH=amd64 \
-            --build-arg GOBGP_SOURCE_SHA256="${{ steps.gobgp_source_archive.outputs.sha256 }}" \
-            -t gobgp:m122-fsm-trace -f tests/interop/Dockerfile.gobgp-m122-trace tests/interop
-          docker build -t rustbgpd:m122-tools -f tests/interop/Dockerfile.m122-tools tests/interop
+          set -euo pipefail
+          attempts=2
+          for attempt in $(seq 1 "$attempts"); do
+            if timeout -k 10 240 docker build --build-arg TARGETARCH=amd64 \
+              --build-arg GOBGP_SOURCE_SHA256="${{ steps.gobgp_source_archive.outputs.sha256 }}" \
+              -t gobgp:m122-fsm-trace -f tests/interop/Dockerfile.gobgp-m122-trace tests/interop &&
+               timeout -k 10 240 docker build -t rustbgpd:m122-tools \
+                 -f tests/interop/Dockerfile.m122-tools tests/interop; then
+              exit 0
+            fi
+            echo "::warning::M122 image build attempt ${attempt}/${attempts} failed"
+            sleep $((attempt * 5))
+          done
+          echo "::error::M122 image build failed in bounded time; the package archive is unreachable"
+          exit 1
       - name: Check M122 oracle and driver with capture tools
         run: |
           docker run --rm --network none -v "$PWD:/work:ro" -w /work rustbgpd:m122-tools \

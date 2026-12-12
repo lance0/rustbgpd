@@ -32,7 +32,7 @@ RUN set -eux; \
     sha256sum /usr/local/bin/gobgp /usr/local/bin/gobgpd > /usr/local/share/gobgp-m122/binaries.sha256
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iproute2 \
+RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ca-certificates curl iproute2 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /usr/local/bin/gobgp /usr/local/bin/gobgp
 COPY --from=builder /usr/local/bin/gobgpd /usr/local/bin/gobgpd

@@ -53,7 +53,7 @@ def main():
         (out/'metadata.json').write_text(json.dumps(metadata,indent=2)+'\n')
         with (out/'setup.log').open('w') as log:
             subprocess.run(['docker','exec',ctl,'sh','-ec',
-                            'apt-get update && apt-get install -y python3 iproute2 tcpdump procps util-linux'],
+                            'timeout 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y python3 iproute2 tcpdump procps util-linux'],
                            stdout=log,stderr=log,check=True)
         run('docker','network','disconnect','bridge',ctl)
         with (out/'run.log').open('w') as log:

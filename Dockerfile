@@ -41,7 +41,7 @@
 # either upgrade Docker or set `DOCKER_BUILDKIT=1` explicitly.
 
 FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS chef
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
     protobuf-compiler \
     mold \
     && rm -rf /var/lib/apt/lists/* \
@@ -123,7 +123,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # labs can program links/netns freely.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dev
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
     iproute2 \
     iputils-ping \
     && rm -rf /var/lib/apt/lists/*
@@ -155,7 +155,7 @@ CMD ["rustbgpd", "/etc/rustbgpd/config.toml"]
 # docs/how-to/deployment.md.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && timeout -k 10 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     # uid/gid pinned, not allocated. docs/how-to/deployment.md tells
