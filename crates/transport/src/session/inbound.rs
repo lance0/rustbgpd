@@ -1770,7 +1770,8 @@ impl PeerSession {
                 let Some(id) = session_end_id(&update) else {
                     continue;
                 };
-                self.queue_session_end(peer, update, id, own_id, &mut kept_own_end);
+                kept_own_end |= id == own_id;
+                self.queue_session_end(peer, update, id, own_id);
             }
             if !kept_own_end {
                 self.rib_backlog.push_back((
@@ -1849,21 +1850,21 @@ impl PeerSession {
         });
     }
 
-    /// Queue one end still behind the held `PeerUp`. An own end behind the
-    /// own restart end is a purge of the retained routes; the RIB never saw
-    /// this session's `PeerUp`, so also name the predecessor that may own them.
+    /// Queue one end still behind the held `PeerUp`. An own `PeerDown` is a
+    /// purge of the retained routes; the RIB never saw this session's `PeerUp`,
+    /// so also name the predecessor that may own them. A graceful-restart end
+    /// keeps those routes and names nobody.
     fn queue_session_end(
         &mut self,
         peer: rustbgpd_rib::PeerId,
         update: RibUpdate,
         id: u64,
         own_id: u64,
-        kept_own_end: &mut bool,
     ) {
-        let predecessor = (*kept_own_end && id == own_id)
+        let purge = is_peer_down_end(&update);
+        let predecessor = (purge && id == own_id)
             .then(|| self.established.supersedes())
             .flatten();
-        *kept_own_end |= id == own_id;
         self.rib_backlog
             .push_back((late_session_end(update), OnRibAdmission::Nothing));
         if let Some(session_id) = predecessor {
@@ -4943,6 +4944,14 @@ pub(super) enum OnRibAdmission {
 }
 
 /// The session id an end update names, looking through the late wrapper.
+fn is_peer_down_end(update: &RibUpdate) -> bool {
+    match update {
+        RibUpdate::PeerDown { .. } => true,
+        RibUpdate::LateSessionEnd(end) => matches!(end.as_ref(), RibUpdate::PeerDown { .. }),
+        _ => false,
+    }
+}
+
 pub(crate) fn session_end_id(update: &RibUpdate) -> Option<u64> {
     match update {
         RibUpdate::PeerDown { session_id, .. }

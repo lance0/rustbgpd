@@ -844,10 +844,10 @@ async fn replacement_waits_for_the_fleet_parked_peer_down() {
 /// The replacement is aborted, as by its own replacement's bounded
 /// shutdown, while its registration still waits for the aborted session's
 /// late end. Its staged registration context waited with its `PeerUp`, so
-/// the hand-off discards the whole registration: the RIB is left with the
-/// first session's retained routes and nothing staged, which an import
-/// rollback's teardown check reads as rows remaining, not a session
-/// staging.
+/// the hand-off discards the whole registration. The replacement's purge
+/// also ends the first session, so no rows remain and its teardown check
+/// reads `Confirmed`, not a session staging. With room in the queue the
+/// same shutdown already removes those routes.
 /// Mutation-red: context sent ahead of the waiting `PeerUp` stays staged
 /// under the replacement's id, and the check reads `StagingPresent`.
 #[tokio::test(start_paused = true)]
@@ -873,9 +873,6 @@ async fn replacement_aborted_while_it_waits_leaves_nothing_staged() {
         })
         .await
         .unwrap();
-    let all = 1 + usize::from(BURST);
-    let mut families = [0; 7];
-    families[0] = all;
     assert_eq!(
         (
             rib.forwarded_since(mark).to_vec(),
@@ -886,16 +883,16 @@ async fn replacement_aborted_while_it_waits_leaves_nothing_staged() {
             {
                 let mut tail = s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec();
                 tail.push(("PeerDown", 2));
+                tail.push(("PeerDown", 1));
                 tail
             },
-            rustbgpd_rib::update::ImportRollbackTeardown::RowsRemain {
+            rustbgpd_rib::update::ImportRollbackTeardown::Confirmed {
                 peer,
-                requested_session_id: 1,
-                families,
+                session_id: 1,
             },
-            all,
+            0,
         ),
-        "(session messages forwarded, teardown check, retained as stale)"
+        "(session messages forwarded, teardown check, no rows retained)"
     );
 }
 
@@ -1697,12 +1694,21 @@ async fn a_held_peer_up_keeps_another_sessions_end_and_still_ends_itself() {
     );
 }
 
-/// Session 1's routes are retained; session 2 replaces it but its `PeerUp` is
-/// held. After a TCP loss, `command` asks to purge them.
+/// Session 1's routes are retained; session 2 replaces it while its `PeerUp` is
+/// held by a full RIB queue. `command` runs after an optional TCP loss.
+#[expect(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "one fixture covers the command and queue-shape matrix"
+)]
 async fn predecessor_routes_after(
     command: Option<&str>,
     foreign_end: bool,
     superseded: u64,
+    retain: bool,
+    established_held: bool,
+    room: bool,
+    second_restart: bool,
 ) -> usize {
     let restart = || {
         vec![Capability::GracefulRestart {
@@ -1727,9 +1733,11 @@ async fn predecessor_routes_after(
     rib.release().await;
     assert_eq!(rib.retained_stale(peer).await, 1);
 
-    rib.hold_full();
-    for _ in 0..3 {
-        rib.forward_one().await;
+    if !room {
+        rib.hold_full();
+        for _ in 0..3 {
+            rib.forward_one().await;
+        }
     }
     let registration = s1.established.registration().clone();
     let cell = s1.gr_retained_connection.clone();
@@ -1752,8 +1760,17 @@ async fn predecessor_routes_after(
     )
     .await;
     assert_eq!(s2.fsm.state(), SessionState::Established);
-    negotiate_graceful_restart(&mut s2, true);
-    tcp_fails(&mut s2).await;
+    let held = s2
+        .rib_backlog
+        .iter()
+        .any(|(update, _)| matches!(update, RibUpdate::PeerUp { .. }));
+    assert_eq!(held, !room, "the PeerUp hold must match the fixture");
+    if retain {
+        negotiate_graceful_restart(&mut s2, true);
+    }
+    if !established_held {
+        tcp_fails(&mut s2).await;
+    }
     if let Some(command) = command {
         let (purged, _ack) = oneshot::channel();
         let command = match command {
@@ -1769,6 +1786,21 @@ async fn predecessor_routes_after(
             _ => unreachable!(),
         };
         let _ = s2.handle_command(command).await;
+    }
+    if second_restart {
+        let _ = s2.send_to_rib(crate::session::inbound::late_session_end(
+            RibUpdate::PeerGracefulRestart {
+                peer,
+                session_id: 2,
+                restart_time: 120,
+                stale_routes_time: 0,
+                gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                peer_notification_gr: false,
+                peer_llgr_capable: false,
+                peer_llgr_families: vec![],
+                llgr_stale_time: 0,
+            },
+        ));
     }
     if foreign_end {
         let _ = s2.send_to_rib(crate::session::inbound::late_session_end(
@@ -1789,27 +1821,153 @@ async fn predecessor_routes_after(
 async fn a_held_peer_up_purges_its_predecessors_routes_for_every_command() {
     for command in ["reset", "bfd", "stop", "purgereset", "replace"] {
         assert_eq!(
-            Box::pin(predecessor_routes_after(Some(command), false, 1)).await,
+            Box::pin(predecessor_routes_after(
+                Some(command),
+                false,
+                1,
+                true,
+                false,
+                false,
+                false
+            ))
+            .await,
             0,
-            "{command}"
+            "held {command}"
+        );
+        assert_eq!(
+            Box::pin(predecessor_routes_after(
+                Some(command),
+                false,
+                1,
+                true,
+                false,
+                true,
+                false
+            ))
+            .await,
+            0,
+            "room {command}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_session_without_retention_purges_its_predecessors_routes() {
+    for command in ["reset", "bfd", "stop", "purgereset", "replace"] {
+        assert_eq!(
+            Box::pin(predecessor_routes_after(
+                Some(command),
+                false,
+                1,
+                false,
+                false,
+                false,
+                false
+            ))
+            .await,
+            0,
+            "held {command}"
+        );
+        assert_eq!(
+            Box::pin(predecessor_routes_after(
+                Some(command),
+                false,
+                1,
+                false,
+                false,
+                true,
+                false
+            ))
+            .await,
+            0,
+            "room {command}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_established_held_peer_up_purges_its_predecessors_routes() {
+    for command in ["reset", "bfd", "stop", "purgereset", "replace"] {
+        // Replacement is exercised without the GR capability so its own end
+        // is a purge; with GR it deliberately retains for the re-added peer.
+        let retain = command != "replace";
+        assert_eq!(
+            Box::pin(predecessor_routes_after(
+                Some(command),
+                false,
+                1,
+                retain,
+                true,
+                false,
+                false
+            ))
+            .await,
+            0,
+            "held {command}"
+        );
+        assert_eq!(
+            Box::pin(predecessor_routes_after(
+                Some(command),
+                false,
+                1,
+                retain,
+                true,
+                true,
+                false
+            ))
+            .await,
+            0,
+            "room {command}"
         );
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_held_peer_up_tcp_loss_alone_keeps_its_predecessors_routes() {
-    assert_eq!(Box::pin(predecessor_routes_after(None, false, 1)).await, 1);
+    assert_eq!(
+        Box::pin(predecessor_routes_after(
+            None, false, 1, true, false, false, false
+        ))
+        .await,
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_graceful_restart_end_does_not_purge_the_predecessor() {
+    assert_eq!(
+        Box::pin(predecessor_routes_after(
+            None, false, 1, true, false, false, true
+        ))
+        .await,
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_end_for_another_session_does_not_purge_the_predecessor() {
-    assert_eq!(Box::pin(predecessor_routes_after(None, true, 1)).await, 1);
+    assert_eq!(
+        Box::pin(predecessor_routes_after(
+            None, true, 1, true, false, false, false
+        ))
+        .await,
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_predecessor_that_no_longer_owns_the_routes_changes_nothing() {
     assert_eq!(
-        Box::pin(predecessor_routes_after(Some("reset"), false, 9)).await,
+        Box::pin(predecessor_routes_after(
+            Some("reset"),
+            false,
+            9,
+            true,
+            false,
+            false,
+            false
+        ))
+        .await,
         1
     );
 }

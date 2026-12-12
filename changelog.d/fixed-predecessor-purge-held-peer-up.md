@@ -1,8 +1,5 @@
 ### Fixed
 
-- An operator reset, BFD down, stop, purge reset, or replacement purge of a
-  peer whose new session is still registering now removes the previous
-  session's graceful-restart-retained routes. The RIB had not seen the new
-  session's `PeerUp`, so the purge was discarded and the routes stayed until
-  the restart timer ended. The hand-off now also names the predecessor
-  session.
+- A reset, stop, or BFD failure now also removes the routes kept from a
+  peer's previous session if its new session is still registering. Before,
+  they could stay until the graceful restart timer ended.
