@@ -566,12 +566,14 @@ impl LinkCache {
     /// a VXLAN port for `vni`. The VLAN can be back since that row was read.
     ///
     /// `None` if the VLAN does reach one, or if the last list or the links
-    /// themselves already show that it doesn't.
+    /// themselves already show that it doesn't. A port that isn't `usable`
+    /// doesn't count.
     pub(super) fn older_row_hiding(
         &self,
         bridge: &BridgeLink,
         vlan: u16,
         vni: u32,
+        usable: impl Fn(u32) -> bool,
     ) -> Option<String> {
         let older = |ifindex: &u32| self.older_vlan_rows.contains(ifindex);
         let on_bridge = vlan_rows_contain(&bridge.vlans, vlan);
@@ -580,14 +582,14 @@ impl LinkCache {
         }
         let fixed = bridge.vxlan_ports.iter().filter(|port| port.vni == vni);
         let fixed: Vec<u32> = fixed.map(|port| port.ifindex).collect();
-        let mapped = matching_svd_vxlan_ports(bridge, vlan, vni).len();
-        let port = match (fixed.as_slice(), mapped) {
-            ([], 0) => {
+        let mapped = matching_svd_vxlan_ports(bridge, vlan, vni);
+        let port = match (fixed.as_slice(), mapped.as_slice()) {
+            ([], []) => {
                 let mut svd = bridge.svd_vxlan_ports.iter().map(|port| port.ifindex);
-                Some(svd.find(older)?)
+                Some(svd.find(|port| older(port) && usable(*port))?)
             }
-            ([], 1) => None,
-            ([port], 0) => {
+            ([], [svd]) if usable(svd.ifindex) => None,
+            ([port], []) if usable(*port) => {
                 let mut rows = bridge.port_vlan_inventory.iter();
                 let carries =
                     rows.any(|row| row.ifindex == *port && vlan_rows_contain(&row.vlans, vlan));
@@ -596,7 +598,7 @@ impl LinkCache {
                 }
                 (!carries).then_some(*port)
             }
-            // Several ports for one VNI: no row can settle that.
+            // Not usable, or several ports for one VNI: no row can settle that.
             _ => return None,
         };
         let ifindex = if on_bridge { port? } else { bridge.ifindex };
@@ -610,7 +612,7 @@ impl LinkCache {
         self.local_mac_vlan_bindings
             .iter()
             .find_map(|((bridge, vlan), vni)| {
-                self.older_row_hiding(self.bridges.get(bridge)?, *vlan, (*vni)?)
+                self.older_row_hiding(self.bridges.get(bridge)?, *vlan, (*vni)?, |_| true)
             })
     }
 
@@ -3252,6 +3254,80 @@ mod pass_inventory_tests {
         assert_not_ready(&cache, "br0 does not carry VLAN");
     }
 
+    fn svd(ifindex: u32, up: bool) -> KernelSvdVxlanInfo {
+        KernelSvdVxlanInfo {
+            ifindex,
+            up,
+            vnifilter: true,
+            local_ip: None,
+            learning_disabled: Some(true),
+        }
+    }
+
+    /// A port that is down can't make the instance ready, whatever its VLAN
+    /// row says. Another port that is up doesn't change that. Neither port
+    /// has a mapping for the VNI.
+    #[tokio::test]
+    async fn older_row_of_a_port_that_is_down_does_not_hold_the_pass() {
+        let mut cache = pass_ok(older_vxlan_row(VLAN + 1)).await;
+        cache.older_vlan_rows = HashSet::from([13]);
+        let bridge = cache.bridges.get_mut("br0").unwrap();
+        bridge.vxlan_ports.clear();
+        bridge.svd_vxlan_ports = vec![svd(12, true), svd(13, false)];
+        assert_not_ready(&cache, "has 0 VXLAN ports");
+        // The older row of the port that is up still holds the pass, also
+        // behind one that is down.
+        cache.older_vlan_rows = HashSet::from([12]);
+        assert_out_of_date(&cache, 12);
+        cache.older_vlan_rows = HashSet::from([12, 13]);
+        let bridge = cache.bridges.get_mut("br0").unwrap();
+        bridge.svd_vxlan_ports.reverse();
+        assert_out_of_date(&cache, 12);
+    }
+
+    /// The instance's fixed-VNI port is down. A collect-metadata port without
+    /// a mapping is up.
+    #[tokio::test]
+    async fn collect_metadata_port_does_not_stand_in_for_the_fixed_one() {
+        let mut cache = pass_ok(older_vxlan_row(VLAN + 1)).await;
+        let bridge = cache.bridges.get_mut("br0").unwrap();
+        bridge.vxlan_ports[0].up = false;
+        bridge.svd_vxlan_ports = vec![svd(12, true)];
+        assert_not_ready(&cache, "does not carry VLAN");
+        cache.bridges.get_mut("br0").unwrap().vxlan_ports[0].up = true;
+        assert_out_of_date(&cache, VXLAN);
+    }
+
+    /// An older row of the bridge holds the pass if the port that has the
+    /// mapping is up.
+    #[tokio::test]
+    async fn older_bridge_row_needs_the_mapped_port() {
+        for up in [true, false] {
+            let mut cache = pass_ok(older_vxlan_row(VLAN + 1)).await;
+            cache.older_vlan_rows = HashSet::from([BRIDGE]);
+            let bridge = cache.bridges.get_mut("br0").unwrap();
+            bridge.vlans.clear();
+            bridge.vxlan_ports.clear();
+            bridge.svd_vxlan_ports = vec![svd(VXLAN, up), svd(12, true)];
+            let row = &mut bridge.port_vlan_inventory[0];
+            row.vlans[0].vid = VLAN;
+            row.vlan_tunnels = vec![mapping()];
+            if up {
+                assert_out_of_date(&cache, BRIDGE);
+            } else {
+                assert_not_ready(&cache, "br0 does not carry VLAN");
+            }
+        }
+    }
+
+    fn mapping() -> KernelBridgeVlanTunnelInfo {
+        KernelBridgeVlanTunnelInfo {
+            vid: Some(VLAN),
+            tunnel_id: Some(100),
+            flags: KernelBridgeVlanFlags::default(),
+        }
+    }
+
     /// With a collect-metadata port, the tunnel mapping can be out of date
     /// as well as the VLAN.
     #[tokio::test]
@@ -3259,22 +3335,11 @@ mod pass_inventory_tests {
         let mut cache = pass_ok(vec![healthy()]).await;
         let bridge = cache.bridges.get_mut("br0").unwrap();
         bridge.vxlan_ports.clear();
-        bridge.svd_vxlan_ports = vec![KernelSvdVxlanInfo {
-            ifindex: VXLAN,
-            up: true,
-            vnifilter: true,
-            local_ip: None,
-            learning_disabled: Some(true),
-        }];
+        bridge.svd_vxlan_ports = vec![svd(VXLAN, true)];
         assert_not_ready(&cache, "has 0 VXLAN ports");
         cache.older_vlan_rows.insert(VXLAN);
         assert_out_of_date(&cache, VXLAN);
-        cache.bridges.get_mut("br0").unwrap().port_vlan_inventory[0].vlan_tunnels =
-            vec![KernelBridgeVlanTunnelInfo {
-                vid: Some(VLAN),
-                tunnel_id: Some(100),
-                flags: KernelBridgeVlanFlags::default(),
-            }];
+        cache.bridges.get_mut("br0").unwrap().port_vlan_inventory[0].vlan_tunnels = vec![mapping()];
         assert_ready(&cache);
     }
 

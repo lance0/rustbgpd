@@ -92,17 +92,24 @@ pub(crate) fn check_vlan_evidence(
 }
 
 /// The older VLAN row that alone makes a VLAN-aware instance not ready. A
-/// bridge that is down, or no usable VXLAN port, decides without it.
+/// bridge that is down, or a VXLAN port that isn't usable, decides without it.
 fn older_row(inst: &EvpnInstance, cache: &LinkCache) -> Option<String> {
     let name = inst.bridge.as_deref()?;
     let bridge = cache.bridges.get(name).filter(|bridge| bridge.up)?;
-    let fixed = bridge.vxlan_ports.iter();
-    let svd = bridge.svd_vxlan_ports.iter();
-    fixed
-        .map(|port| probe_vxlan_attrs(inst, name, port))
-        .chain(svd.map(|port| probe_svd_vxlan_attrs(inst, name, port)))
-        .find(|verdict| matches!(verdict, InstanceProbe::Ready))?;
-    cache.older_row_hiding(bridge, inst.bridge_vlan?.as_u16(), inst.id.as_u32())
+    let usable = |ifindex: u32| {
+        let fixed = bridge.vxlan_ports.iter();
+        let svd = bridge.svd_vxlan_ports.iter();
+        fixed
+            .filter(|port| port.ifindex == ifindex)
+            .map(|port| probe_vxlan_attrs(inst, name, port))
+            .chain(
+                svd.filter(|port| port.ifindex == ifindex)
+                    .map(|port| probe_svd_vxlan_attrs(inst, name, port)),
+            )
+            .any(|verdict| matches!(verdict, InstanceProbe::Ready))
+    };
+    let vlan = inst.bridge_vlan?.as_u16();
+    cache.older_row_hiding(bridge, vlan, inst.id.as_u32(), usable)
 }
 
 fn probe_one(inst: &EvpnInstance, cache: &LinkCache) -> InstanceProbe {
