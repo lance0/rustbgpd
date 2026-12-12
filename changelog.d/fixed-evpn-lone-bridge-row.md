@@ -1,8 +1,9 @@
 ### Fixed
 - **EVPN Linux dataplane:** EVPN again installs a remote MAC that has only a
-  bridge row left in the kernel. Such a row stays behind when the VXLAN row was
-  lost (for example after `bridge fdb flush`), EVPN repaired it, and the MAC was
-  then withdrawn or the daemon was stopped. The daemon took the row for another
-  program's and refused to install the MAC, also after a restart. It now adds
-  the missing VXLAN row and leaves the bridge row as it is. This applies to MACs
-  behind a single VTEP. A static row still blocks a MAC, on any port.
+  bridge row left in the kernel. `bridge fdb flush` on the VXLAN device, for
+  example, removes only the VXLAN row. The daemon then took the remaining bridge
+  row for another program's and refused to install the MAC: a multihomed MAC
+  right after the flush, a MAC behind a single VTEP once it was withdrawn or the
+  daemon restarted. It now adds the missing VXLAN row and leaves the bridge row
+  as it is. A static row still blocks a MAC, on any port, also when it is only
+  the `vlan 1` copy of a row on a VLAN-unaware bridge.

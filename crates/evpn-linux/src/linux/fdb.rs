@@ -745,7 +745,15 @@ impl<'a> LegacyMasterCopies<'a> {
 
     fn finish(self, rows: &mut UnicastRows) {
         for (ifindex, (key, row)) in self.copies {
-            if self.native_masters.contains(&(ifindex, row.mac)) {
+            // Linux never makes these copies static: another writer pinned
+            // this one, and it blocks a MAC that has only bridge rows. Next
+            // to a VXLAN row it must not, or our own pair would stay behind
+            // after its withdrawal.
+            let pinned = row.flags.is_static_or_permanent()
+                && rows
+                    .get(&(key.0, None, row.mac))
+                    .is_some_and(|native| native.self_target().is_none());
+            if self.native_masters.contains(&(ifindex, row.mac)) && !pinned {
                 continue;
             }
             insert_fdb_row(rows, (key, row));
@@ -2828,6 +2836,8 @@ mod tests {
             },
         );
 
+        // Linux ignores the state of an externally learned write: such rows
+        // are not static.
         let master_row =
             |vlan: Option<u16>, extern_learn: bool, protocol: Option<u8>| KernelFdbEntry {
                 mac,
@@ -2838,16 +2848,17 @@ mod tests {
                 flags: KernelFdbFlags {
                     extern_learn,
                     master: true,
-                    noarp: true,
+                    noarp: !extern_learn,
                     ..Default::default()
                 },
             };
 
-        let run_case = |vlan1_row: KernelFdbEntry| {
+        let run_case_with = |dst: Option<IpAddr>, vlan1_row: KernelFdbEntry| {
             let mut rows: UnicastRows = HashMap::new();
             let mut legacy = LegacyMasterCopies::new(&cache);
             let native = master_row(None, true, None);
             assert!(!legacy.is_candidate(vxlan_ifindex, &native));
+            let native = KernelFdbEntry { dst, ..native };
             insert_fdb_row(&mut rows, ((vni, None, mac), native));
             if legacy.is_candidate(vxlan_ifindex, &vlan1_row) {
                 legacy
@@ -2859,6 +2870,7 @@ mod tests {
             legacy.finish(&mut rows);
             rows
         };
+        let run_case = |vlan1_row| run_case_with(None, vlan1_row);
 
         // 1. Skipped VXLAN SELF leg: kernel VLAN 1 mirror of our unscoped
         //    extern_learn master row folds away instead of creating a foreign
@@ -2900,7 +2912,15 @@ mod tests {
         });
         assert!(other_dst.contains_key(&(vni, Some(1), mac)));
 
-        // 5. A VLAN 1 row without our main row is NOT folded, even when it
+        // 5. A copy that another writer made static is kept next to a lone
+        //    native row, and folds next to a VXLAN row.
+        let mut pinned = master_row(Some(1), true, None);
+        pinned.flags.noarp = true;
+        assert!(run_case(pinned.clone()).contains_key(&(vni, Some(1), mac)));
+        let pair = run_case_with(Some("10.0.0.2".parse().unwrap()), pinned);
+        assert!(!pair.contains_key(&(vni, Some(1), mac)));
+
+        // 6. A VLAN 1 row without our main row is NOT folded, even when it
         //    looks exactly like a kernel copy.
         let mut rows: UnicastRows = HashMap::new();
         let mut legacy = LegacyMasterCopies::new(&cache);

@@ -287,6 +287,7 @@ enum ErrorTemplate {
     Other(String),
     LostReply { applied: bool },
     KernelTooOld,
+    PermissionDenied,
 }
 
 impl ErrorTemplate {
@@ -298,6 +299,7 @@ impl ErrorTemplate {
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
             },
+            Self::PermissionDenied => DataplaneError::PermissionDenied("injected EPERM".into()),
         }
     }
 }
@@ -2416,6 +2418,18 @@ impl InMemoryHandle {
             .push_back(InjectedFailure {
                 target,
                 error: ErrorTemplate::KernelTooOld,
+            });
+    }
+
+    /// Inject a `PermissionDenied` failure (permanent, unretryable).
+    pub fn inject_failure_permission_denied(&self, target: Option<DataplaneOp>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target,
+                error: ErrorTemplate::PermissionDenied,
             });
     }
 

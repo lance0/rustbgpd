@@ -5453,6 +5453,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 needs_remote_fdb_confirm(owned, self_only, row).then_some((vni, owned.vlan, mac))
             })
             .collect();
+        // This includes MACs whose VXLAN row the kernel refuses for good. The
+        // lookup is how another program's row gets noticed there, and the cap
+        // of one pass (`MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS`) bounds it.
         suspects.extend(self.lone_bridge_rows(snapshot, desired, instances, probes));
 
         let adopted_eligible = self.state.pending_fdb_attempt.is_none()

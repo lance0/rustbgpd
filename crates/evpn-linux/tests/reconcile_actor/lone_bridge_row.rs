@@ -174,43 +174,63 @@ async fn a_kernel_without_single_row_reads_gets_the_row() {
     }
 }
 
+/// MAC 1 has only its bridge row. The first pass is over and a nexthop group
+/// already exists, so the next failure hits the write of the VXLAN row.
+async fn next_write_is_the_vxlan_row(wanted: &Option<RemoteMacEntry>) -> Harness {
+    let mut h = harness(&[]);
+    let first = wanted.clone().filter(|_| *wanted == grouped());
+    want(&mut h, 1, first).await;
+    h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+    h
+}
+
 /// Another program was faster. The refused write counts as failed. The next
 /// try reads the MAC again and finds the reason.
 #[tokio::test(start_paused = true)]
 async fn a_refused_write_is_reported_as_blocked_one_try_later() {
     for wanted in [single(), grouped()] {
-        let mut h = harness(&[bridge_row(1, None)]);
-        // Create the group first, so that only the row write is refused.
-        want(&mut h, 1, wanted.clone()).await;
-        want(&mut h, 2, None).await;
-        assert_eq!(rows(&h), [bridge_row(1, None)]);
+        let mut h = next_write_is_the_vxlan_row(&wanted).await;
+        let writes = h.handle.apply_count();
         h.handle.inject_failure_other(None, "File exists");
-        assert_eq!(want(&mut h, 3, wanted).await, (0, 0));
+        assert_eq!(want(&mut h, 3, wanted.clone()).await, (0, 0));
+        // An intent in between does not skip the backoff.
+        assert_eq!(want(&mut h, 4, wanted).await, (0, 0));
+        assert_eq!(h.handle.apply_count(), writes + 1);
         let foreign = foreign_fdb_entry(mac(1), "10.0.0.8");
         h.handle.pre_load_fdb(vni(100), foreign.clone());
         // The normal backoff starts the next try, not a new intent.
         let report = h.next_report().await;
-        assert_eq!(report.intent_generation, 3);
+        assert_eq!(report.intent_generation, 4);
         assert_eq!(report.foreign_state_counters.replaces_blocked, 1);
         assert_eq!(rows(&h), [foreign]);
         h.shutdown().await;
     }
 }
 
+/// Each later pass still looks the MAC up, but writes nothing.
 #[tokio::test(start_paused = true)]
 async fn a_write_that_can_never_work_runs_once() {
-    let mut h = harness(&[bridge_row(1, None)]);
-    want(&mut h, 1, None).await;
-    h.handle.inject_failure_kernel_too_old(None);
-    assert_eq!(want(&mut h, 2, single()).await, (0, 0));
-    let writes = h.handle.apply_count();
-    for generation in 3..6 {
-        assert_eq!(want(&mut h, generation, single()).await, (0, 0));
+    for (wanted, denied) in [
+        (single(), false),
+        (single(), true),
+        (grouped(), false),
+        (grouped(), true),
+    ] {
+        let mut h = next_write_is_the_vxlan_row(&wanted).await;
+        let writes = h.handle.apply_count();
+        if denied {
+            h.handle.inject_failure_permission_denied(None);
+        } else {
+            h.handle.inject_failure_kernel_too_old(None);
+        }
+        for generation in 3..7 {
+            assert_eq!(want(&mut h, generation, wanted.clone()).await, (0, 0));
+        }
+        assert_eq!(h.handle.apply_count(), writes + 1);
+        assert_eq!(want(&mut h, 7, None).await, (0, 0));
+        assert_eq!(rows(&h), [bridge_row(1, None)]);
+        h.shutdown().await;
     }
-    assert_eq!(h.handle.apply_count(), writes);
-    assert_eq!(want(&mut h, 6, None).await, (0, 0));
-    assert_eq!(rows(&h), [bridge_row(1, None)]);
-    h.shutdown().await;
 }
 
 /// `bridge fdb flush` on the VXLAN device removes the VXLAN row of a

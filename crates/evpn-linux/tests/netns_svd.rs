@@ -1321,6 +1321,30 @@ async fn lone_bridge_row(table: &EvpnInstanceTable, vlan: &str) {
             "fdb add {other_vlan} dev vxlan0 master vlan 1 extern_learn"
         ));
         blocking.push(other_vlan);
+        // An operator can make the VLAN 1 copy of a marked row static.
+        let pin = |mac| {
+            bridge(&format!(
+                "fdb replace {mac} dev vxlan0 master static vlan 1"
+            ));
+            assert!(master_rows(mac).iter().any(|row| row.contains("static")));
+        };
+        let pinned = mac(0x57);
+        bridge(&format!("fdb add {pinned} dev vxlan0 master extern_learn"));
+        pin(pinned);
+        blocking.push(pinned);
+        // That does not stop the withdrawal of our own rows: a normal pair,
+        // and a VXLAN row alone.
+        let (pair, alone) = (mac(0x58), mac(0x59));
+        bridge(&format!("fdb add {alone} dev vxlan0 master extern_learn"));
+        actor.want(&[(pair, DST), (alone, DST)]).await;
+        pin(pair);
+        pin(alone);
+        let left = master_rows(alone);
+        let counts = (actor.blocked, actor.relinquished);
+        actor.want(&[]).await;
+        assert_eq!(rows_of(pair), Vec::<String>::new());
+        assert_eq!(rows_of(alone), left);
+        assert_eq!((actor.blocked, actor.relinquished), counts);
     }
     for mac in blocking {
         let before = rows_of(mac);
