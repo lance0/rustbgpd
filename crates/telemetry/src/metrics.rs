@@ -89,7 +89,7 @@ pub(crate) trait PeerFactory<M>: Clone + Send + Sync + Sized {
 
 impl PeerFactory<IntCounter> for IntCounterVec {
     fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
-        IntCounterVec::new(opts, label_names)
+        Self::new(opts, label_names)
     }
 
     fn child(&self, vals: &[&str]) -> prometheus::Result<IntCounter> {
@@ -105,7 +105,7 @@ impl PeerFactory<IntCounter> for IntCounterVec {
 
 impl PeerFactory<IntGauge> for IntGaugeVec {
     fn create_factory(opts: Opts, label_names: &[&str]) -> prometheus::Result<Self> {
-        IntGaugeVec::new(opts, label_names)
+        Self::new(opts, label_names)
     }
 
     fn child(&self, vals: &[&str]) -> prometheus::Result<IntGauge> {

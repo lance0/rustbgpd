@@ -284,13 +284,10 @@ CLOSED_LABEL_SOURCES = (
     ),
 )
 
-# Constructor inventory: only `let`-bound definitions are counted, so an
-# internal factory call (a vec that is not itself scraped) is not mistaken
-# for a metric family definition.
 METRIC_CONSTRUCTOR = re.compile(
-    r"\blet\s+\w+\s*=\s*"
-    r"(?:(?:Int)?(?:Counter|Gauge)(?:Vec)?|Peer(?:Counter|Gauge)Vec|Histogram(?:Vec)?)"
-    r"::(?:new|with_opts)\s*\("
+    r"\b(?:Int)?(?:Counter|Gauge)(?:Vec)?::(?:new|with_opts)\s*\("
+    r"|\bPeer(?:Counter|Gauge)Vec::new\s*\("
+    r"|\bHistogram(?:Vec)?::(?:new|with_opts)\s*\("
 )
 RAW_EMITTER_HINT = re.compile(
     r"(?:Int)?(?:Counter|Gauge)(?:Vec)?::(?:new|with_opts)"

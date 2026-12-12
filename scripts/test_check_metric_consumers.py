@@ -149,6 +149,18 @@ mod tests {
                 visibility,
             )
 
+    def test_metric_constructed_without_let_is_rejected(self):
+        sources = dict(self.sources)
+        sources[CHECK.TELEMETRY] = self.before_tests(
+            sources[CHECK.TELEMETRY],
+            """fn hidden_metric() {
+    drop(IntGauge::new("bgp_hidden", "help").unwrap());
+}
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "inventory is not fully static"):
+            CHECK.workspace_metric_inventory(sources, self.lock_text)
+
     def test_peer_vec_constructors_are_static_definitions(self):
         source = (
             'let a = PeerCounterVec::new(Opts::new("bgp_a", "help"), &["peer"]).unwrap();\n'
