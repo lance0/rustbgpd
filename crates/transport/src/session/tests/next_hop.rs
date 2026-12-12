@@ -2612,11 +2612,11 @@ async fn hot_apply_local_ipv6_nexthop(session: &mut PeerSession, value: Option<I
     done.await.unwrap().unwrap()
 }
 
-/// A full RIB mailbox must not fail the unlock. The handler returns at once,
-/// so the run loop keeps reading commands, and the acknowledgement the peer
-/// manager's refresh waits for follows RIB admission.
+/// A full RIB mailbox must not fail or stall the unlock. The handler answers
+/// at once, keeps `PeerFamilySendable` in the session's ordered backlog, and
+/// delivers it once the mailbox has room.
 #[tokio::test]
-async fn ipv6_unlock_holds_for_a_full_mailbox_and_acks_on_admission() {
+async fn ipv6_unlock_answers_at_once_and_holds_family_sendable_until_room() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
     let families = establish_v6_over_v4(&mut session, &mut rib_rx).await;
     assert!(!families.contains(&(Afi::Ipv6, Safi::Unicast)));
@@ -2647,28 +2647,82 @@ async fn ipv6_unlock_holds_for_a_full_mailbox_and_acks_on_admission() {
         ),
         "the handler must not wait on the mailbox"
     );
-    assert!(
-        matches!(
-            response.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ),
-        "a full mailbox neither refuses nor acknowledges early"
+    assert_eq!(
+        response.try_recv(),
+        Ok(Ok(true)),
+        "a full mailbox answers at once while holding the unlock"
     );
+    assert!(!session.ipv6_unicast_withheld);
+    assert_eq!(session.config.local_ipv6_nexthop, Some(next_hop));
     assert_eq!(session.rib_backlog.len(), 1);
+    assert!(
+        !session.holds_for_rib(),
+        "a held unlock does not make the session look backed up"
+    );
+
+    // ReplayOutbound still refuses until the held unlock enters the RIB.
+    let (replay_tx, mut replay_rx) = oneshot::channel();
+    assert_eq!(
+        session
+            .handle_command(PeerCommand::ReplayOutbound { reply: replay_tx })
+            .await,
+        ControlFlow::Continue(())
+    );
+    assert!(matches!(
+        replay_rx.try_recv(),
+        Ok(Err(PeerCommandError::ReplayUnavailable(_)))
+    ));
 
     assert!(matches!(
         blocked.recv().await.unwrap(),
         RibUpdate::RoutesReceived { .. }
     ));
     session.flush_rib_backlog().await;
-    assert_eq!(response.await.unwrap(), Ok(true));
-    assert!(!session.ipv6_unicast_withheld);
-    assert_eq!(session.config.local_ipv6_nexthop, Some(next_hop));
     assert_eq!(
         drain_family_sendable(&mut blocked),
         vec![((Afi::Ipv6, Safi::Unicast), None)],
-        "the unlock must be admitted before success is acknowledged"
+        "the held unlock is delivered once the mailbox drains"
     );
+}
+
+/// If the RIB channel is already closed when an IPv6 unlock arrives, the
+/// session restores its prior export knobs and withheld state and fails the
+/// command cleanly.
+#[tokio::test]
+async fn ipv6_unlock_fails_and_restores_state_when_rib_channel_is_closed() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let families = establish_v6_over_v4(&mut session, &mut rib_rx).await;
+    assert!(!families.contains(&(Afi::Ipv6, Safi::Unicast)));
+    assert!(session.ipv6_unicast_withheld);
+    let before_profile = session.export_encoder.snapshot();
+    drop(rib_rx);
+
+    let next_hop = "2001:db8::1".parse().unwrap();
+    let mut update = local_ipv6_nexthop_update(&session, Some(next_hop));
+    update.remove_private_as = crate::config::RemovePrivateAs::All;
+    let (reply, mut response) = oneshot::channel();
+    assert_eq!(
+        session
+            .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
+                config: Box::new(update),
+                reply,
+            })
+            .await,
+        ControlFlow::Continue(())
+    );
+    assert!(matches!(
+        response.try_recv(),
+        Ok(Err(PeerCommandError::CommandFailed(_)))
+    ));
+    assert!(session.ipv6_unicast_withheld);
+    assert_eq!(session.config.local_ipv6_nexthop, None);
+    assert_eq!(
+        session.config.remove_private_as,
+        crate::config::RemovePrivateAs::Disabled
+    );
+    assert_eq!(*session.export_encoder.snapshot(), *before_profile);
+    assert!(session.rib_backlog.is_empty());
 }
 
 /// The `PeerFamilySendable` `(family, add_path_send_limit)` pairs the

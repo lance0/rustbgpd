@@ -51,7 +51,9 @@ use netlink_packet_route::route::{RouteProtocol, RouteType};
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 use tokio::time::Instant;
 
-use crate::dataplane::{DataplaneOp, SelfLegAction, plan_self_leg};
+use crate::dataplane::{
+    DataplaneOp, SelfLegAction, SelfTarget, bridge_row_blocks_self, plan_self_leg,
+};
 use crate::error::DataplaneError;
 use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
 
@@ -767,7 +769,15 @@ impl<'a> LegacyMasterCopies<'a> {
 
     fn finish(self, rows: &mut UnicastRows) {
         for (ifindex, (key, row)) in self.copies {
-            if self.native_masters.contains(&(ifindex, row.mac)) {
+            // Linux never makes these copies static: another writer pinned
+            // this one, and it blocks a MAC that has only bridge rows. Next
+            // to a VXLAN row it must not, or our own pair would stay behind
+            // after its withdrawal.
+            let pinned = row.flags.is_static_or_permanent()
+                && rows
+                    .get(&(key.0, None, row.mac))
+                    .is_some_and(|native| native.self_target().is_none());
+            if self.native_masters.contains(&(ifindex, row.mac)) && !pinned {
                 continue;
             }
             insert_fdb_row(rows, (key, row));
@@ -1353,10 +1363,14 @@ pub(crate) async fn apply_remote_self(
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
-    expected: Option<IpAddr>,
-    desired: Option<IpAddr>,
+    expected: Option<SelfTarget>,
+    desired: Option<SelfTarget>,
 ) -> Result<(), DataplaneError> {
-    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    let target = if matches!(desired, Some(SelfTarget::Group(_))) {
+        super::fdb_nhg::check_cve_guard_and_get_target(cache, vni)?
+    } else {
+        unique_fdb_vxlan_target_for_vni(cache, vni)?
+    };
     fdb_request.confirm_target(target, vni).await?;
     // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
     // A withdrawal additionally checks every VLAN the leg could have been
@@ -1381,7 +1395,7 @@ pub(crate) async fn apply_remote_self(
                 && current.unicast.iter().any(|(&(row_vni, _, row_mac), row)| {
                     row_vni == vni
                         && row_mac == mac
-                        && row.dst == expected
+                        && row.self_target() == expected
                         && row.is_repaired_self()
                 });
             if moved {
@@ -1389,28 +1403,32 @@ pub(crate) async fn apply_remote_self(
             }
             Ok(())
         }
-        SelfLegAction::Create(dst) => {
-            let mut msg =
-                build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
-            scoped_self_message(&mut msg);
+        SelfLegAction::Create(to) => {
+            let rows = current.unicast.iter();
+            let rows = rows.filter(|&(&(row_vni, _, row_mac), _)| (row_vni, row_mac) == (vni, mac));
+            if bridge_row_blocks_self(rows.map(|(_, row)| row), vlan) {
+                return Err(DataplaneError::LocalMacConflict { vni, mac });
+            }
+            let msg = build_self_message(&target, mac, vlan, to);
             fdb_request
                 .write_neighbour_with(FdbWrite::Add, msg, |err| self_create_error(vni, mac, err))
                 .await
         }
-        SelfLegAction::Replace(dst) => {
-            let mut msg =
-                build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
-            scoped_self_message(&mut msg);
+        SelfLegAction::Replace(to) => {
+            let msg = build_self_message(&target, mac, vlan, to);
             fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
-        SelfLegAction::Delete(dst) => {
+        SelfLegAction::Delete(from) => {
             let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
             msg.header.flags = NeighbourFlags::Own;
-            msg.attributes
-                .push(NeighbourAttribute::Destination(match dst {
-                    IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
-                    IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
-                }));
+            // A group row is deleted by MAC. The read above confirmed its group.
+            if let SelfTarget::Vtep(dst) = from {
+                msg.attributes
+                    .push(NeighbourAttribute::Destination(match dst {
+                        IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+                        IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+                    }));
+            }
             fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
     }
@@ -1428,6 +1446,24 @@ fn self_create_error(
         ));
     }
     classify_apply_error(err)
+}
+
+fn build_self_message(
+    port: &FdbVxlanTarget,
+    mac: MacAddress,
+    vlan: Option<u16>,
+    target: SelfTarget,
+) -> NeighbourMessage {
+    let mut msg = match target {
+        SelfTarget::Vtep(dst) => {
+            build_remote_fdb_message(port.ifindex, mac, dst, vlan, port.source_vni)
+        }
+        SelfTarget::Group(nh_id) => {
+            super::fdb_nhg::build_fdb_nhg_message(port.ifindex, mac, vlan, nh_id, port.source_vni)
+        }
+    };
+    scoped_self_message(&mut msg);
+    msg
 }
 
 /// Turn a full-pair message into the SELF-only repair shape.
@@ -2825,6 +2861,8 @@ mod tests {
             },
         );
 
+        // Linux ignores the state of an externally learned write: such rows
+        // are not static.
         let master_row =
             |vlan: Option<u16>, extern_learn: bool, protocol: Option<u8>| KernelFdbEntry {
                 mac,
@@ -2835,16 +2873,17 @@ mod tests {
                 flags: KernelFdbFlags {
                     extern_learn,
                     master: true,
-                    noarp: true,
+                    noarp: !extern_learn,
                     ..Default::default()
                 },
             };
 
-        let run_case = |vlan1_row: KernelFdbEntry| {
+        let run_case_with = |dst: Option<IpAddr>, vlan1_row: KernelFdbEntry| {
             let mut rows: UnicastRows = HashMap::new();
             let mut legacy = LegacyMasterCopies::new(&cache);
             let native = master_row(None, true, None);
             assert!(!legacy.is_candidate(vxlan_ifindex, &native));
+            let native = KernelFdbEntry { dst, ..native };
             insert_fdb_row(&mut rows, ((vni, None, mac), native));
             if legacy.is_candidate(vxlan_ifindex, &vlan1_row) {
                 legacy
@@ -2856,6 +2895,7 @@ mod tests {
             legacy.finish(&mut rows);
             rows
         };
+        let run_case = |vlan1_row| run_case_with(None, vlan1_row);
 
         // 1. Skipped VXLAN SELF leg: kernel VLAN 1 mirror of our unscoped
         //    extern_learn master row folds away instead of creating a foreign
@@ -2863,9 +2903,7 @@ mod tests {
         //    so a genuinely foreign lone master row stays foreign.
         let folded = run_case(master_row(Some(1), true, None));
         assert!(!folded.contains_key(&(vni, Some(1), mac)));
-        let surviving = folded
-            .get(&(vni, None, mac))
-            .expect("native master row kept");
+        let surviving = &folded[&(vni, None, mac)];
         assert!(!surviving.is_owned_remote());
 
         // 2. Foreign static VLAN 1 row (!extern_learn) is NOT folded even when
@@ -2897,7 +2935,15 @@ mod tests {
         });
         assert!(other_dst.contains_key(&(vni, Some(1), mac)));
 
-        // 5. A VLAN 1 row without our main row is NOT folded, even when it
+        // 5. A copy that another writer made static is kept next to a lone
+        //    native row, and folds next to a VXLAN row.
+        let mut pinned = master_row(Some(1), true, None);
+        pinned.flags.noarp = true;
+        assert!(run_case(pinned.clone()).contains_key(&(vni, Some(1), mac)));
+        let pair = run_case_with(Some("10.0.0.2".parse().unwrap()), pinned);
+        assert!(!pair.contains_key(&(vni, Some(1), mac)));
+
+        // 6. A VLAN 1 row without our main row is NOT folded, even when it
         //    looks exactly like a kernel copy.
         let mut rows: UnicastRows = HashMap::new();
         let mut legacy = LegacyMasterCopies::new(&cache);

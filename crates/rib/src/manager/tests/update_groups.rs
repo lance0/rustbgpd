@@ -1483,7 +1483,7 @@ fn withheld_family_unlock_after_its_eor_still_exports_the_table() {
 }
 
 #[test]
-fn deferred_ipv6_unlock_confirmation_keeps_next_registration_sendable() {
+fn deferred_ipv6_unlock_keeps_next_registration_sendable() {
     let (tx, rx) = mpsc::channel(4);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.initial_dump_defer_min_routes = 0;
@@ -1506,16 +1506,6 @@ fn deferred_ipv6_unlock_confirmation_keeps_next_registration_sendable() {
         family: (Afi::Ipv6, Safi::Unicast),
         add_path_send_limit: None,
     });
-    let (reply, mut response) = tokio::sync::oneshot::channel();
-    manager.handle_update(RibUpdate::ConfirmPeerOutbound {
-        peer,
-        session_id: 0,
-        reply,
-    });
-    assert!(matches!(
-        response.try_recv(),
-        Ok(Err(crate::RibCommandError::NotFound(_)))
-    ));
     manager.advance_pending_initial_registration();
     assert!(
         std::iter::from_fn(|| outbound.try_recv().map(delivered).ok()).any(|update| update
