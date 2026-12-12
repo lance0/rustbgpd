@@ -671,6 +671,20 @@ pub enum ReapOutcome {
     Deferred,
 }
 
+/// The kernel's answer about one route that a full read left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePresence {
+    /// The VRF's own table still has this exact prefix, as a route that a
+    /// full read would report.
+    Present,
+    /// The VRF's own table has only a less specific route, or none.
+    Gone,
+    /// Anything else: another table answered, a more specific route or one
+    /// that a full read filters out hides the prefix, the kernel returned
+    /// an error, or no answer came in time.
+    Unproven,
+}
+
 /// Trait the reconcile actor drives.
 ///
 /// Implementations own the kernel-state side of the boundary —
@@ -727,6 +741,16 @@ pub trait Dataplane: Send {
     ) -> impl Future<Output = Result<IpVrfRouteDump, DataplaneError>> + Send {
         async { Ok(IpVrfRouteDump::default()) }
     }
+
+    /// Ask the kernel for one route that [`Self::dump_ip_vrf_routes`] left
+    /// out.
+    fn lookup_ip_vrf_route(
+        &mut self,
+        vrf_ifindex: u32,
+        l3vxlan_ifindex: u32,
+        table_id: u32,
+        prefix: rustbgpd_evpn::EvpnIpPrefixValue,
+    ) -> impl Future<Output = RoutePresence> + Send;
 
     /// Dump crash-leftover L3 kernel state that carries our ADR-0079
     /// ownership markers: `proto bgp` + onlink routes in configured
