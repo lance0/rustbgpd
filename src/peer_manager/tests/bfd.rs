@@ -3264,3 +3264,216 @@ async fn waiting_placeholder_honors_peer_disable_across_resolution() {
     mgr.republish_bfd_desired();
     assert!(desired.borrow_and_update().sessions[0].enabled);
 }
+
+/// One neighbor on an interface that does not exist, derived as at startup,
+/// with a BFD actor that reports every session it is given as new and Down.
+struct WaitingLab {
+    mgr: PeerManager,
+    links: watch::Sender<Arc<rustbgpd_transport::LinkSnapshot>>,
+    counters: Arc<BfdCouplingCounters>,
+    peer: IpAddr,
+}
+
+impl WaitingLab {
+    fn config(strict: bool) -> crate::config::Config {
+        toml::from_str(&format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [[bfd_profiles]]\nname = \"fast\"\n\
+             [[neighbors]]\naddress = \"fe80::2\"\ninterface = \"rbgpwait0\"\n\
+             remote_asn = 65002\nbfd = {{ profile = \"fast\", strict = {strict} }}\n"
+        ))
+        .unwrap()
+    }
+
+    fn new(strict: bool) -> Self {
+        let counters = Arc::new(BfdCouplingCounters::default());
+        let mut mgr = test_peer_manager();
+        mgr.current_config = Self::config(strict);
+        let (key, links) = super::link_failover::insert_recreated_link_local_peer(
+            &mut mgr,
+            "rbgpwait0",
+            fake_bfd_peer_handle(counters.clone()),
+        );
+        let configured = crate::bfd_runtime::BfdRuntimeConfig::from_config(&mgr.current_config)
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|params| (params.peer, params))
+            .collect::<HashMap<_, _>>();
+        assert!(configured[&key.address].waits_for_interface());
+        let (desired_tx, _) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+        let (_, state_rx) = crate::bfd_runtime::state_change_channel();
+        let (reload_tx, mut reload_rx) = mpsc::channel::<crate::bfd_runtime::BfdReloadCommand>(1);
+        let mut mgr = mgr
+            .with_bfd_coupling(desired_tx, state_rx, configured)
+            .with_bfd_reload(reload_tx);
+        if strict {
+            mgr.mark_bfd_withheld(key.address);
+        }
+        tokio::spawn(async move {
+            while let Some(command) = reload_rx.recv().await {
+                let states = command
+                    .desired
+                    .sessions
+                    .iter()
+                    .filter(|params| params.enabled)
+                    .map(|params| {
+                        let mut ack = down_ack(params.peer);
+                        ack.revision = params.revision;
+                        ack
+                    })
+                    .collect();
+                command.reply.send(states).unwrap();
+            }
+        });
+        Self {
+            mgr,
+            links,
+            counters,
+            peer: key.address,
+        }
+    }
+
+    async fn reload(&mut self, strict: bool) {
+        let candidate = Self::config(strict);
+        let prepared = self.mgr.prepare_bfd_reload(&candidate).unwrap();
+        self.mgr.current_config = candidate;
+        self.mgr.commit_bfd_reload(prepared).await.unwrap();
+    }
+
+    fn interface_appears(&mut self) {
+        self.links
+            .send_replace(super::link_failover::snapshot_with("rbgpwait0", 9));
+        self.mgr.handle_links_changed();
+    }
+
+    fn session(&self) -> &crate::bfd_runtime::BfdSessionParams {
+        &self.mgr.bfd_coupling.as_ref().unwrap().configured[&self.peer]
+    }
+
+    /// BFD comes up on the interface: only now may BGP start.
+    async fn bfd_comes_up(&mut self) {
+        assert_eq!(self.session().scope_id, Some(9));
+        assert!(self.mgr.bfd_withholding(&self.peer), "held until BFD is Up");
+        assert_eq!(self.counters.start.load(Ordering::SeqCst), 0);
+        let mut up = up(self.peer);
+        up.revision = self.session().revision;
+        self.mgr.handle_bfd_state_change(up).await;
+        wait_counter(&self.counters.start, 1).await;
+        assert!(!self.mgr.bfd_withholding(&self.peer));
+    }
+}
+
+/// A reload that makes a waiting neighbor strict holds its BGP session at
+/// once. The actor has no session to report, so nothing else would do so
+/// before the interface appears.
+#[tokio::test]
+async fn a_waiting_peer_made_strict_by_a_reload_is_held_until_bfd_is_up() {
+    let mut lab = WaitingLab::new(false);
+    assert!(!lab.mgr.bfd_withholding(&lab.peer));
+
+    lab.reload(true).await;
+    assert!(lab.session().waits_for_interface());
+    assert!(
+        lab.mgr.bfd_withholding(&lab.peer),
+        "strict holds BGP before the interface appears"
+    );
+    wait_counter(&lab.counters.bfd_down, 1).await;
+    // A further reload keeps the hold and does not stop BGP again.
+    lab.reload(true).await;
+    assert!(lab.mgr.bfd_withholding(&lab.peer));
+
+    lab.interface_appears();
+    lab.mgr.run_due_bfd_scope_refresh().await;
+    lab.bfd_comes_up().await;
+    assert_eq!(lab.counters.bfd_down.load(Ordering::SeqCst), 1);
+}
+
+/// Dropping strict while the interface is still missing releases BGP, for a
+/// hold taken at startup and for one a reload took.
+#[tokio::test]
+async fn a_waiting_peer_made_non_strict_by_a_reload_is_released() {
+    for strict_at_startup in [true, false] {
+        let mut lab = WaitingLab::new(strict_at_startup);
+        if !strict_at_startup {
+            lab.reload(true).await;
+        }
+        assert!(lab.mgr.bfd_withholding(&lab.peer));
+        lab.reload(false).await;
+        assert!(!lab.mgr.bfd_withholding(&lab.peer));
+        wait_counter(&lab.counters.start, 1).await;
+    }
+}
+
+/// A neighbor disabled when the reload makes it strict gets no hold; enabling
+/// it installs the hold, still without an interface.
+#[tokio::test]
+async fn a_disabled_waiting_peer_made_strict_is_held_when_enabled() {
+    let mut lab = WaitingLab::new(false);
+    let key = lab.mgr.unique_peer_key_for_address(lab.peer).unwrap();
+    lab.mgr.peers.get_mut(&key).unwrap().enabled = false;
+    lab.mgr.set_bfd_peer_disabled(lab.peer, true);
+    lab.reload(true).await;
+    assert!(
+        !lab.mgr.bfd_withholding(&lab.peer),
+        "a disabled peer has no hold"
+    );
+    assert_eq!(lab.counters.bfd_down.load(Ordering::SeqCst), 0);
+
+    lab.mgr.enable_peer(key).await.unwrap();
+    assert!(lab.mgr.bfd_withholding(&lab.peer));
+    lab.interface_appears();
+    lab.mgr.run_due_bfd_scope_refresh().await;
+    lab.bfd_comes_up().await;
+}
+
+/// A reload that fails before its commit leaves the waiting peer's hold as it
+/// was, in both directions.
+#[tokio::test]
+async fn a_failed_reload_restores_a_waiting_peers_hold() {
+    for strict in [false, true] {
+        let mut lab = WaitingLab::new(strict);
+        lab.mgr
+            .prepare_bfd_reload(&WaitingLab::config(!strict))
+            .unwrap();
+        if !strict {
+            // What re-adding the peer inside the generation does.
+            lab.mgr.mark_bfd_withheld(lab.peer);
+        }
+        lab.mgr.abort_bfd_reload();
+        assert_eq!(lab.mgr.bfd_withholding(&lab.peer), strict);
+        assert_eq!(lab.session().strict, strict);
+        assert!(lab.session().waits_for_interface());
+        // Still the startup hold, not a BFD failure: dropping strict ends it.
+        lab.reload(false).await;
+        assert!(!lab.mgr.bfd_withholding(&lab.peer));
+        wait_counter(&lab.counters.start, 1).await;
+    }
+}
+
+/// The interface appears while the reload that makes the neighbor strict owns
+/// BFD membership: the move waits for the reload, and finds BGP held.
+#[tokio::test]
+async fn a_waiting_peer_is_held_when_its_interface_appears_during_the_strict_reload() {
+    let mut lab = WaitingLab::new(false);
+    let candidate = WaitingLab::config(true);
+    let prepared = lab.mgr.prepare_bfd_reload(&candidate).unwrap();
+    lab.interface_appears();
+    lab.mgr.run_due_bfd_scope_refresh().await;
+    assert!(
+        lab.session().waits_for_interface(),
+        "the reload owns membership"
+    );
+    lab.mgr.current_config = candidate;
+    lab.mgr.commit_bfd_reload(prepared).await.unwrap();
+    assert!(
+        lab.mgr.bfd_withholding(&lab.peer),
+        "held before the move, which is retried later"
+    );
+    assert!(lab.mgr.bfd_scope_deadline().is_some());
+
+    lab.mgr.bfd_scope_retry_due();
+    lab.mgr.run_due_bfd_scope_refresh().await;
+    lab.bfd_comes_up().await;
+}
