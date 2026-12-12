@@ -8294,12 +8294,25 @@ impl PeerManager {
             && crate::config::peer_group_change_hot_applicable(old_group, new_group)
         {
             let name = name.clone();
+            // Ahead of the interface-only members' policies, so refusing the
+            // edit here leaves them untouched as well.
+            let cohort = match self.peer_group_hot_cohort(&next_config, &name, &affected_peers) {
+                Ok(cohort) => cohort,
+                Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
+            };
+            if cohort
+                .iter()
+                .any(|(next, _)| self.hot_update_needs_rib_room(next))
+                && let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await
+            {
+                return failure.into_owned_outcome();
+            }
             let policy_priors = match self.apply_interface_only_policy_deltas(&next_config).await {
                 Ok(priors) => priors,
                 Err(failure) => return failure.into_owned_outcome(),
             };
             let outcome = self
-                .apply_peer_group_hot_change(event, next_config, &name, affected_peers)
+                .apply_peer_group_hot_change(event, next_config, &name, cohort)
                 .await;
             return self
                 .settle_interface_only_policies(policy_priors, outcome)
@@ -8457,9 +8470,10 @@ impl PeerManager {
     /// group's new effective values to every inheriting member in place,
     /// under the same ADR-0081 contract the reshape path honors.
     ///
-    /// Phase 1 resolves each member's next config and captures its live
-    /// prior before any peer is touched, so a resolution failure rejects
-    /// with zero peers touched. Phase 2 applies the cohort one member at a
+    /// The caller ran phase 1 ([`Self::peer_group_hot_cohort`]), which
+    /// resolves each member's next config and captures its live prior before
+    /// any peer is touched, so a resolution failure rejects with zero peers
+    /// touched. Phase 2 applies the cohort one member at a
     /// time; a mid-cohort failure replays the captured priors in reverse
     /// order (best-effort, so one stuck member cannot strand the rest) and
     /// surfaces a compound error naming the members left advanced. A
@@ -8479,19 +8493,8 @@ impl PeerManager {
         event: ConfigEvent,
         next_config: Config,
         group: &str,
-        affected_peers: Vec<PeerKey>,
+        cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
     ) -> OwnedCatalogMutationOutcome {
-        let cohort = match self.peer_group_hot_cohort(&next_config, group, &affected_peers) {
-            Ok(cohort) => cohort,
-            Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
-        };
-        if cohort
-            .iter()
-            .any(|(next, _)| self.hot_update_needs_rib_room(next))
-            && let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await
-        {
-            return failure.into_owned_outcome();
-        }
         let members = cohort.len();
         let mut applied = Vec::new();
         // One retry allowance for the whole edit, its compensation included.
@@ -8503,6 +8506,7 @@ impl PeerManager {
                 .hot_update_peer_in_place(
                     next,
                     rustbgpd_transport::ImportPolicyInstall::Change,
+                    false,
                     &mut window,
                 )
                 .await
@@ -8518,6 +8522,7 @@ impl PeerManager {
                     .hot_update_peer_in_place(
                         prior,
                         rustbgpd_transport::ImportPolicyInstall::Restore,
+                        false,
                         &mut window,
                     )
                     .await
