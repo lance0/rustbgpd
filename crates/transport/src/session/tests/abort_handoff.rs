@@ -883,7 +883,11 @@ async fn replacement_aborted_while_it_waits_leaves_nothing_staged() {
             rib.retained_stale(peer).await,
         ),
         (
-            s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec(),
+            {
+                let mut tail = s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec();
+                tail.push(("PeerDown", 2));
+                tail
+            },
             rustbgpd_rib::update::ImportRollbackTeardown::RowsRemain {
                 peer,
                 requested_session_id: 1,
@@ -1183,8 +1187,8 @@ async fn held_peer_up_is_dropped_with_everything_behind_it() {
                 &peer.label(),
             ),
         ),
-        (0, 1, 0.0, 0.0),
-        "(messages from S1 delivered, routes installed, failovers, replaced registrations)"
+        (1, 1, 0.0, 0.0),
+        "(messages from S1 delivered — its staged context ends with a session end, routes installed, failovers, replaced registrations)"
     );
 }
 
@@ -1212,8 +1216,117 @@ async fn end_of_an_earlier_epoch_ahead_of_a_held_peer_up_is_delivered() {
         .await;
     rib.release().await;
 
-    assert_eq!(rib.forwarded_since(mark), [("PeerDown", 1)]);
+    assert_eq!(
+        rib.forwarded_since(mark),
+        [("PeerDown", 1), ("PeerDown", 1)],
+        "the earlier epoch's end, then the dropped epoch's own end"
+    );
     assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// The late end for a held `PeerUp` lands after every message still held for
+/// the session, including a route that did not fit in the full queue.
+/// Mutation-red: pushing the end at the front delivers it before that route.
+#[tokio::test(start_paused = true)]
+async fn held_registration_end_follows_messages_ahead_of_the_peer_up() {
+    let mut rib = GatedRib::spawn();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    receive(&mut s1, first());
+    s1.process_read_buffer().await;
+    rib.release().await;
+
+    rib.hold_full();
+    receive(&mut s1, second());
+    s1.process_read_buffer().await;
+    tcp_fails(&mut s1).await;
+    let (client, _peer_again) = connected_stream_pair().await;
+    s1.test_install_stream(client);
+    establish_test_session(&mut s1, 65002).await;
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+
+    let forwarded = rib.forwarded_since(mark);
+    assert_eq!(
+        forwarded.first().map(|(kind, _)| *kind),
+        Some("RoutesReceived"),
+        "the held route stays ahead of the session end: {forwarded:?}"
+    );
+    assert_eq!(
+        forwarded.last().map(|(kind, _)| *kind),
+        Some("PeerDown"),
+        "the dropped epoch's end is last: {forwarded:?}"
+    );
+}
+
+/// A replacement that inherits a retired registering session's tail waits
+/// only for that tail: with room the registration goes straight through, and
+/// with a full queue it completes once the queue drains, after the old end.
+async fn replacement_after_a_held_registration_tail(queue_room: bool) {
+    let mut rib = GatedRib::spawn();
+    rib.hold_full();
+    let (s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    let registration = s1.established.registration().clone();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    if queue_room {
+        rib.release().await;
+    }
+    let mark = rib.forwarded.len();
+    let (_replacement, _remote) =
+        replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
+    rib.release().await;
+    let registered = rib
+        .forwarded_since(mark)
+        .iter()
+        .any(|(kind, id)| *kind == "PeerUp" && *id == 2);
+    assert!(registered, "the replacement registered after the tail");
+    if !queue_room {
+        let forwarded = rib.forwarded_since(mark);
+        let end = forwarded
+            .iter()
+            .position(|(kind, id)| *kind == "PeerDown" && *id == 1)
+            .expect("the old session end");
+        let peer_up = forwarded
+            .iter()
+            .position(|(kind, id)| *kind == "PeerUp" && *id == 2)
+            .expect("the replacement registration");
+        assert!(end < peer_up, "{forwarded:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_registers_after_a_held_tail_with_room() {
+    replacement_after_a_held_registration_tail(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_registers_after_a_held_tail_when_the_queue_drains() {
+    replacement_after_a_held_registration_tail(false).await;
+}
+
+/// A replacement whose inherited tail can never be delivered because the RIB
+/// is gone still shuts down instead of hanging.
+#[tokio::test(start_paused = true)]
+async fn replacement_does_not_hang_when_the_rib_is_gone_behind_the_tail() {
+    let rib = GatedRib::spawn();
+    rib.hold_full();
+    let (s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    let peer = s1.rib_peer();
+    let registration = s1.established.registration().clone();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    let (replacement, _remote) =
+        replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
+    drop(rib);
+    let _ = tokio::time::timeout(Duration::from_secs(1), replacement.shutdown())
+        .await
+        .expect("the replacement must not wait forever for a vanished RIB");
 }
 
 /// A BMP channel that never drains does not hold the teardown: the TCP fails
