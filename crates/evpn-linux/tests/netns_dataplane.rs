@@ -29,8 +29,9 @@
 
 #![cfg(target_os = "linux")]
 
+use std::io::Write as _;
 use std::net::IpAddr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rustbgpd_evpn::{
@@ -670,6 +671,9 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove() {
     let ns = NetnsFixture::create("vlan-fdb");
     let local_ip = "10.255.0.10";
     setup_vlan_aware_vxlan_topology(&ns, local_ip);
+    // A port without VLANs must not read as a gap in the VLAN list.
+    ns.exec("ip", &["link", "add", "bare0", "type", "dummy"]);
+    ns.exec("ip", &["link", "set", "bare0", "master", "brvlan"]);
 
     let exe = std::env::current_exe().expect("self-exe");
     let test_name = "linux_dataplane_programs_vlan_scoped_remote_mac_add_remove";
@@ -765,6 +769,32 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
     .await
     .expect("RemoveRemoteFdb vlan 20");
     assert_vlan_remote_fdb_absent("vxlan200", shared_mac, 20);
+
+    // A port or bridge that really has no VLANs is a verdict, not an
+    // unreadable list.
+    let vni = EvpnInstanceId::new(100).unwrap();
+    let del = |vid, dev: &[&str]| {
+        run(
+            "bridge",
+            &[&["vlan", "del", "vid", vid, "dev"], dev].concat(),
+        );
+    };
+    for (bridge_too, want) in [
+        (false, "has no VLAN inventory"),
+        (true, "does not carry VLAN 10"),
+    ] {
+        if bridge_too {
+            del("10", &["brvlan", "self"]);
+            del("20", &["brvlan", "self"]);
+        } else {
+            del("10", &["vxlan100"]);
+        }
+        let probes = dp.probe(&table).await.expect("probe without VLANs");
+        match probes.get(vni) {
+            Some(InstanceProbe::NotReady { reason }) if reason.contains(want) => {}
+            other => panic!("want {want:?}, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -2019,4 +2049,173 @@ async fn linux_dataplane_ignores_port_permanent_macs_inner() {
         ],
     );
     expect_aged(&mut rx, 200, static_mac_1).await;
+}
+
+/// Run one `ip` or `bridge` process over many commands.
+fn run_batch(tool: &str, commands: impl IntoIterator<Item = String>) {
+    let mut child = Command::new(tool)
+        .args(["-batch", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn batch");
+    let mut input = child.stdin.take().unwrap();
+    for command in commands {
+        writeln!(input, "{command}").expect("write batch command");
+    }
+    drop(input);
+    assert!(
+        child.wait().expect("batch").success(),
+        "{tool} -batch failed"
+    );
+}
+
+/// The kernel can leave a live port out of a list while a port listed
+/// before it goes away. A pass may be held then, but it must never read
+/// that port as gone or without VLANs.
+#[tokio::test]
+async fn linux_dataplane_keeps_live_ports_while_others_are_replaced() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("port-churn") {
+        tokio::time::timeout(Duration::from_secs(90), keeps_live_ports_inner())
+            .await
+            .expect("a kernel read never ended");
+        return;
+    }
+    let ns = NetnsFixture::create("port-churn");
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().expect("self-exe"))
+        .args(["--exact", "--nocapture"])
+        .arg("linux_dataplane_keeps_live_ports_while_others_are_replaced")
+        .env("RUSTBGPD_NETNS_INNER", "port-churn")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .expect("spawn inner");
+    assert!(status.success(), "inner test invocation failed");
+}
+
+async fn keeps_live_ports_inner() {
+    const ROUNDS: usize = 3;
+    const GROUPS: u32 = 100;
+    const GROUP_PORTS: u32 = 3;
+    const VNIS: u32 = 100;
+    // Separate VLANs on each VXLAN port. They make the VLAN list long, so
+    // the kernel sends it in many parts and a deletion can fall in between.
+    const EXTRA_VLANS: u32 = 100;
+    // VNI 1000 + i on VLAN 2 + i.
+    let vlan = |i: u32| u16::try_from(2 + i).unwrap();
+
+    let mut table = EvpnInstanceTable::new();
+    for i in 0..VNIS {
+        let vni = EvpnInstanceId::new(1000 + i).unwrap();
+        let instance = EvpnInstance::new(
+            vni,
+            rd_for(vni),
+            vec![RouteTarget::TwoOctetAs {
+                asn: 65001,
+                value: 1000 + i,
+            }],
+            "10.255.0.10".parse().unwrap(),
+            Some("brvlan".into()),
+            false,
+        )
+        .unwrap()
+        .with_bridge_vlan(Some(BridgeVlan::new(vlan(i).into()).unwrap()));
+        table.insert(instance).unwrap();
+    }
+
+    // Device group 1 holds the VXLAN ports, the next ones the other ports.
+    // Deleting a group is one step for the kernel, so a list that it
+    // interrupts skips as many live ports as the group had.
+    let add_group = |group: u32| {
+        (0..GROUP_PORTS).flat_map(move |i| {
+            [
+                format!("link add p{group}x{i} type dummy"),
+                format!("link set p{group}x{i} group {group} master brvlan"),
+            ]
+        })
+    };
+    run_batch(
+        "ip",
+        [
+            "addr add 10.255.0.10/32 dev lo".to_owned(),
+            "link add brvlan type bridge vlan_filtering 1 vlan_default_pvid 0".to_owned(),
+            "link set brvlan up".to_owned(),
+        ]
+        .into_iter()
+        .chain((2..2 + GROUPS).flat_map(add_group)),
+    );
+    run_batch(
+        "bridge",
+        (0..VNIS).map(|i| format!("vlan add vid {} dev brvlan self", vlan(i))),
+    );
+
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    let (mut probes, mut false_not_ready) = (0, 0);
+    let (mut snapshots, mut missing_ports) = (0, 0);
+    for _ in 0..ROUNDS {
+        // A new link goes to the end of the kernel's list, so put the VXLAN
+        // ports behind the ports this round replaces.
+        run_batch(
+            "ip",
+            (0..VNIS).flat_map(|i| {
+                [
+                    format!(
+                        "link add vx{i} type vxlan id {} local 10.255.0.10 dstport 4789 nolearning",
+                        1000 + i
+                    ),
+                    format!("link set vx{i} group 1 master brvlan up"),
+                ]
+            }),
+        );
+        run_batch(
+            "bridge",
+            (0..VNIS).flat_map(|i| {
+                std::iter::once(vlan(i).into())
+                    .chain((0..EXTRA_VLANS).map(|extra| 1000 + 2 * extra))
+                    .map(move |vid: u32| format!("vlan add vid {vid} dev vx{i}"))
+            }),
+        );
+        let replace = tokio::task::spawn_blocking(move || {
+            run_batch(
+                "ip",
+                (2..2 + GROUPS).flat_map(|group| {
+                    std::iter::once(format!("link del group {group}")).chain(add_group(group))
+                }),
+            );
+        });
+        while !replace.is_finished() {
+            if let Ok(verdicts) = dp.probe(&table).await {
+                probes += 1;
+                false_not_ready += (0..VNIS)
+                    .filter(|i| {
+                        let vni = EvpnInstanceId::new(1000 + i).unwrap();
+                        !matches!(verdicts.get(vni), Some(InstanceProbe::Ready))
+                    })
+                    .count();
+            }
+            if let Ok(snapshot) = dp.dump_snapshot().await {
+                snapshots += 1;
+                let listed = &snapshot.links["brvlan"].port_vlan_inventory;
+                missing_ports += (0..VNIS)
+                    .filter(|&i| {
+                        !listed
+                            .iter()
+                            .any(|port| port.vlans.iter().any(|row| row.vid == vlan(i)))
+                    })
+                    .count();
+            }
+        }
+        replace.await.expect("replace ports");
+        run_batch("ip", ["link del group 1".to_owned()]);
+    }
+    println!(
+        "{probes} probes, {false_not_ready} false not ready; \
+         {snapshots} snapshots, {missing_ports} missing live ports"
+    );
+    assert_eq!((false_not_ready, missing_ports), (0, 0));
+    assert!(probes > 0 && snapshots > 0, "every pass was held");
 }
