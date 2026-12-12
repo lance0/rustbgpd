@@ -402,6 +402,32 @@ fn state_has_noarp(state: NeighbourState) -> bool {
     }
 }
 
+/// Confirm one L3VXLAN Router-MAC FDB row via a keyed `RTM_GETNEIGH` lookup
+/// (`bridge fdb get <router_mac> dev <l3vxlan> self`).
+pub(crate) async fn lookup_l3_vxlan_fdb(
+    request: &mut FdbRequest,
+    vrf_id: IpVrfId,
+    l3vxlan_ifindex: u32,
+    router_mac: MacAddress,
+) -> Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError> {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = AddressFamily::Bridge;
+    msg.header.ifindex = l3vxlan_ifindex;
+    msg.header.flags = NeighbourFlags::Own;
+    msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
+        router_mac.octets().to_vec(),
+    ));
+    let Some(row) = request.lookup_neighbour("L3VXLAN FDB", msg).await? else {
+        return Ok(crate::dataplane::L3VxlanFdbLookup::Absent);
+    };
+    let managed = HashMap::from([(l3vxlan_ifindex, vrf_id)]);
+    if let Some((_, adopted)) = classify_adoption_l3vxlan_fdb(&row, &managed) {
+        Ok(crate::dataplane::L3VxlanFdbLookup::Owned(adopted.target))
+    } else {
+        Ok(crate::dataplane::L3VxlanFdbLookup::Foreign)
+    }
+}
+
 /// Walk all three kernel surfaces and collect marker-matching rows.
 ///
 /// Returns `Some(empty)` immediately when neither IP-VRFs nor prior

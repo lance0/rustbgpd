@@ -62,6 +62,7 @@ class ReceiptTest(unittest.TestCase):
                 "l3_route_event",
                 "l3_single_path_cycle",
                 "l3_foreign_route_cycle",
+                "l3_router_mac_fdb_drift",
             ),
         )
 

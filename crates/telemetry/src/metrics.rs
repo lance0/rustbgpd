@@ -1377,6 +1377,7 @@ struct BgpMetricsInner {
     evpn_managed_netdev_state: IntGaugeVec,
     evpn_fdb_nhg_drift_members_repaired: IntCounter,
     evpn_fdb_nhg_drift_groups_replaced: IntCounter,
+    evpn_fdb_nhg_drift_l3_fdb_repaired: IntCounter,
     evpn_fdb_nhg_orphans_cleaned: IntCounter,
     evpn_fdb_nhg_drift_disabled: IntCounter,
     evpn_fdb_nhg_census_deferred: IntCounter,
@@ -3654,6 +3655,12 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let evpn_fdb_nhg_drift_l3_fdb_repaired = IntCounter::new(
+            "evpn_fdb_nhg_drift_l3_fdb_repaired_total",
+            "L3VXLAN Router-MAC FDB rows (group-backed or single-destination) repaired after kernel drift.",
+        )
+        .expect("valid metric definition");
+
         let evpn_fdb_nhg_orphans_cleaned = IntCounter::new(
             "evpn_fdb_nhg_orphans_cleaned_total",
             "Adopted / unreferenced rustbgpd-tagged FDB nexthops cleaned up by ADR-0059 GC.",
@@ -4577,6 +4584,9 @@ impl BgpMetrics {
             .register(Box::new(evpn_fdb_nhg_drift_groups_replaced.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(evpn_fdb_nhg_drift_l3_fdb_repaired.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(evpn_fdb_nhg_orphans_cleaned.clone()))
             .expect("metric not already registered");
         registry
@@ -4915,6 +4925,7 @@ impl BgpMetrics {
             evpn_managed_netdev_state,
             evpn_fdb_nhg_drift_members_repaired,
             evpn_fdb_nhg_drift_groups_replaced,
+            evpn_fdb_nhg_drift_l3_fdb_repaired,
             evpn_fdb_nhg_orphans_cleaned,
             evpn_fdb_nhg_drift_disabled,
             evpn_fdb_nhg_census_deferred,
@@ -8359,6 +8370,14 @@ impl BgpMetrics {
         self.0.evpn_fdb_nhg_drift_groups_replaced.inc_by(delta);
     }
 
+    /// Increment repaired L3VXLAN Router-MAC FDB row counter.
+    pub fn add_evpn_fdb_nhg_drift_l3_fdb_repaired(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.0.evpn_fdb_nhg_drift_l3_fdb_repaired.inc_by(delta);
+    }
+
     /// Increment cleaned FDB-NHG orphan counter.
     pub fn add_evpn_fdb_nhg_orphans_cleaned(&self, delta: u64) {
         if delta == 0 {
@@ -11506,6 +11525,7 @@ mod tests {
         let m = BgpMetrics::new();
         m.add_evpn_fdb_nhg_drift_members_repaired(2);
         m.add_evpn_fdb_nhg_drift_groups_replaced(3);
+        m.add_evpn_fdb_nhg_drift_l3_fdb_repaired(8);
         m.add_evpn_fdb_nhg_orphans_cleaned(4);
         m.add_evpn_fdb_nhg_drift_disabled(1);
         m.add_evpn_fdb_nhg_census_deferred(7);
@@ -11517,6 +11537,7 @@ mod tests {
 
         assert_eq!(m.0.evpn_fdb_nhg_drift_members_repaired.get(), 2);
         assert_eq!(m.0.evpn_fdb_nhg_drift_groups_replaced.get(), 3);
+        assert_eq!(m.0.evpn_fdb_nhg_drift_l3_fdb_repaired.get(), 8);
         assert_eq!(m.0.evpn_fdb_nhg_orphans_cleaned.get(), 4);
         assert_eq!(m.0.evpn_fdb_nhg_drift_disabled.get(), 1);
         assert_eq!(m.0.evpn_fdb_nhg_census_deferred.get(), 7);
@@ -11526,6 +11547,7 @@ mod tests {
         let text = gather_text(&m);
         assert!(text.contains("evpn_fdb_nhg_drift_members_repaired_total 2"));
         assert!(text.contains("evpn_fdb_nhg_drift_groups_replaced_total 3"));
+        assert!(text.contains("evpn_fdb_nhg_drift_l3_fdb_repaired_total 8"));
         assert!(text.contains("evpn_fdb_nhg_orphans_cleaned_total 4"));
         assert!(text.contains("evpn_fdb_nhg_census_deferred_total 7"));
         assert!(text.contains("evpn_fdb_single_dst_adopted_total 5"));

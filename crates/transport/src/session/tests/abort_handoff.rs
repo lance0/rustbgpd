@@ -917,7 +917,6 @@ async fn replacement_follows_every_pending_end() {
     let (reply, _accepted) = oneshot::channel();
     let _ = s2
         .handle_command(PeerCommand::UpdateExportPolicy {
-            install: crate::ImportPolicyInstall::Change,
             policy: None,
             reply,
         })
@@ -1655,7 +1654,6 @@ async fn a_new_export_policy_leaves_the_held_session_ends_in_place() {
         let (reply, accepted) = oneshot::channel();
         let _ = session
             .handle_command(PeerCommand::UpdateExportPolicy {
-                install: crate::ImportPolicyInstall::Restore,
                 policy: policy.map(Box::new),
                 reply,
             })

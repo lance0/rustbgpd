@@ -211,8 +211,8 @@ servicing above; the whole session waits on channel admission:
 - the runtime-config IPv6 unicast unlock, which reserves a slot before its
   acknowledgement;
 - an operator replay's `ReplayPeerOutbound`, which runs only with nothing
-  held, waits under the replay deadline and answers state snapshots
-  meanwhile.
+  held (widened by the 2026-12-12 amendment), waits under the replay deadline
+  and answers state snapshots meanwhile.
 
 Draining outbound while parked bounds the writer queue by its existing
 limits: 4096 frames, at most 16 MiB of standard messages or just under
@@ -467,7 +467,7 @@ two rules of a full channel do not apply to it:
 
 When the channel is also full, the full-channel rules apply unchanged.
 
-### 2026-12-12 — A policy change is refused before it starts, and its undo never waits
+### 2026-12-12 — An export change is refused before it starts, and no undo waits
 
 A session that holds peer input for a full channel refused every policy and
 runtime-limit update, and an export-policy update was acknowledged only once
@@ -486,18 +486,24 @@ replace them.
   within their own budgets, as before. Import-policy and limit edits make no
   such check, and neither do `honor_graceful_shutdown` and `honor_blackhole`,
   whose neighbors share one RIB budget and are reported in a partial result.
-- **Only a change is refused.** A session that holds peer input still refuses
-  a new import or export policy, a graceful-shutdown change and a new limit
-  with no effect. It takes a restore, and it takes a limit that follows a
-  policy step it accepted in the same edit, since refusing either would leave
-  the edit half applied. A session that holds only its own export-policy report
-  holds no peer input and refuses nothing.
+- **Only a change of import policy or limits is refused.** A session that
+  holds peer input still refuses a new import policy, a graceful-shutdown
+  change and a new limit with no effect. It takes a restore, and it takes a
+  limit that follows a policy step it accepted in the same edit, since refusing
+  either would leave the edit half applied. It takes every export policy for the
+  same reason: the export step can follow an accepted import step, and it
+  changes nothing about the held input.
 - **The export reply does not wait.** The session installs an export policy
   and answers at once. Its report to the RIB waits for room like any other
   message and takes a newer policy in place, as does a `PeerUp` still held. The
   peer manager's own RIB command also records the policy for a session that has
   yet to register, so the report's position no longer matters. If the RIB has
   exited, the session restores its previous policy and the update fails.
+
+A session that holds only its own export-policy report holds no peer input, so
+it refuses no change, and an operator replay can now run while that report
+waits. The replay keeps its deadline and still answers state snapshots. New
+peer input stays unread meanwhile, as with anything held.
 
 A session held only for the fleet-wide bound applies every change, as the
 2026-11-28 amendment says; its export-policy update is now acknowledged at

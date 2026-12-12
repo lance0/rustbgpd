@@ -1786,19 +1786,16 @@ impl PeerSession {
             // a reload's policy and runtime-config changes still apply. Any
             // RIB message they produce queues behind the held input.
             //
-            // Only a change can be refused. A restore, or a runtime-config
-            // step that completes an edit whose policy step this session
-            // already took, has no prior state to leave in place. Both apply
-            // without room in the RIB; only the reply to an IPv6 unicast
-            // unlock still waits for it.
+            // An export policy is never refused: it changes nothing about the
+            // held input, and its report waits behind that input. Of the
+            // rest, only a change can be refused. An import restore, or a
+            // runtime-config step that completes an edit whose policy step
+            // this session already took, has no prior state to leave in
+            // place. All apply without room in the RIB; only the reply to an
+            // IPv6 unicast unlock still waits for it.
             let fleet_paced = self.held_for_fleet_only();
             match cmd {
                 PeerCommand::UpdateImportPolicy {
-                    install: ImportPolicyInstall::Change,
-                    reply,
-                    ..
-                }
-                | PeerCommand::UpdateExportPolicy {
                     install: ImportPolicyInstall::Change,
                     reply,
                     ..
@@ -2182,7 +2179,7 @@ impl PeerSession {
                 self.answer_import_policy_term_hits(reply);
                 ControlFlow::Continue(())
             }
-            PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
+            PeerCommand::UpdateExportPolicy { policy, reply } => {
                 // Answered at once, with or without room in the RIB: the
                 // peer manager owns the outbound commit, and its own command
                 // also records the policy for a session that has still to

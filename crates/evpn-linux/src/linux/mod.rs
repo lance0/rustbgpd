@@ -665,6 +665,16 @@ impl Dataplane for LinuxDataplane {
         l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs, prior_tables).await
     }
 
+    async fn lookup_l3_vxlan_fdb(
+        &mut self,
+        vrf_id: IpVrfId,
+        l3vxlan_ifindex: u32,
+        router_mac: MacAddress,
+    ) -> Result<crate::dataplane::L3VxlanFdbLookup, DataplaneError> {
+        l3_adoption::lookup_l3_vxlan_fdb(&mut self.fdb_request, vrf_id, l3vxlan_ifindex, router_mac)
+            .await
+    }
+
     async fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,
@@ -936,16 +946,8 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         nh_id: u32,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb_nhg::apply_install_fdb_nhg_row(
-            &self.handle,
-            &mut self.fdb_request,
-            &cache,
-            vni,
-            mac,
-            vlan,
-            nh_id,
-        )
-        .await
+        fdb_nhg::apply_install_fdb_nhg_row(&mut self.fdb_request, &cache, vni, mac, vlan, nh_id)
+            .await
     }
 
     async fn remove_fdb_nhg_row(
@@ -953,17 +955,11 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         vni: rustbgpd_evpn::EvpnInstanceId,
         mac: rustbgpd_evpn::MacAddress,
         vlan: Option<u16>,
+        nh_id: Option<u32>,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb_nhg::apply_remove_fdb_nhg_row(
-            &self.handle,
-            &mut self.fdb_request,
-            &cache,
-            vni,
-            mac,
-            vlan,
-        )
-        .await
+        fdb_nhg::apply_remove_fdb_nhg_row(&mut self.fdb_request, &cache, vni, mac, vlan, nh_id)
+            .await
     }
 
     async fn install_l3_fdb_nhg_row(
