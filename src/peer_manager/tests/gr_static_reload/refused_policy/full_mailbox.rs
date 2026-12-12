@@ -777,6 +777,71 @@ async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
     assert_eq!(managed.max_prefixes, Some(5_000));
 }
 
+/// A reload applies a neighbor's policies and its limits in separate steps.
+/// Routes the session has to hold between the two must not undo the reload once
+/// the session took its policy; a limit that is its first step is still refused.
+async fn a_generation_limit_when_routes_become_held_before_it(policy: bool) {
+    let mut config = plain();
+    config.peer_group = Some("edge".to_string());
+    let mut front = Box::pin(Front::new(config)).await;
+    let metrics = front.metrics();
+    let gate = stop_at(&mut front.f.mgr, |command| {
+        matches!(command, PeerCommand::UpdateRuntimeConfig { .. })
+    });
+    let mut candidate = front.f.mgr.current_config.clone();
+    for neighbor in candidate.neighbors.all_mut() {
+        if neighbor.address == SOURCE.to_string() {
+            neighbor.max_prefixes = Some(5_000);
+            if policy {
+                neighbor.export_policy_chain = vec!["deny-all".to_string()];
+            }
+        }
+    }
+    let actions = plan_reload_peer_actions(&front.f.mgr.current_config, &candidate).unwrap();
+    let outcome = Box::pin(with_the_first_session_busy(
+        (&front.mailbox, &mut front.source, &metrics),
+        gate,
+        Busy::HoldsRoutes,
+        front.f.mgr.apply_reload_generation(
+            candidate,
+            actions,
+            PreparedDatasetGeneration::default(),
+        ),
+    ))
+    .await;
+    let class = match &outcome {
+        ReloadGenerationOutcome::Applied(_) => Class::Applied,
+        ReloadGenerationOutcome::RejectedNoEffect(_) => Class::NoEffect,
+        ReloadGenerationOutcome::FullyCompensated(_) => Class::Compensated,
+        ReloadGenerationOutcome::CompensationAmbiguous(_) => Class::Fences,
+    };
+    let expected = if policy {
+        Left {
+            manager: (false, true),
+            session: (false, true),
+            rib_export: true,
+            ..undone(Class::Applied)
+        }
+    } else {
+        undone(Class::Compensated)
+    };
+    assert_eq!(front.left(class).await, expected, "{outcome:?}");
+    assert_eq!(
+        front.f.mgr.peers[&key(SOURCE)].max_prefixes,
+        policy.then_some(5_000)
+    );
+}
+
+#[tokio::test]
+async fn a_generation_applies_when_routes_become_held_after_its_policy_step() {
+    Box::pin(a_generation_limit_when_routes_become_held_before_it(true)).await;
+}
+
+#[tokio::test]
+async fn a_generation_limit_without_a_policy_step_is_refused_while_routes_are_held() {
+    Box::pin(a_generation_limit_when_routes_become_held_before_it(false)).await;
+}
+
 /// What a generation changed on the real session before a later step failed.
 #[derive(Clone, Copy, Debug)]
 enum Step {
