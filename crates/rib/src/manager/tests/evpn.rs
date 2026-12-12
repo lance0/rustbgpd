@@ -5203,11 +5203,15 @@ fn evpn_local_ownership_svi_and_originator_all_orders_and_api() {
         let mut shared = SharedEvpnKey::start(first, second);
         assert_eq!(shared.inject(21, second), Ok(()));
         shared.assert_daemon_route(21, true, "owner updated");
+        assert_eq!(shared.withdraw(second), Ok(()));
+        shared.assert_daemon_route(10, true, "owner withdrew after an update");
+        assert_eq!(shared.inject(22, second), Ok(()));
+        shared.assert_daemon_route(22, true, "former owner advertised again");
         assert_eq!(shared.inject(11, first), Ok(()));
         shared.assert_daemon_route(11, true, "displaced role advertised again");
         assert_eq!(shared.manager.local_evpn_owners.len(), 1);
         assert_eq!(shared.withdraw(first), Ok(()));
-        shared.assert_daemon_route(21, true, "new owner withdrew");
+        shared.assert_daemon_route(22, true, "new owner withdrew");
         assert_eq!(shared.withdraw(second), Ok(()));
         shared.assert_gone("both withdrew");
 
