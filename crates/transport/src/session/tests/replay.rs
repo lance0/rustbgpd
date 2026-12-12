@@ -24,6 +24,62 @@ async fn replay_live_rib_admission_serves_bounded_reads() {
     exercise_live_replay_admission(ReplayAdmissionWait::Rib).await;
 }
 
+/// A replay tells the collector to start over before it waits for the RIB, and
+/// does not advance what the session already holds for the RIB. Behind any held
+/// message, the session's own export-policy report included, it is refused at
+/// once, before the collector hears of it. It runs once the report is in.
+#[tokio::test(start_paused = true)]
+async fn a_replay_behind_a_held_export_report_is_refused_without_effect() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_out = true;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    while bmp_rx.try_recv().is_ok() {}
+    let rib_tx = session.rib_tx.clone();
+    let slots = rib_tx.reserve_many(rib_tx.capacity()).await.unwrap();
+    let (reply, mut answer) = oneshot::channel();
+    let export = PeerCommand::UpdateExportPolicy {
+        policy: Some(Box::new(rustbgpd_policy::PolicyChain::new(vec![]))),
+        reply,
+    };
+    assert!(session.handle_command(export).await.is_continue());
+    assert_eq!(answer.try_recv(), Ok(Ok(())));
+    assert_eq!(session.rib_backlog.len(), 1, "only the report is held");
+
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::ReplayOutbound { reply };
+    assert!(session.handle_command(command).await.is_continue());
+    let refused = answer.try_recv();
+    assert!(
+        matches!(&refused, Ok(Err(PeerCommandError::ReplayUnavailable(reason)))
+            if reason.contains("pending RIB admission")),
+        "{refused:?}"
+    );
+    assert!(bmp_rx.try_recv().is_err(), "the collector heard nothing");
+    assert!(!session.replay_eor_suppressed);
+
+    drop(slots);
+    session.flush_rib_backlog().await;
+    let (reply, _answer) = oneshot::channel();
+    {
+        let admission = session.handle_command(PeerCommand::ReplayOutbound { reply });
+        tokio::pin!(admission);
+        let waits = poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx))).await;
+        assert!(waits.is_pending(), "it waits for the collector");
+    }
+    assert!(matches!(
+        bmp_rx.try_recv(),
+        Ok(BmpEvent::OutboundReplayBegin { .. })
+    ));
+    let writer = session.writer_join.take().unwrap();
+    writer.abort();
+    let _ = writer.await;
+}
+
 /// A replay that earlier owned work queued ahead of a snapshot hands that
 /// snapshot over at once when its own admission wait begins, rather than
 /// after admission or the replay window.

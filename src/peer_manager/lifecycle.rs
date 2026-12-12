@@ -2031,6 +2031,7 @@ impl PeerManager {
         let outcome = self
             .hot_update_peer_in_place_owned_inner(
                 config,
+                false,
                 &mut super::policy::CleanStateQueryWindow::default(),
             )
             .await;
@@ -2045,9 +2046,11 @@ impl PeerManager {
 
     /// [`Self::hot_update_peer_in_place_owned`] without its own scope: a
     /// reload generation collects the claim and settles at its commit point.
+    /// `after_policy_step` is that of [`Self::hot_update_peer_in_place`].
     pub(super) async fn hot_update_peer_in_place_owned_inner(
         &mut self,
         config: PeerManagerNeighborConfig,
+        after_policy_step: bool,
         window: &mut super::policy::CleanStateQueryWindow,
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
@@ -2091,6 +2094,7 @@ impl PeerManager {
             .hot_update_peer_in_place(
                 config,
                 rustbgpd_transport::ImportPolicyInstall::Change,
+                after_policy_step,
                 window,
             )
             .await
@@ -2130,12 +2134,15 @@ impl PeerManager {
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
     /// prior (compensation), which is never refused for missing Route Refresh.
+    /// `after_policy_step` states that the same edit already installed a policy
+    /// on this session, so its limits can no longer be refused without effect.
     /// `window` is the retry allowance the owning operation shares across its
     /// peers.
     pub(super) async fn hot_update_peer_in_place(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
+        after_policy_step: bool,
         window: &mut super::policy::CleanStateQueryWindow,
     ) -> Result<(), PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
@@ -2242,7 +2249,9 @@ impl PeerManager {
                     // A refusal leaves the whole update without effect only
                     // when this is its first step. Once the session took the
                     // policy step, its limits follow whatever it holds.
-                    !policies_changed && install == rustbgpd_transport::ImportPolicyInstall::Change,
+                    !policies_changed
+                        && !after_policy_step
+                        && install == rustbgpd_transport::ImportPolicyInstall::Change,
                     PEER_POLICY_UPDATE_TIMEOUT,
                 )
                 .await

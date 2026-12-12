@@ -1824,12 +1824,6 @@ impl PeerSession {
                     let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
                     return ControlFlow::Continue(());
                 }
-                PeerCommand::ReplayOutbound { reply } => {
-                    let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
-                        "outbound replay requires pending RIB admission to finish".into(),
-                    )));
-                    return ControlFlow::Continue(());
-                }
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
                 | PeerCommand::ShutdownUnlessConnected { reply, ticket }
                 | PeerCommand::CollisionDumpUnlessEstablished { reply, ticket }
@@ -2100,6 +2094,14 @@ impl PeerSession {
                     add_path_receive_families,
                 };
                 let _ = reply.send(state);
+                ControlFlow::Continue(())
+            }
+            // The replay waits for a RIB slot of its own and does not advance
+            // what is held, which may already have reserved the next one.
+            PeerCommand::ReplayOutbound { reply } if !self.rib_backlog.is_empty() => {
+                let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
+                    "outbound replay requires pending RIB admission to finish; retry".into(),
+                )));
                 ControlFlow::Continue(())
             }
             PeerCommand::ReplayOutbound { reply } => {
