@@ -4847,6 +4847,7 @@ fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> Str
             | "[policy] rpol_files"
             | "[policy.datasets]"
             | "[policy.explain]"
+            | "[policy.explain], [policy.reject_retention]"
             | "[policy.import_chain]"
             | "[policy.export_chain]"
     ) {
@@ -9999,6 +10000,29 @@ mod tests {
         assert_eq!(record.reason_code, "unsupported_compound");
         assert_eq!(record.failure_target, "[[dynamic_neighbors]]");
         assert!(!format!("{record:?}").contains("private text"));
+    }
+
+    #[test]
+    fn failed_policy_snapshot_sync_receipt_names_every_changed_section() {
+        for (explain, retention, expected) in [
+            (true, false, "[policy.explain]"),
+            (false, true, "[policy.reject_retention]"),
+            (true, true, "[policy.explain], [policy.reject_retention]"),
+        ] {
+            let target = reload::policy_snapshot_sync_target(explain, retention);
+            let outcome: Result<
+                Result<SighupAuthority, SighupReloadError>,
+                tokio::task::JoinError,
+            > = Ok(Err(SighupReloadError::Failed(reload::ReloadStepFailure {
+                bucket: "policy.explain.sync",
+                target,
+                error: ReloadStepError::Rejected("sync failed".to_string()),
+            })));
+            let record =
+                last_sighup_record(SystemTime::now(), &outcome, &SighupReloadTrace::default());
+            assert_eq!(record.failure_bucket, "policy.explain.sync");
+            assert_eq!(record.failure_target, expected);
+        }
     }
 
     #[test]
