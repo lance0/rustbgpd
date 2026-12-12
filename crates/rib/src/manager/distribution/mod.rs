@@ -1052,6 +1052,26 @@ struct ResidualOutcome {
     pass_max: Option<std::time::Duration>,
 }
 
+/// First occurrence and then each power of two. `None` means the manager has
+/// no live-session record (a direct test caller); those log every time.
+fn orf_warn_due(
+    live_sessions: &mut HashMap<PeerId, Vec<super::LiveSessionRecord>>,
+    peer: PeerId,
+    family: (Afi, Safi),
+    kind: crate::orf::OrfWarnKind,
+) -> (bool, u64) {
+    let Some(record) = live_sessions
+        .get_mut(&peer)
+        .and_then(|sessions| sessions.last_mut())
+    else {
+        return (true, 0);
+    };
+    let counts = record.orf_warn_counts.entry(family).or_default();
+    let count = &mut counts[kind as usize];
+    *count = count.saturating_add(1);
+    (count.is_power_of_two(), *count)
+}
+
 impl RibManager {
     /// Whether the member's resolved prior slot — RFC 7947 fallback
     /// included — was admitted to its wire.
@@ -10854,12 +10874,21 @@ impl RibManager {
                 prefix: None,
             };
             let _ = filter.apply(&[remove_all]);
-            warn!(
-                %peer,
-                ?family,
-                when_to_refresh = value,
-                "unknown ORF When-to-refresh — installed ORF list for this type reset"
+            let (warn, warning_messages) = orf_warn_due(
+                &mut self.live_sessions,
+                peer,
+                family,
+                crate::orf::OrfWarnKind::UnknownWhen,
             );
+            if warn {
+                warn!(
+                    warning_messages,
+                    %peer,
+                    ?family,
+                    when_to_refresh = value,
+                    "unknown ORF When-to-refresh — installed ORF list for this type reset"
+                );
+            }
             reset = true;
         } else {
             for entries in groups {
@@ -10871,34 +10900,74 @@ impl RibManager {
                         // allows it) but can never match. Report it;
                         // rejecting it would flush the list and fail open to
                         // permit-all.
-                        let unmatchable: Vec<String> = entries
+                        let unmatchable_count = entries
                             .iter()
                             .filter(|entry| entry.action == OrfAction::Add)
-                            .filter_map(|entry| {
-                                let prefix = entry.prefix?;
-                                crate::orf::unmatchable_window(
-                                    &prefix,
-                                    entry.min_len,
-                                    entry.max_len,
-                                )
-                                .then(|| {
-                                    format!("{prefix} min {} max {}", entry.min_len, entry.max_len)
+                            .filter(|entry| {
+                                entry.prefix.is_some_and(|prefix| {
+                                    crate::orf::unmatchable_window(
+                                        &prefix,
+                                        entry.min_len,
+                                        entry.max_len,
+                                    )
                                 })
                             })
-                            .collect();
-                        if !unmatchable.is_empty() {
-                            warn!(
-                                %peer,
-                                ?family,
-                                entries = ?unmatchable,
-                                "ORF entry installed but can never match — max length below prefix length"
+                            .count();
+                        if unmatchable_count > 0 {
+                            let (warn, warning_messages) = orf_warn_due(
+                                &mut self.live_sessions,
+                                peer,
+                                family,
+                                crate::orf::OrfWarnKind::Unmatchable,
                             );
+                            if warn {
+                                let examples: Vec<String> = entries
+                                    .iter()
+                                    .filter(|entry| entry.action == OrfAction::Add)
+                                    .filter_map(|entry| {
+                                        let prefix = entry.prefix?;
+                                        crate::orf::unmatchable_window(
+                                            &prefix,
+                                            entry.min_len,
+                                            entry.max_len,
+                                        )
+                                        .then(|| {
+                                            format!(
+                                                "{prefix} min {} max {}",
+                                                entry.min_len, entry.max_len
+                                            )
+                                        })
+                                    })
+                                    .take(3)
+                                    .collect();
+                                warn!(
+                                    warning_messages,
+                                    %peer,
+                                    ?family,
+                                    examples = ?examples,
+                                    omitted = unmatchable_count.saturating_sub(examples.len()),
+                                    "ORF entries installed but can never match — max length below prefix length"
+                                );
+                            }
                         }
                     }
                     Err(crate::orf::OrfApplyError::Malformed) => {
                         applied = true;
                         reset = true;
-                        warn!(%peer, ?family, "malformed ORF entry — installed ORF list for this type reset");
+                        let (warn, warning_messages) = orf_warn_due(
+                            &mut self.live_sessions,
+                            peer,
+                            family,
+                            crate::orf::OrfWarnKind::Malformed,
+                        );
+                        if warn {
+                            warn!(
+                                warning_messages,
+                                %peer,
+                                ?family,
+                                "malformed ORF entry — installed ORF list for this type reset"
+                            );
+                        }
                     }
                     Err(crate::orf::OrfApplyError::Capacity) => {
                         rejected = true;
@@ -10906,13 +10975,22 @@ impl RibManager {
                             &peer.label(),
                             rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
                         );
-                        warn!(
-                            %peer,
-                            ?family,
-                            limit = crate::orf::MAX_ORF_ENTRIES,
-                            installed = filter.len(),
-                            "ORF entry limit exceeded — update rejected, installed filter retained"
+                        let (warn, warning_messages) = orf_warn_due(
+                            &mut self.live_sessions,
+                            peer,
+                            family,
+                            crate::orf::OrfWarnKind::Capacity,
                         );
+                        if warn {
+                            warn!(
+                                warning_messages,
+                                %peer,
+                                ?family,
+                                limit = crate::orf::MAX_ORF_ENTRIES,
+                                installed = filter.len(),
+                                "ORF entry limit exceeded — update rejected, installed filter retained"
+                            );
+                        }
                     }
                 }
             }

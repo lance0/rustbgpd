@@ -2030,6 +2030,25 @@ impl Config {
         Ok(out)
     }
 
+    /// Configured ADR-0085 recovery delays of every interface-bound
+    /// segment, keyed by interface and ESI text, with the default filled
+    /// in. Unlike [`Self::resolve_es_link_bindings`] this sees an
+    /// `auto-lacp` segment before its ESI is ready, so a delay-only edit
+    /// there is still a binding change.
+    pub(crate) fn es_link_recovery_delays(&self) -> BTreeMap<(&str, &str), u64> {
+        self.ethernet_segments
+            .iter()
+            .filter_map(|cfg| {
+                let interface = cfg.interface.as_deref()?;
+                Some((
+                    (interface, cfg.esi.as_str()),
+                    cfg.recovery_delay_seconds
+                        .unwrap_or(DEFAULT_ES_RECOVERY_DELAY_SECS),
+                ))
+            })
+            .collect()
+    }
+
     /// ADR-0140: the core-isolation view of this config — the
     /// `[evpn_core_isolation]` table when present, and every bound
     /// segment keyed by interface with its configured ESI text, resolved

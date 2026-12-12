@@ -2773,6 +2773,7 @@ impl RibManager {
             suspended_orf: None,
             registration_orf_refresh: [false; 2],
             negotiated_llgr_families,
+            orf_warn_counts: std::collections::HashMap::new(),
             gr_context: self.pending_peer_gr_context.remove(&(peer, session_id)),
             exact_export_encoder,
             evpn_end_of_rib: false,

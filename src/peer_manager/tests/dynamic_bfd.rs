@@ -522,7 +522,14 @@ fn runtime_crud_and_transactions_cannot_change_range_bfd() {
         config.clone(),
     );
     let error = mgr.delete_dynamic_range("127.0.0.0/8").unwrap_err();
-    assert!(error.to_string().contains("runs BFD"), "{error}");
+    assert!(
+        matches!(
+            &error,
+            rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
+                if reason.contains("runs BFD")
+        ),
+        "{error}"
+    );
     assert_eq!(mgr.current_config.dynamic_neighbors.len(), 1);
 
     let unchanged = super::super::bfd::dynamic_range_bfd_unchanged;
