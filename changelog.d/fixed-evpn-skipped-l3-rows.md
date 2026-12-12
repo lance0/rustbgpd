@@ -6,3 +6,6 @@
   drops its record. If a lookup fails, it keeps the record and tries again. If
   a lookup cannot settle it, for example because a more specific route hides
   the prefix, the record is dropped after three reads without the entry.
+- When the paths of a Type 5 route change, the daemon no longer overwrites
+  another program's route that replaced ours and that a full read left out, if
+  looking up the withdrawn route finds it.

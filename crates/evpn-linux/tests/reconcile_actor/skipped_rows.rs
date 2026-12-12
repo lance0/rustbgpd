@@ -20,6 +20,17 @@ fn spawn_l3() -> Harness {
     h
 }
 
+async fn publish_l3_report(
+    h: &mut Harness,
+    generation: u64,
+    routes: RemoteIpPrefixTable,
+) -> rustbgpd_evpn::DataplaneReport {
+    h.intent_tx
+        .send(l3_intent(generation, l3_ip_vrfs(), routes))
+        .unwrap();
+    wait_for_generation(h, generation).await
+}
+
 /// The next L3 read leaves out every row.
 fn skip_all_l3(h: &Harness) {
     h.handle.edit_next_l3_dump(|dump| {
@@ -384,6 +395,67 @@ async fn a_lookup_that_finds_another_programs_l3_rows_leaves_them() {
     publish_l3(&mut h, 2, &vrfs, RemoteIpPrefixTable::new()).await;
     run_for(&mut h, Duration::from_mins(3)).await;
     assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    h.shutdown().await;
+}
+
+/// Another program replaced our route, and the reads leave its route out. A
+/// new path must not go in over it, neither at once nor in the passes before
+/// the next lookup.
+#[tokio::test(start_paused = true)]
+async fn a_path_change_leaves_a_skipped_foreign_route_alone() {
+    for to_ecmp in [true, false] {
+        let mut h = spawn_l3();
+        let vrfs = l3_ip_vrfs();
+        let single = l3_desired_prefixes(&vrfs);
+        let ecmp = l3_all_active_prefixes(vec![ipa("10.0.0.2"), ipa("10.0.0.3")]);
+        let (old, new) = if to_ecmp {
+            (single, ecmp)
+        } else {
+            (ecmp, single)
+        };
+        publish_l3(&mut h, 1, &vrfs, old).await;
+        let other = ipa("10.0.0.9");
+        h.handle
+            .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, other, false);
+        for generation in 2..=4 {
+            h.handle
+                .edit_next_l3_dump(|dump| dump.foreign_routes.clear());
+            publish_l3(&mut h, generation, &vrfs, new.clone()).await;
+            let route = &h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())];
+            assert_eq!((route.next_hop, route.marked), (other, false), "{to_ecmp}");
+        }
+        assert_eq!(h.handle.l3_row_lookups().len(), 1);
+        // The reads show it again, until the other program removes it.
+        run_for(&mut h, Duration::from_mins(3)).await;
+        let route = &h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())];
+        assert_eq!((route.next_hop, route.marked), (other, false), "{to_ecmp}");
+        h.handle.flush_l3_routes_and_neighbors();
+        run_for(&mut h, Duration::from_mins(3)).await;
+        let route = &h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())];
+        assert!(route.marked, "{to_ecmp}");
+        h.shutdown().await;
+    }
+}
+
+/// Our own route stands behind one of another program with a better metric.
+/// The lookup shows only that one, so our record stays.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_route_found_by_lookup_does_not_end_our_claim() {
+    let mut h = spawn_l3();
+    let vrfs = l3_ip_vrfs();
+    publish_l3(&mut h, 1, &vrfs, l3_desired_prefixes(&vrfs)).await;
+    h.handle.set_l3_hidden_by_foreign();
+    h.handle.edit_next_l3_dump(|dump| dump.routes.clear());
+    let report = publish_l3_report(&mut h, 2, RemoteIpPrefixTable::new()).await;
+    let counters = report.foreign_state_counters;
+    assert_eq!(
+        (counters.owned_relinquished, counters.deletes_skipped),
+        (0, 0)
+    );
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    // The next read shows our route, and it goes.
+    run_for(&mut h, Duration::from_secs(5)).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
     h.shutdown().await;
 }
 

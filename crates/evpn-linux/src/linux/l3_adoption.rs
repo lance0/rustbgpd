@@ -475,11 +475,13 @@ pub(crate) async fn lookup_l3_row(
             return Ok(match answer {
                 // Ours can stand behind another program's route with a
                 // better metric.
+                RouteAnswer::Route(route) if !has_route_marker(&route) => {
+                    live.foreign_in_lookup.insert(row);
+                    false
+                }
                 RouteAnswer::Route(route) => {
-                    has_route_marker(&route) && {
-                        ingest_route(&route, &HashMap::from([(table_id, vrf_id)]), live);
-                        true
-                    }
+                    ingest_route(&route, &HashMap::from([(table_id, vrf_id)]), live);
+                    true
                 }
                 RouteAnswer::Gone => true,
                 RouteAnswer::Unproven => false,

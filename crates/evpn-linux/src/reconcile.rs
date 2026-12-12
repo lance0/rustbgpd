@@ -11288,11 +11288,23 @@ fn l3_foreign_disposition(
     live: &crate::l3_adoption::L3AdoptionDump,
 ) -> Option<L3ForeignDisposition> {
     match op {
-        DataplaneOp::AddRemoteIpRoute { vrf_id, prefix, .. }
-        | DataplaneOp::AddRemoteIpRouteEcmp { vrf_id, prefix, .. } => live
-            .foreign_routes
-            .contains(&(*vrf_id, *prefix))
-            .then_some(L3ForeignDisposition::BlockReplace),
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix,
+            table_id,
+            ..
+        }
+        | DataplaneOp::AddRemoteIpRouteEcmp {
+            vrf_id,
+            prefix,
+            table_id,
+            ..
+        } => {
+            let row = L3RowKey::Route((*table_id, *prefix));
+            (live.foreign_routes.contains(&(*vrf_id, *prefix))
+                || live.foreign_in_lookup.contains(&row))
+            .then_some(L3ForeignDisposition::BlockReplace)
+        }
         DataplaneOp::AddL3Neighbor {
             l3vxlan_ifindex,
             next_hop,

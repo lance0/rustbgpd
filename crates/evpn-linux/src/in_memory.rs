@@ -81,6 +81,14 @@ impl<T> std::fmt::Debug for DumpEdits<T> {
     }
 }
 
+/// What keeps `lookup_l3_row` from proving that a route is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum L3RouteCover {
+    UnreachableDefault,
+    /// Another program's route with a better metric for each prefix.
+    Foreign,
+}
+
 #[derive(Debug)]
 struct State {
     next_l3_dump_edits: DumpEdits<L3AdoptionDump>,
@@ -174,7 +182,7 @@ struct State {
     /// `Err` holds an errno.
     l3_row_lookup_answer: Option<Result<bool, i32>>,
     l3_row_lookup_hanging: Option<L3RowKey>,
-    l3_unreachable_default: bool,
+    l3_route_cover: Option<L3RouteCover>,
     l3_row_lookups: Vec<L3RowKey>,
     l3_fdb_lookup_failing_mac: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
@@ -367,7 +375,7 @@ impl InMemoryDataplane {
                 l3_fdb_lookup_failures: 0,
                 l3_row_lookup_answer: None,
                 l3_row_lookup_hanging: None,
-                l3_unreachable_default: false,
+                l3_route_cover: None,
                 l3_row_lookups: Vec::new(),
                 l3_fdb_lookup_failing_mac: None,
                 remove_l3_fdb_nhg_row_failures: 0,
@@ -1639,6 +1647,10 @@ impl InMemoryDataplane {
                 .map_err(|errno| DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
         }
         match row {
+            L3RowKey::Route(_) if state.l3_route_cover == Some(L3RouteCover::Foreign) => {
+                live.foreign_in_lookup.insert(row);
+                return Ok(false);
+            }
             L3RowKey::Route((table_id, prefix)) => {
                 if let Some(found) = state.l3_routes.get(&(table_id, prefix)) {
                     if found.marked {
@@ -1646,9 +1658,10 @@ impl InMemoryDataplane {
                             .insert((vrf_id, prefix), adopted_route(table_id, found));
                     } else {
                         // It can hide one of ours with a worse metric.
+                        live.foreign_in_lookup.insert(row);
                         return Ok(false);
                     }
-                } else if state.l3_unreachable_default {
+                } else if state.l3_route_cover.is_some() {
                     return Ok(false);
                 }
             }
@@ -3166,7 +3179,14 @@ impl InMemoryHandle {
     /// Give the VRF an `unreachable default` route: no lookup proves that
     /// another route is gone.
     pub fn set_l3_unreachable_default(&self) {
-        self.state.lock().expect("poisoned").l3_unreachable_default = true;
+        self.state.lock().expect("poisoned").l3_route_cover =
+            Some(L3RouteCover::UnreachableDefault);
+    }
+
+    /// Put another program's route with a better metric in front of each VRF
+    /// route: lookups show only that one.
+    pub fn set_l3_hidden_by_foreign(&self) {
+        self.state.lock().expect("poisoned").l3_route_cover = Some(L3RouteCover::Foreign);
     }
 
     /// Let every `lookup_l3_row` for `row` fail after one second.

@@ -249,6 +249,8 @@ pub(super) struct L3Confirm {
     resume: Option<L3RowKey>,
     /// Complete reads in a row that left out a row which no lookup can settle.
     missed: BTreeMap<L3RowKey, u8>,
+    /// `foreign_in_lookup` of the last lookups, for the passes that wait.
+    foreign: BTreeSet<L3RowKey>,
 }
 
 impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
@@ -297,6 +299,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         last.missed.retain(|row, _| skipped.contains(row));
         if last.backoff.is_some() && last.followup.is_some() {
+            let foreign = last.foreign.intersection(&skipped);
+            live.foreign_in_lookup.extend(foreign);
             live.unconfirmed.extend(skipped);
             self.state.l3_confirm[source as usize] = last;
             return;
@@ -360,6 +364,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         } else if next.resume.is_some() {
             next.followup = Some(Instant::now() + self.config.coalesce_window);
         }
+        next.foreign.clone_from(&live.foreign_in_lookup);
         self.state.l3_confirm[source as usize] = next;
     }
 }

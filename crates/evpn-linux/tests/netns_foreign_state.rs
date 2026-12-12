@@ -2028,6 +2028,7 @@ async fn l3_row_lookup_agrees_with_the_read() {
             let foreign = matches!(row, L3RowKey::Route((_, prefix))
                 if read.foreign_routes.contains(&(IpVrfId::new(L3_VNI).unwrap(), prefix)));
             assert_eq!(settled, !foreign, "{case}: {row:?}");
+            assert_eq!(live.foreign_in_lookup.remove(&row), foreign, "{case}");
         }
         live.foreign_routes.clone_from(&read.foreign_routes);
         assert_eq!(live, read, "{case}");

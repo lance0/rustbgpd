@@ -182,6 +182,11 @@ pub struct L3AdoptionDump {
     /// Rows that this read left out and whose state the kernel has not
     /// confirmed. Their absence proves nothing.
     pub unconfirmed: BTreeSet<L3RowKey>,
+    /// Routes of another program that this read left out and a lookup found.
+    /// Like `foreign_routes`, they block a replace. But one of ours with a
+    /// worse metric can stand behind them, so they say nothing about a
+    /// record.
+    pub foreign_in_lookup: BTreeSet<L3RowKey>,
 }
 
 impl L3AdoptionDump {
