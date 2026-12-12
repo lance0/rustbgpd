@@ -114,6 +114,24 @@ async fn plaintext_dynamic_range_discards_protected_accept_observably() {
     .await;
 }
 
+/// A TCP-AO-protected connection accepted before a key rotation commits (for
+/// example while waiting in the listener's parked-connection slot) carries the
+/// older `tcp_ao_generation` and must be rejected once `PeerManager` commits
+/// the newer generation.
+#[tokio::test]
+async fn stale_tcp_ao_generation_connection_is_rejected_after_rotation_commits() {
+    let mut manager = dynamic_tcp_ao_test_manager(true);
+    let old_gen = rustbgpd_transport::TcpAoRotationGeneration::STARTUP;
+    let new_gen = old_gen.next().expect("generation advances");
+    manager.tcp_ao_generation = new_gen;
+    manager.tcp_ao_rotation.applied = new_gen;
+    manager.tcp_ao_rotation.desired = new_gen;
+    manager.tcp_ao_rotation.phase = rustbgpd_transport::TcpAoRotationPhase::Idle;
+
+    let accepted = dynamic_tcp_ao_snapshot("127.0.0.0".parse().unwrap(), 8);
+    assert_dynamic_accept_discarded(&mut manager, Some(accepted), Some(old_gen)).await;
+}
+
 /// Listener inspection is necessary but not sufficient: a protected child
 /// whose redacted MKT inventory cannot be reconciled to the selected dynamic
 /// owner must be closed before a peer or admission slot is created.

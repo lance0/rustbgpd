@@ -1149,103 +1149,151 @@ impl BgpListener {
             .collect()
     }
 
+    fn prepare_accepted_connection(
+        &self,
+        socket_index: usize,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+    ) -> Option<AcceptedConnection> {
+        let peer_ip = peer_addr.ip();
+        debug!(peer = %peer_ip, "inbound TCP connection");
+        // GTSM before any byte of this connection is handed to the peer
+        // manager. The shared listener socket cannot carry per-peer IP_MINTTL,
+        // so the accepted child gets it here. Segments queued between the
+        // handshake and this setsockopt are held unread by `PeerSession`'s
+        // inbound GTSM OPEN-ACK gate until Linux `TCP_INFO.tcpi_bytes_acked`
+        // proves the peer acknowledged our outbound OPEN through this filter.
+        if let Some(hops) = resolve_learned_ttl_security(&self.learned_ttl_security, peer_addr)
+            .or_else(|| resolve_ttl_security(&self.ttl_security, peer_ip))
+            && let Err(err) =
+                crate::socket_opts::set_gtsm(&socket2::SockRef::from(&stream), peer_addr, hops)
+        {
+            warn!(peer = %peer_ip, error = %err, "rejecting inbound connection: GTSM TTL policy could not be installed");
+            return None;
+        }
+        let tcp_ao_info = match self.inspect_tcp_ao_accept(
+            &self.listeners[socket_index].socket,
+            &stream,
+            peer_ip,
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!(peer = %peer_ip, error = %err, "rejecting TCP-AO-protected inbound connection");
+                return None;
+            }
+        };
+        Some(AcceptedConnection {
+            stream,
+            peer_addr,
+            tcp_ao_generation: tcp_ao_info.as_ref().map(|_| self.tcp_ao_generation),
+            tcp_ao_info,
+        })
+    }
+
     /// Run the accept loop until the channel is closed.
     pub async fn run(mut self) {
         let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
         let mut transient_accept_log = LogThrottle::default();
+        let mut rotation_open = true;
+        let mut pending_conn: Option<AcceptedConnection> = None;
+        let mut backoff_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         loop {
             tokio::select! {
-                command = self.rotation_rx.recv() => {
-                    let Some(command) = command else {
+                biased;
+                command = self.rotation_rx.recv(), if rotation_open => {
+                    if let Some(command) = command {
+                        self.handle_rotation_command(command);
+                    } else {
                         // Every external handle was dropped. Accept service
                         // remains valid at the last applied generation.
-                        continue;
-                    };
-                    self.handle_rotation_command(command);
-                }
-                (socket_index, accepted) = accept_any(&self.listeners) => match accepted {
-                    Ok((stream, peer_addr)) => {
-                        accept_backoff = ACCEPT_BACKOFF_INITIAL;
-                        let peer_ip = peer_addr.ip();
-                        debug!(peer = %peer_ip, "inbound TCP connection");
-                        // GTSM before any byte of this connection is handed
-                        // to the peer manager. The shared listener socket
-                        // cannot carry per-peer IP_MINTTL, so the accepted
-                        // child gets it here. Segments queued between the
-                        // handshake and this setsockopt are held unread by
-                        // `PeerSession`'s inbound GTSM OPEN-ACK gate until
-                        // Linux `TCP_INFO.tcpi_bytes_acked` proves the peer
-                        // acknowledged our outbound OPEN through this filter.
-                        if let Some(hops) = resolve_learned_ttl_security(&self.learned_ttl_security, peer_addr)
-                            .or_else(|| resolve_ttl_security(&self.ttl_security, peer_ip))
-                            && let Err(err) = crate::socket_opts::set_gtsm(
-                                &socket2::SockRef::from(&stream),
-                                peer_addr,
-                                hops,
-                            )
-                        {
-                            warn!(peer = %peer_ip, error = %err, "rejecting inbound connection: GTSM TTL policy could not be installed");
-                            continue;
-                        }
-                        let tcp_ao_info = match self.inspect_tcp_ao_accept(
-                            &self.listeners[socket_index].socket,
-                            &stream,
-                            peer_ip,
-                        ) {
-                            Ok(info) => info,
-                            Err(err) => {
-                                warn!(peer = %peer_ip, error = %err, "rejecting TCP-AO-protected inbound connection");
-                                continue;
-                            }
-                        };
-                        let conn = AcceptedConnection {
-                            stream,
-                            peer_addr,
-                            tcp_ao_generation: tcp_ao_info.as_ref().map(|_| self.tcp_ao_generation),
-                            tcp_ao_info,
-                        };
-                        if self.accept_tx.send(conn).await.is_err() {
-                            warn!("accept channel closed, listener shutting down");
-                            return;
-                        }
+                        rotation_open = false;
                     }
-                    Err(e) => match accept_error_class(&e) {
-                        AcceptErrorClass::ResourceExhausted => {
-                            // EMFILE/ENFILE/ENOMEM/ENOBUFS persist until the
-                            // process (or host) sheds load — an immediate
-                            // re-accept would hot-spin the loop and flood the
-                            // log. Progressive backoff, reset on the next
-                            // successful accept.
-                            error!(
-                                error = %e,
-                                backoff_ms = u64::try_from(accept_backoff.as_millis()).unwrap_or(u64::MAX),
-                                "BGP listener accept failed on exhausted resources; backing off"
-                            );
-                            tokio::time::sleep(accept_backoff).await;
-                            accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_CAP);
+                }
+                permit = self.accept_tx.clone().reserve_owned(), if pending_conn.is_some() => {
+                    if let Ok(permit) = permit {
+                        if let Some(conn) = pending_conn.take() {
+                            permit.send(conn);
                         }
-                        AcceptErrorClass::Fatal => {
-                            // The listening socket itself is unusable
-                            // (EBADF/ENOTSOCK/EINVAL/EOPNOTSUPP) — accept can
-                            // never succeed again on this fd. Drop it and
-                            // keep serving any remaining family socket.
-                            let dropped = self.listeners.remove(socket_index);
-                            error!(
-                                error = %e,
-                                addr = ?dropped.socket.local_addr().ok(),
-                                "BGP listener socket unusable; removing it from the accept loop"
-                            );
-                            if self.listeners.is_empty() {
-                                error!("no usable BGP listener socket remains; accept loop exiting");
-                                return;
+                    } else {
+                        warn!("accept channel closed, listener shutting down");
+                        return;
+                    }
+                }
+                () = self.accept_tx.closed(), if pending_conn.is_none() => {
+                    warn!("accept channel closed, listener shutting down");
+                    return;
+                }
+                () = async {
+                    if let Some(sleep) = backoff_sleep.as_mut() {
+                        sleep.await;
+                    }
+                }, if backoff_sleep.is_some() => {
+                    backoff_sleep = None;
+                }
+                (socket_index, accepted) = accept_any(&self.listeners),
+                    if pending_conn.is_none() && backoff_sleep.is_none() =>
+                {
+                    match accepted {
+                        Ok((stream, peer_addr)) => {
+                            accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                            let Some(conn) =
+                                self.prepare_accepted_connection(socket_index, stream, peer_addr)
+                            else {
+                                continue;
+                            };
+                            match self.accept_tx.try_send(conn) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(conn)) => {
+                                    pending_conn = Some(conn);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    warn!("accept channel closed, listener shutting down");
+                                    return;
+                                }
                             }
                         }
-                        AcceptErrorClass::Transient => {
-                            // Per-connection failures (ECONNABORTED, EINTR,
-                            // EPROTO, ...) — the next accept is unaffected.
-                            log_transient_accept_error(&mut transient_accept_log, &e);
-                        }
-                    },
+                        Err(e) => match accept_error_class(&e) {
+                            AcceptErrorClass::ResourceExhausted => {
+                                // EMFILE/ENFILE/ENOMEM/ENOBUFS persist until the
+                                // process (or host) sheds load — an immediate
+                                // re-accept would hot-spin the loop and flood the
+                                // log. Progressive backoff, reset on the next
+                                // successful accept. Parked in `backoff_sleep` so
+                                // control commands remain responsive.
+                                error!(
+                                    error = %e,
+                                    backoff_ms = u64::try_from(accept_backoff.as_millis())
+                                        .unwrap_or(u64::MAX),
+                                    "BGP listener accept failed on exhausted resources; backing off"
+                                );
+                                backoff_sleep = Some(Box::pin(tokio::time::sleep(accept_backoff)));
+                                accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_CAP);
+                            }
+                            AcceptErrorClass::Fatal => {
+                                // The listening socket itself is unusable
+                                // (EBADF/ENOTSOCK/EINVAL/EOPNOTSUPP) — accept can
+                                // never succeed again on this fd. Drop it and
+                                // keep serving any remaining family socket.
+                                let dropped = self.listeners.remove(socket_index);
+                                error!(
+                                    error = %e,
+                                    addr = ?dropped.socket.local_addr().ok(),
+                                    "BGP listener socket unusable; removing it from the accept loop"
+                                );
+                                if self.listeners.is_empty() {
+                                    error!(
+                                        "no usable BGP listener socket remains; accept loop exiting"
+                                    );
+                                    return;
+                                }
+                            }
+                            AcceptErrorClass::Transient => {
+                                // Per-connection failures (ECONNABORTED, EINTR,
+                                // EPROTO, ...) — the next accept is unaffected.
+                                log_transient_accept_error(&mut transient_accept_log, &e);
+                            }
+                        },
+                    }
                 }
             }
         }
@@ -5399,5 +5447,71 @@ mod tests {
 
         drop((signed, unprotected));
         task.abort();
+    }
+
+    /// Control commands (`replace_inbound_auth`) must still be served while
+    /// the accept queue is full and one accepted connection is waiting; at
+    /// most one accepted connection waits, and dropping the accept receiver
+    /// ends the listener loop.
+    #[tokio::test(start_paused = true)]
+    async fn listener_serves_control_commands_while_accept_queue_is_full() {
+        use std::time::Duration;
+
+        let (accept_tx, mut accept_rx) = mpsc::channel(1);
+        let listener = BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+            .await
+            .unwrap();
+        let addr = listener.local_addrs()[0];
+        let control = listener.tcp_ao_rotation_handle();
+        let task = tokio::spawn(listener.run());
+
+        // First connection fills the 1-slot accept channel; second parks in the
+        // listener waiting for a slot.
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        for _ in 0..50 {
+            if !accept_rx.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(accept_rx.len(), 1, "first connection must fill accept_rx");
+
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let started = tokio::time::Instant::now();
+        let result = control.replace_inbound_auth(vec![], vec![], || {}).await;
+        assert!(
+            matches!(result, ReloadDispatch::Replied(Ok(()))),
+            "replace_inbound_auth must succeed while accept queue is full: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "control command must not stall behind a full accept queue: elapsed={:?}",
+            started.elapsed()
+        );
+
+        // Draining delivers both accepted connections in order.
+        let first = tokio::time::timeout(Duration::from_secs(1), accept_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), accept_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.peer_addr, c1.local_addr().unwrap());
+        assert_eq!(second.peer_addr, c2.local_addr().unwrap());
+
+        // Dropping the accept receiver ends the listener loop cleanly.
+        drop((c1, c2, accept_rx));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("dropping accept_rx must end BgpListener::run")
+            .unwrap();
     }
 }
