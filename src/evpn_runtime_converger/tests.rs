@@ -3573,27 +3573,15 @@ async fn binding_only_edit_is_reported_as_applied_and_validated_as_bindings() {
 /// A dry run whose plan has row changes keeps the shape message instead of
 /// replacing it with the binding sentence.
 #[tokio::test]
-async fn binding_change_beside_a_plan_keeps_the_original_shape_message() {
-    let baseline_toml = two_l2vni_one_es_runtime_candidate_toml().replace(
+async fn binding_change_beside_a_decomposed_plan_keeps_both_messages() {
+    let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
         "originator_ip = \"10.0.0.1\"",
         "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
     );
-    // Delete one L2VNI and add another beside the binding change: a mixed
-    // edit that only the step decomposer accepts.
-    let mut candidate_toml =
-        baseline_toml.replace("interface = \"bond0\"", "interface = \"bond1\"");
-    // Redefine the ES-member L2VNI: a mixed redefinition and add is only
-    // accepted through the step decomposer.
-    candidate_toml = candidate_toml.replace(
-        "[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
-         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
-        "[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
-         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.2\"\n",
-    );
-    candidate_toml.push_str(
-        "\n[[evpn_instances]]\nvni = 300\nrd = \"65000:300\"\n\
-         route_targets = [\"65000:300\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
-    );
+    // The #268 maintainer mixed edit: delete the ES and redefine/add its
+    // member L2VNIs. The ES link is removed with it, so the bindings change
+    // beside a plan that only the step decomposer accepts.
+    let candidate_toml = decomposer_mixed_candidate_toml();
     let baseline = load_runtime_test_config(&baseline_toml, "multi-baseline");
     let coordinator = coordinator_from_config(&baseline, &AutoLacpEsis::default());
     let apply = EvpnRuntimeReloadApply::new(
@@ -3602,19 +3590,12 @@ async fn binding_change_beside_a_plan_keeps_the_original_shape_message() {
         Arc::new(TestRuntimeConverger::ok()),
         baseline,
     );
+    let request = |validate_only| proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: crate::test_support::tier_authorized_uds_test_config(candidate_toml),
+        validate_only,
+    };
 
-    let validated = apply
-        .apply_request(
-            &proto::ApplyEvpnRuntimeRequest {
-                candidate_toml: crate::test_support::tier_authorized_uds_test_config(
-                    &candidate_toml,
-                ),
-                validate_only: true,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let validated = apply.apply_request(&request(true), None).await.unwrap();
     assert_eq!(
         validated.outcome,
         proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
@@ -3622,12 +3603,25 @@ async fn binding_change_beside_a_plan_keeps_the_original_shape_message() {
     assert!(
         validated
             .message
-            .contains("validated as a supported primitive shape"),
-        "the original shape verdict survives: {}",
+            .contains("would decompose it into 3 supported steps"),
+        "the step list survives: {}",
         validated.message
     );
     assert!(validated.message.contains("would be updated"));
     assert!(validated.plan.as_ref().expect("plan").bindings_changed);
+
+    let applied = apply.apply_request(&request(false), None).await.unwrap();
+    assert_eq!(
+        applied.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32
+    );
+    assert!(
+        applied.message.contains("3 decomposed steps"),
+        "the real apply keeps the step message: {}",
+        applied.message
+    );
+    assert!(applied.message.contains("settings updated"));
+    assert!(applied.plan.as_ref().expect("plan").bindings_changed);
 }
 
 /// A dry run and an apply of an unchanged candidate stay the old no-op, and

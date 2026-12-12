@@ -1,6 +1,6 @@
 ### Changed
 
-- `ApplyEvpnRuntime` with only an Ethernet Segment binding (interface,
-  recovery delay) or `[evpn_core_isolation]` change now reports the apply as
-  committed with a "bindings updated" message instead of NOOP; the dry run
-  names the binding update too.
+- `ApplyEvpnRuntime` reports a binding-only or `[evpn_core_isolation]`-only
+  change as `COMMITTED` with the EVPN model generation unchanged, and sets
+  `plan.bindings_changed` in the plan summary. Its dry run keeps the shape or
+  step message and appends what would be updated.

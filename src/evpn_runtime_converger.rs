@@ -890,8 +890,6 @@ impl EvpnRuntimeReloadApply {
             if bindings_changed {
                 let noop =
                     response.outcome == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyNoop as i32;
-                let validated = response.outcome
-                    == proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32;
                 let plan_otherwise_empty = response
                     .plan
                     .as_ref()
@@ -914,7 +912,7 @@ impl EvpnRuntimeReloadApply {
                     response.outcome =
                         proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32;
                     response.message = binding_sentence.to_string();
-                } else if !validated {
+                } else {
                     response.message = format!("{}; {binding_sentence}", response.message);
                 }
             }
