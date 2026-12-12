@@ -520,6 +520,14 @@ pub(super) enum IpRow {
 /// Classify one dumped or looked-up `AF_INET`/`AF_INET6` neighbor row by the
 /// same attribution, advertisability, and state rules as live events.
 pub(super) fn ip_row(msg: &NeighbourMessage, cache: &LinkCache) -> IpRow {
+    let vni = cache.ip_neighbour_vni(msg.header.ifindex);
+    let vni = vni.and_then(|raw| EvpnInstanceId::new(raw).ok());
+    vni.map_or(IpRow::Unproven, |vni| ip_row_of(vni, msg))
+}
+
+/// Like [`ip_row`], for a row on a device that is known to hold the IPs of
+/// `vni`, also if the link inventory lacks that device.
+pub(super) fn ip_row_of(vni: EvpnInstanceId, msg: &NeighbourMessage) -> IpRow {
     let valid_family = matches!(
         msg.header.family,
         AddressFamily::Inet | AddressFamily::Inet6
@@ -527,12 +535,6 @@ pub(super) fn ip_row(msg: &NeighbourMessage, cache: &LinkCache) -> IpRow {
     if !valid_family || msg.header.flags.contains(NeighbourFlags::ExtLearned) {
         return IpRow::Unproven;
     }
-    let Some(vni) = cache
-        .ip_neighbour_vni(msg.header.ifindex)
-        .and_then(|raw| EvpnInstanceId::new(raw).ok())
-    else {
-        return IpRow::Unproven;
-    };
     let Some(ip) = extract_ip(msg).filter(|&ip| is_advertisable_ip(ip)) else {
         return IpRow::Unproven;
     };
@@ -824,6 +826,7 @@ pub(super) mod tests {
             svd_vxlan_ifindexes: HashSet::new(),
             bridge_port_to_vni,
             local_mac_vlan_bindings: HashMap::new(),
+            ip_bridges: HashMap::new(),
             bridge_port_vlan_to_vni: HashMap::new(),
             bridge_ports_requiring_vlan_attribution: HashSet::new(),
             vlan_upper_links: HashMap::new(),

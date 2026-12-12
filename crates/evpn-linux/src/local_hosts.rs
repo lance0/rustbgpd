@@ -40,7 +40,8 @@ pub struct LocalHostQuery {
     pub instances: Arc<EvpnInstanceTable>,
     /// Hosts the originator holds.
     pub held: LocalHosts,
-    /// `(MAC, IP)` bindings the originator holds.
+    /// `(MAC, IP)` bindings the originator holds, also those of a MAC that
+    /// it does not know yet.
     pub held_ips: LocalHostIps,
     /// Where the differences go.
     pub reply: oneshot::Sender<LocalHostChanges>,

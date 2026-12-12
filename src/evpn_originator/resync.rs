@@ -142,26 +142,9 @@ impl LocalHostResync {
     /// Next differences to apply in FIFO order, without those a live
     /// observation has overtaken.
     pub(super) fn next_changes(&mut self) -> Vec<LocalMacObservation> {
-        let mut take = self.changes.len().min(CHANGES_PER_TURN);
-        // Keep a newly learned host's `[IpAdded.., Learned]` prefix in one
-        // turn so startup does not park across turn boundaries.
-        while take > 0 && take < self.changes.len() {
-            let LocalMacObservation::IpAdded {
-                vni: pv, mac: pm, ..
-            } = self.changes[take - 1]
-            else {
-                break;
-            };
-            let same_mac = match self.changes[take] {
-                LocalMacObservation::IpAdded { vni, mac, .. }
-                | LocalMacObservation::Learned { vni, mac, .. } => vni == pv && mac == pm,
-                _ => false,
-            };
-            if !same_mac {
-                break;
-            }
-            take += 1;
-        }
+        // A turn can end between the IPs of a new host and its MAC. The IPs
+        // then wait for it like those of live events.
+        let take = self.changes.len().min(CHANGES_PER_TURN);
         let mut batch: Vec<_> = self.changes.drain(..take).collect();
         batch.retain(|change| match *change {
             LocalMacObservation::Learned { vni, mac, .. }
@@ -183,12 +166,13 @@ impl LocalHostResync {
     }
 
     /// Start a read if one is due and none is open. `held` and `held_ips`
-    /// must include every live observation received so far.
+    /// must include every live observation received so far, and IPs that
+    /// wait for their MAC.
     pub(super) fn start_if_due(
         &mut self,
         instances: &Arc<EvpnInstanceTable>,
         held: &LocalHosts,
-        held_ips: &LocalHostIps,
+        held_ips: impl FnOnce() -> LocalHostIps,
     ) {
         let Some(reader) = &self.reader else { return };
         let now = Instant::now();
@@ -198,7 +182,7 @@ impl LocalHostResync {
         // Set the next due time before the read: a loss signaled while it
         // runs moves `due` forward again and causes another read.
         self.due = now + RESYNC_INTERVAL;
-        self.reply = reader.request(Arc::clone(instances), held.clone(), held_ips.clone());
+        self.reply = reader.request(Arc::clone(instances), held.clone(), held_ips());
         if self.reply.is_none() {
             debug!("EVPN originator: local host reader is busy or stopped");
             self.due = now + MIN_READ_GAP;
@@ -243,7 +227,7 @@ mod tests {
         resync.start_if_due(
             &Arc::new(EvpnInstanceTable::new()),
             &LocalHosts::new(),
-            &LocalHostIps::new(),
+            LocalHostIps::new,
         );
     }
 
@@ -375,5 +359,37 @@ mod tests {
                 && resync.touched_ips.is_empty(),
             "nothing is kept between reads"
         );
+    }
+
+    /// One host can have thousands of IPs. They must not become one turn.
+    #[tokio::test(start_paused = true)]
+    async fn ips_of_one_host_are_applied_over_several_turns() {
+        let (mut resync, mut queries, _needed) = resync();
+        start(&mut resync);
+        let (vni, mac) = (vni(100), MacAddress::new([2, 0, 0, 0, 0, 1]));
+        let ips = (0..1000u32).map(|ip| LocalMacObservation::IpAdded {
+            vni,
+            mac,
+            ip: std::net::Ipv4Addr::from(0x0a00_0000 + ip).into(),
+        });
+        let mut changes: Vec<_> = ips.collect();
+        changes.insert(
+            16,
+            LocalMacObservation::Learned {
+                vni,
+                mac,
+                ifindex: 22,
+            },
+        );
+        let query = queries.recv().await.unwrap();
+        query.reply.send(Ok(changes.clone())).unwrap();
+        assert!(resync.ready(true).await);
+        let mut applied = Vec::new();
+        while !resync.changes.is_empty() {
+            let batch = resync.next_changes();
+            assert!(batch.len() <= CHANGES_PER_TURN, "{}", batch.len());
+            applied.extend(batch);
+        }
+        assert_eq!(applied, changes, "the order stays");
     }
 }

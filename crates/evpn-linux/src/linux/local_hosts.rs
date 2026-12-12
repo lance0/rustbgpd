@@ -34,6 +34,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// per-MAC pending IP cap (`MAX_PENDING_IPS_PER_MAC = 16`).
 const MAX_PRE_LEARNED_IPS: usize = 16;
 
+/// Hosts that can wait for their MAC at the same time, the originator's
+/// `MAX_PENDING_IP_BINDING_MACS`.
+const MAX_WAITING_HOSTS: usize = 4096;
+
 /// Kernel reads one comparison needs. Tests substitute a kernel whose dump
 /// leaves out rows.
 pub(super) trait HostSource {
@@ -111,7 +115,7 @@ pub(super) async fn serve(
     resync_needed: Arc<Notify>,
     places: SharedHostPlaces,
 ) {
-    let mut resume = None;
+    let mut resume = Resume::default();
     let mut warned_no_ip_lookup = false;
     while let Some(query) = queries.recv().await {
         if query.reply.is_closed() {
@@ -127,7 +131,7 @@ pub(super) async fn serve(
             &mut warned_no_ip_lookup,
         )
         .await;
-        if result.is_ok() && resume.is_some() {
+        if result.is_ok() && (resume.mac.is_some() || resume.ip.is_some()) {
             resync_needed.notify_one();
         }
         // Rows attributed through a port map that has changed since may
@@ -171,8 +175,8 @@ pub(super) fn remember_place(
     }
 }
 
-/// Compare once. `resume` is the host or IP to look up first; it is set when
-/// the time ran out before every entry was checked.
+/// Compare once. `resume` says what to look up first; it is set when the
+/// time ran out before every entry was checked.
 ///
 /// Only the row the bridge forwards by decides about a host. Rows under
 /// other keys count when that key is free. A dump cannot prove that, so a
@@ -185,7 +189,7 @@ async fn read(
     source: &mut impl HostSource,
     cache: &LinkCache,
     query: &LocalHostQuery,
-    resume: &mut Option<ResumeCursor>,
+    resume: &mut Resume,
     places: &SharedHostPlaces,
     warned_no_ip_lookup: &mut bool,
 ) -> LocalHostChanges {
@@ -218,20 +222,18 @@ async fn read(
     }
 
     let (mut mac_changes, mut unseen) = hosts.finish();
-    let resume_mac = match *resume {
-        Some(ResumeCursor::Mac(id)) => Some(id),
-        _ => None,
-    };
-    let resume_ip = match *resume {
-        Some(ResumeCursor::Ip(id)) => Some(id),
-        _ => None,
-    };
-    unseen.sort_by_key(|host| (Some((host.vni, host.mac)) < resume_mac, host.vni, host.mac));
-    *resume = None;
+    if std::mem::take(&mut resume.ips_only) {
+        // They stay unchecked, so another read has to follow.
+        let first = unseen.first().map(|host| (host.vni, host.mac));
+        resume.mac = resume.mac.or(first);
+        unseen.clear();
+    } else {
+        let first = resume.mac.take();
+        unseen.sort_by_key(|host| (Some((host.vni, host.mac)) < first, host.vni, host.mac));
+    }
 
     let mut checked = 0usize;
     let mut keys = BTreeMap::new();
-    let mut timed_out = false;
     'hosts: for (host_checked, host) in unseen.iter().enumerate() {
         let (vni, mac) = (host.vni, host.mac);
         let Some(instance) = query.instances.get(vni) else {
@@ -255,8 +257,7 @@ async fn read(
                     left = unseen.len() - host_checked,
                     "local host read ran out of time; the next one continues"
                 );
-                *resume = Some(ResumeCursor::Mac((vni, mac)));
-                timed_out = true;
+                resume.mac = Some((vni, mac));
                 break 'hosts;
             }
             let Some(row) = source.lookup(key, mac).await? else {
@@ -314,74 +315,73 @@ async fn read(
 
     let (mut new_ips, mut unseen_ips) = ips.finish(&live_macs, &aged_macs);
     let mut ip_removed = Vec::new();
-    if !timed_out {
-        unseen_ips.sort_by_key(|&id| (Some(id) < resume_ip, id));
-        let mut ip_devices = BTreeMap::new();
-        for (idx, &(vni, held_mac, ip)) in unseen_ips.iter().enumerate() {
-            if checked > 0 && Instant::now() >= deadline {
-                warn!(
-                    checked,
-                    left = unseen_ips.len() - idx,
-                    "local host IP read ran out of time; the next one continues"
-                );
-                *resume = Some(ResumeCursor::Ip((vni, held_mac, ip)));
+    let first = resume.ip.take();
+    unseen_ips.sort_by_key(|&id| (Some(id) < first, id));
+    let mut ip_devices = BTreeMap::new();
+    for (idx, &(vni, held_mac, ip)) in unseen_ips.iter().enumerate() {
+        if checked > 0 && Instant::now() >= deadline {
+            warn!(
+                checked,
+                left = unseen_ips.len() - idx,
+                "local host IP read ran out of time; the next one continues"
+            );
+            resume.ip = Some((vni, held_mac, ip));
+            resume.ips_only = !unseen.is_empty();
+            break;
+        }
+        checked += 1;
+        let Some(instance) = query.instances.get(vni) else {
+            continue;
+        };
+        if let Entry::Vacant(slot) = ip_devices.entry(vni) {
+            let last = {
+                let places = places.lock().unwrap_or_else(PoisonError::into_inner);
+                places.ip_devices.get(&vni).copied()
+            };
+            slot.insert(ip_device(source, cache, instance, last).await?);
+        }
+        let ifindex = match ip_devices[&vni] {
+            IpDevice::Unknown => continue,
+            IpDevice::Deleted => {
+                ip_removed.push((vni, held_mac, ip));
+                continue;
+            }
+            IpDevice::Present(ifindex) => ifindex,
+        };
+        match source.lookup_ip(ifindex, ip).await {
+            Ok(None) => ip_removed.push((vni, held_mac, ip)),
+            Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::ENODEV) => {
+                ip_removed.push((vni, held_mac, ip));
+            }
+            // The answer is about this device, listed or not.
+            Ok(Some(row)) => match notify::ip_row_of(vni, &row) {
+                IpRow::Live { mac, .. } | IpRow::Revalidating { mac, .. } if mac == held_mac => {}
+                IpRow::Live { mac: new_mac, .. } => {
+                    ip_removed.push((vni, held_mac, ip));
+                    let listed = cache.ip_neighbour_vni(ifindex) == Some(vni.as_u32());
+                    if listed && live_macs.contains(&(vni, new_mac)) {
+                        new_ips.entry((vni, new_mac)).or_default().insert(ip);
+                    }
+                }
+                IpRow::Revalidating { .. } | IpRow::Gone => {
+                    ip_removed.push((vni, held_mac, ip));
+                }
+                IpRow::Unproven => {}
+            },
+            Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                if !std::mem::replace(warned_no_ip_lookup, true) {
+                    warn!(
+                        "kernel does not support single-entry IP neighbor lookups \
+                         (RTM_GETNEIGH requires Linux >= 5.0); keeping unseen held IPs"
+                    );
+                }
                 break;
             }
-            checked += 1;
-            let Some(instance) = query.instances.get(vni) else {
-                continue;
-            };
-            if let Entry::Vacant(slot) = ip_devices.entry(vni) {
-                let last = {
-                    let places = places.lock().unwrap_or_else(PoisonError::into_inner);
-                    places.ip_devices.get(&vni).copied()
-                };
-                slot.insert(ip_device(source, cache, instance, last).await?);
-            }
-            let ifindex = match ip_devices[&vni] {
-                IpDevice::Unknown => continue,
-                IpDevice::Deleted => {
-                    ip_removed.push((vni, held_mac, ip));
-                    continue;
-                }
-                IpDevice::Present(ifindex) => ifindex,
-            };
-            match source.lookup_ip(ifindex, ip).await {
-                Ok(None) => ip_removed.push((vni, held_mac, ip)),
-                Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::ENODEV) => {
-                    ip_removed.push((vni, held_mac, ip));
-                }
-                Ok(Some(row)) => match notify::ip_row(&row, cache) {
-                    IpRow::Live { mac, .. } | IpRow::Revalidating { mac, .. }
-                        if mac == held_mac => {}
-                    IpRow::Live { mac: new_mac, .. } => {
-                        ip_removed.push((vni, held_mac, ip));
-                        if live_macs.contains(&(vni, new_mac)) {
-                            new_ips.entry((vni, new_mac)).or_default().insert(ip);
-                        }
-                    }
-                    IpRow::Revalidating { .. } | IpRow::Gone => {
-                        ip_removed.push((vni, held_mac, ip));
-                    }
-                    IpRow::Unproven => {}
-                },
-                Err(DataplaneError::Io(ref err))
-                    if err.raw_os_error() == Some(libc::EOPNOTSUPP) =>
-                {
-                    if !std::mem::replace(warned_no_ip_lookup, true) {
-                        warn!(
-                            "kernel does not support single-entry IP neighbor lookups \
-                             (RTM_GETNEIGH requires Linux >= 5.0); keeping unseen held IPs"
-                        );
-                    }
-                    break;
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         }
     }
 
-    let changes = order_changes(&query.held, mac_changes, ip_removed, new_ips);
+    let changes = order_changes(query, mac_changes, ip_removed, new_ips);
     debug!(
         changes = changes.len(),
         looked_up_macs = unseen.len(),
@@ -394,10 +394,14 @@ async fn read(
 type HostId = (EvpnInstanceId, MacAddress);
 type IpId = (EvpnInstanceId, MacAddress, IpAddr);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResumeCursor {
-    Mac(HostId),
-    Ip(IpId),
+/// Where the next comparison goes on when one ran out of time.
+#[derive(Debug, Default)]
+struct Resume {
+    mac: Option<HostId>,
+    ip: Option<IpId>,
+    /// The last read ran out of time for the IPs and also looked up MACs, so
+    /// the next one leaves the MACs out. Otherwise the IPs may never get a turn.
+    ips_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -538,11 +542,12 @@ impl IpComparison {
 /// 2. `IpRemoved` (gone or displaced IPs, strictly before any new `IpAdded`)
 /// 3. Newly learned MACs paired with their new IPs (up to `MAX_PRE_LEARNED_IPS`
 ///    before `Learned` so startup emits MAC+IP directly without a MAC-only step,
-///    and any overflow IPs right after `Learned`)
+///    and any overflow IPs right after `Learned`). IPs that already wait for
+///    their MAC at the originator leave less room.
 /// 4. Moved MACs (already held)
 /// 5. Remaining `IpAdded` (for already-held MACs)
 fn order_changes(
-    held_macs: &LocalHosts,
+    query: &LocalHostQuery,
     mac_changes: Vec<LocalMacObservation>,
     ip_removed: Vec<IpId>,
     mut new_ips: BTreeMap<HostId, BTreeSet<IpAddr>>,
@@ -554,9 +559,8 @@ fn order_changes(
         match obs {
             LocalMacObservation::Aged { .. } => aged.push(obs),
             LocalMacObservation::Learned { vni, mac, ifindex } => {
-                let was_held = held_macs
-                    .get(&vni)
-                    .is_some_and(|macs| macs.contains_key(&mac));
+                let held = query.held.get(&vni);
+                let was_held = held.is_some_and(|macs| macs.contains_key(&mac));
                 if was_held {
                     moved_macs.push((vni, mac, ifindex));
                 } else {
@@ -566,12 +570,27 @@ fn order_changes(
             other => aged.push(other),
         }
     }
+    let mut waiting: BTreeMap<HostId, usize> = BTreeMap::new();
+    for (&vni, macs) in &query.held_ips {
+        let held = query.held.get(&vni);
+        for (&mac, ips) in macs {
+            if held.is_none_or(|held| !held.contains_key(&mac)) {
+                waiting.insert((vni, mac), ips.len());
+            }
+        }
+    }
     let ip_count: usize = new_ips.values().map(BTreeSet::len).sum();
     let mut out = Vec::with_capacity(
         aged.len() + ip_removed.len() + new_macs.len() + moved_macs.len() + ip_count,
     );
     out.extend(aged);
     for (vni, mac, ip) in ip_removed {
+        if let Entry::Occupied(mut left) = waiting.entry((vni, mac)) {
+            *left.get_mut() -= 1;
+            if *left.get() == 0 {
+                left.remove();
+            }
+        }
         out.push(LocalMacObservation::IpRemoved {
             vni,
             mac: Some(mac),
@@ -580,8 +599,13 @@ fn order_changes(
     }
     for (vni, mac, ifindex) in new_macs {
         if let Some(ips) = new_ips.remove(&(vni, mac)) {
+            let room = match waiting.get(&(vni, mac)) {
+                Some(&ips) => MAX_PRE_LEARNED_IPS.saturating_sub(ips),
+                None if waiting.len() < MAX_WAITING_HOSTS => MAX_PRE_LEARNED_IPS,
+                None => 0,
+            };
             let mut iter = ips.into_iter();
-            for ip in iter.by_ref().take(MAX_PRE_LEARNED_IPS) {
+            for ip in iter.by_ref().take(room) {
                 out.push(LocalMacObservation::IpAdded { vni, mac, ip });
             }
             out.push(LocalMacObservation::Learned { vni, mac, ifindex });
@@ -2019,10 +2043,25 @@ mod tests {
     #[tokio::test]
     async fn vlan_upper_missing_from_the_inventory_is_asked_for_its_ips() {
         let ip = ip_live(VLAN_UPPER, v4(1), 1);
+        let gone = || vec![ip_removed(1, v4(1))];
+        let answer = |state, flags| ip_row_msg(VLAN_UPPER, v4(1), Some(mac(2)), state, flags);
+        let none = NeighbourFlags::empty();
         for (rows, error, changes) in [
             (vec![ip.clone()], None, vec![]),
-            (vec![], None, vec![ip_removed(1, v4(1))]),
-            (vec![], Some(libc::ENODEV), vec![ip_removed(1, v4(1))]),
+            (vec![], None, gone()),
+            (vec![], Some(libc::ENODEV), gone()),
+            (vec![answer(NeighbourState::Failed, none)], None, gone()),
+            (vec![answer(NeighbourState::Delay, none)], None, gone()),
+            // Only a listed device can give another host a new IP.
+            (vec![ip_live(VLAN_UPPER, v4(1), 2)], None, gone()),
+            (
+                vec![answer(
+                    NeighbourState::Reachable,
+                    NeighbourFlags::ExtLearned,
+                )],
+                None,
+                vec![],
+            ),
         ] {
             let (listed, table) = vlan_aware_cache_and_table(true);
             let shared = Arc::new(Mutex::new(Arc::new(listed)));
@@ -2030,17 +2069,20 @@ mod tests {
             assert_eq!(observation, ip_added(1, v4(1)));
             *shared.lock().await = Arc::new(vlan_aware_cache_and_table(false).0);
 
-            let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
+            let mut kernel =
+                FakeKernel::new([1, 2].map(|last| with_vlan(row(PORT, last), 10)).to_vec());
+            let kernel_rows = rows.clone();
             kernel.ip_rows = rows;
             kernel.ip_lookup_error = error;
             let needed = Arc::new(Notify::new());
             let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
             tokio::spawn(serve(kernel, shared, queries, needed, places));
-            let macs = LocalHosts::from([(vni(), BTreeMap::from([(mac(1), PORT)]))]);
+            let macs = BTreeMap::from([(mac(1), PORT), (mac(2), PORT)]);
+            let macs = LocalHosts::from([(vni(), macs)]);
             let ips = BTreeMap::from([(mac(1), BTreeSet::from([v4(1)]))]);
             let ips = LocalHostIps::from([(vni(), ips)]);
             let found = request_with_ips(&reader, table, &macs, &ips).await;
-            assert_eq!(found.unwrap(), changes, "{error:?}");
+            assert_eq!(found.unwrap(), changes, "{error:?} {kernel_rows:?}");
         }
     }
 
@@ -2193,5 +2235,209 @@ mod tests {
             let case = (device, vlan, lower, new_vlan, new_bridge);
             assert_eq!(found.unwrap(), expected, "{case:?}");
         }
+    }
+
+    /// Two bridges without VLAN filtering can carry the same VNI, for example
+    /// on two UDP ports. Only the configured one holds the IPs of the VNI.
+    #[tokio::test]
+    async fn ips_on_another_bridge_with_the_same_vni_do_not_count() {
+        const FOREIGN: u32 = BRIDGE + 1;
+        let aware = || instance(100).with_bridge_vlan(Some(BridgeVlan::new(10).unwrap()));
+        let any_bridge = || {
+            let mut instance = instance(100);
+            instance.bridge = None;
+            instance
+        };
+        for (instance, counts) in [
+            (instance(100), false),
+            (aware(), false),
+            // Without a configured bridge, the one with the VNI counts.
+            (any_bridge(), true),
+        ] {
+            let mut two = cache();
+            let mut other = two.bridges["br100"].clone();
+            other.ifindex = FOREIGN;
+            two.bridges.insert("br-a".to_owned(), other);
+            let vlan = instance.bridge_vlan.is_some();
+            two.bridges.get_mut("br100").unwrap().vlan_filtering = vlan;
+            if instance.bridge.is_none() {
+                two.bridges.remove("br100");
+            }
+            let mut table = EvpnInstanceTable::new();
+            table.insert(instance.clone()).unwrap();
+            let mut two_before = two.clone();
+            two.bind_local_mac_vlan_attribution(&table);
+            assert_eq!(two.attributes_hosts_like(&two_before), counts);
+            // A new inventory keeps the configured bridges.
+            two_before.inherit_local_mac_vlan_attribution_from(&two);
+            two = two_before;
+            if vlan {
+                // Its IPs are on a VLAN interface, so the bridge itself never
+                // counts, also while its VLAN filtering is off.
+                let mut unfiltered = two.clone();
+                unfiltered.bridges.get_mut("br100").unwrap().vlan_filtering = false;
+                assert_eq!(unfiltered.ip_neighbour_vni(BRIDGE), None);
+                two.bridge_ports_requiring_vlan_attribution.insert(PORT);
+                two.bridge_port_vlan_to_vni.insert((PORT, 10), 100);
+                two.ip_neighbour_vlan_upper_to_vni.insert(VLAN_UPPER, 100);
+            }
+
+            let event = notify::classify_neigh(
+                notify::NeighEventKind::New,
+                &ip_live(FOREIGN, v4(1), 1),
+                &two,
+            );
+            assert_eq!(event.is_some(), counts, "{instance:?}");
+
+            let host = if vlan {
+                with_vlan(row(PORT, 1), 10)
+            } else {
+                row(PORT, 1)
+            };
+            let mut kernel = FakeKernel::new(vec![host]);
+            kernel.ip_rows = vec![
+                ip_live(FOREIGN, v4(1), 1),
+                ip_row_msg(
+                    FOREIGN,
+                    v4(2),
+                    Some(mac(1)),
+                    NeighbourState::Delay,
+                    NeighbourFlags::empty(),
+                ),
+                ip_live(FOREIGN, v4(3), 1),
+            ];
+            let changes = compare_with_ips_in(
+                Arc::new(Mutex::new(Arc::new(two))),
+                Arc::new(table),
+                kernel,
+                &[(1, PORT)],
+                &[(1, v4(1)), (1, v4(2))],
+            )
+            .await
+            .unwrap();
+            let expected = if counts {
+                vec![ip_added(1, v4(3))]
+            } else {
+                vec![ip_removed(1, v4(1)), ip_removed(1, v4(2))]
+            };
+            assert_eq!(changes, expected, "{instance:?}");
+        }
+    }
+
+    /// Rows that every dump leaves out cost lookups in every read. Neither
+    /// MACs nor IPs may use up the time of all reads.
+    #[tokio::test(start_paused = true)]
+    async fn slow_lookups_of_one_kind_do_not_starve_the_other() {
+        let second = Duration::from_secs(1);
+        for (hosts, mac_time, ip_time) in [
+            (200, second, Duration::ZERO),
+            (200, Duration::ZERO, second),
+            // The MACs alone fit into a read, but leave no time for the IPs.
+            (58, second, second),
+        ] {
+            let mut kernel = FakeKernel::new((1..=hosts).map(|last| row(PORT, last)).collect());
+            kernel.omitted = (1..=hosts).map(|last| (mac(last), PORT)).collect();
+            kernel.ip_rows = (1..=200).map(|last| ip_live(BRIDGE, v4(last), 1)).collect();
+            kernel.omitted_ips = (1..=200).map(v4).collect();
+            (kernel.lookup_time, kernel.ip_lookup_time) = (mac_time, ip_time);
+            let needed = Arc::new(Notify::new());
+            let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+            tokio::spawn(serve(
+                kernel,
+                Arc::new(Mutex::new(Arc::new(cache()))),
+                queries,
+                needed,
+                Arc::default(),
+            ));
+            // The last host and the last IP are gone.
+            let macs = (1..=hosts + 1).map(|last| (mac(last), PORT)).collect();
+            let macs = LocalHosts::from([(vni(), macs)]);
+            let ips = BTreeMap::from([(mac(1), (1..=201).map(v4).collect())]);
+            let ips = LocalHostIps::from([(vni(), ips)]);
+            let mut found = BTreeSet::new();
+            for _ in 0..8 {
+                let changes = request_with_ips(&reader, instances(), &macs, &ips).await;
+                found.extend(changes.unwrap().iter().map(|change| format!("{change:?}")));
+            }
+            let expected =
+                [aged(hosts + 1), ip_removed(1, v4(201))].map(|change| format!("{change:?}"));
+            assert_eq!(
+                found,
+                BTreeSet::from(expected),
+                "{hosts} {mac_time:?} {ip_time:?}"
+            );
+        }
+    }
+
+    /// A read that leaves the MACs out asks for another one, even if it gets
+    /// through all IPs. Otherwise a lost removal waits for the next minute.
+    #[tokio::test(start_paused = true)]
+    async fn read_without_the_macs_is_followed_by_one_with_them() {
+        use futures::FutureExt;
+
+        let mut kernel = FakeKernel::new((1..=58).map(|last| row(PORT, last)).collect());
+        kernel.omitted = (1..=58).map(|last| (mac(last), PORT)).collect();
+        kernel.ip_rows = (1..=40).map(|last| ip_live(BRIDGE, v4(last), 1)).collect();
+        kernel.omitted_ips = (1..=40).map(v4).collect();
+        kernel.lookup_time = Duration::from_secs(1);
+        kernel.ip_lookup_time = Duration::from_secs(1);
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        let shared = Arc::new(Mutex::new(Arc::new(cache())));
+        tokio::spawn(serve(
+            kernel,
+            shared,
+            queries,
+            Arc::clone(&needed),
+            Arc::default(),
+        ));
+        let mut macs: BTreeMap<_, _> = (1..=58).map(|last| (mac(last), PORT)).collect();
+        let ips = BTreeMap::from([(mac(1), (1..=40).map(v4).collect())]);
+        let ips = LocalHostIps::from([(vni(), ips)]);
+        // Host 59 goes away unseen after the first read.
+        for (read, changes) in [vec![], vec![], vec![aged(59)]].into_iter().enumerate() {
+            let held = LocalHosts::from([(vni(), macs.clone())]);
+            let found = request_with_ips(&reader, instances(), &held, &ips).await;
+            assert_eq!(found.unwrap(), changes, "read {read}");
+            assert!(needed.notified().now_or_never().is_some(), "read {read}");
+            macs.insert(mac(59), PORT);
+        }
+    }
+
+    /// The originator holds at most 16 IPs of a host without a MAC yet, and
+    /// 4096 such hosts. IPs beyond that come after the MAC, or they are lost.
+    #[tokio::test]
+    async fn waiting_ips_leave_less_room_before_the_mac() {
+        // 14 IPs wait, and two of them are gone: room for four.
+        let mut kernel = FakeKernel::new(vec![row(PORT, 1)]);
+        kernel.ip_rows = (3..=20).map(|ip| ip_live(BRIDGE, v4(ip), 1)).collect();
+        let waiting: Vec<_> = (1..=14).map(|ip| (1, v4(ip))).collect();
+        let changes = compare_ips(kernel, &[], &waiting).await.unwrap();
+        let mut expected: Vec<_> = [1, 2].map(|ip| ip_removed(1, v4(ip))).into();
+        expected.extend((15..=18).map(|ip| ip_added(1, v4(ip))));
+        expected.push(learned(1, PORT));
+        expected.extend((19..=20).map(|ip| ip_added(1, v4(ip))));
+        assert_eq!(changes, expected);
+
+        // All 4096 places are taken by other hosts.
+        let ip = |n: u16| IpAddr::from([10, 0, n.to_be_bytes()[0], n.to_be_bytes()[1]]);
+        let other = |n: u16| MacAddress::new([2, 0, 0, 1, n.to_be_bytes()[0], n.to_be_bytes()[1]]);
+        let mut kernel = FakeKernel::new(vec![row(PORT, 1)]);
+        let hosts = u16::try_from(MAX_WAITING_HOSTS).unwrap();
+        kernel.ip_rows = (0..hosts)
+            .map(|n| {
+                let (state, flags) = (NeighbourState::Reachable, NeighbourFlags::empty());
+                ip_row_msg(BRIDGE, ip(n), Some(other(n)), state, flags)
+            })
+            .collect();
+        kernel.ip_rows.push(ip_live(BRIDGE, v4(1), 1));
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        let shared = Arc::new(Mutex::new(Arc::new(cache())));
+        tokio::spawn(serve(kernel, shared, queries, needed, Arc::default()));
+        let waiting = (0..hosts).map(|n| (other(n), BTreeSet::from([ip(n)])));
+        let waiting = LocalHostIps::from([(vni(), waiting.collect())]);
+        let changes = request_with_ips(&reader, instances(), &LocalHosts::new(), &waiting).await;
+        assert_eq!(changes.unwrap(), [learned(1, PORT), ip_added(1, v4(1))]);
     }
 }

@@ -682,6 +682,16 @@ impl OriginatorState {
             .is_some_and(|ips| ips.contains(&ip))
     }
 
+    /// Every IP binding, also those that wait for their MAC.
+    fn held_ips(&self) -> rustbgpd_evpn_linux::LocalHostIps {
+        let mut held = self.live_mac_ip.clone();
+        for (&(vni, mac), ips) in &self.pending_ip_bindings {
+            let held = held.entry(vni).or_default().entry(mac).or_default();
+            held.extend(ips);
+        }
+        held
+    }
+
     fn clear_ip_owner(&mut self, vni: EvpnInstanceId, mac: MacAddress, ip: IpAddr) {
         if self.ip_owners.get(&(vni, ip)) == Some(&mac) {
             self.ip_owners.remove(&(vni, ip));
@@ -993,7 +1003,7 @@ async fn originator_loop(
             }
             // Only here: without a snapshot, learned hosts may still wait in
             // `observations`, and the comparison would not cover them.
-            resync.start_if_due(&runtime.instances, &state.local_macs, &state.live_mac_ip);
+            resync.start_if_due(&runtime.instances, &state.local_macs, || state.held_ips());
         }
     }
 }

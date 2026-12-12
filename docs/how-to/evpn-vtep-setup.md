@@ -320,8 +320,8 @@ Limits of the comparison:
 - On a VLAN-unaware bridge the FDB lookup covers every VLAN configured on the
   host ports, and every VLAN under which a host entry has been seen. If many
   hosts or IP bindings disappear at once, one read may not get through all of
-  them in 60 seconds. The entries it checked are corrected, and the next read
-  continues with the rest.
+  them in 60 seconds. The entries it checked are corrected, and the next reads
+  continue with the rest, with hosts and IP bindings in turn.
 - On a VLAN-unaware bridge a `static` entry stays in the kernel after its VLAN
   is removed from the port, and its host stays advertised. Delete the entry
   with `bridge fdb del <mac> dev <port> master vlan <vid>`.

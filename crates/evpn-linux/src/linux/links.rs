@@ -177,6 +177,10 @@ pub(crate) struct LinkCache {
     /// link dump. `None` means the config attempted an ambiguous duplicate
     /// binding and must fail closed for observation purposes.
     pub local_mac_vlan_bindings: HashMap<(String, u16), Option<u32>>,
+    /// Bridge whose own neighbor entries hold the IPs of a configured VNI.
+    /// `None` for a VLAN-aware one, where a VLAN interface does. A VNI
+    /// without a configured bridge has no entry, and any bridge counts.
+    pub(crate) ip_bridges: HashMap<u32, Option<String>>,
     /// VLAN-aware non-VXLAN bridge-port attribution:
     /// `(port_ifindex, bridge_vlan) -> VNI`. Populated only from
     /// configured `bridge_vlan` instances whose observed topology has
@@ -543,19 +547,30 @@ impl LinkCache {
     }
 
     /// Resolve `AF_INET` / `AF_INET6` neighbor `ifindex` to its EVPN VNI:
-    /// validated VLAN upper first, else non-filtering bridge ifindex.
+    /// validated VLAN upper first, else the configured non-filtering bridge.
     pub(super) fn ip_neighbour_vni(&self, ifindex: u32) -> Option<u32> {
         self.ip_neighbour_vlan_upper_to_vni
             .get(&ifindex)
             .copied()
             .or_else(|| {
-                self.bridges.values().find_map(|b| {
-                    if b.ifindex != ifindex || b.vlan_filtering {
-                        return None;
-                    }
-                    b.vxlan.as_ref().map(|v| v.vni)
-                })
+                let mut bridges = self.bridges.iter();
+                let (name, bridge) = bridges.find(|(_, bridge)| bridge.ifindex == ifindex)?;
+                self.ip_bridge_vni(name, bridge)
             })
+    }
+
+    /// VNI whose IPs are in the neighbor entries of the bridge itself. The
+    /// VNI alone does not decide: another bridge can carry it too.
+    fn ip_bridge_vni(&self, name: &str, bridge: &BridgeLink) -> Option<u32> {
+        let vni = bridge
+            .vxlan
+            .as_ref()
+            .filter(|_| !bridge.vlan_filtering)?
+            .vni;
+        let configured = self.ip_bridges.get(&vni);
+        configured
+            .is_none_or(|bridge| bridge.as_deref() == Some(name))
+            .then_some(vni)
     }
 
     /// Device `(optional_bridge_name, ifindex)` holding `AF_INET`/`AF_INET6`
@@ -584,10 +599,8 @@ impl LinkCache {
 
     fn ip_neighbour_bridges(&self) -> std::collections::BTreeMap<u32, u32> {
         self.bridges
-            .values()
-            .filter_map(|b| {
-                (!b.vlan_filtering).then(|| b.vxlan.as_ref().map(|v| (b.ifindex, v.vni)))?
-            })
+            .iter()
+            .filter_map(|(name, bridge)| Some((bridge.ifindex, self.ip_bridge_vni(name, bridge)?)))
             .collect()
     }
 
@@ -613,7 +626,12 @@ impl LinkCache {
     /// an observation map entry.
     pub(crate) fn bind_local_mac_vlan_attribution(&mut self, instances: &EvpnInstanceTable) {
         self.local_mac_vlan_bindings.clear();
+        self.ip_bridges.clear();
         for inst in instances.iter() {
+            if inst.bridge.is_some() {
+                let own = inst.bridge.clone().filter(|_| inst.bridge_vlan.is_none());
+                self.ip_bridges.insert(inst.id.as_u32(), own);
+            }
             let (Some(bridge), Some(bridge_vlan)) = (&inst.bridge, inst.bridge_vlan) else {
                 continue;
             };
@@ -684,6 +702,7 @@ impl LinkCache {
     pub(crate) fn inherit_local_mac_vlan_attribution_from(&mut self, previous: &Self) {
         self.local_mac_vlan_bindings
             .clone_from(&previous.local_mac_vlan_bindings);
+        self.ip_bridges.clone_from(&previous.ip_bridges);
         self.rebuild_local_mac_vlan_attribution();
     }
 
@@ -1207,6 +1226,7 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         svd_vxlan_ifindexes,
         bridge_port_to_vni,
         local_mac_vlan_bindings: HashMap::new(),
+        ip_bridges: HashMap::new(),
         bridge_port_vlan_to_vni: HashMap::new(),
         bridge_ports_requiring_vlan_attribution: HashSet::new(),
         vlan_upper_links,

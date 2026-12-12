@@ -1099,3 +1099,32 @@ async fn ip_owner_index_matches_the_caches() {
         }
     }
 }
+
+/// An IP can wait for its MAC. If the kernel drops it unseen, the comparison
+/// must find that before it reports the MAC.
+#[tokio::test(start_paused = true)]
+async fn ip_that_waits_for_its_mac_is_compared() {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[(1, 22)]).await;
+    let (vni, ip) = (vni(100), ipa("192.0.2.2"));
+    r.live(LocalMacObservation::IpAdded {
+        vni,
+        mac: mac(2),
+        ip,
+    })
+    .await;
+    r.needed.notify_one();
+    let (query, _) = r.query().await;
+    assert!(!query.held[&vni].contains_key(&mac(2)));
+    let waiting = BTreeMap::from([(mac(2), BTreeSet::from([ip]))]);
+    assert_eq!(query.held_ips, BTreeMap::from([(vni, waiting)]));
+    let gone = LocalMacObservation::IpRemoved {
+        vni,
+        mac: Some(mac(2)),
+        ip,
+    };
+    query.reply.send(Ok(vec![gone, learned(2, 22)])).unwrap();
+    settle().await;
+    assert_eq!(r.h.advertised(), vec![key(1), key(2)]);
+    r.h.originator.shutdown().await;
+}
