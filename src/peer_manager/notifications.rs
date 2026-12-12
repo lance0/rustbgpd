@@ -1059,8 +1059,7 @@ impl PeerManager {
                 break;
             };
             self.drain_ready_session_lifecycle_notifications();
-            self.handle_one_session_notification(notification, retirements)
-                .await;
+            super::boxed(|| self.handle_one_session_notification(notification, retirements)).await;
         }
     }
 
