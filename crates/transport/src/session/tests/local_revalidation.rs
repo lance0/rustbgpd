@@ -248,6 +248,33 @@ async fn vrp_removed_withdraws_accepted_route_locally() {
     f.assert_wire_silent().await;
 }
 
+/// The decoder grows its vectors, and a retained set lives as long as its
+/// route, so the store must not keep that spare capacity.
+#[tokio::test]
+async fn retained_attributes_hold_no_spare_capacity() {
+    let capacities = |attrs: &Vec<PathAttribute>| {
+        let segments = attrs.iter().find_map(|attr| match attr {
+            PathAttribute::AsPath(path) => Some(path.segments.capacity()),
+            _ => None,
+        });
+        (attrs.capacity(), segments.expect("AS_PATH is retained"))
+    };
+    let mut f = fixture(vrps(vec![vrp(VALID, 65002)]), deny_invalid(true)).await;
+    f.announce(VALID).await;
+    let retained = f
+        .session
+        .validation_retention
+        .as_ref()
+        .unwrap()
+        .retained_attrs(&(Prefix::V4(prefix(VALID)), 0))
+        .expect("the accepted route is retained");
+    assert_eq!(
+        capacities(retained),
+        capacities(&retained.to_vec()),
+        "(attribute, AS_PATH segment) capacity of the retained set and of its clone"
+    );
+}
+
 #[tokio::test]
 async fn unrelated_delta_touches_no_retained_route() {
     let mut f = fixture(

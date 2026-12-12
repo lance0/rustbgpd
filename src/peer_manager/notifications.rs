@@ -59,9 +59,16 @@ impl SessionCrashes {
     }
 }
 
+struct RetiringNotificationSession {
+    id: u64,
+    handle: PeerHandle,
+    context: &'static str,
+    collision_dump: bool,
+}
+
 struct NotificationRetirement {
     peer: PeerKey,
-    sessions: Vec<(u64, PeerHandle, &'static str)>,
+    sessions: Vec<RetiringNotificationSession>,
     stop_primary: Option<(
         u64,
         tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>,
@@ -150,8 +157,19 @@ impl NotificationRetirement {
         };
         let address = peer.address;
         let joins = futures::future::join_all(sessions.into_iter().map(
-            |(id, handle, context)| async move {
+            |RetiringNotificationSession {
+                 id,
+                 handle,
+                 context,
+                 collision_dump,
+             }| async move {
                 let registration = handle.rib_registration_state();
+                if collision_dump {
+                    let remaining = deadline_at.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        let _ = handle.collision_dump_timeout(remaining).await;
+                    }
+                }
                 PeerManager::shutdown_handle_until_owned(address, context, handle, deadline_at)
                     .await;
                 // Final only now: the task can register until it ends.
@@ -403,11 +421,12 @@ impl PeerManager {
             .map(|pending| {
                 self.retiring_sessions
                     .insert(pending.session_id, peer_key.clone());
-                (
-                    pending.session_id,
-                    pending.handle,
-                    "session-crash latch pending inbound",
-                )
+                RetiringNotificationSession {
+                    id: pending.session_id,
+                    handle: pending.handle,
+                    context: "session-crash latch pending inbound",
+                    collision_dump: false,
+                }
             })
             .collect();
         if stop_primary.is_some() || !sessions.is_empty() {
@@ -850,12 +869,18 @@ impl PeerManager {
         session_id: u64,
         handle: PeerHandle,
         context: &'static str,
+        collision_dump: bool,
         retirements: &mut Vec<NotificationRetirement>,
     ) {
         self.retiring_sessions.insert(session_id, peer.clone());
         retirements.push(NotificationRetirement {
             peer: peer.clone(),
-            sessions: vec![(session_id, handle, context)],
+            sessions: vec![RetiringNotificationSession {
+                id: session_id,
+                handle,
+                context,
+                collision_dump,
+            }],
             stop_primary: None,
             dynamic: None,
         });
@@ -1285,6 +1310,7 @@ impl PeerManager {
                         pending.session_id,
                         pending.handle,
                         "BackToIdle pending inbound candidate",
+                        false,
                         retirements,
                     );
                     return;
@@ -1372,6 +1398,7 @@ impl PeerManager {
                                         pending.session_id,
                                         pending.handle,
                                         "BackToIdle unknown-primary pending inbound",
+                                        true,
                                         retirements,
                                     );
                                 }
@@ -1391,6 +1418,7 @@ impl PeerManager {
                             pending.session_id,
                             pending.handle,
                             "BackToIdle dropped pending inbound",
+                            enabled && withheld,
                             retirements,
                         );
                         if withheld {
@@ -1538,11 +1566,12 @@ impl PeerManager {
                     .map(|pending| {
                         self.retiring_sessions
                             .insert(pending.session_id, peer_key.clone());
-                        (
-                            pending.session_id,
-                            pending.handle,
-                            "max-prefix latch pending inbound",
-                        )
+                        RetiringNotificationSession {
+                            id: pending.session_id,
+                            handle: pending.handle,
+                            context: "max-prefix latch pending inbound",
+                            collision_dump: false,
+                        }
                     })
                     .collect();
                 if stop_primary.is_some() || !sessions.is_empty() {
@@ -1581,15 +1610,21 @@ impl PeerManager {
         let registration = primary.rib_registration_state();
         let mut sessions = Vec::new();
         if let Some(pending) = managed.pending_inbound.take() {
-            sessions.push((
-                pending.session_id,
-                pending.handle,
-                "BackToIdle dynamic pending inbound",
-            ));
+            sessions.push(RetiringNotificationSession {
+                id: pending.session_id,
+                handle: pending.handle,
+                context: "BackToIdle dynamic pending inbound",
+                collision_dump: true,
+            });
         }
-        sessions.push((primary_id, primary, "BackToIdle dynamic primary"));
-        for (id, _, _) in &sessions {
-            self.retiring_sessions.insert(*id, peer.clone());
+        sessions.push(RetiringNotificationSession {
+            id: primary_id,
+            handle: primary,
+            context: "BackToIdle dynamic primary",
+            collision_dump: false,
+        });
+        for session in &sessions {
+            self.retiring_sessions.insert(session.id, peer.clone());
         }
         info!(peer = %peer, "dynamic peer session went idle, retiring producers");
         Some(NotificationRetirement {

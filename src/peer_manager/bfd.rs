@@ -783,7 +783,7 @@ impl PeerManager {
                     pending.session_id,
                     pending.handle,
                     "BFD down pending inbound",
-                    false,
+                    true,
                 )
                 .await;
             if outcome == super::PeerShutdownOutcome::TimedOut {
