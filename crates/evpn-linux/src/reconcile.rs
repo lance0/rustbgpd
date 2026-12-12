@@ -11697,8 +11697,11 @@ where
                 .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
                 .await
         };
-        // Without its VXLAN device the row is gone too. The nexthop cleanup
-        // still checks for references before it deletes the group.
+        // No VXLAN device serves this VNI. If it was deleted, the row went with
+        // it. If it only left its bridge or lost the VLAN mapping of the VNI,
+        // the row is still there: the drift check removes it once the device
+        // is back, and until then the nexthop cleanup finds the reference and
+        // keeps the group.
         if !matches!(removed, Err(DataplaneError::LinkNotFound { .. })) {
             removed?;
         }

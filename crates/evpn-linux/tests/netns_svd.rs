@@ -1121,11 +1121,14 @@ struct Actor {
 
 impl Actor {
     async fn start(table: &EvpnInstanceTable) -> Self {
+        Self::start_with(table, ReconcileActorConfig::for_tests()).await
+    }
+
+    async fn start_with(table: &EvpnInstanceTable, cfg: ReconcileActorConfig) -> Self {
         let dp = LinuxDataplane::connect().await.unwrap();
         let (intents, rx) = tokio::sync::watch::channel(Arc::new(DataplaneIntent::empty()));
         let (tx, reports) = tokio::sync::mpsc::channel(64);
         let stop = tokio_util::sync::CancellationToken::new();
-        let cfg = ReconcileActorConfig::for_tests();
         let task = tokio::spawn(ReconcileActor::new(cfg, dp, rx, tx, stop.clone()).run());
         Self {
             table: table.clone(),
@@ -1476,4 +1479,97 @@ async fn flushed_group_mac(table: &EvpnInstanceTable, vlan: &str) {
     actor.want(&[]).await;
     assert_eq!(rows_of(ours), before);
     actor.stop().await;
+}
+
+/// The VXLAN device leaves its bridge, or loses the VLAN mapping of the VNI,
+/// and a MAC on a nexthop group is withdrawn meanwhile. Its VXLAN row stays in
+/// the kernel until the device is back, and no longer than one drift check
+/// after that. A MAC that is still wanted is complete again.
+#[tokio::test]
+async fn withdrawn_row_of_a_detached_device_is_removed_when_it_is_back() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "withdrawn_row_of_a_detached_device_is_removed_when_it_is_back";
+    const MAPPING: &str = "bridge vlan add vid 10 dev vxlan0 tunnel_info id 100";
+    const ATTACH: &str = "ip link set vxlan0 master brvlan";
+    const DETACH: &str = "ip link set vxlan0 nomaster";
+    let (table, detach, attach) = match std::env::var("RUSTBGPD_NETNS_INNER").as_deref() {
+        Ok("fixed") => (fixed_vni_table(), DETACH, vec![ATTACH]),
+        Ok("shared") => (
+            table_with_svd_instances(),
+            DETACH,
+            vec![
+                ATTACH,
+                "bridge link set dev vxlan0 vlan_tunnel on",
+                "bridge vlan add vid 10 dev vxlan0",
+                MAPPING,
+            ],
+        ),
+        Ok("mapping") => (
+            table_with_svd_instances(),
+            "bridge vlan del vid 10 dev vxlan0 tunnel_info id 100",
+            vec![MAPPING],
+        ),
+        _ => {
+            for (case, setup) in [
+                ("fixed", setup_fixed_vni_topology as fn(&NetnsFixture)),
+                ("shared", setup_svd_topology),
+                ("mapping", setup_svd_topology),
+            ] {
+                let ns = NetnsFixture::create(case);
+                setup(&ns);
+                let status = Command::new("ip")
+                    .args(["netns", "exec", &ns.name])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture", test_name])
+                    .env("RUSTBGPD_NETNS_INNER", case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        }
+    };
+    let sh = |line: &str| {
+        let (cmd, args) = line.split_once(' ').unwrap();
+        run(cmd, &args.split(' ').collect::<Vec<_>>());
+    };
+    // Each MAC has a group of its own.
+    let (gone, kept) = (mac(0x71), mac(0x72));
+    let gone_entry = || alias_entry("127.0.0.20", "127.0.0.21", 1);
+    let kept_entry = || alias_entry("127.0.0.20", "127.0.0.22", 2);
+    let check = std::time::Duration::from_secs(2);
+    let cfg = ReconcileActorConfig {
+        periodic_dump: check,
+        ..ReconcileActorConfig::for_tests()
+    };
+    let mut actor = Actor::start_with(&table, cfg).await;
+    actor
+        .want_entries([(gone, gone_entry()), (kept, kept_entry())])
+        .await;
+    let complete = rows_of(kept).len();
+    assert_eq!(nexthop_view().groups.len(), 2);
+
+    sh(detach);
+    actor.want_entries([(kept, kept_entry())]).await;
+    tokio::time::sleep(check * 2).await;
+    assert!(self_row(gone).is_some() && self_row(kept).is_some());
+    assert_eq!(nexthop_view().groups.len(), 2, "a group in use was deleted");
+
+    attach.into_iter().for_each(sh);
+    let back = std::time::Instant::now();
+    while !rows_of(gone).is_empty() {
+        assert!(back.elapsed() < check * 2, "{:?}", rows_of(gone));
+        tokio::time::sleep(check / 20).await;
+    }
+    // The nexthop cleanup looks at a group in use once per check, too.
+    tokio::time::sleep(check * 2).await;
+    assert_eq!(nexthop_view().groups.len(), 1);
+    assert_eq!(rows_of(kept).len(), complete, "{:?}", rows_of(kept));
+    actor.want(&[]).await;
+    assert_eq!(rows_of(kept), Vec::<String>::new());
+    actor.stop().await;
+    assert!(nexthop_view().groups.is_empty());
 }
