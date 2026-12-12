@@ -274,14 +274,21 @@ impl PeerManager {
         // however long the mailbox delays it.
         //
         // Without `wait_for_rib` a full mailbox defers this one as a late
-        // end as well. The replacement inherits the dead session's
-        // registration tail, so its `PeerUp` waits behind the hand-off's
-        // held messages and end. The hand-off's late `PeerDown` therefore
-        // reaches the RIB while the dead session is still registered and
-        // runs the full teardown; the registration reset alone would not,
-        // because it keeps a graceful-restart peer's Adj-RIB-In. A waited
-        // send keeps reads queued while the peer's session identity is
-        // mid-swap.
+        // end as well, so it can reach the RIB before, between or after the
+        // hand-off's messages. The replacement inherits the dead session's
+        // registration tail: its `PeerUp` waits until the hand-off has
+        // queued all of them, so the dead session has ended in the RIB by
+        // then. The registration reset alone would not withdraw its routes:
+        // it keeps a graceful-restart peer's Adj-RIB-In.
+        //
+        // This end also withdraws routes the dead session's own restart end
+        // retained, unless the `PeerUp` overtakes it. A dead session that
+        // never registered can have inherited the held restart end of an
+        // earlier session. That one still retains its routes, because the
+        // `PeerUp` waits for it too and this end names another session. Once
+        // the RIB has applied that restart end, this end sent plain still
+        // ends the retention. A waited send keeps reads queued while the
+        // peer's session identity is mid-swap.
         if !wait_for_rib {
             self.defer_retired_session_down(peer_key, old_session_id);
         } else if self
@@ -458,10 +465,10 @@ impl PeerManager {
     /// does not wait for mailbox room: a policy walk serves this handler
     /// where its stall detector is not polled. With room, the dead epoch is
     /// closed in the RIB before the new one's `PeerUp`. With the mailbox
-    /// full, the `PeerDown` is deferred as a late end. The replacement
-    /// inherits the dead session's registration tail, so its `PeerUp` waits
-    /// for the hand-off's held messages and end; the end is then applied
-    /// while its session ID is still registered.
+    /// full, the `PeerDown` is deferred as a late end. Either way the
+    /// replacement inherits the dead session's registration tail, so its
+    /// `PeerUp` follows everything the dead session's hand-off still
+    /// delivers, including an earlier session's end that it inherited.
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered decision: which exit retires, which is replaced, and whether the replacement starts"

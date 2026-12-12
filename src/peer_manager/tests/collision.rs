@@ -4258,6 +4258,8 @@ async fn replacement_names_the_last_session_the_rib_registered() {
 /// tail: with the mailbox full its `PeerUp` must wait behind the held end.
 #[tokio::test]
 async fn respawn_inherits_the_aborted_primary_rib_tail() {
+    use futures::FutureExt as _;
+
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     // Keep the RIB mailbox full so the aborted session's hand-off publishes a
     // tail instead of delivering its end.
@@ -4289,7 +4291,7 @@ async fn respawn_inherits_the_aborted_primary_rib_tail() {
     );
     let (_first, _first_tx) = establish_inbound(&mut mgr, &mut rib_rx, peer_addr).await;
     let aborted = mgr.peers[&key(peer_addr)].session_id();
-    // No RIB actor drains this: reserve the only slot.
+    // No RIB actor drains this: take the only slot.
     rib_tx
         .try_send(rustbgpd_rib::RibUpdate::PeerDown {
             peer: rustbgpd_rib::PeerId::from_addr(peer_addr),
@@ -4306,9 +4308,10 @@ async fn respawn_inherits_the_aborted_primary_rib_tail() {
     mgr.replace_unstoppable_primary(&key(peer_addr), false)
         .await;
     let replacement = mgr.peers[&key(peer_addr)].handle().rib_registration_state();
-    tokio::time::timeout(Duration::from_millis(50), replacement.delivered())
-        .await
-        .expect_err("the replacement must wait behind the aborted session's held end");
+    assert!(
+        replacement.delivered().now_or_never().is_none(),
+        "the replacement must wait behind the aborted session's held end"
+    );
     assert_eq!(
         mgr.peers[&key(peer_addr)]
             .handle()
@@ -4321,9 +4324,10 @@ async fn respawn_inherits_the_aborted_primary_rib_tail() {
     mgr.replace_unstoppable_primary(&key(peer_addr), false)
         .await;
     let second = mgr.peers[&key(peer_addr)].handle().rib_registration_state();
-    tokio::time::timeout(Duration::from_millis(50), second.delivered())
-        .await
-        .expect_err("the second replacement still waits behind the tail");
+    assert!(
+        second.delivered().now_or_never().is_none(),
+        "the second replacement still waits behind the tail"
+    );
     drop(rib_rx);
     tokio::time::timeout(Duration::from_secs(1), second.delivered())
         .await
