@@ -6665,6 +6665,45 @@ mod tests {
     }
 
     #[test]
+    fn decode_large_community_dedup_switches_to_a_set_above_sixteen_entries() {
+        let community = |id| LargeCommunity::new(65_000, id, 1);
+        let raw = [9, 3, 12, 9, 0, 7, 3, 15, 1, 12, 20, 5, 9, 2, 11, 0, 8];
+        let first_seen = [9, 3, 12, 0, 7, 15, 1, 20, 5, 2, 11, 8];
+        // (raw entries, distinct entries, set uses): the last entry is unique.
+        for (entries, distinct, set_uses) in [(16, 11, 0), (17, 12, 1)] {
+            // The encoder removes duplicates, so build the attribute by hand.
+            let mut buf = vec![0xC0, attr_type::LARGE_COMMUNITIES];
+            buf.push(u8::try_from(entries * 12).unwrap());
+            for id in &raw[..entries] {
+                for field in [65_000_u32, *id, 1] {
+                    buf.extend_from_slice(&field.to_be_bytes());
+                }
+            }
+            LARGE_COMMUNITY_SET_PATHS.with(|count| count.set(0));
+            let attrs = decode_path_attributes(&buf, true, &[]).unwrap();
+            let expected = first_seen[..distinct].iter().copied().map(community);
+            assert_eq!(
+                attrs,
+                vec![PathAttribute::LargeCommunities(expected.collect())],
+                "{entries} entries"
+            );
+            LARGE_COMMUNITY_SET_PATHS
+                .with(|count| assert_eq!(count.get(), set_uses, "{entries} entries"));
+        }
+    }
+
+    #[test]
+    fn attribute_vector_is_presized_only_for_a_non_empty_block() {
+        let origin = [0x40, attr_type::ORIGIN, 1, 0];
+        for (buf, capacity) in [(&[][..], 0), (&origin[..], ATTRIBUTE_VEC_CAPACITY)] {
+            let strict = decode_path_attributes(buf, true, &[]).unwrap();
+            let revised = decode_path_attributes_revised(buf, true, false, &[]).unwrap();
+            assert_eq!(strict.capacity(), capacity);
+            assert_eq!(revised.attributes.capacity(), capacity);
+        }
+    }
+
+    #[test]
     fn decode_large_community_bad_length() {
         // 10 bytes — not a multiple of 12
         let buf = [0xC0, 32, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0];

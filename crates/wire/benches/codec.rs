@@ -1004,11 +1004,11 @@ fn run_attr_decode_revised_diagnostic() -> DiagnosticRow {
             allocation.allocation_calls,
             allocation.requested_bytes,
         ),
-        // The attribute Vec grows 4 -> 8 slots per decode, so its requested
-        // bytes track `size_of::<PathAttribute>()` (48 B since the MP
-        // payloads are boxed; 208 B before, at 26,440,000 total).
-        (40_000, 0, 10_000, 50_000, 7_240_000),
-        "the fixed duplicate table must remove one 48-byte allocation per revised decode"
+        // The attribute Vec starts at 8 slots and never grows here, so its
+        // requested bytes are 8 * `size_of::<PathAttribute>()` (48 B) per
+        // decode. Growing it 4 -> 8 instead adds a realloc and 192 B.
+        (40_000, 0, 0, 40_000, 5_320_000),
+        "a six-attribute revised decode must size its attribute vector once"
     );
 
     DiagnosticRow {
