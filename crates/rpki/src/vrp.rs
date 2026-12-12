@@ -178,12 +178,7 @@ thread_local! {
 /// origin (RFC 6482 duplicate collapse), so one binary search per
 /// matching group finds the origin and only its max-length needs
 /// checking. Reads one auth per matching group, not one per entry.
-///
-/// RFC 6811 §2: no route can be matched by a VRP whose ASN is zero.
 fn group_authorizes(group: &VrpGroup<impl Copy>, origin_asn: u32, route_len: u8) -> bool {
-    if origin_asn == 0 {
-        return false;
-    }
     group
         .auths
         .binary_search_by_key(&origin_asn, |auth| {
