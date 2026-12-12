@@ -25,6 +25,8 @@ enum Sent {
     Filter(u32),
     Update(u8),
     Refresh,
+    ExportReport,
+    Ipv6Unlock,
     Other,
 }
 
@@ -32,6 +34,8 @@ fn sent(update: &RibUpdate) -> Sent {
     match update.unmetered() {
         RibUpdate::PeerOrfUpdate { groups, .. } => Sent::Filter(groups[0][0].sequence),
         RibUpdate::RouteRefreshRequest { .. } => Sent::Refresh,
+        RibUpdate::SetPeerSessionExportPolicy { .. } => Sent::ExportReport,
+        RibUpdate::PeerFamilySendable { .. } => Sent::Ipv6Unlock,
         _ => burst_block(update).map_or(Sent::Other, |(block, _)| Sent::Update(block)),
     }
 }
@@ -159,6 +163,82 @@ async fn a_filter_held_for_a_full_mailbox_returns_its_charge() {
     assert_eq!(budget.unfinished(), INGEST_BUDGET_ROUTES);
     drop(held);
     assert_reads_on(&mut session, "held").await;
+}
+
+/// Give the session its first IPv6 next hop.
+async fn unlock_ipv6(
+    session: &mut PeerSession,
+    refusable: bool,
+) -> Result<bool, crate::PeerCommandError> {
+    let next_hop = Some("2001:db8::1".parse().unwrap());
+    let config = next_hop::local_ipv6_nexthop_update(session, next_hop);
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::UpdateRuntimeConfig {
+        refusable,
+        config: Box::new(config),
+        reply,
+    };
+    assert!(session.handle_command(command).await.is_continue());
+    answer.try_recv().expect("answered before the handler ends")
+}
+
+/// A held filter is peer input: a refusable edit is refused, and the export
+/// report and IPv6 unlock queued meanwhile stay behind it even once the
+/// mailbox has room. The other way round those two are no peer input, so
+/// nothing is refused, and a filter that arrives later stays behind them.
+#[tokio::test]
+async fn a_held_filter_keeps_its_place_among_held_export_updates() {
+    for filter_first in [true, false] {
+        let Metered {
+            mut session,
+            mut rib_rx,
+            commands: _commands,
+            server: _server,
+            ..
+        } = metered_orf_session().await;
+        let mut negotiated = (**session.negotiated.as_ref().unwrap()).clone();
+        negotiated
+            .negotiated_families
+            .push((Afi::Ipv6, Safi::Unicast));
+        session.negotiated = Some(Arc::new(negotiated));
+        session.ipv6_unicast_withheld = true;
+        let fillers = fill_rib_channel(&session);
+        let make_room = |rib_rx: &mut mpsc::Receiver<RibUpdate>| {
+            for _ in 0..fillers {
+                drop(rib_rx.try_recv().unwrap());
+            }
+        };
+        let expected = if filter_first {
+            buffer_and_process(&mut session, &[filter(1)]).await;
+            assert!(session.holds_for_rib());
+            assert_eq!(
+                unlock_ipv6(&mut session, true).await,
+                Err(crate::PeerCommandError::PendingRibAdmission)
+            );
+            make_room(&mut rib_rx);
+            export_policy::answer_export_update(&mut session, None)
+                .await
+                .unwrap();
+            // The later step of an edit the session already took part of.
+            assert_eq!(unlock_ipv6(&mut session, false).await, Ok(true));
+            [Sent::Filter(1), Sent::ExportReport, Sent::Ipv6Unlock]
+        } else {
+            export_policy::answer_export_update(&mut session, None)
+                .await
+                .unwrap();
+            assert_eq!(unlock_ipv6(&mut session, true).await, Ok(true));
+            buffer_and_process(&mut session, &[filter(1)]).await;
+            assert!(!session.holds_for_rib());
+            make_room(&mut rib_rx);
+            [Sent::ExportReport, Sent::Ipv6Unlock, Sent::Filter(1)]
+        };
+        assert!(rib_rx.try_recv().is_err(), "filter first {filter_first}");
+        session.advance_rib_backlog(Err(())).await;
+        let order: Vec<_> = std::iter::from_fn(|| rib_rx.try_recv().ok())
+            .map(|update| sent(&update))
+            .collect();
+        assert_eq!(order, expected);
+    }
 }
 
 /// A session that ends with its filter still queued, in the mailbox or in
