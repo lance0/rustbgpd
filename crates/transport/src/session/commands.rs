@@ -278,18 +278,23 @@ impl PeerSession {
             "shutdown requested"
         );
         self.hard_reset_teardown = hard_reset;
-        // A non-disabling replacement outside Established stops like
-        // `Shutdown`, without a NOTIFICATION, as before. A hard-reset
-        // replacement stops like `Stop` in every state: in OpenSent and
-        // OpenConfirm the FSM stop is what sends the Cease, wrapped in a Hard
-        // Reset under the N bit, before TCP closes. Skipping it closes
-        // silently and a Notification-GR helper may keep our routes.
+        // In OpenSent and OpenConfirm, `ManualStop` sends Cease/2 (wrapped in
+        // a Hard Reset under the N bit when `hard_reset` is set) before TCP
+        // closes, without waiting on an outbound route drain that cannot exist
+        // before Established. In Established (or on a hard-reset replacement)
+        // the existing drain + `ManualStop` path runs. In Idle, Connect, and
+        // Active, nothing is sent before TCP closes.
         if hard_reset || self.fsm.state() == SessionState::Established {
             if self.drain_outbound_before_close().await {
                 self.finish_drain_teardown().await;
             } else {
                 self.drive_fsm(Event::ManualStop { reason }).await;
             }
+        } else if matches!(
+            self.fsm.state(),
+            SessionState::OpenSent | SessionState::OpenConfirm
+        ) {
+            self.drive_fsm(Event::ManualStop { reason }).await;
         }
         self.hard_reset_teardown = false;
         self.close_tcp();
@@ -1917,6 +1922,12 @@ impl PeerSession {
                 self.stop_requested = true;
                 self.reconnect_timer = None;
                 info!(peer = %self.peer_label, "shutdown requested while not Established");
+                if matches!(
+                    self.fsm.state(),
+                    SessionState::OpenSent | SessionState::OpenConfirm
+                ) {
+                    self.drive_fsm(Event::ManualStop { reason: None }).await;
+                }
                 self.close_tcp();
                 self.timers.stop_all();
                 let _ = reply.send(Ok(true));
@@ -2458,28 +2469,35 @@ impl PeerSession {
                 .is_some_and(|neg| neg.peer_gr_capable)
     }
 
-    /// Send Cease/7 (Connection Collision Resolution) and tear down.
+    /// Send Cease/7 (Connection Collision Resolution) if a BGP connection is
+    /// open (`OpenSent`, `OpenConfirm`, or `Established`) and tear down.
+    /// Sessions without a connection (`Idle`, `Connect`, `Active`) close
+    /// silently without sending or counting a NOTIFICATION.
     fn collision_dump(&mut self) -> ControlFlow<()> {
         self.stop_requested = true;
         self.reconnect_timer = None;
-        // Send Cease/7 NOTIFICATION
-        let notif = rustbgpd_wire::NotificationMessage::new(
-            NotificationCode::Cease,
-            cease_subcode::CONNECTION_COLLISION_RESOLUTION,
-            bytes::Bytes::new(),
-        );
-        self.log_notification(SessionNotificationDirection::Sent, &notif, None);
-        self.session_telemetry_metric_lease.latch_down_reason(
-            rustbgpd_telemetry::reason_labels::SessionDownReason::LocalNotification,
-        );
-        self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
-        let _ = self.enqueue_priority(&Message::Notification(notif));
-        self.config.neighbor_counters.record_notification_sent();
-        self.metrics.record_notification_sent(
-            &self.peer_label,
-            &NotificationCode::Cease.as_u8().to_string(),
-            &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
-        );
+        if matches!(
+            self.fsm.state(),
+            SessionState::OpenSent | SessionState::OpenConfirm | SessionState::Established
+        ) {
+            let notif = rustbgpd_wire::NotificationMessage::new(
+                NotificationCode::Cease,
+                cease_subcode::CONNECTION_COLLISION_RESOLUTION,
+                bytes::Bytes::new(),
+            );
+            self.log_notification(SessionNotificationDirection::Sent, &notif, None);
+            self.session_telemetry_metric_lease.latch_down_reason(
+                rustbgpd_telemetry::reason_labels::SessionDownReason::LocalNotification,
+            );
+            self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
+            let _ = self.enqueue_priority(&Message::Notification(notif));
+            self.config.neighbor_counters.record_notification_sent();
+            self.metrics.record_notification_sent(
+                &self.peer_label,
+                &NotificationCode::Cease.as_u8().to_string(),
+                &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
+            );
+        }
         // Clean up RIB if Established
         if self.fsm.state() == SessionState::Established {
             self.session_telemetry_metric_lease.record_down();

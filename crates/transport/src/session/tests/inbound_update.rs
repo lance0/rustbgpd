@@ -2448,3 +2448,157 @@ async fn grouped_ebgp_receiver_ignores_source_identifier_change() {
 async fn private_ebgp_receiver_ignores_source_identifier_change() {
     Box::pin(ebgp_receiver_source_identifier(true)).await;
 }
+
+fn bundle_test_v4_nlri() -> [Ipv4NlriEntry; 2] {
+    [
+        Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32),
+        },
+        Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32),
+        },
+    ]
+}
+
+fn bundle_test_v6_mp_reach() -> PathAttribute {
+    PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        next_hop: "2001:db8::2".parse().unwrap(),
+        link_local_next_hop: None,
+        announced: vec![
+            NlriEntry {
+                path_id: 0,
+                prefix: Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48)),
+            },
+            NlriEntry {
+                path_id: 0,
+                prefix: Prefix::V6(Ipv6Prefix::new("2001:db8:2::".parse().unwrap(), 48)),
+            },
+        ],
+        flowspec_announced: vec![],
+        evpn_announced: vec![],
+        bgpls_announced: vec![],
+        labeled_announced: vec![],
+        vpn_announced: vec![],
+        rtc_announced: vec![],
+        vpn_flowspec_announced: vec![],
+    }))
+}
+
+#[tokio::test]
+async fn route_attr_bundle_builds_only_used_forms_per_update() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut neg = negotiated_session(65002, false);
+    neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(neg));
+
+    let v4_nlri = bundle_test_v4_nlri();
+    let v4_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+    ];
+
+    // 1. Body-NLRI UPDATE: constructs only `unicast` (1) and shares the Arc across routes.
+    let body_update =
+        UpdateMessage::build(&v4_nlri, &[], &v4_attrs, true, false, Ipv4UnicastMode::Body);
+    inbound::reset_route_attr_bundle_constructions();
+    session.process_update(body_update).await;
+    assert_eq!(inbound::route_attr_bundle_constructions(), 1);
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 2);
+    assert!(Arc::ptr_eq(
+        &announced[0].attributes,
+        &announced[1].attributes
+    ));
+
+    // 2. MP-only UPDATE: constructs only `mp_unicast` (1) and shares the Arc across routes.
+    let mp_reach = bundle_test_v6_mp_reach();
+    let mp_attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        mp_reach.clone(),
+    ];
+    let mp_update = UpdateMessage::build(&[], &[], &mp_attrs, true, false, Ipv4UnicastMode::Body);
+    inbound::reset_route_attr_bundle_constructions();
+    session.process_update(mp_update).await;
+    assert_eq!(inbound::route_attr_bundle_constructions(), 1);
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 2);
+    assert!(Arc::ptr_eq(
+        &announced[0].attributes,
+        &announced[1].attributes
+    ));
+
+    // 3. Mixed body + MP UPDATE: constructs one AttrSet per form read (2).
+    let mut mixed_attrs = v4_attrs;
+    mixed_attrs.push(mp_reach);
+    let mixed_update = UpdateMessage::build(
+        &v4_nlri,
+        &[],
+        &mixed_attrs,
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    inbound::reset_route_attr_bundle_constructions();
+    session.process_update(mixed_update).await;
+    assert_eq!(inbound::route_attr_bundle_constructions(), 2);
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 4);
+}
+
+#[tokio::test]
+async fn route_attr_bundle_builds_zero_forms_for_withdraw_only_update() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut neg = negotiated_session(65002, false);
+    neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(neg));
+
+    let withdraw_update = UpdateMessage::build(
+        &[],
+        &bundle_test_v4_nlri(),
+        &[PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            withdrawn: vec![NlriEntry {
+                path_id: 0,
+                prefix: Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48)),
+            }],
+            flowspec_withdrawn: vec![],
+            evpn_withdrawn: vec![],
+            bgpls_withdrawn: vec![],
+            labeled_withdrawn: vec![],
+            vpn_withdrawn: vec![],
+            rtc_withdrawn: vec![],
+            vpn_flowspec_withdrawn: vec![],
+        }))],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    inbound::reset_route_attr_bundle_constructions();
+    session.process_update(withdraw_update).await;
+    assert_eq!(
+        inbound::route_attr_bundle_constructions(),
+        0,
+        "withdraw-only UPDATE must build zero AttrSets"
+    );
+    let RibUpdate::RoutesReceived { withdrawn, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(withdrawn.len(), 3);
+}

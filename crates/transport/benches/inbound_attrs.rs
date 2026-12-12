@@ -108,8 +108,8 @@ fn bench_materialize(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbound_attr_materialize");
     for (richness, base) in [("typical", typical_attrs()), ("rich", rich_attrs())] {
         // Body-unicast canonical Arc, shared across the whole UPDATE.
-        let bundle = RouteAttrBundle::new(&base, None);
-        let canonical = bundle.unicast.clone();
+        let mut bundle = RouteAttrBundle::new(&base, None);
+        let canonical = Arc::clone(bundle.unicast());
         for (mods_name, mods) in [
             ("no_mods", RouteModifications::default()),
             ("one_mod", one_mod()),
@@ -149,10 +149,16 @@ fn bench_bundle_new(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbound_attr_bundle_new");
     for (richness, base) in [("typical", typical_attrs()), ("rich", rich_attrs())] {
         group.bench_function(BenchmarkId::new("no_otc", richness), |b| {
-            b.iter(|| black_box(RouteAttrBundle::new(black_box(&base), None)));
+            b.iter(|| {
+                let mut bundle = RouteAttrBundle::new(black_box(&base), None);
+                black_box(bundle.unicast().as_ref());
+            });
         });
         group.bench_function(BenchmarkId::new("with_otc", richness), |b| {
-            b.iter(|| black_box(RouteAttrBundle::new(black_box(&base), Some(65001))));
+            b.iter(|| {
+                let mut bundle = RouteAttrBundle::new(black_box(&base), Some(65001));
+                black_box(bundle.unicast().as_ref());
+            });
         });
     }
     group.finish();
