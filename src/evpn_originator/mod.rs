@@ -589,6 +589,10 @@ struct OriginatorState {
     /// survives local-origin suppression so timed recovery can replay
     /// the still-live bindings after quarantine expires.
     live_mac_ip: BTreeMap<EvpnInstanceId, BTreeMap<MacAddress, BTreeSet<IpAddr>>>,
+    /// Reverse index for `live_mac_ip` and `pending_ip_bindings`, mapping
+    /// `(VNI, IP) -> owning MAC`. Resolves `IpRemoved { mac: None }` and
+    /// detects in-place `IpAdded` rebind displacements in O(log N).
+    ip_owners: BTreeMap<(EvpnInstanceId, IpAddr), MacAddress>,
     /// Cached MAC-only contender map.
     remote_mac_view: RemoteMacViewMap,
     /// Cached MAC+IP contender map.
@@ -652,6 +656,7 @@ impl OriginatorState {
             local_macs: BTreeMap::new(),
             pending_ip_bindings: BTreeMap::new(),
             live_mac_ip: BTreeMap::new(),
+            ip_owners: BTreeMap::new(),
             remote_mac_view: BTreeMap::new(),
             remote_mac_ip_view: BTreeMap::new(),
             remote_ip_owners: BTreeMap::new(),
@@ -675,6 +680,22 @@ impl OriginatorState {
             .get(&vni)
             .and_then(|macs| macs.get(&mac))
             .is_some_and(|ips| ips.contains(&ip))
+    }
+
+    /// Every IP binding, also those that wait for their MAC.
+    fn held_ips(&self) -> rustbgpd_evpn_linux::LocalHostIps {
+        let mut held = self.live_mac_ip.clone();
+        for (&(vni, mac), ips) in &self.pending_ip_bindings {
+            let held = held.entry(vni).or_default().entry(mac).or_default();
+            held.extend(ips);
+        }
+        held
+    }
+
+    fn clear_ip_owner(&mut self, vni: EvpnInstanceId, mac: MacAddress, ip: IpAddr) {
+        if self.ip_owners.get(&(vni, ip)) == Some(&mac) {
+            self.ip_owners.remove(&(vni, ip));
+        }
     }
 
     /// Record a new local binding's cross-MAC ownership floor once. Call only
@@ -982,7 +1003,7 @@ async fn originator_loop(
             }
             // Only here: without a snapshot, learned hosts may still wait in
             // `observations`, and the comparison would not cover them.
-            resync.start_if_due(&runtime.instances, &state.local_macs);
+            resync.start_if_due(&runtime.instances, &state.local_macs, || state.held_ips());
         }
     }
 }

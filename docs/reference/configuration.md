@@ -1231,8 +1231,10 @@ be made without rebuilding its sessions.
 
 IPv6 link-local neighbors (`fe80::/10`) must set `interface`, because a
 link-local address is not globally unique (RFC 4007). Numbered IPv4 / IPv6
-neighbors must not set `interface`. Duplicate numbered peers are rejected by
-address, and link-local peers by `(address, interface)`.
+neighbors must not set `interface`. A name longer than 15 bytes, one that
+contains `/`, and `.` or `..` are configuration errors, because no interface
+can have them. Duplicate numbered peers are rejected by address, and
+link-local peers by `(address, interface)`.
 
 One link-local address may name a neighbor on each of several interfaces, for
 example parallel links to a router that uses the same MAC, and so the same
@@ -1368,9 +1370,11 @@ unreachable and are retried on the normal timer, and inbound connections for
 the neighbor are not matched. At startup, a static link-local neighbor whose
 interface is not present yet is deferred with a warning rather than failing
 daemon startup, so other configured peers come up while that neighbor keeps
-retrying until the interface appears (link-local neighbors with BFD enabled
-still require their interface to exist at startup; SIGHUP and `AddNeighbor`
-still require a resolvable interface for new or replaced sessions).
+retrying until the interface appears. A link-local neighbor with BFD enabled
+also starts: its IPv6 BFD socket is opened, a strict-BFD BGP session stays
+down, and the session begins when the interface appears. SIGHUP and
+`AddNeighbor` still require a resolvable interface for new or replaced
+sessions.
 
 RFC 4007 §11.6 permits a default zone for an unscoped link-local address;
 rustbgpd does not assume one, so a selector keeps its meaning when another
@@ -2020,7 +2024,8 @@ is rejected at config time. IPv4, IPv6 global, and IPv6
 link-local neighbors are supported for single-hop; multihop requires a global
 peer address. A link-local neighbor already requires a
 unique bare address plus `interface`; startup resolves that interface to the
-BFD transmit scope and rejects an unresolvable name before preparing sockets.
+BFD transmit scope, or waits for it when it does not exist yet (see
+[scoped neighbor identity](#scoped-neighbor-identity)).
 Receive-side `IPV6_PKTINFO` must report the same interface for every link-local
 control packet, including zero-discriminator bootstrap packets. The public BFD
 status reports the bare peer address beside its `peer_interface`;

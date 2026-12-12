@@ -579,14 +579,15 @@ impl PolicySnapshotFailure {
 /// than at construction so session-side work that runs before the first RIB
 /// command does not consume it.
 ///
-/// A walk that never calls [`Self::progressed`] is bounded in total: every
-/// RIB wait shares the one absolute deadline (the honor-knob fan-outs and
-/// the RFC 8212 presence proofs). The export-policy snapshot's forward walk
-/// and its rollback call `progressed` after each completed unit, which makes
-/// the budget a stall detector: it expires `RIB_BATCH_REPLY_TIMEOUT` after
-/// the last completed unit, so a walk that keeps completing units finishes
-/// however long it takes, inside the owner's settlement budget, and only a
-/// RIB that stops answering ends it.
+/// A walk that never calls [`Self::progressed`] is bounded in total RIB wait
+/// time: every RIB wait shares one deadline (the honor-knob fan-outs and the
+/// RFC 8212 presence proofs), while per-peer session waits are excluded via
+/// [`Self::exclude_since`] so slow or silent sessions do not count against it.
+/// The export-policy snapshot's forward walk and its rollback call `progressed`
+/// after each completed unit, which makes the budget a stall detector: it
+/// expires `RIB_BATCH_REPLY_TIMEOUT` after the last completed unit, so a walk
+/// that keeps completing units finishes however long it takes, inside the
+/// owner's settlement budget, and only a RIB that stops answering ends it.
 #[derive(Default)]
 pub(super) struct LazyRibBudget(Option<tokio::time::Instant>);
 
@@ -606,8 +607,10 @@ impl LazyRibBudget {
         self.0 = Some(self.0.map_or(renewed, |deadline| deadline.max(renewed)));
     }
 
-    /// Do not charge this proof budget for other work that ran since
-    /// `since`: an anchored deadline moves later by that elapsed time.
+    /// Do not charge this budget for non-RIB work (such as session waits) that
+    /// ran since `since`: an anchored deadline moves later by that elapsed
+    /// time. An already-expired deadline (`deadline <= since`) remains expired
+    /// (`<= now`) after adding `now - since`.
     fn exclude_since(&mut self, since: tokio::time::Instant) {
         if let Some(deadline) = &mut self.0 {
             *deadline += since.elapsed();
@@ -1477,13 +1480,14 @@ impl PeerManager {
     async fn qualify_rfc8212_import_transition(
         &mut self,
         peer_key: &PeerKey,
-        rib_budget: Option<&mut LazyRibBudget>,
+        mut rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
         down_imports: Option<&mut BTreeMap<PeerKey, DownImportSample>>,
     ) -> Result<bool, PolicyApplyFailure> {
         let Some(managed) = self.peers.get(peer_key) else {
             return Ok(false);
         };
+        let session_started = tokio::time::Instant::now();
         let commands = managed.handle().commands_sender();
         let state = self
             .await_with_readiness(
@@ -1496,6 +1500,9 @@ impl PeerManager {
             .await;
         self.drain_readiness_queries().await;
         self.drain_operator_queries(operator_reads).await;
+        if let Some(budget) = rib_budget.as_deref_mut() {
+            budget.exclude_since(session_started);
+        }
 
         let state = match state {
             StateQueryOutcome::State(state) => state,
@@ -1572,7 +1579,7 @@ impl PeerManager {
     /// This proof rides the RIB manager's primary lane, so it waits behind the
     /// same backlog an export replacement does and is bounded the same way:
     /// `rib_budget` is `Some` for a step of an `O(peers)` walk, whose steps
-    /// all share one absolute admission-and-reply budget, and `None` for the
+    /// all share one admission-and-reply budget (excluding session waits), and `None` for the
     /// single inline qualification of an owned hot update
     /// ([`Self::update_runtime_policies_in_place`]), which waits for the RIB: its
     /// settlement owner bounds it, and a miss there fences.
@@ -2435,7 +2442,8 @@ impl PeerManager {
             self.require_rib_room_for(&targets, context.operator_reads)
                 .await?;
         }
-        // The presence proofs share one absolute budget among themselves.
+        // The presence proofs share one RIB budget among themselves (excluding
+        // session waits).
         // The walks that follow are stall-bounded from their own first RIB
         // command: a budget the preflight anchored would already be spent
         // by the time a long cohort transition hands over to the remainder.
@@ -6489,6 +6497,7 @@ impl PeerManager {
         // A forward apply is a change the session refuses for a peer without
         // Route Refresh; a rollback or compensation restores the chain it
         // held before, which the caller states as `install`.
+        let session_started = tokio::time::Instant::now();
         let import_apply_result = if import_changed {
             if let Some(w) = work.as_deref_mut() {
                 w.import.unchanged = false;
@@ -6506,6 +6515,9 @@ impl PeerManager {
         if let Err(error) = &import_apply_result
             && refused_unchanged(install, &import_apply_result)
         {
+            if let Some(budget) = rib_budget.as_deref_mut() {
+                budget.exclude_since(session_started);
+            }
             // The session refused the change outright, so nothing moved:
             // restore the retry intent taken above and touch nothing else.
             managed.pending_refresh = had_pending_refresh;
@@ -6596,6 +6608,9 @@ impl PeerManager {
             )
             .await
         };
+        if let Some(budget) = rib_budget.as_deref_mut() {
+            budget.exclude_since(session_started);
+        }
         let is_established = matches!(
             session_state,
             StateQueryOutcome::State(ref state)
@@ -6908,7 +6923,7 @@ impl PeerManager {
                     target,
                     export_policy,
                     retry_owner,
-                    rib_budget,
+                    rib_budget.as_deref_mut(),
                     operator_reads,
                 )
                 .await
@@ -6999,6 +7014,7 @@ impl PeerManager {
         // (`reset_unrefreshable_restore`).
         if needs_refresh && !is_known_non_established {
             let mut unreported = Vec::new();
+            let refresh_started = tokio::time::Instant::now();
             let refreshed = self
                 .request_policy_refresh(
                     &peer_key,
@@ -7009,6 +7025,9 @@ impl PeerManager {
                     reset_sessions.unwrap_or(&mut unreported),
                 )
                 .await;
+            if let Some(budget) = rib_budget {
+                budget.exclude_since(refresh_started);
+            }
             if let Err(failure) = refreshed {
                 if !is_established
                     && !rfc8212_refresh_required
@@ -7727,8 +7746,9 @@ impl PeerManager {
         let targeted = targets.len();
 
         let mut failures: Vec<(PeerKey, String)> = Vec::new();
-        // One absolute RIB budget for the whole fan-out, for the same reason
-        // the authoritative snapshot walk has one.
+        // One shared RIB budget for the whole fan-out: session waits are
+        // excluded via `exclude_since`, so only RIB wait time counts against
+        // the two-minute limit.
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
@@ -7780,7 +7800,7 @@ impl PeerManager {
                     continue;
                 }
             }
-            if let Err(e) = self
+            let apply_res = self
                 .update_runtime_policies_for_peer_key(
                     peer_key.clone(),
                     import_policy,
@@ -7797,8 +7817,8 @@ impl PeerManager {
                     None,
                     None,
                 )
-                .await
-            {
+                .await;
+            if let Err(e) = apply_res {
                 warn!(
                     peer = %address,
                     error = %e,
@@ -7806,21 +7826,33 @@ impl PeerManager {
                      advances anyway; the next SIGHUP retargets it"
                 );
                 failures.push((peer_key, format!("hot-apply: {e}")));
-            } else if let Err(failure) = self.commit_standalone_import_retention().await {
-                warn!(
-                    peer = %address,
-                    error = %failure.message,
-                    "honor_graceful_shutdown: policy committed but its retained-route purge \
-                     was not admitted"
-                );
-                failures.push((peer_key, format!("purge: {}", failure.message)));
-            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
-                warn!(
-                    peer = %address,
-                    owed,
-                    "honor_graceful_shutdown: peer took the new chain but still owes follow-up work"
-                );
-                failures.push((peer_key, owed.to_string()));
+                // The failed peer's retry intent is settled; serve queued
+                // operator reads before moving to the next neighbor, and keep
+                // read servicing out of the shared RIB budget.
+                let reads_started = tokio::time::Instant::now();
+                self.drain_operator_queries(OperatorReadAdmission::Served)
+                    .await;
+                rib_budget.exclude_since(reads_started);
+            } else {
+                let retention_started = tokio::time::Instant::now();
+                let retention = self.commit_standalone_import_retention().await;
+                rib_budget.exclude_since(retention_started);
+                if let Err(failure) = retention {
+                    warn!(
+                        peer = %address,
+                        error = %failure.message,
+                        "honor_graceful_shutdown: policy committed but its retained-route purge \
+                         was not admitted"
+                    );
+                    failures.push((peer_key, format!("purge: {}", failure.message)));
+                } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
+                    warn!(
+                        peer = %address,
+                        owed,
+                        "honor_graceful_shutdown: peer took the new chain but still owes follow-up work"
+                    );
+                    failures.push((peer_key, owed.to_string()));
+                }
             }
         }
 
@@ -7875,8 +7907,9 @@ impl PeerManager {
         let targeted = targets.len();
 
         let mut failures: Vec<(PeerKey, String)> = Vec::new();
-        // One absolute RIB budget for the whole fan-out, for the same reason
-        // the authoritative snapshot walk has one.
+        // One shared RIB budget for the whole fan-out: session waits are
+        // excluded via `exclude_since`, so only RIB wait time counts against
+        // the two-minute limit.
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
@@ -7928,7 +7961,7 @@ impl PeerManager {
                     continue;
                 }
             }
-            if let Err(e) = self
+            let apply_res = self
                 .update_runtime_policies_for_peer_key(
                     peer_key.clone(),
                     import_policy,
@@ -7945,8 +7978,8 @@ impl PeerManager {
                     None,
                     None,
                 )
-                .await
-            {
+                .await;
+            if let Err(e) = apply_res {
                 warn!(
                     peer = %address,
                     error = %e,
@@ -7954,21 +7987,33 @@ impl PeerManager {
                      advances anyway; the next SIGHUP retargets it"
                 );
                 failures.push((peer_key, format!("hot-apply: {e}")));
-            } else if let Err(failure) = self.commit_standalone_import_retention().await {
-                warn!(
-                    peer = %address,
-                    error = %failure.message,
-                    "honor_blackhole: policy committed but its retained-route purge \
-                     was not admitted"
-                );
-                failures.push((peer_key, format!("purge: {}", failure.message)));
-            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
-                warn!(
-                    peer = %address,
-                    owed,
-                    "honor_blackhole: peer took the new chain but still owes follow-up work"
-                );
-                failures.push((peer_key, owed.to_string()));
+                // The failed peer's retry intent is settled; serve queued
+                // operator reads before moving to the next neighbor, and keep
+                // read servicing out of the shared RIB budget.
+                let reads_started = tokio::time::Instant::now();
+                self.drain_operator_queries(OperatorReadAdmission::Served)
+                    .await;
+                rib_budget.exclude_since(reads_started);
+            } else {
+                let retention_started = tokio::time::Instant::now();
+                let retention = self.commit_standalone_import_retention().await;
+                rib_budget.exclude_since(retention_started);
+                if let Err(failure) = retention {
+                    warn!(
+                        peer = %address,
+                        error = %failure.message,
+                        "honor_blackhole: policy committed but its retained-route purge \
+                         was not admitted"
+                    );
+                    failures.push((peer_key, format!("purge: {}", failure.message)));
+                } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
+                    warn!(
+                        peer = %address,
+                        owed,
+                        "honor_blackhole: peer took the new chain but still owes follow-up work"
+                    );
+                    failures.push((peer_key, owed.to_string()));
+                }
             }
         }
 

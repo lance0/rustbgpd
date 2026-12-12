@@ -57,7 +57,7 @@ pub struct Plan {
     /// makes transition pairs (`Remove → Install`) safe within a
     /// single plan even though the per-MAC ops target the same
     /// kernel row. The actor applies serially with per-op backoff on
-    /// failure.
+    /// failure, and runs FDB writes that failed before last.
     pub ops: Vec<DataplaneOp>,
     /// `(VNI, MAC)` keys whose multi-homed Type 2 entry contains at
     /// least one IPv6 alias and therefore fell back to the single-dst

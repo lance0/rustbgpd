@@ -24,6 +24,9 @@
 //! - control: an ordinary transport loss (B killed) still retains routes under
 //!   GR, so the purge above is the failover's doing.
 //!
+//! A second test starts A with a strict-BFD link-local neighbor on `eth1`
+//! before that interface exists, then creates it.
+//!
 //! Gates on `EVPN_LINUX_NETNS=1`; run via
 //! `bash crates/evpn-linux/tests/docker/run-netns-tests.sh fast_external_failover`.
 
@@ -451,4 +454,70 @@ fn fast_external_failover_end_to_end() {
                     .is_some_and(|rows| !rows.is_empty())
         })
     });
+}
+
+/// A BFD-enabled link-local neighbor on an interface that does not exist yet
+/// must not keep the daemon, or any other neighbor, down. BFD and then BGP
+/// start when the interface appears, and a later reload leaves them alone.
+#[test]
+fn strict_bfd_neighbor_waits_for_a_missing_interface() {
+    const PROFILE: &str = "\n[[bfd_profiles]]\nname = \"fast\"\n";
+    if !netns_enabled() {
+        return;
+    }
+    let ns = Namespaces::create();
+    ns.link(3);
+    let dir_a = private_tempdir();
+    let dir_b = private_tempdir();
+    let a_neighbors = [
+        PROFILE.to_owned(),
+        neighbor_block(65002, "10.0.3.2", ""),
+        neighbor_block(
+            65002,
+            "fe80::2",
+            "interface = \"eth1\"\nbfd = { profile = \"fast\", strict = true }",
+        ),
+    ]
+    .concat();
+    let b_neighbors = [
+        PROFILE.to_owned(),
+        neighbor_block(65001, "10.0.3.1", ""),
+        neighbor_block(
+            65001,
+            "fe80::1",
+            "interface = \"eth1\"\nbfd = { profile = \"fast\" }",
+        ),
+    ]
+    .concat();
+    let mut a = Daemon::start(&ns.a, dir_a.path(), 65001, "192.0.2.1", &a_neighbors);
+    let _b = Daemon::start(&ns.b, dir_b.path(), 65002, "192.0.2.2", &b_neighbors);
+    a.wait("the numbered session", RECOVERY_BOUND, |a| {
+        a.established(UNTOUCHED)
+    });
+    assert!(!a.established(ETH1_LL), "strict BFD holds BGP");
+
+    ns.link(1);
+    a.wait("BFD, then BGP, on the new interface", RECOVERY_BOUND, |a| {
+        a.established(ETH1_LL)
+    });
+    assert!(!a.log().contains(&u32::MAX.to_string()), "{}", a.log());
+
+    let config = dir_a.path().join("rustbgpd.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("description = \"reloaded\"\n");
+    std::fs::write(&config, text).unwrap();
+    let reload = Command::new("kill")
+        .args(["-HUP", &a.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(reload.success());
+    a.wait("the reload", RECOVERY_BOUND, |a| {
+        a.log().contains("config reload complete")
+    });
+    let row = a.neighbor(ETH1_LL).expect("neighbor row");
+    assert_eq!(
+        (row["state"].as_str(), row["flap_count"].as_u64()),
+        (Some("Established"), Some(0)),
+        "an unrelated reload must not restart the session: {row:#}"
+    );
 }

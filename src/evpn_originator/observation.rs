@@ -42,6 +42,7 @@ fn park_pending_ip_binding(
             return;
         }
         set.insert(ip);
+        state.ip_owners.insert((vni, ip), mac);
         return;
     }
     if state.pending_ip_bindings.len() >= MAX_PENDING_IP_BINDING_MACS {
@@ -57,6 +58,7 @@ fn park_pending_ip_binding(
     state
         .pending_ip_bindings
         .insert((vni, mac), std::collections::BTreeSet::from([ip]));
+    state.ip_owners.insert((vni, ip), mac);
 }
 
 /// Dispatch a single observation from the kernel observation feed.
@@ -96,16 +98,44 @@ pub(super) async fn handle_observation(
         | LocalMacObservation::IpRemoved { vni, .. }
         | LocalMacObservation::ObservedOnVxlanPort { vni, .. } => vni,
     };
+    let resolved = match *obs {
+        LocalMacObservation::IpRemoved { vni, mac, ip } => {
+            let Some(owner) = mac.or_else(|| state.ip_owners.get(&(vni, ip)).copied()) else {
+                return;
+            };
+            LocalMacObservation::IpRemoved {
+                vni,
+                mac: Some(owner),
+                ip,
+            }
+        }
+        ref other => other.clone(),
+    };
     if super::vni_is_drained(obs_vni, vni_to_esi, drained_esis) {
         debug!(
             vni = ?obs_vni,
             "EVPN originator: caching kernel observation for drained Ethernet Segment without origination"
         );
-        handle_observation_while_drained(obs, state);
-        super::duplicate_ip::observe_local(obs, state, instances, metrics);
+        if let LocalMacObservation::IpAdded { vni, mac, ip } = resolved
+            && let Some(old_mac) = state
+                .ip_owners
+                .get(&(vni, ip))
+                .copied()
+                .filter(|&m| m != mac)
+        {
+            let displaced = LocalMacObservation::IpRemoved {
+                vni,
+                mac: Some(old_mac),
+                ip,
+            };
+            handle_observation_while_drained(&displaced, state);
+            super::duplicate_ip::observe_local(&displaced, state, instances, metrics);
+        }
+        handle_observation_while_drained(&resolved, state);
+        super::duplicate_ip::observe_local(&resolved, state, instances, metrics);
         return;
     }
-    match *obs {
+    match resolved {
         LocalMacObservation::Learned { vni, mac, ifindex } => {
             handle_learned(
                 vni,
@@ -134,6 +164,36 @@ pub(super) async fn handle_observation(
             .await;
         }
         LocalMacObservation::IpAdded { vni, mac, ip } => {
+            if instances.get(vni).is_some()
+                && let Some(old_mac) = state
+                    .ip_owners
+                    .get(&(vni, ip))
+                    .copied()
+                    .filter(|&m| m != mac)
+            {
+                handle_ip_removed(
+                    vni,
+                    old_mac,
+                    ip,
+                    state,
+                    instances,
+                    rib_tx,
+                    metrics,
+                    originated_local_mac_counts,
+                    vni_to_esi,
+                )
+                .await;
+                super::duplicate_ip::observe_local(
+                    &LocalMacObservation::IpRemoved {
+                        vni,
+                        mac: Some(old_mac),
+                        ip,
+                    },
+                    state,
+                    instances,
+                    metrics,
+                );
+            }
             handle_ip_added(
                 vni,
                 mac,
@@ -147,7 +207,11 @@ pub(super) async fn handle_observation(
             )
             .await;
         }
-        LocalMacObservation::IpRemoved { vni, mac, ip } => {
+        LocalMacObservation::IpRemoved {
+            vni,
+            mac: Some(mac),
+            ip,
+        } => {
             handle_ip_removed(
                 vni,
                 mac,
@@ -161,6 +225,7 @@ pub(super) async fn handle_observation(
             )
             .await;
         }
+        LocalMacObservation::IpRemoved { mac: None, .. } => return,
         LocalMacObservation::ObservedOnVxlanPort { vni, mac } => {
             // Only meaningful for a MAC we currently claim as local:
             // the bridge FDB holds one row per (bridge, MAC, VLAN),
@@ -202,7 +267,7 @@ pub(super) async fn handle_observation(
             .await;
         }
     }
-    super::duplicate_ip::observe_local(obs, state, instances, metrics);
+    super::duplicate_ip::observe_local(&resolved, state, instances, metrics);
 }
 
 /// Withdraw lost ownership even when a RIB snapshot is unavailable. Only
@@ -217,7 +282,46 @@ pub(super) async fn process_observation_batch(
     for mut obs in batch.drain(..) {
         if !state.remote_snapshot_ready {
             match obs {
-                LocalMacObservation::Learned { .. } | LocalMacObservation::IpAdded { .. } => {
+                LocalMacObservation::Learned { .. } => {
+                    observations.push(obs);
+                    continue;
+                }
+                LocalMacObservation::IpAdded { vni, mac, ip } => {
+                    // Withdraw the previous owner's MAC+IP immediately when an
+                    // IP moves while the RIB snapshot is unavailable, instead
+                    // of waiting for the snapshot to activate the new owner.
+                    if let Some(&old_mac) = state.ip_owners.get(&(vni, ip))
+                        && old_mac != mac
+                    {
+                        handle_observation(
+                            &LocalMacObservation::IpRemoved {
+                                vni,
+                                mac: Some(old_mac),
+                                ip,
+                            },
+                            state,
+                            &runtime.instances,
+                            &runtime.rib_tx,
+                            &runtime.metrics,
+                            &runtime.originated_local_mac_counts,
+                            &runtime.vni_to_esi,
+                            &runtime.drained_esis,
+                        )
+                        .await;
+                    }
+                    // Drop any earlier queued activation for the same IP under
+                    // another MAC so a superseded owner cannot resurrect if
+                    // this MAC later ages out before the snapshot arrives.
+                    observations.retain(|queued| {
+                        !matches!(
+                            queued,
+                            LocalMacObservation::IpAdded {
+                                vni: qv,
+                                mac: qm,
+                                ip: qi,
+                            } if *qv == vni && *qi == ip && *qm != mac
+                        )
+                    });
                     observations.push(obs);
                     continue;
                 }
@@ -249,7 +353,7 @@ pub(super) async fn process_observation_batch(
                     observations.retain(|queued| {
                         !matches!(queued,
                             LocalMacObservation::IpAdded { vni: qv, mac: qm, ip: qi }
-                            if *qv == vni && *qm == mac && *qi == ip
+                            if *qv == vni && *qi == ip && mac.is_none_or(|m| *qm == m)
                         )
                     });
                 }
@@ -340,11 +444,16 @@ fn handle_observation_while_drained(obs: &LocalMacObservation, state: &mut Origi
                     .entry(mac)
                     .or_default()
                     .insert(ip);
+                state.ip_owners.insert((vni, ip), mac);
             } else {
                 park_pending_ip_binding(state, vni, mac, ip);
             }
         }
-        LocalMacObservation::IpRemoved { vni, mac, ip } => {
+        LocalMacObservation::IpRemoved {
+            vni,
+            mac: Some(mac),
+            ip,
+        } => {
             if let Some(set) = state.pending_ip_bindings.get_mut(&(vni, mac)) {
                 set.remove(&ip);
                 if set.is_empty() {
@@ -359,7 +468,9 @@ fn handle_observation_while_drained(obs: &LocalMacObservation, state: &mut Origi
                     per_vni.remove(&mac);
                 }
             }
+            state.clear_ip_owner(vni, mac, ip);
         }
+        LocalMacObservation::IpRemoved { mac: None, .. } => {}
     }
 }
 
@@ -370,9 +481,17 @@ fn drop_local_mac_caches(state: &mut OriginatorState, vni: EvpnInstanceId, mac: 
     if let Some(per_vni) = state.local_macs.get_mut(&vni) {
         per_vni.remove(&mac);
     }
-    state.pending_ip_bindings.remove(&(vni, mac));
-    if let Some(per_vni) = state.live_mac_ip.get_mut(&vni) {
-        per_vni.remove(&mac);
+    if let Some(pending) = state.pending_ip_bindings.remove(&(vni, mac)) {
+        for ip in pending {
+            state.clear_ip_owner(vni, mac, ip);
+        }
+    }
+    if let Some(per_vni) = state.live_mac_ip.get_mut(&vni)
+        && let Some(live) = per_vni.remove(&mac)
+    {
+        for ip in live {
+            state.clear_ip_owner(vni, mac, ip);
+        }
     }
 }
 
@@ -693,6 +812,7 @@ pub(super) async fn handle_ip_added(
             .entry(mac)
             .or_default()
             .insert(ip);
+        state.ip_owners.insert((vni, ip), mac);
         suppress_local_originations_for_mac(
             vni,
             mac,
@@ -756,6 +876,7 @@ pub(super) async fn handle_ip_added(
         .entry(mac)
         .or_default()
         .insert(ip);
+    state.ip_owners.insert((vni, ip), mac);
 }
 
 #[expect(
@@ -815,6 +936,7 @@ pub(super) async fn handle_ip_removed(
             empty_after = true;
         }
     }
+    state.clear_ip_owner(vni, mac, ip);
 
     let ifindex_for_mac = state
         .local_macs

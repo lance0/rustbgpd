@@ -1063,6 +1063,9 @@ jobs:
       - name: Local hosts after a netlink overflow netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_overflow
 
+      - name: Local host IPs learned before startup netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_ips_startup
+
       - name: SVD collect-metadata FDB VNI and held nexthop group netns tests
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh svd_fdb_vni
 

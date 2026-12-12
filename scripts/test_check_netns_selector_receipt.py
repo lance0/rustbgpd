@@ -32,6 +32,7 @@ class ReceiptTest(unittest.TestCase):
                 "port_permanent_mac_filter",
                 "local_hosts_startup",
                 "local_hosts_overflow",
+                "local_hosts_ips_startup",
                 "svd_fdb_vni",
                 "flood_list",
                 "svd_flood_list",

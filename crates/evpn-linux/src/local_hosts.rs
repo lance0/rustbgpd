@@ -12,7 +12,8 @@
 //! `NLMSG_DONE`. A held host the dump does not show on its port is
 //! therefore looked up by its exact keys before it is moved or removed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress};
@@ -22,6 +23,9 @@ use crate::error::DataplaneError;
 
 /// Local hosts by VNI and MAC, with the bridge port each one is on.
 pub type LocalHosts = BTreeMap<EvpnInstanceId, BTreeMap<MacAddress, u32>>;
+
+/// Held local `(MAC, IP)` bindings by VNI.
+pub type LocalHostIps = BTreeMap<EvpnInstanceId, BTreeMap<MacAddress, BTreeSet<IpAddr>>>;
 
 /// Differences that bring the held hosts in line with the kernel, as the
 /// `Learned` and `Aged` observations live events would have produced. A
@@ -36,6 +40,9 @@ pub struct LocalHostQuery {
     pub instances: Arc<EvpnInstanceTable>,
     /// Hosts the originator holds.
     pub held: LocalHosts,
+    /// `(MAC, IP)` bindings the originator holds, also those of a MAC that
+    /// it does not know yet.
+    pub held_ips: LocalHostIps,
     /// Where the differences go.
     pub reply: oneshot::Sender<LocalHostChanges>,
 }
@@ -74,12 +81,14 @@ impl LocalHostReader {
         &self,
         instances: Arc<EvpnInstanceTable>,
         held: LocalHosts,
+        held_ips: LocalHostIps,
     ) -> Option<oneshot::Receiver<LocalHostChanges>> {
         let (reply, rx) = oneshot::channel();
         self.queries
             .try_send(LocalHostQuery {
                 instances,
                 held,
+                held_ips,
                 reply,
             })
             .ok()?;

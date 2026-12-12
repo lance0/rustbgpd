@@ -83,7 +83,7 @@ impl RibManager {
             && self
                 .outbound_credit
                 .get(&peer)
-                .is_some_and(|entry| entry.credit.rows() >= self.outbound_row_credit())
+                .is_some_and(|entry| entry.credit.units() >= self.outbound_row_credit())
     }
 
     /// Count a preflight refusal like a refused send.
@@ -146,7 +146,7 @@ impl RibManager {
         let Some(entry) = self.outbound_credit.get(&peer) else {
             return Ok(None);
         };
-        if entry.credit.rows() < self.outbound_row_credit()
+        if entry.credit.units() < self.outbound_row_credit()
             || (self.outbound_closing && closing_admissible())
         {
             Ok(Some(Arc::clone(&entry.credit)))
@@ -230,23 +230,21 @@ impl RibManager {
             .retain(|peer, entry| registered.contains_key(peer) || entry.busy());
     }
 
-    /// Publish the row credit in use and the live whole-table operations,
+    /// Publish raw rows, weighted credit and live whole-table operations,
     /// summed over every peer.
     // One pass over the peers per loop iteration; keep running
     // totals in the credit and latch if a profile at thousands of peers
     // shows it.
     pub(super) fn sample_outbound_credit_gauges(&self) {
-        let (rows, operations) =
-            self.outbound_credit
-                .values()
-                .fold((0_usize, 0_usize), |(rows, operations), entry| {
-                    (
-                        rows + entry.credit.rows(),
-                        operations + usize::from(entry.latch.strong_count() != 0),
-                    )
-                });
+        let (mut rows, mut extra, mut operations) = (0, 0, 0_usize);
+        for entry in self.outbound_credit.values() {
+            rows += entry.credit.rows();
+            extra += entry.credit.extra();
+            operations += usize::from(entry.latch.strong_count() != 0);
+        }
         self.metrics.set_rib_outbound_credit(
             i64::try_from(rows).unwrap_or(i64::MAX),
+            i64::try_from(rows + extra).unwrap_or(i64::MAX),
             i64::try_from(operations).unwrap_or(i64::MAX),
         );
     }

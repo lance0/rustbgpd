@@ -135,7 +135,9 @@ pub use l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
     L3RowKey, PriorTableRoute,
 };
-pub use local_hosts::{LocalHostChanges, LocalHostQuery, LocalHostReader, LocalHosts};
+pub use local_hosts::{
+    LocalHostChanges, LocalHostIps, LocalHostQuery, LocalHostReader, LocalHosts,
+};
 pub use reconcile::{ReconcileActor, ReconcileActorConfig};
 pub use snapshot::{
     InstanceProbe, InstanceProbes, KernelBridgePortInfo, KernelFdbEntry, KernelFdbFlags,

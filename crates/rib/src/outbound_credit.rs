@@ -7,13 +7,12 @@
 //! the queue, the session's active payload, paced retirement and a dropped
 //! channel, across every session generation of the peer:
 //!
-//! - **Row credit** for private families (rows held in the peer's own
+//! - **Weighted credit** for private families (rows held in the peer's own
 //!   Adj-RIB-Out). Each ordinary envelope carries an [`OutboundCharge`] for
-//!   its private rows, released when the envelope drops. A new ordinary
-//!   envelope is admitted only while the peer's live rows are below its row
-//!   credit, so a peer with no live rows is always admitted; a refusal marks
-//!   the peer dirty, exactly like a full channel, and the resync timer
-//!   retries from current state.
+//!   its private rows, released when the envelope drops. Large `FlowSpec`
+//!   rules spend multiple units; every other row spends one. Once the peer
+//!   spends its credit, clean peers owe changes until credit returns; a
+//!   refusal at commit marks the peer dirty for resync.
 //! - **One whole-table operation per peer** (initial dump, refresh or replay
 //!   response, dirty or forced resync, complete EVPN feed, operator replay).
 //!   Every envelope of one operation holds a clone of its [`OperationLatch`];
@@ -35,7 +34,7 @@ use tokio::sync::mpsc::{OwnedPermit, Sender};
 
 use crate::update::OutboundRouteUpdate;
 
-/// Daemon-wide ordinary rows, divided among every registered outbound peer.
+/// Daemon-wide credit units, divided among registered outbound peers.
 ///
 /// Every registered peer counts, private family or not, so the per-peer
 /// credits of the live peers sum to at most this (or `P` times
@@ -51,7 +50,7 @@ use crate::update::OutboundRouteUpdate;
 /// is 2.2× the 50,000 rows a receiver queued when 150 peers restarted during
 /// a 100,000-route source dump.
 ///
-/// Bound: charged rows ≤ `max(D, P · MIN_ROW_CREDIT)` plus, per peer, one
+/// Bound: charged units ≤ `max(D, P · MIN_ROW_CREDIT)` plus, per peer, one
 /// oversize pass (a peer under its credit is always admitted) plus a
 /// retained excess: envelopes admitted while fewer peers were registered,
 /// under a larger limit, stay charged until they drop, and their peer is
@@ -59,9 +58,7 @@ use crate::update::OutboundRouteUpdate;
 /// drains, but a stalled receiver holds it until its session ends. It is
 /// under [`MAX_ROW_CREDIT`] per peer; in aggregate, with peers registering
 /// one at a time and each filling its credit first, at most
-/// `Σ_{k≤P} C(k) − P · C(P)`, about 37M rows at P = 150. About 2 GiB of
-/// steady-state rows at saturation (about 121 bytes a row). Re-tune by
-/// measuring the staging cost and choosing the tolerated stall.
+/// `Σ_{k≤P} C(k) − P · C(P)`, about 37M units at P = 150.
 pub(crate) const DAEMON_ROW_CREDIT: usize = 16_777_216;
 /// Smallest per-peer credit, whatever the number of peers.
 pub(crate) const MIN_ROW_CREDIT: usize = 8_192;
@@ -80,6 +77,8 @@ pub(crate) fn row_credit_for(peers: usize) -> usize {
 #[derive(Debug, Default)]
 pub struct OutboundCredit {
     rows: AtomicUsize,
+    /// Additional units for large rules. Ordinary rows touch only `rows`.
+    extra: AtomicUsize,
 }
 
 impl OutboundCredit {
@@ -87,6 +86,14 @@ impl OutboundCredit {
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn extra(&self) -> usize {
+        self.extra.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn units(&self) -> usize {
+        self.rows() + self.extra()
     }
 }
 
@@ -96,6 +103,7 @@ impl OutboundCredit {
 pub struct OutboundCharge {
     credit: Arc<OutboundCredit>,
     rows: usize,
+    extra: usize,
 }
 
 impl OutboundCharge {
@@ -106,7 +114,29 @@ impl OutboundCharge {
         Self {
             credit: Arc::clone(credit),
             rows,
+            extra: 0,
         }
+    }
+
+    /// Charge the final envelope, not the unsplit batch. The consumer can
+    /// move the rules out before drop, so retain the exact refund here.
+    pub(crate) fn for_update(
+        credit: &Arc<OutboundCredit>,
+        rows: usize,
+        update: &OutboundRouteUpdate,
+    ) -> Self {
+        let mut charge = Self::new(credit, rows);
+        charge.extra = update
+            .flowspec_announce
+            .iter()
+            .map(|route| &route.rule)
+            .chain(update.flowspec_withdraw.iter().map(|key| &key.rule))
+            .map(flowspec_extra)
+            .sum();
+        if charge.extra != 0 {
+            credit.extra.fetch_add(charge.extra, Ordering::Relaxed);
+        }
+        charge
     }
 
     /// Rows this envelope holds against its peer's credit.
@@ -118,6 +148,10 @@ impl OutboundCharge {
 
 impl Drop for OutboundCharge {
     fn drop(&mut self) {
+        if self.extra != 0 {
+            let before = self.credit.extra.fetch_sub(self.extra, Ordering::Release);
+            debug_assert!(before >= self.extra, "outbound weight released twice");
+        }
         let before = self.credit.rows.fetch_sub(self.rows, Ordering::Release);
         debug_assert!(before >= self.rows, "outbound credit released twice");
     }
@@ -243,6 +277,37 @@ pub(crate) fn send_marker(
         TrySendError::Full(_) => TrySendError::Full(()),
         TrySendError::Closed(_) => TrySendError::Closed(()),
     })
+}
+
+/// Extra units above the one already counted for this row (ADR-0145).
+/// Announcements and withdrawals both own the rule. Visit each component
+/// once; even long operator lists need only their allocation capacity.
+fn flowspec_extra(rule: &rustbgpd_wire::FlowSpecRule) -> usize {
+    use rustbgpd_wire::{BitmaskMatch, FlowSpecComponent as Component, NumericMatch};
+
+    let mut heap = rule.components.capacity() * size_of::<Component>();
+    for component in &rule.components {
+        heap += match component {
+            Component::IpProtocol(terms)
+            | Component::Port(terms)
+            | Component::DestinationPort(terms)
+            | Component::SourcePort(terms)
+            | Component::IcmpType(terms)
+            | Component::IcmpCode(terms)
+            | Component::PacketLength(terms)
+            | Component::Dscp(terms)
+            | Component::FlowLabel(terms) => terms.capacity() * size_of::<NumericMatch>(),
+            Component::TcpFlags(terms) | Component::Fragment(terms) => {
+                terms.capacity() * size_of::<BitmaskMatch>()
+            }
+            _ => 0, // Prefixes are inline.
+        };
+    }
+    if heap <= 128 {
+        return 0;
+    }
+    // Allow 80 bytes for the row itself, in addition to the rule's heap.
+    (80 + heap).div_ceil(128) - 1
 }
 
 /// Which of an envelope's families a peer holds privately (in its own

@@ -1111,6 +1111,25 @@ impl Config {
                             reason: "interface must not contain whitespace".to_string(),
                         });
                     }
+                    // Names no lookup can find: longer than the kernel holds, or
+                    // refused by its `dev_valid_name`. The neighbor would wait
+                    // forever. `:` and `%` stay accepted: `eth0:1` looks up
+                    // `eth0`, and an alternative name may contain `%`.
+                    (Some(interface), true)
+                        if interface.len() > 15
+                            || interface.contains('/')
+                            || interface == "."
+                            || interface == ".." =>
+                    {
+                        return Err(ConfigError::InvalidNeighborConfig {
+                            address: neighbor.label(),
+                            field: "interface".to_string(),
+                            reason: format!(
+                                "{interface:?} is not a usable interface name (at most 15 \
+                                 bytes, no '/', not '.' or '..')"
+                            ),
+                        });
+                    }
                     (Some(_), false) => {
                         return Err(ConfigError::InvalidNeighborConfig {
                             address: neighbor.label(),

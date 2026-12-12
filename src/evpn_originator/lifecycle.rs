@@ -285,6 +285,9 @@ pub(super) fn remove_vni_state(
     state.duplicate_ip.clear_vni(vni);
     state.live_mac_ip.remove(&vni);
     state
+        .ip_owners
+        .retain(|(entry_vni, _), _| *entry_vni != vni);
+    state
         .pending_ip_bindings
         .retain(|(binding_vni, _), _| *binding_vni != vni);
     state

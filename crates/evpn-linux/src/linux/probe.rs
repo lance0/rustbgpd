@@ -427,6 +427,7 @@ mod tests {
             svd_vxlan_ifindexes: HashSet::new(),
             bridge_port_to_vni: HashMap::new(),
             local_mac_vlan_bindings: HashMap::new(),
+            ip_bridges: HashMap::new(),
             bridge_port_vlan_to_vni: HashMap::new(),
             bridge_ports_requiring_vlan_attribution: HashSet::new(),
             vlan_upper_links: HashMap::new(),

@@ -1173,6 +1173,99 @@ async fn a_late_peer_sync_write_without_a_reply_is_removed_after_a_skipping_read
 
 // Entries of other programs
 
+fn flood_on_two_vnis() -> RemoteMacTable {
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    let dsts = flood_set(&["10.0.0.2", "10.0.0.3"]);
+    let flood = [100, 200].map(|on| (vni(on), dsts.clone()));
+    macs.build().with_flood_vteps(BTreeMap::from(flood))
+}
+
+/// The next read leaves out both flood entries and MAC 1.
+fn skip_two_vnis(h: &Harness) {
+    h.handle.edit_next_dump(|snapshot| {
+        for (on, dst) in [(100, 2), (100, 3), (200, 2), (200, 3)] {
+            snapshot.remove_flood_row(vni(on), ipa(&format!("10.0.0.{dst}")));
+        }
+    });
+    h.handle
+        .omit_remote_fdb_in_next_dump(vni(100), None, mac(1));
+}
+
+/// Shutdown waits once for a device that does not answer, not once per VNI,
+/// destination or MAC. Either the lookup or the delete after it is silent.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_once_for_flood_entries_missing_from_the_read() {
+    for silent_delete in [false, true] {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            drain_timeout: Duration::from_mins(10),
+            ..config()
+        });
+        for on in [100, 200] {
+            h.handle.set_probe(vni(on), InstanceProbe::Ready);
+        }
+        h.intent_tx
+            .send(intent(1, two_vni_instances(), flood_on_two_vnis()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        skip_two_vnis(&h);
+        if silent_delete {
+            h.handle.inject_failure_unanswered(None, "silent device");
+        } else {
+            h.handle.set_silent_removals(Some((vni(100), false)));
+        }
+        let (applies, lookups) = (h.handle.apply_count(), h.handle.remote_fdb_lookup_calls());
+        h.shutdown.cancel();
+        h.actor_join.await.unwrap();
+        assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups, 1);
+        let tried = h.handle.apply_count() - applies;
+        assert_eq!(tried, usize::from(silent_delete));
+        for on in [100, 200] {
+            assert_eq!(h.handle.kernel_flood_dsts(vni(on)).len(), 2);
+        }
+    }
+}
+
+/// In a normal pass, the first lookup without an answer holds back the others.
+/// The next pass starts with the VNI that has not been tried.
+#[tokio::test(start_paused = true)]
+async fn a_silent_flood_lookup_holds_the_other_removals_for_one_pass() {
+    let mut h = Harness::spawn(config());
+    for on in [100, 200] {
+        h.handle.set_probe(vni(on), InstanceProbe::Ready);
+    }
+    let desired = flood_on_two_vnis();
+    h.intent_tx
+        .send(intent(1, two_vni_instances(), desired.clone()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let lookups = h.handle.remote_fdb_lookup_calls();
+    for _ in 0..2 {
+        skip_two_vnis(&h);
+    }
+    let flood = BTreeMap::new();
+    h.intent_tx
+        .send(intent(
+            2,
+            two_vni_instances(),
+            desired.with_flood_vteps(flood),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(h.handle.silent_waits().len(), 1);
+    // The next pass waits again, but only after its lookup for VNI 200.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert!(h.handle.kernel_flood_dsts(vni(200)).is_empty());
+    assert_eq!(h.handle.kernel_flood_dsts(vni(100)).len(), 2);
+    assert_eq!(h.handle.remote_fdb_lookup_calls() - lookups, 3);
+    h.handle.set_silent_removals(None);
+    tokio::time::sleep(Duration::from_mins(3)).await;
+    assert!(h.handle.kernel_flood_dsts(vni(100)).is_empty());
+    h.shutdown().await;
+}
+
 /// The device of an old flood row goes away before the cleanup. A row on a
 /// later device with the same VNI is not the previous daemon's.
 #[tokio::test(start_paused = true)]

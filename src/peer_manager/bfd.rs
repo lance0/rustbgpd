@@ -994,7 +994,8 @@ impl PeerManager {
                 .configured
                 .values()
                 .map(|params| BfdSessionParams {
-                    enabled: !coupling.disabled.contains(&params.peer),
+                    enabled: !coupling.disabled.contains(&params.peer)
+                        && !params.waits_for_interface(),
                     ..params.clone()
                 })
                 .collect(),
@@ -1032,7 +1033,7 @@ impl PeerManager {
                 .map_err(|_| "BFD actor stopped before reload")?;
             applied.await.map_err(|_| "BFD actor stopped during reload")
         };
-        let states = self
+        let mut states = self
             .await_with_readiness_budget(
                 apply,
                 std::time::Duration::from_secs(5),
@@ -1059,6 +1060,27 @@ impl PeerManager {
                 "BFD actor acknowledgement did not match the desired session set".to_string(),
             );
         }
+        // The actor runs no session for a peer that waits for its interface, so
+        // it reports none. Settle a newly strict one as the Down a session that
+        // just started would report: BGP is held from now on.
+        states.extend(
+            coupling
+                .configured
+                .values()
+                .filter(|params| {
+                    params.waits_for_interface()
+                        && newly_strict.contains(&params.peer)
+                        && !coupling.disabled.contains(&params.peer)
+                })
+                .map(|params| BfdStateChange {
+                    revision: params.revision,
+                    peer: params.peer,
+                    state: rustbgpd_bfd::SessionState::Down,
+                    diagnostic: rustbgpd_bfd::Diagnostic::None,
+                    remote_admin_down: false,
+                    previous: None,
+                }),
+        );
         // A real Down may have arrived while this generation owned the manager.
         // Preserve that failure hold before relaxing an initial strict gate.
         for state in &states {
@@ -1307,12 +1329,15 @@ impl PeerManager {
             };
             info!(
                 %peer,
-                old_scope = ?params.scope_id,
+                old_scope = params.scope_id.filter(|_| !params.waits_for_interface()),
                 new_scope = ifindex,
-                "BFD link-local interface has a new index; replacing the session"
+                "BFD link-local interface has a new index; starting its session there"
             );
             params.scope_id = Some(ifindex);
             params.destination = destination;
+            // The wait is over. A reload compares this field: left `false`, the
+            // next one would replace the running session.
+            params.enabled = true;
             params.revision = coupling.next_revision;
             coupling.next_revision = coupling.next_revision.saturating_add(1);
             // An undelivered stop for this peer's BGP session belongs to the
@@ -1569,7 +1594,7 @@ impl PeerManager {
             .configured
             .values()
             .map(|params| BfdSessionParams {
-                enabled: !disabled.contains(&params.peer),
+                enabled: !disabled.contains(&params.peer) && !params.waits_for_interface(),
                 ..params.clone()
             })
             .collect();

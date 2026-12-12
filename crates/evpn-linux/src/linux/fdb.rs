@@ -116,6 +116,12 @@ pub(super) const NUD_NOARP_PERMANENT: u16 = NUD_NOARP | NUD_PERMANENT;
 /// `(VNI, VLAN, MAC)` map, which would collapse them into one row.
 /// The accumulator is local, so a dump that never reaches a clean
 /// `NLMSG_DONE` cannot escape as a partial or empty snapshot.
+///
+/// An incomplete dump (timeout, closed reply stream, or `NLM_F_DUMP_INTR` /
+/// `NLMSG_OVERRUN`, surfaced as `DumpError::Incomplete`) returns
+/// [`DataplaneError::Unanswered`] so FDB guard callers pause the pass instead
+/// of repeating full dumps against a silent or churning table; a kernel NACK
+/// stays [`DataplaneError::Other`].
 pub(crate) async fn dump_fdb(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
@@ -145,12 +151,58 @@ pub(super) async fn dump_bridge_rows<T>(
             },
         )
         .await
-        .map_err(|err| DataplaneError::Other(format!("FDB dump: {err}")))
+        .map_err(|err| match err {
+            DataplaneError::Unconfirmed(detail) => {
+                DataplaneError::Unanswered(format!("FDB dump: {detail}"))
+            }
+            other => DataplaneError::Other(format!("FDB dump: {other}")),
+        })
 }
 
 /// Lookup body for one local host key on the bridge `ifindex`.
 pub(super) fn host_lookup(ifindex: u32, mac: MacAddress, vlan: Option<u16>) -> NeighbourMessage {
     bridge_lookup_message(GuardRoot::Bridge(ifindex), mac, vlan)
+}
+
+/// Dump every `AF_INET` or `AF_INET6` neighbor row within `deadline`.
+pub(super) async fn dump_ip_rows<T>(
+    fdb_request: &mut FdbRequest,
+    family: AddressFamily,
+    deadline: tokio::time::Instant,
+    out: &mut T,
+    mut ingest: impl FnMut(&NeighbourMessage, &mut T),
+) -> Result<(), DataplaneError> {
+    fdb_request
+        .dump(
+            "neighbor",
+            request::neighbour_dump(family),
+            |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
+            deadline,
+            out,
+            |message, out| {
+                if let RouteNetlinkMessage::NewNeighbour(msg) = message {
+                    ingest(msg, out);
+                }
+            },
+        )
+        .await
+        .map_err(|err| DataplaneError::Other(format!("neighbor dump: {err}")))
+}
+
+/// Exact single-entry `RTM_GETNEIGH` lookup body for `(ifindex, ip)` (Linux >= 5.0).
+pub(super) fn ip_neighbour_lookup(ifindex: u32, ip: IpAddr) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = match ip {
+        IpAddr::V4(_) => AddressFamily::Inet,
+        IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    msg.header.ifindex = ifindex;
+    msg.attributes
+        .push(NeighbourAttribute::Destination(match ip {
+            IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+            IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+        }));
+    msg
 }
 
 /// Accumulated rows for one bridge FDB dump.
@@ -426,7 +478,7 @@ async fn load_guard_dump(
     };
     let Ok(result) = tokio::time::timeout(DUMP_TIMEOUT, guarded).await else {
         fdb_request.retire().await;
-        return Err(DataplaneError::Other(format!(
+        return Err(DataplaneError::Unanswered(format!(
             "FDB guard reads exceeded {DUMP_TIMEOUT:?}"
         )));
     };
@@ -543,7 +595,7 @@ pub(crate) async fn lookup_remote_fdb(
         tokio::time::timeout(DUMP_TIMEOUT, read_guard_rows(fdb_request, cache, read)).await
     else {
         fdb_request.retire().await;
-        return Err(DataplaneError::Other(format!(
+        return Err(DataplaneError::Unanswered(format!(
             "remote FDB keyed lookup exceeded {DUMP_TIMEOUT:?}"
         )));
     };
@@ -2973,5 +3025,823 @@ mod tests {
             .push((vxlan_ifindex, ((vni, Some(1), mac), lone)));
         legacy.finish(&mut rows);
         assert!(rows.contains_key(&(vni, Some(1), mac)));
+    }
+
+    type ScriptedAnswer = std::sync::Arc<
+        dyn Fn(&crate::linux::scripted_socket::Message) -> Vec<crate::linux::scripted_socket::Reply>
+            + Send
+            + Sync,
+    >;
+
+    /// Test dataplane that delegates probes/snapshots/nexthops to
+    /// `InMemoryDataplane` and routes FDB/flood writes through the real Linux
+    /// `fdb`/`fdb_nhg` code against a `scripted_socket`.
+    struct ScriptedFdbDataplane {
+        inner: crate::InMemoryDataplane,
+        cache: LinkCache,
+        answer: ScriptedAnswer,
+        /// When true, `apply` succeeds via `inner` after the scripted check
+        /// succeeds (for recovery testing).
+        record_in_inner: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ScriptedFdbDataplane {
+        fn make_request(&self) -> FdbRequest {
+            let answer = std::sync::Arc::clone(&self.answer);
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(move |msg| {
+                answer(msg)
+            }))
+        }
+    }
+
+    impl crate::Dataplane for ScriptedFdbDataplane {
+        async fn probe(
+            &mut self,
+            instances: &rustbgpd_evpn::EvpnInstanceTable,
+        ) -> Result<crate::InstanceProbes, crate::ProbeError> {
+            self.inner.probe(instances).await
+        }
+
+        async fn dump_snapshot(&mut self) -> Result<crate::KernelSnapshot, DataplaneError> {
+            self.inner.dump_snapshot().await
+        }
+
+        async fn apply(&mut self, op: &DataplaneOp) -> Result<(), DataplaneError> {
+            let mut req = self.make_request();
+            let res = match op {
+                DataplaneOp::AddRemoteFdb { .. }
+                | DataplaneOp::UpdateRemoteFdb { .. }
+                | DataplaneOp::RemoveRemoteFdb { .. } => apply_op(&mut req, &self.cache, op).await,
+                DataplaneOp::AddFloodFdb { vni, dst } => {
+                    apply_flood_op(&mut req, &self.cache, *vni, *dst, true).await
+                }
+                DataplaneOp::RemoveFloodFdb { vni, dst } => {
+                    apply_flood_op(&mut req, &self.cache, *vni, *dst, false).await
+                }
+                _ => return self.inner.apply(op).await,
+            };
+            if res.is_ok()
+                && self
+                    .record_in_inner
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.inner.apply(op).await?;
+            }
+            res
+        }
+
+        async fn reap_remote_fdb(
+            &mut self,
+            vni: EvpnInstanceId,
+            vlan: Option<u16>,
+            mac: MacAddress,
+            dst: Option<IpAddr>,
+            current: impl FnOnce() -> bool + Send,
+        ) -> Result<crate::ReapOutcome, DataplaneError> {
+            let mut req = self.make_request();
+            reap_remote_fdb(&mut req, &self.cache, vni, vlan, mac, dst, current).await
+        }
+
+        async fn apply_remote_self(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+            expected: Option<crate::dataplane::SelfTarget>,
+            desired: Option<crate::dataplane::SelfTarget>,
+        ) -> Result<(), DataplaneError> {
+            let mut req = self.make_request();
+            apply_remote_self(&mut req, &self.cache, vni, mac, vlan, expected, desired).await
+        }
+
+        async fn next_event(&mut self) -> Option<crate::KernelEvent> {
+            std::future::pending().await
+        }
+
+        async fn lookup_ip_vrf_route(
+            &mut self,
+            vrf_ifindex: u32,
+            l3vxlan_ifindex: u32,
+            table_id: u32,
+            prefix: rustbgpd_evpn::EvpnIpPrefixValue,
+        ) -> crate::RoutePresence {
+            self.inner
+                .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, table_id, prefix)
+                .await
+        }
+
+        async fn lookup_remote_fdb(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+        ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
+            let mut req = self.make_request();
+            lookup_remote_fdb(&mut req, &self.cache, vni, mac, vlan).await
+        }
+
+        async fn add_missing_ip_route(
+            &mut self,
+            op: &crate::DataplaneOp,
+        ) -> Result<bool, DataplaneError> {
+            self.inner.add_missing_ip_route(op).await
+        }
+
+        async fn lookup_l3_row(
+            &mut self,
+            vrf_id: rustbgpd_evpn::IpVrfId,
+            row: crate::l3_adoption::L3RowKey,
+            live: &mut crate::l3_adoption::L3AdoptionDump,
+        ) -> Result<bool, DataplaneError> {
+            self.inner.lookup_l3_row(vrf_id, row, live).await
+        }
+
+        async fn lookup_l3_vxlan_fdb(
+            &mut self,
+            vrf_id: rustbgpd_evpn::IpVrfId,
+            l3vxlan_ifindex: u32,
+            router_mac: MacAddress,
+        ) -> Result<crate::L3VxlanFdbLookup, DataplaneError> {
+            self.inner
+                .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, router_mac)
+                .await
+        }
+    }
+
+    impl crate::dataplane::NexthopOps for ScriptedFdbDataplane {
+        async fn add_nexthop_member(&mut self, id: u32, gw: IpAddr) -> Result<(), DataplaneError> {
+            self.inner.add_nexthop_member(id, gw).await
+        }
+
+        async fn add_nexthop_group(
+            &mut self,
+            id: u32,
+            members: &[u32],
+        ) -> Result<(), DataplaneError> {
+            self.inner.add_nexthop_group(id, members).await
+        }
+
+        async fn del_nexthop(&mut self, id: u32) -> Result<(), DataplaneError> {
+            self.inner.del_nexthop(id).await
+        }
+
+        async fn install_fdb_nhg_row(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+            nh_id: u32,
+        ) -> Result<(), DataplaneError> {
+            let mut req = self.make_request();
+            crate::linux::fdb_nhg::apply_install_fdb_nhg_row(
+                &mut req,
+                &self.cache,
+                vni,
+                mac,
+                vlan,
+                nh_id,
+            )
+            .await
+        }
+
+        async fn remove_fdb_nhg_row(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+            nh_id: Option<u32>,
+        ) -> Result<(), DataplaneError> {
+            let mut req = self.make_request();
+            crate::linux::fdb_nhg::apply_remove_fdb_nhg_row(
+                &mut req,
+                &self.cache,
+                vni,
+                mac,
+                vlan,
+                nh_id,
+            )
+            .await
+        }
+
+        async fn dump_owned_nexthops(
+            &mut self,
+        ) -> Result<Vec<crate::dataplane::KernelNexthop>, DataplaneError> {
+            self.inner.dump_owned_nexthops().await
+        }
+
+        async fn install_l3_fdb_nhg_row(
+            &mut self,
+            l3vxlan_ifindex: u32,
+            router_mac: MacAddress,
+            nh_id: u32,
+        ) -> Result<(), DataplaneError> {
+            self.inner
+                .install_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac, nh_id)
+                .await
+        }
+
+        async fn remove_l3_fdb_nhg_row(
+            &mut self,
+            l3vxlan_ifindex: u32,
+            router_mac: MacAddress,
+        ) -> Result<(), DataplaneError> {
+            self.inner
+                .remove_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac)
+                .await
+        }
+
+        async fn fdb_nexthop_references(
+            &mut self,
+        ) -> Result<crate::dataplane::FdbNexthopReferences, DataplaneError> {
+            self.inner.fdb_nexthop_references().await
+        }
+    }
+
+    fn vxlan_link_reply(
+        ifindex: u32,
+        bridge_ifindex: u32,
+        vni: u32,
+    ) -> crate::linux::scripted_socket::Reply {
+        use netlink_packet_core::NetlinkPayload;
+        use netlink_packet_route::link::{
+            InfoData, InfoKind, InfoVxlan, LinkAttribute, LinkInfo, LinkMessage,
+        };
+        let mut msg = LinkMessage::default();
+        msg.header.index = ifindex;
+        msg.attributes
+            .push(LinkAttribute::IfName(format!("vxlan{vni}")));
+        msg.attributes
+            .push(LinkAttribute::Controller(bridge_ifindex));
+        msg.attributes.push(LinkAttribute::LinkInfo(vec![
+            LinkInfo::Kind(InfoKind::Vxlan),
+            LinkInfo::Data(InfoData::Vxlan(vec![
+                InfoVxlan::Id(vni),
+                InfoVxlan::Learning(false),
+            ])),
+        ]));
+        (
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(msg)),
+            0,
+        )
+    }
+
+    fn netlink_errno_reply(errno: i32) -> crate::linux::scripted_socket::Reply {
+        use netlink_packet_core::{ErrorMessage, NetlinkPayload};
+        let mut err = ErrorMessage::default();
+        err.code = std::num::NonZeroI32::new(-errno);
+        (NetlinkPayload::Error(err), 0)
+    }
+
+    fn netlink_ack_reply() -> crate::linux::scripted_socket::Reply {
+        use netlink_packet_core::{ErrorMessage, NetlinkPayload};
+        (NetlinkPayload::Error(ErrorMessage::default()), 0)
+    }
+
+    fn test_link_cache_for_vnis(vnis: &[(u32, u32, u32)]) -> LinkCache {
+        use crate::linux::links::BridgeLink;
+        use crate::snapshot::KernelVxlanInfo;
+        let mut cache = LinkCache::default();
+        for &(vni, bridge_ifindex, vxlan_ifindex) in vnis {
+            cache.bridges.insert(
+                format!("br{vni}"),
+                BridgeLink {
+                    ifindex: bridge_ifindex,
+                    vlan_filtering: false,
+                    vxlan: Some(KernelVxlanInfo {
+                        ifindex: vxlan_ifindex,
+                        vni,
+                        up: true,
+                        local_ip: "10.0.0.1".parse().unwrap(),
+                        learning_disabled: Some(true),
+                    }),
+                    port_vlan_inventory: Vec::new(),
+                    ce_port_ifindexes: Vec::new(),
+                    mac: None,
+                    ..BridgeLink::default()
+                },
+            );
+            cache.vxlan_ifindex_to_vni.insert(vxlan_ifindex, vni);
+        }
+        cache
+    }
+
+    fn test_intent(vnis: &[u32], macs_per_vni: usize) -> rustbgpd_evpn::DataplaneIntent {
+        use rustbgpd_evpn::{
+            DataplaneIntent, EvpnInstance, EvpnInstanceTable, RemoteMacEntry, RemoteMacSource,
+            RemoteMacTable, RouteDistinguisher, RouteTarget,
+        };
+        let mut instances = EvpnInstanceTable::new();
+        let mut remote_macs = RemoteMacTable::builder();
+        for &v in vnis {
+            let vni = EvpnInstanceId::new(v).unwrap();
+            let v_u8 = u8::try_from(v).unwrap();
+            instances
+                .insert(
+                    EvpnInstance::new(
+                        vni,
+                        RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, v_u8]),
+                        vec![RouteTarget::TwoOctetAs {
+                            asn: 65001,
+                            value: v,
+                        }],
+                        "10.0.0.1".parse().unwrap(),
+                        Some(format!("br{v}")),
+                        false,
+                    )
+                    .unwrap()
+                    .with_bridge_vlan(Some(rustbgpd_evpn::BridgeVlan::new(10).unwrap())),
+                )
+                .unwrap();
+            for i in 0..macs_per_vni {
+                let b = u16::try_from(i + 1).unwrap().to_be_bytes();
+                remote_macs
+                    .insert(
+                        vni,
+                        MacAddress::new([0x02, v_u8, 0, 0, b[0], b[1]]),
+                        RemoteMacEntry {
+                            remote_vtep_ip: "10.0.0.2".parse().unwrap(),
+                            mobility_sequence: None,
+                            alias_vtep_ips: Vec::new(),
+                            alias_group_key: None,
+                            single_active_backup_vtep_ip: None,
+                            source: RemoteMacSource::EvpnRibBestPath,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let mut intent = DataplaneIntent::empty();
+        intent.instances = std::sync::Arc::new(instances);
+        intent.remote_macs = std::sync::Arc::new(remote_macs.build());
+        intent
+    }
+
+    /// Run one reconcile pass with a silent socket and return the number of
+    /// check requests issued to the socket, then recover the socket and verify
+    /// all MACs succeed on the next pass.
+    async fn run_silent_pass(mac_count: usize, silent_on_guard_lookup: bool) -> usize {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, watch};
+        use tokio_util::sync::CancellationToken;
+
+        let waits = Arc::new(AtomicUsize::new(0));
+        let silent = Arc::new(AtomicBool::new(true));
+        let waits_cb = Arc::clone(&waits);
+        let silent_cb = Arc::clone(&silent);
+        let inner = crate::InMemoryDataplane::new();
+        let handle = inner.handle();
+        handle.set_probe(
+            EvpnInstanceId::new(100).unwrap(),
+            crate::InstanceProbe::Ready,
+        );
+        let dp = ScriptedFdbDataplane {
+            inner,
+            cache: test_link_cache_for_vnis(&[(100, 10, 11)]),
+            answer: Arc::new(move |msg| {
+                let is_silent = silent_cb.load(Ordering::Relaxed);
+                match &msg.payload {
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetLink(_),
+                    ) => {
+                        if !is_silent || silent_on_guard_lookup {
+                            vec![vxlan_link_reply(11, 10, 100)]
+                        } else {
+                            waits_cb.fetch_add(1, Ordering::Relaxed);
+                            Vec::new()
+                        }
+                    }
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetNeighbour(_),
+                    ) => {
+                        if is_silent {
+                            waits_cb.fetch_add(1, Ordering::Relaxed);
+                            Vec::new()
+                        } else {
+                            vec![netlink_errno_reply(libc::ENOENT)]
+                        }
+                    }
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::NewNeighbour(_) | RouteNetlinkMessage::DelNeighbour(_),
+                    ) => vec![netlink_ack_reply()],
+                    _ => Vec::new(),
+                }
+            }),
+            record_in_inner: Arc::new(AtomicBool::new(true)),
+        };
+
+        let intent = Arc::new(test_intent(&[100], mac_count));
+        let (_intent_tx, intent_rx) = watch::channel(intent);
+        let (report_tx, mut report_rx) = mpsc::channel(8);
+        let shutdown = CancellationToken::new();
+        let config = crate::ReconcileActorConfig {
+            coalesce_window: std::time::Duration::ZERO,
+            periodic_dump: std::time::Duration::from_secs(3600),
+            drain_timeout: std::time::Duration::from_secs(120),
+            ..crate::ReconcileActorConfig::for_tests()
+        };
+        let mut actor = crate::ReconcileActor::new(config, dp, intent_rx, report_tx, shutdown);
+        actor.reconcile_once_for_test().await;
+        let report1 = report_rx.try_recv().expect("first pass report");
+        let count = waits.load(Ordering::Relaxed);
+        assert_eq!(report1.applied.len(), 0, "silent pass must apply nothing");
+        assert_eq!(report1.failed.len(), 1, "only the timed-out check fails");
+
+        // Recover the socket and advance past the first MAC's retry backoff:
+        // every MAC (both the timed-out one and the skipped ones) succeeds.
+        silent.store(false, Ordering::Relaxed);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        actor.reconcile_once_for_test().await;
+        let report2 = report_rx.try_recv().expect("recovery pass report");
+        assert_eq!(
+            report2.applied.len(),
+            mac_count,
+            "all {mac_count} MACs must be tried again and succeed after recovery"
+        );
+        assert!(report2.failed.is_empty(), "{:?}", report2.failed);
+        count
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_check_socket_waits_the_same_for_one_and_one_hundred_macs() {
+        for silent_on_guard_lookup in [false, true] {
+            let one = run_silent_pass(1, silent_on_guard_lookup).await;
+            let hundred = run_silent_pass(100, silent_on_guard_lookup).await;
+            assert_eq!(one, 1, "silent_on_guard_lookup={silent_on_guard_lookup}");
+            assert_eq!(
+                hundred, one,
+                "silent_on_guard_lookup={silent_on_guard_lookup}: 100 MACs must wait no more than 1 MAC"
+            );
+        }
+    }
+
+    /// A missing VXLAN device (`ENODEV`) on one VNI is an ordinary per-op
+    /// error (`Other`, not `Unanswered`) and must not stop writes for other
+    /// VNIs in the same pass.
+    #[tokio::test(start_paused = true)]
+    async fn missing_device_error_for_one_vni_does_not_stop_others() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{mpsc, watch};
+        use tokio_util::sync::CancellationToken;
+
+        let inner = crate::InMemoryDataplane::new();
+        let handle = inner.handle();
+        handle.set_probe(
+            EvpnInstanceId::new(100).unwrap(),
+            crate::InstanceProbe::Ready,
+        );
+        handle.set_probe(
+            EvpnInstanceId::new(200).unwrap(),
+            crate::InstanceProbe::Ready,
+        );
+        let dp = ScriptedFdbDataplane {
+            inner,
+            cache: test_link_cache_for_vnis(&[(100, 10, 11), (200, 20, 21)]),
+            answer: Arc::new(move |msg| match &msg.payload {
+                netlink_packet_core::NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::GetLink(link),
+                ) => {
+                    if link.header.index == 11 {
+                        vec![netlink_errno_reply(libc::ENODEV)]
+                    } else {
+                        vec![vxlan_link_reply(21, 20, 200)]
+                    }
+                }
+                netlink_packet_core::NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::GetNeighbour(_),
+                ) => vec![netlink_errno_reply(libc::ENOENT)],
+                netlink_packet_core::NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::NewNeighbour(_),
+                ) => vec![netlink_ack_reply()],
+                _ => Vec::new(),
+            }),
+            record_in_inner: Arc::new(AtomicBool::new(true)),
+        };
+
+        let intent = Arc::new(test_intent(&[100, 200], 3));
+        let (_intent_tx, intent_rx) = watch::channel(intent);
+        let (report_tx, mut report_rx) = mpsc::channel(8);
+        let mut actor = crate::ReconcileActor::new(
+            crate::ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            CancellationToken::new(),
+        );
+        actor.reconcile_once_for_test().await;
+        let report = report_rx.try_recv().expect("pass report");
+        assert_eq!(
+            report.failed.len(),
+            3,
+            "all 3 VNI 100 MACs report missing link"
+        );
+        assert_eq!(
+            report.applied.len(),
+            3,
+            "missing device on VNI 100 must not stop VNI 200 MACs"
+        );
+    }
+
+    /// Shutdown cleanup (`drain`) must also stop FDB removals after the first
+    /// unanswered pre-write check instead of waiting per owned MAC.
+    #[tokio::test(start_paused = true)]
+    async fn silent_check_socket_stops_shutdown_drain_after_first_wait() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, watch};
+        use tokio_util::sync::CancellationToken;
+
+        let silent = Arc::new(AtomicBool::new(false));
+        let drain_waits = Arc::new(AtomicUsize::new(0));
+        let silent_cb = Arc::clone(&silent);
+        let drain_waits_cb = Arc::clone(&drain_waits);
+        let inner = crate::InMemoryDataplane::new();
+        let handle = inner.handle();
+        handle.set_probe(
+            EvpnInstanceId::new(100).unwrap(),
+            crate::InstanceProbe::Ready,
+        );
+        let dp = ScriptedFdbDataplane {
+            inner,
+            cache: test_link_cache_for_vnis(&[(100, 10, 11)]),
+            answer: Arc::new(move |msg| {
+                if silent_cb.load(Ordering::Relaxed) {
+                    if matches!(
+                        &msg.payload,
+                        netlink_packet_core::NetlinkPayload::InnerMessage(
+                            RouteNetlinkMessage::GetLink(_)
+                        )
+                    ) {
+                        drain_waits_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Vec::new();
+                }
+                match &msg.payload {
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetLink(_),
+                    ) => vec![vxlan_link_reply(11, 10, 100)],
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetNeighbour(_),
+                    ) => vec![netlink_errno_reply(libc::ENOENT)],
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::NewNeighbour(_) | RouteNetlinkMessage::DelNeighbour(_),
+                    ) => vec![netlink_ack_reply()],
+                    _ => Vec::new(),
+                }
+            }),
+            record_in_inner: Arc::new(AtomicBool::new(true)),
+        };
+
+        let intent = Arc::new(test_intent(&[100], 20));
+        let (_intent_tx, intent_rx) = watch::channel(intent);
+        let (report_tx, mut report_rx) = mpsc::channel(8);
+        let config = crate::ReconcileActorConfig {
+            drain_timeout: std::time::Duration::from_secs(600),
+            ..crate::ReconcileActorConfig::for_tests()
+        };
+        let mut actor =
+            crate::ReconcileActor::new(config, dp, intent_rx, report_tx, CancellationToken::new());
+        actor.reconcile_once_for_test().await;
+        let report = report_rx.try_recv().expect("install pass report");
+        assert_eq!(report.applied.len(), 20);
+
+        silent.store(true, Ordering::Relaxed);
+        actor.drain_for_test().await;
+        assert_eq!(
+            drain_waits.load(Ordering::Relaxed),
+            1,
+            "shutdown drain must stop FDB removals after the first unanswered check"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirm_target_keeps_enodev_and_timeout_apart() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let target = crate::linux::links::FdbVxlanTarget {
+            ifindex: 11,
+            bridge_ifindex: 10,
+            source_vni: None,
+            learning_disabled: Some(true),
+            svd_binding: None,
+        };
+        let mut gone = FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| {
+            vec![netlink_errno_reply(libc::ENODEV)]
+        }));
+        let gone_err = gone.confirm_target(target, vni).await.unwrap_err();
+        assert!(matches!(gone_err, DataplaneError::Other(_)), "{gone_err:?}");
+        assert!(!gone_err.stops_fdb_pass());
+
+        let mut silent =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| Vec::new()));
+        let timeout_err = silent.confirm_target(target, vni).await.unwrap_err();
+        assert!(
+            matches!(timeout_err, DataplaneError::Unanswered(_)),
+            "{timeout_err:?}"
+        );
+        assert!(timeout_err.stops_fdb_pass());
+    }
+
+    /// Run one actor over VNIs 100 and 200 with three MACs each. `silent`
+    /// decides which requests stay unanswered, given the number of silent
+    /// requests so far. Returns that number once every MAC that `wanted`
+    /// accepts is installed, or `None` when ten waits weren't enough. The last
+    /// counted request is the one that the same pass waits for afterward.
+    async fn waits_until_installed(
+        silent: impl Fn(&RouteNetlinkMessage, usize) -> bool + Send + Sync + 'static,
+        wanted: impl Fn(u32, MacAddress) -> bool,
+    ) -> Option<usize> {
+        use netlink_packet_core::NetlinkPayload::InnerMessage;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, watch};
+
+        let inner = crate::InMemoryDataplane::new();
+        let handle = inner.handle();
+        for vni in [100, 200] {
+            handle.set_probe(
+                EvpnInstanceId::new(vni).unwrap(),
+                crate::InstanceProbe::Ready,
+            );
+        }
+        let waits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&waits);
+        let dp = ScriptedFdbDataplane {
+            inner,
+            cache: test_link_cache_for_vnis(&[(100, 10, 11), (200, 20, 21)]),
+            answer: Arc::new(move |msg| {
+                let InnerMessage(request) = &msg.payload else {
+                    return Vec::new();
+                };
+                if silent(request, counter.load(Ordering::Relaxed)) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    return Vec::new();
+                }
+                match request {
+                    RouteNetlinkMessage::GetLink(link) if link.header.index == 11 => {
+                        vec![vxlan_link_reply(11, 10, 100)]
+                    }
+                    RouteNetlinkMessage::GetLink(_) => vec![vxlan_link_reply(21, 20, 200)],
+                    RouteNetlinkMessage::GetNeighbour(_) => {
+                        vec![netlink_errno_reply(libc::ENOENT)]
+                    }
+                    _ => vec![netlink_ack_reply()],
+                }
+            }),
+            record_in_inner: Arc::new(AtomicBool::new(true)),
+        };
+        let intent = test_intent(&[100, 200], 3);
+        let wanted: Vec<_> = intent
+            .remote_macs
+            .iter()
+            .map(|(&(vni, mac), _)| (vni, mac))
+            .filter(|&(vni, mac)| wanted(vni.as_u32(), mac))
+            .collect();
+        let (_intent_tx, intent_rx) = watch::channel(Arc::new(intent));
+        let (report_tx, mut report_rx) = mpsc::channel(16);
+        let reports = tokio::spawn(async move { while report_rx.recv().await.is_some() {} });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let actor = crate::ReconcileActor::new(
+            crate::ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            stop.clone(),
+        );
+        let task = tokio::spawn(actor.run());
+
+        let mut installed_after = None;
+        while installed_after.is_none() && waits.load(Ordering::Relaxed) <= 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let kernel = handle.kernel_snapshot();
+            if wanted
+                .iter()
+                .all(|&(vni, mac)| kernel.find_fdb_in_vlan(vni, mac, Some(10)).is_some())
+            {
+                installed_after = Some(waits.load(Ordering::Relaxed));
+            }
+        }
+        stop.cancel();
+        task.await.unwrap();
+        reports.await.unwrap();
+        installed_after
+    }
+
+    fn checks_link(request: &RouteNetlinkMessage, ifindex: u32) -> bool {
+        matches!(request, RouteNetlinkMessage::GetLink(link) if link.header.index == ifindex)
+    }
+
+    /// A device or MAC that never answers costs the healthy MACs one wait, no
+    /// matter how many of its MACs are still to be written.
+    #[tokio::test(start_paused = true)]
+    async fn healthy_macs_wait_once_for_a_silent_device_or_mac() {
+        let device =
+            waits_until_installed(|request, _| checks_link(request, 11), |vni, _| vni == 200);
+        assert_eq!(device.await, Some(2), "silent device");
+
+        let silent_mac = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
+        let one_mac = waits_until_installed(
+            move |request, _| {
+                matches!(request, RouteNetlinkMessage::GetNeighbour(row)
+                if row.attributes.contains(&NeighbourAttribute::LinkLayerAddress(
+                    silent_mac.octets().to_vec(),
+                )))
+            },
+            move |_, mac| mac != silent_mac,
+        );
+        assert_eq!(one_mac.await, Some(2), "silent MAC");
+    }
+
+    /// The checks on the first device are answered, but its writes never are.
+    /// That must not stop every pass ahead of the other device either.
+    #[tokio::test(start_paused = true)]
+    async fn healthy_macs_wait_once_for_a_device_with_unanswered_writes() {
+        let waits = waits_until_installed(
+            |request, _| {
+                matches!(request, RouteNetlinkMessage::NewNeighbour(row)
+                if row.header.ifindex == 11)
+            },
+            |vni, _| vni == 200,
+        );
+        assert_eq!(waits.await, Some(2));
+    }
+
+    /// Both devices are silent once, then only the first one stays silent. It
+    /// must not run ahead of the recovered one in every later pass.
+    #[tokio::test(start_paused = true)]
+    async fn recovered_device_gets_its_turn_while_another_stays_silent() {
+        let waits = waits_until_installed(
+            |request, waits| checks_link(request, 11) || waits < 2 && checks_link(request, 21),
+            |vni, _| vni == 200,
+        );
+        // One failure each, then device 100 again, whose failure is older.
+        assert_eq!(waits.await, Some(4));
+    }
+
+    /// Guard dump (`load_guard_dump`) and keyed lookup (`lookup_remote_fdb`)
+    /// timeouts return `Unanswered` (and stop the pass), while a kernel NACK
+    /// on `dump_fdb` remains `Other` (the kernel did answer).
+    #[tokio::test(start_paused = true)]
+    async fn guard_dump_and_keyed_lookup_timeouts_return_unanswered_while_kernel_nack_stays_other()
+    {
+        let cache = test_link_cache_for_vnis(&[(100, 10, 11)]);
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 100, 0, 0, 0, 1]);
+
+        // 1. Keyed lookup timeout (`lookup_remote_fdb`) -> Unanswered.
+        let mut silent_lookup =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| Vec::new()));
+        let lookup_err = lookup_remote_fdb(&mut silent_lookup, &cache, vni, mac, Some(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(lookup_err, DataplaneError::Unanswered(_)),
+            "silent keyed lookup: {lookup_err:?}"
+        );
+        assert!(lookup_err.stops_fdb_pass());
+
+        // 2. Fallback guard dump timeout (`load_guard_dump` after EOPNOTSUPP
+        //    on the single-row lookup) -> Unanswered.
+        let mut silent_dump =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(|msg| {
+                match &msg.payload {
+                    netlink_packet_core::NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::GetNeighbour(_),
+                    ) if msg.header.flags & netlink_packet_core::NLM_F_DUMP == 0 => {
+                        vec![netlink_errno_reply(libc::EOPNOTSUPP)]
+                    }
+                    _ => Vec::new(),
+                }
+            }));
+        let target = crate::linux::links::FdbVxlanTarget {
+            ifindex: 11,
+            bridge_ifindex: 10,
+            source_vni: None,
+            learning_disabled: Some(true),
+            svd_binding: None,
+        };
+        let guard_err = load_guard_dump(
+            &mut silent_dump,
+            &cache,
+            GuardRead::pair(&target, vni, mac, GuardScope::Exact(Some(10))),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(guard_err, DataplaneError::Unanswered(_)),
+            "silent guard dump fallback: {guard_err:?}"
+        );
+        assert!(guard_err.stops_fdb_pass());
+
+        // 3. Kernel NACK on `dump_fdb` -> Other (the kernel answered; not Unanswered).
+        let mut nack_dump = FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| {
+            vec![netlink_errno_reply(libc::EPERM)]
+        }));
+        let nack_err = dump_fdb(&mut nack_dump, &cache).await.unwrap_err();
+        assert!(
+            matches!(nack_err, DataplaneError::Other(_)),
+            "kernel NACK on dump_fdb should stay Other: {nack_err:?}"
+        );
+        assert!(!nack_err.stops_fdb_pass());
     }
 }

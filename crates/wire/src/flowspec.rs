@@ -983,7 +983,9 @@ fn decode_numeric_ops(
         buf = &buf[1..];
 
         let end_of_list = op_byte & 0x80 != 0;
-        let and_bit = op_byte & 0x40 != 0;
+        // RFC 8955 §4.2.1.1: the first operator's AND bit is always unset
+        // on decode, whatever the wire says.
+        let and_bit = !ops.is_empty() && op_byte & 0x40 != 0;
         let value_len_code = (op_byte >> 4) & 0x03;
         let value_len = 1usize << value_len_code; // 1, 2, 4, or 8
         if single_octet && value_len != 1 {
@@ -1054,7 +1056,8 @@ fn decode_bitmask_ops(
         buf = &buf[1..];
 
         let end_of_list = op_byte & 0x80 != 0;
-        let and_bit = op_byte & 0x40 != 0;
+        // RFC 8955 §4.2.1.2 shares the first-operator rule.
+        let and_bit = !ops.is_empty() && op_byte & 0x40 != 0;
         let value_len_code = (op_byte >> 4) & 0x03;
         let value_len = 1usize << value_len_code; // 1 or 2 for bitmask
         if single_octet && value_len != 1 {
@@ -1188,7 +1191,7 @@ fn encode_numeric_ops(ops: &[NumericMatch], buf: &mut Vec<u8>, mask: u64) {
         if is_last {
             op_byte |= 0x80; // end-of-list
         }
-        if op.and_bit {
+        if i != 0 && op.and_bit {
             op_byte |= 0x40;
         }
         op_byte |= len_code << 4;
@@ -1246,7 +1249,7 @@ fn encode_bitmask_ops(ops: &[BitmaskMatch], buf: &mut Vec<u8>, mask: u16) {
         if is_last {
             op_byte |= 0x80; // end-of-list
         }
-        if op.and_bit {
+        if i != 0 && op.and_bit {
             op_byte |= 0x40;
         }
         op_byte |= len_code << 4;
@@ -1340,6 +1343,7 @@ fn format_bitmask(ops: &[BitmaskMatch]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::net::Ipv4Addr;
 
     fn oversized_rule() -> FlowSpecRule {
@@ -2343,5 +2347,128 @@ mod tests {
             assert_eq!(buf, [0x03, 0x0c, 0x81, expected], "raw={raw:#06x}");
             assert_eq!(rule.encoded_len(Afi::Ipv4), 3, "raw={raw:#06x}");
         }
+    }
+
+    fn numeric(end_of_list: bool, and_bit: bool, value: u64) -> NumericMatch {
+        NumericMatch {
+            end_of_list,
+            and_bit,
+            lt: false,
+            gt: false,
+            eq: true,
+            value,
+        }
+    }
+
+    fn bitmask(end_of_list: bool, and_bit: bool, value: u16) -> BitmaskMatch {
+        BitmaskMatch {
+            end_of_list,
+            and_bit,
+            not_bit: false,
+            match_bit: true,
+            value,
+        }
+    }
+
+    #[test]
+    fn first_numeric_and_bit_is_ignored_on_decode() {
+        let with_and = decode_flowspec_nlri(&[0x03, 0x03, 0xc1, 0x06], Afi::Ipv4).unwrap();
+        let without = decode_flowspec_nlri(&[0x03, 0x03, 0x81, 0x06], Afi::Ipv4).unwrap();
+        assert_eq!(with_and, without);
+        assert_eq!(
+            HashSet::from([with_and[0].clone(), without[0].clone()]).len(),
+            1,
+            "both spellings are one map key"
+        );
+    }
+
+    #[test]
+    fn first_bitmask_and_bit_is_ignored_on_decode() {
+        let with_and = decode_flowspec_nlri(&[0x03, 0x09, 0xc1, 0x02], Afi::Ipv4).unwrap();
+        let without = decode_flowspec_nlri(&[0x03, 0x09, 0x81, 0x02], Afi::Ipv4).unwrap();
+        assert_eq!(with_and, without);
+    }
+
+    #[test]
+    fn encoders_omit_the_first_numeric_and_bit() {
+        let rule = FlowSpecRule {
+            components: vec![FlowSpecComponent::IpProtocol(vec![numeric(true, true, 6)])],
+        };
+        let mut buf = Vec::new();
+        try_encode_flowspec_nlri(&[rule], &mut buf, Afi::Ipv4).unwrap();
+        assert_eq!(buf, [0x03, 0x03, 0x81, 0x06]);
+    }
+
+    #[test]
+    fn encoders_omit_the_first_bitmask_and_bit() {
+        let rule = FlowSpecRule {
+            components: vec![FlowSpecComponent::TcpFlags(vec![bitmask(true, true, 2)])],
+        };
+        let mut buf = Vec::new();
+        try_encode_flowspec_nlri(&[rule], &mut buf, Afi::Ipv4).unwrap();
+        assert_eq!(buf, [0x03, 0x09, 0x81, 0x02]);
+    }
+
+    #[test]
+    fn later_numeric_operators_keep_the_and_bit() {
+        let bytes = [0x05, 0x03, 0x01, 0x06, 0xc1, 0x07];
+        let rules = decode_flowspec_nlri(&bytes, Afi::Ipv4).unwrap();
+        let FlowSpecComponent::IpProtocol(ops) = &rules[0].components[0] else {
+            panic!("expected IP protocol");
+        };
+        assert!(!ops[0].and_bit);
+        assert!(ops[1].and_bit);
+        let mut encoded = Vec::new();
+        try_encode_flowspec_nlri(&rules, &mut encoded, Afi::Ipv4).unwrap();
+        assert_eq!(encoded, bytes);
+        assert_eq!(decode_flowspec_nlri(&encoded, Afi::Ipv4).unwrap(), rules);
+    }
+
+    #[test]
+    fn later_bitmask_operators_keep_the_and_bit() {
+        let bytes = [0x05, 0x09, 0x01, 0x02, 0xc1, 0x04];
+        let rules = decode_flowspec_nlri(&bytes, Afi::Ipv4).unwrap();
+        let FlowSpecComponent::TcpFlags(ops) = &rules[0].components[0] else {
+            panic!("expected TCP flags");
+        };
+        assert!(!ops[0].and_bit);
+        assert!(ops[1].and_bit);
+        let mut encoded = Vec::new();
+        try_encode_flowspec_nlri(&rules, &mut encoded, Afi::Ipv4).unwrap();
+        assert_eq!(encoded, bytes);
+    }
+
+    #[test]
+    fn both_families_and_vpn_share_the_first_operator_rule() {
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            let with_and = decode_flowspec_nlri(&[0x03, 0x03, 0xc1, 0x06], afi).unwrap();
+            let without = decode_flowspec_nlri(&[0x03, 0x03, 0x81, 0x06], afi).unwrap();
+            assert_eq!(with_and, without, "afi={afi:?}");
+        }
+        let mut vpn = vec![0x0b];
+        vpn.extend_from_slice(&[0x00, 0x00, 0xfd, 0xe9, 0x00, 0x01, 0x00, 0x01]);
+        vpn.extend_from_slice(&[0x03, 0xc1, 0x06]);
+        let with_and = decode_vpn_flowspec_nlri_for_afi(&vpn, Afi::Ipv4).unwrap();
+        vpn[10] = 0x81;
+        let without = decode_vpn_flowspec_nlri_for_afi(&vpn, Afi::Ipv4).unwrap();
+        assert_eq!(with_and, without);
+    }
+
+    #[test]
+    fn first_and_bit_does_not_change_encoded_length_or_bytes() {
+        let with_and = FlowSpecRule {
+            components: vec![FlowSpecComponent::IpProtocol(vec![numeric(true, true, 6)])],
+        };
+        let without = FlowSpecRule {
+            components: vec![FlowSpecComponent::IpProtocol(vec![numeric(true, false, 6)])],
+        };
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            assert_eq!(with_and.encoded_len(afi), without.encoded_len(afi));
+        }
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        try_encode_flowspec_nlri(std::slice::from_ref(&with_and), &mut a, Afi::Ipv4).unwrap();
+        try_encode_flowspec_nlri(std::slice::from_ref(&without), &mut b, Afi::Ipv4).unwrap();
+        assert_eq!(a, b, "encoded-byte ordering key is identical");
     }
 }

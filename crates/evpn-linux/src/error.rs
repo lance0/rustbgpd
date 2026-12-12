@@ -85,6 +85,17 @@ pub enum DataplaneError {
     #[error("kernel outcome unconfirmed: {0}")]
     Unconfirmed(String),
 
+    /// A pre-write kernel check or lookup received no answer before its
+    /// deadline or its reply stream closed. No mutation was sent, so no
+    /// write outcome is pending settlement, but the pass stops further FDB
+    /// writes instead of waiting out the deadline for every remaining MAC.
+    /// An interrupted or overrun FDB guard dump (`NLM_F_DUMP_INTR` /
+    /// `NLMSG_OVERRUN`, reported as `DumpError::Incomplete`) also maps here
+    /// so the reconciler pauses the pass instead of repeating full dumps
+    /// against a busy table.
+    #[error("kernel check unanswered: {0}")]
+    Unanswered(String),
+
     /// Generic kernel-side error not classified above. Retried on the
     /// failed-op backoff schedule.
     #[error("kernel error: {0}")]
@@ -97,7 +108,9 @@ impl DataplaneError {
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            Self::Io(_) | Self::Unconfirmed(_) | Self::Other(_) => FailureClass::Transient,
+            Self::Io(_) | Self::Unconfirmed(_) | Self::Unanswered(_) | Self::Other(_) => {
+                FailureClass::Transient
+            }
             Self::InvalidArgument(_)
             | Self::LinkNotFound { .. }
             | Self::KernelTooOld { .. }
@@ -105,6 +118,15 @@ impl DataplaneError {
             | Self::UnsupportedVtepDestination { .. } => FailureClass::Permanent,
             Self::LocalMacConflict { .. } => FailureClass::Conflict,
         }
+    }
+
+    /// `true` when the kernel stopped answering on the FDB socket (either
+    /// an unanswered write [`Self::Unconfirmed`] or an unanswered pre-write
+    /// check [`Self::Unanswered`]), so the current pass should stop further
+    /// FDB writes rather than timing out once per MAC.
+    #[must_use]
+    pub(crate) fn stops_fdb_pass(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_) | Self::Unanswered(_))
     }
 
     /// `true` when the kernel rejected the form of a read: kernels before

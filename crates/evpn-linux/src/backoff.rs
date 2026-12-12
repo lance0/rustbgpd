@@ -106,6 +106,13 @@ impl<K: Ord + Copy> RetrySchedule<K> {
         self.entries.remove(&key);
     }
 
+    /// Let a tracked `key` run in this pass, but keep it known as failed.
+    pub(crate) fn make_due(&mut self, key: K, now_ms: u64) {
+        if let Some(state) = self.entries.get_mut(&key) {
+            state.next_due_ms = state.next_due_ms.min(now_ms);
+        }
+    }
+
     /// Earliest `next_due_ms` across all tracked keys, or `None` if no
     /// retries are pending. The actor uses this to set its retry
     /// timer.

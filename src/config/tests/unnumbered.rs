@@ -820,6 +820,27 @@ fn an_interface_name_with_whitespace_is_rejected() {
     assert!(error.contains("whitespace"), "{error}");
 }
 
+/// A name no link can have is refused: the neighbor would wait for it forever.
+#[test]
+fn a_link_local_neighbor_on_an_impossible_interface_name_is_rejected() {
+    let block = |interface: &str| {
+        format!(
+            "[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{interface}\"\nremote_asn = 65002\n"
+        )
+    };
+    for interface in ["sixteen-bytes-00", "a/b", ".", ".."] {
+        let error = rejected(&block(interface));
+        assert!(
+            error.contains("not a usable interface name"),
+            "{interface}: {error}"
+        );
+    }
+    // The kernel finds `eth0` for `eth0:1`, and an alternative name may hold `%`.
+    for interface in ["fifteen-bytes-0", "eth0:1", "uplink%1"] {
+        parse(&with(&block(interface))).unwrap_or_else(|error| panic!("{interface}: {error}"));
+    }
+}
+
 /// Counts the events a filter lets through.
 struct EventCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
