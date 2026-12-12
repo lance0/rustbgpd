@@ -8,7 +8,6 @@ mod clocks;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -225,17 +224,34 @@ fn check(clients: &[Client], phase: Phase) -> Result<()> {
 
 /// Longest wait, beyond its 100 ms period, between two wakes of a ticker on
 /// the runtime that carries the sessions and their peers.
+struct StallState {
+    longest: Duration,
+    last: Instant,
+}
+
 struct StallWatch {
-    longest: AtomicU64,
-    last: Mutex<Instant>,
+    state: Mutex<StallState>,
 }
 
 impl StallWatch {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            longest: AtomicU64::new(0),
-            last: Mutex::new(Instant::now()),
+            state: Mutex::new(StallState {
+                longest: Duration::ZERO,
+                last: Instant::now(),
+            }),
         })
+    }
+
+    /// The recorded maximum, read from the same lock as the last wake: read
+    /// separately, a ticker update between them could pair an old maximum
+    /// with a new wake and hide a stall.
+    fn max_stall_ns(&self) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(state.longest.as_nanos()).unwrap()
     }
 }
 
@@ -246,20 +262,15 @@ fn stall_watch() -> Arc<StallWatch> {
         loop {
             tokio::time::sleep(STALL_TICK).await;
             let now = Instant::now();
-            let last = *watch
-                .last
+            let mut state = watch
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let late = now
-                .saturating_duration_since(last)
+                .saturating_duration_since(state.last)
                 .saturating_sub(STALL_TICK);
-            watch
-                .longest
-                .fetch_max(u64::try_from(late.as_nanos()).unwrap(), Ordering::Relaxed);
-            *watch
-                .last
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+            state.longest = state.longest.max(late);
+            state.last = now;
         }
     });
     seen
@@ -271,14 +282,12 @@ fn stall_watch() -> Arc<StallWatch> {
 /// stored. Without this, a stall that strands a keepalive is read as a wire
 /// failure.
 fn stalled(watch: &StallWatch) -> Duration {
-    let recorded = Duration::from_nanos(watch.longest.load(Ordering::Relaxed));
-    let since_wake = Instant::now().saturating_duration_since(
-        *watch
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    recorded.max(since_wake.saturating_sub(STALL_TICK))
+    let state = watch
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let since_wake = Instant::now().saturating_duration_since(state.last);
+    state.longest.max(since_wake.saturating_sub(STALL_TICK))
 }
 
 #[derive(Debug)]
@@ -529,7 +538,7 @@ async fn cell(peers: usize, rows: usize, stall: &StallWatch) -> Result<Value> {
         "full_receivers_before_trigger":full,"first_refused_receivers":refused,
         "reset_count":transport["resets"],"wire_exact_receivers":transport["wire_exact_receivers"],"transport":transport,
         "hold_time_secs":HOLD_TIME_SECS,
-        "session_runtime_max_stall_ns":stall.longest.load(Ordering::Relaxed)
+        "session_runtime_max_stall_ns":stall.max_stall_ns()
     });
     receipt
         .as_object_mut()
@@ -603,11 +612,11 @@ mod tests {
     #[test]
     fn stall_watch_sees_a_ticker_that_has_not_run_since_the_stall() {
         let watch = StallWatch::new();
-        *watch
-            .last
+        watch
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Instant::now() - Duration::from_secs(3);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last = Instant::now() - Duration::from_secs(3);
         assert!(stalled(&watch) >= Duration::from_secs(2));
     }
 }
