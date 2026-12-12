@@ -1753,26 +1753,33 @@ impl PeerSession {
             while unseen > 0 && is_registration_context(&self.rib_backlog[unseen - 1].0) {
                 unseen -= 1;
             }
-            self.rib_backlog.truncate(unseen);
+            // A session keeps its id across a reconnect, so a restart end
+            // queued behind the held `PeerUp` still owns the routes retained
+            // for this session. Send that end instead of a plain PeerDown,
+            // which would tear the retention down; otherwise the staged
+            // context needs a session end of its own.
+            let restart_end = self
+                .rib_backlog
+                .drain(unseen..)
+                .map(|(update, _)| update)
+                .find(|update| matches!(update, RibUpdate::PeerGracefulRestart { .. }));
             // A session that never registered still sends an end: the
             // context admitted before the held `PeerUp` is staged in the RIB
             // under this id, and only a session end clears it. Queued behind
             // everything still held, it cannot overtake this session's own
-            // messages; the hand-off task absorbs a full queue.
+            // messages; the hand-off task absorbs a full queue. The RIB
+            // removes only the staged context unless this session also owns
+            // the retained routes, in which case the restart end keeps them.
             self.rib_backlog.push_back((
-                late_session_end(RibUpdate::PeerDown {
+                late_session_end(restart_end.unwrap_or(RibUpdate::PeerDown {
                     peer,
                     session_id: self.session_identity.id,
-                }),
+                })),
                 OnRibAdmission::Nothing,
             ));
             self.established.rollback().replace(None);
             self.rollback_read = None;
             self.rib_epoch = None;
-            if self.rib_backlog.is_empty() {
-                self.rib_reserve = None;
-                self.fleet_acquire = None;
-            }
         }
         if let Some(peer) = self.rib_epoch.take() {
             self.rollback_read = self

@@ -1145,9 +1145,10 @@ async fn pending_hand_off_ends_when_the_rib_is_gone() {
 
 /// The session established while the RIB mailbox was full, so its `PeerUp`
 /// was never admitted, and a successor registered before the task was
-/// aborted. Nothing of the unseen epoch is delivered, neither the context
-/// staged ahead of the `PeerUp` nor the epoch's end: a late `PeerUp` would
-/// replace the successor's registration and reset the route it installed.
+/// aborted. The held `PeerUp` and the context staged ahead of it are dropped
+/// (a late `PeerUp` would replace the successor's registration and reset the
+/// route it installed); the unseen epoch still sends a late session end so
+/// the context already admitted for it is discarded.
 /// Mutation-red: delivering the whole backlog replaces the successor's
 /// registration, and the `PeerDown` behind it then fails over.
 #[tokio::test(start_paused = true)]

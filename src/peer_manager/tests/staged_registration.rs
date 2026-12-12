@@ -31,12 +31,12 @@ async fn retired_mid_registration() -> Retired {
         None,
     );
     let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let _ = mgr.allocate_session_id();
+    let old_session = mgr.allocate_session_id();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let listener_addr = listener.local_addr().unwrap();
     let mut transport = mgr.build_transport_config(&make_config(peer_addr, 65002));
     transport.remote_addr = listener_addr;
-    let handle = PeerHandle::spawn(
+    let handle = PeerHandle::spawn_with_identity(
         transport,
         BgpMetrics::new(),
         probe_tx.clone(),
@@ -45,11 +45,13 @@ async fn retired_mid_registration() -> Retired {
         None,
         None,
         None,
+        None,
         false,
+        rustbgpd_transport::SessionIdentity::primary(old_session),
     );
     let commands = handle.commands_sender();
     insert_test_managed_peer_with_asn(&mut mgr, peer_addr, 65002, handle, false);
-    let old_session = mgr.peers[&key(peer_addr)].session_id();
+    assert_eq!(mgr.peers[&key(peer_addr)].session_id(), old_session);
     let peer = mgr.peers[&key(peer_addr)]
         .transport_config
         .rib_peer
@@ -301,5 +303,106 @@ async fn a_newer_staged_context_survives_an_old_end_after_it() {
             ..
         }
     ));
+    rib.abort();
+}
+
+/// An operator reset leaves the session Idle while its `PeerUp` is still
+/// held, so a plain inbound connection replaces it. The old staged context
+/// must be ended.
+#[tokio::test]
+async fn a_plain_inbound_replacement_reaches_the_held_peer_up() {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, rib_rx) = mpsc::channel(1);
+    let (_query_tx, query_rx) = mpsc::channel(4);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+    );
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let old_session = mgr.allocate_session_id();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let mut transport = mgr.build_transport_config(&make_config(peer_addr, 65002));
+    transport.remote_addr = listener_addr;
+    let handle = PeerHandle::spawn_with_identity(
+        transport,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        rustbgpd_transport::SessionIdentity::primary(old_session),
+    );
+    let commands = handle.commands_sender();
+    insert_test_managed_peer_with_asn(&mut mgr, peer_addr, 65002, handle, false);
+    let peer = mgr.peers[&key(peer_addr)]
+        .transport_config
+        .rib_peer
+        .current(peer_addr);
+    commands.send(PeerCommand::Start).await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut buf = BytesMut::with_capacity(4096);
+    assert!(matches!(
+        read_bgp_message(&mut stream, &mut buf).await,
+        Message::Open(_)
+    ));
+    let mut bytes = encode_message(&Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2)))).unwrap();
+    bytes.extend(encode_message(&Message::Keepalive).unwrap());
+    stream.write_all(&bytes).await.unwrap();
+    for want in [SessionState::Established, SessionState::Idle] {
+        for _ in 0..5_000 {
+            let state = mgr.peers[&key(peer_addr)]
+                .handle()
+                .query_state()
+                .await
+                .unwrap()
+                .fsm_state;
+            if state == want {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        if want == SessionState::Established {
+            assert_eq!(rib_tx.capacity(), 0, "the RIB queue is full");
+            mgr.reset_peer(key(peer_addr), None).await.unwrap();
+        }
+    }
+    let inbound = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let _client = TcpStream::connect(inbound.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (accepted, remote) = inbound.accept().await.unwrap();
+    mgr.handle_inbound(accepted, remote, None, None).await;
+    assert_ne!(mgr.peers[&key(peer_addr)].session_id(), old_session);
+
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let mut confirmed = None;
+    for _ in 0..10_000 {
+        let verdict = confirm(&rib_tx, peer, old_session).await;
+        if matches!(verdict, ImportRollbackTeardown::Confirmed { .. }) {
+            confirmed = Some(verdict);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        confirmed,
+        Some(ImportRollbackTeardown::Confirmed {
+            peer,
+            session_id: old_session,
+        })
+    );
     rib.abort();
 }
