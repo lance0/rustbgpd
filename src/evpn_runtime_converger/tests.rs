@@ -3453,6 +3453,74 @@ async fn wait_for_recorded_evpn_key_matching<F>(
 }
 
 #[tokio::test]
+async fn managed_svd_api_checks_startup_devices_even_when_omitted() {
+    use crate::test_support::tier_authorized_uds_test_config;
+    let source = format!(
+        "{}\nbridge = \"br100\"\nbridge_vlan = 10\n",
+        l2vni_runtime_candidate_toml()
+    );
+    let startup = tier_authorized_uds_test_config(&format!(
+        "{source}\n[managed_netdevs]\nowner_token = \"leaf-1\"\n\
+         [[managed_netdevs.svd_vxlans]]\nname = \"vx-svd\"\nbridge = \"br100\"\n"
+    ));
+    let initial = Config::load_toml_with_diagnostics(&startup, "svd-start").unwrap();
+    let coordinator = coordinator_from_config(&initial, &AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        initial,
+    );
+    let request = |toml: &str, validate_only| proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: tier_authorized_uds_test_config(toml),
+        validate_only,
+    };
+    // Even a committed RT-only change cannot change the startup device set.
+    let unchanged = source.replace(
+        "route_targets = [\"65000:100\"]",
+        "route_targets = [\"65001:100\"]",
+    );
+    for validate_only in [true, false] {
+        apply
+            .apply_request(&request(&unchanged, validate_only), None)
+            .await
+            .unwrap();
+    }
+    let generation = coordinator.lock().unwrap().model().generation();
+    let add = format!(
+        "{unchanged}\n[[evpn_instances]]\nvni = 200\nrd = \"65000:200\"\n\
+         route_targets = [\"65000:200\"]\nlocal_vtep_ip = \"10.0.0.1\"\n\
+         bridge = \"br100\"\nbridge_vlan = 20\n"
+    );
+    for (candidate, mapping) in [
+        (add, "add VLAN 20 -> VNI 200"),
+        (
+            unchanged.replace("bridge_vlan = 10", "bridge_vlan = 20"),
+            "add VLAN 20 -> VNI 100",
+        ),
+        (
+            minimal_runtime_candidate_toml().to_string(),
+            "remove VLAN 10 -> VNI 100",
+        ),
+    ] {
+        for validate_only in [true, false] {
+            let err = apply
+                .apply_request(&request(&candidate, validate_only), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err,
+                    GrpcEvpnRuntimeApplyError::FailedPrecondition(reason)
+                    if reason.contains("vx-svd") && reason.contains(mapping)
+                ),
+                "{err:?}"
+            );
+            assert_eq!(coordinator.lock().unwrap().model().generation(), generation);
+        }
+    }
+}
+
+#[tokio::test]
 async fn apply_evpn_runtime_validate_only_plans_without_advancing() {
     let coordinator = empty_evpn_runtime_coordinator();
     let apply_lock = tokio::sync::Mutex::new(());

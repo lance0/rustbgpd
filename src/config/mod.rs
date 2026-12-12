@@ -3339,6 +3339,9 @@ pub struct ConfigDiff {
     /// that specific shape through the EVPN runtime coordinator or must
     /// leave it restart-required.
     pub evpn_runtime_change_class: EvpnRuntimeChangeClass,
+    /// Startup-owned bridge mappings changed by the candidate's instance rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    managed_svd_binding_changes: Vec<String>,
     /// The listener's authentication-bearing inbound inventory (MD5 keys or
     /// enforcing GTSM selectors) changed for a static neighbor present in both
     /// configs or for a dynamic range. Such an edit keeps a reload on the
@@ -4568,10 +4571,11 @@ impl SighupReloadFamilies {
             datasets: false,
             dataset_bindings: diff.policy.datasets_changed,
             dynamic_ranges: diff.dynamic_neighbors_reload_applied_changed,
-            evpn_runtime: diff.evpn_instances_changed
-                || diff.evpn_ip_vrfs_changed
-                || diff.ethernet_segments_changed
-                || diff.evpn_core_isolation_changed,
+            evpn_runtime: diff.managed_svd_binding_changes.is_empty()
+                && (diff.evpn_instances_changed
+                    || diff.evpn_ip_vrfs_changed
+                    || diff.ethernet_segments_changed
+                    || diff.evpn_core_isolation_changed),
             fib_tables: diff.fib_tables_changed,
             honor_knobs: diff.honor_graceful_shutdown_changed || diff.honor_blackhole_changed,
             tcp_ao: (diff.neighbor_tcp_ao_changed && !diff.neighbor_tcp_ao_pinned)
@@ -5401,10 +5405,18 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         "informational": serde_json::Value::Object(serde_json::Map::new()),
     });
+    add_restart_details(&mut document, diff);
+    document
+}
+
+fn add_restart_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
+    if !diff.managed_svd_binding_changes.is_empty() {
+        document["restart_required"]["managed_svd_binding_changes"] =
+            serde_json::json!(&diff.managed_svd_binding_changes);
+    }
     document["rpki_changes"] = serde_json::json!(&diff.rpki_changes);
     document["bmp_changes"] = serde_json::json!(&diff.bmp_changes);
     document["mrt_changes"] = serde_json::json!(&diff.mrt_changes);
-    document
 }
 
 /// Text styling hooks for config-diff renderers.
@@ -5770,6 +5782,11 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         }
         for section in &restart_sections {
             let _ = writeln!(out, "  {} {section} changed", style.restart_marker);
+            if *section == "[[evpn_instances]]" {
+                for change in &diff.managed_svd_binding_changes {
+                    let _ = writeln!(out, "      {change}");
+                }
+            }
             let fields: &[FieldChange] = match *section {
                 "[global]" => &diff.global_changes,
                 "[rpki]" => &diff.rpki_changes,
@@ -5955,6 +5972,11 @@ pub fn diff_config_with(
     }
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
+    let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
+    if !managed_svd_binding_changes.is_empty() {
+        copy_evpn_runtime_fields(&mut reload_new, old);
+    }
+    pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
     // `--diff` refuses exactly what the reload refuses.
     let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
@@ -6023,7 +6045,11 @@ pub fn diff_config_with(
         || old.global.blackhole_discard_install_burst != new.global.blackhole_discard_install_burst
         || ((old.global.install_blackhole_discard || new.global.install_blackhole_discard)
             && old.global.honor_blackhole != new.global.honor_blackhole);
-    let evpn_runtime_change_class = classify_evpn_runtime_change(old, new);
+    let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
+        classify_evpn_runtime_change(old, new)
+    } else {
+        EvpnRuntimeChangeClass::RestartRequired
+    };
 
     let listener_inbound_auth_changed = match (
         listener_inbound_auth_inventory(old),
@@ -6109,6 +6135,7 @@ pub fn diff_config_with(
         policy_explain_changed: old.policy.explain != new.policy.explain,
         policy_reject_retention_changed: old.policy.reject_retention != new.policy.reject_retention,
         evpn_runtime_change_class,
+        managed_svd_binding_changes,
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
     };
@@ -6123,6 +6150,57 @@ pub fn diff_config_with(
         ),
     };
     diff
+}
+
+/// ADR-0140 core isolation is part of the EVPN runtime commit.
+pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
+    target.evpn_instances.clone_from(&source.evpn_instances);
+    target.evpn_ip_vrfs.clone_from(&source.evpn_ip_vrfs);
+    target
+        .ethernet_segments
+        .clone_from(&source.ethernet_segments);
+    target
+        .evpn_core_isolation
+        .clone_from(&source.evpn_core_isolation);
+}
+
+/// Managed devices remain owned by the startup inventory across reloads.
+pub(crate) fn pin_managed_netdevs(candidate: &mut Config, running: &Config) -> bool {
+    if candidate.managed_netdevs == running.managed_netdevs {
+        return false;
+    }
+    candidate
+        .managed_netdevs
+        .clone_from(&running.managed_netdevs);
+    true
+}
+
+/// Compare both projections on the *running* SVDs. The candidate may rename
+/// or omit a device, but cannot change which bridges the kernel worker owns.
+pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> Vec<String> {
+    let mut changes = Vec::new();
+    if live.managed_netdevs.svd_vxlans.is_empty() || live.evpn_instances == candidate.evpn_instances
+    {
+        return changes;
+    }
+    for svd in &live.managed_netdevs.svd_vxlans {
+        let bindings =
+            |config: &Config| validation::svd_binding_rows(config, svd).collect::<BTreeSet<_>>();
+        let old = bindings(live);
+        let new = bindings(candidate);
+        for (action, rows) in [
+            ("remove", old.difference(&new)),
+            ("add", new.difference(&old)),
+        ] {
+            for (vlan, vni) in rows {
+                changes.push(format!(
+                    "managed SVD {} ({}): {action} VLAN {vlan} -> VNI {vni}",
+                    svd.name, svd.bridge
+                ));
+            }
+        }
+    }
+    changes
 }
 
 fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
