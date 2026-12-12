@@ -356,7 +356,7 @@ async fn inject_svi_mac(
         .rib_tx
         .send(RibUpdate::InjectEvpn {
             route,
-            origin: rustbgpd_rib::LocalEvpnOrigin::Native,
+            origin: rustbgpd_rib::LocalEvpnOrigin::NativeSvi,
             reply: reply_tx,
         })
         .await
@@ -371,9 +371,12 @@ async fn inject_svi_mac(
     match reply_rx.await {
         Ok(Ok(())) => {
             runtime.metrics.record_evpn_local_origination("svi_inject");
-            runtime
-                .originated_local_mac_counts
-                .record_inject(inst.id, mac, key);
+            runtime.originated_local_mac_counts.record_inject(
+                inst.id,
+                mac,
+                rustbgpd_rib::LocalEvpnOrigin::NativeSvi,
+                key,
+            );
             debug!(vni = inst.id.as_u32(), ?mac, "originated SVI MAC");
             Some(key)
         }
@@ -394,16 +397,15 @@ async fn inject_svi_mac(
     }
 }
 
-/// Withdraw a previously-injected SVI MAC route. Counter accounting
-/// for the success case lives at the call site (the bridge-MAC-change
-/// path needs to decrement before the new injection can record).
+/// Withdraw a previously-injected SVI MAC route and lower the per-VNI
+/// count.
 async fn withdraw_svi_mac(inst: &EvpnInstance, key: EvpnRouteKey, runtime: &SviRuntime) {
     let (reply_tx, reply_rx) = oneshot::channel();
     if runtime
         .rib_tx
         .send(RibUpdate::WithdrawEvpn {
             key,
-            origin: rustbgpd_rib::LocalEvpnOrigin::Native,
+            origin: rustbgpd_rib::LocalEvpnOrigin::NativeSvi,
             reply: reply_tx,
         })
         .await
@@ -419,20 +421,27 @@ async fn withdraw_svi_mac(inst: &EvpnInstance, key: EvpnRouteKey, runtime: &SviR
         return;
     }
     match reply_rx.await {
-        Ok(Ok(())) => {
-            runtime
-                .metrics
-                .record_evpn_local_origination("svi_withdraw");
-            // `withdraw_svi_mac` owns the counter decrement for every
-            // successful withdraw; callers must not also call
-            // `record_withdraw` or the per-instance counter
-            // double-decrements.
+        // `NotFound` means the route is already absent. Callers stop
+        // tracking it either way, so the count goes down in both cases;
+        // callers must not call `record_withdraw` themselves.
+        Ok(result @ (Ok(()) | Err(rustbgpd_rib::RibCommandError::NotFound(_)))) => {
             if let Some(mac) = mac_from_macip_key(&key) {
-                runtime
-                    .originated_local_mac_counts
-                    .record_withdraw(inst.id, mac, key);
+                runtime.originated_local_mac_counts.record_withdraw(
+                    inst.id,
+                    mac,
+                    rustbgpd_rib::LocalEvpnOrigin::NativeSvi,
+                    key,
+                );
             }
-            debug!(vni = inst.id.as_u32(), "withdrew SVI MAC");
+            match result {
+                Ok(()) => {
+                    runtime
+                        .metrics
+                        .record_evpn_local_origination("svi_withdraw");
+                    debug!(vni = inst.id.as_u32(), "withdrew SVI MAC");
+                }
+                Err(e) => debug!(?key, error = %e, "EVPN SVI: RIB withdraw target absent"),
+            }
         }
         Ok(Err(e)) => {
             // Withdraw of an unknown key can race with a prior
@@ -564,8 +573,8 @@ mod tests {
                     } => {
                         assert_eq!(
                             origin,
-                            rustbgpd_rib::LocalEvpnOrigin::Native,
-                            "SVI originator must inject with Native origin"
+                            rustbgpd_rib::LocalEvpnOrigin::NativeSvi,
+                            "SVI originator must inject with NativeSvi origin"
                         );
                         captured.lock().await.push(route);
                         let _ = reply.send(Ok(()));
@@ -573,8 +582,8 @@ mod tests {
                     RibUpdate::WithdrawEvpn { key, origin, reply } => {
                         assert_eq!(
                             origin,
-                            rustbgpd_rib::LocalEvpnOrigin::Native,
-                            "SVI originator must withdraw with Native origin"
+                            rustbgpd_rib::LocalEvpnOrigin::NativeSvi,
+                            "SVI originator must withdraw with NativeSvi origin"
                         );
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
@@ -917,6 +926,90 @@ mod tests {
         assert_eq!(counts.count(vni(100)), 0, "counter must clear on Withdraw");
     }
 
+    /// When the RIB answers an SVI withdraw with `NotFound` (the route is
+    /// already absent), the SVI task stops tracking it and must also release
+    /// its per-VNI count so `rbgp evpn instances` does not leak +1.
+    #[tokio::test]
+    async fn counter_clears_when_svi_withdraw_returns_not_found() {
+        let instances = instance_table(true);
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+        let _responder = tokio::spawn(async move {
+            while let Some(msg) = rib_rx.recv().await {
+                match msg {
+                    RibUpdate::InjectEvpn { origin, reply, .. } => {
+                        assert_eq!(origin, rustbgpd_rib::LocalEvpnOrigin::NativeSvi);
+                        let _ = reply.send(Ok(()));
+                    }
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(origin, rustbgpd_rib::LocalEvpnOrigin::NativeSvi);
+                        let _ = reply.send(Err(rustbgpd_rib::RibCommandError::not_found(format!(
+                            "EVPN route {key:?} not found"
+                        ))));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let counts = OriginatedLocalMacCounts::default();
+        let runtime = SviRuntime {
+            instances,
+            rib_tx,
+            metrics: BgpMetrics::new(),
+            originated_local_mac_counts: counts.clone(),
+            shutdown: CancellationToken::new(),
+        };
+        let mut originated = OriginatedSet::new();
+        let mac = MacAddress::new([0x02, 0x12, 0x34, 0x56, 0x78, 0x9b]);
+
+        apply_report(
+            &report_with(100, InstanceState::Ready, Some(mac)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert_eq!(counts.count(vni(100)), 1, "counter must reflect the Inject");
+
+        apply_report(
+            &report_with(100, InstanceState::NotReady, None),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert!(
+            originated.is_empty(),
+            "originated set must clear on NotReady"
+        );
+        assert_eq!(
+            counts.count(vni(100)),
+            0,
+            "counter must clear when SVI withdraw receives NotFound"
+        );
+
+        // Also cover a bridge-MAC swap whose old-key withdraw gets NotFound:
+        // count must stay 1 (only the new MAC), not leak to 2.
+        let mac_a = MacAddress::new([0x02, 0x12, 0x34, 0x56, 0x78, 0x9c]);
+        let mac_b = MacAddress::new([0x02, 0x12, 0x34, 0x56, 0x78, 0x9d]);
+        apply_report(
+            &report_with(100, InstanceState::Ready, Some(mac_a)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert_eq!(counts.count(vni(100)), 1);
+        apply_report(
+            &report_with(100, InstanceState::Ready, Some(mac_b)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert_eq!(
+            counts.count(vni(100)),
+            1,
+            "bridge-MAC swap with NotFound on old withdraw must leave count at 1"
+        );
+    }
+
     /// ADR-0056: when the bridge MAC is listed in
     /// `[[evpn_instances]].sticky_macs`, the originated SVI Type 2
     /// must carry the RFC 7432 §15.4 MAC Mobility extended community
@@ -977,5 +1070,312 @@ mod tests {
             "sticky_macs entry must propagate to MAC Mobility sticky bit"
         );
         assert_eq!(mobility.1, 0, "no contender — seq must stay at 0");
+    }
+
+    /// ESI on the host's routes in the shared-route tests. The SVI's routes
+    /// carry the zero ESI, so a query shows whose route the RIB holds.
+    const HOST_ESI: rustbgpd_wire::EthernetSegmentIdentifier =
+        rustbgpd_wire::EthernetSegmentIdentifier([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const SVI_ESI: rustbgpd_wire::EthernetSegmentIdentifier =
+        rustbgpd_wire::EthernetSegmentIdentifier::ZERO;
+
+    /// The real SVI task, local-MAC originator and RIB manager, wired as in
+    /// the daemon.
+    struct SharedRoute {
+        inst: EvpnInstance,
+        mac: MacAddress,
+        rib_tx: mpsc::Sender<RibUpdate>,
+        report_tx: broadcast::Sender<DataplaneReport>,
+        local_mac_tx: mpsc::Sender<rustbgpd_evpn::LocalMacObservation>,
+        metrics: BgpMetrics,
+        counts: OriginatedLocalMacCounts,
+        svi: EvpnSviHandle,
+        originator: crate::evpn_originator::EvpnOriginatorHandle,
+        _query_tx: mpsc::Sender<RibUpdate>,
+    }
+
+    impl SharedRoute {
+        fn start() -> Self {
+            let instances = instance_table(true);
+            let metrics = BgpMetrics::new();
+            let (rib_tx, rib_rx) = mpsc::channel(64);
+            let (query_tx, query_rx) = mpsc::channel(8);
+            tokio::spawn(
+                rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, metrics.clone()).run(),
+            );
+            let (report_tx, report_rx) = broadcast::channel(16);
+            let (local_mac_tx, local_mac_rx) = mpsc::channel(16);
+            let counts = OriginatedLocalMacCounts::default();
+            let shutdown = CancellationToken::new();
+            let svi = spawn(
+                &instances,
+                rib_tx.clone(),
+                report_rx,
+                metrics.clone(),
+                counts.clone(),
+                shutdown.clone(),
+            )
+            .expect("SVI task spawns");
+            let originator = crate::evpn_originator::spawn(
+                crate::evpn_originator::OriginatorConfig {
+                    poll_interval: Duration::from_millis(50),
+                },
+                &instances,
+                rib_tx.clone(),
+                Some(local_mac_rx),
+                metrics.clone(),
+                counts.clone(),
+                shutdown,
+                Arc::new(BTreeMap::from([(vni(100), HOST_ESI)])),
+            )
+            .expect("originator task spawns");
+            Self {
+                inst: instances.get(vni(100)).unwrap().clone(),
+                mac: MacAddress::new([0x02, 0x77, 0, 0, 0, 1]),
+                rib_tx,
+                report_tx,
+                local_mac_tx,
+                metrics,
+                counts,
+                svi,
+                originator,
+                _query_tx: query_tx,
+            }
+        }
+
+        async fn host_learned(&self) {
+            let learned = rustbgpd_evpn::LocalMacObservation::Learned {
+                vni: vni(100),
+                mac: self.mac,
+                ifindex: 4,
+            };
+            self.local_mac_tx.send(learned).await.unwrap();
+        }
+
+        async fn host_aged(&self) {
+            let aged = rustbgpd_evpn::LocalMacObservation::Aged {
+                vni: vni(100),
+                mac: self.mac,
+            };
+            self.local_mac_tx.send(aged).await.unwrap();
+        }
+
+        fn bridge_has(&self, mac: MacAddress) {
+            self.report_tx
+                .send(report_with(100, InstanceState::Ready, Some(mac)))
+                .unwrap();
+        }
+
+        fn bridge_down(&self) {
+            self.report_tx
+                .send(report_with(100, InstanceState::NotReady, None))
+                .unwrap();
+        }
+
+        /// Sum of one counter family, for one `action` or all of them.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a small event counter"
+        )]
+        fn counter(&self, family: &str, action: Option<&str>) -> u64 {
+            self.metrics
+                .registry()
+                .gather()
+                .iter()
+                .filter(|f| f.name().ends_with(family))
+                .flat_map(prometheus::proto::MetricFamily::get_metric)
+                .filter(|m| {
+                    action.is_none_or(|want| m.get_label().iter().any(|l| l.value() == want))
+                })
+                .map(|m| m.get_counter().get_value() as u64)
+                .sum()
+        }
+
+        /// Wait until a task has seen the RIB's `Ok` for `action` exactly
+        /// `want` times. The task updates its count in the same step.
+        async fn wait_for(&self, action: &str, want: u64) {
+            let family = "evpn_local_originations_total";
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while self.counter(family, Some(action)) < want {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {action} = {want}"));
+            assert_eq!(self.counter(family, Some(action)), want, "{action}");
+        }
+
+        /// Assert whose route the RIB holds at the shared key (by ESI), the
+        /// per-VNI count, and that the API is refused exactly while a daemon
+        /// route is there.
+        async fn assert_state(
+            &self,
+            esi: Option<rustbgpd_wire::EthernetSegmentIdentifier>,
+            count: u64,
+            context: &str,
+        ) {
+            let key = svi_mac_key(&self.inst, self.mac);
+            let (reply, reply_rx) = oneshot::channel();
+            self.rib_tx
+                .send(RibUpdate::QueryEvpnRoutes {
+                    filter: None,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let held = reply_rx.await.unwrap().into_iter().find_map(|route| {
+                let found = route.key() == key;
+                match route.route {
+                    rustbgpd_wire::EvpnRoute::MacIp(mac_ip) if found => Some(mac_ip.esi),
+                    _ => None,
+                }
+            });
+            assert_eq!(held, esi, "route holder: {context}");
+            assert_eq!(self.counts.count(vni(100)), count, "count: {context}");
+
+            let origin = rustbgpd_rib::LocalEvpnOrigin::Api;
+            let route = build_originated_route(&self.inst, self.mac, None, false, key, SVI_ESI);
+            let (reply, add_rx) = oneshot::channel();
+            self.rib_tx
+                .send(RibUpdate::InjectEvpn {
+                    route,
+                    origin,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let (reply, delete_rx) = oneshot::channel();
+            self.rib_tx
+                .send(RibUpdate::WithdrawEvpn { key, origin, reply })
+                .await
+                .unwrap();
+            for result in [add_rx.await.unwrap(), delete_rx.await.unwrap()] {
+                if esi.is_some() {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(rustbgpd_rib::RibCommandError::PreconditionFailed(_))
+                        ),
+                        "API must be refused: {context}: {result:?}"
+                    );
+                } else {
+                    assert_eq!(result, Ok(()), "API must be allowed: {context}");
+                }
+            }
+        }
+
+        async fn finish(self) {
+            assert_eq!(
+                self.counter("evpn_local_origination_errors_total", None),
+                0,
+                "a handoff must not count as a failed origination"
+            );
+            self.svi.shutdown().await;
+            self.originator.shutdown().await;
+        }
+    }
+
+    /// A host's MAC moves onto the bridge: the originator's late withdraw
+    /// must leave the SVI's route in place.
+    #[tokio::test]
+    async fn shared_route_host_to_svi_handoff_keeps_svi_route() {
+        let t = SharedRoute::start();
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.assert_state(Some(HOST_ESI), 1, "host learned").await;
+
+        t.bridge_has(t.mac);
+        t.wait_for("svi_inject", 1).await;
+        t.assert_state(Some(SVI_ESI), 1, "bridge took the MAC")
+            .await;
+
+        t.host_aged().await;
+        t.wait_for("withdraw", 1).await;
+        t.assert_state(Some(SVI_ESI), 1, "host aged").await;
+
+        t.bridge_down();
+        t.wait_for("svi_withdraw", 1).await;
+        t.assert_state(None, 0, "bridge down").await;
+        t.finish().await;
+    }
+
+    /// The bridge gives up a MAC that a host then uses: the SVI's late
+    /// withdraw must leave the host's route in place.
+    #[tokio::test]
+    async fn shared_route_svi_to_host_handoff_keeps_host_route() {
+        let t = SharedRoute::start();
+        t.bridge_has(t.mac);
+        t.wait_for("svi_inject", 1).await;
+        t.assert_state(Some(SVI_ESI), 1, "bridge has the MAC").await;
+
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.assert_state(Some(HOST_ESI), 1, "host learned").await;
+
+        // The bridge's new address arrives late.
+        t.bridge_has(MacAddress::new([0x02, 0xbb, 0, 0, 0, 0x99]));
+        t.wait_for("svi_withdraw", 1).await;
+        t.wait_for("svi_inject", 2).await;
+        t.assert_state(Some(HOST_ESI), 2, "bridge moved to a new MAC")
+            .await;
+
+        t.host_aged().await;
+        t.wait_for("withdraw", 1).await;
+        t.assert_state(None, 1, "host aged").await;
+
+        t.bridge_down();
+        t.wait_for("svi_withdraw", 2).await;
+        t.assert_state(None, 0, "bridge down").await;
+        t.finish().await;
+    }
+
+    /// The bridge takes a host's MAC and goes down before the originator
+    /// handles the host's removal: the host's route comes back until then.
+    #[tokio::test]
+    async fn shared_route_svi_withdraw_restores_host_route() {
+        let t = SharedRoute::start();
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.bridge_has(t.mac);
+        t.wait_for("svi_inject", 1).await;
+        t.assert_state(Some(SVI_ESI), 1, "bridge took the MAC")
+            .await;
+
+        t.bridge_down();
+        t.wait_for("svi_withdraw", 1).await;
+        t.assert_state(Some(HOST_ESI), 1, "bridge down").await;
+
+        t.host_aged().await;
+        t.wait_for("withdraw", 1).await;
+        t.assert_state(None, 0, "host aged").await;
+        t.finish().await;
+    }
+
+    /// `bridge fdb replace <bridge-mac> dev <port> master static` makes the
+    /// kernel report the bridge's own MAC as a host, once without a VLAN and
+    /// once for VLAN 1, while the bridge keeps that address. Removing the pin
+    /// must bring the SVI's route back.
+    #[tokio::test]
+    async fn shared_route_static_pin_removal_restores_svi_route() {
+        let t = SharedRoute::start();
+        t.bridge_has(t.mac);
+        t.wait_for("svi_inject", 1).await;
+
+        t.host_learned().await;
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.assert_state(Some(HOST_ESI), 1, "bridge MAC pinned to a port")
+            .await;
+
+        t.host_aged().await;
+        t.host_aged().await;
+        t.wait_for("withdraw", 1).await;
+        t.assert_state(Some(SVI_ESI), 1, "pin removed").await;
+
+        t.bridge_down();
+        t.wait_for("svi_withdraw", 1).await;
+        t.assert_state(None, 0, "bridge down").await;
+        t.finish().await;
     }
 }
