@@ -2994,11 +2994,15 @@ part of the key. Type 6 is alpha relay support; see the
 source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` (field
 20) while retained in the RFC 9494 Long-Lived Graceful Restart stale phase
 across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
-`ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events; both
-clear once the peer refreshes the route. In `ListAdvertisedEvpnRoutes`, an
-already-advertised row keeps what was sent on the wire during GR (when
-attributes do not change) and updates to `llgr_stale: true` on LLGR promotion
-when `LLGR_STALE` triggers a re-advertisement.
+`ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. In the
+selected and received views both clear once the peer refreshes the route.
+`ListAdvertisedEvpnRoutes` shows each row as it was when last sent, and a
+change of stale state alone does not re-send a route. An already-advertised
+row therefore stays `stale: false` during GR, and updates to
+`llgr_stale: true` on LLGR promotion, when the added `LLGR_STALE` community
+triggers a re-advertisement. A row first advertised during GR, for example to
+a peer that joined then, keeps `stale: true` after a refresh with unchanged
+attributes, until the route is next re-sent or withdrawn.
 
 ### Explain an exact EVPN route
 
