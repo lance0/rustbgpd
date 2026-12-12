@@ -19,6 +19,7 @@ use netlink_packet_core::{
     NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
     NetlinkMessage, NetlinkPayload,
 };
+use netlink_packet_route::link::LinkMessage;
 use netlink_packet_route::neighbour::NeighbourMessage;
 use netlink_packet_route::route::RouteMessage;
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
@@ -365,6 +366,27 @@ impl FdbRequest {
         }
     }
 
+    /// Read the ifindex the kernel gives `name` now, or `None` when no
+    /// such link exists.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Other`] when the kernel gave no answer.
+    pub(super) async fn link_ifindex(&mut self, name: &str) -> Result<Option<u32>, DataplaneError> {
+        use futures::TryStreamExt;
+
+        let handle = self.current()?;
+        let mut links = handle.link().get().match_name(name).execute();
+        match timeout_at(Instant::now() + LOOKUP_TIMEOUT, links.try_next()).await {
+            Ok(Ok(Some(link))) => Ok(Some(link.header.index)),
+            Ok(Err(rtnetlink::Error::NetlinkError(e))) if e.raw_code() == -libc::ENODEV => Ok(None),
+            Ok(Err(e)) => Err(DataplaneError::Other(format!("link {name} read: {e}"))),
+            Ok(Ok(None)) | Err(_) => {
+                self.retire().await;
+                Err(DataplaneError::Other(format!("link {name} read: no reply")))
+            }
+        }
+    }
+
     /// Run one bounded multipart dump, staging the rows `is_row` accepts
     /// into `out` through `ingest`. `Ok(())` means `NLMSG_DONE` with code 0.
     /// On `Err`, `out` holds rows from an incomplete dump and must not be
@@ -385,6 +407,51 @@ impl FdbRequest {
         out: &mut T,
         ingest: impl FnMut(&RouteNetlinkMessage, &mut T),
     ) -> Result<(), DataplaneError> {
+        self.dump_with(label, message, is_row, deadline, None, out, ingest)
+            .await
+    }
+
+    /// [`Self::dump`] of link rows that keeps going when the kernel flags
+    /// the dump as interrupted, and says so in `interrupted`. Some links
+    /// may then be missing.
+    pub(super) async fn dump_links(
+        &mut self,
+        label: &str,
+        query: LinkMessage,
+        deadline: Instant,
+        interrupted: &mut bool,
+        links: &mut Vec<LinkMessage>,
+    ) -> Result<(), DataplaneError> {
+        self.dump_with(
+            label,
+            RouteNetlinkMessage::GetLink(query).into(),
+            |row| matches!(row, RouteNetlinkMessage::NewLink(_)),
+            deadline,
+            Some(interrupted),
+            links,
+            |row, links| {
+                if let RouteNetlinkMessage::NewLink(link) = row {
+                    links.push(link.clone());
+                }
+            },
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the one dump body behind the strict and the link form"
+    )]
+    async fn dump_with<T>(
+        &mut self,
+        label: &str,
+        message: NetlinkMessage<RouteNetlinkMessage>,
+        is_row: fn(&RouteNetlinkMessage) -> bool,
+        deadline: Instant,
+        interrupted: Option<&mut bool>,
+        out: &mut T,
+        ingest: impl FnMut(&RouteNetlinkMessage, &mut T),
+    ) -> Result<(), DataplaneError> {
         #[cfg(debug_assertions)]
         if matches!(
             &message.payload,
@@ -396,7 +463,15 @@ impl FdbRequest {
         let handle = self.current()?;
         let Ok(result) = timeout_at(
             deadline,
-            netlink_request::collect_dump_message(&handle, label, message, is_row, out, ingest),
+            netlink_request::collect_dump_message(
+                &handle,
+                label,
+                message,
+                is_row,
+                interrupted,
+                out,
+                ingest,
+            ),
         )
         .await
         else {

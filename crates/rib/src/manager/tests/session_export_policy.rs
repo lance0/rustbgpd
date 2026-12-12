@@ -334,7 +334,18 @@ const COMMANDS: [Command; 7] = [
 ];
 
 /// Run `command` with `policy` for [`peer`]. `gone` drops its reply first.
-fn run(manager: &mut RibManager, command: Command, policy: PolicyChain, gone: bool) {
+fn run(manager: &mut RibManager, command: Command, policy: &PolicyChain, gone: bool) {
+    run_naming(manager, command, &[peer()], policy, gone);
+}
+
+/// [`run`] for a batch that names `peers`.
+fn run_naming(
+    manager: &mut RibManager,
+    command: Command,
+    peers: &[PeerId],
+    policy: &PolicyChain,
+    gone: bool,
+) {
     fn reply<T: 'static>(gone: bool, held: &mut Vec<Box<dyn std::any::Any>>) -> oneshot::Sender<T> {
         let (reply, response) = oneshot::channel();
         if !gone {
@@ -343,16 +354,19 @@ fn run(manager: &mut RibManager, command: Command, policy: PolicyChain, gone: bo
         reply
     }
     let held = &mut Vec::new();
-    let replacements = vec![crate::update::PeerExportPolicyReplacement {
-        original_registration: None,
-        peer: peer(),
-        export_policy: Some(policy.clone()),
-    }];
+    let replacements = peers
+        .iter()
+        .map(|&peer| crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(policy.clone()),
+        })
+        .collect();
     manager.handle_update(match command {
         Command::Replace => RibUpdate::ReplacePeerExportPolicy {
-            peer: peer(),
+            peer: peers[0],
             expected_registration: None,
-            export_policy: Some(policy),
+            export_policy: Some(policy.clone()),
             reply: reply(gone, held),
         },
         Command::ReplaceCohort => RibUpdate::ReplacePeerExportPolicies {
@@ -427,7 +441,7 @@ fn waiting_session(absent: Absent, recorded: PolicyChain) -> RibManager {
 async fn a_command_reaches_the_next_registration(command: Command, absent: Absent) {
     let commanded = chain(PolicyAction::Deny);
     let mut manager = waiting_session(absent, chain(PolicyAction::Permit));
-    run(&mut manager, command, commanded.clone(), false);
+    run(&mut manager, command, &commanded, false);
     match absent {
         Absent::Deferred => {
             assert!(!manager.outbound_peers.contains_key(&peer()));
@@ -478,7 +492,7 @@ async fn a_skipped_command_leaves_the_recorded_policy() {
         let recorded = chain(PolicyAction::Permit);
         let commanded = chain(PolicyAction::Deny);
         let mut manager = waiting_session(Absent::Deferred, recorded.clone());
-        run(&mut manager, command, commanded.clone(), true);
+        run(&mut manager, command, &commanded, true);
         let expected = match command {
             Command::ReplaceAuthoritatively | Command::ApplyPaced => recorded,
             _ => commanded,
@@ -488,6 +502,49 @@ async fn a_skipped_command_leaves_the_recorded_policy() {
             Some(expected),
             "{command:?}"
         );
+    }
+}
+
+/// A batch refused as a whole records nothing: while another clean transition
+/// runs, or when it names one peer twice.
+#[tokio::test]
+async fn a_refused_batch_leaves_the_recorded_policy() {
+    let recorded = chain(PolicyAction::Permit);
+    let commanded = chain(PolicyAction::Deny);
+    let source = PeerId::from_addr(Ipv4Addr::new(10, 0, 0, 9).into());
+    let refused = |manager: &RibManager, command, why| {
+        assert_eq!(
+            manager.live_sessions[&peer()][0].export_policy,
+            Some(recorded.clone()),
+            "{command:?}, {why}"
+        );
+    };
+    for command in COMMANDS {
+        if matches!(command, Command::Replace) {
+            continue;
+        }
+        for absent in [Absent::Deferred, Absent::Survivor] {
+            let mut manager = waiting_session(absent, recorded.clone());
+            run_naming(
+                &mut manager,
+                Command::ReplaceCohort,
+                &[source],
+                &chain(PolicyAction::Permit),
+                false,
+            );
+            assert!(manager.pending_clean_policy_transition.is_some());
+            run(&mut manager, command, &commanded, false);
+            refused(&manager, command, "another transition runs");
+        }
+    }
+    for command in [
+        Command::ApplyPaced,
+        Command::RestoreAuthoritatively,
+        Command::RestorePaced,
+    ] {
+        let mut manager = waiting_session(Absent::Survivor, recorded.clone());
+        run_naming(&mut manager, command, &[peer(); 2], &commanded, false);
+        refused(&manager, command, "duplicate peer");
     }
 }
 

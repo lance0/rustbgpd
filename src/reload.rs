@@ -3073,13 +3073,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             Vec::new()
         }
     };
-    let mut dataset_commit = Some(dataset_commit);
+    // Every dataset change takes the generation route or is rejected, so the
+    // sequential path has none to apply.
     let generation_datasets = if matches!(&route, config::SighupReloadRoute::Generation) {
-        let prepared = dataset_commit
-            .take()
-            .expect("generation dataset staging is still owned")
-            .prepare_generation(current, &new_config);
-        match prepared {
+        match dataset_commit.prepare_generation(current, &new_config) {
             Ok(datasets) => Some(datasets),
             Err(error) => return clean_reload_failure("generation.datasets", error),
         }
@@ -3156,12 +3153,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 }
                 if policy_diff.rpol_changed {
                     trace.plan("policy.rpol.sync", "[policy] rpol_files");
-                }
-                if dataset_commit_pending {
-                    trace.plan("policy.dataset.commit", "[policy.datasets]");
-                }
-                if dataset_events_pending {
-                    trace.plan("policy.dataset.refresh", "[policy.datasets]");
                 }
                 for name in &policy_diff.neighbor_sets_added {
                     trace.plan("neighbor_set.add", name.clone());
@@ -3589,8 +3580,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                         tcp_ao_live_rotation_candidate,
                     )
                     .has_any_changes()
-                    && !dataset_commit_pending
-                    && !dataset_events_pending
                 {
                     return SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure));
                 }
@@ -3642,7 +3631,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         && !honor_blackhole_step
         && !dynamic_neighbors_changed
         && !fib_tables_changed
-        && !dataset_commit_pending
     {
         if let Some(trace) = &progress.trace {
             let mut trace = trace.lock().expect("SIGHUP trace poisoned");
@@ -3965,81 +3953,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     "policy.rpol.sync",
                     "[policy] rpol_files".to_string(),
                     failure,
-                )
-                .await;
-            }
-        }
-    }
-
-    // LAN-305: this is the first point after preflight where every earlier
-    // fallible peer-manager registry/snapshot step has succeeded. Commit the
-    // staged contents/errors now, then publish honest snapshot bookkeeping and
-    // dependency-scoped refreshes. Its acknowledgement is part of the owner.
-    if dataset_commit_pending {
-        progress.begin_mutation();
-    }
-    dataset_commit
-        .expect("sequential dataset staging is still owned")
-        .commit();
-    if dataset_commit_pending {
-        progress.record_applied("policy.dataset.commit", "[policy.datasets]");
-    }
-    working_config
-        .policy
-        .datasets
-        .clone_from(&new_config.policy.datasets);
-    working_config.policy.dataset_bindings = new_config.policy.dataset_bindings.clone();
-    let dataset_events = &new_config.policy.dataset_events;
-    if !dataset_events.swapped.is_empty() || !dataset_events.failed.is_empty() {
-        let outcome = dispatch_actor_mutation_step(peer_mgr_tx, &progress, |reply| {
-            PeerManagerCommand::RefreshDatasetDependents {
-                swapped: dataset_events.swapped.clone(),
-                failed: dataset_events.failed.clone(),
-                reply,
-            }
-        })
-        .await;
-        match outcome {
-            ReloadDispatch::Replied(Ok(())) => {
-                progress.record_applied("policy.dataset.refresh", "[policy.datasets]");
-            }
-            ReloadDispatch::NotAccepted(error) => {
-                return acknowledge_partial(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    ReloadStepFailure {
-                        bucket: "policy.dataset.refresh",
-                        target: "[policy.datasets]".to_string(),
-                        error: ReloadStepError::NotAccepted(error),
-                    },
-                )
-                .await;
-            }
-            ReloadDispatch::Replied(Err(error)) => {
-                return acknowledge_partial(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    ReloadStepFailure {
-                        bucket: "policy.dataset.refresh",
-                        target: "[policy.datasets]".to_string(),
-                        error: ReloadStepError::Rejected(error),
-                    },
-                )
-                .await;
-            }
-            ReloadDispatch::AcknowledgementLost => {
-                progress.mark_accepted_effect();
-                return acknowledge_partial(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    ReloadStepFailure {
-                        bucket: "policy.dataset.refresh",
-                        target: "[policy.datasets]".to_string(),
-                        error: ReloadStepError::AcknowledgementLost,
-                    },
                 )
                 .await;
             }
@@ -10696,13 +10609,7 @@ import_policy_chain = ["origin-guard"]
                 let mock = tokio::spawn(async move {
                     let mut tags = Vec::new();
                     while let Some(command) = peer_mgr_rx.recv().await {
-                        match command {
-                            PeerManagerCommand::RefreshDatasetDependents { reply, .. } => {
-                                tags.push("RefreshDatasetDependents".to_string());
-                                let _ = reply.send(Ok(()));
-                            }
-                            other => tags.push(cmd_tag(&other)),
-                        }
+                        tags.push(cmd_tag(&command));
                     }
                     tags
                 });

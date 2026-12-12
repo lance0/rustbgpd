@@ -1473,10 +1473,7 @@ impl PeerSession {
                 self.rib_reserve = Some(tokio_util::sync::PollSender::new(self.rib_tx.clone()));
                 Ok(())
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                self.on_rib_refusal(then);
-                Err(())
-            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(()),
         }
     }
 
@@ -1494,10 +1491,10 @@ impl PeerSession {
     /// family becoming sendable) ahead of held input when everything held
     /// is this session's own inbound route input; anything else held (a
     /// `PeerUp` carrying the old policy, a session end, a refresh marker,
-    /// session context) keeps the message in order behind it. Acknowledged
-    /// on admission as before, which is then immediate while the channel has
-    /// room, so the peer manager's policy-update deadline is met during a
-    /// burst.
+    /// session context) keeps the message in order behind it. A family
+    /// unlock is acknowledged on admission, which is then immediate while the
+    /// channel has room, so the peer manager's update deadline is met during
+    /// a burst.
     ///
     /// The held routes are never sent back to this peer, but they can change
     /// the best path for a prefix the command re-exports to it. Going ahead
@@ -1530,11 +1527,48 @@ impl PeerSession {
             Err(tokio::sync::mpsc::error::TrySendError::Full(update)) => {
                 self.send_to_rib_then(update, then)
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                self.on_rib_refusal(then);
-                Err(())
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
+
+    /// Whether anything but this session's own export-policy report waits
+    /// for the RIB. The report only repeats what the peer manager's command
+    /// tells the RIB, so waiting with it is no overload.
+    pub(super) fn holds_for_rib(&self) -> bool {
+        self.rib_backlog
+            .iter()
+            .any(|(held, _)| !matches!(held, RibUpdate::SetPeerSessionExportPolicy { .. }))
+    }
+
+    /// Tell the RIB which export policy this session now holds. A message
+    /// still held that names the policy (a `PeerUp`, or an earlier report)
+    /// takes the new one in its place, so however many updates arrive over a
+    /// full mailbox, at most one report waits. `Err` means the RIB manager is
+    /// gone.
+    pub(super) fn report_export_policy(&mut self) -> Result<(), ()> {
+        if self.rib_tx.is_closed() {
+            return Err(());
+        }
+        let mut reported = false;
+        for (held, _) in &mut self.rib_backlog {
+            if let RibUpdate::PeerUp { export_policy, .. }
+            | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } = held
+            {
+                export_policy.clone_from(&self.export_policy);
+                reported = true;
             }
         }
+        if reported {
+            return Ok(());
+        }
+        self.send_to_rib_ahead_of_held_routes(
+            RibUpdate::SetPeerSessionExportPolicy {
+                peer: self.rib_peer(),
+                session_id: self.session_identity.id,
+                export_policy: self.export_policy.clone(),
+            },
+            OnRibAdmission::Nothing,
+        )
     }
 
     /// Give `update` the fleet rows it needs before it may be sent, without
@@ -1644,24 +1678,10 @@ impl PeerSession {
         Some(Box::pin(tail.acquire_owned()))
     }
 
-    /// The RIB is gone before admitting a message: undo the local state
-    /// that would otherwise lead it and fail the caller explicitly.
-    fn on_rib_refusal(&mut self, then: OnRibAdmission) {
-        if let OnRibAdmission::ExportPolicy { previous, reply } = then {
-            self.export_policy = previous;
-            let _ = reply.send(Err(crate::PeerCommandError::CommandFailed(
-                "RIB channel closed while updating export policy".to_string(),
-            )));
-        }
-    }
-
     fn on_rib_admission(&mut self, then: OnRibAdmission) {
         match then {
             OnRibAdmission::Nothing => {}
             OnRibAdmission::Acknowledge(reply) => reply(),
-            OnRibAdmission::ExportPolicy { reply, .. } => {
-                let _ = reply.send(Ok(()));
-            }
             OnRibAdmission::Registered(registration) => {
                 self.established.publish_registered();
                 if self.rib_epoch == Some(registration.peer)
@@ -1705,7 +1725,7 @@ impl PeerSession {
             if reserved && reserve.send_item(update).is_ok() {
                 self.on_rib_admission(then);
             } else {
-                self.drop_rib_backlog(then);
+                self.drop_rib_backlog();
             }
         }
         // An unused reservation would hold capacity later sends wait for.
@@ -1875,9 +1895,10 @@ impl PeerSession {
         }
     }
 
-    /// The RIB manager is gone: like a failed blocking send, the held
-    /// messages, from `head` on, and their local effects are abandoned.
-    fn drop_rib_backlog(&mut self, head: OnRibAdmission) {
+    /// The RIB manager is gone: like a failed blocking send, the message just
+    /// taken from the head, every held one and their local effects are
+    /// abandoned.
+    fn drop_rib_backlog(&mut self) {
         warn!(
             peer = %self.peer_label,
             held = self.rib_backlog.len() + 1,
@@ -1885,10 +1906,7 @@ impl PeerSession {
         );
         self.rib_reserve = None;
         self.fleet_acquire = None;
-        self.on_rib_refusal(head);
-        for (_, then) in std::mem::take(&mut self.rib_backlog) {
-            self.on_rib_refusal(then);
-        }
+        self.rib_backlog.clear();
     }
 
     /// Run-loop step for a reservation: send the head of the backlog, then
@@ -1928,7 +1946,7 @@ impl PeerSession {
                 }
             };
             if sent.is_err() {
-                self.drop_rib_backlog(then);
+                self.drop_rib_backlog();
                 break;
             }
             self.on_rib_admission(then);
@@ -4929,12 +4947,6 @@ pub(super) enum OnRibAdmission {
     /// A command whose caller acts on the RIB next: reply once the RIB has
     /// admitted its message. Dropped unsent when the message is.
     Acknowledge(Box<dyn FnOnce() + Send>),
-    /// An export-policy update: acknowledged on admission. If the RIB is
-    /// gone first, the session restores `previous` and fails the command.
-    ExportPolicy {
-        previous: Option<rustbgpd_policy::PolicyChain>,
-        reply: tokio::sync::oneshot::Sender<Result<(), crate::PeerCommandError>>,
-    },
     /// The session's `PeerUp`: the RIB now knows this session.
     Registered(rustbgpd_rib::update::ExportRegistration),
     /// A peer `BoRR`: open the local refresh window when the RIB opens its own.

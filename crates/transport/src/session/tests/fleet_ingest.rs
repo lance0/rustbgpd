@@ -457,10 +457,10 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
 }
 
 /// A session whose head waits for fleet rows while the RIB channel is also
-/// full is overloaded as ADR-0078 defines it, and refuses policy changes as
-/// before.
+/// full is overloaded as ADR-0078 defines it: it refuses a new import policy
+/// as before, and takes an export policy, which waits for nothing held.
 #[tokio::test]
-async fn policy_changes_are_refused_when_the_channel_is_also_full() {
+async fn import_changes_are_refused_when_the_channel_is_also_full() {
     let fleet = FleetIngest::with_rows(BULK);
     let (rib_tx, _rib_rx) = mpsc::channel(2);
     let mut holder = fleet_session(1, &rib_tx, &fleet);
@@ -473,21 +473,29 @@ async fn policy_changes_are_refused_when_the_channel_is_also_full() {
     assert!(session.fleet_acquire.is_some(), "waiting for fleet rows");
     assert!(!session.held_for_fleet_only(), "and the channel is full");
 
+    let policy = Some(deny_export_to_peer_group("members"));
+    let (reply, mut import_reply) = oneshot::channel();
+    let import = PeerCommand::UpdateImportPolicy {
+        policy: policy.clone().map(Box::new),
+        install: crate::ImportPolicyInstall::Change,
+        reply,
+    };
     let (reply, mut export_reply) = oneshot::channel();
-    let flow = session
-        .handle_command(PeerCommand::UpdateExportPolicy {
-            policy: None,
-            reply,
-        })
-        .await;
-    assert!(flow.is_continue());
-    assert!(
-        matches!(
-            export_reply.try_recv(),
-            Ok(Err(PeerCommandError::PendingRibAdmission))
-        ),
+    let export = PeerCommand::UpdateExportPolicy {
+        policy: policy.clone().map(Box::new),
+        reply,
+    };
+    for command in [import, export] {
+        assert!(session.handle_command(command).await.is_continue());
+    }
+    assert_eq!(
+        import_reply.try_recv(),
+        Ok(Err(PeerCommandError::PendingRibAdmission)),
         "refused while overloaded"
     );
+    assert_eq!(session.import_policy, None);
+    assert_eq!(export_reply.try_recv(), Ok(Ok(())));
+    assert_eq!(session.export_policy, policy);
     drop(holder);
 }
 

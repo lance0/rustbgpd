@@ -2031,6 +2031,7 @@ impl PeerManager {
         let outcome = self
             .hot_update_peer_in_place_owned_inner(
                 config,
+                false,
                 &mut super::policy::CleanStateQueryWindow::default(),
             )
             .await;
@@ -2045,9 +2046,11 @@ impl PeerManager {
 
     /// [`Self::hot_update_peer_in_place_owned`] without its own scope: a
     /// reload generation collects the claim and settles at its commit point.
+    /// `after_policy_step` is that of [`Self::hot_update_peer_in_place`].
     pub(super) async fn hot_update_peer_in_place_owned_inner(
         &mut self,
         config: PeerManagerNeighborConfig,
+        after_policy_step: bool,
         window: &mut super::policy::CleanStateQueryWindow,
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
@@ -2075,10 +2078,23 @@ impl PeerManager {
                 failure.to_string(),
             ));
         }
+        if self.hot_update_needs_rib_room(&config)
+            && let Err(failure) = self
+                .require_rib_room(OperatorReadAdmission::Fenced {
+                    reason: "an inline hot update checks the RIB's queue before any effect",
+                })
+                .await
+        {
+            warn!(error = %failure.message, "hot update refused before any effect");
+            return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::Precondition(
+                failure.message,
+            ));
+        }
         match self
             .hot_update_peer_in_place(
                 config,
                 rustbgpd_transport::ImportPolicyInstall::Change,
+                after_policy_step,
                 window,
             )
             .await
@@ -2091,6 +2107,16 @@ impl PeerManager {
             }
             Err(error) => OwnedHotUpdatePeerOutcome::KnownDivergence(error),
         }
+    }
+
+    /// Whether applying `config` in place sends the RIB an export-policy
+    /// command.
+    pub(super) fn hot_update_needs_rib_room(&self, config: &PeerManagerNeighborConfig) -> bool {
+        let peer = PeerKey::new(config.address, config.interface.clone());
+        self.peers
+            .get(&peer)
+            .is_some_and(|managed| hot_update_changes_policies(managed, config))
+            && self.export_step_owed(&peer, config.export_policy.as_ref())
     }
 
     /// The applier half of `Self::hot_update_peer`, without the
@@ -2108,12 +2134,15 @@ impl PeerManager {
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
     /// prior (compensation), which is never refused for missing Route Refresh.
+    /// `after_policy_step` states that the same edit already installed a policy
+    /// on this session, so its limits can no longer be refused without effect.
     /// `window` is the retry allowance the owning operation shares across its
     /// peers.
     pub(super) async fn hot_update_peer_in_place(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
+        after_policy_step: bool,
         window: &mut super::policy::CleanStateQueryWindow,
     ) -> Result<(), PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
@@ -2167,10 +2196,7 @@ impl PeerManager {
                     || export_knobs_changed,
                 export_knobs_changed,
                 tc.remove_private_as != config.remove_private_as,
-                managed.import_policy != config.import_policy
-                    || managed.export_policy != config.export_policy
-                    || managed.import_install_unknown
-                    || managed.export_install_unknown,
+                hot_update_changes_policies(managed, &config),
                 managed.max_prefix_restart_seconds != config.max_prefix_restart_seconds,
                 admin_enable,
             )
@@ -2220,6 +2246,12 @@ impl PeerManager {
                     config.gr_peer_restart_time_max,
                     config.local_ipv6_nexthop,
                     config.remove_private_as,
+                    // A refusal leaves the whole update without effect only
+                    // when this is its first step. Once the session took the
+                    // policy step, its limits follow whatever it holds.
+                    !policies_changed
+                        && !after_policy_step
+                        && install == rustbgpd_transport::ImportPolicyInstall::Change,
                     PEER_POLICY_UPDATE_TIMEOUT,
                 )
                 .await
@@ -3905,6 +3937,8 @@ impl PeerManager {
         }
     }
 
+    /// [`Self::soft_reset_in_reporting_delivery`] without the delivery detail.
+    #[cfg(test)]
     pub(super) async fn soft_reset_in(
         &self,
         peer: PeerKey,
@@ -4084,12 +4118,13 @@ impl PeerManager {
         }
     }
 
-    /// [`Self::soft_reset_in`], additionally reporting whether the peer's
-    /// `AdjRibIn` may already have started moving when the refresh failed.
+    /// Request a Route Refresh of `families`, or of every negotiated family if
+    /// empty. A failure reports whether the peer's `AdjRibIn` may already have
+    /// started moving.
     ///
     /// Families are requested sequentially, so a failure is not proof that
-    /// nothing was asked for; callers that must know the difference (policy
-    /// rollback, `SoftResetIn` status) use this instead of the plain error.
+    /// nothing was asked for. Policy rollback and the `SoftResetIn` status need
+    /// to know the difference.
     pub(super) async fn soft_reset_in_reporting_delivery(
         &self,
         peer: PeerKey,
@@ -4250,6 +4285,18 @@ pub(super) enum SoftResetSession {
     /// so a failed enqueue means a closed writer). Its routes leave the RIB
     /// with its `PeerDown`.
     Ending,
+}
+
+/// Whether applying `config` to `managed` in place installs a policy: either
+/// chain differs, or an earlier install may have left the other one running.
+fn hot_update_changes_policies(
+    managed: &ManagedPeerState,
+    config: &PeerManagerNeighborConfig,
+) -> bool {
+    managed.import_policy != config.import_policy
+        || managed.export_policy != config.export_policy
+        || managed.import_install_unknown
+        || managed.export_install_unknown
 }
 
 /// The admin state a reload or reshape must apply to `managed` for `next`,

@@ -4,6 +4,8 @@
 //! the build's fallbacks. Session events reach the manager directly here, so
 //! none of these cases replaces or ends a session mid-build.
 
+mod handback;
+
 use super::*;
 use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
 use std::num::NonZeroU32;

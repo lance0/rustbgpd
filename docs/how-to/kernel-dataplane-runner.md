@@ -134,15 +134,16 @@ issue #187) so reviewers can distinguish real stability from flake masking.
   with a nexthop group on the runner kernel; a kernel that rejects it (fixed
   upstream by Linux `7308ef8b4a67`) skips the lab with a warning.
 - M123: RFC 9785 Don't-Preempt recovery against Nokia SR Linux 25.10.1.
-- Docker netns selectors, in job order — `fdb_nhg`, `fib_runtime`,
-  `blackhole_discard`, `bfd_runtime`, `dataplane_vlan_fdb`, `peer_sync_local_fdb`,
+- Docker netns selectors, in job order — `fdb_nhg`, `fib_runtime`, `blackhole_discard`,
+  `bfd_runtime`, `dataplane_vlan_fdb`, `dataplane_port_churn`, `peer_sync_local_fdb`,
   `dataplane_remote_mac`, `vlan_local_mac_attribution`, `macip_vlan_attribution`,
-  `port_permanent_mac_filter`, `svd_fdb_vni`, `flood_list`, `svd_flood_list`,
+  `port_permanent_mac_filter`, `local_hosts_startup`, `local_hosts_overflow`,
+  `svd_fdb_vni`, `flood_list`, `svd_flood_list`,
   `managed_bridge`, `managed_vxlan`, `managed_svd_vxlan`, `managed_vlan_upper`,
-  `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`,
-  `core_isolation`, `core_isolation_daemon`, `fast_external_failover`, `ac_gate`,
-  `nexthop_raw`, `foreign_state_l2`, `foreign_state_l2_dst`, `foreign_state_nhid`,
-  `ra_discovery`, and `interface_only_neighbors`. Nine further
+  `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`, `core_isolation`,
+  `core_isolation_daemon`, `fast_external_failover`, `ac_gate`, `nexthop_raw`,
+  `foreign_state_l2`, `foreign_state_l2_dst`, `foreign_state_nhid`, `ra_discovery`, and
+  `interface_only_neighbors`. Nine further
   L3 selectors run only when the job's `vrf-available` probe loads the `vrf`
   kernel module, and skip otherwise: `l3_multipath`,
   `managed_ip_vrf_ready`, `l3_all_active_writer`, `foreign_state_l3`,
@@ -155,8 +156,8 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 
 The job always publishes a stable `netns-selector-receipt` JSON artifact and a
 concise job summary. A selector is recorded only after its harness invocation
-succeeds. The finalizer requires all 40 selectors when VRF is available; when
-VRF is unavailable it requires the 31 unconditional selectors and records the
+succeeds. The finalizer requires all 43 selectors when VRF is available; when
+VRF is unavailable it requires the 34 unconditional selectors and records the
 nine L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
 unexpected required selectors fail the job.
 
