@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
 use rustbgpd_wire::Prefix;
+use smallvec::{SmallVec, smallvec};
 use tokio::sync::mpsc;
 
 use super::distribution::ExportMemo;
@@ -235,11 +236,12 @@ impl FirstGroupBuild {
 }
 
 /// Owns the build slot until every detached preparation allocation is released.
+#[derive(Default)]
 pub(super) struct OptionalDestinationRetirement {
     inventory: OptionalInventoryRetirement,
-    /// Absent when the first member adopted the live table and only the
-    /// preparation's inventory, encoder probe and change logs are retiring.
-    pub(super) detached: Option<DetachedDestination>,
+    /// Empty for inventory alone. A source retires alone; a single batch
+    /// can leave several unused destinations, all sharing one page budget.
+    pub(super) detached: SmallVec<[DetachedDestination; 1]>,
 }
 
 pub(super) struct DetachedDestination {
@@ -402,9 +404,8 @@ impl RibManager {
         self.authoritative_reload.is_some()
     }
 
-    /// Session events wait behind the build, but a writer can close between
-    /// pages. Neither it nor its successor may take the shared delta. Apply
-    /// the same test when choosing the commit exemplar and on either commit.
+    /// Match the registration, not its liveness. The exemplar must be open;
+    /// the commit counts a closed accepted writer, but not its replacement.
     pub(super) fn reload_session_member(&self, peer: PeerId) -> bool {
         self.authoritative_reload.as_ref().is_none_or(|reload| {
             let Ok(i) = reload
@@ -414,8 +415,7 @@ impl RibManager {
                 return false;
             };
             let waiter = &reload.sessions[i].1;
-            !waiter.sender.is_closed()
-                && self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
+            self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
                 && self
                     .outbound_peers
                     .get(&peer)
@@ -637,7 +637,7 @@ impl RibManager {
         } else if self
             .optional_destination_retirement
             .as_ref()
-            .and_then(|owner| owner.detached.as_ref())
+            .and_then(|owner| owner.detached.last())
             .is_some_and(|d| d.gid == source_group && d.source_batch == Some(batch_id))
         {
             "paged"
@@ -663,7 +663,7 @@ impl RibManager {
             .is_some_and(|owner| {
                 !owner
                     .detached
-                    .as_ref()
+                    .last()
                     .is_some_and(|detached| detached.transition_source)
             })
     }
@@ -678,19 +678,20 @@ impl RibManager {
             .as_mut()
             .expect("optional retirement");
         let mut budget = REGISTRATION_PAGE_SIZE;
-        if let Some(table) = &mut retirement.detached {
-            while budget > 0 && table.withdrawn.pop_last().is_some() {
-                budget -= 1;
-            }
-            if !table.withdrawn.is_empty() {
-                return REGISTRATION_PAGE_SIZE;
-            }
-        }
         if !retirement.inventory.retire_page(&mut budget) {
             return REGISTRATION_PAGE_SIZE - budget;
         }
-        if let Some(table) = &mut retirement.detached {
-            if !table.group.retire_page(&mut budget) {
+        if retirement.detached.is_empty() {
+            if budget == 0 {
+                return REGISTRATION_PAGE_SIZE;
+            }
+            budget -= 1;
+        }
+        while let Some(table) = retirement.detached.last_mut() {
+            while budget > 0 && table.withdrawn.pop_last().is_some() {
+                budget -= 1;
+            }
+            if !table.withdrawn.is_empty() || !table.group.retire_page(&mut budget) {
                 return REGISTRATION_PAGE_SIZE - budget;
             }
             if table.interned_policy.is_some() {
@@ -700,28 +701,33 @@ impl RibManager {
                 budget -= 1;
                 drop(table.interned_policy.take());
             }
-        }
-        if budget > 0 {
-            // Release the owner, including any remaining group policy handle.
+            if budget == 0 {
+                return REGISTRATION_PAGE_SIZE;
+            }
             budget -= 1;
-            let released = retirement
-                .detached
-                .as_ref()
-                .and_then(|d| Some((d.source_batch?, d.gid)));
-            self.optional_destination_retirement = None;
-            self.clear_first_group_commit_frontier();
-            if let Some((batch_id, source_group)) = released {
-                tracing::info!(batch_id, source_group, "policy source retirement complete");
+            if let Some(batch_id) = table.source_batch {
+                tracing::info!(
+                    batch_id,
+                    source_group = table.gid,
+                    "policy source retirement complete"
+                );
+            }
+            retirement.detached.pop();
+            if budget == 0 && !retirement.detached.is_empty() {
+                return REGISTRATION_PAGE_SIZE;
             }
         }
+        self.optional_destination_retirement = None;
+        self.clear_first_group_commit_frontier();
         REGISTRATION_PAGE_SIZE - budget
     }
 
     pub(super) fn registration_waits_for_optional_destination(&self, peer: PeerId) -> bool {
         self.optional_destination_retirement
             .as_ref()
-            .and_then(|retiring| retiring.detached.as_ref())
-            .is_some_and(|retiring| {
+            .into_iter()
+            .flat_map(|owner| &owner.detached)
+            .any(|retiring| {
                 self.pending_registration_matches_group(
                     peer,
                     retiring.gid,
@@ -774,7 +780,7 @@ impl RibManager {
         self.optional_destination_retirement
             .as_ref()?
             .detached
-            .as_ref()?
+            .last()?
             .group
             .refused_inventory_rows_remaining()
     }
@@ -791,7 +797,7 @@ impl RibManager {
         );
         self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
             inventory,
-            detached: None,
+            detached: SmallVec::new(),
         }));
     }
 
@@ -808,7 +814,7 @@ impl RibManager {
         if self.first_group_build.is_none() && !self.optional_destination_retirement_active() {
             self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
                 inventory: self.take_optional_inventory_retirement(),
-                detached: None,
+                detached: SmallVec::new(),
             }));
         } else {
             // Do not displace another retirement or its builder.
@@ -855,6 +861,44 @@ impl RibManager {
         let inventory = self
             .take_destination_inventory_retirement(gid)
             .unwrap_or_default();
+        let table = self.detach_memberless_destination(gid, rejected);
+        self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
+            inventory,
+            detached: smallvec![table],
+        }));
+    }
+
+    /// No other policy command can append: intake orders it behind this
+    /// owner, and an occupied slot forbids a cold ensure even in a direct
+    /// call. A speculative refusal in this command can already own the slot.
+    pub(super) fn retire_unused_batch_destinations(&mut self, unused: Vec<usize>) {
+        let mut unused = unused.into_iter();
+        while let Some(gid) = unused.next() {
+            self.replacement_checkpoint(false);
+            let group = &self.group_ribs[&gid];
+            if !group.members.is_empty() {
+                continue;
+            }
+            if self.pending_initial_registrations.iter().any(|&peer| {
+                self.replacement_checkpoint(false);
+                self.pending_registration_matches_group(peer, gid, group.export_chain.as_ref())
+            }) {
+                self.initial_member_replays.note_founder_group(gid);
+                continue;
+            }
+            // Newly ensured tables have no pre-stage inventory of their own.
+            let table = self.detach_memberless_destination(gid, None);
+            let owner = self.optional_destination_retirement.get_or_insert_default();
+            owner.detached.reserve_exact(1 + unused.len());
+            owner.detached.push(table);
+        }
+    }
+
+    fn detach_memberless_destination(
+        &mut self,
+        gid: usize,
+        rejected: Option<Box<RejectedBatchedInventory>>,
+    ) -> DetachedDestination {
         let table = self
             .group_ribs
             .remove(&gid)
@@ -866,23 +910,20 @@ impl RibManager {
         self.prepared_destination
             .take_if(|prepared| *prepared == gid);
         self.paced_policy_destination.take_if(|paced| *paced == gid);
-        self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-            inventory,
-            detached: Some(DetachedDestination {
-                gid,
-                group: OptionalGroupRetirement::with_refusal(table, rejected),
-                // A batch can create another live owner of this chain before
-                // returning. Its final registry reconciliation decides exclusivity.
-                interned_policy: if self.update_groups.reclamation_deferred {
-                    None
-                } else {
-                    self.take_optional_registry_chain(gid)
-                },
-                withdrawn,
-                transition_source: false,
-                source_batch: None,
-            }),
-        }));
+        DetachedDestination {
+            gid,
+            group: OptionalGroupRetirement::with_refusal(table, rejected),
+            // A batch can create another live owner of this chain before
+            // returning. Its final registry reconciliation decides exclusivity.
+            interned_policy: if self.update_groups.reclamation_deferred {
+                None
+            } else {
+                self.take_optional_registry_chain(gid)
+            },
+            withdrawn,
+            transition_source: false,
+            source_batch: None,
+        }
     }
 
     /// Hand the source group a policy transition just emptied to the slot's
@@ -905,7 +946,7 @@ impl RibManager {
             || self
                 .optional_destination_retirement
                 .as_ref()
-                .is_some_and(|owner| owner.detached.is_some())
+                .is_some_and(|owner| !owner.detached.is_empty())
         {
             return Err(PacedFallbackCause::SlotBusy);
         }
@@ -924,11 +965,11 @@ impl RibManager {
             source_batch,
         };
         match &mut self.optional_destination_retirement {
-            Some(owner) => owner.detached = Some(detached),
+            Some(owner) => owner.detached.push(detached),
             slot @ None => {
                 *slot = Some(Box::new(OptionalDestinationRetirement {
                     inventory: OptionalInventoryRetirement::default(),
-                    detached: Some(detached),
+                    detached: smallvec![detached],
                 }));
             }
         }
@@ -939,7 +980,7 @@ impl RibManager {
         self.optional_destination_retirement
             .as_ref()?
             .detached
-            .as_ref()
+            .last()
             .filter(|detached| detached.transition_source)
             .map(|detached| detached.gid)
     }
@@ -1303,14 +1344,14 @@ impl RibManager {
         if self.optional_destination_retirement.is_none() {
             self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
                 inventory: OptionalInventoryRetirement::default(),
-                detached: Some(DetachedDestination {
+                detached: smallvec![DetachedDestination {
                     gid: unused.gid,
                     group: OptionalGroupRetirement::with_refusal(unused.table, None),
                     interned_policy: None,
                     withdrawn: BTreeSet::new(),
                     transition_source: false,
                     source_batch: None,
-                }),
+                }],
             }));
             return;
         }

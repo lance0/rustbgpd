@@ -1,4 +1,4 @@
-//! Retire a memberless, single-best unicast destination before reusing its slot.
+//! Retire a memberless unicast destination before reusing its slot.
 
 use crate::adj_rib_out::BucketCursor;
 
@@ -208,6 +208,15 @@ pub(in crate::manager) struct OptionalGroupRetirement {
     otc: BucketCursor,
     rs_index: BucketCursor,
     pending_tag: Option<((Prefix, u32), super::RsTargets)>,
+    pcb: Option<Box<PcbRetirement>>,
+}
+
+// Only a fresh per-client-best destination whose entire cohort failed to
+// reserve can enter here. No member has seen its lanes or fallback lists.
+#[derive(Default)]
+struct PcbRetirement {
+    commit: super::FirstPcbCommit,
+    paths: Option<std::collections::hash_map::IntoIter<(PeerId, u32), Option<PolicyLabel>>>,
 }
 
 impl OptionalGroupRetirement {
@@ -220,9 +229,13 @@ impl OptionalGroupRetirement {
         group: GroupRibOut,
         rejected: Option<Box<RejectedBatchedInventory>>,
     ) -> Self {
-        debug_assert!(group.members.is_empty() && !group.per_client_best);
+        debug_assert!(group.members.is_empty());
         debug_assert!(!group.stages_vpn() && !group.owns_evpn_routes());
+        debug_assert!(
+            !group.per_client_best || (rejected.is_none() && group.otc_blocked.is_empty())
+        );
         Self {
+            pcb: group.per_client_best.then(Box::default),
             group,
             rejected,
             denials: BucketCursor::default(),
@@ -245,6 +258,28 @@ impl OptionalGroupRetirement {
     /// A slab slot (including a hole or spare segment) retires the associated
     /// route, prefix index, next-hop, local provenance and source count together.
     pub(in crate::manager) fn retire_page(&mut self, budget: &mut usize) -> bool {
+        if let Some(pcb) = &mut self.pcb {
+            if !self.group.retire_first_pcb_page(&mut pcb.commit, budget) {
+                return false;
+            }
+            debug_assert!(
+                self.group.source_counts.is_empty() && self.group.source_attrs.is_empty()
+            );
+            // Unlike a single-best denial, one denied prefix can have
+            // many paths. Charge those against the same page as winners.
+            let PolicyRows::Sharded(map) = &mut self.group.policy_filtered else {
+                unreachable!("cold per-client-best build uses ordinary denial storage");
+            };
+            loop {
+                if !crate::adj_rib_out::retire_owned_iter(&mut pcb.paths, budget, &mut || {}) {
+                    return false;
+                }
+                let Some((_, paths)) = self.denials.next(map, budget) else {
+                    return map.is_empty();
+                };
+                pcb.paths = Some(paths.into_iter());
+            }
+        }
         if let Some(scratch) = &mut self.rejected
             && !scratch.retire_vectors(budget)
         {

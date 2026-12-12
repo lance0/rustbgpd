@@ -539,7 +539,11 @@ async fn sync_rpol_policies_rejection_keeps_old_registry_for_live_and_new_sessio
     clippy::cast_possible_truncation,
     reason = "unix-seconds gauges and small test counters fit i64"
 )]
-fn policy_metric_value(metrics: &BgpMetrics, family: &str, dataset: Option<&str>) -> Option<i64> {
+pub(super) fn policy_metric_value(
+    metrics: &BgpMetrics,
+    family: &str,
+    dataset: Option<&str>,
+) -> Option<i64> {
     metrics
         .registry()
         .gather()
@@ -697,162 +701,10 @@ async fn rejected_rpol_sync_freezes_policy_generation_timestamp() {
     rib_drainer.await.unwrap();
 }
 
-/// ADR-0110: `RefreshDatasetDependents` stamps
-/// `bgp_policy_dataset_loaded_timestamp_seconds{dataset}` for each
-/// swapped dataset, while a failed refresh only increments the
-/// failure counter — it never creates/advances the loaded timestamp.
+/// ADR-0137: an attached `advertise_policy` that reads a changed dataset puts
+/// its peer in the export re-evaluation batch.
 #[tokio::test]
-async fn dataset_refresh_stamps_swapped_and_freezes_failed() {
-    const LOADED: &str = "bgp_policy_dataset_loaded_timestamp_seconds";
-    const FAILURES: &str = "bgp_policy_dataset_refresh_errors_total";
-    let (_tx, rx) = mpsc::channel(16);
-    let (rib_tx, _rib_rx) = mpsc::channel(64);
-    let mut mgr = PeerManager::new(
-        rx,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
-        None,
-        None,
-        BgpMetrics::new(),
-        rib_tx,
-        None,
-    );
-    mgr.refresh_dataset_dependents(
-        &["customers".to_string()],
-        &[("bogons".to_string(), "unreadable".to_string())],
-    )
-    .await
-    .expect("refresh fan-out with no peers succeeds");
-
-    let stamped =
-        policy_metric_value(&mgr.metrics, LOADED, Some("customers")).expect("swapped stamped");
-    assert!(stamped > 0);
-    assert_eq!(
-        policy_metric_value(&mgr.metrics, LOADED, Some("bogons")),
-        None,
-        "a failed refresh must not create a loaded-timestamp series"
-    );
-    assert_eq!(
-        policy_metric_value(&mgr.metrics, FAILURES, Some("bogons")),
-        Some(1)
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn dataset_state_timeout_arms_import_and_export_replay() {
-    use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
-    use rustbgpd_policy::rpol::RpolFile;
-    use rustbgpd_policy::sets::{AsnSet, SetStore};
-
-    let mut bindings = DatasetBindings::new();
-    bindings.insert(Arc::new(DatasetHandle::new(
-        "customers",
-        DatasetKind::Asn,
-        DatasetData::Asn(AsnSet::new([64500])),
-    )));
-    let compiled = RpolFile::parse(
-        "dataset asn-set customers\npolicy p { term t { if route.origin-as in customers { accept } } }",
-    )
-    .expect("dataset policy parses")
-    .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
-    .expect("policy compiles")
-    .expect("dataset binding is complete");
-    let chain = PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
-        "p".to_string(),
-        Arc::new(compiled),
-    )]);
-
-    let mut mgr = test_peer_manager();
-    let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 17));
-    let handle = stalled_shutdown_peer_handle(Arc::new(AtomicU32::new(0))).await;
-    insert_test_managed_peer(&mut mgr, peer, handle, false);
-    let managed = mgr.peers.get_mut(&key(peer)).unwrap();
-    managed.import_policy = Some(chain.clone());
-    managed.export_policy = Some(chain);
-
-    let swapped = ["customers".to_string()];
-    let refresh = mgr.refresh_dataset_dependents(&swapped, &[]);
-    let advance = async {
-        tokio::time::advance(PEER_QUERY_TIMEOUT + Duration::from_millis(1)).await;
-    };
-    let (result, ()) = tokio::join!(refresh, advance);
-
-    let error = result.expect_err("an unknown session state must fail dataset refresh");
-    assert!(error.contains("state query timed out"), "{error}");
-    let managed = &mgr.peers[&key(peer)];
-    assert!(managed.pending_refresh);
-    assert!(managed.pending_export_apply);
-}
-
-#[tokio::test]
-async fn dataset_export_refresh_batches_only_dependent_peers_for_reevaluation() {
-    use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
-    use rustbgpd_policy::rpol::RpolFile;
-    use rustbgpd_policy::sets::{AsnSet, SetStore};
-
-    let dataset = Arc::new(DatasetHandle::new(
-        "customers",
-        DatasetKind::Asn,
-        DatasetData::Asn(AsnSet::new([64500])),
-    ));
-    let mut bindings = DatasetBindings::new();
-    bindings.insert(Arc::clone(&dataset));
-    let compiled = RpolFile::parse(
-        "dataset asn-set customers\npolicy p { term t { if route.origin-as in customers { accept } reject } }",
-    ).unwrap().compile_policy_bound("p", &[], &mut SetStore::new(), &bindings).unwrap().unwrap();
-    let chain = PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
-        "p".to_string(),
-        Arc::new(compiled),
-    )]);
-    let mut mgr = test_peer_manager();
-    let (rib_tx, mut rib_rx) = mpsc::channel(8);
-    mgr.rib_tx = rib_tx;
-    let rib = tokio::spawn(async move {
-        let mut batches = Vec::new();
-        while let Some(command) = rib_rx.recv().await {
-            let RibUpdate::ReevaluatePeerExportPolicies {
-                mut peers, reply, ..
-            } = command
-            else {
-                panic!(
-                    "dataset refresh must recompute export policy, not replay its cached output"
-                );
-            };
-            peers.sort();
-            batches.push(peers.iter().map(|peer| peer.addr()).collect::<Vec<_>>());
-            reply.send(Ok(())).unwrap();
-        }
-        batches
-    });
-    let peers: Vec<IpAddr> = (1..=3)
-        .map(|last| Ipv4Addr::new(10, 0, 0, last).into())
-        .collect();
-    for (index, peer) in peers.iter().enumerate() {
-        insert_test_managed_peer(
-            &mut mgr,
-            *peer,
-            acking_policy_handle(*peer, SessionState::Established),
-            false,
-        );
-        if index < 2 {
-            mgr.peers.get_mut(&key(*peer)).unwrap().export_policy = Some(chain.clone());
-        }
-    }
-    dataset
-        .refresh(DatasetData::Asn(AsnSet::new([64501])))
-        .unwrap();
-    mgr.refresh_dataset_dependents(&["customers".to_string()], &[])
-        .await
-        .unwrap();
-    drop(mgr);
-    assert_eq!(rib.await.unwrap(), vec![peers[..2].to_vec()]);
-}
-
-/// ADR-0137: dataset refresh discovers both conditional-advertisement
-/// predicates. An attached `advertise_policy` puts its peer in the export
-/// re-evaluation batch; a `condition_policy` asks the RIB to re-observe.
-#[tokio::test]
-async fn dataset_refresh_discovers_conditional_advertisement_predicates() {
+async fn dataset_change_reevaluates_peers_with_an_attached_advertise_policy() {
     use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
     use rustbgpd_policy::rpol::RpolFile;
     use rustbgpd_policy::sets::{AsnSet, SetStore};
@@ -880,37 +732,14 @@ async fn dataset_refresh_discovers_conditional_advertisement_predicates() {
     let (rib_tx, mut rib_rx) = mpsc::channel(8);
     mgr.rib_tx = rib_tx;
     let rib = tokio::spawn(async move {
-        // A real actor answers re-observations with its capture.
-        let (real_tx, real_rx) = mpsc::channel(8);
-        let real = tokio::spawn(
-            rustbgpd_rib::RibManager::new(
-                real_rx,
-                mpsc::channel(1).1,
-                None,
-                None,
-                BgpMetrics::new(),
-            )
-            .run(),
-        );
         let mut seen = Vec::new();
         while let Some(command) = rib_rx.recv().await {
-            match command {
-                RibUpdate::ReevaluatePeerExportPolicies { peers, reply, .. } => {
-                    seen.push(format!(
-                        "reevaluate {:?}",
-                        peers.iter().map(|peer| peer.addr()).collect::<Vec<_>>()
-                    ));
-                    reply.send(Ok(())).unwrap();
-                }
-                RibUpdate::ReobserveConditionalAdvertisements { ref datasets, .. } => {
-                    seen.push(format!("reobserve {datasets:?}"));
-                    real_tx.send(command).await.unwrap();
-                }
-                _ => panic!("unexpected RIB command"),
-            }
+            let RibUpdate::ReevaluatePeerExportPolicies { peers, reply, .. } = command else {
+                panic!("unexpected RIB command");
+            };
+            seen.push(peers.iter().map(|peer| peer.addr()).collect::<Vec<_>>());
+            reply.send(Ok(())).unwrap();
         }
-        drop(real_tx);
-        real.await.unwrap();
         seen
     });
     let attached: IpAddr = Ipv4Addr::new(10, 0, 0, 1).into();
@@ -939,19 +768,23 @@ async fn dataset_refresh_discovers_conditional_advertisement_predicates() {
             .into_iter()
             .collect(),
     };
+    // The candidate keeps the neighbor and drops the attachment, so only the
+    // installed one names the dataset.
+    *mgr.current_config.neighbors = vec![config_neighbor(attached, 65002)];
     for dataset in ["controlled", "primary", "unrelated"] {
-        mgr.refresh_dataset_dependents(&[dataset.to_string()], &[])
+        let changed = [dataset.to_string()];
+        let candidate = mgr.current_config.clone();
+        let dependents = mgr
+            .prepare_dataset_dependents(&candidate, &changed, &mut Vec::new())
             .await
+            .unwrap();
+        mgr.refresh_dataset_generation_dependents(&dependents, None, OperatorReadAdmission::Served)
+            .await
+            .map_err(|error| error.to_string())
             .unwrap();
     }
     drop(mgr);
-    assert_eq!(
-        rib.await.unwrap(),
-        [
-            format!("reevaluate {:?}", vec![attached]),
-            format!("reobserve {:?}", vec!["primary".to_string()]),
-        ]
-    );
+    assert_eq!(rib.await.unwrap(), [vec![attached]]);
 }
 
 /// ADR-0110 reap discipline: a dataset removed from config on a

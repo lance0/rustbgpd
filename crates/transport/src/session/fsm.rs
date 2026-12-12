@@ -380,6 +380,7 @@ impl PeerSession {
             Some(reason) => format!("{cause}: \"{}\"", sanitized_notification_reason(reason)),
             None => cause.clone(),
         });
+        self.notification_ended_connection = true;
         if !local_maintenance {
             self.set_last_error(cause);
         }
@@ -395,7 +396,9 @@ impl PeerSession {
     /// loss lifecycle event.
     pub(super) fn record_transport_cause(&mut self, cause: String) {
         self.teardown_cause = Some(cause.clone());
-        self.set_last_error(cause);
+        if !self.notification_ended_connection {
+            self.set_last_error(cause);
+        }
     }
 
     /// The peer's ASN as far as this session knows it (negotiated OPEN first,

@@ -361,6 +361,27 @@ impl FdbRequest {
         }
     }
 
+    /// Read the ifindex the kernel gives `name` now, or `None` when no
+    /// such link exists.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Other`] when the kernel gave no answer.
+    pub(super) async fn link_ifindex(&mut self, name: &str) -> Result<Option<u32>, DataplaneError> {
+        use futures::TryStreamExt;
+
+        let handle = self.current()?;
+        let mut links = handle.link().get().match_name(name).execute();
+        match timeout_at(Instant::now() + LOOKUP_TIMEOUT, links.try_next()).await {
+            Ok(Ok(Some(link))) => Ok(Some(link.header.index)),
+            Ok(Err(rtnetlink::Error::NetlinkError(e))) if e.raw_code() == -libc::ENODEV => Ok(None),
+            Ok(Err(e)) => Err(DataplaneError::Other(format!("link {name} read: {e}"))),
+            Ok(Ok(None)) | Err(_) => {
+                self.retire().await;
+                Err(DataplaneError::Other(format!("link {name} read: no reply")))
+            }
+        }
+    }
+
     /// Run one bounded multipart dump, staging the rows `is_row` accepts
     /// into `out` through `ingest`. `Ok(())` means `NLMSG_DONE` with code 0.
     /// On `Err`, `out` holds rows from an incomplete dump and must not be

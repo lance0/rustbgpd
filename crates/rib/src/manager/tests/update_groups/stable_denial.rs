@@ -760,7 +760,17 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
             pages > 0,
             "the authoritative destination used a paged build"
         );
-        assert_paced_fallbacks(&metrics, &[rejected]);
+        if close_writer {
+            assert_paced_fallbacks(
+                &metrics,
+                &[
+                    rejected,
+                    ("authoritative_cohort", "writer_unavailable", 1.0),
+                ],
+            );
+        } else {
+            assert_paced_fallbacks(&metrics, &[rejected]);
+        }
         drop(tx);
         actor.await.unwrap();
     }
