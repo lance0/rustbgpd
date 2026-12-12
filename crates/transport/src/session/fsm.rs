@@ -360,12 +360,19 @@ impl PeerSession {
         notification: &rustbgpd_wire::NotificationMessage,
         shutdown_reason: Option<&str>,
     ) {
-        let local_maintenance = direction == SessionNotificationDirection::Sent
-            && notification.code == NotificationCode::Cease
+        let inner_hard_reset_maintenance = notification.subcode == cease_subcode::HARD_RESET
+            && notification.data.len() >= 2
+            && notification.data[0] == NotificationCode::Cease.as_u8()
             && matches!(
-                notification.subcode,
+                notification.data[1],
                 cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::ADMINISTRATIVE_RESET
             );
+        let local_maintenance = direction == SessionNotificationDirection::Sent
+            && notification.code == NotificationCode::Cease
+            && (matches!(
+                notification.subcode,
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::ADMINISTRATIVE_RESET
+            ) || inner_hard_reset_maintenance);
         let direction = match direction {
             SessionNotificationDirection::Sent => "sent",
             SessionNotificationDirection::Received => "received",
@@ -380,6 +387,7 @@ impl PeerSession {
             Some(reason) => format!("{cause}: \"{}\"", sanitized_notification_reason(reason)),
             None => cause.clone(),
         });
+        self.notification_ended_connection = true;
         if !local_maintenance {
             self.set_last_error(cause);
         }
@@ -395,7 +403,9 @@ impl PeerSession {
     /// loss lifecycle event.
     pub(super) fn record_transport_cause(&mut self, cause: String) {
         self.teardown_cause = Some(cause.clone());
-        self.set_last_error(cause);
+        if !self.notification_ended_connection {
+            self.set_last_error(cause);
+        }
     }
 
     /// The peer's ASN as far as this session knows it (negotiated OPEN first,
@@ -1050,6 +1060,13 @@ impl PeerSession {
                             return follow_up;
                         }
                     };
+                    // RFC 8654 §4: our OPEN advertises Extended Message
+                    // unconditionally, so accept up to 65535 octets from the
+                    // moment the OPEN is on the wire - including a large
+                    // Cease while the peer is still in OpenConfirm. The
+                    // buffer still grows only as bytes arrive.
+                    self.read_buf
+                        .set_max_message_len(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
                     // Cache raw OPEN PDU for BMP Peer Up
                     if self.bmp_tx.is_some() {
                         self.local_open_pdu = Some(encoded.clone());
@@ -1487,15 +1504,6 @@ impl PeerSession {
                             ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
                         ));
                     }
-                    // RFC 8654 §4: OUR advertised Extended Message capability
-                    // governs what we accept INBOUND; the peer's capability
-                    // (neg.peer_extended_message) only governs what we may
-                    // SEND (see outbound_max_message_len). FsmConfig::
-                    // capabilities() always advertises Extended Message, so
-                    // raise the framing limit to 65535 unconditionally.
-                    self.read_buf
-                        .set_max_message_len(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
-
                     // The families for which we may send Add-Path, each with
                     // its exact limit. They travel in `PeerUp`, so the first
                     // table already uses them, and a family the session
@@ -1529,6 +1537,10 @@ impl PeerSession {
                         .iter()
                         .map(|family| (family.afi, family.safi))
                         .collect();
+                    // This value only tells the RIB whether to wait for
+                    // BoRR/EoRR after WE request a refresh; we request only
+                    // from peers with basic Route Refresh, so an enhanced-only
+                    // peer must carry false here.
                     let peer_enhanced_refresh =
                         neg.peer_route_refresh && neg.peer_enhanced_route_refresh;
                     let peer_llgr_families = if neg.peer_llgr_capable {
