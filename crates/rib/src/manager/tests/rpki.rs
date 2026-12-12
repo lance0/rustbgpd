@@ -96,7 +96,6 @@ fn aspa_cache_update_emits_one_bounded_completion_event() {
 
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let peer = peer_v4(Ipv4Addr::new(1, 0, 0, 8));
     let mut first = make_route_with_as_path(
         Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24),
         Ipv4Addr::new(1, 0, 0, 8),
@@ -109,10 +108,11 @@ fn aspa_cache_update_emits_one_bounded_completion_event() {
         vec![65004, 65005],
     );
     unchanged.aspa_state = rustbgpd_wire::AspaValidation::Invalid;
-    let mut rib = crate::adj_rib_in::AdjRibIn::new(peer);
-    rib.insert(first);
-    rib.insert(unchanged);
-    manager.ribs.insert(peer, rib);
+    insert_routes(
+        &mut manager,
+        Ipv4Addr::new(1, 0, 0, 8),
+        vec![first, unchanged],
+    );
 
     let captured = StdArc::new(Mutex::new(Vec::new()));
     manager.aspa_table = Some(Arc::new(AspaTable::new(vec![])));
@@ -195,7 +195,7 @@ fn aspa_delta_revalidates_only_intersecting_paths_across_segments() {
         vec![65103, 65010],
         vec![65200, 65201],
     ];
-    let mut rib = crate::adj_rib_in::AdjRibIn::new(peer);
+    let mut routes = Vec::new();
     for (octet, path) in (1_u8..).zip(paths) {
         let mut route = make_route_with_as_path(
             Ipv4Prefix::new(Ipv4Addr::new(10, 0, octet, 0), 24),
@@ -203,7 +203,7 @@ fn aspa_delta_revalidates_only_intersecting_paths_across_segments() {
             path,
         );
         route.aspa_state = AspaValidation::Valid;
-        rib.insert(route);
+        routes.push(route);
     }
     let mut as_set = make_route_with_as_path(
         Ipv4Prefix::new(Ipv4Addr::new(10, 0, 5, 0), 24),
@@ -217,8 +217,8 @@ fn aspa_delta_revalidates_only_intersecting_paths_across_segments() {
         }),
     ]);
     as_set.aspa_state = AspaValidation::Valid;
-    rib.insert(as_set);
-    manager.ribs.insert(peer, rib);
+    routes.push(as_set);
+    insert_routes(&mut manager, Ipv4Addr::new(192, 0, 2, 1), routes);
     manager.aspa_table = Some(Arc::new(AspaTable::new(vec![])));
 
     manager.handle_aspa_cache_update(
@@ -278,9 +278,7 @@ fn aspa_first_delta_forces_full_rescan() {
         vec![65100, 65101],
     );
     route.aspa_state = AspaValidation::Valid;
-    let mut rib = crate::adj_rib_in::AdjRibIn::new(peer);
-    rib.insert(route);
-    manager.ribs.insert(peer, rib);
+    insert_routes(&mut manager, Ipv4Addr::new(192, 0, 2, 2), vec![route]);
 
     manager.handle_aspa_cache_update(
         Arc::new(AspaTable::new(vec![])),
@@ -306,9 +304,7 @@ fn aspa_none_forces_full_rescan() {
         vec![65100, 65101],
     );
     route.aspa_state = AspaValidation::Valid;
-    let mut rib = crate::adj_rib_in::AdjRibIn::new(peer);
-    rib.insert(route);
-    manager.ribs.insert(peer, rib);
+    insert_routes(&mut manager, Ipv4Addr::new(192, 0, 2, 3), vec![route]);
     manager.aspa_table = Some(Arc::new(AspaTable::new(vec![])));
 
     manager.handle_aspa_cache_update(Arc::new(AspaTable::new(vec![])), None);

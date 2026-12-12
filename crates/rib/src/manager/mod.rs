@@ -1233,7 +1233,7 @@ pub struct RibManager {
     local_as: Option<u32>,
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
-    vrp_walk: Option<Box<vrp_validation::VrpWalk>>,
+    validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
     aspa_table: Option<Arc<rustbgpd_rpki::AspaTable>>,
     route_events_tx: broadcast::Sender<Arc<RouteEvent>>,
@@ -3626,7 +3626,7 @@ impl RibManager {
             adj_rib_out_commit_stats: AdjRibOutCommitStats::default(),
             local_as: None,
             vrp_table: None,
-            vrp_walk: None,
+            validation_walk: None,
             aspa_table: None,
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
@@ -5652,7 +5652,7 @@ impl RibManager {
                 return None;
             }
         }
-        if self.vrp_waits(&primary.update) {
+        if self.validation_waits(&primary.update) {
             self.parked.put_classified(primary);
             return None;
         }
@@ -5768,8 +5768,8 @@ impl RibManager {
         }
         // The pre-deadline head still owns its FIFO position. Give the older
         // release a page here, since a due timer precedes its normal turn.
-        if remaining > 0 && self.parked.head().is_some_and(|u| self.vrp_waits(u)) {
-            if self.vrp_walk.is_none() {
+        if remaining > 0 && self.parked.head().is_some_and(|u| self.validation_waits(u)) {
+            if self.validation_walk.is_none() {
                 self.advance_unicast_release();
                 self.drain_readiness_queries(None);
                 tokio::task::yield_now().await;
@@ -7161,8 +7161,7 @@ impl RibManager {
                 changed_customer_asns,
                 admission,
             } => {
-                self.handle_aspa_cache_update(table, changed_customer_asns);
-                drop(admission);
+                self.start_aspa_walk(table, changed_customer_asns, admission);
             }
             RibUpdate::InjectFlowSpec { route, reply } => self.handle_inject_flowspec(route, reply),
             RibUpdate::InjectLeasedFlowSpec {
@@ -9163,12 +9162,12 @@ impl RibManager {
                 // One bounded validation slice per ordinary actor turn, including
                 // under sustained primary traffic. Clean transitions above retain
                 // their existing ownership fence.
-                let validated_vrp = self.advance_vrp_walk();
+                let validated_unicast = self.advance_validation_walk();
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
                 let progressed =
-                    validated_vrp || validated_flowspec || retired_dampening || released_read;
+                    validated_unicast || validated_flowspec || retired_dampening || released_read;
                 if progressed {
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
@@ -9520,7 +9519,7 @@ impl RibManager {
                 continue;
             }
 
-            if self.vrp_walk.is_none() && self.unicast_release_runnable() {
+            if self.validation_walk.is_none() && self.unicast_release_runnable() {
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {

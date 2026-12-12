@@ -1410,6 +1410,7 @@ impl AdjRibIn {
     /// # Panics
     ///
     /// Panics if a callback changes the route's indexed identity.
+    #[cfg(test)]
     pub(crate) fn for_each_route_mut_accounting_rpki(
         &mut self,
         mut mutate: impl FnMut(&mut Route),
@@ -1454,25 +1455,25 @@ impl AdjRibIn {
     pub fn revalidate_rpki_covered(
         &mut self,
         covering: &Prefix,
-        validate: impl FnMut(&Route) -> RpkiValidation,
+        mut validate: impl FnMut(&Route) -> RpkiValidation,
         on_changed: impl FnMut(Prefix),
     ) -> u64 {
-        self.revalidate_rpki_range(covering, false, validate, on_changed)
+        self.revalidate_range(covering, false, |r| (validate(r), r.aspa_state), on_changed)
     }
 
     pub(crate) fn unicast_slot_count(&self) -> usize {
         self.routes.slot_count()
     }
 
-    pub(crate) fn unicast_slot_prefix(&self, slot: usize) -> Option<Prefix> {
-        self.routes.get(u32::try_from(slot).ok()?).map(|r| r.prefix)
+    pub(crate) fn unicast_slot(&self, slot: usize) -> Option<&Route> {
+        self.routes.get(u32::try_from(slot).ok()?)
     }
 
-    pub(crate) fn revalidate_rpki_range(
+    pub(crate) fn revalidate_range(
         &mut self,
         covering: &Prefix,
         exact: bool,
-        mut validate: impl FnMut(&Route) -> RpkiValidation,
+        mut validate: impl FnMut(&Route) -> (RpkiValidation, rustbgpd_wire::AspaValidation),
         mut on_changed: impl FnMut(Prefix),
     ) -> u64 {
         let Self {
@@ -1490,7 +1491,8 @@ impl AdjRibIn {
                 };
                 visited = visited.saturating_add(1);
                 let old_state = route.validation_state;
-                let new_state = validate(route);
+                let (new_state, aspa) = validate(route);
+                route.aspa_state = aspa;
                 if old_state == new_state {
                     continue;
                 }

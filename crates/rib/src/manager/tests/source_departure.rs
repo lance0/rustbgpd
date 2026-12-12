@@ -763,7 +763,7 @@ async fn vrp_page_waits_for_departure_delivery() {
         if m.source_departure.is_some() {
             SAW_DEPARTURE.set(true);
             assert!(
-                m.vrp_walk.is_some(),
+                m.validation_walk.is_some(),
                 "a validation page overtook source delivery"
             );
         }

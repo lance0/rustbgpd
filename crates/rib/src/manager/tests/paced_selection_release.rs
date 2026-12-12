@@ -985,7 +985,7 @@ fn vrp_walk_keeps_even_a_small_release_behind_the_new_verdict() {
     manager.handle_update(source_end_of_rib());
     assert!(manager.selection_deferred(FAMILY));
     assert!(outbound.try_recv().is_err());
-    while manager.advance_vrp_walk() {}
+    while manager.advance_validation_walk() {}
     assert!(manager.loc_rib.is_empty());
     drain_unicast_release(&mut manager);
     drain_resync_ticks(&mut manager);
@@ -1003,16 +1003,30 @@ fn vrp_walk_keeps_even_a_small_release_behind_the_new_verdict() {
 
 #[test]
 fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
+    let manager = release_before_snapshot(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: None,
+    });
+    assert!(manager.vrp_table.is_some());
+}
+
+#[test]
+fn aspa_install_waits_for_older_release_selection_delivery_and_markers() {
+    let manager = release_before_snapshot(RibUpdate::AspaTableUpdate {
+        table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+        changed_customer_asns: None,
+        admission: None,
+    });
+    assert!(manager.aspa_table.is_some());
+}
+
+fn release_before_snapshot(update: RibUpdate) -> RibManager {
     let (tx, rx) = mpsc::channel(4);
     let mut manager = gated_source(rx);
     let mut outbound = private_receiver(&mut manager, TARGET);
     let expected = start_release(&mut manager);
-    tx.try_send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-        delta: None,
-        admission: None,
-    })
-    .unwrap();
+    tx.try_send(update).unwrap();
     let mut delivery = false;
     let mut rows = BTreeSet::new();
     let mut marker = false;
@@ -1033,7 +1047,7 @@ fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
     assert!(marker);
     let cache = manager.try_recv_primary().unwrap();
     manager.handle_update(cache);
-    assert!(manager.vrp_table.is_some());
+    manager
 }
 
 fn drive_release(manager: &mut RibManager) -> ReleaseWork {

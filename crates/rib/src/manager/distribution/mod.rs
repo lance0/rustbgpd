@@ -12227,7 +12227,7 @@ impl RibManager {
     ) -> HashSet<Prefix> {
         use std::cmp::Ordering;
 
-        if self.vrp_walk.is_some() {
+        if self.validation_walk.is_some() {
             return self.recompute_best(affected);
         }
         self.record_selection_input_changes(affected);
@@ -12318,7 +12318,7 @@ impl RibManager {
         &mut self,
         affected: &HashSet<Prefix>,
     ) -> HashSet<Prefix> {
-        if self.vrp_walk.is_some() {
+        if self.validation_walk.is_some() {
             return self.recompute_best(affected);
         }
         self.record_selection_input_changes(affected);
@@ -12385,8 +12385,8 @@ impl RibManager {
             if RECORD_CANDIDATES {
                 self.loc_rib.record_registration_candidate_change(*prefix);
             }
-            if self.vrp_walk.is_some() {
-                self.refresh_vrp_prefix(prefix);
+            if self.validation_walk.is_some() {
+                self.refresh_validation_prefix(prefix);
             }
             let previous_best = self.loc_rib.get(prefix).map(BestSource::of);
             // Inner scope: `candidates` borrows the Adj-RIB-Ins and must be

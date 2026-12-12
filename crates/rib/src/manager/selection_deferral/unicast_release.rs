@@ -428,7 +428,7 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        if self.vrp_walk.is_none() && self.small_unicast_release() {
+        if self.validation_walk.is_none() && self.small_unicast_release() {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
@@ -552,8 +552,8 @@ impl RibManager {
             );
         }
         gate.finishing = terminal.is_some();
-        // Keep recording deferred changes until the older VRP walk finishes.
-        gate.selection_staged = already_staged || self.vrp_walk.is_none();
+        // Keep recording deferred changes until the older validation walk finishes.
+        gate.selection_staged = already_staged || self.validation_walk.is_none();
         if let Some(pos) = self
             .unicast_release
             .jobs
