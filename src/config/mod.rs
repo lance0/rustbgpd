@@ -6312,9 +6312,18 @@ pub(crate) fn bfd_member_attachments_changed(old: &Config, new: &Config) -> bool
             })
             .collect()
     };
+    let ranges = |config: &Config| dynamic_range_bfd(config);
+    let old_ranges = ranges(old);
+    let new_ranges = ranges(new);
+    let added_or_removed = new_ranges.iter().any(|(key, bfd)| {
+        bfd.as_ref().is_some_and(|bfd| bfd.enabled) && !old_ranges.contains_key(key)
+    }) || old_ranges.iter().any(|(key, bfd)| {
+        bfd.as_ref().is_some_and(|bfd| bfd.enabled) && !new_ranges.contains_key(key)
+    });
     groups(old) != groups(new)
         || members(old) != members(new)
         || dynamic_range_bfd_changed(old, new)
+        || added_or_removed
 }
 
 /// Whether a range present in both configs changed its `bfd`. That edit

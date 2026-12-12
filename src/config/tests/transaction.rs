@@ -63,6 +63,41 @@ description = "{description}"
 }
 
 #[test]
+fn transaction_v1_rejects_a_plan_that_adds_or_removes_a_bfd_dynamic_range() {
+    let base = format!(
+        "{}\n[[bfd_profiles]]\nname = \"fast\"\n\
+         \n[peer_groups.dyn-members]\nhold_time = 90\n",
+        valid_toml()
+    );
+    let prior = parse(&base).unwrap();
+    let range = "\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\n\
+                 peer_group = \"dyn-members\"\nremote_asn = 65010\n\
+                 bfd = { profile = \"fast\" }\n";
+    let with_range = parse(&format!("{base}{range}")).unwrap();
+    let without_bfd = parse(&format!(
+        "{base}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\n\
+         peer_group = \"dyn-members\"\nremote_asn = 65010\n"
+    ))
+    .unwrap();
+
+    for (old, new) in [(&prior, &with_range), (&with_range, &prior)] {
+        let diff = diff_config(old, new);
+        assert!(diff.bfd_members_changed);
+        let class = classify_config_transaction_v1(&diff);
+        assert!(!class.is_committable(), "{class:?}");
+        assert!(
+            class.unsupported_sections.iter().any(|s| s.contains("BFD")),
+            "{class:?}"
+        );
+    }
+
+    // A range without BFD keeps planning as before.
+    let diff = diff_config(&prior, &without_bfd);
+    assert!(!diff.bfd_members_changed);
+    assert!(classify_config_transaction_v1(&diff).is_committable());
+}
+
+#[test]
 fn transaction_v1_classifies_noop_candidate() {
     let config = parse(valid_toml()).unwrap();
     let diff = diff_config(&config, &config);

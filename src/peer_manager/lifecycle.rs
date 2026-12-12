@@ -4249,3 +4249,55 @@ fn admin_down_shutdown_communication(config: &PeerManagerNeighborConfig) -> Opti
         .filter(|reason| !reason.is_empty())
         .map(rustbgpd_wire::notification::encode_shutdown_communication)
 }
+
+/// Map a SoftResetIn failure to the status its caller sees. Delivery began
+/// or its acknowledgement was lost is not proof that nothing happened; only a
+/// definite refusal before any family was accepted is a failed precondition.
+pub(super) fn soft_reset_in_status_error(failure: SoftResetFailure) -> PeerLifecycleError {
+    let detail = failure.error.to_string();
+    if failure.acknowledgement_lost {
+        PeerLifecycleError::DeadlineExceeded(detail)
+    } else if !failure.delivery_began && failure.session != SoftResetSession::Live {
+        PeerLifecycleError::Precondition(detail)
+    } else {
+        PeerLifecycleError::Internal(detail)
+    }
+}
+
+#[cfg(test)]
+mod soft_reset_status_tests {
+    use super::*;
+
+    fn failure(
+        delivery_began: bool,
+        acknowledgement_lost: bool,
+        session: SoftResetSession,
+    ) -> SoftResetFailure {
+        SoftResetFailure {
+            error: PeerLifecycleError::Internal("detail".to_string()),
+            delivery_began,
+            acknowledgement_lost,
+            session,
+        }
+    }
+
+    #[test]
+    fn soft_reset_in_status_distinguishes_refusal_from_lost_reply() {
+        assert!(matches!(
+            soft_reset_in_status_error(failure(false, false, SoftResetSession::Unsupported)),
+            PeerLifecycleError::Precondition(_)
+        ));
+        assert!(matches!(
+            soft_reset_in_status_error(failure(false, false, SoftResetSession::Ending)),
+            PeerLifecycleError::Precondition(_)
+        ));
+        assert!(matches!(
+            soft_reset_in_status_error(failure(true, true, SoftResetSession::Live)),
+            PeerLifecycleError::DeadlineExceeded(_)
+        ));
+        assert!(matches!(
+            soft_reset_in_status_error(failure(true, false, SoftResetSession::Live)),
+            PeerLifecycleError::Internal(_)
+        ));
+    }
+}
