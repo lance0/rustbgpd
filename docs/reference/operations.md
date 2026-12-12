@@ -1153,8 +1153,9 @@ Each shared export transition runs without a unit boundary. Session events
 and BFD changes wait for that pair, not for all pairs together. Link-state
 changes, readiness and admitted reads continue. `cohort_rib_transition_us`
 sums these waits; `cohort_targets` counts only the initial, largest pair.
-If preparation already sees a change in which prefixes a later pair permits,
-that pair stays in batches of at most 100 sessions.
+If preparation already sees that a later pair permits different prefixes, or
+that only the next hop of a route changes, that pair stays in batches of at
+most 100 sessions.
 
 The `reload generation phase timing` line reports this service:
 `owned_wait_service_gap_max_us` is the longest interval in which no session
@@ -2366,7 +2367,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
-| `inventory_rejected` | The fenced inventory failed a check on group state, route identity, the groups' export denials or a member's denial history. A group in a normal table passes with at most 56 stable unicast denials. Larger sets take the authoritative path. Denial tables don't shrink, but the check reads the smaller of the current and destination tables, so a reload is refused for size only when both groups' denial tables once held more than 56 |
+| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. A group in a normal table passes with at most 56 stable unicast denials. Larger sets take the authoritative path. Denial tables don't shrink, but the check reads the smaller of the current and destination tables, so a reload is refused for size only when both groups' denial tables once held more than 56 |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, or holding an exact-export refusal, could not take the shared move's RFC 7947 rule rows and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |

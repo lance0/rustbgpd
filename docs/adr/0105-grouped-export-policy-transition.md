@@ -1212,13 +1212,16 @@ families each registration can send. For example, a peer can negotiate
 IPv6 without a usable IPv6 next hop. Peers with different sendable
 families can switch together and then require separate RIB batches.
 
-A filter edit can change the number of permitted prefixes, the denied
-keys or the source of an advertised route. When Prepare sees an incompatible
-pair or row, the initial cohort still takes the fenced check. A later pair
-keeps the 100-member steps before any of its sessions switch. Its first
-batch can adopt the staged table. The manager releases any unused preparation
-by ID when that pair settles, including on failure. A successful check is
-not a promise: routes can change before the fenced comparison.
+A filter edit can change which prefixes are permitted or denied. An edit
+can also change only the next hop of a route. The shared transition carries
+neither. When Prepare sees such a pair or row, the initial cohort still
+takes the fenced check. If Prepare stopped at a row, the fence first checks
+that row again, and compares both tables only if a route change cleared the
+mismatch. A later pair keeps the 100-member steps before any of its
+sessions switch. Its first batch can adopt the staged table. The manager
+releases any unused preparation by ID when that pair settles, including on
+failure. A successful check is not a promise: routes can change before the
+fenced comparison.
 
 If the RIB hands the clean transition back before moving anyone, the manager
 sends the already switched members in authoritative batches of at most 100
