@@ -4066,6 +4066,7 @@ impl RibManager {
                             pending.source_batch,
                         );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
+                        manager.clear_uncounted_admitted_receipt(member.peer, true);
                         if let Some(permit) = member.permit {
                             permit.send(OutboundRouteUpdate {
                                 exact_export_snapshot: member.snapshot.clone(),
@@ -6837,7 +6838,6 @@ impl RibManager {
         // A held initial join's group may contain rows this receiver has
         // never seen. Plan its actual counts from final batch identities,
         // without walking either the group or the retained proof universe.
-        let mut proofless_receipt_unknown = false;
         let mut initial_admitted_counts = if held_admission_partial {
             // One receipt from the final accepted identities. The writer,
             // ledger, provenance and private bodies have not committed yet,
@@ -6900,19 +6900,16 @@ impl RibManager {
                 && let Some(receipt) = self.initial_group_admitted_counts(peer)
             {
                 // No proof names this writer's keys, so the planner below
-                // cannot move the receipt. Move it from local provenance, or
-                // retire it: a stale receipt would let the witness misjudge
-                // every later key.
-                let planned = self.proofless_admitted_counts(
+                // cannot move the receipt. Move it from local provenance; a
+                // send that cannot be counted clears it at commit.
+                self.proofless_admitted_counts(
                     peer,
                     receipt,
                     &announce,
                     &withdraw,
                     announce_source_exclusion,
                     vpn_announce.is_empty() && vpn_withdraw.is_empty(),
-                );
-                proofless_receipt_unknown = planned.is_none();
-                planned
+                )
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -7391,17 +7388,15 @@ impl RibManager {
         }
         if let Some(counts) = initial_admitted_counts {
             self.set_initial_group_admitted_counts(peer, counts);
-        } else if proofless_receipt_unknown
-            || (held_admission_partial && self.initial_group_admitted_counts(peer).is_some())
-            || ((!announce.is_empty() || !vpn_announce.is_empty())
-                && self.grouped_member_of(peer).is_some()
-                && self.fresh_empty_initial_group_admitted(peer))
+        } else if !announce.is_empty()
+            || !withdraw.is_empty()
+            || !vpn_announce.is_empty()
+            || !vpn_withdraw.is_empty()
         {
-            // A successful first send of rows this exact-zero receipt cannot
-            // count (another family, an Add-Path identity or another
-            // unplannable shape) would leave a false baseline. The same is
-            // true if a partial send cannot reconcile a pre-existing receipt.
-            self.invalidate_initial_group_admitted_counts(peer);
+            self.clear_uncounted_admitted_receipt(
+                peer,
+                held_admission_partial || !announce.is_empty() || !vpn_announce.is_empty(),
+            );
         }
         if held_admission_partial {
             // This proofless envelope admitted these rows: their retained
@@ -9718,6 +9713,8 @@ impl RibManager {
                     self.record_held_policy_handoffs(peer, envelopes.iter().map(|(_, u)| u), None);
                 }
                 self.install_held_policy_sources(peer, envelopes.iter().map(|(_, u)| u));
+            } else {
+                self.clear_uncounted_admitted_receipt(peer, true);
             }
             for (permit, update) in envelopes {
                 permit.send(update);

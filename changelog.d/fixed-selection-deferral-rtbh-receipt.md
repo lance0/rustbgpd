@@ -6,7 +6,7 @@
   proves such a route is not already on the wire from counts of what it has
   advertised, and it lost those counts in two places: when a session that came
   up outside an update group during the deferral later joined one, and when it
-  announced a route to a peer already in recovery fallback. It now keeps both
-  counts exact. If a negotiated family is outside the deferral, the counts can
-  still be missing and the route still waits; see
+  announced a route to a peer already in recovery fallback. It now keeps the
+  counts in both places while every route it sends can be counted. After a send
+  it cannot count, it discards them and the route still waits; see
   [update-group recovery fallback](../docs/reference/operations.md#update-group-recovery-fallback).

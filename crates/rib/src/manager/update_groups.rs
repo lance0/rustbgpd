@@ -2913,19 +2913,12 @@ impl RibManager {
     /// is refused during selection deferral. A session that registered
     /// private inside the hold has no receipt, and the join clears the
     /// bodies that could still supply one. `None` when the table is not the
-    /// whole wire, or when a negotiated family is outside the hold: the
-    /// receipt is only kept while the resync is parked, and parking it here
-    /// could delay that family's changes.
+    /// whole wire. The caller stores it without parking the member's resync:
+    /// the resync still owes whatever the new group changes, and a send that
+    /// nothing counts clears the receipt.
     pub(in crate::manager) fn private_join_receipt(&self, peer: PeerId) -> Option<[usize; 8]> {
-        let held = self
-            .selection_receiver_held_families(peer)
-            .into_iter()
-            .filter(|held| *held)
-            .count();
-        if held == 0
-            || self.peer_sendable_families.get(&peer)?.len() != held
-            || !self.private_table_is_actual_old(peer)
-        {
+        let held = self.selection_receiver_held_families(peer).contains(&true);
+        if !held || !self.private_table_is_actual_old(peer) {
             return None;
         }
         Some(
@@ -3643,26 +3636,6 @@ impl RibManager {
             })
     }
 
-    /// The current writer's receipt is an exact zero, whether or not it is
-    /// retained right now. A first send this receipt cannot count must clear
-    /// it before a later retention could expose a false baseline.
-    pub(super) fn fresh_empty_initial_group_admitted(&self, peer: PeerId) -> bool {
-        let (Some(session), Some(sender)) = (
-            self.outbound_session_ids.get(&peer),
-            self.outbound_peers.get(&peer),
-        ) else {
-            return false;
-        };
-        self.live_sessions.get(&peer).is_some_and(|records| {
-            records.iter().any(|record| {
-                record.session_id == *session
-                    && record.outbound_tx.same_channel(sender)
-                    && record.selection_initial_admitted_valid
-                    && record.selection_initial_admitted == [0; 8]
-            })
-        })
-    }
-
     /// Seed once at the exceptional initial replay. Ordinary sends never
     /// walk the proof universe.
     pub(super) fn seed_initial_group_admitted_counts(&mut self, peer: PeerId) {
@@ -3705,11 +3678,14 @@ impl RibManager {
         }
     }
 
-    /// A successful first send this receipt cannot count leaves it unknown:
-    /// the writer now carries rows the exact-zero baseline never named.
-    pub(super) fn invalidate_initial_group_admitted_counts(&mut self, peer: PeerId) {
+    /// A send that nothing counted has changed this writer's rows, so its
+    /// receipt no longer describes the wire. Clear it even while no retention
+    /// exposes it: a later hold would otherwise read a stale count as proof.
+    /// An exact zero survives a send that `adds_rows` none.
+    pub(super) fn clear_uncounted_admitted_receipt(&mut self, peer: PeerId, adds_rows: bool) {
         if let Some(session) = self.outbound_session_ids.get(&peer).copied()
             && let Some(record) = self.newest_live_session_mut(peer, session)
+            && (adds_rows || record.selection_initial_admitted != [0; 8])
         {
             record.selection_initial_admitted = [0; 8];
             record.selection_initial_admitted_valid = false;
@@ -5036,7 +5012,7 @@ impl RibManager {
         if !self.finish_evpn_recovery(peer) {
             return;
         }
-        let held_counts = self.initial_group_admitted_counts(peer).is_some();
+        let was_retained = self.retain_initial_group_admitted(peer);
         self.complete_initial_selection_replay(peer);
         if self.grouped_member_of(peer).is_none() {
             self.carry_outbound_admitted_across_regroup(peer, false);
@@ -5078,7 +5054,9 @@ impl RibManager {
             });
         }
         self.refresh_group_residue_gauge();
-        if held_counts && !self.retain_initial_group_admitted(peer) {
+        // The gauges followed the retained receipt, or stood still once an
+        // uncounted send cleared it. The table describes the wire again.
+        if was_retained && !self.retain_initial_group_admitted(peer) {
             let private = self.adj_ribs_out.get(&peer).map(AdjRibOut::family_lens);
             let unicast = self
                 .grouped_advertised_unicast_lens(peer)

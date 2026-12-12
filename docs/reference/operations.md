@@ -2214,10 +2214,11 @@ bounds selection deferral, not the resync that follows. The
 the fallback and an active selection deferral in a unicast family the peer
 negotiated coincide.
 
-The RIB can also have no counts for such a member if its session came up during
-the deferral and another family it negotiated is not being deferred. Any new
-RTBH route in the deferred family can then wait for the release in the same
-way. The doctor warning does not name this case.
+The RIB can also have no counts for such a member. It discards them when it
+sends the member a change it cannot count, such as a VPN route or a route it
+cannot prove is new to the peer, because an outdated count could make a route
+the peer holds look absent. Any new RTBH route can then wait for the release in
+the same way. The doctor warning does not name this case.
 
 Two shipped alerts cover the same state. `BgpUpdateGroupRecoveryLimited`
 (warning) fires while a limit cause increased in the last 15 minutes.

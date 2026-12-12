@@ -607,9 +607,8 @@ resolved.
   at that prefix, so it waits for the release rather than risk a wrong
   update; the RTBH route arrives late, never wrong. `rbgp doctor` names the
   case on the peer's `outbound_resync` check. Any new RTBH route can also wait
-  for such a peer, without that note, if its session came up during the
-  deferral and another family it negotiated is not being deferred. See
-  [update-group recovery
+  for such a peer, without that note, after the RIB sends it a change the RIB
+  cannot count. See [update-group recovery
   fallback](operations.md#update-group-recovery-fallback).
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd

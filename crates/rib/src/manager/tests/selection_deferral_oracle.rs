@@ -34,10 +34,11 @@
 //!   before its stale deadline, that deadline never expires
 //!   (`bgp_gr_timer_expired_total`), however long an earlier deadline's
 //!   drain runs past it.
-//! - I8, an honest receipt: whenever the manager offers the receiver's
-//!   admitted receipt in the hold, its unicast and host counts equal the
-//!   current session's wire. An undercount could prove a row the receiver
-//!   holds absent.
+//! - I8, an honest receipt: after every operation, in the hold or outside
+//!   it, a valid admitted receipt in the session's record counts the
+//!   current session's unicast and host rows exactly, even while the
+//!   manager does not offer it. An undercount could prove a row the
+//!   receiver holds absent, and a later hold can offer a stored receipt.
 //!
 //! Before the hold, a timer race restarts the source and a GR peer that
 //! never returns, then runs a segment through the real actor loop on a
@@ -55,7 +56,9 @@
 //! local paths. Not modelled: IPv6, LLGR, leases, export policy edits, a
 //! second hold, more than one receiver, and timer expiry other than GR
 //! stale deadlines (the ORF and RT-Constrain End-of-RIB caps and selection
-//! deferral are 60 s, beyond every advance).
+//! deferral are 60 s, beyond every advance). I8 after the release stands in
+//! for a second hold's starting state; a direct test runs a real one
+//! (`a_second_hold_never_reads_a_receipt_the_first_release_outran`).
 //!
 //! Known open defects are allowed only by their exact signature, each
 //! naming its ticket (`allowed`). `ORACLE_STRICT=1` disables every
@@ -126,6 +129,15 @@ const ADD_PATH_MAX: usize = 2;
 /// `65000:n` names injection `n`.
 const IDENTITY_ASN: u32 = 65000;
 const DRAIN_ROUNDS: usize = 16;
+
+/// The current writer's receipt if it is valid, even while nothing retains
+/// it: a later hold can expose it again.
+fn stored_receipt(manager: &RibManager, peer: PeerId) -> Option<[usize; 8]> {
+    let record = manager.live_sessions.get(&peer)?.last()?;
+    record
+        .selection_initial_admitted_valid
+        .then_some(record.selection_initial_admitted)
+}
 
 const fn prefix_afi(prefix: &Prefix) -> Afi {
     match prefix {
@@ -1676,6 +1688,7 @@ impl Harness {
                 }
             }
         }
+        self.check_receipt()?;
         Ok(updates)
     }
 
@@ -2044,13 +2057,11 @@ impl Harness {
                 .is_some_and(|&id| self.injections[id].local)
     }
 
-    /// I8: an admitted receipt, while the manager offers one, counts this
-    /// session's rows exactly. An unknown host slot is `usize::MAX`.
+    /// I8: a stored admitted receipt counts this session's rows exactly,
+    /// whether or not the manager offers it now. An unknown host slot is
+    /// `usize::MAX`.
     fn check_receipt(&self) -> Checked {
-        let Some(receipt) = self
-            .manager
-            .initial_group_admitted_counts(peer_v4(OBSERVER))
-        else {
+        let Some(receipt) = stored_receipt(&self.manager, peer_v4(OBSERVER)) else {
             return Ok(());
         };
         let (rows, hosts) = self.current_rows();
@@ -2070,9 +2081,8 @@ impl Harness {
         (current().count(), current().filter(host).count())
     }
 
-    /// I1's liveness half after a clean drain in the hold, I5 and I8.
+    /// I1's liveness half after a clean drain in the hold, and I5.
     fn check_hold(&mut self, drained: bool) -> Checked {
-        self.check_receipt()?;
         if drained && self.occupied.is_empty() {
             self.check_deleted_blackholes()?;
         }

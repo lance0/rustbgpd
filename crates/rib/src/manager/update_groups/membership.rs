@@ -329,7 +329,6 @@ impl RibManager {
             if let Some(counts) = private_receipt
                 && self.admission_proof_refused(peer)
             {
-                self.mark_selection_partial_recovery(peer);
                 self.set_initial_group_admitted_counts(peer, counts);
             }
         }
