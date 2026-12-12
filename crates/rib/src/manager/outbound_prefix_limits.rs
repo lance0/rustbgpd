@@ -819,6 +819,8 @@ impl RibManager {
     /// A proofless recovery may have suppressed a tombstone in favor of
     /// a replacement announcement. If capacity now drops that replacement,
     /// withdraw the key instead of leaving the old route on the receiver.
+    /// An old route frozen by selection deferral stays until the release,
+    /// whose replay then owes the withdrawal.
     ///
     /// Returns immediately for a peer with no configured limit.
     #[expect(
@@ -880,6 +882,7 @@ impl RibManager {
             let mut kept_next_hops = Vec::with_capacity(kept);
             self.replacement_checkpoint(true);
             let limits = &self.outbound_prefix_limits[&peer];
+            let mut frozen = false;
             for (route, next_hop) in announce.iter().zip(next_hop_override.iter()) {
                 self.replacement_checkpoint(false);
                 if keep(route) {
@@ -891,8 +894,15 @@ impl RibManager {
                 {
                     #[cfg(test)]
                     crate::manager::tests::grouped_move_work::count("blocked recovery keys", 1);
-                    withdraw.to_mut().push((route.prefix, route.path_id));
+                    if self.frozen_unicast_withdraw(peer, &route.prefix, route.path_id) {
+                        frozen = true;
+                    } else {
+                        withdraw.to_mut().push((route.prefix, route.path_id));
+                    }
                 }
+            }
+            if frozen {
+                self.mark_selection_partial_recovery(peer);
             }
             self.replacement_checkpoint(true);
             let retired = std::mem::replace(announce, kept_routes.into());

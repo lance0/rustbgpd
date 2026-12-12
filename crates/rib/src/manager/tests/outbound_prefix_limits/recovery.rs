@@ -309,6 +309,61 @@ fn recovery_keeps_frozen_rows_until_release_even_when_the_group_has_outgrown_the
     }
 }
 
+/// The host routes of a hold fill the limit before the client's frozen
+/// aggregate becomes a BLACKHOLE route. The limit blocks that replacement;
+/// the old route still has to stay until the hold ends.
+#[test]
+fn blocked_blackhole_replacement_keeps_the_frozen_aggregate_until_release() {
+    use super::super::selection_deferral_dirty_rtbh::{
+        WAITER, connect, inject_aggregate, inject_host, manager_with_dormant_waiter,
+    };
+    let obs = Ipv4Addr::new(192, 0, 2, 82);
+    let peer = peer_v4(obs);
+    let aggregate = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let key = (Prefix::V4(aggregate), 0);
+    let mut m = manager_with_dormant_waiter();
+    inject_aggregate(&mut m, aggregate, 0, false);
+    let mut rx = connect(&mut m, obs, 8, false, false);
+    let mut wire = Received::new();
+    receive(&mut rx, &mut wire);
+    assert!(wire.contains_key(&key));
+    m.pending_group_admitted.set_test_peer_limit(0);
+    let _waiter = connect(&mut m, WAITER, 64, true, false);
+    let full = fill_writer(&m, peer);
+    for n in 1..=3 {
+        inject_host(&mut m, Ipv4Prefix::new(prefix(n).addr, 32));
+    }
+    assert!(m.group_recovery_fallback(peer).is_some());
+    prepare(&mut m, 1, limit_config(&[(peer, Some(3), None)], &[])).unwrap();
+    apply(&mut m, 1, true).unwrap();
+    drop(full);
+    drain_resync_ticks(&mut m);
+    receive(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 4, "three host routes join the frozen aggregate");
+
+    inject_aggregate(&mut m, aggregate, 0, true);
+    for _ in 0..3 {
+        m.distribute_resync_request();
+        m.resync_dirty_peers_bounded();
+        receive(&mut rx, &mut wire);
+        assert!(wire.contains_key(&key), "withdrew a frozen route");
+        assert!(rebuilding(&m, peer, Afi::Ipv4));
+    }
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: 83,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    drain_unicast_release(&mut m);
+    drain_resync_ticks(&mut m);
+    receive(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 3);
+    assert!(!wire.contains_key(&key));
+    assert_eq!(wire, advertised(&mut m, peer));
+    assert!(!rebuilding(&m, peer, Afi::Ipv4) && !m.dirty_peers.contains(&peer));
+}
+
 #[test]
 fn add_path_departure_removes_the_old_second_rank() {
     let (_tx, rx) = mpsc::channel(1);

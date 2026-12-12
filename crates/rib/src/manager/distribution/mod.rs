@@ -11534,7 +11534,12 @@ impl RibManager {
             .zip(self.peer_asn.get(&peer).copied())
     }
 
-    fn frozen_unicast_withdraw(&self, peer: PeerId, prefix: &Prefix, path_id: u32) -> bool {
+    pub(super) fn frozen_unicast_withdraw(
+        &self,
+        peer: PeerId,
+        prefix: &Prefix,
+        path_id: u32,
+    ) -> bool {
         if !self.selection_deferred(prefix_family(prefix)) {
             return false;
         }
