@@ -1,11 +1,13 @@
 ### Upgrade notes
 
-- **`AddEvpnRoute` and `DeleteEvpnRoute` now refuse daemon-originated EVPN
-  keys:** adding or deleting through `InjectionService.AddEvpnRoute` or
-  `InjectionService.DeleteEvpnRoute` at an EVPN route key originated by the
-  daemon itself now fails with `FAILED_PRECONDITION` and leaves the RIB
-  unchanged, rather than overwriting or withdrawing the daemon's route.
-  Clients that previously used `DeleteEvpnRoute` to suppress or replace a
-  daemon-originated EVPN route must manage that route through the EVPN
-  configuration or runtime surfaces instead
+- **`AddEvpnRoute` and `DeleteEvpnRoute` now refuse the daemon's own EVPN
+  routes:** adding or deleting through `InjectionService.AddEvpnRoute` or
+  `InjectionService.DeleteEvpnRoute` at a route key that the daemon itself
+  originates now returns `FAILED_PRECONDITION` and changes nothing, instead of
+  overwriting or withdrawing the daemon's route. If the daemon later originates
+  a route at a key a client added earlier, the daemon's route replaces it and
+  the replaced API route does not come back when the daemon later withdraws its
+  route; the client must add it again. Clients that previously used
+  `DeleteEvpnRoute` to suppress or replace one of the daemon's own EVPN routes
+  must manage it through the EVPN configuration or runtime surfaces instead
   ([API reference](../docs/reference/api.md#withdraw-an-evpn-route)).

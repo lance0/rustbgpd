@@ -7236,9 +7236,8 @@ impl RibManager {
                 reply,
             } => self.handle_inject_evpn(route, origin, reply),
             RibUpdate::WithdrawEvpn { key, origin, reply } => {
-                if self.handle_withdraw_evpn(key, origin, reply) {
-                    self.retire_exact_export_rejections([ExactExportKey::Evpn(key)]);
-                }
+                self.handle_withdraw_evpn(key, origin, reply);
+                self.retire_exact_export_rejections([ExactExportKey::Evpn(key)]);
             }
             RibUpdate::QueryFlowSpecRoutes { filter, reply } => {
                 queries::send_filtered_rows(self.loc_rib.iter_flowspec(), filter.as_ref(), reply);

@@ -4859,14 +4859,18 @@ plus 16 hex digits, preserves all eight bytes, including RD types 3 and
 above. The RD type is independent of the EVPN `route_type`, which accepts
 2, 3, and 5.
 
-The RIB tracks which local EVPN keys were injected through the API separately
-from routes originated by the daemon itself (IMET, local Type 2, SVI gateway,
-Type 5 IP-VRF, and Ethernet Segment Type 1/4). Calling `AddEvpnRoute` at a key
-currently originated by the daemon returns `FAILED_PRECONDITION` and leaves
-the RIB unchanged. If native daemon origination later produces a route at a
-key that was previously injected through the API, the native route replaces
-the API route, takes ownership, and logs a warning naming the key. API-injected
-EVPN routes are held in memory only and are not persisted across a restart.
+The daemon tracks routes injected through the API separately from routes the
+daemon originates itself (IMET, local Type 2, SVI gateway, Type 5 IP-VRF, and
+Ethernet Segment Type 1/4). While the daemon holds a route at a key,
+`AddEvpnRoute` returns `FAILED_PRECONDITION` and leaves the RIB unchanged. If
+the daemon later originates the same route key that a client added earlier,
+the daemon's route replaces the API route, takes ownership, and logs a warning
+naming the route; when the daemon later withdraws that route, the replaced API
+route does not come back and the client must add it again. Note one limit: the
+daemon treats an API-injected route with a different next hop like a route
+learned from a remote device, so while that route exists the daemon may not
+advertise that MAC itself. API-injected EVPN routes are held in memory only
+and are not persisted across a restart.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
@@ -4973,7 +4977,11 @@ Omit `ip` when withdrawing a MAC-only Type 2 route or the key will not
 match. Requests that include key fields from another route type are
 rejected with `INVALID_ARGUMENT`. Returns `NOT_FOUND` if no local route
 exists for the key, and `FAILED_PRECONDITION` (leaving the RIB unchanged) if
-the key is originated by the daemon rather than `AddEvpnRoute`.
+the key is originated by the daemon rather than `AddEvpnRoute`. If the daemon
+replaced an earlier API-injected route at that key, `DeleteEvpnRoute` returns
+`FAILED_PRECONDITION` while the daemon holds it, and after the daemon
+withdraws it the earlier API route does not come back (a subsequent delete
+returns `NOT_FOUND` until a client adds it again).
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

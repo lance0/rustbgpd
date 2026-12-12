@@ -9394,7 +9394,7 @@ mod tests {
         }))
         .await;
 
-        let assert_plain_daemon_refusal = |err: Status| {
+        let assert_plain_daemon_refusal = |err: Status, expected_key_fragment: &str| {
             assert_eq!(err.code(), tonic::Code::FailedPrecondition);
             assert!(
                 err.details().is_empty(),
@@ -9403,6 +9403,12 @@ mod tests {
             assert!(
                 err.message().contains("originated by the daemon"),
                 "unexpected message: {}",
+                err.message()
+            );
+            assert!(
+                err.message().contains(expected_key_fragment)
+                    && !err.message().contains("RouteDistinguisher(["),
+                "expected readable route key containing {expected_key_fragment:?}: {}",
                 err.message()
             );
         };
@@ -9420,6 +9426,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "mac=02:00:00:aa:bb:cc",
         );
         assert_plain_daemon_refusal(
             service
@@ -9435,6 +9442,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "mac=02:00:00:aa:bb:cc",
         );
 
         // Type 3 IMET: API delete and API add refused.
@@ -9449,6 +9457,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "originator_ip=192.0.2.10",
         );
         assert_plain_daemon_refusal(
             service
@@ -9462,6 +9471,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "originator_ip=192.0.2.10",
         );
 
         // Type 5 IP Prefix: API delete and API add refused.
@@ -9477,6 +9487,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "prefix=10.50.0.0/24",
         );
         assert_plain_daemon_refusal(
             service
@@ -9494,6 +9505,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "prefix=10.50.0.0/24",
         );
 
         // A second Type 3 delete still gets FailedPrecondition, proving the
@@ -9509,6 +9521,7 @@ mod tests {
                 }))
                 .await
                 .unwrap_err(),
+            "originator_ip=192.0.2.10",
         );
 
         drop(service);

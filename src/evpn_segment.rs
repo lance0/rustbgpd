@@ -2711,11 +2711,25 @@ mod tests {
                             synced: true,
                         });
                     }
-                    RibUpdate::InjectEvpn { route, reply, .. } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must inject with Native origin"
+                        );
                         injects.lock().await.push(route.key());
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must withdraw with Native origin"
+                        );
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
                     }
@@ -4507,11 +4521,25 @@ mod tests {
                             synced: true,
                         });
                     }
-                    RibUpdate::InjectEvpn { route, reply, .. } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must inject with Native origin"
+                        );
                         injects.lock().await.push(route.key());
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must withdraw with Native origin"
+                        );
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
                     }

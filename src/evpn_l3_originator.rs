@@ -1036,12 +1036,26 @@ mod tests {
             let mut calls = Vec::new();
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    RibUpdate::InjectEvpn { route, reply, .. } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "L3 originator must inject with Native origin"
+                        );
                         let key = route.key();
                         calls.push(RibCall::Inject(key));
                         let _ = reply.send(mode.inject.response());
                     }
-                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "L3 originator must withdraw with Native origin"
+                        );
                         calls.push(RibCall::Withdraw(key));
                         let _ = reply.send(mode.withdraw.response());
                     }
@@ -1068,12 +1082,26 @@ mod tests {
             .expect("timed out waiting for RIB update")
             .expect("RIB channel closed before expected update");
         match msg {
-            RibUpdate::InjectEvpn { route, reply, .. } => {
+            RibUpdate::InjectEvpn {
+                route,
+                origin,
+                reply,
+            } => {
+                assert_eq!(
+                    origin,
+                    rustbgpd_rib::LocalEvpnOrigin::Native,
+                    "L3 originator must inject with Native origin"
+                );
                 let key = route.key();
                 let _ = reply.send(Ok(()));
                 RibCall::Inject(key)
             }
-            RibUpdate::WithdrawEvpn { key, reply, .. } => {
+            RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                assert_eq!(
+                    origin,
+                    rustbgpd_rib::LocalEvpnOrigin::Native,
+                    "L3 originator must withdraw with Native origin"
+                );
                 let _ = reply.send(Ok(()));
                 RibCall::Withdraw(key)
             }

@@ -557,11 +557,25 @@ mod tests {
         tokio::spawn(async move {
             while let Some(msg) = rib_rx.recv().await {
                 match msg {
-                    RibUpdate::InjectEvpn { route, reply, .. } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "SVI originator must inject with Native origin"
+                        );
                         captured.lock().await.push(route);
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "SVI originator must withdraw with Native origin"
+                        );
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
                     }

@@ -1,11 +1,7 @@
 ### Fixed
 
-- **EVPN injection API ownership boundary:** `RibManager` now tracks which
-  local EVPN route keys were injected via `InjectionService.AddEvpnRoute`
-  separately from daemon-originated EVPN routes (IMET, local Type 2, SVI
-  gateway, Type 5 IP-VRF, and Ethernet Segment Type 1/4). `AddEvpnRoute` and
-  `DeleteEvpnRoute` now return `FAILED_PRECONDITION` without modifying the
-  RIB when targeting a daemon-originated key, native origination at an
-  API-injected key replaces the route, takes ownership, and logs a warning
-  naming the key, and a native withdrawal at an API-injected key returns
-  `NotFound` without removing the API route.
+- `AddEvpnRoute` and `DeleteEvpnRoute` no longer overwrite or withdraw a route
+  that the daemon itself originates. They return `FAILED_PRECONDITION` and
+  change nothing. Before, deleting such a route left it withdrawn until the
+  next change or restart. If the daemon originates a route that a client added
+  earlier, the daemon's route replaces it and a warning is logged.
