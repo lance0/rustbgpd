@@ -10911,6 +10911,77 @@ async fn l3_fdb_drift_failed_group_and_single_dst_repairs_use_retry_backoff() {
     h.shutdown().await;
 }
 
+fn l3_single_prefix(mac: MacAddress, next_hop: &str) -> RemoteIpPrefixTable {
+    let mut p = RemoteIpPrefixTable::new();
+    p.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(
+            EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24)),
+            ipa(next_hop),
+            l3_vrf_id().as_u32(),
+            mac,
+        ),
+    );
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_keeps_retry_of_failed_vtep_change() {
+    let mac = l3_r2_mac(7);
+    let (mut h, _) = spawn_l3_ready(l3_single_prefix(mac, "10.0.0.4")).await;
+    h.handle.inject_failure_io(Some(DataplaneOp::AddL3VxlanFdb {
+        vrf_id: l3_vrf_id(),
+        l3vxlan_ifindex: L3_IFINDEX,
+        router_mac: mac,
+        next_hop: ipa("10.0.0.5"),
+    }));
+    h.intent_tx
+        .send(l3_intent(
+            2,
+            l3_ip_vrfs(),
+            l3_single_prefix(mac, "10.0.0.5"),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+
+    // No further intent; the periodic pass is a minute away.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("backoff retry report");
+    assert_eq!(
+        h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, mac)].target,
+        rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
+            next_hop: ipa("10.0.0.5"),
+        }
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_fdb_drift_keeps_retry_of_failed_withdrawal_delete() {
+    let mac = l3_r2_mac(8);
+    let (mut h, _) = spawn_l3_ready(l3_single_prefix(mac, "10.0.0.4")).await;
+    assert!(h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac));
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveL3VxlanFdb {
+            vrf_id: l3_vrf_id(),
+            l3vxlan_ifindex: L3_IFINDEX,
+            router_mac: mac,
+        }));
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv())
+        .await
+        .expect("backoff retry report");
+    assert!(!h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac));
+    h.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn l3_fdb_drift_preserves_foreign_rows_fails_closed_on_bad_census_and_omitted_rows() {
     let single_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe1]);
