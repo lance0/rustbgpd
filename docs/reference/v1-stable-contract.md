@@ -304,7 +304,8 @@ Their process-local tokens bind scope and filters. A continuation is a live
 walk, not a snapshot: a table change between pages does not abort it.
 Advertised rows retain their source `peer_address` and prove outbound
 admission, not remote receipt.
-Group-owned advertised views may return `FAILED_PRECONDITION` until resync
+Group-owned advertised views, and the VPN view of a peer that left its group
+with withdrawals still owed, may return `FAILED_PRECONDITION` until resync
 completes. The [API reference](api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 defines the typed family selectors, filters and continuation behavior.
 

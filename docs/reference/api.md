@@ -734,14 +734,16 @@ seconds that resync has been pending and is present only while it is.
 `update_group_recovery_fallback` names the update-group recovery fallback cause
 recorded for the current session (`peer_limit`, `daemon_limit`,
 `allocation_failure` or `missing_proof`) and is empty otherwise.
-`prefixes_sent_pending` is true while `prefixes_sent` is the update group's
-desired count for a grouped member awaiting resync rather than routes the peer
-is known to hold; `ListAdvertisedRoutes` for that peer reads its admitted
-baseline or returns `FAILED_PRECONDITION` during the same window. While a
-paged export-policy reload is building, a member still in its initial replay
-reports the `prefixes_sent` it had when the build started, which can be lower
-than the routes already sent, with `prefixes_sent_pending` false. The two
-optional booleans are absent from an older daemon. Both
+`prefixes_sent_pending` is true while `prefixes_sent` is not the number of
+routes the peer is known to hold. The peer is then a grouped member awaiting
+resync, and the count is the update group's desired count, or its resync still
+owes withdrawals for routes that the count leaves out. During the same window,
+`ListAdvertisedRoutes` for that peer returns `FAILED_PRECONDITION` if it has no
+admitted baseline or such withdrawals are owed. Otherwise it reads the
+baseline. While a paged export-policy reload is building, a member still in its
+initial replay reports the `prefixes_sent` it had when the build started, which
+can be lower than the routes already sent, with `prefixes_sent_pending` false.
+The two optional booleans are absent from an older daemon. Both
 `update_group_recovery_fallback` and `prefixes_sent_pending` are update-group
 diagnostics and explicitly unstable. See
 [Update-group recovery fallback](operations.md#update-group-recovery-fallback).
@@ -1630,11 +1632,20 @@ Unknown peers return `NOT_FOUND`. Unavailable sessions, another active replay,
 an empty or mixed-family session, a duplicate managed peer IP address,
 no eligible connected `rib_out_post` collector,
 or an export gate that prevents complete replay return `FAILED_PRECONDITION`.
-Dispatch, timeout, or lost acknowledgement failures return an error rather
-than a successful scheduling response. Later writer, peer, or collector
-generation failures suppress terminal BMP completion for affected streams.
-Absence of terminal BMP EoRs is incomplete evidence, even if scheduling
-succeeded.
+A replay that runs out of its five-second budget returns `INTERNAL`.
+
+A failure before the monitoring reset leaves the collector's view unchanged.
+That includes a RIB queue that stays full for the whole budget, a collector
+that is not eligible, and another active replay. After the reset, the replay
+can still fail: the RIB can refuse it, for example while an End-of-RIB is
+withheld, or answer too late. The collector's view of this neighbor is then
+empty until a replay succeeds or a new BGP session starts. The error says the
+view may be empty whenever the daemon cannot rule that out, which includes
+every timeout. Repeat the replay.
+
+Later writer, peer, or collector generation failures suppress terminal BMP
+completion for affected streams. Absence of terminal BMP EoRs is incomplete
+evidence, even if scheduling succeeded.
 
 This operation reannounces the selected peer's table on its live BGP session.
 Serialize full-table use and collect the complete BMP stream through its
@@ -2209,17 +2220,30 @@ identity returns `NOT_FOUND`; a source selector without negotiated unicast
 Add-Path send returns `FAILED_PRECONDITION`. `source` is mutually exclusive
 with `rd` and `labeled`.
 
-A grouped peer's unicast explain and `ListAdvertisedRoutes` read the same
-admitted state. If the peer missed an update because its outbound queue was
-full or its receiver closed before peer teardown, and no pre-regroup baseline
-exists, nothing records which group entries it missed. Both RPCs then return
-`FAILED_PRECONDITION` instead of reporting the group's desired routes as
-advertised. The listing's message is
+Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
+the daemon does not know which routes a peer holds. The listing's message is
 `advertised routes are unavailable until outbound resynchronization
-completes`. The refusal is transient and clears when the peer's next resync is
-admitted, so retry after its queue drains or a new session registers. A peer
-that retains a regroup baseline is answered from that baseline by both RPCs.
-VPN and labeled-unicast explain do not apply this refusal.
+completes`. There are two cases:
+
+- A grouped peer missed an update because its outbound queue was full or its
+  receiver closed before peer teardown, and no pre-regroup baseline exists.
+  Nothing records which group entries it missed, so neither RPC reports the
+  group's desired routes as advertised.
+- A peer's next resync still owes withdrawals for unicast routes that it may
+  hold but that no table lists. This follows a move out of an update group
+  while the peer's queue is full, or a first outbound prefix limit during a
+  resync. The peer can be grouped or not, and can retain a baseline. The
+  listing always refuses. Explain refuses only if the peer's update-group
+  recovery fallback is set (`update_group_recovery_fallback`). Otherwise it
+  still answers, and `already_advertised` can be false for a route the peer
+  holds.
+
+Otherwise both RPCs answer a grouped peer that retains a regroup baseline from
+that baseline. The refusal is transient and clears when the peer's next resync
+is admitted, so retry after its queue drains or a new session registers.
+`ListVpnRibRoutes` with `view = ADVERTISED` refuses in the same way while VPN
+withdrawals are owed. VPN and labeled-unicast explain do not apply the
+owed-withdrawals refusal.
 
 Best-path explain is also available via `ExplainBestPath` RPC — it returns all
 candidates for a prefix with the decisive comparison reason for each. Set
@@ -2777,9 +2801,11 @@ Best source returns an empty page. Group-owned VPN advertised pages return
 `FAILED_PRECONDITION` while the destination is dirty, awaiting resync, or its
 outbound receiver is closed before peer teardown: shared staging cannot
 reconstruct that peer's last admitted announcements or undelivered withdrawals.
-Retry after export settles or a new session registers. The existing operator
-count projection retains its behavior; the new page never presents deferred
-desired rows as committed advertised routes.
+The same applies to a peer outside a group while its resync still owes VPN
+withdrawals, for example after it left its group with a full queue. Retry after
+export settles or a new session registers. The existing operator count
+projection retains its behavior; the new page never presents deferred desired
+rows as committed advertised routes.
 
 VPN and labeled pages take typed `AddressFamily` values in `afi_safi`:
 `ADDRESS_FAMILY_L3VPN_IPV4_UNICAST` (8),

@@ -871,6 +871,10 @@ impl RibManager {
             }
             if let RouteQueryScope::Advertised { peer } = scope
                 && (self.private_vpn_admission_incomplete(peer)
+                    || self
+                        .pending_extra_withdraws
+                        .get(&peer)
+                        .is_some_and(|extras| !extras.vpn.is_empty())
                     || self.vpn_grouped_member_of(peer).is_some_and(|gid| {
                         self.outbound_channel_gone(peer)
                             || self.dirty_peers.contains(&peer)
@@ -1492,13 +1496,15 @@ impl RibManager {
         // same state unicast export explain reads: its regroup baseline, or
         // a refusal when no admitted record exists.
         if let RouteQueryScope::Advertised { peer } = scope {
-            if self.grouped_unicast_admission_unknown(peer, || {
-                filter.and_then(|f| {
-                    prefix_route_query(f)
-                        .map(|p| prefix_family(&p).0)
-                        .or_else(|| ordered_route_query(f).and_then(|(afi, _)| afi))
+            if self.owes_unicast_withdrawals(peer)
+                || self.grouped_unicast_admission_unknown(peer, || {
+                    filter.and_then(|f| {
+                        prefix_route_query(f)
+                            .map(|p| prefix_family(&p).0)
+                            .or_else(|| ordered_route_query(f).and_then(|(afi, _)| afi))
+                    })
                 })
-            }) {
+            {
                 let _ = reply.send(Err(RoutePageError::ResyncInProgress));
                 return;
             }
@@ -3278,10 +3284,21 @@ impl RibManager {
                     .is_some_and(|row| row.source.path_id == route.path_id))
     }
 
-    /// Whether `peer` is a grouped member whose admitted unicast state is
-    /// unknown: it missed delivery or its channel closed, and it retains no
-    /// regroup baseline, or its initial replay holds changes its writer has
-    /// not accepted. Closed channels lose retry flags before `PeerDown`.
+    /// Whether `peer`'s resync owes withdrawals for unicast rows it may still
+    /// hold but no record lists, such as after a first outbound limit. A
+    /// baseline kept for its VPN rows does not make them known.
+    fn owes_unicast_withdrawals(&self, peer: PeerId) -> bool {
+        self.pending_extra_withdraws
+            .get(&peer)
+            .is_some_and(|extras| !extras.unicast.is_empty())
+    }
+
+    /// Whether `peer`'s admitted unicast state is unknown. Either its proof was
+    /// refused and it [owes withdrawals](Self::owes_unicast_withdrawals). Or it
+    /// is a grouped member that missed delivery or its channel closed, and it
+    /// retains no regroup baseline, or its initial replay holds changes its
+    /// writer has not accepted. Closed channels lose retry flags before
+    /// `PeerDown`.
     /// Its group view is then desired state, and no per-key record says
     /// which entries changed after the missed send, so unicast export explain
     /// and the advertised listing both refuse until the resync completes.
@@ -3291,6 +3308,7 @@ impl RibManager {
         family: impl FnOnce() -> Option<Afi>,
     ) -> bool {
         self.private_unicast_admission_incomplete(peer)
+            || (self.group_recovery_fallback(peer).is_some() && self.owes_unicast_withdrawals(peer))
             || self.initial_member_replay_changes_pending(peer)
             || (self.held_policy_queue_active() && {
                 let afi = family();
@@ -4838,8 +4856,9 @@ impl RibManager {
         }
     }
 
-    /// The count is pending under the same rule the advertised listing uses
-    /// to leave the group view: an unsettled grouped member.
+    /// The count is pending under the same rules the advertised listing uses:
+    /// an unsettled grouped member, or any peer whose resync still owes
+    /// unicast withdrawals for rows it may hold.
     fn outbound_resync_state(
         &self,
         peer: PeerId,
@@ -4853,7 +4872,8 @@ impl RibManager {
                 .or_else(|| self.dirty_since.get(&peer).map(|episode| episode.since))
                 .filter(|_| pending)
                 .map(|since| since.elapsed().as_secs()),
-            advertised_count_pending: self.private_unicast_admission_incomplete(peer)
+            advertised_count_pending: self.owes_unicast_withdrawals(peer)
+                || self.private_unicast_admission_incomplete(peer)
                 || (self.grouped_member_of(peer).is_some()
                     && (pending
                         || self.outbound_channel_gone(peer)

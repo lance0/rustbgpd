@@ -55,7 +55,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use futures::stream::TryStreamExt;
 use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
@@ -64,6 +63,7 @@ use rtnetlink::Handle;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use super::read_links;
 use crate::error::DataplaneError;
 
 /// Multicast group ID for link changes — enum value `RTNLGRP_LINK`
@@ -187,6 +187,8 @@ where
             "RTNLGRP_LINK subscription failed; link carrier monitor degrades to poll-only"
         );
     }
+    // `read_links` waits for the end of a dump.
+    connection.set_forward_done(true);
     tokio::spawn(connection);
 
     let mut projection = CarrierProjection::new(watched);
@@ -334,18 +336,8 @@ fn apply_notification(
 
 /// Walk every kernel link and project `name → IFF_LOWER_UP`.
 async fn dump_link_carrier(handle: &Handle) -> Result<BTreeMap<String, bool>, DataplaneError> {
-    let mut out = BTreeMap::new();
-    let mut stream = handle.link().get().execute();
-    while let Some(msg) = stream
-        .try_next()
-        .await
-        .map_err(|e| DataplaneError::Other(format!("link carrier dump: {e}")))?
-    {
-        if let Some((name, carrier)) = link_name_and_carrier(&msg) {
-            out.insert(name, carrier);
-        }
-    }
-    Ok(out)
+    let links = read_links(handle).await?;
+    Ok(links.iter().filter_map(link_name_and_carrier).collect())
 }
 
 /// Extract `(name, carrier)` from one `LinkMessage` — the name from
@@ -635,5 +627,25 @@ mod tests {
         // Kernel churn with nothing watched never reports a change.
         assert!(!proj.apply_walk(&kernel(&[("eth0", true)])));
         assert!(!proj.apply_event("eth0", Some(true)));
+    }
+
+    /// The kernel can leave a live link out of an interrupted list, and a
+    /// watched link that is missing counts as down.
+    #[tokio::test]
+    async fn a_walk_reads_an_interrupted_list_again() {
+        let up = |name| {
+            let mut link = link_msg(Some(name), LinkFlags::Up | LinkFlags::LowerUp);
+            link.header.index = if name == "es0" { 1 } else { 2 };
+            RouteNetlinkMessage::NewLink(link)
+        };
+        let (handle, _) = super::super::scripted_socket::lists(
+            vec![
+                (vec![up("eth0")], true),
+                (vec![up("eth0"), up("es0")], false),
+            ],
+            vec![],
+        );
+        let walk = dump_link_carrier(&handle).await.unwrap();
+        assert_eq!(walk, kernel(&[("es0", true), ("eth0", true)]));
     }
 }

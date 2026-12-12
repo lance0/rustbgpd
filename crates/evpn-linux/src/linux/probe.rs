@@ -63,7 +63,8 @@ pub(crate) fn probe_instances(instances: &EvpnInstanceTable, cache: &LinkCache) 
 /// [`crate::ProbeError::VlanInventory`] when one requires evidence the
 /// dump could not produce. An empty inventory from a failed extension
 /// dump must never be read as "the VLAN does not exist": that would turn
-/// missing evidence into an observed `NotReady` and drain owned rows.
+/// missing evidence into an observed `NotReady` and drain owned rows. The
+/// same goes for an instance that is not ready by an older VLAN row.
 pub(crate) fn check_vlan_evidence(
     instances: &EvpnInstanceTable,
     cache: &LinkCache,
@@ -83,8 +84,32 @@ pub(crate) fn check_vlan_evidence(
         Some(reason) => Err(crate::ProbeError::VlanInventory {
             reason: reason.clone(),
         }),
-        None => Ok(true),
+        None => match instances.iter().find_map(|inst| older_row(inst, cache)) {
+            Some(reason) => Err(crate::ProbeError::VlanInventory { reason }),
+            None => Ok(true),
+        },
     }
+}
+
+/// The older VLAN row that alone makes a VLAN-aware instance not ready. A
+/// bridge that is down, or a VXLAN port that isn't usable, decides without it.
+fn older_row(inst: &EvpnInstance, cache: &LinkCache) -> Option<String> {
+    let name = inst.bridge.as_deref()?;
+    let bridge = cache.bridges.get(name).filter(|bridge| bridge.up)?;
+    let usable = |ifindex: u32| {
+        let fixed = bridge.vxlan_ports.iter();
+        let svd = bridge.svd_vxlan_ports.iter();
+        fixed
+            .filter(|port| port.ifindex == ifindex)
+            .map(|port| probe_vxlan_attrs(inst, name, port))
+            .chain(
+                svd.filter(|port| port.ifindex == ifindex)
+                    .map(|port| probe_svd_vxlan_attrs(inst, name, port)),
+            )
+            .any(|verdict| matches!(verdict, InstanceProbe::Ready))
+    };
+    let vlan = inst.bridge_vlan?.as_u16();
+    cache.older_row_hiding(bridge, vlan, inst.id.as_u32(), usable)
 }
 
 fn probe_one(inst: &EvpnInstance, cache: &LinkCache) -> InstanceProbe {
@@ -412,6 +437,7 @@ mod tests {
             bridge_ports_by_name: HashMap::new(),
             master_slaves_by_name: std::sync::Arc::default(),
             vlan_inventory_error: None,
+            older_vlan_rows: HashSet::new(),
         }
     }
 
