@@ -1732,20 +1732,45 @@ impl PeerSession {
     /// (see [`Self::predecessor_tail`]).
     ///
     /// A `PeerUp` still held was never admitted, so the RIB never saw that
-    /// epoch and has nothing of it to close. It is dropped with the
-    /// registration context staged ahead of it and everything behind it:
-    /// delivered late, it would replace a successor's registration and reset
-    /// the routes the successor installed.
+    /// epoch. The `PeerUp` is dropped with the registration context staged
+    /// ahead of it and everything behind it: delivered late, it would replace
+    /// a successor's registration and reset the routes the successor
+    /// installed. The context that did reach the RIB is still staged there
+    /// under this session's id, so one late session end follows everything
+    /// still held for the session; the RIB removes only that id's staged
+    /// context, and a newer session's settings stay as they are.
     pub(super) fn hand_off_rib_backlog(&mut self) {
-        if let Some(mut unseen) = self
+        if let Some(peer_up) = self
             .rib_backlog
             .iter()
             .position(|(update, _)| matches!(update, RibUpdate::PeerUp { .. }))
         {
+            // Capture the peer at the held `PeerUp` before walking back over
+            // the registration context ahead of it.
+            let held_peer = match &self.rib_backlog[peer_up].0 {
+                RibUpdate::PeerUp { peer, .. } => Some(*peer),
+                _ => None,
+            };
+            let mut unseen = peer_up;
             while unseen > 0 && is_registration_context(&self.rib_backlog[unseen - 1].0) {
                 unseen -= 1;
             }
             self.rib_backlog.truncate(unseen);
+            if let Some(peer) = held_peer {
+                // A session that never registered still sends an end: the
+                // context admitted before the held `PeerUp` is staged in the
+                // RIB under this id, and only a session end clears it. Queued
+                // behind everything still held, it cannot overtake this
+                // session's own messages; the hand-off task absorbs a full
+                // queue.
+                self.rib_backlog.push_back((
+                    late_session_end(RibUpdate::PeerDown {
+                        peer,
+                        session_id: self.session_identity.id,
+                    }),
+                    OnRibAdmission::Nothing,
+                ));
+            }
             self.established.rollback().replace(None);
             self.rollback_read = None;
             self.rib_epoch = None;

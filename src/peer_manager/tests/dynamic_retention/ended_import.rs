@@ -119,6 +119,7 @@ fn relay(
     mut rx: mpsc::Receiver<RibUpdate>,
     actual: mpsc::Sender<RibUpdate>,
     export_ack: oneshot::Sender<rustbgpd_rib::update::ExportRegistration>,
+    expected_staging: bool,
 ) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
     let (observed, receipt) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -154,6 +155,12 @@ fn relay(
                         assert!(
                             matches!(observed, rustbgpd_rib::ImportRollbackTeardown::SessionPresent { session_id: successor, .. } if successor == session_id + 100)
                         );
+                    } else if expected_staging {
+                        assert!(matches!(
+                            observed,
+                            rustbgpd_rib::ImportRollbackTeardown::StagingPresent { peer: p, requested_session_id: id, .. }
+                                if p == peer && id == session_id
+                        ));
                     } else {
                         assert_eq!(
                             observed,
@@ -229,13 +236,26 @@ async fn refuse_export_in_rib(mgr: &mut PeerManager) {
     assert!(mgr.peers[&key(MEMBER)].pending_export_apply);
 }
 
-async fn check(ending: Ending, owed: bool, owed_export: bool) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario drives OLD/NEW install order, the ending connection, and rollback settlement"
+)]
+async fn check(ending: Ending, owed: bool, owed_export: bool, leftover_staging: bool) {
     let (_, rib, rib_task) = manager_with_rib();
     let (tx, rx) = mpsc::channel(64);
     let mut mgr = manager_on(tx);
     let (export_ack, mut export_receipt) = oneshot::channel();
-    let (relay, receipt) = relay(ending, rx, rib.clone(), export_ack);
+    let (relay, receipt) = relay(ending, rx, rib.clone(), export_ack, leftover_staging);
     let mut source = ready_source(&mut mgr, owed).await;
+    if leftover_staging {
+        rib.send(RibUpdate::SetPeerExportContext {
+            peer: mgr.rib_peer_of(&key(MEMBER)),
+            session_id: 777,
+            local_role: None,
+        })
+        .await
+        .unwrap();
+    }
     if owed_export {
         refuse_export_in_rib(&mut mgr).await;
     }
@@ -312,7 +332,14 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
         mgr.apply_resolved_policy_snapshot_classified(targets, true),
         driver
     );
-    assert_settlement(&mgr, ending, owed, old.as_ref(), &result.unwrap_err());
+    assert_settlement(
+        &mgr,
+        ending,
+        owed,
+        old.as_ref(),
+        &result.unwrap_err(),
+        leftover_staging,
+    );
     assert_eq!(
         loc_rib_count(&rib).await,
         0,
@@ -327,12 +354,21 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
     rib_task.abort();
 }
 
+/// A dead earlier session's staged context makes a rollback's gone-check
+/// answer `StagingPresent`; without it the same run settles exactly.
+#[tokio::test]
+async fn staged_leftover_from_a_dead_session_fences_import_rollback() {
+    check(Ending::ExitedAfterOld, false, false, false).await;
+    check(Ending::ExitedAfterOld, false, false, true).await;
+}
+
 fn assert_settlement(
     mgr: &PeerManager,
     ending: Ending,
     owed: bool,
     old: Option<&PolicyChain>,
     failure: &PolicySnapshotFailure,
+    leftover_staging: bool,
 ) {
     let exact = matches!(
         ending,
@@ -340,10 +376,10 @@ fn assert_settlement(
     );
     assert_eq!(
         failure.kind,
-        if exact {
-            PolicySnapshotFailureKind::FullyCompensated
-        } else {
+        if leftover_staging || !exact {
             PolicySnapshotFailureKind::CompensationAmbiguous
+        } else {
+            PolicySnapshotFailureKind::FullyCompensated
         },
         "{}",
         failure.message()
@@ -354,7 +390,7 @@ fn assert_settlement(
     }
     assert_eq!(
         (peer.pending_refresh, peer.pending_export_apply),
-        (!exact || owed, false)
+        (leftover_staging || !exact || owed, false)
     );
 }
 
@@ -373,12 +409,12 @@ async fn ordered_end_before_and_after_the_old_acknowledgement() {
     ] {
         tokio::time::timeout(
             crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT + Duration::from_secs(10),
-            check(ending, owed, false),
+            check(ending, owed, false, false),
         )
         .await
         .unwrap();
     }
-    check(Ending::LiveBeforeOld, false, true).await;
+    check(Ending::LiveBeforeOld, false, true, false).await;
 }
 
 async fn await_open(

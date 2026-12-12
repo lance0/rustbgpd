@@ -883,7 +883,11 @@ async fn replacement_aborted_while_it_waits_leaves_nothing_staged() {
             rib.retained_stale(peer).await,
         ),
         (
-            s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec(),
+            {
+                let mut tail = s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec();
+                tail.push(("PeerDown", 2));
+                tail
+            },
             rustbgpd_rib::update::ImportRollbackTeardown::RowsRemain {
                 peer,
                 requested_session_id: 1,
@@ -1183,8 +1187,8 @@ async fn held_peer_up_is_dropped_with_everything_behind_it() {
                 &peer.label(),
             ),
         ),
-        (0, 1, 0.0, 0.0),
-        "(messages from S1 delivered, routes installed, failovers, replaced registrations)"
+        (1, 1, 0.0, 0.0),
+        "(messages from S1 delivered — its staged context ends with a session end, routes installed, failovers, replaced registrations)"
     );
 }
 
@@ -1212,7 +1216,11 @@ async fn end_of_an_earlier_epoch_ahead_of_a_held_peer_up_is_delivered() {
         .await;
     rib.release().await;
 
-    assert_eq!(rib.forwarded_since(mark), [("PeerDown", 1)]);
+    assert_eq!(
+        rib.forwarded_since(mark),
+        [("PeerDown", 1), ("PeerDown", 1)],
+        "the earlier epoch's end, then the dropped epoch's own end"
+    );
     assert_eq!(rib.loc_rib_count().await, 0);
 }
 
