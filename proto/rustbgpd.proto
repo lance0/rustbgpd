@@ -4246,9 +4246,15 @@ service InjectionService {
   // desired state. A malformed owner is INVALID_ARGUMENT.
   rpc MarkReplayComplete(MarkReplayCompleteRequest) returns (MarkReplayCompleteResponse);
   // Inject a locally-originated EVPN route (RFC 7432). SDN controllers
-  // push Type 2 / Type 5 / etc. routes to the RR's Loc-RIB, and the RR
-  // reflects them to iBGP peers negotiating L2VPN/EVPN.
+  // push Type 2 / Type 3 / Type 5 routes to the local Adj-RIB-In, and the
+  // daemon advertises or reflects them to peers negotiating L2VPN/EVPN.
+  // Returns FAILED_PRECONDITION without changing the RIB if the key is
+  // currently originated by the daemon itself. Native daemon origination at
+  // an API-injected key replaces the route and takes ownership.
   rpc AddEvpnRoute(AddEvpnRouteRequest) returns (AddEvpnRouteResponse);
+  // Withdraw an EVPN route previously injected through AddEvpnRoute. Returns
+  // NOT_FOUND if no local route exists for the key, or FAILED_PRECONDITION
+  // without changing the RIB if the key is originated by the daemon itself.
   rpc DeleteEvpnRoute(DeleteEvpnRouteRequest) returns (DeleteEvpnRouteResponse);
 }
 
@@ -5982,8 +5988,10 @@ message ListEvpnNexthopsResponse {
   // with an owned group. These are retained or cleaned by the reconciler
   // depending on live kernel FDB references.
   uint32 orphan_nexthops_count = 2;
-  // L2 FDB-NHG tagged nexthop IDs queued for retry because kernel
-  // deletion failed during teardown / GC.
+  // Retired L2 FDB-NHG tagged nexthop IDs waiting for cleanup: newly retired
+  // IDs awaiting a kernel reference check, IDs held by a live kernel FDB or
+  // group reference (checked again every 60 seconds), and IDs retrying after a
+  // transient kernel delete failure.
   uint32 pending_delete_count = 3;
   // True after steady-state RTM_GETNEXTHOP drift recovery latched off
   // due to a permanent dump failure. Normal apply paths may still
@@ -5993,8 +6001,9 @@ message ListEvpnNexthopsResponse {
   // `orphan_nexthops_count`: adopted tagged L3 nexthops not yet
   // associated with an owned L3 group.
   uint32 l3_orphan_nexthops_count = 5;
-  // L3 counterpart of `pending_delete_count`: tagged L3 nexthop IDs
-  // queued for delete retry.
+  // L3 counterpart of `pending_delete_count`: retired tagged L3 nexthop IDs
+  // awaiting a kernel reference check, held by a live kernel reference, or
+  // retrying after a transient delete failure.
   uint32 l3_pending_delete_count = 6;
 }
 

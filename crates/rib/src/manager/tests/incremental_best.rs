@@ -296,6 +296,7 @@ fn srv6_local_injection_retains_invalid_input_without_selecting_it() {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::InjectEvpn {
         route: evpn.clone(),
+        origin: crate::update::LocalEvpnOrigin::Api,
         reply,
     });
     assert!(response.try_recv().unwrap().is_ok());
@@ -313,6 +314,7 @@ fn srv6_local_injection_retains_invalid_input_without_selecting_it() {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::InjectEvpn {
         route: evpn.clone(),
+        origin: crate::update::LocalEvpnOrigin::Api,
         reply,
     });
     assert!(response.try_recv().unwrap().is_ok());

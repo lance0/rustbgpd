@@ -135,9 +135,41 @@ impl RibManager {
     pub(in crate::manager) fn handle_inject_evpn(
         &mut self,
         route: crate::route::EvpnRibRoute,
+        origin: crate::update::LocalEvpnOrigin,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     ) {
         let key = route.key();
+        let existing = self
+            .ribs
+            .get(&LOCAL_PEER)
+            .is_some_and(|rib| rib.get_evpn(&key).is_some());
+
+        if origin == crate::update::LocalEvpnOrigin::Api
+            && existing
+            && !self.api_owned_evpn.contains(&key)
+        {
+            let formatted = crate::event::format_evpn_route_key(&key);
+            let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
+                "EVPN route {formatted} is originated by the daemon and cannot be overwritten via the API"
+            ))));
+            return;
+        }
+
+        match origin {
+            crate::update::LocalEvpnOrigin::Api => {
+                self.api_owned_evpn.insert(key);
+            }
+            crate::update::LocalEvpnOrigin::Native => {
+                if self.api_owned_evpn.remove(&key) {
+                    let formatted = crate::event::format_evpn_route_key(&key);
+                    tracing::warn!(
+                        route = %formatted,
+                        "daemon EVPN origination replaced API-injected route at the same key"
+                    );
+                }
+            }
+        }
+
         let mut route = route;
         self.attr_intern.intern(&mut route.attributes);
         let rib = self
@@ -145,7 +177,7 @@ impl RibManager {
             .entry(LOCAL_PEER)
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
         let replaced = rib.insert_evpn(route);
-        debug!(?key, "injected local EVPN route");
+        debug!(?key, ?origin, "injected local EVPN route");
         let mut evpn_affected = HashSet::new();
         evpn_affected.insert(key);
         self.recompute_and_distribute_evpn(&evpn_affected);
@@ -157,25 +189,56 @@ impl RibManager {
     pub(in crate::manager) fn handle_withdraw_evpn(
         &mut self,
         key: rustbgpd_wire::EvpnRouteKey,
+        origin: crate::update::LocalEvpnOrigin,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     ) {
+        let existing = self
+            .ribs
+            .get(&LOCAL_PEER)
+            .is_some_and(|rib| rib.get_evpn(&key).is_some());
+        let api_owned = self.api_owned_evpn.contains(&key);
+
+        match (origin, existing, api_owned) {
+            (_, false, _) => {
+                let formatted = crate::event::format_evpn_route_key(&key);
+                let _ = reply.send(Err(RibCommandError::not_found(format!(
+                    "EVPN route {formatted} not found"
+                ))));
+                return;
+            }
+            (crate::update::LocalEvpnOrigin::Api, true, false) => {
+                let formatted = crate::event::format_evpn_route_key(&key);
+                let _ = reply.send(Err(RibCommandError::precondition_failed(format!(
+                    "EVPN route {formatted} is originated by the daemon and cannot be deleted via the API"
+                ))));
+                return;
+            }
+            (crate::update::LocalEvpnOrigin::Native, true, true) => {
+                let formatted = crate::event::format_evpn_route_key(&key);
+                let _ = reply.send(Err(RibCommandError::not_found(format!(
+                    "EVPN route {formatted} not found among daemon-originated routes"
+                ))));
+                return;
+            }
+            (crate::update::LocalEvpnOrigin::Api, true, true) => {
+                self.api_owned_evpn.remove(&key);
+            }
+            (crate::update::LocalEvpnOrigin::Native, true, false) => {}
+        }
+
         let rib = self
             .ribs
             .entry(LOCAL_PEER)
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
-        if rib.withdraw_evpn(&key) {
-            debug!(?key, "withdrawn injected EVPN route");
-            let mut evpn_affected = HashSet::new();
-            evpn_affected.insert(key);
-            self.recompute_and_distribute_evpn(&evpn_affected);
-            self.defer_attr_gc(1);
-            self.sync_attr_intern_gauge();
-            let _ = reply.send(Ok(()));
-        } else {
-            let _ = reply.send(Err(RibCommandError::not_found(format!(
-                "EVPN route key {key:?} not found"
-            ))));
-        }
+        let removed = rib.withdraw_evpn(&key);
+        debug_assert!(removed, "existing local EVPN key must withdraw");
+        debug!(?key, ?origin, "withdrawn local EVPN route");
+        let mut evpn_affected = HashSet::new();
+        evpn_affected.insert(key);
+        self.recompute_and_distribute_evpn(&evpn_affected);
+        self.defer_attr_gc(1);
+        self.sync_attr_intern_gauge();
+        let _ = reply.send(Ok(()));
     }
 
     /// Stage EVPN announces and withdrawals for a set of affected keys.

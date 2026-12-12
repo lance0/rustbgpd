@@ -27,8 +27,8 @@ use rustbgpd_rib::update::{
     RouteExportPageError, RouteExportVersion,
 };
 use rustbgpd_rib::{
-    EvpnRibRoute, FlowSpecRoute, InjectOutcome, ReplayComplete, RibCommandError, RibUpdate, Route,
-    RouteOrigin,
+    EvpnRibRoute, FlowSpecRoute, InjectOutcome, LocalEvpnOrigin, ReplayComplete, RibCommandError,
+    RibUpdate, Route, RouteOrigin,
 };
 use rustbgpd_wire::{
     Afi, AsPath, AsPathSegment, BitmaskMatch, EthernetSegmentIdentifier, EthernetTagId, EvpnImet,
@@ -957,6 +957,7 @@ fn map_rib_command_error(operation: &str, error: RibCommandError) -> Status {
         RibCommandError::FailedPrecondition(conflict, message) => {
             lease_conflict_status(conflict, message)
         }
+        RibCommandError::PreconditionFailed(message) => Status::failed_precondition(message),
         RibCommandError::ResourceExhausted(message) => Status::resource_exhausted(message),
         RibCommandError::Internal(message) => Status::internal(format!("{operation}: {message}")),
     }
@@ -2008,6 +2009,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         self.rib_tx
             .send(RibUpdate::InjectEvpn {
                 route: rib_route,
+                origin: LocalEvpnOrigin::Api,
                 reply: reply_tx,
             })
             .await
@@ -2090,6 +2092,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         self.rib_tx
             .send(RibUpdate::WithdrawEvpn {
                 key,
+                origin: LocalEvpnOrigin::Api,
                 reply: reply_tx,
             })
             .await
@@ -4934,7 +4937,7 @@ mod tests {
         let service =
             InjectionService::new(tx, AuthTier::OperatorOnly, Arc::new(InjectionLeases::new()));
         let actor = tokio::spawn(async move {
-            let Some(RibUpdate::InjectEvpn { route, reply }) = rx.recv().await else {
+            let Some(RibUpdate::InjectEvpn { route, reply, .. }) = rx.recv().await else {
                 panic!("expected injection");
             };
             let key = route.key();
@@ -4945,6 +4948,7 @@ mod tests {
             let Some(RibUpdate::WithdrawEvpn {
                 key: removed,
                 reply,
+                ..
             }) = rx.recv().await
             else {
                 panic!("expected withdrawal");
@@ -4985,7 +4989,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     assert_eq!(route.route.route_type(), 2);
                     reply.send(Ok(())).ok();
                     Some(route.key())
@@ -5035,7 +5039,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     reply.send(Ok(())).ok();
                     route
                 }
@@ -5090,7 +5094,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     reply.send(Ok(())).ok();
                     route
                 }
@@ -5248,7 +5252,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     assert_eq!(route.route.route_type(), 5);
                     reply.send(Ok(())).ok();
                     route
@@ -5326,7 +5330,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     assert_eq!(route.route.route_type(), 5);
                     reply.send(Ok(())).ok();
                     route
@@ -5375,7 +5379,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     assert_eq!(route.route.route_type(), 5);
                     reply.send(Ok(())).ok();
                     route
@@ -5638,7 +5642,7 @@ mod tests {
         let reply_task = tokio::spawn(async move {
             let update = rx.recv().await.expect("service should send one RibUpdate");
             match update {
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     reply.send(Ok(())).ok();
                     key
                 }
@@ -9306,6 +9310,361 @@ mod tests {
         assert_eq!(rig.window("ctl").await, window);
         drop(client);
         rig.stop().await;
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers Type 2, Type 3, and Type 5 add/delete refusals against native routes"
+    )]
+    async fn delete_and_add_evpn_route_refuse_daemon_originated_routes_all_types() {
+        let (rib_tx, rib_rx) = mpsc::channel(32);
+        let (_query_tx, query_rx) = mpsc::channel(8);
+        let manager = rustbgpd_rib::RibManager::new(
+            rib_rx,
+            query_rx,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let leases = manager.injection_leases();
+        let rib_handle = tokio::spawn(manager.run());
+        let service = InjectionService::new(rib_tx.clone(), AuthTier::OperatorOnly, leases);
+
+        let inject_native = |route: EvpnRoute| {
+            let rib_tx = rib_tx.clone();
+            async move {
+                let rib_route = EvpnRibRoute {
+                    route,
+                    next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                    link_local_next_hop: None,
+                    peer: PeerId::LOCAL,
+                    attributes: AttrSet::new(vec![
+                        PathAttribute::Origin(Origin::Igp),
+                        PathAttribute::AsPath(AsPath { segments: vec![] }),
+                    ]),
+                    received_at: std::time::Instant::now(),
+                    origin_type: RouteOrigin::Local,
+                    peer_router_id: Ipv4Addr::new(192, 0, 2, 10),
+                    is_stale: false,
+                    is_llgr_stale: false,
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                rib_tx
+                    .send(RibUpdate::InjectEvpn {
+                        route: rib_route,
+                        origin: LocalEvpnOrigin::Native,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .unwrap();
+                reply_rx.await.unwrap().unwrap();
+            }
+        };
+
+        let rd2 = parse_rd("65000:100").unwrap();
+        let mac = parse_mac("02:00:00:aa:bb:cc").unwrap();
+        inject_native(EvpnRoute::MacIp(EvpnMacIp {
+            rd: rd2,
+            esi: EthernetSegmentIdentifier::ZERO,
+            ethernet_tag: EthernetTagId(0),
+            mac,
+            ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            label1: MplsLabel::new(100),
+            label2: None,
+        }))
+        .await;
+
+        let rd3 = parse_rd("65000:101").unwrap();
+        inject_native(EvpnRoute::Imet(EvpnImet {
+            rd: rd3,
+            ethernet_tag: EthernetTagId(0),
+            originator_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        }))
+        .await;
+
+        let rd5 = parse_rd("65000:5000").unwrap();
+        inject_native(EvpnRoute::IpPrefix(EvpnIpPrefixRoute {
+            rd: rd5,
+            esi: EthernetSegmentIdentifier::ZERO,
+            ethernet_tag: EthernetTagId(0),
+            prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 0, 0), 24)),
+            gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            label: MplsLabel::new(5000),
+        }))
+        .await;
+
+        let assert_plain_daemon_refusal = |err: Status, expected_key_fragment: &str| {
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                err.details().is_empty(),
+                "expected plain FAILED_PRECONDITION without ErrorInfo details"
+            );
+            assert!(
+                err.message().contains("originated by the daemon"),
+                "unexpected message: {}",
+                err.message()
+            );
+            assert!(
+                err.message().contains(expected_key_fragment)
+                    && !err.message().contains("RouteDistinguisher(["),
+                "expected readable route key containing {expected_key_fragment:?}: {}",
+                err.message()
+            );
+        };
+
+        // Type 2: API delete and API add refused without changing ownership.
+        assert_plain_daemon_refusal(
+            service
+                .delete_evpn_route(Request::new(proto::DeleteEvpnRouteRequest {
+                    route_type: 2,
+                    rd: "65000:100".into(),
+                    ethernet_tag: 0,
+                    mac: "02:00:00:aa:bb:cc".into(),
+                    ip: "10.0.0.5".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "mac=02:00:00:aa:bb:cc",
+        );
+        assert_plain_daemon_refusal(
+            service
+                .add_evpn_route(Request::new(proto::AddEvpnRouteRequest {
+                    route_type: 2,
+                    rd: "65000:100".into(),
+                    ethernet_tag: 0,
+                    mac: "02:00:00:aa:bb:cc".into(),
+                    ip: "10.0.0.5".into(),
+                    label: 100,
+                    next_hop: "192.0.2.99".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "mac=02:00:00:aa:bb:cc",
+        );
+
+        // Type 3 IMET: API delete and API add refused.
+        assert_plain_daemon_refusal(
+            service
+                .delete_evpn_route(Request::new(proto::DeleteEvpnRouteRequest {
+                    route_type: 3,
+                    rd: "65000:101".into(),
+                    ethernet_tag: 0,
+                    ip: "192.0.2.10".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "originator_ip=192.0.2.10",
+        );
+        assert_plain_daemon_refusal(
+            service
+                .add_evpn_route(Request::new(proto::AddEvpnRouteRequest {
+                    route_type: 3,
+                    rd: "65000:101".into(),
+                    ethernet_tag: 0,
+                    ip: "192.0.2.10".into(),
+                    next_hop: "192.0.2.99".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "originator_ip=192.0.2.10",
+        );
+
+        // Type 5 IP Prefix: API delete and API add refused.
+        assert_plain_daemon_refusal(
+            service
+                .delete_evpn_route(Request::new(proto::DeleteEvpnRouteRequest {
+                    route_type: 5,
+                    rd: "65000:5000".into(),
+                    ethernet_tag: 0,
+                    prefix: "10.50.0.0".into(),
+                    prefix_length: 24,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "prefix=10.50.0.0/24",
+        );
+        assert_plain_daemon_refusal(
+            service
+                .add_evpn_route(Request::new(proto::AddEvpnRouteRequest {
+                    route_type: 5,
+                    rd: "65000:5000".into(),
+                    ethernet_tag: 0,
+                    prefix: "10.50.0.0".into(),
+                    prefix_length: 24,
+                    label: 5000,
+                    next_hop: "192.0.2.99".into(),
+                    router_mac: "02:00:00:00:50:00".into(),
+                    route_targets: vec!["65000:5000".into()],
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "prefix=10.50.0.0/24",
+        );
+
+        // A second Type 3 delete still gets FailedPrecondition, proving the
+        // refused adds/deletes did not alter ownership or remove the routes.
+        assert_plain_daemon_refusal(
+            service
+                .delete_evpn_route(Request::new(proto::DeleteEvpnRouteRequest {
+                    route_type: 3,
+                    rd: "65000:101".into(),
+                    ethernet_tag: 0,
+                    ip: "192.0.2.10".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            "originator_ip=192.0.2.10",
+        );
+
+        drop(service);
+        drop(rib_tx);
+        rib_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers API add, validation failure, native handoff, and re-add lifecycle"
+    )]
+    async fn evpn_api_and_native_ownership_handoff_lifecycle() {
+        let (rib_tx, rib_rx) = mpsc::channel(32);
+        let (_query_tx, query_rx) = mpsc::channel(8);
+        let manager = rustbgpd_rib::RibManager::new(
+            rib_rx,
+            query_rx,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let leases = manager.injection_leases();
+        let rib_handle = tokio::spawn(manager.run());
+        let service = InjectionService::new(rib_tx.clone(), AuthTier::OperatorOnly, leases);
+
+        let add_api = || {
+            service.add_evpn_route(Request::new(proto::AddEvpnRouteRequest {
+                route_type: 3,
+                rd: "65000:200".into(),
+                ethernet_tag: 0,
+                ip: "192.0.2.20".into(),
+                next_hop: "192.0.2.20".into(),
+                ..Default::default()
+            }))
+        };
+        let delete_api = || {
+            service.delete_evpn_route(Request::new(proto::DeleteEvpnRouteRequest {
+                route_type: 3,
+                rd: "65000:200".into(),
+                ethernet_tag: 0,
+                ip: "192.0.2.20".into(),
+                ..Default::default()
+            }))
+        };
+
+        // API injects a Type 3 IMET route.
+        add_api().await.unwrap();
+
+        // A malformed API add at the same key fails validation and does not
+        // alter API ownership (native withdraw still sees NOT_FOUND, API delete
+        // still works).
+        let invalid = service
+            .add_evpn_route(Request::new(proto::AddEvpnRouteRequest {
+                route_type: 3,
+                rd: "65000:200".into(),
+                ethernet_tag: 0,
+                ip: "192.0.2.20".into(),
+                next_hop: "not-an-ip".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+        let rd = parse_rd("65000:200").unwrap();
+        let originator_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        let native_route = EvpnRibRoute {
+            route: EvpnRoute::Imet(EvpnImet {
+                rd,
+                ethernet_tag: EthernetTagId(0),
+                originator_ip,
+            }),
+            next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+            link_local_next_hop: None,
+            peer: PeerId::LOCAL,
+            attributes: AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+            ]),
+            received_at: std::time::Instant::now(),
+            origin_type: RouteOrigin::Local,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 99),
+            is_stale: false,
+            is_llgr_stale: false,
+        };
+        let key = native_route.key();
+
+        // Native withdraw on an API-owned key returns NotFound and leaves it intact.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        rib_tx
+            .send(RibUpdate::WithdrawEvpn {
+                key,
+                origin: LocalEvpnOrigin::Native,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply_rx.await.unwrap(),
+            Err(RibCommandError::NotFound(_))
+        ));
+
+        // Native inject replaces the API route and takes native ownership.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        rib_tx
+            .send(RibUpdate::InjectEvpn {
+                route: native_route,
+                origin: LocalEvpnOrigin::Native,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap().unwrap();
+
+        // API delete is now refused with plain FAILED_PRECONDITION.
+        let err = delete_api().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(err.details(), b"");
+
+        // Native withdraw removes the native-owned route.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        rib_tx
+            .send(RibUpdate::WithdrawEvpn {
+                key,
+                origin: LocalEvpnOrigin::Native,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap().unwrap();
+
+        // After native withdraw, API add works again and API delete removes it.
+        add_api().await.unwrap();
+        delete_api().await.unwrap();
+        assert_eq!(
+            delete_api().await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+
+        drop(service);
+        drop(rib_tx);
+        rib_handle.await.unwrap();
     }
 }
 

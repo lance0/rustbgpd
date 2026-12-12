@@ -2326,6 +2326,7 @@ async fn attempt_es_action(
             };
             match send_and_ack(&runtime.rib_tx, |reply| RibUpdate::InjectEvpn {
                 route,
+                origin: rustbgpd_rib::LocalEvpnOrigin::Native,
                 reply,
             })
             .await
@@ -2350,6 +2351,7 @@ async fn attempt_es_action(
         OriginationAction::Withdraw { .. } => {
             let outcome = send_and_ack(&runtime.rib_tx, |reply| RibUpdate::WithdrawEvpn {
                 key,
+                origin: rustbgpd_rib::LocalEvpnOrigin::Native,
                 reply,
             })
             .await;
@@ -2709,11 +2711,25 @@ mod tests {
                             synced: true,
                         });
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must inject with Native origin"
+                        );
                         injects.lock().await.push(route.key());
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must withdraw with Native origin"
+                        );
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
                     }
@@ -4505,11 +4521,25 @@ mod tests {
                             synced: true,
                         });
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn {
+                        route,
+                        origin,
+                        reply,
+                    } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must inject with Native origin"
+                        );
                         injects.lock().await.push(route.key());
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "segment actor must withdraw with Native origin"
+                        );
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
                     }
@@ -4964,7 +4994,7 @@ mod tests {
                     RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                         reply.send(self.events.subscribe()).unwrap();
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         self.injected.push(route.key());
                         reply.send(Ok(())).unwrap();
                     }
@@ -5126,7 +5156,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), async {
                 while advertised.len() < 2 {
                     match actor.rib_rx.recv().await.unwrap() {
-                        RibUpdate::InjectEvpn { route, reply } => {
+                        RibUpdate::InjectEvpn { route, reply, .. } => {
                             if let EvpnRouteKey::EadPerEs { rd, .. } = route.key() {
                                 advertised.push(rd);
                                 if advertised.len() == 1 {
@@ -5257,7 +5287,8 @@ mod tests {
                 };
                 reply.send(actor.events.subscribe()).unwrap();
                 let held = loop {
-                    let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                    let RibUpdate::InjectEvpn { route, reply, .. } =
+                        actor.rib_rx.recv().await.unwrap()
                     else {
                         panic!("startup must reach the selected origination acknowledgement");
                     };
@@ -5326,7 +5357,7 @@ mod tests {
                         "es-new"
                     };
                     if stage == "type4" {
-                        let RibUpdate::InjectEvpn { route, reply } =
+                        let RibUpdate::InjectEvpn { route, reply, .. } =
                             actor.rib_rx.recv().await.unwrap()
                         else {
                             panic!("a binding-only retry must resume its EAD-per-ES");
@@ -5365,7 +5396,7 @@ mod tests {
                     query.send(Vec::new()).unwrap();
                 } else {
                     for index in 0..if stage == "type4" { 1 } else { 2 } {
-                        let RibUpdate::WithdrawEvpn { key, reply } =
+                        let RibUpdate::WithdrawEvpn { key, reply, .. } =
                             actor.rib_rx.recv().await.unwrap()
                         else {
                             panic!(
@@ -5382,7 +5413,7 @@ mod tests {
                         reply.send(Ok(())).unwrap();
                     }
                     if matches!(change, "replace" | "instances") {
-                        let RibUpdate::InjectEvpn { route, reply } =
+                        let RibUpdate::InjectEvpn { route, reply, .. } =
                             actor.rib_rx.recv().await.unwrap()
                         else {
                             panic!("current replacement must restart after its owned teardown");
@@ -5459,8 +5490,9 @@ mod tests {
                         reply.send(Ok(())).unwrap();
                     }
                 }
-                let RibUpdate::InjectEvpn { route, reply: held } =
-                    actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::InjectEvpn {
+                    route, reply: held, ..
+                } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("the live start must reach its Type 4 acknowledgement");
                 };
@@ -5486,7 +5518,8 @@ mod tests {
                 }
                 held.send(Ok(())).unwrap();
                 if change == "binding" {
-                    let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                    let RibUpdate::InjectEvpn { route, reply, .. } =
+                        actor.rib_rx.recv().await.unwrap()
                     else {
                         panic!("binding retry must resume the live EAD-per-ES");
                     };
@@ -5502,7 +5535,8 @@ mod tests {
                     reply.send(Ok(())).unwrap();
                     actor.routes_reply().await.send(Vec::new()).unwrap();
                 } else {
-                    let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap()
+                    let RibUpdate::WithdrawEvpn { key, reply, .. } =
+                        actor.rib_rx.recv().await.unwrap()
                     else {
                         panic!(
                             "stale live start must withdraw Type 4 before EAD or query: {start}/{change}"
@@ -5542,7 +5576,9 @@ mod tests {
             tokio::time::advance(Duration::from_secs(3)).await;
             actor.sync_reply().await.send(true).unwrap();
             actor.routes_reply().await.send(Vec::new()).unwrap();
-            let RibUpdate::InjectEvpn { route, reply: held } = actor.rib_rx.recv().await.unwrap()
+            let RibUpdate::InjectEvpn {
+                route, reply: held, ..
+            } = actor.rib_rx.recv().await.unwrap()
             else {
                 panic!("Don't-Preempt recovery must reach its delayed Type 4 acknowledgement");
             };
@@ -5566,7 +5602,7 @@ mod tests {
             }
             held.send(Ok(())).unwrap();
             if change == "binding" {
-                let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("delayed recovery must resume its EAD on the current binding");
                 };
@@ -5579,7 +5615,7 @@ mod tests {
                 reply.send(Ok(())).unwrap();
                 actor.routes_reply().await.send(Vec::new()).unwrap();
             } else {
-                let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("stale delayed recovery must withdraw Type 4 before EAD: {change}");
                 };
@@ -5624,7 +5660,7 @@ mod tests {
                 );
                 refreshed_query.send(Vec::new()).unwrap();
             } else {
-                let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!(
                         "stale candidate query must not elect or originate per-EVI EAD: {change}"
@@ -5653,7 +5689,7 @@ mod tests {
             actor.routes_reply().await.send(Vec::new()).unwrap();
             let mut held = None;
             for index in 0..2 {
-                let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("both prepared members must reach their per-EVI acknowledgement");
                 };
@@ -5697,7 +5733,7 @@ mod tests {
                 );
                 refreshed_query.send(Vec::new()).unwrap();
             } else {
-                let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("stale member election must settle its owned EAD routes");
                 };
@@ -5844,7 +5880,7 @@ mod tests {
                 .runtime_control()
                 .replace_segments(Arc::new(configs))
         );
-        let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap() else {
+        let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap() else {
             panic!("live add must first advertise Type 4");
         };
         assert!(matches!(route.key(), EvpnRouteKey::Es { esi: id, .. } if id == esi(2)));
@@ -5927,14 +5963,15 @@ mod tests {
             );
             before_change.send(vec![remote.clone()]).unwrap();
             for _ in 0..3 {
-                let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("all old route classes must withdraw before the administrative change");
                 };
                 assert_eq!(esi_of_key(&key), Some(esi(1)));
                 reply.send(Ok(())).unwrap();
             }
-            let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap() else {
+            let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
+            else {
                 panic!("administrative change must first advertise Type 4");
             };
             assert!(matches!(route.key(), EvpnRouteKey::Es { .. }));
@@ -5944,7 +5981,8 @@ mod tests {
             assert!(actor.status.borrow()[&esi(1)].recovery_deadline.is_none());
             actor.injected.push(route.key());
             reply.send(Ok(())).unwrap();
-            let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap() else {
+            let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
+            else {
                 panic!("EAD-per-ES must follow Type 4");
             };
             assert!(matches!(route.key(), EvpnRouteKey::EadPerEs { .. }));
@@ -6196,7 +6234,7 @@ mod tests {
         .await
         .unwrap();
         before_commit.send(Vec::new()).unwrap();
-        let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap() else {
+        let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap() else {
             panic!("undrain must first originate Type 4");
         };
         assert!(matches!(route.key(), EvpnRouteKey::Es { esi: id, .. } if id == esi(2)));
@@ -6415,7 +6453,7 @@ mod tests {
                         RibUpdate::WithdrawEvpn { reply, .. } => {
                             reply.send(Ok(())).unwrap();
                         }
-                        RibUpdate::InjectEvpn { route, reply } => {
+                        RibUpdate::InjectEvpn { route, reply, .. } => {
                             assert!(
                                 matches!(route.key(), EvpnRouteKey::Es { esi: id, .. } if id == esi(1))
                             );
@@ -6597,7 +6635,7 @@ mod tests {
                 }
                 observed.send(Vec::new()).unwrap();
             } else {
-                let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("latest replacement must originate after withdrawal");
                 };
@@ -6703,14 +6741,17 @@ mod tests {
         // A owned all three route classes as a real DF. Acknowledge its entire
         // teardown, then stop on B's first actual withdrawal acknowledgement.
         for _ in 0..3 {
-            let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap() else {
+            let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
+            else {
                 panic!("A must withdraw every old route before any new origination");
             };
             assert_eq!(esi_of_key(&key), Some(esi(1)));
             assert_eq!(actor.bum.borrow().ac_gate(esi(1)).unwrap().interface, "es0");
             reply.send(Ok(())).unwrap();
         }
-        let RibUpdate::WithdrawEvpn { key, reply: held_b } = actor.rib_rx.recv().await.unwrap()
+        let RibUpdate::WithdrawEvpn {
+            key, reply: held_b, ..
+        } = actor.rib_rx.recv().await.unwrap()
         else {
             panic!("B must reach its real teardown before any prepared start");
         };
@@ -6782,7 +6823,9 @@ mod tests {
             let before_apply = actor.routes_reply().await;
             assert!(control.replace_segments(Arc::new(desired.clone())));
             before_apply.send(Vec::new()).unwrap();
-            let RibUpdate::InjectEvpn { route, reply: held } = actor.rib_rx.recv().await.unwrap()
+            let RibUpdate::InjectEvpn {
+                route, reply: held, ..
+            } = actor.rib_rx.recv().await.unwrap()
             else {
                 panic!("first addition must reach its Type 4 acknowledgement");
             };
@@ -6827,7 +6870,7 @@ mod tests {
             actor.routes_reply().await.send(Vec::new()).unwrap();
             let mut third_starts = 0;
             let held_fourth = loop {
-                let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("each prepared addition must reach its Type 4 acknowledgement");
                 };
@@ -6938,13 +6981,16 @@ mod tests {
         // Settle ES3's old routes before ES2's first origination. The whole
         // desired snapshot, including ES3's admin override, is now prepared.
         for _ in 0..2 {
-            let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap() else {
+            let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
+            else {
                 panic!("old ES3 routes must settle before the prepared additions");
             };
             assert_eq!(esi_of_key(&key), Some(esi(3)));
             reply.send(Ok(())).unwrap();
         }
-        let RibUpdate::InjectEvpn { route, reply: held } = actor.rib_rx.recv().await.unwrap()
+        let RibUpdate::InjectEvpn {
+            route, reply: held, ..
+        } = actor.rib_rx.recv().await.unwrap()
         else {
             panic!("ES2 must reach its real Type 4 acknowledgement");
         };
@@ -6958,7 +7004,7 @@ mod tests {
         assert!(control.replace_segments(Arc::new(desired)));
         held.send(Ok(())).unwrap();
         actor.routes_reply().await.send(Vec::new()).unwrap();
-        let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap() else {
+        let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap() else {
             panic!("the latest administrative ES3 must originate");
         };
         assert!(
@@ -7065,7 +7111,7 @@ mod tests {
             // Observe every acknowledgement, including the first and last.
             // The old gate must survive until all three owned classes settle.
             for _ in 0..3 {
-                let RibUpdate::WithdrawEvpn { key, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::WithdrawEvpn { key, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("old route classes must withdraw before replacement origination");
                 };
@@ -7080,7 +7126,7 @@ mod tests {
                 reply.send(Ok(())).unwrap();
             }
             if replace {
-                let RibUpdate::InjectEvpn { route, reply } = actor.rib_rx.recv().await.unwrap()
+                let RibUpdate::InjectEvpn { route, reply, .. } = actor.rib_rx.recv().await.unwrap()
                 else {
                     panic!("replacement may originate after the old withdrawals settle");
                 };
@@ -7269,7 +7315,7 @@ mod tests {
                     RibUpdate::QueryEvpnRoutes { reply, .. } => {
                         let _ = reply.send(rib_routes.lock().await.clone());
                     }
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         rib_injected.lock().await.push(route);
                         let _ = reply.send(Ok(()));
                     }
@@ -7410,7 +7456,7 @@ mod tests {
         let recorder = tokio::spawn(async move {
             while let Some(update) = rib_rx.recv().await {
                 match update {
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         captured.lock().await.push(route);
                         let _ = reply.send(Ok(()));
                     }
@@ -7604,7 +7650,7 @@ mod tests {
                 RibUpdate::QueryEvpnRoutes { reply, .. } => {
                     reply.send(vec![]).unwrap();
                 }
-                RibUpdate::InjectEvpn { route, reply } => {
+                RibUpdate::InjectEvpn { route, reply, .. } => {
                     let drop_ack =
                         matches!(route.route, EvpnRoute::EadPerEs(_)) && seen.insert(route.key());
                     injects.push(route);
@@ -7612,7 +7658,7 @@ mod tests {
                         reply.send(Ok(())).unwrap();
                     }
                 }
-                RibUpdate::WithdrawEvpn { key, reply } => {
+                RibUpdate::WithdrawEvpn { key, reply, .. } => {
                     if matches!(key, EvpnRouteKey::EadPerEs { .. }) {
                         withdrawn.insert(key);
                     }

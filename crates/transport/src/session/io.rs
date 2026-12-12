@@ -551,6 +551,13 @@ impl PeerSession {
         if self.read_half.is_some() || self.connect_task.is_some() {
             return;
         }
+        // A dial starts only after the session left the state that waited for
+        // the Cease/8 writer exit (from Start, the retry timer or the
+        // reconnect timer), so the saved reason belongs to an earlier
+        // connection and cannot explain a failure of this attempt, whether the
+        // old writer exits late (and is discarded) or its join is replaced unseen.
+        self.pending_outbound_teardown_cause = None;
+        self.writer_superseded = true;
         // A scoped link-local peer dials its interface's *current* index, so
         // an interface deleted and recreated under the same name is followed.
         // No interface by that name now means "cannot dial yet": the attempt

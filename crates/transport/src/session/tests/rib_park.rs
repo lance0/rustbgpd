@@ -847,6 +847,84 @@ async fn rib_park_shutdown_sends_cease_then_delivers_in_order() {
     );
 }
 
+/// A refused policy, graceful-shutdown or limit update answers with its own
+/// error and changes nothing, so the caller may treat the prior state as
+/// proven.
+#[tokio::test]
+async fn refused_updates_leave_the_parked_session_unchanged() {
+    let RibPark {
+        mut session,
+        rib_rx,
+        server: _server,
+        fillers,
+        ..
+    } = rib_park().await;
+    park_with_buffered(&mut session, &[]).await;
+    let chain = || Box::new(deny_export_to_peer_group("members"));
+    let generation = session.import_policy_generation;
+    let config = crate::handle::PeerRuntimeConfigUpdate {
+        max_prefixes: Some(1),
+        max_prefixes_ipv4: session.config.max_prefixes_ipv4,
+        max_prefixes_ipv6: session.config.max_prefixes_ipv6,
+        max_prefixes_received_ipv4: session.config.max_prefixes_received_ipv4,
+        max_prefixes_received_ipv6: session.config.max_prefixes_received_ipv6,
+        max_prefixes_family: session.config.max_prefixes_family,
+        max_prefix_action: session.config.max_prefix_action,
+        max_prefix_warning_percent: session.config.max_prefix_warning_percent,
+        gr_stale_routes_time: session.config.gr_stale_routes_time,
+        gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
+        local_ipv6_nexthop: session.config.local_ipv6_nexthop,
+        remove_private_as: session.config.remove_private_as,
+    };
+
+    let mut replies = Vec::new();
+    for update in ["import", "export", "graceful-shutdown"] {
+        let (reply, answer) = oneshot::channel();
+        let command = match update {
+            "import" => PeerCommand::UpdateImportPolicy {
+                policy: Some(chain()),
+                install: crate::ImportPolicyInstall::Change,
+                reply,
+            },
+            "export" => PeerCommand::UpdateExportPolicy {
+                policy: Some(chain()),
+                reply,
+            },
+            _ => PeerCommand::UpdateGracefulShutdown {
+                enabled: true,
+                reply,
+            },
+        };
+        assert!(session.handle_command(command).await.is_continue());
+        replies.push((update, answer));
+    }
+    for (update, mut answer) in replies {
+        assert_eq!(
+            answer.try_recv(),
+            Ok(Err(PeerCommandError::PendingRibAdmission)),
+            "{update}"
+        );
+    }
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::UpdateRuntimeConfig {
+        config: Box::new(config),
+        reply,
+    };
+    assert!(session.handle_command(command).await.is_continue());
+    assert_eq!(
+        answer.try_recv(),
+        Ok(Err(PeerCommandError::PendingRibAdmission))
+    );
+
+    assert_eq!(session.import_policy, None);
+    assert_eq!(session.import_policy_generation, generation);
+    assert_eq!(session.export_policy, None);
+    assert!(!session.advertise_graceful_shutdown);
+    assert_eq!(session.config.max_prefixes, None);
+    assert_eq!(session.rib_backlog.len(), 1, "only `held` waits");
+    assert_eq!(rib_rx.len(), fillers, "nothing reached the RIB channel");
+}
+
 /// Poll through the ready command arm until the actor is waiting again.
 pub(super) async fn poll_parked_commands(session: &mut PeerSession) {
     let mut run = std::pin::pin!(session.run());
@@ -912,7 +990,7 @@ async fn parked_mutation_then_close(command: PeerCommand, expected_subcode: u8) 
     );
     assert!(matches!(
         accepted.try_recv(),
-        Ok(Err(PeerCommandError::CommandFailed(_)))
+        Ok(Err(PeerCommandError::PendingRibAdmission))
     ));
     assert_eq!(rib_rx.len(), fillers, "TCP closed with the RIB still full");
 
@@ -1054,7 +1132,7 @@ async fn rib_park_holds_orf_update_and_observes_following_stop() {
     assert_eq!(session.fsm.state(), SessionState::Idle);
     assert!(matches!(
         accepted.try_recv(),
-        Ok(Err(PeerCommandError::CommandFailed(_)))
+        Ok(Err(PeerCommandError::PendingRibAdmission))
     ));
     assert_eq!(rib_rx.len(), fillers, "the Stop did not wait for the RIB");
 
@@ -1120,7 +1198,7 @@ async fn parked_conditional_retirement_is_refused(retirement: ParkedRetirement) 
         }
     };
     assert!(
-        matches!(result, Err(PeerCommandError::CommandFailed(_))),
+        matches!(result, Err(PeerCommandError::PendingRibAdmission)),
         "held RIB work requires an explicit refusal, not retirement or timeout: {result:?}"
     );
     let crate::StateQueryOutcome::State(state) = handle.query_state_outcome(deadline).await else {
@@ -1278,7 +1356,7 @@ async fn rib_park_refuses_an_established_graceful_restart_close() {
     );
     let result = response.await.unwrap();
     assert!(
-        matches!(result, Err(PeerCommandError::CommandFailed(_))),
+        matches!(result, Err(PeerCommandError::PendingRibAdmission)),
         "held RIB work requires an explicit refusal: {result:?}"
     );
     assert_eq!(session.fsm.state(), SessionState::Established);

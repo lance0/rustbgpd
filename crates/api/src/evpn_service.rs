@@ -1936,6 +1936,7 @@ mod tests {
                 l3_orphan_nexthops_count: 4,
                 l3_pending_delete_count: 3,
                 drift_recovery_disabled: true,
+                ..Default::default()
             }),
         );
 

@@ -364,6 +364,10 @@ pub enum PeerLifecycleError {
     /// host capability or an address another neighbor holds; nothing changed
     /// (gRPC callers map to `FAILED_PRECONDITION`).
     Precondition(String),
+    /// A command may have been delivered but its reply was lost; the caller
+    /// must not assume nothing happened (gRPC callers map to
+    /// `DEADLINE_EXCEEDED`).
+    DeadlineExceeded(String),
     /// An interface-only neighbor (ADR-0142) is already configured on this
     /// interface (gRPC callers map to `ALREADY_EXISTS`).
     InterfaceOnlyExists(String),
@@ -398,6 +402,7 @@ impl std::fmt::Display for PeerLifecycleError {
             Self::Invalid(message)
             | Self::RestartRequired(message)
             | Self::Precondition(message)
+            | Self::DeadlineExceeded(message)
             | Self::Internal(message) => f.write_str(message),
         }
     }
@@ -601,6 +606,7 @@ impl From<PeerLifecycleError> for CatalogMutationError {
             PeerLifecycleError::Invalid(message) => Self::Invalid(message),
             error @ (PeerLifecycleError::AlreadyExists(_)
             | PeerLifecycleError::InterfaceOnlyExists(_)
+            | PeerLifecycleError::DeadlineExceeded(_)
             | PeerLifecycleError::Internal(_)) => Self::Internal(error.to_string()),
         }
     }

@@ -2277,6 +2277,20 @@ deferral), nor a reload batch that leaves every member's policy unchanged. A
 selection-held session is excluded even when it is sent locally injected
 routes that are exempt from the hold.
 
+A new session can be `Established` with nothing advertised while it waits
+for its initial table. Check the peer and cause in the debug event
+`paced initial table waits for a replay slot`. `replay_cap` means all 64 slots are
+busy. For `proof_budget`, compare `bgp_update_group_recovery_bytes` with
+`bgp_update_group_recovery_limit_bytes{scope="daemon"}`. A smaller table
+can wait behind a larger one even if it would fit. Waiting is not a fallback.
+
+**The queue has no time limit.** When a replay finishes or its session
+ends, the RIB admits waiting peers in arrival order as room permits. A
+session or profile change can also end the wait. The default send hold
+time (480 seconds with the default hold time) applies to a stalled writer,
+not to a waiting peer. A slow reader can keep making progress and hold its
+slot longer.
+
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
 slots normally retires its input in pages. `slot_busy` means another
 departure owns the cursor. `selection_release` means selection deferral may
@@ -2816,7 +2830,7 @@ name it.
 | `bgp_peer_outbound_writer_bytes{peer}` | Encoded UPDATE and marker bytes the session has handed its outbound writer that are not yet written to the socket. Each session caps its unwritten bytes at 655,358 B (just under 640 KiB: two 256 KiB coalesced writes plus one extended message each). Before building each ordinary frame, the session requires room for the negotiated maximum message size; shared frames require room for their exact size. Admission pauses below the cap until completed writes leave enough room, then resumes at the first unsent route. This byte cap excludes the original route payloads and temporary attribute preparation; preparation is released before the session waits for writer space. The RIB's row credit bounds work queued behind the writer. A shared update-group encode stream that a paused member has not yet read is held once per group and not counted here. Reaching the budget is not an error and does not tear the session down while writes keep completing; a peer that stops reading altogether is closed by the RFC 9687 send hold timer or, with `send_hold_time = 0`, by the admission deadline (Cease/8). Sampled with `bgp_peer_outbound_queue_depth`. Series reaped with the peer's other series |
 | `bgp_outbound_writer_bytes` | Sum of `bgp_peer_outbound_writer_bytes` over every session: the encoded outbound backlog the daemon holds |
 | `bgp_peer_update_group{peer}` | Which update group a peer currently belongs to — the "which group is this client in" lookup that `bgp_update_group_members{group}` (member counts) cannot answer. The value is the numeric group id (matches the `group` label of `bgp_update_group_members`), stable while the policy content remains live; reinstalling a fully retired policy gets a new ID; the sentinel `-1` marks a peer on the per-peer/ungrouped fallback path (peer-context policy, Add-Path send, per-client-best on a VPN/RTC session, ORR vantage, negotiated ORF, or slow-peer isolation). Refreshed on every membership change; the peer's series is removed when its outbound registration ends, including session-down and graceful-restart teardown |
-| `bgp_update_group_residue_entries` | Withdrawal residue held for dirty update-group members (group tombstones plus per-member pending withdraws). The resync timer normally drains it; the shipped `BgpUpdateGroupResidueGrowing` alert fires when it has grown for over an hour, which points at a wedged member |
+| `bgp_update_group_residue_entries` | Withdrawal residue held for dirty update-group members (group tombstones plus per-member pending withdraws). While any member of a group is behind, each newly withdrawn prefix adds an entry to the group's shared list, with no size limit. That list is freed only when every member has caught up or its session has ended. A member's own pending withdrawals are freed when that member catches up or its session ends. The resync timer alone frees neither. No withdrawal is lost; the cost is memory. The shipped `BgpUpdateGroupResidueGrowing` alert fires when the count has grown for over an hour, which points at a slow or stuck member. Find that member with `bgp_peer_slow{peer}` (1 while flagged slow) and `bgp_peer_outbound_writer_bytes{peer}` (encoded bytes not yet written to the socket) |
 | `bgp_update_group_recovery_entries` | Unicast/VPN admitted keys retained for dirty or interrupted update-group recovery, including captures in progress. Healthy members retain no key proof |
 | `bgp_update_group_recovery_bytes` | Current recovery capacity charge: fixed ledger/owned headers and exact reserved metadata/key capacities. Freed keys release their charge; deleting a key alone retains capacity. The fixed ledger header remains counted when no proof is retained. Excludes allocator bookkeeping and RSS |
 | `bgp_update_group_recovery_peak_bytes` | Highest recovery capacity reservation charge, including full overlapping replacement allocations and reservations rolled back after allocation refusal. This is a conservative accounting high-water mark, not a cgroup-memory measurement |
@@ -3852,6 +3866,8 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_fdb_nhg_drift_groups_replaced_total` | FDB nexthop groups re-created or replaced after kernel drift. Investigate sustained increases alongside member repairs for competing kernel writers. |
 | `evpn_fdb_nhg_orphans_cleaned_total` | Unreferenced rustbgpd-tagged FDB nexthops removed by ownership-aware garbage collection. Sustained growth outside restart recovery indicates unstable group membership or cleanup churn. |
 | `evpn_fdb_nhg_drift_disabled_total` | Permanent dump failures that disabled FDB-NHG drift recovery for this daemon lifetime. Any increase means automatic repair is unavailable; use the accompanying error to correct kernel support, privilege, or netlink-message failures, then restart the daemon. |
+| `evpn_fdb_nhg_pending_deletes{layer,reason}` | Retired rustbgpd-tagged FDB nexthop IDs waiting for cleanup, split by `layer` (`l2` or `l3`) and `reason` (`held_by_reference` for IDs still named by a live kernel FDB row or surviving group and checked again every 60 seconds (the periodic drift sweep can add one more check in that interval), `delete_failed` for transient kernel delete failures retried on each reconcile pass, and `pending` for newly retired IDs not yet checked by a full kernel FDB and nexthop reference check). Lets operators separate reference-held groups from stuck kernel deletes; one of rustbgpd's own rows can also hold an ID for up to about 60 seconds after a lost kernel reply. |
+| `evpn_fdb_nhg_census_deferred_total` | Nexthop reference checks (full kernel FDB and nexthop dumps) that failed or timed out; cleanup was put off until a complete check succeeds (nothing is deleted without a complete same-pass reference check). |
 | `evpn_single_active_backup_active` | Distinct (VNI, ESI, Ethernet Tag) single-active groups currently retargeted to a backup PE during the post-failover window |
 
 The observed, filtered and installed `evpn_ip_vrf_*` series use the live
@@ -5765,6 +5781,16 @@ Two complementary origination paths exist:
    Type 3 IMET per L2VNI at startup. RFC 7432 §15.1 mobility
    sequencing is automatic. Withdraws fire on FDB age-out / `bridge
    fdb del` and on coordinated shutdown.
+
+Ownership between the two paths: while the daemon originates a route at a key,
+`AddEvpnRoute` and `DeleteEvpnRoute` return `FAILED_PRECONDITION` and change
+nothing. If the daemon later originates a route at a key that a client added
+earlier via the API, the daemon's route replaces the API route and logs a
+warning naming the route. When the daemon later withdraws its route, the
+replaced API route does not come back; the client must add it again. Note one
+limit: the daemon treats an API-injected route carrying a different next hop
+like a route from a remote device, so while that route exists the daemon may
+not advertise that MAC itself.
 
 #### Common operational signals
 

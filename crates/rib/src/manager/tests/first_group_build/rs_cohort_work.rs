@@ -176,7 +176,7 @@ async fn drive(
     let mut tx = Some(tx);
     let mut work = Rejoin::default();
     let mut seen = vec![HashSet::new(); clients.len()];
-    let mut markers = vec![0; clients.len()];
+    let mut markers = vec![Vec::new(); clients.len()];
     let mut total_polls = 0;
     let run = poll_fn(|cx| {
         total_polls += 1;
@@ -189,10 +189,20 @@ async fn drive(
             while let Ok(update) = rx.try_recv() {
                 delivered += update.announce.len();
                 for row in update.announce.iter() {
-                    assert_eq!(markers[index], 0, "route after End-of-RIB");
-                    assert!(seen[index].insert(row.prefix));
+                    let family = match row.prefix {
+                        Prefix::V4(_) => DUAL[0],
+                        Prefix::V6(_) => DUAL[1],
+                    };
+                    assert!(!markers[index].contains(&family), "route after End-of-RIB");
+                    assert_eq!(row.peer, peer_v4(SOURCE));
+                    assert_eq!(row.local_pref(), 100);
+                    assert!(
+                        seen[index].insert(row.prefix),
+                        "joiner {index}: duplicate row"
+                    );
                 }
-                markers[index] += update.end_of_rib.len();
+                assert!(update.unicast_withdrawals().next().is_none());
+                markers[index].extend(update.end_of_rib.iter().copied());
             }
         }
         work.peak_rows = work.peak_rows.max(delivered);
@@ -200,7 +210,7 @@ async fn drive(
         let done = clients
             .iter()
             .zip(&markers)
-            .all(|((_, _, expected), count)| count == expected);
+            .all(|((_, _, expected), ends)| ends.len() >= *expected);
         if done && tx.take().is_some() {
             cx.waker().wake_by_ref();
         }
@@ -211,7 +221,13 @@ async fn drive(
         .expect("rejoin stalled without a wakeup");
     for (index, (_, rows, expected)) in clients.iter().enumerate() {
         assert_eq!(seen[index].len(), *rows, "joiner {index}");
-        assert_eq!(markers[index], *expected, "joiner {index}");
+        assert_eq!(markers[index].len(), *expected, "joiner {index}");
+        for (family, afi_safi) in DUAL.iter().take(*expected).enumerate() {
+            assert!(markers[index].contains(afi_safi), "joiner {index}");
+            for n in 0..u16::try_from(ROWS).unwrap() {
+                assert!(seen[index].contains(&prefixes(n)[family]), "joiner {index}");
+            }
+        }
     }
     work
 }
@@ -888,6 +904,77 @@ fn budget_shape() -> (Published, mpsc::Receiver<OutboundRouteUpdate>, usize) {
     assert!(manager.is_initial_member_replay(receiver(1)));
     let charge = manager.pending_group_admitted.bytes() - before;
     (published, parked, charge)
+}
+
+// Free one replay with no other input to wake the queue. In the budget
+// case only the head needs both families; the IPv4 waiters must not pass it.
+async fn release_one_holder(waiters: u8, budget: bool, down: bool) {
+    let (published, mut parked) = if budget {
+        let (mut published, holder, charge) = budget_shape();
+        let ledger = &mut published.manager.pending_group_admitted;
+        ledger.set_test_daemon_limit(ledger.bytes() + charge * 3 / 2);
+        (published, vec![holder])
+    } else {
+        let mut published = published();
+        let holders = fill_replay_slots(&mut published.manager);
+        (published, holders)
+    };
+    let Published {
+        mut manager,
+        tx,
+        _founder,
+        _dual_founder,
+    } = published;
+    // Admission precedes the first send. Park every holder with a real
+    // page in its channel, not just a reservation.
+    for _ in 0..10_000 {
+        if !manager.service_initial_member_replay() {
+            break;
+        }
+    }
+    assert!(parked.iter().all(|rx| rx.capacity() == 0));
+    let mut clients: Vec<_> = (0..waiters)
+        .map(|i| {
+            let families = if budget && i == 0 { &DUAL[..] } else { &V4[..] };
+            let rx = client(&mut manager, 100 + i, 64, Some(RS_ASN), families);
+            (rx, ROWS * families.len(), families.len())
+        })
+        .collect();
+    settle(&mut manager);
+    assert_eq!(
+        manager.pending_initial_registrations.len(),
+        usize::from(waiters)
+    );
+    assert!(clients.iter().all(|(rx, ..)| rx.is_empty()));
+    if down {
+        tx.try_send(RibUpdate::PeerDown {
+            peer: receiver(1),
+            session_id: 1,
+        })
+        .unwrap();
+    } else {
+        clients.push((parked.swap_remove(0), ROWS, 1));
+    }
+    let work = Box::pin(drive(manager, tx, clients)).await;
+    assert!(work.peak_rows <= REGISTRATION_PAGE_SIZE, "{work:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_one_replay_wakes_slot_and_budget_waiters() {
+    for waiters in [8, 32] {
+        for budget in [false, true] {
+            Box::pin(release_one_holder(waiters, budget, false)).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_peer_down_wakes_slot_and_budget_waiters() {
+    for waiters in [8, 32] {
+        for budget in [false, true] {
+            Box::pin(release_one_holder(waiters, budget, true)).await;
+        }
+    }
 }
 
 // A dual-stack joiner waits for proof budget its table needs. A later IPv4

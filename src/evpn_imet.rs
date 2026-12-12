@@ -269,7 +269,13 @@ async fn inject_imet_route(
     // daemon's IMET controller mutex across this await, so an unbounded
     // wait on a wedged RIB would hold that mutex forever and lock every
     // later EVPN runtime converge out until restart.
-    match send_and_ack(rib_tx, |reply| RibUpdate::InjectEvpn { route, reply }).await {
+    match send_and_ack(rib_tx, |reply| RibUpdate::InjectEvpn {
+        route,
+        origin: rustbgpd_rib::LocalEvpnOrigin::Native,
+        reply,
+    })
+    .await
+    {
         RibAckOutcome::Acked => {
             debug!(?key, vni = vni.as_u32(), "originated Type 3 IMET");
             ImetOriginateOutcome::Originated { key }
@@ -298,7 +304,13 @@ async fn withdraw_imet_key(
 ) -> ImetWithdrawOutcome {
     // Bounded for the same converge-holds-the-mutex reason as
     // [`inject_imet_route`].
-    match send_and_ack(rib_tx, |reply| RibUpdate::WithdrawEvpn { key, reply }).await {
+    match send_and_ack(rib_tx, |reply| RibUpdate::WithdrawEvpn {
+        key,
+        origin: rustbgpd_rib::LocalEvpnOrigin::Native,
+        reply,
+    })
+    .await
+    {
         RibAckOutcome::Acked => {
             debug!(?key, "withdrew Type 3 IMET");
             ImetWithdrawOutcome::Withdrawn { key }
@@ -530,7 +542,7 @@ mod tests {
         let responder = tokio::spawn(async move {
             let mut keys = Vec::new();
             while let Some(msg) = rib_rx.recv().await {
-                if let RibUpdate::InjectEvpn { route, reply } = msg {
+                if let RibUpdate::InjectEvpn { route, reply, .. } = msg {
                     keys.push(route.key());
                     let _ = reply.send(Ok(()));
                 }
@@ -594,7 +606,7 @@ mod tests {
         let responder = tokio::spawn(async move {
             let mut keys = Vec::new();
             while let Some(msg) = rib_rx.recv().await {
-                if let RibUpdate::InjectEvpn { route, reply } = msg {
+                if let RibUpdate::InjectEvpn { route, reply, .. } = msg {
                     keys.push(route.key());
                     let _ = reply.send(Ok(()));
                 }
@@ -699,11 +711,21 @@ mod tests {
             let mut saw_withdraw = false;
             while let Some(msg) = rib_rx.recv().await {
                 match msg {
-                    RibUpdate::InjectEvpn { reply, .. } => {
+                    RibUpdate::InjectEvpn { origin, reply, .. } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "IMET controller must inject with Native origin"
+                        );
                         saw_inject = true;
                         drop(reply);
                     }
-                    RibUpdate::WithdrawEvpn { reply, .. } => {
+                    RibUpdate::WithdrawEvpn { origin, reply, .. } => {
+                        assert_eq!(
+                            origin,
+                            rustbgpd_rib::LocalEvpnOrigin::Native,
+                            "IMET controller must withdraw with Native origin"
+                        );
                         saw_withdraw = true;
                         let _ = reply.send(Ok(()));
                         break;
@@ -932,7 +954,16 @@ mod tests {
             async move {
                 while let Some(msg) = rib_rx.recv().await {
                     match msg {
-                        RibUpdate::InjectEvpn { route, reply } => {
+                        RibUpdate::InjectEvpn {
+                            route,
+                            origin,
+                            reply,
+                        } => {
+                            assert_eq!(
+                                origin,
+                                rustbgpd_rib::LocalEvpnOrigin::Native,
+                                "IMET controller must inject with Native origin"
+                            );
                             tokio::time::sleep(
                                 crate::evpn_ack::RIB_ACK_TIMEOUT
                                     + std::time::Duration::from_secs(1),
@@ -941,7 +972,12 @@ mod tests {
                             installed.lock().unwrap().insert(route.key());
                             let _ = reply.send(Ok(()));
                         }
-                        RibUpdate::WithdrawEvpn { key, reply } => {
+                        RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                            assert_eq!(
+                                origin,
+                                rustbgpd_rib::LocalEvpnOrigin::Native,
+                                "IMET controller must withdraw with Native origin"
+                            );
                             let result = if installed.lock().unwrap().remove(&key) {
                                 Ok(())
                             } else {
