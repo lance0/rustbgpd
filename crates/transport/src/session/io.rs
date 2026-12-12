@@ -929,15 +929,10 @@ impl PeerSession {
                     // Preserve the established hold-timer behavior of ignored
                     // subtypes with a complete, negotiated AFI/SAFI header.
                     // A three-byte body has no SAFI and cannot identify one.
-                    if self
-                        .negotiated
-                        .as_ref()
-                        .is_some_and(|n| n.peer_route_refresh)
-                        && let (Some(afi), Some(safi)) = (
-                            rustbgpd_wire::Afi::from_u16(afi_raw),
-                            safi_raw.and_then(rustbgpd_wire::Safi::from_u8),
-                        )
-                        && self.negotiated_families().contains(&(afi, safi))
+                    if let (Some(afi), Some(safi)) = (
+                        rustbgpd_wire::Afi::from_u16(afi_raw),
+                        safi_raw.and_then(rustbgpd_wire::Safi::from_u8),
+                    ) && self.negotiated_families().contains(&(afi, safi))
                     {
                         self.drive_fsm(Event::RouteRefreshReceived { afi, safi })
                             .await;
@@ -1102,23 +1097,6 @@ impl PeerSession {
                         Message::RouteRefresh(rr) => {
                             self.metrics
                                 .record_message_received(&self.peer_label, "route_refresh");
-                            // Check peer advertised Route Refresh capability
-                            let peer_rr = self
-                                .negotiated
-                                .as_ref()
-                                .is_some_and(|n| n.peer_route_refresh);
-                            if !peer_rr {
-                                let (warn, warning_messages) = self
-                                    .inbound_warning_due(InboundWarningClass::RefreshNotNegotiated);
-                                if warn {
-                                    warn!(
-                                        warning_messages,
-                                        peer = %self.peer_label,
-                                        "ignoring ROUTE-REFRESH from peer without capability"
-                                    );
-                                }
-                                continue;
-                            }
                             // Resolve typed AFI/SAFI — ignore unknown families
                             let (Some(afi), Some(safi)) = (rr.afi(), rr.safi()) else {
                                 let (warn, warning_messages) = self

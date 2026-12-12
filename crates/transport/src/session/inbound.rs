@@ -40,7 +40,6 @@ pub(super) enum InboundWarningClass {
     UnverifiedLinkLocalCompanion,
     UnscopedLinkLocal,
     OtcPolicy,
-    RefreshNotNegotiated,
     RefreshUnknownFamily,
     RefreshUnnegotiatedFamily,
     BorrNotNegotiated,

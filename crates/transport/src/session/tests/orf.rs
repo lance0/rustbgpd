@@ -251,3 +251,27 @@ async fn inbound_orf_group_count_does_not_multiply_commands() {
         drop(rib_rx.try_recv());
     }
 }
+
+/// An ORF speaker need not advertise Route Refresh (RFC 5291 §6). Its
+/// immediate refresh is authorized by OUR advertisement and must reach ORF
+/// processing, not be dropped as an unnegotiated peer capability.
+#[tokio::test]
+async fn inbound_orf_without_peer_route_refresh_reaches_the_rib() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    enter_test_fsm_established(&mut session);
+    let mut neg = negotiated_session(65002, false);
+    neg.peer_route_refresh = false;
+    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(neg));
+    let rr = orf_rr(OrfType::AddressPrefix, one_permit_entry());
+    session
+        .read_buf
+        .buf
+        .extend_from_slice(&rustbgpd_wire::encode_message(&Message::RouteRefresh(rr)).unwrap());
+    session.process_read_buffer().await;
+    let msg = rib_rx.try_recv().expect("PeerOrfUpdate should be emitted");
+    assert!(
+        matches!(msg.unmetered(), RibUpdate::PeerOrfUpdate { .. }),
+        "expected PeerOrfUpdate"
+    );
+}
