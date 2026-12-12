@@ -1155,7 +1155,12 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         ),
     )
     .expect("write bridge batch");
-    run("bridge", &["-batch", batch_path.to_str().unwrap()]);
+    let batch = run("bridge", &["-batch", batch_path.to_str().unwrap()]);
+    assert!(
+        batch.status.success(),
+        "bridge batch writing the wrong-kind rows failed: {}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
     let _ = std::fs::remove_file(&batch_path);
 
     let mut kind_repaired_total = 0u64;
