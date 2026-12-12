@@ -1147,7 +1147,7 @@ fn answer_rib(
             let _ = reply.send(None);
         }
         RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-            let _ = reply.send(Ok(()));
+            let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
         }
         RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
             let _ = reply.send(match cohort_reply {

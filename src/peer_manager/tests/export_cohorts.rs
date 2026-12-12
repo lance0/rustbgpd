@@ -2052,7 +2052,9 @@ async fn promoted_failure_restores_prior_units_and_skips_later_pairs() {
         while let Some(update) = recv_after_clean_restore(&mut rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    reply.send(Ok(())).unwrap();
+                    reply
+                        .send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged))
+                        .unwrap();
                 }
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
@@ -2115,18 +2117,27 @@ async fn promoted_failure_restores_prior_units_and_skips_later_pairs() {
 }
 
 #[tokio::test]
-async fn dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
+async fn mixed_import_dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
+    assert_only_initial_pair_prepares(false).await;
+}
+
+#[tokio::test]
+async fn restore_does_not_promote_a_second_export_only_pair() {
+    assert_only_initial_pair_prepares(true).await;
+}
+
+async fn assert_only_initial_pair_prepares(restore: bool) {
     let mut manager = test_peer_manager();
     let (tx, mut rx) = mpsc::channel(16);
     manager.rib_tx = tx;
-    let peers = [1, 2, 3, 4, 5, 6, 7, 8].map(rollback_peer);
+    let peers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(rollback_peer);
     let dataset = super::wait_sites::dataset_policy_chain();
     let mut targets = Vec::new();
     for (i, address) in peers.into_iter().enumerate() {
         insert_test_managed_peer(
             &mut manager,
             address,
-            established_export_policy_test_session(address, Arc::default(), None),
+            acking_counted_policy_handle(address, Arc::default()),
             false,
         );
         let mut target = export_pair_target(address, i / 2);
@@ -2135,6 +2146,10 @@ async fn dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
             1 => peer.export_policy = Some(dataset.clone()),
             2 => target.export_policy = Some(dataset.clone()),
             3 => peer.transport_config.per_client_best = true,
+            4 if !restore => {
+                target.import_policy =
+                    Some(validation_policy_chain(ImportValidationDependency::Rpki));
+            }
             _ => {}
         }
         targets.push(target);
@@ -2145,7 +2160,9 @@ async fn dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
             match cmd {
                 RibUpdate::PrepareExportPolicyDestination { peer, reply, .. } => {
                     assert_eq!(peer.addr(), peers[0]);
-                    reply.send(Ok(())).unwrap();
+                    reply
+                        .send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged))
+                        .unwrap();
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     reply
@@ -2164,10 +2181,17 @@ async fn dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
         }
         batches
     });
-    manager
-        .apply_resolved_policy_snapshot(targets)
-        .await
-        .unwrap();
+    if restore {
+        manager
+            .restore_resolved_policy_snapshot(targets, false, OperatorReadAdmission::Served)
+            .await
+            .unwrap();
+    } else {
+        manager
+            .apply_resolved_policy_snapshot(targets)
+            .await
+            .unwrap();
+    }
     for peer in peers {
         manager.delete_peer(key(peer), false).await.unwrap();
     }
@@ -2177,7 +2201,8 @@ async fn dataset_and_per_client_best_pairs_stay_on_the_authoritative_walk() {
         vec![
             peers[2..4].to_vec(),
             peers[4..6].to_vec(),
-            peers[6..].to_vec()
+            peers[6..8].to_vec(),
+            peers[8..].to_vec()
         ]
     );
 }
@@ -3406,7 +3431,9 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
                         if peer.addr() == first
                             && !matches!(layout.preparation, PairPreparation::Refused)
                         {
-                            reply.send(Ok(())).unwrap();
+                            reply
+                                .send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged))
+                                .unwrap();
                         } else {
                             reply.send(Err("no preparation".into())).unwrap();
                         }

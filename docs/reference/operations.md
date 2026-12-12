@@ -1149,10 +1149,12 @@ These still wait until the walk or rollback has ended:
   of an interface-only neighbor, configuration changes and peer lifecycle
   commands.
 
-One wait has no unit boundary: the shared transition of the largest group
-of peers that make the same export change, reported as
-`cohort_rib_transition_us`. Session events and BFD changes wait for it;
-link-state changes, readiness and admitted reads do not.
+Each shared export transition runs without a unit boundary. Session events
+and BFD changes wait for that pair, not for all pairs together. Link-state
+changes, readiness and admitted reads continue. `cohort_rib_transition_us`
+sums these waits; `cohort_targets` counts only the initial, largest pair.
+If preparation already sees a change in which prefixes a later pair permits,
+that pair stays in batches of at most 100 sessions.
 
 The `reload generation phase timing` line reports this service:
 `owned_wait_service_gap_max_us` is the longest interval in which no session

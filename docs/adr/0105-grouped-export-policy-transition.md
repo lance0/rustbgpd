@@ -1212,9 +1212,15 @@ families each registration can send. For example, a peer can negotiate
 IPv6 without a usable IPv6 next hop. Peers with different sendable
 families can switch together and then require separate RIB batches.
 
-If preparation fails for an additional pair, it keeps the previous
-100-member steps. If the RIB hands the clean transition back before
-moving anyone, the manager
+A filter edit can change the number of permitted prefixes, the denied
+keys or the source of an advertised route. When Prepare sees an incompatible
+pair or row, the initial cohort still takes the fenced check. A later pair
+keeps the 100-member steps before any of its sessions switch. Its first
+batch can adopt the staged table. The manager releases any unused preparation
+by ID when that pair settles, including on failure. A successful check is
+not a promise: routes can change before the fenced comparison.
+
+If the RIB hands the clean transition back before moving anyone, the manager
 sends the already switched members in authoritative batches of at most 100
 without reinstalling session policy. A partial commit sends only deferred
 members to the paced walk. A missing commit reply is not a handoff: the

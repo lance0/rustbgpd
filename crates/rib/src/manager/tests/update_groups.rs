@@ -6690,7 +6690,7 @@ async fn cold_registration_and_policy_use_one_destination_in_both_orders() {
         let (tx, rx) = mpsc::channel(8);
         manager.rx = rx;
         let actor = tokio::spawn(manager.run_actor());
-        assert_eq!(preparation.unwrap().await.unwrap(), Ok(()));
+        preparation.unwrap().await.unwrap().expect("staged");
         let prefixes_len = prefixes.len();
         let mut remaining: std::collections::HashSet<_> =
             prefixes.into_iter().map(Prefix::V4).collect();

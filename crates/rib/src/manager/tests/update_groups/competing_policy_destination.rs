@@ -79,7 +79,10 @@ fn acknowledge_founders_destination(manager: &mut RibManager, peer: PeerId) {
     while manager.first_group_build.is_some() {
         manager.advance_first_group_build();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     assert!(manager.paced_policy_destination.is_some());
     assert_eq!(
         manager.paced_policy_destination,
@@ -677,7 +680,10 @@ async fn queued_distinct_policy_allows_old_policy_update_during_paced_prepare_re
     while manager.first_group_build.is_some() {
         manager.advance_first_group_build();
     }
-    assert_eq!(prepared.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        prepared.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     let held = manager.paced_policy_destination.unwrap();
     assert_eq!(manager.group_ribs[&held].table.len(), ROWS as usize);
     let old = manager.grouped_member_of(members[0]).unwrap();

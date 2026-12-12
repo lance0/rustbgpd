@@ -151,7 +151,7 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     classes: Box<RuleClasses>,
     pub(in crate::manager) probe: Option<crate::manager::distribution::PrestagedTransitionProbe>,
     /// Keys failing a drift check as of their last visit.
-    failed: ShardedMap<(Prefix, u32), &'static str>,
+    pub(in crate::manager) failed: ShardedMap<(Prefix, u32), &'static str>,
     /// The keys of `failed` whose term is [`RS_CONTROL_CHANGED`], so the
     /// fenced re-check finds the preferred cause without a scan.
     rs_control_failed: ShardedMap<(Prefix, u32), ()>,
@@ -734,7 +734,13 @@ impl RibManager {
                 continue;
             }
             match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
-                Err(term) => prestaged.fail(key, term),
+                Err(term) => {
+                    prestaged.fail(key, term);
+                    // Stop at this key. A partial proof can never be consumed
+                    // as complete if the initial cohort proceeds under fence.
+                    prestaged.cursor = slot + 1;
+                    return Some(prestaged.cursor == prestaged.initial_slots);
+                }
                 Ok(InventoryEntry::Unchanged) => {}
                 Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if prestaged.announce.capacity() == 0 {

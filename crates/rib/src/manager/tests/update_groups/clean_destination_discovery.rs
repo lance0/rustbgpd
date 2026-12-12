@@ -68,7 +68,10 @@ fn cold_discovery_is_paged_on_prepare_and_fenced_rollback() {
             while manager.pending_destination_prestage.is_some() {
                 counted_turn(|| manager.advance_destination_prestage(), &mut prepare_max);
             }
-            assert_eq!(response.try_recv().unwrap(), Ok(()));
+            assert_eq!(
+                response.try_recv().unwrap(),
+                Ok(crate::update::DestinationPreparation::Staged)
+            );
             assert!(visits() - before >= rows as usize);
             assert_eq!(manager.group_ribs[&destination].table.len(), rows as usize);
 
@@ -220,7 +223,10 @@ fn edits_behind_discovery_match_synchronous_exports_forward_and_back() {
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     for policy in [&next, &old] {
         commit_fenced(&mut manager, &peers, policy);
         control

@@ -294,7 +294,7 @@ fn spawn_generation_rib(
                     let _ = reply.send(Ok(receipts));
                 }
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::PublishDampeningOwners { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -6513,7 +6513,7 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
                     let _ = reply.send(Ok(receipts));
                 }
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::QueryPeerRetainedStale { reply, .. } => {
                     let _ = reply.send(0);

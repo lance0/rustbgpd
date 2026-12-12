@@ -210,7 +210,7 @@ fn answer(update: RibUpdate) {
             let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
         }
         RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-            let _ = reply.send(Ok(()));
+            let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
         }
         RibUpdate::PublishDampeningOwners { reply, .. } => {
             let _ = reply.send(Ok(()));
@@ -2167,7 +2167,9 @@ async fn only_a_prepare_timeout_skips_later_promotions() {
                     RibUpdate::PrepareExportPolicyDestination { mut reply, .. } => {
                         attempts += 1;
                         if attempts != 2 {
-                            reply.send(Ok(())).unwrap();
+                            reply
+                                .send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged))
+                                .unwrap();
                         } else if timeout {
                             reply.closed().await;
                         } else {
@@ -2178,7 +2180,7 @@ async fn only_a_prepare_timeout_skips_later_promotions() {
                         match &other {
                             RibUpdate::ReplacePeerExportPolicies { .. } => commits.push("clean"),
                             RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. } => {
-                                commits.push("batch")
+                                commits.push("batch");
                             }
                             _ => {}
                         }
@@ -2212,7 +2214,7 @@ async fn only_a_prepare_timeout_skips_later_promotions() {
             .gather()
             .iter()
             .filter(|f| f.name() == "bgp_rib_paced_fallback_total")
-            .flat_map(|f| f.get_metric())
+            .flat_map(prometheus::proto::MetricFamily::get_metric)
             .filter(|m| {
                 let label = |name, value| {
                     m.get_label()

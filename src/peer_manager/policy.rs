@@ -2520,7 +2520,7 @@ impl PeerManager {
                 context,
                 require_clean_convergence,
                 phases,
-                false,
+                None,
             )
             .await
         else {
@@ -2907,7 +2907,7 @@ impl PeerManager {
         require_clean_convergence: bool,
         applied: &mut Vec<CapturedResolvedPolicy>,
         phases: &mut PolicySnapshotPhaseTimings,
-    ) -> Result<(), PolicySnapshotFailure> {
+    ) -> Result<Option<std::num::NonZeroU64>, PolicySnapshotFailure> {
         if context.preparation_timed_out
             || members.len() < 2
             || context.install != rustbgpd_transport::ImportPolicyInstall::Change
@@ -2919,19 +2919,19 @@ impl PeerManager {
                 })
             })
         {
-            return Ok(());
+            return Ok(None);
         }
         // The unit groups equal installed and target chains. Never borrow
         // an occupied table on the strength of mutable dataset identity.
         let Some((old, new)) = self.local_export_only_policy_pair(&members[0]) else {
-            return Ok(());
+            return Ok(None);
         };
         if old
             .iter()
             .chain(new)
             .any(|chain| chain.compiled().referenced_datasets().next().is_some())
         {
-            return Ok(());
+            return Ok(None);
         }
         let selection_started = Instant::now();
         let mask = self
@@ -2943,17 +2943,18 @@ impl PeerManager {
             .zip(&mask)
             .filter_map(|(target, &selected)| selected.then_some(target))
             .collect();
+        let mut release = None;
         let result = Box::pin(self.try_apply_export_only_policy_cohort(
             &cohort,
             context,
             require_clean_convergence,
             phases,
-            true,
+            Some(&mut release),
         ))
         .await;
         self.operator_read_seam = super::OperatorReadSeam::CommitBatches;
         match result {
-            None => return Ok(()),
+            None => return Ok(release),
             Some(Ok(priors)) => applied.extend(priors),
             Some(Err(error)) => {
                 // The cohort has already unwound itself. Restore only earlier
@@ -2980,7 +2981,7 @@ impl PeerManager {
         let mut selected = mask.into_iter();
         members.retain(|_| !selected.next().expect("one selection per member"));
         context.forward.progressed();
-        Ok(())
+        Ok(None)
     }
 
     /// Apply targets as units, in the supplied order of each unit's first
@@ -3057,7 +3058,7 @@ impl PeerManager {
         // Captured priors, in application order, for peers actually mutated.
         let mut applied: Vec<CapturedResolvedPolicy> = Vec::new();
         for (pair, mut members) in units {
-            if pair.is_some() {
+            let release = if pair.is_some() {
                 self.promote_export_pair(
                     &mut members,
                     context,
@@ -3065,19 +3066,28 @@ impl PeerManager {
                     &mut applied,
                     phases,
                 )
-                .await?;
-            }
+                .await?
+            } else {
+                None
+            };
             if !members.is_empty() {
-                applied = self
+                let result = self
                     .apply_remaining_policy_unit(
-                        (pair, members),
+                        (pair, &members),
                         applied,
                         context,
                         require_clean_convergence,
                         &mut phases.refresh_count,
                         (total_targets, &mut progress),
                     )
-                    .await?;
+                    .await;
+                // Give the first batch a chance to adopt the staged table.
+                // Settle its exact preparation even on failure or a skipped batch.
+                if release.is_some() {
+                    self.discard_prepared_export_destination(&members[0], release)
+                        .await;
+                }
+                applied = result?;
             }
         }
         Ok(applied)
@@ -3091,7 +3101,7 @@ impl PeerManager {
     )]
     async fn apply_remaining_policy_unit(
         &mut self,
-        (pair, members): (Option<usize>, Vec<ResolvedPeerPolicy>),
+        (pair, members): (Option<usize>, &[ResolvedPeerPolicy]),
         mut applied: Vec<CapturedResolvedPolicy>,
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
@@ -3411,8 +3421,9 @@ impl PeerManager {
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
         phase_timings: &mut PolicySnapshotPhaseTimings,
-        remainder: bool,
+        release: Option<&mut Option<std::num::NonZeroU64>>,
     ) -> Option<Result<Vec<CapturedResolvedPolicy>, PolicySnapshotFailure>> {
+        let remainder = release.is_some();
         if targets.len() < 2 {
             return None;
         }
@@ -3483,9 +3494,9 @@ impl PeerManager {
                     .await
                     .is_err()
                 {
-                    return false;
+                    return None;
                 }
-                matches!(reply_rx.await, Ok(Ok(())))
+                reply_rx.await.ok()?.ok()
             };
             self.operator_read_seam = super::OperatorReadSeam::Prestage;
             let prepared = self
@@ -3506,7 +3517,20 @@ impl PeerManager {
             // Consume a queued task exit before capturing the first session
             // handle. The preceding RIB wait served reads, not session events.
             self.serve_walk_events(&mut context.forward).await;
-            prepared.unwrap_or(false)
+            let outcome = prepared.flatten();
+            if let Some(release) = release
+                && outcome == Some(rustbgpd_rib::update::DestinationPreparation::InventoryRejected)
+            {
+                use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
+                self.metrics.record_rib_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::InventoryRejected,
+                );
+                *release = preparation;
+                false
+            } else {
+                outcome.is_some()
+            }
         };
         info!(
             cohort_targets = targets.len(),

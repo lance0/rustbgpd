@@ -1182,6 +1182,16 @@ impl PeerExportPolicyRestoreReceipt {
     }
 }
 
+/// A completed destination can serve an ordinary batch even when the
+/// unfenced comparison already rules out a clean transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DestinationPreparation {
+    /// No known mismatch. The fenced commit still checks the live rows.
+    Staged,
+    /// Keep the staged table, but do not promote another cohort.
+    InventoryRejected,
+}
+
 /// Result of attempting an optimized export-policy cohort transition.
 ///
 /// A whole-cohort handoff is fail-closed: the RIB has removed every uncommitted destination
@@ -4331,9 +4341,8 @@ pub enum RibUpdate {
         peer: PeerId,
         /// The destination export chain (`None` = permit-all resolved).
         export_policy: Option<PolicyChain>,
-        /// Resolves once the destination is fully staged, or with the
-        /// reason the preparation was skipped.
-        reply: oneshot::Sender<Result<(), String>>,
+        /// Both successful outcomes retain the table until adoption or discard.
+        reply: oneshot::Sender<Result<DestinationPreparation, String>>,
     },
     /// Release an unused prepared destination when its cohort fails or its
     /// individual admission walk settles. A scoped release identifies the

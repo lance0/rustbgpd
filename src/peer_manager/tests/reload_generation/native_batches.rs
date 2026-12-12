@@ -54,26 +54,13 @@ async fn relay_policy_batches(
     }
 }
 
-/// Both edits retag every route. Thus inventory announces count actual rows
-/// compared, including the cold batch, not the number of mailbox commands.
-async fn two_pair_inventory(members: usize) -> (u64, u64) {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let writer = log.reopen().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.try_clone().unwrap())
-        .finish();
-    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let size = (members * 2).to_string();
-    let fixture = generated_scenario_fixture(&size, &size, &[("GEN_EXPORT_PAIRS", "2")]);
-    let mut harness = GenerationHarness::new(&fixture.load());
+async fn register_inventory(
+    harness: &mut GenerationHarness,
+) -> Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>> {
     harness.rib.abort();
     let (tx, rx) = mpsc::channel(64);
     harness.mgr.rib_tx = tx.clone();
-    let rib = tokio::spawn(
+    harness.rib = tokio::spawn(
         rustbgpd_rib::RibManager::new(
             rx,
             mpsc::channel(1).1,
@@ -104,7 +91,27 @@ async fn two_pair_inventory(members: usize) -> (u64, u64) {
             .unwrap();
         receivers.push(receiver);
     }
-    let _source = seed_inventory(&tx).await;
+    receivers
+}
+
+/// Both edits retag every route. Thus inventory announces count actual rows
+/// compared, including the cold batch, not the number of mailbox commands.
+async fn two_pair_inventory(members: usize) -> (u64, u64) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let size = (members * 2).to_string();
+    let fixture = generated_scenario_fixture(&size, &size, &[("GEN_EXPORT_PAIRS", "2")]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let mut receivers = register_inventory(&mut harness).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx).await;
     let check_rows = |receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>]| {
         for receiver in receivers {
             let mut received = 0;
@@ -131,7 +138,6 @@ async fn two_pair_inventory(members: usize) -> (u64, u64) {
     assert_eq!(receipt.policy_updated, members * 2);
     check_rows(&mut receivers);
     harness.shutdown().await;
-    rib.abort();
 
     let mut synchronous = 0;
     let mut prestaged = 0;
@@ -147,6 +153,168 @@ async fn two_pair_inventory(members: usize) -> (u64, u64) {
         }
     }
     (synchronous, prestaged)
+}
+
+#[tokio::test]
+async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
+    let fixture = generated_scenario_fixture(
+        "501",
+        "501",
+        &[("GEN_EXPORT_PAIRS", "2"), ("GEN_FILTER_COUNT", "1")],
+    );
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let mut receivers = register_inventory(&mut harness).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx).await;
+    let (relay, mut rx) = mpsc::channel(32);
+    let rib = std::mem::replace(&mut harness.mgr.rib_tx, relay);
+    let counters = harness.counters.clone();
+    let observer = tokio::spawn(async move {
+        let second = counters.keys().nth(251).copied().unwrap();
+        let installed = || {
+            counters
+                .range(second..)
+                .map(|(_, session)| session.export_installs.load(Ordering::SeqCst))
+                .sum::<u32>()
+        };
+        let mut steps = Vec::new();
+        while let Some(mut update) = rx.recv().await {
+            match &mut update {
+                RibUpdate::PrepareExportPolicyDestination { peer, reply, .. }
+                    if peer.addr() >= second =>
+                {
+                    let (tx, result) = oneshot::channel();
+                    let caller = std::mem::replace(reply, tx);
+                    rib.send(update).await.unwrap();
+                    let answer = result.await.unwrap();
+                    steps.push(("prepare", 0, installed()));
+                    caller.send(answer).unwrap();
+                    continue;
+                }
+                RibUpdate::ReplacePeerExportPolicies { replacements, .. } => {
+                    steps.push(("clean", replacements.len(), installed()));
+                }
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
+                    if replacements[0].peer.addr() >= second =>
+                {
+                    steps.push(("batch", replacements.len(), installed()));
+                }
+                _ => {}
+            }
+            rib.send(update).await.unwrap();
+        }
+        steps
+    });
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    harness.shutdown().await;
+    assert_eq!(
+        observer.await.unwrap(),
+        [
+            ("clean", 251, 0),
+            ("prepare", 0, 0),
+            ("batch", 100, 100),
+            ("batch", 100, 200),
+            ("batch", 50, 250)
+        ]
+    );
+    for receiver in &mut receivers {
+        let mut withdrawn = 0;
+        while let Ok(update) = receiver.try_recv() {
+            withdrawn += update.withdraw.len();
+        }
+        assert_eq!(withdrawn, 1);
+    }
+}
+
+#[tokio::test]
+async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
+    let fixture = generated_scenario_fixture(
+        "203",
+        "203",
+        &[("GEN_EXPORT_PAIRS", "2"), ("GEN_FILTER_COUNT", "1")],
+    );
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let _receivers = register_inventory(&mut harness).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx).await;
+    let (relay, mut rx) = mpsc::channel(32);
+    let rib = std::mem::replace(&mut harness.mgr.rib_tx, relay);
+    let prior: Vec<_> = harness
+        .mgr
+        .peers
+        .iter()
+        .map(|(key, managed)| {
+            (
+                harness.mgr.rib_peer_of(key),
+                managed
+                    .export_policy
+                    .as_ref()
+                    .map(PolicyChain::compiled_shared),
+            )
+        })
+        .collect();
+    // Reject member 101 after the first batch of 100 has taken the table.
+    let second = *harness.counters.keys().nth(102).unwrap();
+    let failing = *harness.counters.keys().next_back().unwrap();
+    harness.counters[&failing]
+        .reject_export_updates
+        .store(1, Ordering::SeqCst);
+    let observer = tokio::spawn(async move {
+        let mut id = None;
+        let mut batches = Vec::new();
+        let mut settled = 0;
+        while let Some(update) = rx.recv().await {
+            match &update {
+                RibUpdate::PrepareExportPolicyDestination {
+                    preparation, peer, ..
+                } if peer.addr() >= second => {
+                    id = *preparation;
+                }
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
+                    if replacements[0].peer.addr() >= second =>
+                {
+                    batches.push(replacements.len());
+                }
+                RibUpdate::DiscardPreparedExportPolicyDestination { prepared_batch, .. }
+                    if id.is_some() && *prepared_batch == id =>
+                {
+                    settled += 1;
+                }
+                _ => {}
+            }
+            rib.send(update).await.unwrap();
+        }
+        (rib, batches, settled)
+    });
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+            if error.contains("injected export-policy apply failure")),
+        "{outcome:?}"
+    );
+    harness.shutdown().await;
+    let (rib, batches, settled) = observer.await.unwrap();
+    assert_eq!(batches, [100]);
+    assert_eq!(settled, 1);
+    for (peer, chain) in prior {
+        assert_eq!(
+            rib_installed_export_chain(&rib, peer).await,
+            chain,
+            "{peer}"
+        );
+    }
 }
 
 const INVENTORY_ROWS: u8 = 128;
