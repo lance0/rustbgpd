@@ -1113,6 +1113,28 @@ impl DirtyLeaver {
     }
 }
 
+/// Explain reads the set that admission reads. Reading the empty private table
+/// instead reports a prefix the peer holds as withheld by its limit.
+#[test]
+fn limited_dirty_leaver_explains_its_held_prefixes() {
+    let mut leaver = DirtyLeaver::new(2, false);
+    leaver.announce(Afi::Ipv4, 2..3);
+    for (index, expected) in [
+        (0, crate::update::ExplainDecision::Advertise),
+        (1, crate::update::ExplainDecision::Advertise),
+        (2, crate::update::ExplainDecision::Deny),
+    ] {
+        let prefix = install_route(Afi::Ipv4, index, leaver.source).prefix;
+        let explained =
+            super::outbound_prefix_limits::explain_export(&mut leaver.manager, leaver.peer, prefix);
+        assert_eq!(
+            explained.decision, expected,
+            "{prefix}: {:?}",
+            explained.reasons
+        );
+    }
+}
+
 /// The neighbor row counts what the peer holds, not its empty private table.
 #[test]
 fn limited_dirty_leaver_reports_its_held_usage() {
