@@ -615,6 +615,16 @@ impl LazyRibBudget {
     }
 }
 
+/// An open outer import-retention scope, which is one operator edit or one
+/// step of a sequential reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportRetentionScope {
+    Open,
+    /// The edit changes an export policy and found room in the RIB's queue,
+    /// so it does not wait for room again.
+    RibHadRoom,
+}
+
 /// Per-transaction state of one resolved policy snapshot: the RIB budgets its
 /// walks share, the clean-convergence retry window, and the operator-read
 /// admission its owner decided at entry.
@@ -854,7 +864,11 @@ fn import_refresh_refusal(peer_key: &PeerKey) -> String {
     )
 }
 
-/// Whether the session answered an install of a chain it does not run by
+fn unsettled_export(peer: &PeerKey) -> String {
+    format!("dataset dependent {peer} has unsettled policy refresh work (export)")
+}
+
+/// Whether the session answered an import install of a chain it does not run by
 /// refusing it before any change, so it still runs the chain it had. The
 /// refusal of a restore is never one of these: there the session keeps the
 /// chain that was to be removed.
@@ -2142,10 +2156,94 @@ impl PeerManager {
     /// so an outer entry is the only thing that settles.
     pub(super) fn begin_import_retention_scope(&mut self) {
         debug_assert!(
-            !self.import_retention_scope_open,
+            self.import_retention_scope.is_none(),
             "import-retention scopes do not nest; use the inner variant"
         );
-        self.import_retention_scope_open = true;
+        self.import_retention_scope = Some(ImportRetentionScope::Open);
+    }
+
+    /// Refuse an edit that changes an export policy while the RIB's queue
+    /// stays full for [`PEER_POLICY_UPDATE_TIMEOUT`]. Past this point its
+    /// sessions hold the new policy while the RIB command that installs it
+    /// waits for room, for up to the owner's whole budget. Called before the
+    /// edit's first effect, so a refusal leaves nothing to undo.
+    ///
+    /// The outer edit waits at most once, however many neighbors or steps it
+    /// has: its scope remembers the answer. The queue can fill again
+    /// afterwards; the RIB commands themselves then wait as before. An edit
+    /// without a scope is not checked here (see
+    /// [`Self::set_honor_graceful_shutdown`]), nor is a restore, which must
+    /// run whatever the queue holds.
+    pub(super) async fn require_rib_room(
+        &mut self,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), PolicySnapshotFailure> {
+        if self.import_retention_scope != Some(ImportRetentionScope::Open) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.rib_room_checks += 1;
+        }
+        let rib_tx = self.rib_tx.clone();
+        let failure = match self
+            .await_with_readiness_budget(
+                async move { rib_tx.reserve().await.is_ok() },
+                PEER_POLICY_UPDATE_TIMEOUT,
+                operator_reads,
+            )
+            .await
+        {
+            Some(true) => {
+                self.import_retention_scope = Some(ImportRetentionScope::RibHadRoom);
+                return Ok(());
+            }
+            Some(false) => "RIB manager unavailable".to_string(),
+            None => format!(
+                "the RIB's queue had no room for {PEER_POLICY_UPDATE_TIMEOUT:?}; retry once it \
+                 has drained"
+            ),
+        };
+        Err(PolicySnapshotFailure::rejected_code(
+            RuntimeConfigPolicyFailureCode::PreflightRejected,
+            format!("export policy change refused before any effect: {failure}"),
+        ))
+    }
+
+    /// Whether installing `export_policy` on `peer_key` sends the RIB an
+    /// export-policy command: the policy differs, or an earlier install or
+    /// RIB command is still owed.
+    pub(super) fn export_step_owed(
+        &self,
+        peer_key: &PeerKey,
+        export_policy: Option<&PolicyChain>,
+    ) -> bool {
+        self.peers.get(peer_key).is_some_and(|managed| {
+            managed.export_install_unknown
+                || managed.pending_export_apply
+                || managed.export_policy.as_ref() != export_policy
+        })
+    }
+
+    /// [`Self::require_rib_room`] for resolved `targets`, which are compared
+    /// only while the edit's scope still has to ask.
+    pub(super) async fn require_rib_room_for(
+        &mut self,
+        targets: &[ResolvedPeerPolicy],
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), PolicySnapshotFailure> {
+        if self.import_retention_scope == Some(ImportRetentionScope::RibHadRoom) {
+            return Ok(());
+        }
+        if targets.iter().any(|target| {
+            self.export_step_owed(
+                &PeerKey::new(target.address, target.interface.clone()),
+                target.export_policy.as_ref(),
+            )
+        }) {
+            self.require_rib_room(operator_reads).await?;
+        }
+        Ok(())
     }
 
     /// End the outer import-retention scope. A failed operation drops the
@@ -2156,8 +2254,8 @@ impl PeerManager {
         &mut self,
         committed: bool,
     ) -> Result<(), PolicySnapshotFailure> {
-        debug_assert!(self.import_retention_scope_open);
-        self.import_retention_scope_open = false;
+        debug_assert!(self.import_retention_scope.is_some());
+        self.import_retention_scope = None;
         if !committed {
             self.pending_import_retention.clear();
             return Ok(());
@@ -2174,7 +2272,7 @@ impl PeerManager {
     /// import-retention scope, so it must not drain one it happens to run
     /// inside; a config transaction likewise owns the next boundary.
     async fn commit_standalone_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
-        if self.import_retention_scope_open || self.config_snapshot_staged {
+        if self.import_retention_scope.is_some() || self.config_snapshot_staged {
             return Ok(());
         }
         self.commit_import_retention().await
@@ -2328,6 +2426,8 @@ impl PeerManager {
             phases.preflight_us = elapsed_us(preflight_started);
             preflight
                 .map_err(|error| PolicySnapshotFailure::rejected_code(error.code, error.message))?;
+            self.require_rib_room_for(&targets, context.operator_reads)
+                .await?;
         }
         // The presence proofs share one absolute budget among themselves.
         // The walks that follow are stall-bounded from their own first RIB
@@ -3426,26 +3526,20 @@ impl PeerManager {
                 )
                 .await
             };
-            let refused = refused_unchanged(context.install, &apply_result);
             if let Err(error) = apply_result {
                 if prestaged {
                     self.discard_prepared_export_destination(targets[0], None)
                         .await;
                 }
                 // A missing export acknowledgement can mean NEW reached
-                // registration. For an export-only forward change the shared
-                // restore must then cover both the session and its RIB.
+                // registration. The shared restore must then cover the RIB as
+                // well as both session chains.
                 //
                 // A restore's prior chains are the candidate it is removing,
                 // so a failed restore reasserts neither: the failing member's
                 // export install stays unknown and the outcome is ambiguous.
-                //
-                // A refused forward change left the prior chain installed, so
-                // there is nothing to reassert. Asking the same busy session
-                // again would only add a second refusal.
                 let restoring = context.install == rustbgpd_transport::ImportPolicyInstall::Restore;
                 let include_in_restore = !restoring
-                    && !import_changed
                     && matches!(
                         error,
                         rustbgpd_transport::PeerCommandError::TimedOut { .. }
@@ -3456,7 +3550,7 @@ impl PeerManager {
                         "{} export restore failed and is not unwound",
                         target.address
                     ))
-                } else if include_in_restore || refused {
+                } else if include_in_restore {
                     Ok(())
                 } else {
                     let restore_commands = self
@@ -3485,8 +3579,10 @@ impl PeerManager {
                 // LAN-462: the failing member's import chain was already
                 // acknowledged (and bookkeeping advanced) during setup, so
                 // reassert its prior import chain too, unwinding in reverse
-                // of the import-then-export forward order.
-                let failing_import_restore = if import_changed && !restoring {
+                // of the import-then-export forward order. The shared restore
+                // does both for a member it covers.
+                let failing_import_restore = if import_changed && !restoring && !include_in_restore
+                {
                     let import_restore_commands = self
                         .peers
                         .get(peer_key)
@@ -3600,33 +3696,18 @@ impl PeerManager {
                 if include_in_restore {
                     captured.push(prior);
                 }
-                let nothing_applied = captured.is_empty() && !import_changed;
                 let prior_restore = self
                     .restore_resolved_policies(captured, context, require_clean_convergence)
                     .await;
                 let prior_restore_code = prior_restore.as_ref().err().map(|error| error.code);
                 let prior_restore = prior_restore.map_err(|error| error.to_string());
-                let code = if refused {
-                    RuntimeConfigPolicyFailureCode::PreflightRejected
-                } else {
-                    RuntimeConfigPolicyFailureCode::SessionApplyRejected
-                };
                 let restore_error = [failing_restore, failing_import_restore, prior_restore]
                     .into_iter()
                     .filter_map(Result::err)
                     .reduce(|folded, error| format!("{folded}; {error}"));
                 return Some(Err(match restore_error {
-                    // The first member refused before any chain changed.
-                    None if refused && nothing_applied => PolicySnapshotFailure::rejected_code(
-                        code,
-                        format!(
-                            "failed to apply resolved policy to {}: export: {}",
-                            target.address,
-                            install_refusal(peer_key, &error)
-                        ),
-                    ),
                     None => PolicySnapshotFailure::compensated_code(
-                        code,
+                        RuntimeConfigPolicyFailureCode::SessionApplyRejected,
                         format!(
                             "failed to apply resolved policy to {}: export: {error}; already-applied peers restored",
                             target.address
@@ -5647,177 +5728,6 @@ impl PeerManager {
         }
     }
 
-    /// LAN-305: dependency-scoped refresh after dataset content swaps.
-    /// Mirrors [`Self::soft_reset_import_validation_dependents`] (the
-    /// RPKI/ASPA cache-update pattern): only peers whose chains
-    /// structurally reference a swapped dataset are touched — Route
-    /// Refresh inbound where the *import* chain references one (the
-    /// peer re-sends, routes re-evaluate against the new generation),
-    /// batched export re-evaluation (`RibUpdate::ReevaluatePeerExportPolicies`)
-    /// where the *export* chain does. Chains are never replaced:
-    /// they share the swapped handles, so counters, generations, and
-    /// unrelated peers are untouched. `failed` datasets (prior
-    /// snapshot retained) are counted into
-    /// `bgp_policy_dataset_refresh_errors_total`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one linear pass: failure metrics, candidate scoping, then the import/export refresh legs"
-    )]
-    pub(super) async fn refresh_dataset_dependents(
-        &mut self,
-        swapped: &[String],
-        failed: &[(String, String)],
-    ) -> Result<(), String> {
-        for (dataset, reason) in failed {
-            warn!(
-                dataset = %dataset,
-                error = %reason,
-                "dataset refresh failed; prior snapshot still serving"
-            );
-            self.metrics.record_policy_dataset_refresh_error(dataset);
-        }
-        // ADR-0110 freshness: each swapped dataset was just accepted —
-        // stamp its loaded timestamp. Failed refreshes above deliberately
-        // keep their last-accepted timestamp so `time() - <gauge>` ages.
-        for dataset in swapped {
-            self.metrics.record_policy_dataset_loaded(dataset);
-        }
-        if swapped.is_empty() {
-            return Ok(());
-        }
-        let references_any = |chain: &Option<rustbgpd_policy::PolicyChain>| {
-            chain
-                .as_ref()
-                .is_some_and(|chain| swapped.iter().any(|name| chain.references_dataset(name)))
-        };
-        // ADR-0137: an attached `advertise_policy` is an export dependency.
-        let candidates: Vec<(PeerKey, bool, bool)> = self
-            .peers
-            .iter()
-            .filter_map(|(peer_key, managed)| {
-                // An unknown installed chain may reference the dataset even
-                // when the recorded one does not.
-                let import =
-                    managed.import_install_unknown || references_any(&managed.import_policy);
-                let export = managed.export_install_unknown
-                    || references_any(&managed.export_policy)
-                    || self.conditional_advertise_policy_references(peer_key, swapped);
-                (import || export).then(|| (peer_key.clone(), import, export))
-            })
-            .collect();
-        // A `condition_policy` dependency re-observes its condition under
-        // the debounce; it is external input like a route change.
-        let mut failures = Vec::new();
-        if let Err(error) = self
-            .reobserve_conditional_advertisement_datasets(swapped, Vec::new())
-            .await
-        {
-            failures.push(format!("conditional advertisement conditions: {error}"));
-        }
-
-        let mut export_peers = Vec::new();
-        let mut refreshed = 0usize;
-        let mut skipped_not_established = 0usize;
-        let mut skipped_state_unknown = 0usize;
-        for (peer_key, import, export) in &candidates {
-            let Some(commands) = self
-                .peers
-                .get(peer_key)
-                .map(|managed| managed.handle().commands_sender())
-            else {
-                continue;
-            };
-            let state = self
-                .await_with_readiness(
-                    rustbgpd_transport::PeerHandle::query_state_outcome_with(
-                        commands,
-                        PEER_QUERY_TIMEOUT,
-                    ),
-                    OperatorReadAdmission::Served,
-                )
-                .await;
-            self.drain_readiness_queries().await;
-            match state {
-                StateQueryOutcome::State(state) if state.fsm_state == SessionState::Established => {
-                }
-                StateQueryOutcome::State(_) | StateQueryOutcome::SessionGone => {
-                    // Nothing in AdjRibIn/Out yet; the session evaluates
-                    // against the current generation when it comes up.
-                    skipped_not_established += 1;
-                    continue;
-                }
-                StateQueryOutcome::TimedOut => {
-                    skipped_state_unknown += 1;
-                    if let Some(managed) = self.peers.get_mut(peer_key) {
-                        if *import {
-                            managed.pending_refresh = true;
-                        }
-                        if *export {
-                            managed.pending_export_apply = true;
-                        }
-                    }
-                    failures.push(format!(
-                        "{peer_key}: state query timed out after {PEER_QUERY_TIMEOUT:?}"
-                    ));
-                    continue;
-                }
-            }
-            if *import {
-                match tokio::time::timeout(
-                    PEER_POLICY_UPDATE_TIMEOUT,
-                    self.soft_reset_in(peer_key.clone(), Vec::new()),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => failures.push(format!("{peer_key} (import): {error}")),
-                    Err(_) => failures.push(format!(
-                        "{peer_key} (import): route refresh timed out after {PEER_POLICY_UPDATE_TIMEOUT:?}"
-                    )),
-                }
-            }
-            if *export {
-                export_peers.push(peer_key.clone());
-            }
-            refreshed += 1;
-        }
-        if !export_peers.is_empty() {
-            let outcome = self
-                .reevaluate_dataset_exports(
-                    export_peers.clone(),
-                    OperatorReadAdmission::Served,
-                    None,
-                )
-                .await;
-            if let Err(error) = outcome {
-                failures.extend(
-                    export_peers
-                        .iter()
-                        .map(|peer| format!("{peer} (export): {error}")),
-                );
-            }
-        }
-        info!(
-            swapped = ?swapped,
-            eligible = candidates.len(),
-            refreshed,
-            skipped_not_established,
-            skipped_state_unknown,
-            failures = failures.len(),
-            "processed dataset-swap dependency-scoped refresh"
-        );
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "dataset refresh failed for {} of {} referencing peers: {}",
-                failures.len(),
-                candidates.len(),
-                failures.join("; ")
-            ))
-        }
-    }
-
     /// Resolve and qualify all potentially affected peers before publication.
     /// A positively down session owes no import replay only when the RIB
     /// confirms it retains no stale routes. Unknown state cannot prove that.
@@ -5868,11 +5778,6 @@ impl PeerManager {
                 }
             }
             if import || export {
-                if export && managed.pending_export_apply {
-                    return Err(format!(
-                        "dataset dependent {peer} has unsettled policy refresh work (export)"
-                    ));
-                }
                 dependents.push(DatasetDependent {
                     peer: peer.clone(),
                     import,
@@ -5881,11 +5786,13 @@ impl PeerManager {
             }
         }
         dependents.sort_by(|left, right| left.peer.cmp(&right.peer));
-        self.qualify_dataset_imports(&dependents, targets).await?;
+        self.finish_owed_dependents(&dependents, targets).await?;
         Ok(dependents)
     }
 
-    async fn qualify_dataset_imports(
+    /// Qualify each dependent, then finish the import and export work it still
+    /// owes under its installed policies, before anything new takes effect.
+    async fn finish_owed_dependents(
         &mut self,
         dependents: &[DatasetDependent],
         targets: &mut Vec<ResolvedPeerPolicy>,
@@ -5895,9 +5802,34 @@ impl PeerManager {
         // primary lane one dependent at a time, so bound the fan-out in total.
         let mut rib_budget = LazyRibBudget::default();
         let mut repairs = Vec::new();
+        let mut owed_exports = Vec::new();
+        let mut needs_room = false;
         for dependent in dependents {
             let key = &dependent.peer;
             let peer = &self.peers[key];
+            if !(dependent.export && peer.pending_export_apply) {
+                continue;
+            }
+            // Only a known installed policy of the sole session can be resent.
+            if peer.export_install_unknown || peer.pending_inbound.is_some() {
+                return Err(unsettled_export(key));
+            }
+            // A session that went down has no registration and sends nothing.
+            needs_room |= peer
+                .handle()
+                .capture_export_registration(self.rib_peer_of(key), peer.session_id())
+                .is_some();
+        }
+        // Before the RIB proofs below, which wait longer for the same queue.
+        if needs_room {
+            self.require_rib_room(OperatorReadAdmission::Served)
+                .await
+                .map_err(|failure| failure.message)?;
+        }
+        for dependent in dependents {
+            let key = &dependent.peer;
+            let peer = &self.peers[key];
+            let export_owed = dependent.export && peer.pending_export_apply;
             let owner = if dependent.import && peer.pending_refresh {
                 // Resolution visits sorted live keys, excluding removals,
                 // replacements and unresolved dynamic peers.
@@ -5932,21 +5864,61 @@ impl PeerManager {
             if let Some(owner) = owner {
                 repairs.push((key, owner, established));
             }
+            // A down peer exports nothing: its next registration takes the
+            // installed policy and the live contents. Its marker stays.
+            if export_owed && established {
+                owed_exports.push(key);
+            }
+        }
+        // Finish OLD before any candidate effect or rollback snapshot.
+        // A sibling's refusal must not undo an acknowledged repair.
+        let settled = !repairs.is_empty() || !owed_exports.is_empty();
+        for key in owed_exports {
+            self.finish_owed_export(key, &mut rib_budget).await?;
         }
         if !repairs.is_empty() {
-            // Finish OLD before any candidate effect or rollback snapshot.
-            // A sibling's refusal must not undo an acknowledged repair.
             let deadline =
                 tokio::time::Instant::now() + window.remaining_retry_budget().unwrap_or_default();
             for (key, owner, established) in repairs {
                 self.finish_dataset_import(key, &owner, established, deadline)
                     .await?;
             }
+        }
+        if settled {
             targets.retain(|target| {
                 let key = PeerKey::new(target.address, target.interface.clone());
                 !self.peers[&key]
                     .policy_settled(target.import_policy.as_ref(), target.export_policy.as_ref())
             });
+        }
+        Ok(())
+    }
+
+    /// Resend `key`'s installed export policy and settle its marker on the
+    /// RIB's answer, for the registration that owes it and within `budget`.
+    async fn finish_owed_export(
+        &mut self,
+        key: &PeerKey,
+        budget: &mut LazyRibBudget,
+    ) -> Result<(), String> {
+        let refused = |reason: &str| format!("{}: {reason}", unsettled_export(key));
+        let peer = &self.peers[key];
+        let policy = peer.export_policy.clone();
+        let owner = peer
+            .handle()
+            .capture_export_registration(self.rib_peer_of(key), peer.session_id())
+            .ok_or_else(|| refused("the session has no RIB registration"))?;
+        self.replace_peer_export_policy_in_rib(
+            owner.peer,
+            policy,
+            Some(&owner),
+            Some(budget),
+            OperatorReadAdmission::Served,
+        )
+        .await
+        .map_err(|error| refused(&error.to_string()))?;
+        if let Some(peer) = self.peers.get_mut(key) {
+            peer.pending_export_apply = false;
         }
         Ok(())
     }
@@ -6577,24 +6549,7 @@ impl PeerManager {
         } else {
             Ok(())
         };
-        let export_refused = refused_unchanged(install, &export_apply_result);
-        if let Err(error) = &export_apply_result
-            && export_refused
-            && !import_changed
-        {
-            // As for a refused import: neither chain moved.
-            managed.pending_refresh = had_pending_refresh;
-            managed.pending_export_apply = had_pending_export_apply;
-            return Err(PolicyApplyFailure {
-                code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                message: install_refusal(&peer_key, error),
-                refresh_delivery_began: false,
-            });
-        }
-        if export_changed
-            && !export_refused
-            && let Some(w) = work.as_deref_mut()
-        {
+        if export_changed && let Some(w) = work.as_deref_mut() {
             w.export.unchanged = false;
         }
         let export_apply_failed = if let Err(error) = &export_apply_result {
@@ -6603,9 +6558,7 @@ impl PeerManager {
                 error = %error,
                 "failed to hot-apply export policy to peer session; retaining prior policy in daemon bookkeeping for retry"
             );
-            // A refusal proves the installed chain is the one recorded, if
-            // that was known before.
-            managed.export_install_unknown |= !export_refused;
+            managed.export_install_unknown = true;
             true
         } else {
             if export_changed {
@@ -6712,13 +6665,9 @@ impl PeerManager {
                 if needs_refresh {
                     managed.pending_refresh = true;
                 }
-                // A refused export change left its side as it was, so only an
-                // older debt remains: the import alone is owed a restore.
-                managed.pending_export_apply = if export_refused {
-                    had_pending_export_apply
-                } else {
-                    managed.pending_export_apply || needs_export_apply
-                };
+                if needs_export_apply {
+                    managed.pending_export_apply = true;
+                }
             }
             let mut detail = String::new();
             if import_bail {
@@ -7338,6 +7287,10 @@ impl PeerManager {
         next_config: Option<&Config>,
         targets: Vec<ResolvedPeerPolicy>,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        // The install is the edit's first effect, so the room its chains need
+        // is checked ahead of it.
+        self.require_rib_room_for(&targets, OperatorReadAdmission::Served)
+            .await?;
         // Nothing precedes the install, so one that never reached the RIB is
         // a clean rejection; an unacknowledged one may have committed.
         let conditional_prior = self
@@ -7410,7 +7363,7 @@ impl PeerManager {
         // for this policy generation. Sync the per-dataset series against
         // the new binding set: a dataset introduced by this apply gets a
         // loaded timestamp; one removed from config gets its series reaped
-        // (content bumps are stamped on the RefreshDatasetDependents path).
+        // (a reload generation stamps content changes itself).
         // A rejected apply returns above without stamping anything.
         for handle in next_config.policy.dataset_bindings.handles() {
             if self
@@ -7718,6 +7671,12 @@ impl PeerManager {
         }
     }
 
+    /// This fan-out and [`Self::set_honor_blackhole`] open no
+    /// import-retention scope and do not check the RIB's queue for room
+    /// first. Each neighbor is its own best-effort edit, every RIB wait
+    /// shares the fan-out's one budget, and a neighbor that runs out of it is
+    /// reported in the partial result: a full queue neither refuses the knob
+    /// nor leaves the daemon in an unknown state.
     #[expect(clippy::too_many_lines, reason = "preserve fan-out order")]
     pub(super) async fn set_honor_graceful_shutdown(
         &mut self,
@@ -8230,12 +8189,25 @@ impl PeerManager {
             && crate::config::peer_group_change_hot_applicable(old_group, new_group)
         {
             let name = name.clone();
+            // Ahead of the interface-only members' policies, so refusing the
+            // edit here leaves them untouched as well.
+            let cohort = match self.peer_group_hot_cohort(&next_config, &name, &affected_peers) {
+                Ok(cohort) => cohort,
+                Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
+            };
+            if cohort
+                .iter()
+                .any(|(next, _)| self.hot_update_needs_rib_room(next))
+                && let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await
+            {
+                return failure.into_owned_outcome();
+            }
             let policy_priors = match self.apply_interface_only_policy_deltas(&next_config).await {
                 Ok(priors) => priors,
                 Err(failure) => return failure.into_owned_outcome(),
             };
             let outcome = self
-                .apply_peer_group_hot_change(event, next_config, &name, affected_peers)
+                .apply_peer_group_hot_change(event, next_config, &name, cohort)
                 .await;
             return self
                 .settle_interface_only_policies(policy_priors, outcome)
@@ -8393,9 +8365,10 @@ impl PeerManager {
     /// group's new effective values to every inheriting member in place,
     /// under the same ADR-0081 contract the reshape path honors.
     ///
-    /// Phase 1 resolves each member's next config and captures its live
-    /// prior before any peer is touched, so a resolution failure rejects
-    /// with zero peers touched. Phase 2 applies the cohort one member at a
+    /// The caller ran phase 1 ([`Self::peer_group_hot_cohort`]), which
+    /// resolves each member's next config and captures its live prior before
+    /// any peer is touched, so a resolution failure rejects with zero peers
+    /// touched. Phase 2 applies the cohort one member at a
     /// time; a mid-cohort failure replays the captured priors in reverse
     /// order (best-effort, so one stuck member cannot strand the rest) and
     /// surfaces a compound error naming the members left advanced. A
@@ -8415,12 +8388,8 @@ impl PeerManager {
         event: ConfigEvent,
         next_config: Config,
         group: &str,
-        affected_peers: Vec<PeerKey>,
+        cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
     ) -> OwnedCatalogMutationOutcome {
-        let cohort = match self.peer_group_hot_cohort(&next_config, group, &affected_peers) {
-            Ok(cohort) => cohort,
-            Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
-        };
         let members = cohort.len();
         let mut applied = Vec::new();
         // One retry allowance for the whole edit, its compensation included.
@@ -8432,6 +8401,7 @@ impl PeerManager {
                 .hot_update_peer_in_place(
                     next,
                     rustbgpd_transport::ImportPolicyInstall::Change,
+                    false,
                     &mut window,
                 )
                 .await
@@ -8447,6 +8417,7 @@ impl PeerManager {
                     .hot_update_peer_in_place(
                         prior,
                         rustbgpd_transport::ImportPolicyInstall::Restore,
+                        false,
                         &mut window,
                     )
                     .await

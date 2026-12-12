@@ -109,6 +109,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -130,6 +131,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         current.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -143,6 +145,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -158,6 +161,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         unchanged_key,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -176,6 +180,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
     mgr.hot_update_peer_in_place(
         new_reason,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -361,6 +366,7 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
         mgr.hot_update_peer_in_place(
             down.clone(),
             rustbgpd_transport::ImportPolicyInstall::Change,
+            false,
             &mut super::super::policy::CleanStateQueryWindow::default()
         )
         .await
@@ -372,6 +378,7 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
     mgr.hot_update_peer_in_place(
         down,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -492,6 +499,7 @@ async fn hot_update_enable_refusal_is_not_a_no_effect_precondition() {
         .hot_update_peer_in_place(
             config,
             rustbgpd_transport::ImportPolicyInstall::Change,
+            false,
             &mut super::super::policy::CleanStateQueryWindow::default(),
         )
         .await
@@ -613,6 +621,7 @@ async fn latched_then_configured_down(
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -689,6 +698,7 @@ async fn hot_clear_of_admin_down_keeps(latch: Latch) {
     mgr.hot_update_peer_in_place(
         cleared,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -798,6 +808,7 @@ async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -810,6 +821,7 @@ async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
     mgr.hot_update_peer_in_place(
         cleared,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -853,6 +865,7 @@ async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -867,6 +880,7 @@ async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
         mgr.hot_update_peer_in_place(
             cleared,
             rustbgpd_transport::ImportPolicyInstall::Change,
+            false,
             &mut super::super::policy::CleanStateQueryWindow::default(),
         )
         .await
@@ -920,6 +934,7 @@ async fn clear_of_admin_down_keeps_an_armed_max_prefix_restart() {
     mgr.hot_update_peer_in_place(
         cleared,
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -960,6 +975,7 @@ async fn rollback_replay_keeps_a_held_peer_down_without_warning() {
     mgr.hot_update_peer_in_place(
         replay.clone(),
         rustbgpd_transport::ImportPolicyInstall::Restore,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await
@@ -998,6 +1014,7 @@ async fn rebuild_with_an_unblocked_replacement_admission_starts_without_warning(
     mgr.hot_update_peer_in_place(
         down.clone(),
         rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
     )
     .await

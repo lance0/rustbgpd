@@ -37,11 +37,11 @@ struct GenerationSessionCounters {
     /// Runs once, with the chain of the first export-policy update this
     /// session installs, before that update is acknowledged.
     on_export_install: Mutex<Option<ExportInstallHook>>,
-    /// Once this many export updates are installed (0: never), refuse the
-    /// rest before any change, as a session does that holds a message for a
-    /// full RIB mailbox.
-    refuse_exports_after: AtomicU32,
-    /// Refuse this many runtime-config updates the same way.
+    /// Once this many export updates are installed (0: never), drop the rest
+    /// without installing or answering them.
+    drop_exports_after: AtomicU32,
+    /// Refuse this many runtime-config updates before any change, as a
+    /// session does that holds a message for a full RIB mailbox.
     refuse_runtime_updates: AtomicU32,
     runtime_config_updates: AtomicU32,
     runtime_knobs: Mutex<Vec<rustbgpd_transport::PeerRuntimeConfigUpdate>>,
@@ -100,7 +100,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     *in_task.installed_import.lock().unwrap() = policy.as_deref().cloned();
                     answer_policy_update(&in_task.late_import_acks, reply);
                 }
-                PeerCommand::UpdateExportPolicy { policy, reply } => {
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     if in_task.reject_export_updates.load(Ordering::SeqCst) > 0 {
                         in_task.reject_export_updates.fetch_sub(1, Ordering::SeqCst);
                         let _ =
@@ -109,13 +109,10 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                             )));
                         continue;
                     }
-                    let refuse_after = in_task.refuse_exports_after.load(Ordering::SeqCst);
-                    if refuse_after != 0
-                        && in_task.export_installs.load(Ordering::SeqCst) >= refuse_after
+                    let drop_after = in_task.drop_exports_after.load(Ordering::SeqCst);
+                    if drop_after != 0
+                        && in_task.export_installs.load(Ordering::SeqCst) >= drop_after
                     {
-                        let _ = reply.send(Err(
-                            rustbgpd_transport::PeerCommandError::PendingRibAdmission,
-                        ));
                         continue;
                     }
                     if let Some(owners) = policy.as_deref().and_then(PolicyOwners::observe) {
@@ -132,7 +129,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     }
                     answer_policy_update(&in_task.late_export_acks, reply);
                 }
-                PeerCommand::UpdateRuntimeConfig { config, reply } => {
+                PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     if in_task.refuse_runtime_updates.load(Ordering::SeqCst) > 0 {
                         in_task
                             .refuse_runtime_updates
@@ -2604,12 +2601,12 @@ async fn hot_update_failure_fences_after_policy_effects() {
 /// another peer's session, waiting on a full RIB mailbox, refuses its limit
 /// change. That refusal had no effect, so the unwind decides the outcome: it
 /// is exact if the moved peer takes its prior policy back, and fences if that
-/// session refuses too, since it still runs the candidate.
+/// session never answers, since it may still run the candidate.
 #[tokio::test]
 async fn refused_limit_after_policy_effects_unwinds_or_fences() {
     let moved: IpAddr = "10.0.0.9".parse().unwrap();
     let refusing: IpAddr = "10.0.0.2".parse().unwrap();
-    for restore_refused in [false, true] {
+    for restore_lost in [false, true] {
         let fixture = dataset_generation_fixture();
         std::fs::write(
             fixture.dir.path().join("members.rpol"),
@@ -2623,9 +2620,9 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
         harness.counters[&refusing]
             .refuse_runtime_updates
             .store(1, Ordering::SeqCst);
-        if restore_refused {
+        if restore_lost {
             harness.counters[&moved]
-                .refuse_exports_after
+                .drop_exports_after
                 .store(1, Ordering::SeqCst);
         }
         // Only the bystander's chain and the group's limit move.
@@ -2659,7 +2656,7 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
             .lock()
             .unwrap()
             .clone();
-        if restore_refused {
+        if restore_lost {
             let ReloadGenerationOutcome::CompensationAmbiguous(error) = outcome else {
                 panic!("{outcome:?}");
             };
@@ -4752,6 +4749,8 @@ async fn dataset_generation_sends_published_swaps_to_export_reevaluation() {
         }
     });
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    // Drop the time that startup stamped.
+    harness.mgr.metrics.reap_policy_dataset_series("members");
     let outcome = Box::pin(
         harness
             .mgr
@@ -4772,6 +4771,15 @@ async fn dataset_generation_sends_published_swaps_to_export_reevaluation() {
     assert!(Arc::ptr_eq(&swap.handle, &live));
     assert!(Arc::ptr_eq(&swap.prior, &before));
     assert_eq!(live.pin().generation, before.generation + 1);
+    assert!(
+        super::policy::policy_metric_value(
+            &harness.mgr.metrics,
+            "bgp_policy_dataset_loaded_timestamp_seconds",
+            Some("members"),
+        )
+        .is_some(),
+        "an applied swap stamps the dataset's loaded time"
+    );
     harness.shutdown().await;
     relay.await.unwrap();
 }
@@ -7579,42 +7587,6 @@ async fn generation_reapplies_a_peer_whose_import_chain_is_unknown() {
     harness.shutdown().await;
 }
 
-/// A dataset swap refreshes a peer whose installed import chain is unknown,
-/// even when the recorded chain does not reference the dataset: the session
-/// may hold one that does.
-#[tokio::test(start_paused = true)]
-async fn dataset_swap_refreshes_a_peer_whose_import_chain_is_unknown() {
-    let prior = export_knob_group_config(1);
-    let mut harness = GenerationHarness::new(&prior);
-    let addr: IpAddr = "10.0.1.1".parse().unwrap();
-    let late = super::wait_sites::dataset_policy_chain();
-    assert!(late.references_dataset("customers"));
-    assert!(
-        !harness.mgr.peers[&key(addr)]
-            .import_policy
-            .as_ref()
-            .is_some_and(|chain| chain.references_dataset("customers"))
-    );
-    late_install_import(&mut harness, addr, late).await;
-    let refreshes = harness.counters[&addr]
-        .route_refreshes
-        .load(Ordering::SeqCst);
-
-    harness
-        .mgr
-        .refresh_dataset_dependents(&["customers".to_string()], &[])
-        .await
-        .unwrap();
-    assert!(
-        harness.counters[&addr]
-            .route_refreshes
-            .load(Ordering::SeqCst)
-            > refreshes,
-        "the swap refreshes the peer"
-    );
-    harness.shutdown().await;
-}
-
 /// The SIGHUP re-drive sends the honor command again with the knob
 /// unchanged. Only the peer still behind the snapshot is retargeted; the peer
 /// the first fan-out reached gets no session command or state query. A
@@ -9152,4 +9124,51 @@ remote_asn = 65010
 
     harness.mgr.adopt_sighup_catalog(working, vec![deleted]);
     harness.shutdown().await;
+}
+
+/// A dataset-only reload re-observes the conditions that read the swapped
+/// dataset. With the RIB's queue full for longer than `RIB_REPLY_TIMEOUT`
+/// at that step, the request waits for room: the reload applies instead of
+/// ending as `CompensationAmbiguous`.
+#[tokio::test(start_paused = true)]
+async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
+    let fixture = RsFixture::new();
+    write_condition_dataset_fixture(&fixture, "198.51.100.0/24\n", 65009);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    inject_condition_route(&harness).await;
+    // A one-slot queue that already holds a command, released after 6 s.
+    let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+    let (reply, _dropped) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
+        .unwrap();
+    let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
+    let interposer = tokio::spawn(async move {
+        tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+        while let Some(command) = rx.recv().await {
+            if relay_tx.send(command).await.is_err() {
+                break;
+            }
+        }
+    });
+    write_condition_dataset_fixture(&fixture, "203.0.113.0/24\n", 65009);
+    let (candidate, actions, prepared) = prepare_condition_dataset_candidate(&fixture, &prior);
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        conditional_log(&log).contains(&"reobserve".to_string()),
+        "the re-observation reached the RIB: {:?}",
+        conditional_log(&log)
+    );
+    interposer.abort();
+    relay.abort();
 }

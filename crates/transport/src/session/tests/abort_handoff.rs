@@ -1644,6 +1644,82 @@ async fn a_held_peer_up_keeps_a_queued_owner_route_purge() {
     held_peer_up_retention(true).await;
 }
 
+/// An export policy that arrives while two epochs of the session wait for the
+/// RIB replaces the older one in the held report and the held `PeerUp`. It
+/// changes no session end and adds no message, so the hand-off still delivers
+/// both ends in order.
+#[tokio::test(start_paused = true)]
+async fn a_new_export_policy_leaves_the_held_session_ends_in_place() {
+    async fn install(session: &mut PeerSession, policy: Option<rustbgpd_policy::PolicyChain>) {
+        let (reply, accepted) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::UpdateExportPolicy {
+                policy: policy.map(Box::new),
+                reply,
+            })
+            .await;
+        assert_eq!(accepted.await.unwrap(), Ok(()));
+    }
+    let named = |session: &PeerSession| {
+        session
+            .rib_backlog
+            .iter()
+            .filter_map(|(held, _)| match held {
+                RibUpdate::PeerUp { export_policy, .. }
+                | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } => {
+                    Some(export_policy.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let ends = |session: &PeerSession| {
+        session
+            .rib_backlog
+            .iter()
+            .map(|(held, _)| crate::session::inbound::session_end_id(held))
+            .collect::<Vec<_>>()
+    };
+    let old = Some(rustbgpd_policy::PolicyChain::new(Vec::new()));
+
+    let mut rib = GatedRib::spawn();
+    let (mut s1, s1_commands, _s1_peer) = established(&rib, 1).await;
+    rib.release().await;
+    rib.hold_full();
+    tcp_fails(&mut s1).await;
+    install(&mut s1, old.clone()).await;
+    let (client, _s1_peer_again) = connected_stream_pair().await;
+    s1.test_install_stream(client);
+    establish_test_session(&mut s1, 65002).await;
+    tcp_fails(&mut s1).await;
+    let held_ends = ends(&s1);
+    assert_eq!(held_ends.iter().flatten().count(), 2);
+    assert_eq!(named(&s1), vec![old; 2], "the report and the PeerUp");
+
+    install(&mut s1, None).await;
+    assert_eq!(named(&s1), vec![None; 2]);
+    assert_eq!(ends(&s1), held_ends);
+
+    let mark = rib.forwarded.len();
+    owned(s1, s1_commands)
+        .abort_for_transport_safety_and_wait()
+        .await;
+    rib.release().await;
+    let forwarded = rib.forwarded_since(mark);
+    assert_eq!(
+        forwarded
+            .iter()
+            .filter(|(kind, _)| *kind == "PeerDown")
+            .count(),
+        2,
+        "{forwarded:?}"
+    );
+    assert!(
+        forwarded.iter().all(|(kind, _)| *kind != "PeerUp"),
+        "{forwarded:?}"
+    );
+}
+
 /// A queued end that names another session is kept, and this session still
 /// sends its own end so its staged context is cleared.
 #[tokio::test(start_paused = true)]

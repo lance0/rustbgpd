@@ -1039,6 +1039,9 @@ jobs:
       - name: ADR-0089 VLAN-scoped FDB netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_vlan_fdb
 
+      - name: Live ports kept while others are replaced netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_port_churn
+
       - name: Peer-synchronized local FDB forwarding netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh peer_sync_local_fdb
 
@@ -1053,6 +1056,12 @@ jobs:
 
       - name: Bridge-port permanent and self FDB filter netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh port_permanent_mac_filter
+
+      - name: Local hosts learned before startup netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_startup
+
+      - name: Local hosts after a netlink overflow netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_overflow
 
       - name: SVD collect-metadata FDB VNI and held nexthop group netns tests
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh svd_fdb_vni

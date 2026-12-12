@@ -662,6 +662,61 @@ async fn a_scoped_chain_edit_resolves_an_unbound_stanza_and_its_current_binding(
     }
 }
 
+/// A group edit changes policies and a limit. The unnumbered member inherits only
+/// the import chain, so only the addressed member's export change needs room in
+/// the RIB's queue. A full one refuses the edit before either member is touched.
+#[tokio::test(start_paused = true)]
+async fn a_mixed_group_edit_over_a_full_rib_queue_has_no_effect() {
+    let mut h = harness(&[], &[("swp1", 7, true)]);
+    let addressed: IpAddr = "192.0.2.7".parse().unwrap();
+    h.reload(policy_config(&format!(
+        "[peer_groups.fabric]\nhold_time = 30\nmax_prefixes = 10\nimport_policy_chain = [\"allow\"]\n\
+         export_policy_chain = [\"allow\"]\n\
+         [[neighbors]]\naddress = \"{addressed}\"\nremote_asn = 65002\npeer_group = \"fabric\"\n{}",
+        port_stanza(
+            "swp1",
+            "peer_group = \"fabric\"\nmax_prefixes = 50\nexport_policy_chain = [\"allow\"]\n"
+        )
+    )))
+    .await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let bound = swp1_key(2);
+    let session = h.session(&bound);
+    let acking = acking_policy_handle(bound.address, SessionState::Idle);
+    let _ = h.mgr.peers.replace_handle(&bound, acking, session);
+    let acking = acking_policy_handle(addressed, SessionState::Idle);
+    insert_test_managed_peer(&mut h.mgr, addressed, acking, false);
+    let before = h.mgr.current_config.clone();
+
+    drop(h.rib_sent());
+    let queue = h.mgr.rib_tx.clone();
+    let _slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+    let mut definition =
+        crate::policy_admin::config_peer_group_to_api(&before.peer_groups["fabric"]);
+    definition.max_prefixes = Some(20);
+    definition.import_policy_chain = vec!["deny".into()];
+    definition.export_policy_chain = vec!["deny".into()];
+    let (reply, response) = oneshot::channel();
+    let edit = h
+        .mgr
+        .dispatch_command(PeerManagerCommand::OwnedCatalogMutation {
+            mutation: OwnedCatalogMutation::SetPeerGroup {
+                name: "fabric".into(),
+                definition: Box::new(definition),
+            },
+            reply,
+        });
+    let _ = Box::pin(edit).await;
+
+    let outcome = response.await.unwrap();
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(h.mgr.rib_room_checks, 1, "refused for want of room");
+    assert_eq!(h.mgr.current_config, before);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_mixed_group_edit_waits_for_the_binding_policy_to_converge() {
     Box::pin(policy_timeout_requires_convergence(PolicyMutation::Commit)).await;
@@ -745,7 +800,7 @@ async fn policy_timeout_requires_convergence(path: PolicyMutation) {
             };
             while let Some(command) = receiver.recv().await {
                 match command {
-                    PeerCommand::UpdateExportPolicy { policy, reply } => {
+                    PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                         *accepted_by_session.lock().unwrap() = policy.map(|policy| *policy);
                         let _ = reply.send(Ok(()));
                     }
