@@ -2239,6 +2239,25 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
     );
     send_ethernet_frame("host0", "02:ee:00:00:00:21");
 
+    // An operator's static entries on a second port. The first host also
+    // forwards through veth0, whose row decides. The second host's entry
+    // outlives its VLAN on the port, and has no other row.
+    let split = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x31]);
+    let outlived = MacAddress::new([0x02, 0xee, 0x00, 0x00, 0x00, 0x32]);
+    for command in [
+        "ip link add veth2 type veth peer name host2",
+        "ip link set veth2 master br100",
+        "ip link set veth2 up",
+        "bridge vlan add vid 5 dev veth2",
+        "bridge fdb add 02:ee:00:00:00:31 dev veth2 master static vlan 5",
+        "bridge fdb add 02:ee:00:00:00:32 dev veth2 master static vlan 5",
+        "bridge vlan del vid 5 dev veth2",
+    ] {
+        let words: Vec<_> = command.split(' ').collect();
+        run(words[0], &words[1..]);
+    }
+    send_ethernet_frame("host0", "02:ee:00:00:00:31");
+
     // Connect AFTER the hosts are already in the kernel FDB.
     let mut dp = LinuxDataplane::connect()
         .await
@@ -2327,6 +2346,8 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
             on_100.clone(),
             learned(vni100, leftover, port("veth0")),
             learned(vni100, migrated, port("veth0")),
+            learned(vni100, split, port("veth0")),
+            learned(vni100, outlived, port("veth2")),
             on_200.clone(),
         ],
         "the learned hosts, without port addresses and the controller row"
@@ -2340,11 +2361,17 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
         held.apply(&learned(vni, mac, 9_999));
         held.apply(&learned(vni, absent, 9_999));
     }
+    // Both hosts with static entries are held on the wrong port, as after a
+    // lost move. The dump does show the first one on that port.
+    held.apply(&learned(vni100, split, port("veth2")));
+    held.apply(&learned(vni100, outlived, port("veth0")));
     let changes = held.compare(&reader, &table).await;
-    assert_eq!(changes.len(), 4, "{changes:?}");
+    assert_eq!(changes.len(), 6, "{changes:?}");
     for expected in [
         on_100,
         on_200,
+        learned(vni100, split, port("veth0")),
+        learned(vni100, outlived, port("veth2")),
         LocalMacObservation::Aged {
             vni: vni100,
             mac: absent,

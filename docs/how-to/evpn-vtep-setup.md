@@ -313,7 +313,7 @@ Limits of the comparison:
   On an older kernel one such host makes the whole read fail, so nothing is
   corrected while it exists.
 - On a VLAN-unaware bridge the lookup covers every VLAN configured on the
-  host ports. If many hosts disappear at once from a bridge whose ports carry
+  host ports, and every VLAN under which a host entry has been seen. If many hosts disappear at once from a bridge whose ports carry
   thousands of VLANs, one read may not get through all of them in 60 seconds.
   The hosts it checked are corrected, and the next read continues with the
   rest.
