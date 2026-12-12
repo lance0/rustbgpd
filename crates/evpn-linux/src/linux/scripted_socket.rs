@@ -32,8 +32,10 @@ pub(super) fn request(answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'stati
     FdbRequest::from_handle(handle)
 }
 
+type Answer = dyn FnMut(&Message) -> Vec<Reply> + Send;
+
 struct Wire {
-    answer: Box<dyn FnMut(&Message) -> Vec<Reply> + Send>,
+    answer: Box<Answer>,
     replies: VecDeque<Vec<u8>>,
     reader: Option<Waker>,
 }
