@@ -65,6 +65,72 @@ async fn send_initial_table_includes_flowspec_routes() {
     handle.await.unwrap();
 }
 
+/// RFC 8955 §4.2.1.1: one source's first-operator AND bit must not create a
+/// second key beside the same rule without it.
+#[tokio::test]
+async fn first_operator_and_bit_does_not_split_a_flowspec_key() {
+    use rustbgpd_wire::flowspec::decode_flowspec_nlri;
+
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let first_addr = Ipv4Addr::new(198, 51, 100, 11);
+    let second_addr = Ipv4Addr::new(198, 51, 100, 12);
+    let first = peer_v4(first_addr);
+    let second = peer_v4(second_addr);
+    tx.send(registering_peer_up(first, 0)).await.unwrap();
+    tx.send(registering_peer_up(second, 0)).await.unwrap();
+
+    let mut with_and = make_flowspec_route(first_addr);
+    with_and.rule = decode_flowspec_nlri(&[0x03, 0x03, 0xc1, 0x06], Afi::Ipv4)
+        .unwrap()
+        .remove(0);
+    let mut without = make_flowspec_route(second_addr);
+    without.rule = decode_flowspec_nlri(&[0x03, 0x03, 0x81, 0x06], Afi::Ipv4)
+        .unwrap()
+        .remove(0);
+    assert_eq!(with_and.rule, without.rule);
+    let key = with_and.selection_key();
+
+    for (peer, route) in [(first, with_and), (second, without)] {
+        tx.send(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![route],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+    }
+    let before = query_flowspec_routes(&tx).await;
+    assert_eq!(before.len(), 1, "both spellings are one key");
+
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: first,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![key],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let after = query_flowspec_routes(&tx).await;
+    assert_eq!(after.len(), 1, "the other path still advertises the rule");
+    assert_eq!(after[0].peer, second);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn route_refresh_flowspec_re_advertises_routes() {
     let (tx, rx) = mpsc::channel(64);

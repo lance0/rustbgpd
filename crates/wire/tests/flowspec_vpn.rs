@@ -435,7 +435,8 @@ fn arb_numeric() -> impl Strategy<Value = Vec<NumericMatch>> {
             .enumerate()
             .map(|(i, (and_bit, lt, gt, eq, value))| NumericMatch {
                 end_of_list: i == last,
-                and_bit,
+                // RFC 8955 §4.2.1.1: the first operator's bit is not encoded.
+                and_bit: i != 0 && and_bit,
                 lt,
                 gt,
                 eq,
@@ -457,7 +458,8 @@ fn arb_bitmask() -> impl Strategy<Value = Vec<BitmaskMatch>> {
             .enumerate()
             .map(|(i, (and_bit, not_bit, match_bit, value))| BitmaskMatch {
                 end_of_list: i == last,
-                and_bit,
+                // RFC 8955 §4.2.1.2 shares the first-operator rule.
+                and_bit: i != 0 && and_bit,
                 not_bit,
                 match_bit,
                 value,
