@@ -351,26 +351,27 @@ and therefore an empty store whose capacity counts.
 
 The reject stores are session-local and carry no version, so the adapter uses an
 inventory-stability retry: it snapshots the table's members (address, session
-state, staleness, retained count) with one `ListNeighbors`, reads each store
-with paged `ListRejectedRoutes` calls, then re-reads the inventory. Any change
-between the two snapshots discards the capture and retries, at most three
-attempts, before answering a sanitized HTTP 502 after three changed inventories.
-This detects inventory changes, but it is not a generation or content fence for
-the session-local stores. A member whose inventory changes on every attempt
-therefore fails the request, and Alice retries a failed routes-store refresh
-after ten seconds.
+state, staleness, retained count) with one paged `ListNeighbors` scan, reads
+each store with paged `ListRejectedRoutes` calls, then re-reads the inventory.
+Any change between the two snapshots discards the capture and retries, at most
+three attempts, before answering a sanitized HTTP 502 after three changed
+inventories. This detects inventory changes, but it is not a generation or
+content fence for the session-local stores. A member whose inventory changes on
+every attempt therefore fails the request, and Alice retries a failed
+routes-store refresh after ten seconds.
 
-**Cost:** each attempt is two `ListNeighbors` calls plus, for each of the `N`
-members aliased to the table, one `ListRejectedRoutes` call per 1,000 retained
-rows (at least one). Three attempts are the most a request makes. One attempt
-can carry up to `N × capacity` rows (`[policy.reject_retention]`, default 1024
-per peer). A dual-stack Alice source issues four table dumps per refresh
-(accepted and filtered for each main table), so size
-`routes_store_refresh_interval` and the retention capacity together. The pinned
-compat gate prints the refresh duration Alice logs (which starts at its refresh
-lock and so includes Alice's 0-30 s start jitter) next to the adapter's directly
-timed four dumps at its five-member, nine-route shape; those lines are evidence
-for that shape only, not a production figure.
+**Cost:** each attempt makes two paged `ListNeighbors` scans of the whole daemon
+inventory, plus one paged `ListRejectedRoutes` scan for each of the `N` members
+aliased to the table. A page holds at most 1,000 rows or about 3 MiB, whichever
+comes first. A request makes at most three attempts. One attempt can carry up to
+`N × capacity` rows (`[policy.reject_retention]`, default 1024 per peer). A
+dual-stack Alice source issues four table dumps per refresh (accepted and
+filtered for each main table), so size `routes_store_refresh_interval` and the
+retention capacity together. The pinned compat gate prints the refresh duration
+Alice logs (which starts at its refresh lock and so includes Alice's 0-30 s
+start jitter) next to the adapter's directly timed four dumps at its
+five-member, nine-route shape; those lines are evidence for that shape only, not
+a production figure.
 
 ### Reject-reason → large-community mapping
 
