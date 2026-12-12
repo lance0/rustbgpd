@@ -248,7 +248,7 @@ pub(super) struct L3Confirm {
     failed: BTreeSet<L3RowKey>,
     /// Complete reads in a row that left out a row which no lookup can settle.
     missed: BTreeMap<L3RowKey, u8>,
-    /// `foreign_in_lookup` of the last pass.
+    /// `foreign_in_lookup` of the last pass, for rows still to be withdrawn.
     foreign: BTreeSet<L3RowKey>,
 }
 
@@ -326,6 +326,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 device_owners.get(&device).copied()
             }
         };
+        let mut last = std::mem::take(&mut self.state.l3_confirm[source as usize]);
+        // What an earlier lookup found holds until another one settles it, a
+        // read shows the row, or enough reads missed it. A read that does not
+        // verify the VRF settles nothing.
+        let shown = |row| owner(row).is_some_and(|vrf_id| live.saw(vrf_id, row));
+        let mut foreign = rows.clone();
+        foreign.retain(|row| last.foreign.contains(row) && !shown(*row));
+        last.foreign = foreign.into_iter().collect();
+        live.foreign_in_lookup.clone_from(&last.foreign);
         let mut skipped = BTreeSet::new();
         rows.retain(|&row| {
             let missing = match (owner(row), row) {
@@ -339,14 +348,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             };
             missing && skipped.insert(row)
         });
-        let mut last = std::mem::take(&mut self.state.l3_confirm[source as usize]);
         if rows.is_empty() {
+            self.state.l3_confirm[source as usize].foreign = last.foreign;
             return;
         }
         last.missed.retain(|row, _| skipped.contains(row));
-        // What an earlier lookup found holds until another one settles it.
-        let foreign = last.foreign.intersection(&skipped);
-        live.foreign_in_lookup.extend(foreign);
         if last.backoff.is_some() && last.followup.is_some() {
             live.unconfirmed.extend(skipped);
             self.state.l3_confirm[source as usize] = last;
@@ -386,9 +392,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 Err(error) if !error.is_unsupported_read() => {
                     next.failed.insert(row);
-                    if was_foreign {
-                        live.foreign_in_lookup.insert(row);
-                    }
                     if !std::mem::replace(&mut warned, true) {
                         tracing::warn!(
                             %error,
@@ -405,6 +408,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         continue;
                     }
                 }
+            }
+            if was_foreign {
+                live.foreign_in_lookup.insert(row);
             }
             open = true;
             live.unconfirmed.insert(row);
