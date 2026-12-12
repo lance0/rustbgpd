@@ -94,6 +94,33 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
+#[cfg(test)]
+mod comparison_count {
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Counted<'a>(pub u32, pub &'a Cell<usize>);
+
+    impl Ord for Counted<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.1.set(self.1.get() + 1);
+            self.0.cmp(&other.0)
+        }
+    }
+    impl PartialOrd for Counted<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other).is_eq()
+        }
+    }
+    impl Eq for Counted<'_> {}
+}
+
 pub mod aliasing;
 pub mod colon_hex;
 pub mod dataplane;
