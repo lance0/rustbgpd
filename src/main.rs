@@ -232,6 +232,70 @@ fn update_current_apply_failure_metrics(
     *previous = current_labels;
 }
 
+#[derive(Default)]
+struct IpVrfMetricLabels {
+    observed: BTreeSet<String>,
+    installed: BTreeSet<String>,
+}
+
+/// Publish the per-IP-VRF route series from one reconcile pass.
+///
+/// Labels come from `report.ip_vrf_status` (the live `(vrf_id, vrf_name)`
+/// pairs), never from startup config. A gauge whose IP-VRF is absent from
+/// this pass is removed, matching the managed-netdev and apply-failure
+/// gauges. The filtered counter is cumulative: an old VRF's label keeps its
+/// last value after a delete, and a re-add under a new name starts a new
+/// series rather than resetting the old one.
+fn update_evpn_ip_vrf_route_metrics(
+    metrics: &BgpMetrics,
+    previous: &mut IpVrfMetricLabels,
+    report: &rustbgpd_evpn::DataplaneReport,
+) {
+    let definitions = &report.ip_vrf_definitions;
+    let live: BTreeSet<&str> = definitions.iter().map(|vrf| vrf.name.as_str()).collect();
+    if let Some(dump) = report.ip_vrf_routes.as_ref() {
+        // Only a VRF the dump covers gets an observed value; a configured
+        // VRF whose readiness was never read keeps its last value.
+        for (vrf_id, rows) in &dump.observations {
+            if let Some(vrf) = definitions.get_by_id(*vrf_id) {
+                metrics.set_evpn_ip_vrf_observed_routes(
+                    &vrf.name,
+                    i64::try_from(rows.len()).unwrap_or(i64::MAX),
+                );
+                previous.observed.insert(vrf.name.clone());
+            }
+        }
+        for ((vrf_id, reason), delta) in &dump.filter_counts {
+            if let Some(vrf) = definitions.get_by_id(*vrf_id) {
+                metrics.add_evpn_ip_vrf_observed_routes_filtered(&vrf.name, reason.label(), *delta);
+            }
+        }
+    }
+    // Prune on every pass, even when the dump failed or was skipped, so a
+    // deleted VRF does not keep its observed gauge.
+    previous.observed.retain(|name| {
+        live.contains(name.as_str()) || {
+            metrics.remove_evpn_ip_vrf_observed_routes(name);
+            false
+        }
+    });
+    for vrf in definitions.iter() {
+        let count = report
+            .ip_vrf_installed_routes
+            .get(&vrf.id)
+            .copied()
+            .unwrap_or(0);
+        metrics.set_evpn_ip_vrf_installed_routes(&vrf.name, i64::from(count));
+        previous.installed.insert(vrf.name.clone());
+    }
+    previous.installed.retain(|name| {
+        live.contains(name.as_str()) || {
+            metrics.remove_evpn_ip_vrf_installed_routes(name);
+            false
+        }
+    });
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrRestartMarker {
@@ -6497,23 +6561,22 @@ async fn run<T>(
     );
     if let Some(handle) = evpn_dataplane_handle.as_ref() {
         let mut reports = handle.subscribe_reports();
-        // Resolve IpVrfId → operator-facing name for the metric labels
-        // — same labelling the gRPC surface uses.
-        let vrf_id_to_name: std::collections::HashMap<rustbgpd_evpn::IpVrfId, String> =
-            evpn_ip_vrfs
-                .iter()
-                .map(|v| (v.id, v.name.clone()))
-                .collect();
         let metrics_for_routes = metrics.clone();
         tokio::spawn(async move {
             let mut managed_netdev_metric_labels = BTreeSet::new();
             let mut previous_apply_failure_labels = BTreeSet::new();
+            let mut evpn_ip_vrf_metric_labels = IpVrfMetricLabels::default();
             loop {
                 match reports.recv().await {
                     Ok(report) => {
                         update_current_apply_failure_metrics(
                             &metrics_for_routes,
                             &mut previous_apply_failure_labels,
+                            &report,
+                        );
+                        update_evpn_ip_vrf_route_metrics(
+                            &metrics_for_routes,
+                            &mut evpn_ip_vrf_metric_labels,
                             &report,
                         );
                         // `send_replace` is the no-await write —
@@ -6530,41 +6593,13 @@ async fn run<T>(
                             &report.managed_netdevs,
                         );
                         evpn_managed_netdev_status_tx.send_replace(report.managed_netdevs);
-                        // Slice 6a: publish per-VRF observed-routes
-                        // gauge values and bump filtered-routes
-                        // counters by the per-pass deltas. The
-                        // observations themselves are forwarded onto
-                        // a watch channel for the L3 originator
-                        // (slice 6b) to subscribe to.
-                        //
-                        // `ip_vrf_routes = None` signals a transient
-                        // kernel-dump failure (ADR-0054 §6). Preserve
-                        // the watch's last-good value and do not
-                        // increment Prometheus counters — the next
-                        // successful reconcile pass will re-publish
-                        // and bump filter counts from a fresh dump.
+                        // Slice 6a/6c: observed, filtered and installed IP-VRF
+                        // series. Labels come from this pass's live status rows,
+                        // so a runtime add uses its operator name and a delete
+                        // removes the gauge rather than freezing it. The
+                        // `ip_vrf_routes = None` transient-failure branch keeps
+                        // the last-good observation gauges.
                         if let Some(dump) = report.ip_vrf_routes {
-                            for (vrf_id, observations) in &dump.observations {
-                                let label = vrf_id_to_name
-                                    .get(vrf_id)
-                                    .cloned()
-                                    .unwrap_or_else(|| vrf_id.as_u32().to_string());
-                                metrics_for_routes.set_evpn_ip_vrf_observed_routes(
-                                    &label,
-                                    i64::try_from(observations.len()).unwrap_or(i64::MAX),
-                                );
-                            }
-                            for ((vrf_id, reason), delta) in &dump.filter_counts {
-                                let label = vrf_id_to_name
-                                    .get(vrf_id)
-                                    .cloned()
-                                    .unwrap_or_else(|| vrf_id.as_u32().to_string());
-                                metrics_for_routes.add_evpn_ip_vrf_observed_routes_filtered(
-                                    &label,
-                                    reason.label(),
-                                    *delta,
-                                );
-                            }
                             evpn_ip_vrf_routes_tx
                                 .send_replace(std::sync::Arc::new(dump.observations));
                         } else {
@@ -6572,24 +6607,6 @@ async fn run<T>(
                                 "ip-vrf route dump failed this reconcile pass; preserving \
                                  last-good observation snapshot"
                             );
-                        }
-                        // Slice 6c: publish installed-route counts to
-                        // the watch channel + Prometheus gauge. The
-                        // reconcile actor populates
-                        // `report.ip_vrf_installed_routes` from its
-                        // L3 owned set on every pass; this is
-                        // authoritative (no `Option` wrap needed
-                        // because a kernel dump failure during L3
-                        // install just leaves the count at its prior
-                        // value — the owned set itself doesn't
-                        // change on failure).
-                        for (vrf_id, count) in &report.ip_vrf_installed_routes {
-                            let label = vrf_id_to_name
-                                .get(vrf_id)
-                                .cloned()
-                                .unwrap_or_else(|| vrf_id.as_u32().to_string());
-                            metrics_for_routes
-                                .set_evpn_ip_vrf_installed_routes(&label, i64::from(*count));
                         }
                         evpn_ip_vrf_installed_routes_tx
                             .send_replace(std::sync::Arc::new(report.ip_vrf_installed_routes));
@@ -8175,19 +8192,8 @@ async fn run<T>(
         None => {}
     }
 
-    match runtime_config_drain.dampening_control {
-        Some(ShutdownWait::Completed(Ok(Ok(dampening_control::Outcome::Stopped)))) | None => {}
-        Some(ShutdownWait::Completed(result)) => {
-            error!(?result, "dampening capacity adapter failed during shutdown");
-            component_failed = true;
-        }
-        Some(abandoned) => {
-            error!(
-                reason = abandoned.abandoned(),
-                "dampening capacity adapter did not finish after owned settlement drained"
-            );
-            component_failed = true;
-        }
+    if dampening_control_drain_failed(runtime_config_drain.dampening_control) {
+        component_failed = true;
     }
 
     // Drop the profiler now while all data structures are still alive,
@@ -8700,6 +8706,37 @@ async fn drain_runtime_config<R>(
         coordinator,
         reload,
         dampening_control,
+    }
+}
+
+/// Log how the dampening capacity adapter's shutdown wait ended; true when the
+/// adapter failed. A wait a second signal skipped is not a failure: the
+/// operator asked to stop waiting, so the daemon still exits cleanly.
+fn dampening_control_drain_failed(
+    wait: Option<
+        ShutdownWait<Result<Result<dampening_control::Outcome, String>, tokio::task::JoinError>>,
+    >,
+) -> bool {
+    match wait {
+        Some(ShutdownWait::Completed(Ok(Ok(dampening_control::Outcome::Stopped)))) | None => false,
+        Some(ShutdownWait::Completed(result)) => {
+            error!(?result, "dampening capacity adapter failed during shutdown");
+            true
+        }
+        Some(ShutdownWait::SecondSignal) => {
+            warn!(
+                reason = "second_signal",
+                "stopped waiting for the dampening capacity adapter"
+            );
+            false
+        }
+        Some(ShutdownWait::DeadlineExpired) => {
+            error!(
+                reason = "deadline_expired",
+                "dampening capacity adapter did not finish after owned settlement drained"
+            );
+            true
+        }
     }
 }
 
@@ -9900,6 +9937,375 @@ mod tests {
         );
     }
 
+    fn ip_vrf_definitions(
+        configured: &[(rustbgpd_evpn::IpVrfId, &str)],
+    ) -> std::sync::Arc<rustbgpd_evpn::ip_vrf::IpVrfTable> {
+        let mut table = rustbgpd_evpn::ip_vrf::IpVrfTable::new();
+        for (index, (vrf_id, name)) in configured.iter().enumerate() {
+            table
+                .insert(
+                    rustbgpd_evpn::ip_vrf::IpVrf::new(
+                        (*name).to_string(),
+                        *vrf_id,
+                        "65000:1".parse().unwrap(),
+                        vec!["65000:1".parse().unwrap()],
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                        rustbgpd_wire::MacAddress::new([2, 0, 0, 0, 0, 0x10]),
+                        format!("vrf{name}"),
+                        format!("l3vxlan{name}"),
+                        u32::try_from(100 + index).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        std::sync::Arc::new(table)
+    }
+
+    fn ip_vrf_report(
+        status: Vec<(rustbgpd_evpn::IpVrfId, &str)>,
+        configured: &[(rustbgpd_evpn::IpVrfId, &str)],
+        observed: &[(rustbgpd_evpn::IpVrfId, usize)],
+        installed: &[(rustbgpd_evpn::IpVrfId, u32)],
+        filtered: &[(
+            rustbgpd_evpn::IpVrfId,
+            rustbgpd_evpn::ip_vrf::RouteFilterReason,
+        )],
+    ) -> rustbgpd_evpn::DataplaneReport {
+        let mut dump = rustbgpd_evpn::ip_vrf::IpVrfRouteDump::default();
+        for &(vrf_id, count) in observed {
+            dump.observations.insert(
+                vrf_id,
+                (0..count)
+                    .map(|_| rustbgpd_evpn::ip_vrf::LocalIpRouteObservation {
+                        vrf_id,
+                        prefix: rustbgpd_wire::EvpnIpPrefixValue::V4(
+                            rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24),
+                        ),
+                        source: rustbgpd_evpn::ip_vrf::RouteSource::Connected,
+                        via: None,
+                    })
+                    .collect(),
+            );
+        }
+        for &(vrf_id, reason) in filtered {
+            dump.filter_counts.insert((vrf_id, reason), 1);
+        }
+        rustbgpd_evpn::DataplaneReport {
+            intent_generation: 1,
+            reconcile_generation: 1,
+            instance_status: Vec::new(),
+            applied: Vec::new(),
+            failed: Vec::new(),
+            current_apply_failures: BTreeMap::new(),
+            unscoped_apply_failures: rustbgpd_evpn::CurrentApplyFailureSummary::default(),
+            bum_enforcement: Vec::new(),
+            ip_vrf_definitions: ip_vrf_definitions(configured),
+            ip_vrf_status: status
+                .into_iter()
+                .map(|(vrf_id, vrf_name)| rustbgpd_evpn::IpVrfDataplaneStatus {
+                    vrf_id,
+                    vrf_name: vrf_name.to_string(),
+                    status: rustbgpd_evpn::ip_vrf::IpVrfStatus::NotReady {
+                        reasons: Vec::new(),
+                    },
+                })
+                .collect(),
+            ip_vrf_routes: Some(dump),
+            ip_vrf_installed_routes: installed.iter().copied().collect(),
+            ip_vrf_install_drop_counts: BTreeMap::new(),
+            fdb_nexthops: rustbgpd_evpn::FdbNexthopDataplaneStatus::default(),
+            fdb_nhg_drift_counters: rustbgpd_evpn::FdbNhgDriftCounters::default(),
+            l3_adoption_counters: rustbgpd_evpn::L3AdoptionCounters::default(),
+            single_active_counters: rustbgpd_evpn::SingleActiveCounters::default(),
+            foreign_state_counters: rustbgpd_evpn::ForeignStateCounters::default(),
+            managed_netdevs: Vec::new(),
+        }
+    }
+
+    fn ip_vrf_metric(
+        metrics: &BgpMetrics,
+        family_name: &str,
+        vrf: &str,
+        reason: Option<&str>,
+        counter: bool,
+    ) -> Option<f64> {
+        let family = metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == family_name)?;
+        family.get_metric().iter().find_map(|metric| {
+            let labels = metric.get_label();
+            let matches = |name: &str, value: &str| {
+                labels
+                    .iter()
+                    .any(|label| label.name() == name && label.value() == value)
+            };
+            if !matches("vrf", vrf) {
+                return None;
+            }
+            if let Some(reason) = reason
+                && !matches("reason", reason)
+            {
+                return None;
+            }
+            Some(if counter {
+                metric.get_counter().get_value()
+            } else {
+                metric.get_gauge().get_value()
+            })
+        })
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture walks add, delete and re-add across every IP-VRF gauge"
+    )]
+    fn ip_vrf_route_metrics_follow_live_names_and_remove_deleted_gauges() {
+        let metrics = BgpMetrics::new();
+        let mut previous = IpVrfMetricLabels::default();
+        let id = rustbgpd_evpn::IpVrfId::new(5000).unwrap();
+        let malformed = rustbgpd_evpn::ip_vrf::RouteFilterReason::Malformed;
+
+        let add = ip_vrf_report(
+            vec![(id, "blue")],
+            &[(id, "blue")],
+            &[(id, 2)],
+            &[(id, 3)],
+            &[(id, malformed)],
+        );
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &add);
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
+            Some(2.0)
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_installed_routes",
+                "blue",
+                None,
+                false
+            ),
+            Some(3.0)
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_observed_routes_filtered_total",
+                "blue",
+                Some("malformed"),
+                true
+            ),
+            Some(1.0)
+        );
+
+        let delete = ip_vrf_report(Vec::new(), &[], &[], &[], &[]);
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &delete);
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
+            None,
+            "a deleted VRF's observed gauge is removed"
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_installed_routes",
+                "blue",
+                None,
+                false
+            ),
+            None,
+            "a deleted VRF's installed gauge is removed"
+        );
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "5000", None, false),
+            None,
+            "no numeric fallback label"
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_observed_routes_filtered_total",
+                "blue",
+                Some("malformed"),
+                true
+            ),
+            Some(1.0),
+            "counters are not reset or removed"
+        );
+
+        let readd = ip_vrf_report(
+            vec![(id, "green")],
+            &[(id, "green")],
+            &[(id, 1)],
+            &[(id, 1)],
+            &[(id, malformed)],
+        );
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &readd);
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_observed_routes",
+                "green",
+                None,
+                false
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_installed_routes",
+                "green",
+                None,
+                false
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
+            None
+        );
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "5000", None, false),
+            None
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_observed_routes_filtered_total",
+                "blue",
+                Some("malformed"),
+                true
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_observed_routes_filtered_total",
+                "green",
+                Some("malformed"),
+                true
+            ),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn ip_vrf_metrics_survive_an_unread_readiness_verdict() {
+        let metrics = BgpMetrics::new();
+        let mut previous = IpVrfMetricLabels::default();
+        let id = rustbgpd_evpn::IpVrfId::new(5000).unwrap();
+        let malformed = rustbgpd_evpn::ip_vrf::RouteFilterReason::Malformed;
+
+        let first = ip_vrf_report(
+            vec![(id, "blue")],
+            &[(id, "blue")],
+            &[(id, 2)],
+            &[(id, 3)],
+            &[(id, malformed)],
+        );
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &first);
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
+            Some(2.0)
+        );
+
+        // The readiness read failed, so the status list is empty, but the
+        // definition is still live and the route dump covered no rows.
+        let unread = ip_vrf_report(
+            Vec::new(),
+            &[(id, "blue")],
+            &[],
+            &[(id, 4)],
+            &[(id, malformed)],
+        );
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &unread);
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
+            Some(2.0),
+            "an unread VRF keeps its last observed value"
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_installed_routes",
+                "blue",
+                None,
+                false
+            ),
+            Some(4.0)
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_observed_routes_filtered_total",
+                "blue",
+                Some("malformed"),
+                true
+            ),
+            Some(2.0),
+            "the unread VRF's filtered delta is still counted"
+        );
+
+        let deleted = ip_vrf_report(Vec::new(), &[], &[], &[], &[]);
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &deleted);
+        assert_eq!(
+            ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
+            None
+        );
+        assert_eq!(
+            ip_vrf_metric(
+                &metrics,
+                "evpn_ip_vrf_installed_routes",
+                "blue",
+                None,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ip_vrf_gauges_are_pruned_when_the_route_dump_is_unavailable() {
+        let metrics = BgpMetrics::new();
+        let mut previous = IpVrfMetricLabels::default();
+        let blue = rustbgpd_evpn::IpVrfId::new(5000).unwrap();
+        let green = rustbgpd_evpn::IpVrfId::new(5001).unwrap();
+        let observed =
+            |name| ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", name, None, false);
+        let installed =
+            |name| ip_vrf_metric(&metrics, "evpn_ip_vrf_installed_routes", name, None, false);
+
+        let first = ip_vrf_report(
+            Vec::new(),
+            &[(blue, "blue"), (green, "green")],
+            &[(blue, 2), (green, 1)],
+            &[(blue, 3), (green, 1)],
+            &[],
+        );
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &first);
+        assert_eq!(observed("blue"), Some(2.0));
+        assert_eq!(installed("blue"), Some(3.0));
+
+        // The dump failed and blue was deleted; green is still configured.
+        let mut outage = ip_vrf_report(Vec::new(), &[(green, "green")], &[], &[(green, 1)], &[]);
+        outage.ip_vrf_routes = None;
+        update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &outage);
+        assert_eq!(observed("blue"), None);
+        assert_eq!(installed("blue"), None);
+        assert_eq!(
+            observed("green"),
+            Some(1.0),
+            "a configured VRF keeps its value"
+        );
+        assert_eq!(installed("green"), Some(1.0));
+    }
+
     #[test]
     fn current_apply_failure_metrics_clear_empty_and_retired_vni_snapshots() {
         let metrics = BgpMetrics::new();
@@ -9918,6 +10324,7 @@ mod tests {
             unscoped_apply_failures: rustbgpd_evpn::CurrentApplyFailureSummary::default(),
             bum_enforcement: Vec::new(),
             ip_vrf_status: Vec::new(),
+            ip_vrf_definitions: std::sync::Arc::new(rustbgpd_evpn::ip_vrf::IpVrfTable::default()),
             ip_vrf_routes: None,
             ip_vrf_installed_routes: std::collections::HashMap::default(),
             ip_vrf_install_drop_counts: BTreeMap::default(),
@@ -11138,6 +11545,60 @@ mod tests {
             drain.dampening_control,
             Some(ShutdownWait::DeadlineExpired)
         ));
+    }
+
+    #[tokio::test]
+    async fn second_signal_skipping_the_dampening_wait_is_not_a_failure() {
+        let settlement = RuntimeConfigSettlementWatchdog::new();
+        let coordinator = RuntimeConfigCoordinator::new();
+        coordinator.close();
+        let adapter = tokio::spawn(std::future::pending::<
+            Result<dampening_control::Outcome, String>,
+        >());
+        let stop_waiting = tokio_util::sync::CancellationToken::new();
+        stop_waiting.cancel();
+        let drain = tokio::time::timeout(
+            DRAIN_TEST_GUARD,
+            drain_runtime_config::<()>(
+                &settlement,
+                &coordinator,
+                None,
+                Some(adapter),
+                Duration::from_secs(3600),
+                &stop_waiting,
+            ),
+        )
+        .await
+        .expect("shutdown drain hung on a cancelled wait");
+        assert!(matches!(
+            drain.dampening_control,
+            Some(ShutdownWait::SecondSignal)
+        ));
+        assert!(!dampening_control_drain_failed(drain.dampening_control));
+    }
+
+    #[tokio::test]
+    async fn dampening_wait_outcomes_set_the_failure_flag() {
+        let stopped = Ok(Ok(dampening_control::Outcome::Stopped));
+        assert!(!dampening_control_drain_failed(None));
+        assert!(!dampening_control_drain_failed(Some(
+            ShutdownWait::Completed(stopped)
+        )));
+        assert!(!dampening_control_drain_failed(Some(
+            ShutdownWait::SecondSignal
+        )));
+        assert!(dampening_control_drain_failed(Some(
+            ShutdownWait::DeadlineExpired
+        )));
+        assert!(dampening_control_drain_failed(Some(
+            ShutdownWait::Completed(Ok(Err("boom".to_string())))
+        )));
+        let panicked = tokio::spawn(async { panic!("adapter panic") })
+            .await
+            .map(|()| Ok(dampening_control::Outcome::Stopped));
+        assert!(dampening_control_drain_failed(Some(
+            ShutdownWait::Completed(panicked)
+        )));
     }
 
     #[tokio::test]

@@ -1011,8 +1011,10 @@ impl PeerManager {
                     .await;
                 if let Some((router_id, peer_asn)) = remote_identity {
                     if started {
-                        self.resolve_collision(peer_key, router_id, peer_asn, false)
-                            .await;
+                        super::boxed(|| {
+                            self.resolve_collision(peer_key, router_id, peer_asn, false)
+                        })
+                        .await;
                     }
                 } else {
                     // Shouldn't happen; the live candidate can still notify

@@ -3247,7 +3247,9 @@ impl RibManager {
         let limits = self.outbound_prefix_limits.get(&peer)?;
         let limit = limits.family(afi)?.limit?;
         let grouped = self.grouped_member_of(peer).is_some();
-        let admitted = if grouped {
+        // A peer that left its group behind its writer keeps the bounded set
+        // until its private table is resynced; commits read that set too.
+        let admitted = if grouped || limits.grouped_len(afi) != 0 {
             limits.grouped_contains(prefix)
         } else {
             self.adj_ribs_out

@@ -3848,6 +3848,13 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_fdb_nhg_drift_disabled_total` | Permanent dump failures that disabled FDB-NHG drift recovery for this daemon lifetime. Any increase means automatic repair is unavailable; use the accompanying error to correct kernel support, privilege, or netlink-message failures, then restart the daemon. |
 | `evpn_single_active_backup_active` | Distinct (VNI, ESI, Ethernet Tag) single-active groups currently retargeted to a backup PE during the post-failover window |
 
+The observed, filtered and installed `evpn_ip_vrf_*` series use the live
+operator-facing IP-VRF name, so a runtime add appears under its configured name
+rather than the L3VNI. The observed and installed gauges are removed when the
+IP-VRF leaves the configuration; `evpn_ip_vrf_observed_routes_filtered_total` is
+a counter and keeps its last value, so a deleted VRF's old label remains until
+restart and a re-add under a new name starts a new series.
+
 For an instance with `duplicate_ip_detection.enabled = true`, investigate an
 increase in `evpn_duplicate_ip_threshold_exceeded_total` alongside the
 `EVPN duplicate-IP threshold exceeded; action is detect-only` warning. The
