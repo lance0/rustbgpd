@@ -3640,28 +3640,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 trace.explain_snapshot_pending = explain_changed;
                 trace.reject_retention_snapshot_pending = reject_retention_changed;
             }
-            match (explain_changed, reject_retention_changed) {
-                (true, true) => warn!(
-                    "config reloaded — only [policy.explain] and [policy.reject_retention] \
-                     changed; the new values apply to sessions established after this reload \
-                     (restart-required per peer). Existing sessions keep their current \
-                     import-explain and rejected-route-retention behaviour until they \
-                     re-establish."
-                ),
-                (true, false) => warn!(
-                    "config reloaded — only [policy.explain] changed; the new \
-                     enabled/cache_size apply to sessions established after this reload \
-                     (restart-required per peer). Existing sessions keep their current \
-                     import-explain behaviour until they re-establish."
-                ),
-                (false, true) => warn!(
-                    "config reloaded — only [policy.reject_retention] changed; the new \
-                     enabled/capacity apply to sessions established after this reload \
-                     (restart-required per peer). Existing sessions keep their current \
-                     rejected-route-retention behaviour until they re-establish."
-                ),
-                (false, false) => unreachable!("the branch requires a policy snapshot change"),
-            }
+            let sections = policy_snapshot_sync_target(explain_changed, reject_retention_changed);
+            warn!(
+                "config reloaded — only {sections} changed; the new values apply to sessions \
+                 established after this reload (restart-required per peer). Existing sessions \
+                 keep their current behavior until they re-establish."
+            );
         } else if dynamic_neighbor_limit_changed {
             info!(
                 limit = new_config.effective_dynamic_neighbor_limit(),
@@ -3680,24 +3664,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     }
 
     if policy_snapshot_changed {
-        match (explain_changed, reject_retention_changed) {
-            (true, true) => warn!(
-                "[policy.explain] and [policy.reject_retention] changed — the new values \
-                 apply to sessions established after this reload (restart-required per \
-                 peer); existing sessions are unaffected until they re-establish."
-            ),
-            (true, false) => warn!(
-                "[policy.explain] changed — the new enabled/cache_size apply to sessions \
-                 established after this reload (restart-required per peer); existing \
-                 sessions are unaffected until they re-establish."
-            ),
-            (false, true) => warn!(
-                "[policy.reject_retention] changed — the new enabled/capacity apply to \
-                 sessions established after this reload (restart-required per peer); \
-                 existing sessions are unaffected until they re-establish."
-            ),
-            (false, false) => unreachable!("the branch requires a policy snapshot change"),
-        }
+        let sections = policy_snapshot_sync_target(explain_changed, reject_retention_changed);
+        warn!(
+            "{sections} changed — the new values apply to sessions established after this \
+             reload (restart-required per peer); existing sessions are unaffected until they \
+             re-establish."
+        );
     }
 
     // `working_config` is the authoritative runtime projection. Each
@@ -15900,6 +15872,53 @@ peer_group = "secure"
             );
             assert!(trace.pending_restart_required_fields.contains(target));
         }
+    }
+
+    /// Reloading the same file again lists neither policy section: the
+    /// first reload adopted the new values for sessions established later.
+    #[tokio::test]
+    async fn reload_same_policy_sections_second_time_lists_nothing() {
+        let new_toml = format!(
+            "{}\n[policy.explain]\nenabled = false\ncache_size = 512\n\
+             [policy.reject_retention]\nenabled = false\ncapacity = 512\n",
+            baseline_toml()
+        );
+        let first_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) = drive_reloads_traced(
+            baseline_toml(),
+            &new_toml,
+            1,
+            Some(Arc::clone(&first_trace)),
+        )
+        .await;
+        let first = outcomes.pop().unwrap().expect("first reload must succeed");
+        {
+            let trace = first_trace.lock().unwrap();
+            assert!(
+                trace
+                    .pending_restart_required_fields
+                    .contains("[policy.explain]")
+            );
+            assert!(
+                trace
+                    .pending_restart_required_fields
+                    .contains("[policy.reject_retention]")
+            );
+        }
+        let rebuilt = toml::to_string_pretty(&first.runtime).unwrap();
+        let second_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(&rebuilt, &new_toml, 1, Some(Arc::clone(&second_trace))).await;
+        outcomes.pop().unwrap().expect("second reload must succeed");
+        let fields = second_trace
+            .lock()
+            .unwrap()
+            .pending_restart_required_fields
+            .clone();
+        assert!(!fields.contains("[policy.explain]"), "{fields:?}");
+        assert!(!fields.contains("[policy.reject_retention]"), "{fields:?}");
     }
 
     /// On a mixed reload (a policy edit alongside the section change) the
