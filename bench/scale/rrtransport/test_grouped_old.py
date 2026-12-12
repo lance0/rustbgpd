@@ -254,7 +254,7 @@ class GroupedOldReceipt(unittest.TestCase):
             self.assertEqual(sent(rows, 2, 2 * rows + 5), (2 * rows + 3, 1))
         rows = 12_000
         self.assertEqual(sent(rows, 2, 2 * rows + 5, receivers=64, peers=65), (2 * rows + 3, 64))
-        for rows, probes, total, receivers, why in (
+        for size, probes, total, receivers, why in (
             (64, 2, 2 * 64 + 5, 1, "expected 1 below 10000 rows"),
             (2_049, 2, 2 * 2_049 + 5, 1, "expected 1 below 10000 rows"),
             (9_999, 2, 2 * 9_999 + 5, 1, "expected 1 below 10000 rows"),
@@ -264,9 +264,9 @@ class GroupedOldReceipt(unittest.TestCase):
             (rows, 2, 3 * rows + 5, 1, "besides the recovery probe"),  # The table replayed twice.
             (rows, 2, 2 * rows + 5, 65, "65 receivers got the recovery probe twice"),
         ):
-            with self.subTest(rows=rows, probes=probes, total=total, receivers=receivers):
+            with self.subTest(rows=size, probes=probes, total=total, receivers=receivers):
                 with self.assertRaisesRegex(ValueError, why):
-                    sent(rows, probes, total, receivers, peers=65)
+                    sent(size, probes, total, receivers, peers=65)
         # The same duplicate in a whole smoke receipt is a verdict, not only an exception.
         raw = copy.deepcopy(self.raw)
         raw["transport"]["receivers"][3]["wire"].update(recovery_probe_announcements=2, announcements=2 * 64 + 5)
