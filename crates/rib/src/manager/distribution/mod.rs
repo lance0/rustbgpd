@@ -1054,10 +1054,19 @@ struct ResidualOutcome {
 
 /// First occurrence and then each power of two. `None` means the manager has
 /// no live-session record (a direct test caller); those log every time.
-fn orf_warn_due(counts: &mut Option<[u64; 4]>, kind: crate::orf::OrfWarnKind) -> (bool, u64) {
-    let Some(counts) = counts else {
+fn orf_warn_due(
+    live_sessions: &mut HashMap<PeerId, Vec<super::LiveSessionRecord>>,
+    peer: PeerId,
+    family: (Afi, Safi),
+    kind: crate::orf::OrfWarnKind,
+) -> (bool, u64) {
+    let Some(record) = live_sessions
+        .get_mut(&peer)
+        .and_then(|sessions| sessions.last_mut())
+    else {
         return (true, 0);
     };
+    let counts = record.orf_warn_counts.entry(family).or_default();
     let count = &mut counts[kind as usize];
     *count = count.saturating_add(1);
     (count.is_power_of_two(), *count)
@@ -10811,11 +10820,6 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
         let family = (afi, safi);
-        let mut orf_warn = self
-            .live_sessions
-            .get_mut(&peer)
-            .and_then(|sessions| sessions.last_mut())
-            .map(|record| *record.orf_warn_counts.get(&family).unwrap_or(&[0; 4]));
         let registered = self.outbound_peers.contains_key(&peer);
         // PeerUp arms the gate and owns the filter before installing the sender.
         // The dispatch fence already checked the current session ID.
@@ -10831,14 +10835,6 @@ impl RibManager {
             let _ = reply.send(Err(format!(
                 "peer {peer} not registered for outbound updates"
             )));
-            if let Some(counts) = orf_warn
-                && let Some(record) = self
-                    .live_sessions
-                    .get_mut(&peer)
-                    .and_then(|sessions| sessions.last_mut())
-            {
-                record.orf_warn_counts.insert(family, counts);
-            }
             return;
         }
         // ORF is arbitrary per-peer outbound state and therefore a grouping
@@ -10878,8 +10874,12 @@ impl RibManager {
                 prefix: None,
             };
             let _ = filter.apply(&[remove_all]);
-            let (warn, warning_messages) =
-                orf_warn_due(&mut orf_warn, crate::orf::OrfWarnKind::UnknownWhen);
+            let (warn, warning_messages) = orf_warn_due(
+                &mut self.live_sessions,
+                peer,
+                family,
+                crate::orf::OrfWarnKind::UnknownWhen,
+            );
             if warn {
                 warn!(
                     warning_messages,
@@ -10914,8 +10914,12 @@ impl RibManager {
                             })
                             .count();
                         if unmatchable_count > 0 {
-                            let (warn, warning_messages) =
-                                orf_warn_due(&mut orf_warn, crate::orf::OrfWarnKind::Unmatchable);
+                            let (warn, warning_messages) = orf_warn_due(
+                                &mut self.live_sessions,
+                                peer,
+                                family,
+                                crate::orf::OrfWarnKind::Unmatchable,
+                            );
                             if warn {
                                 let examples: Vec<String> = entries
                                     .iter()
@@ -10937,11 +10941,11 @@ impl RibManager {
                                     .take(3)
                                     .collect();
                                 warn!(
-                                warning_messages,
-                                %peer,
-                                ?family,
-                                examples = ?examples,
-                                omitted = unmatchable_count.saturating_sub(examples.len()),
+                                    warning_messages,
+                                    %peer,
+                                    ?family,
+                                    examples = ?examples,
+                                    omitted = unmatchable_count.saturating_sub(examples.len()),
                                     "ORF entries installed but can never match — max length below prefix length"
                                 );
                             }
@@ -10950,8 +10954,12 @@ impl RibManager {
                     Err(crate::orf::OrfApplyError::Malformed) => {
                         applied = true;
                         reset = true;
-                        let (warn, warning_messages) =
-                            orf_warn_due(&mut orf_warn, crate::orf::OrfWarnKind::Malformed);
+                        let (warn, warning_messages) = orf_warn_due(
+                            &mut self.live_sessions,
+                            peer,
+                            family,
+                            crate::orf::OrfWarnKind::Malformed,
+                        );
                         if warn {
                             warn!(
                                 warning_messages,
@@ -10967,8 +10975,12 @@ impl RibManager {
                             &peer.label(),
                             rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
                         );
-                        let (warn, warning_messages) =
-                            orf_warn_due(&mut orf_warn, crate::orf::OrfWarnKind::Capacity);
+                        let (warn, warning_messages) = orf_warn_due(
+                            &mut self.live_sessions,
+                            peer,
+                            family,
+                            crate::orf::OrfWarnKind::Capacity,
+                        );
                         if warn {
                             warn!(
                                 warning_messages,
@@ -10994,14 +11006,6 @@ impl RibManager {
         if rejected && !applied {
             // Nothing in the message was accepted: no gate lift, no resync.
             self.reap_empty_orf_filter(peer, family);
-            if let Some(counts) = orf_warn
-                && let Some(record) = self
-                    .live_sessions
-                    .get_mut(&peer)
-                    .and_then(|sessions| sessions.last_mut())
-            {
-                record.orf_warn_counts.insert(family, counts);
-            }
             let _ = reply.send(outcome);
             return;
         }
@@ -11044,14 +11048,6 @@ impl RibManager {
                 self.release_eor_orf_table(peer, [family], EorTrigger::Release);
             }
             self.distribute_scoped_resync([peer], HashMap::new(), true);
-        }
-        if let Some(counts) = orf_warn
-            && let Some(record) = self
-                .live_sessions
-                .get_mut(&peer)
-                .and_then(|sessions| sessions.last_mut())
-        {
-            record.orf_warn_counts.insert(family, counts);
         }
         let _ = reply.send(outcome);
     }
