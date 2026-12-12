@@ -113,6 +113,24 @@ async fn a_lost_reply_is_deadline_exceeded() {
 }
 
 #[tokio::test]
+async fn a_later_named_family_refused_after_delivery_is_internal() {
+    let (mut mgr, peer) = manager_with_session(vec![
+        Reply::Ok,
+        Reply::Err(PeerCommandError::FamilyNotNegotiated {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        }),
+    ]);
+    let status = reset_status(
+        &mut mgr,
+        peer,
+        vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+    )
+    .await;
+    assert!(matches!(status, PeerLifecycleError::Internal(_)), "{status}");
+}
+
+#[tokio::test]
 async fn a_later_family_refused_after_delivery_is_internal() {
     let (mut mgr, peer) = manager_with_session(vec![
         Reply::Ok,

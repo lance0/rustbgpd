@@ -128,6 +128,36 @@ fn transaction_v1_rejects_a_plan_that_adds_or_removes_a_bfd_dynamic_range() {
     assert!(!diff.bfd_members_changed);
     assert!(!diff.dynamic_range_bfd_member_changed);
     assert!(classify_config_transaction_v1(&diff).is_committable());
+
+    // An explicit disabled BFD block runs no session, so it plans as before.
+    let disabled = parse(&format!(
+        "{base}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\n\
+         peer_group = \"dyn-members\"\nremote_asn = 65010\n\
+         bfd = {{ profile = \"fast\", enabled = false }}\n"
+    ))
+    .unwrap();
+    let diff = diff_config(&prior, &disabled);
+    assert!(!diff.dynamic_range_bfd_member_changed);
+    assert!(classify_config_transaction_v1(&diff).is_committable());
+
+    // Changing a BFD range's prefix is a removal plus an addition.
+    let changed_prefix = parse(&format!(
+        "{base}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/25\"\n\
+         peer_group = \"dyn-members\"\nremote_asn = 65010\n\
+         bfd = {{ profile = \"fast\" }}\n"
+    ))
+    .unwrap();
+    let diff = diff_config(&with_range, &changed_prefix);
+    assert!(diff.dynamic_range_bfd_member_changed);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(!class.is_committable(), "{class:?}");
+    assert!(
+        class
+            .unsupported_sections
+            .iter()
+            .any(|s| s == "[[dynamic_neighbors]] bfd (apply via SIGHUP reload)"),
+        "{class:?}"
+    );
 }
 
 #[test]

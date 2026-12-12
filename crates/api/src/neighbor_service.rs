@@ -3910,6 +3910,10 @@ mod tests {
                 PeerLifecycleError::Internal("session failed".to_string()),
                 tonic::Code::Internal,
             ),
+            (
+                PeerLifecycleError::DeadlineExceeded("reply lost".to_string()),
+                tonic::Code::DeadlineExceeded,
+            ),
         ];
 
         for (error, code) in cases {

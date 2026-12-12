@@ -4069,9 +4069,9 @@ impl PeerManager {
     /// [`Self::soft_reset_in`], additionally reporting whether the peer's
     /// `AdjRibIn` may already have started moving when the refresh failed.
     ///
-    /// Only the policy transaction needs this: families are requested
-    /// sequentially, so a failure is not proof that nothing was asked for, and
-    /// its rollback has to know the difference.
+    /// Families are requested sequentially, so a failure is not proof that
+    /// nothing was asked for; callers that must know the difference (policy
+    /// rollback, `SoftResetIn` status) use this instead of the plain error.
     pub(super) async fn soft_reset_in_reporting_delivery(
         &self,
         peer: PeerKey,
@@ -4356,6 +4356,11 @@ mod soft_reset_status_tests {
         assert!(matches!(
             soft_reset_in_status_error(failure(false, false, true, SoftResetSession::Live)),
             PeerLifecycleError::Precondition(_)
+        ));
+        // The same refusal after an accepted family is not pre-delivery.
+        assert!(matches!(
+            soft_reset_in_status_error(failure(true, false, true, SoftResetSession::Live)),
+            PeerLifecycleError::Internal(_)
         ));
         // A typed error keeps its class: unknown peers stay NOT_FOUND.
         assert!(matches!(
