@@ -360,12 +360,19 @@ impl PeerSession {
         notification: &rustbgpd_wire::NotificationMessage,
         shutdown_reason: Option<&str>,
     ) {
-        let local_maintenance = direction == SessionNotificationDirection::Sent
-            && notification.code == NotificationCode::Cease
+        let inner_hard_reset_maintenance = notification.subcode == cease_subcode::HARD_RESET
+            && notification.data.len() >= 2
+            && notification.data[0] == NotificationCode::Cease.as_u8()
             && matches!(
-                notification.subcode,
+                notification.data[1],
                 cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::ADMINISTRATIVE_RESET
             );
+        let local_maintenance = direction == SessionNotificationDirection::Sent
+            && notification.code == NotificationCode::Cease
+            && (matches!(
+                notification.subcode,
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::ADMINISTRATIVE_RESET
+            ) || inner_hard_reset_maintenance);
         let direction = match direction {
             SessionNotificationDirection::Sent => "sent",
             SessionNotificationDirection::Received => "received",

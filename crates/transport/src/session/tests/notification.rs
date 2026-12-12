@@ -1001,6 +1001,21 @@ fn administrative_notifications_keep_directional_maintenance_semantics() {
         session.record_notification_cause(SessionNotificationDirection::Sent, &notification, None);
         assert_eq!(session.last_error, "previous actionable failure");
     }
+    for inner in [
+        cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+        cease_subcode::ADMINISTRATIVE_RESET,
+    ] {
+        let notification = NotificationMessage::new(
+            NotificationCode::Cease,
+            cease_subcode::HARD_RESET,
+            Bytes::from(vec![NotificationCode::Cease.as_u8(), inner]),
+        );
+        session.record_notification_cause(SessionNotificationDirection::Sent, &notification, None);
+        assert_eq!(
+            session.last_error, "previous actionable failure",
+            "an administrative Hard Reset must not replace the prior cause"
+        );
+    }
     let reset = NotificationMessage::new(
         NotificationCode::Cease,
         cease_subcode::ADMINISTRATIVE_RESET,
