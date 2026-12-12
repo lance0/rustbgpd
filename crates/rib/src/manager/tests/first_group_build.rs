@@ -2514,7 +2514,8 @@ enum Parked {
 
 #[derive(Debug, Default)]
 struct Waiting {
-    /// Owner turn on which the live waiting command ran and replied.
+    /// Handoff to the waiting command, distinct from its own build and reply.
+    reload_turn: Option<usize>,
     replied_turn: Option<usize>,
     end_applied_turn: Option<usize>,
     founder_grouped_turn: Option<usize>,
@@ -2528,9 +2529,28 @@ struct Waiting {
     ownerless_sealed_turns: usize,
     /// Founder builds retired before they published.
     discards: usize,
+    reload_discards: usize,
+    reload_sealed_turns: usize,
     max_behind_turns: u16,
     /// The largest count from the second turn after the abandonment.
     max_behind_turns_once_abandoned: u16,
+}
+
+impl Waiting {
+    // The founder must still give up the slot within its original budget,
+    // without sealing input. The dual-stack reload then gets one attempt
+    // of its own. Endless input forces its sealed fallback, not a restart.
+    fn assert_handoff(&self, start: usize) -> usize {
+        let admitted = self.reload_turn.expect("the live command got the slot");
+        assert!(admitted <= start + 8 * SEAL_BUDGET, "{self:?}");
+        assert_eq!((self.discards, self.sealed_turns), (1, 0), "{self:?}");
+        let replied = self.replied_turn.expect("the live command replies");
+        assert!(replied <= admitted + 8 * SEAL_BUDGET, "{self:?}");
+        assert_eq!(self.reload_discards, 1, "{self:?}");
+        assert!(self.reload_sealed_turns > 0, "{self:?}");
+        assert_eq!(self.ownerless_sealed_turns, 0, "{self:?}");
+        replied
+    }
 }
 
 type PolicyReply = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;
@@ -2636,7 +2656,11 @@ async fn waiting_destination(
             || manager.optional_destination_retirement_active();
         let sealed = manager.first_group_commit_remaining == Some(0)
             && manager.first_group_pending_writer().is_some();
-        seen.sealed_turns += usize::from(sealed);
+        if manager.accepted_reload_build() {
+            seen.reload_sealed_turns += usize::from(sealed);
+        } else {
+            seen.sealed_turns += usize::from(sealed);
+        }
         seen.ownerless_sealed_turns +=
             usize::from(manager.first_group_commit_remaining == Some(0) && !owned);
         owner_turn(&mut manager, sealed, &mut primary_due, &mut search).await;
@@ -2647,7 +2671,12 @@ async fn waiting_destination(
                 seen.max_behind_turns_once_abandoned.max(behind_turns);
         }
         let now_retiring = manager.first_group_retiring_slots().is_some();
-        seen.discards += usize::from(now_retiring && !retiring);
+        if manager.accepted_reload_build() {
+            seen.reload_turn.get_or_insert(turn);
+            seen.reload_discards += usize::from(now_retiring && !retiring);
+        } else {
+            seen.discards += usize::from(now_retiring && !retiring);
+        }
         retiring = now_retiring;
         if abandon_turn.is_some_and(|at| turn >= at)
             && seen.live_reserved_turn.is_none()
@@ -2693,7 +2722,8 @@ async fn waiting_destination(
 // founder's repair log more than half full would keep both waiting for as
 // long as it lasts. Once it has done so on 64 build turns the founder gives
 // the slot up, as it did when such input overflowed the log, and the command
-// runs before the founder's retry can take the slot back. No input is held.
+// runs before the founder's retry can take the slot back. Only the reload's
+// own lag fallback holds input.
 #[tokio::test]
 async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() {
     for rows in [2048, 4096, 16378] {
@@ -2701,18 +2731,7 @@ async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() 
             let seen =
                 waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
             eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
-            let replied = seen.replied_turn.unwrap_or_else(|| {
-                panic!("x{rows} {session_end}: the command waited for the feed: {seen:?}")
-            });
-            // Four owner turns per budgeted turn, as for the seal. The
-            // pages staged by then are retired one per build turn, which
-            // takes at most as long again.
-            assert!(replied <= 8 * SEAL_BUDGET, "x{rows}: {seen:?}");
-            assert_eq!(
-                (seen.discards, seen.sealed_turns),
-                (1, 0),
-                "x{rows} {session_end}: {seen:?}"
-            );
+            let replied = seen.assert_handoff(0);
             assert_eq!(usize::from(seen.max_behind_turns), SEAL_BUDGET);
             if session_end {
                 assert!(
@@ -2816,17 +2835,7 @@ async fn a_live_command_behind_an_abandoned_one_still_gets_the_slot() {
             .is_some_and(|turn| turn <= ABANDONED + 16),
         "{seen:?}"
     );
-    let replied = seen.replied_turn.expect("the live command replies");
-    assert!(replied <= ABANDONED + 8 * SEAL_BUDGET, "{seen:?}");
-    assert_eq!(
-        (
-            seen.discards,
-            seen.sealed_turns,
-            seen.ownerless_sealed_turns
-        ),
-        (1, 0, 0),
-        "{seen:?}"
-    );
+    seen.assert_handoff(ABANDONED);
     assert!(seen.restarted_turn.is_some(), "{seen:?}");
 }
 
