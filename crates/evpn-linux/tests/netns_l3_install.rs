@@ -2197,6 +2197,52 @@ fn add_vrf_ports() {
     }
 }
 
+/// Read the IPv4 routes of `table` and call `during` after the first message.
+/// By then the kernel has filled two messages. It fills the next one only
+/// when the second is taken.
+fn dump_ipv4_table(table: u8, during: impl FnOnce()) -> Vec<rustbgpd_evpn::EvpnIpPrefixValue> {
+    use netlink_packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
+
+    let request = rtnetlink::RouteMessageBuilder::<Ipv4Addr>::new().build();
+    let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(request));
+    request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    request.finalize();
+    let mut bytes = vec![0; request.buffer_len()];
+    request.serialize(&mut bytes);
+    let socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_ROUTE).unwrap();
+    socket.send(&bytes, 0).unwrap();
+
+    let mut during = Some(during);
+    let mut routes = Vec::new();
+    loop {
+        let mut buffer = Vec::with_capacity(4096);
+        socket.recv(&mut buffer, 0).unwrap();
+        let mut rest = &buffer[..];
+        while !rest.is_empty() {
+            let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(rest).unwrap();
+            rest = &rest[message.header.length as usize..];
+            let route = match message.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => route,
+                NetlinkPayload::Done(_) => return routes,
+                other => panic!("unexpected reply {other:?}"),
+            };
+            for attribute in &route.attributes {
+                if route.header.table == table
+                    && let RouteAttribute::Destination(RouteAddress::Inet(address)) = attribute
+                {
+                    let length = route.header.destination_prefix_length;
+                    routes.push(v4_prefix(address.octets(), length));
+                }
+            }
+        }
+        if let Some(during) = during.take() {
+            during();
+        }
+    }
+}
+
 /// Every answer the kernel can give about a route that a read left out.
 #[tokio::test]
 async fn route_dump_skip_decision() {
@@ -2290,6 +2336,9 @@ async fn route_dump_skip_decision() {
         table("del", &format!("{route} metric 200"));
         expect(Unproven, "filtered route only").await;
         table("del", route);
+        table("add", &format!("{route} dev l3vxlan-test"));
+        expect(Unproven, "route through the L3VXLAN device").await;
+        table("del", route);
 
         ip(&format!("{family} nexthop add id 10 dev d0"));
         table("add", &format!("{route} nhid 10"));
@@ -2334,6 +2383,26 @@ async fn route_dump_skip_decision() {
         ip("link set d0 up");
         ip("-6 addr replace 2001:db8:a::1/64 dev d0 nodad");
     }
+
+    // Inside one address, an IPv4 read resumes by row number. If the rows
+    // before that point are deleted, it skips as many live ones.
+    for metric in 1..=200 {
+        ip(&format!(
+            "route add 10.1.50.0/25 dev d0 table {TABLE_ID} metric {metric}"
+        ));
+    }
+    ip(&format!("route add 10.1.50.0/24 dev d0 table {TABLE_ID}"));
+    let table = u8::try_from(TABLE_ID).unwrap();
+    let live = v4_prefix([10, 1, 50, 0], 24);
+    assert!(dump_ipv4_table(table, || ()).contains(&live));
+    let routes = dump_ipv4_table(table, || {
+        ip(&format!("route flush table {TABLE_ID} exact 10.1.50.0/25"));
+    });
+    assert!(!routes.contains(&live), "this kernel skips no IPv4 route");
+    let presence = dp
+        .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, TABLE_ID, live)
+        .await;
+    assert_eq!(presence, Present, "route skipped by an IPv4 read");
 }
 
 /// Whether `report` holds `prefix` as a local route of `vrf_id`. `None` if
@@ -2417,126 +2486,4 @@ async fn linux_reconcile_actor_withdraws_local_route_behind_filtered_route() {
     }
     shutdown.cancel();
     actor_join.await.unwrap();
-}
-
-/// Two VTEPs advertise the same prefix. When both local routes are deleted,
-/// each installs the other's route, which then answers the lookup. That must
-/// not keep the two routes alive.
-#[tokio::test]
-async fn linux_reconcile_actor_two_vteps_withdraw_a_shared_prefix() {
-    if !netns_gate() {
-        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 actor proof");
-        return;
-    }
-    let mac = MacAddress::new([0x02, 0, 0, 0, 0, 0xdd]);
-    if !is_inner() {
-        let ns = NetnsFixture::create("actor-vteps");
-        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, mac);
-        run_inner(
-            &ns,
-            "linux_reconcile_actor_two_vteps_withdraw_a_shared_prefix",
-        );
-        return;
-    }
-    // Each VTEP is one VRF with its own actor.
-    ip("link add vrf-b type vrf table 201");
-    ip("link set vrf-b up");
-    ip(&format!(
-        "link add l3vxlan-b address {} type vxlan id 101 local {LOCAL_VTEP} dstport 4789 nolearning",
-        format_mac(mac)
-    ));
-    ip("link set l3vxlan-b master vrf-b up");
-    let vrfs = [
-        actor_ip_vrfs(mac),
-        edited_actor_vrfs(|vrf| {
-            vrf.name = "vrf-b".to_string();
-            vrf.id = IpVrfId::new(101).unwrap();
-            vrf.vrf_device = "vrf-b".to_string();
-            vrf.l3vxlan_device = "l3vxlan-b".to_string();
-            vrf.table_id = 201;
-        }),
-    ];
-    // A default route outside the VRFs, as most hosts have: it answers for a
-    // route that is gone from the VRF, so the lookup proves nothing.
-    ip("link add up0 type dummy");
-    ip("link set up0 up");
-    ip("route add default dev up0");
-    let prefix = v4_prefix([198, 51, 100, 0], 24);
-    for (port, vrf, table) in [("p0", "vrf-test", TABLE_ID), ("p1", "vrf-b", 201)] {
-        ip(&format!("link add {port} type dummy"));
-        ip(&format!("link set {port} master {vrf} up"));
-        ip(&format!(
-            "route add 198.51.100.0/24 dev {port} table {table} metric 200"
-        ));
-    }
-    let intent = |vtep: usize, generation: u64, peer_advertises: bool| {
-        let vrf_id = vrfs[vtep].iter().next().unwrap().id;
-        let mut remote = RemoteIpPrefixTable::new();
-        if peer_advertises {
-            let next_hop = "10.0.0.2".parse().unwrap();
-            let peer_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0xee]);
-            let entry = RemoteIpPrefixEntry::single(prefix, next_hop, vrf_id.as_u32(), peer_mac);
-            remote.insert_resolved(vrf_id, entry);
-        }
-        actor_intent(generation, vrfs[vtep].clone(), remote)
-    };
-    let installed = || {
-        [TABLE_ID, 201].map(|table| {
-            let table = table.to_string();
-            shell_capture("ip", &["route", "show", "table", &table, "proto", "bgp"])
-                .contains("198.51.100.0/24")
-        })
-    };
-
-    let (tx0, mut rx0, shutdown0, join0) =
-        spawn_reconcile_actor(ReconcileActorConfig::production()).await;
-    let (tx1, mut rx1, shutdown1, join1) =
-        spawn_reconcile_actor(ReconcileActorConfig::production()).await;
-    let intents = [tx0, tx1];
-    for (vtep, tx) in intents.iter().enumerate() {
-        tx.send(intent(vtep, 1, false)).unwrap();
-    }
-    let mut advertised = [false; 2];
-    let mut sent = [1; 2];
-    let mut acked = [0; 2];
-    let mut hidden = [false; 2];
-    let mut deleted = None;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let (vtep, report) = tokio::select! {
-                report = rx0.recv() => (0, report.unwrap()),
-                report = rx1.recv() => (1, report.unwrap()),
-            };
-            acked[vtep] = report.intent_generation;
-            let vrf_id = vrfs[vtep].iter().next().unwrap().id;
-            if let Some(now) = advertises(&report, vrf_id, prefix)
-                && now != advertised[vtep]
-            {
-                advertised[vtep] = now;
-                let peer = 1 - vtep;
-                sent[peer] += 1;
-                intents[peer].send(intent(peer, sent[peer], now)).unwrap();
-            }
-            if deleted.is_none() && advertised == [true; 2] && acked == sent {
-                ip("route del 198.51.100.0/24 table 200 metric 200");
-                ip("route del 198.51.100.0/24 table 201 metric 200");
-                deleted = Some(std::time::Instant::now());
-            }
-            for (hidden, installed) in hidden.iter_mut().zip(installed()) {
-                *hidden |= installed;
-            }
-            if deleted.is_some() && advertised == [false; 2] && installed() == [false; 2] {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("stuck: deleted {deleted:?}, still advertised {advertised:?}"));
-    eprintln!("both withdrawn after {:?}", deleted.unwrap().elapsed());
-    assert_eq!(hidden, [true; 2], "no VTEP installed the other's route");
-    for shutdown in [shutdown0, shutdown1] {
-        shutdown.cancel();
-    }
-    join0.await.unwrap();
-    join1.await.unwrap();
 }

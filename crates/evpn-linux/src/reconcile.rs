@@ -799,7 +799,7 @@ enum InventoryRead {
 /// out, even if no lookup confirms that it is gone.
 const MAX_MISSED_READS: u8 = 3;
 /// Route lookups one pass may send.
-const MAX_ROUTE_LOOKUPS: usize = 1_000;
+const MAX_ROUTE_LOOKUPS: usize = 10_000;
 /// No route lookup starts after this much time in one pass.
 const ROUTE_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 
@@ -1540,13 +1540,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// Put back routes that a complete read left out but that may still
     /// exist.
     ///
-    /// An IPv6 route dump skips live routes when routes before them are
-    /// deleted while it runs, and the kernel does not report it. So the
-    /// kernel is asked about each missing route. If the answer settles
-    /// nothing, the route stays until [`MAX_MISSED_READS`] reads in a row
-    /// have left it out. A lookup without an answer counts too: otherwise a
-    /// deleted route could stay advertised forever. A route that this pass
-    /// never asked about does not.
+    /// A route dump can skip live routes when routes before them are deleted
+    /// while it runs (IPv6: anywhere in the table; IPv4: at a message
+    /// boundary, when an address has several rows), and the kernel does not
+    /// report it. So the kernel is asked about each missing route. If the
+    /// answer settles nothing, the route stays until [`MAX_MISSED_READS`]
+    /// reads in a row have left it out. A lookup without an answer counts
+    /// too: otherwise a deleted route could stay advertised forever. A route
+    /// that this pass never asked about does not.
     async fn restore_skipped_routes(
         &mut self,
         routes: &mut HashMap<IpVrfId, Vec<LocalIpRouteObservation>>,

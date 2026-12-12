@@ -105,6 +105,45 @@ async fn three_reads_in_a_row_withdraw_an_unproven_route() {
     h.shutdown().await;
 }
 
+/// Only reads in a row count: a route that came back, or that a lookup
+/// found, starts again at zero.
+#[tokio::test(start_paused = true)]
+async fn the_count_starts_again_after_a_read_or_lookup_with_the_route() {
+    let all = prefixes(2);
+    let mut h = harness_with(&all).await;
+    h.handle.set_route_lookup_answer(Unproven, Duration::ZERO);
+    kernel_has(&h, &[]);
+    assert_eq!(read(&mut h, 2).await, Some(2));
+    assert_eq!(read(&mut h, 3).await, Some(2));
+    // Route 0 is back while route 1 is still missing.
+    kernel_has(&h, &all[..1]);
+    assert_eq!(read(&mut h, 4).await, Some(1));
+    kernel_has(&h, &[]);
+    assert_eq!(read(&mut h, 5).await, Some(1));
+    assert_eq!(read(&mut h, 6).await, Some(1));
+    h.handle.set_route_lookup_answer(Present, Duration::ZERO);
+    assert_eq!(read(&mut h, 7).await, Some(1));
+    h.handle.set_route_lookup_answer(Unproven, Duration::ZERO);
+    assert_eq!(read(&mut h, 8).await, Some(1));
+    h.shutdown().await;
+}
+
+/// Once the open route is back, the actor owes no further read.
+#[tokio::test(start_paused = true)]
+async fn extra_reads_stop_when_the_route_is_back() {
+    let all = prefixes(1);
+    let mut h = harness_with(&all).await;
+    h.handle.set_route_lookup_answer(Unproven, Duration::ZERO);
+    kernel_has(&h, &[]);
+    assert_eq!(read(&mut h, 2).await, Some(1));
+    kernel_has(&h, &all);
+    assert_eq!(read(&mut h, 3).await, Some(1));
+    let reads = h.handle.route_observation_reads();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(h.handle.route_observation_reads(), reads);
+    h.shutdown().await;
+}
+
 /// Two metrics give one prefix two rows. They are one lookup and one count.
 #[tokio::test(start_paused = true)]
 async fn several_rows_of_one_prefix_count_once() {
@@ -118,12 +157,12 @@ async fn several_rows_of_one_prefix_count_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ten_thousand_deleted_routes_are_withdrawn_within_seconds() {
-    let all = prefixes(10_000);
+async fn many_deleted_routes_are_withdrawn_within_seconds() {
+    let all = prefixes(50_000);
     let mut h = harness_with(&all).await;
     kernel_has(&h, &[]);
     h.handle.set_route_lookup_answer(Gone, Duration::ZERO);
-    assert_eq!(read(&mut h, 2).await, Some(9_000), "lookups per pass");
+    assert_eq!(read(&mut h, 2).await, Some(40_000), "lookups per pass");
     let elapsed = until_withdrawn(&mut h, Duration::from_mins(1)).await;
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     assert!(h.handle.route_lookups() == all, "one lookup for each route");
@@ -134,7 +173,7 @@ async fn ten_thousand_deleted_routes_are_withdrawn_within_seconds() {
 /// after fewer than three lookups.
 #[tokio::test(start_paused = true)]
 async fn routes_over_the_lookup_limit_do_not_count_as_missed() {
-    let all = prefixes(2_500);
+    let all = prefixes(25_000);
     let mut h = harness_with(&all).await;
     kernel_has(&h, &[]);
     h.handle.set_route_lookup_answer(Unproven, Duration::ZERO);
