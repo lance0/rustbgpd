@@ -157,7 +157,7 @@ fn from_mrt_with_limit(
             std::io::copy(&mut spool, w).map(drop)
         }),
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             EXIT_REFUSED
         }
     }
@@ -168,7 +168,7 @@ fn emit_mrt_snapshot(result: Result<String, String>, writer: &mut dyn std::io::W
     match result {
         Ok(snapshot) => write_snapshot(writer, snapshot.as_bytes(), "MRT snapshot output"),
         Err(e) => {
-            eprintln!("Error: {e}");
+            crate::report_err!("Error: {e}");
             EXIT_REFUSED
         }
     }
@@ -193,7 +193,7 @@ pub(crate) fn write_streamed(
         Ok(()) => EXIT_OK,
         Err(error) => {
             if error.kind() != std::io::ErrorKind::BrokenPipe {
-                eprintln!("Error: cannot write {context}: {error}");
+                crate::report_err!("Error: cannot write {context}: {error}");
             }
             EXIT_REFUSED
         }

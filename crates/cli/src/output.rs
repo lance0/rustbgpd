@@ -1511,7 +1511,7 @@ pub fn next_step(json: bool, text: &str) -> Option<String> {
 /// pipeable stdout. No-op under `--json`.
 pub fn print_next_step(json: bool, text: &str) {
     if let Some(line) = next_step(json, text) {
-        eprintln!("{line}");
+        rustbgpctl::report_err!("{line}");
     }
 }
 
@@ -1545,7 +1545,7 @@ pub(crate) fn write_bytes<W: Write + ?Sized>(writer: &mut W, bytes: &[u8]) -> Re
 /// output failure actionable.
 pub(crate) fn report_write_error(context: &str, error: &CliError) {
     if let Some(message) = write_error_message(context, error) {
-        eprintln!("Error: {message}");
+        rustbgpctl::report_err!("Error: {message}");
     }
 }
 

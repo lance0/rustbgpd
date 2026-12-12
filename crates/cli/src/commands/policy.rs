@@ -223,7 +223,7 @@ fn check_local_with_writer(
     ) {
         Ok(file) => (Some(file), Vec::new(), Vec::new()),
         Err(LoadError::Io { path, reason }) => {
-            eprintln!("Error: cannot read {path}: {reason}");
+            rustbgpctl::report_err!("Error: cannot read {path}: {reason}");
             return CHECK_EXIT_ERRORS;
         }
         Err(LoadError::Compile {
@@ -231,7 +231,10 @@ fn check_local_with_writer(
             diagnostics,
         }) => {
             if !options.json {
-                eprint!("{}", diagnostics.render_sources(&sources, stderr_color()));
+                rustbgpctl::report_stderr!(
+                    "{}",
+                    diagnostics.render_sources(&sources, stderr_color())
+                );
             }
             let messages = diagnostics.0.iter().map(|d| d.message.clone()).collect();
             let findings = if options.json {
@@ -313,7 +316,7 @@ fn check_local_with_writer(
         }
     } else if !diagnostics.is_empty() {
         // Rendered excerpts already went to stderr above.
-        eprintln!(
+        rustbgpctl::report_err!(
             "{path}: {} error{}",
             diagnostics.len(),
             if diagnostics.len() == 1 { "" } else { "s" }
@@ -322,12 +325,16 @@ fn check_local_with_writer(
         let result = (|| -> Result<(), CliError> {
             if let Some(tests) = &tests {
                 if empty_suite {
-                    eprintln!("{path}: no tests (--fail-on-empty)");
+                    rustbgpctl::report_err!("{path}: no tests (--fail-on-empty)");
                 } else if tests.total == 0 {
                     writeln!(stdout, "{path}: ok (no tests)")?;
                 } else {
                     for failure in &tests.failures {
-                        eprintln!("test {} ... FAILED: {}", failure.name, failure.message);
+                        rustbgpctl::report_err!(
+                            "test {} ... FAILED: {}",
+                            failure.name,
+                            failure.message
+                        );
                     }
                     writeln!(
                         stdout,
@@ -347,7 +354,7 @@ fn check_local_with_writer(
             return CHECK_EXIT_ERRORS;
         }
         for line in &denied {
-            eprintln!("{line}");
+            rustbgpctl::report_err!("{line}");
         }
     }
 
@@ -360,7 +367,7 @@ fn check_local_with_writer(
     if let (Some(min), Some(cov)) = (options.coverage_min, &cov)
         && cov.percent() < min
     {
-        eprintln!(
+        rustbgpctl::report_err!(
             "{path}: coverage {:.1}% is below --coverage-min {min}%",
             cov.percent()
         );
@@ -369,14 +376,14 @@ fn check_local_with_writer(
     if let (Some(min), Some(cov)) = (options.coverage_matched_min, &cov)
         && cov.matched_percent() < min
     {
-        eprintln!(
+        rustbgpctl::report_err!(
             "{path}: matched coverage {:.1}% is below --coverage-matched-min {min}%",
             cov.matched_percent()
         );
         return CHECK_EXIT_COVERAGE;
     }
     if !denied.is_empty() {
-        eprintln!(
+        rustbgpctl::report_err!(
             "{path}: {} lint{} denied by --deny-lints",
             denied.len(),
             if denied.len() == 1 { "" } else { "s" }
@@ -921,7 +928,7 @@ pub fn fmt_local(files: &[String], check: bool) -> i32 {
             match std::io::stdin().read_to_string(&mut buf) {
                 Ok(_) => buf,
                 Err(error) => {
-                    eprintln!("Error: cannot read stdin: {error}");
+                    rustbgpctl::report_err!("Error: cannot read stdin: {error}");
                     failed = true;
                     continue;
                 }
@@ -930,7 +937,7 @@ pub fn fmt_local(files: &[String], check: bool) -> i32 {
             match std::fs::read_to_string(file) {
                 Ok(source) => source,
                 Err(error) => {
-                    eprintln!("Error: cannot read {file}: {error}");
+                    rustbgpctl::report_err!("Error: cannot read {file}: {error}");
                     failed = true;
                     continue;
                 }
@@ -940,8 +947,8 @@ pub fn fmt_local(files: &[String], check: bool) -> i32 {
         let formatted = match format_rpol(&source) {
             Ok(formatted) => formatted,
             Err(FmtError::Syntax(diags)) => {
-                eprint!("{}", diags.render(name, &source, stderr_color()));
-                eprintln!(
+                rustbgpctl::report_stderr!("{}", diags.render(name, &source, stderr_color()));
+                rustbgpctl::report_err!(
                     "{name}: not formatted ({} syntax error{} — see `rbgp policy check`)",
                     diags.len(),
                     if diags.len() == 1 { "" } else { "s" }
@@ -950,7 +957,7 @@ pub fn fmt_local(files: &[String], check: bool) -> i32 {
                 continue;
             }
             Err(error @ FmtError::Internal(_)) => {
-                eprintln!("Error: {name}: {error}");
+                rustbgpctl::report_err!("Error: {name}: {error}");
                 failed = true;
                 continue;
             }
@@ -960,7 +967,7 @@ pub fn fmt_local(files: &[String], check: bool) -> i32 {
             // signals via the exit code without a diff dump.
             if check {
                 if formatted != source {
-                    eprintln!("<stdin>: needs formatting");
+                    rustbgpctl::report_err!("<stdin>: needs formatting");
                     failed = true;
                 }
             } else {
@@ -978,7 +985,7 @@ pub fn fmt_local(files: &[String], check: bool) -> i32 {
                 output::report_write_error("policy diff output", &error);
             }
         } else if let Err(error) = write_atomic(std::path::Path::new(file), &formatted) {
-            eprintln!("Error: {error}");
+            rustbgpctl::report_err!("Error: {error}");
             failed = true;
         }
     }
@@ -1337,8 +1344,8 @@ pub async fn test(
     }
 
     if !resp.compiled {
-        eprint!("{}", resp.diagnostics);
-        eprintln!("{}: compile failed", opts.file);
+        rustbgpctl::report_stderr!("{}", resp.diagnostics);
+        rustbgpctl::report_err!("{}: compile failed", opts.file);
         std::process::exit(1);
     }
     outln!(
@@ -1521,8 +1528,8 @@ pub async fn compare(
     }
 
     if !resp.compiled {
-        eprint!("{}", resp.diagnostics);
-        eprintln!("{}: compile failed", opts.file);
+        rustbgpctl::report_stderr!("{}", resp.diagnostics);
+        rustbgpctl::report_err!("{}: compile failed", opts.file);
         std::process::exit(1);
     }
     let chain = |names: &[String]| {

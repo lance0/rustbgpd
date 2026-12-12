@@ -222,7 +222,7 @@ fn emit_diff_result(
             }
         },
         Err(e) => {
-            eprintln!("Error: {e}");
+            rustbgpctl::report_err!("Error: {e}");
             EXIT_INCOMPARABLE
         }
     }

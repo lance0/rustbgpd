@@ -1285,7 +1285,7 @@ pub async fn session_history(
 
     if let Some(note) = eviction_note(response.evicted_total, response.oldest_retained_unix_ms) {
         // stderr: stdout stays one parseable event per line.
-        eprintln!("{note}");
+        rustbgpctl::report_err!("{note}");
     }
     if response.events.is_empty() {
         print_empty_history(json, "session")?;
