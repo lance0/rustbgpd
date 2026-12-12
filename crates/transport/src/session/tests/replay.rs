@@ -239,10 +239,6 @@ async fn deferred_replay_keeps_a_nested_mutation_before_its_snapshot() {
     assert!(rib_rx.try_recv().is_err());
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "real admission proof spans BMP queue ordering, enrollment, RIB pressure, the aggregate deadline and cleanup"
-)]
 #[tokio::test(start_paused = true)]
 async fn replay_admission_reads_keep_queue_position_and_original_deadline() {
     use std::future::{Future, poll_fn};
@@ -258,133 +254,76 @@ async fn replay_admission_reads_keep_queue_position_and_original_deadline() {
     read_single_bgp_message(&mut server).await;
     while old_rib_rx.try_recv().is_ok() {}
     while old_bmp_rx.try_recv().is_ok() {}
-    let peer_up = session.build_bmp_peer_up_event();
-    let peer_info = session.build_bmp_peer_info();
     let (commands, receiver) = mpsc::channel(8);
     session.commands = receiver;
     let (bmp_tx, mut bmp_rx) = mpsc::channel(1);
-    session.bmp_tx = Some(bmp_tx.clone());
-    bmp_tx
-        .try_send(BmpEvent::RouteMonitoring {
-            peer_info: peer_info.clone(),
-            update_pdu: Bytes::from_static(b"first"),
-        })
-        .unwrap();
-    let (rib_tx, mut rib_rx) = mpsc::channel(1);
+    session.bmp_tx = Some(bmp_tx);
+    let (rib_tx, _rib_rx) = mpsc::channel(1);
     session.rib_tx = rib_tx.clone();
     let (held, _held_reply) = oneshot::channel();
     rib_tx
         .try_send(RibUpdate::QueryLocRibCount { reply: held })
         .unwrap();
-    let (reply, response) = oneshot::channel();
+    let (reply, mut response) = oneshot::channel();
     let started = tokio::time::Instant::now();
-    let token;
-    let manager;
-    {
-        let admission = session.handle_command(PeerCommand::ReplayOutbound { reply });
-        tokio::pin!(admission);
-        assert!(
-            poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx)))
-                .await
-                .is_pending()
-        );
-        // This producer must retain its place behind Begin despite read service.
-        let later = bmp_tx.send(BmpEvent::RouteMonitoring {
-            peer_info,
-            update_pdu: Bytes::from_static(b"later"),
-        });
-        tokio::pin!(later);
-        assert!(
-            poll_fn(|cx| Poll::Ready(later.as_mut().poll(cx)))
-                .await
-                .is_pending()
-        );
-        let (reply, state) = oneshot::channel();
-        commands
-            .try_send(PeerCommand::QueryState { reply })
-            .unwrap();
-        let state = tokio::select! {
-            result = tokio::time::timeout(Duration::from_millis(100), state) => result.unwrap().unwrap(),
-            done = &mut admission => panic!("admission completed under held BMP queue: {done:?}"),
-        };
-        assert_eq!(state.fsm_state, SessionState::Established);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(matches!(
-            bmp_rx.try_recv().unwrap(),
-            BmpEvent::RouteMonitoring { .. }
-        ));
-        assert!(
-            poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx)))
-                .await
-                .is_pending()
-        );
-        let begin = bmp_rx
-            .try_recv()
-            .expect("Begin keeps its original queue position");
-        let BmpEvent::OutboundReplayBegin { replay, .. } = &begin else {
-            panic!("later producer overtook Begin after read service");
-        };
-        token = Arc::clone(replay);
-        later.await.unwrap();
-        assert!(matches!(
-            bmp_rx.try_recv().unwrap(),
-            BmpEvent::RouteMonitoring { .. }
-        ));
-
-        tokio::time::advance(Duration::from_secs(2)).await;
-        manager = enroll_replay_with_real_bmp_manager(peer_up, begin).await;
-        assert!(
-            poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx)))
-                .await
-                .is_pending()
-        );
-        assert_eq!(rib_tx.capacity(), 0, "final stage waits on RIB capacity");
-        tokio::time::advance(Duration::from_millis(900)).await;
-        let (reply, state) = oneshot::channel();
-        commands
-            .try_send(PeerCommand::QueryState { reply })
-            .unwrap();
-        let state = tokio::select! {
-            result = tokio::time::timeout(Duration::from_millis(50), state) => result.unwrap().unwrap(),
-            done = &mut admission => panic!("admission ended before its original deadline: {done:?}"),
-        };
-        assert_eq!(state.fsm_state, SessionState::Established);
-        tokio::time::advance(Duration::from_millis(100)).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1), &mut admission)
-                .await
-                .is_ok(),
-            "read service and stage changes must not renew the five-second window"
-        );
-    }
-    let result = response.await.unwrap();
-    let elapsed = tokio::time::Instant::now() - started;
-    let suppressed = session.replay_eor_suppressed;
-    let canceled = session.pending_replay.is_none() && !token.is_valid();
+    let mut admission = Box::pin(session.handle_command(PeerCommand::ReplayOutbound { reply }));
+    assert!(
+        poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    // The RIB reservation is the first stage: nothing reaches BMP while the
+    // mailbox is full.
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "BMP touched before RIB admission"
+    );
+    let (state_reply, mut state) = oneshot::channel();
+    commands
+        .try_send(PeerCommand::QueryState { reply: state_reply })
+        .unwrap();
+    let state = tokio::select! {
+        result = &mut state => result.unwrap(),
+        done = &mut admission => panic!("admission ended under held RIB capacity: {done:?}"),
+    };
+    assert_eq!(state.fsm_state, SessionState::Established);
+    tokio::time::advance(Duration::from_millis(4_900)).await;
+    assert!(
+        poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut admission)
+            .await
+            .is_ok(),
+        "held RIB reservation must keep the original five-second deadline"
+    );
+    let err = response.try_recv().expect("replay answers its deadline");
+    assert!(
+        matches!(
+            err,
+            Err(PeerCommandError::TimedOut {
+                operation: "replay_outbound",
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        tokio::time::Instant::now() - started,
+        Duration::from_secs(5)
+    );
+    drop(admission);
+    assert!(session.pending_replay.is_none());
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "no BMP reset after a failed reserve"
+    );
     let writer = session.writer_join.take().unwrap();
     writer.abort();
     let _ = writer.await;
-    let (control, manager, _collector) = manager;
-    control
-        .send(rustbgpd_bmp::BmpControlEvent::Shutdown)
-        .await
-        .unwrap();
-    manager.await.unwrap();
-    assert!(
-        matches!(result, Err(PeerCommandError::TimedOut { operation: "replay_outbound", deadline })
-        if deadline == Duration::from_secs(5))
-    );
-    assert_eq!(elapsed, Duration::from_secs(5));
-    assert!(canceled, "timeout invalidates the exact operation");
-    assert!(
-        suppressed,
-        "admitted Begin retains BMP EoR suppression on timeout"
-    );
-    assert!(matches!(
-        rib_rx.try_recv().unwrap(),
-        RibUpdate::QueryLocRibCount { .. }
-    ));
-    assert!(rib_rx.try_recv().is_err());
 }
 
 // The caller uses the same state budget as the peer-manager collector and the
@@ -422,7 +361,6 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
     read_single_bgp_message(&mut server).await;
     while old_rib_rx.try_recv().is_ok() {}
     while old_bmp_rx.try_recv().is_ok() {}
-    let peer_up = session.build_bmp_peer_up_event();
     session.install_import_policy(Some(rustbgpd_policy::PolicyChain::new(vec![])));
     let generation = session.import_policy_generation;
     let (commands, receiver) = mpsc::channel(8);
@@ -439,10 +377,15 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
     }
     let (rib_tx, mut rib_rx) = mpsc::channel(1);
     session.rib_tx = rib_tx.clone();
-    let (held, _held_reply) = oneshot::channel();
-    rib_tx
-        .try_send(RibUpdate::QueryLocRibCount { reply: held })
-        .unwrap();
+    let held = if wait == ReplayAdmissionWait::Rib {
+        let (held, _held_reply) = oneshot::channel();
+        rib_tx
+            .try_send(RibUpdate::QueryLocRibCount { reply: held })
+            .unwrap();
+        true
+    } else {
+        false
+    };
     let (reply, mut replay_response) = oneshot::channel();
     commands
         .try_send(PeerCommand::ReplayOutbound { reply })
@@ -453,7 +396,6 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
         ReplayAdmissionWait::Rib => PeerCommand::StopForReconnect { reason: None },
     };
     let started = tokio::time::Instant::now();
-    let mut manager = None;
     let reads;
     let after_close;
     let mut mutation = None;
@@ -466,17 +408,9 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
                 .is_pending()
         );
         assert_eq!(commands.capacity(), commands.max_capacity());
-        if wait != ReplayAdmissionWait::Bmp {
+        if wait == ReplayAdmissionWait::Enrollment {
             let begin = bmp_rx.try_recv().expect("Begin admitted before enrollment");
             assert!(matches!(&begin, BmpEvent::OutboundReplayBegin { .. }));
-            if wait == ReplayAdmissionWait::Rib {
-                manager = Some(enroll_replay_with_real_bmp_manager(peer_up, begin).await);
-                assert!(
-                    poll_fn(|cx| Poll::Ready(actor.as_mut().poll(cx)))
-                        .await
-                        .is_pending()
-                );
-            }
         }
 
         // Small snapshots are answered while the replay keeps waiting.
@@ -491,7 +425,7 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
             ),
             "live replay stays pending while reads complete"
         );
-        assert_eq!(rib_tx.capacity(), 0, "RIB pressure remains held");
+        assert_eq!(rib_tx.capacity(), 0, "RIB reservation consumes the slot");
 
         // A queued diagnostic holds later snapshots in the FIFO; once its
         // caller leaves, before or after it is queued, they are answered
@@ -590,21 +524,18 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
         writer.abort();
         let _ = writer.await;
     }
-    if let Some((control, manager, _collector)) = manager {
-        control
-            .send(rustbgpd_bmp::BmpControlEvent::Shutdown)
-            .await
-            .unwrap();
-        manager.await.unwrap();
+    if held {
+        assert!(matches!(
+            rib_rx.try_recv().unwrap(),
+            RibUpdate::QueryLocRibCount { .. }
+        ));
     }
-    assert!(matches!(
-        rib_rx.try_recv().unwrap(),
-        RibUpdate::QueryLocRibCount { .. }
-    ));
-    assert!(
-        rib_rx.try_recv().is_err(),
-        "ended replay is not admitted later"
-    );
+    while let Ok(update) = rib_rx.try_recv() {
+        assert!(
+            !matches!(update, RibUpdate::ReplayPeerOutbound { .. }),
+            "ended replay is not admitted later"
+        );
+    }
     if let Some(mut mutation) = mutation {
         mutation
             .try_recv()
@@ -748,65 +679,6 @@ async fn replay_caller_cancellation_releases_rib_admission() {
     exercise_canceled_replay_admission(ReplayAdmissionWait::Rib).await;
 }
 
-async fn enroll_replay_with_real_bmp_manager(
-    peer_up: BmpEvent,
-    begin: BmpEvent,
-) -> (
-    mpsc::Sender<rustbgpd_bmp::BmpControlEvent>,
-    tokio::task::JoinHandle<()>,
-    mpsc::Receiver<Bytes>,
-) {
-    use rustbgpd_bmp::{BmpControlEvent, BmpManager, BmpMonitorFilter, BmpVersion};
-
-    let (events, event_rx) = mpsc::channel(8);
-    let (control, control_rx) = mpsc::channel(8);
-    let (collector, mut collector_rx) = mpsc::channel(8);
-    let address = "127.0.0.1:11019".parse().unwrap();
-    let manager = BmpManager::new(
-        event_rx,
-        control_rx,
-        vec![(
-            address,
-            BmpMonitorFilter {
-                rib_in_pre: false,
-                rib_out_post: true,
-                ..BmpMonitorFilter::default()
-            },
-            BmpVersion::V3,
-        )],
-        BgpMetrics::new(),
-    );
-    let manager = tokio::spawn(manager.run());
-    let (bootstrap, initial) = oneshot::channel();
-    control
-        .send(BmpControlEvent::CollectorConnected {
-            collector_id: 0,
-            collector_addr: address,
-            sender: collector,
-            bootstrap,
-        })
-        .await
-        .unwrap();
-    let initial = initial.await.unwrap();
-    control
-        .send(BmpControlEvent::CollectorBootstrapComplete {
-            collector_id: 0,
-            generation: initial.generation,
-        })
-        .await
-        .unwrap();
-    // Let the manager consume its only queued control before publishing PeerUp.
-    while control.capacity() != control.max_capacity() {
-        tokio::task::yield_now().await;
-    }
-    events.send(peer_up).await.unwrap();
-    assert_eq!(collector_rx.recv().await.unwrap()[5], 3);
-    events.send(begin).await.unwrap();
-    assert_eq!(collector_rx.recv().await.unwrap()[5], 2);
-    assert_eq!(collector_rx.recv().await.unwrap()[5], 3);
-    (control, manager, collector_rx)
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "three real admission waits retain cancellation, query recovery, exact token and wire/BMP EoR evidence"
@@ -825,7 +697,6 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
     read_single_bgp_message(&mut server).await;
     while old_rib_rx.try_recv().is_ok() {}
     while old_bmp_rx.try_recv().is_ok() {}
-    let peer_up = session.build_bmp_peer_up_event();
     session.install_import_policy(Some(rustbgpd_policy::PolicyChain::new(vec![])));
     let generation = session.import_policy_generation;
     let (bmp_tx, mut bmp_rx) = mpsc::channel(1);
@@ -840,10 +711,15 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
     }
     let (rib_tx, mut rib_rx) = mpsc::channel(1);
     session.rib_tx = rib_tx.clone();
-    let (held, _held_reply) = oneshot::channel();
-    rib_tx
-        .try_send(RibUpdate::QueryLocRibCount { reply: held })
-        .unwrap();
+    let held = if wait == ReplayAdmissionWait::Rib {
+        let (held, _held_reply) = oneshot::channel();
+        rib_tx
+            .try_send(RibUpdate::QueryLocRibCount { reply: held })
+            .unwrap();
+        true
+    } else {
+        false
+    };
 
     let (reply, response) = oneshot::channel();
     let mut scheduling = Box::pin(session.handle_command(PeerCommand::ReplayOutbound { reply }));
@@ -852,27 +728,16 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
             .await
             .is_pending()
     );
-    let mut manager = None;
-    let token = if wait == ReplayAdmissionWait::Bmp {
-        None
-    } else {
+    let token = if wait == ReplayAdmissionWait::Enrollment {
         let begin = bmp_rx
             .try_recv()
             .expect("Begin admitted before enrollment wait");
         let BmpEvent::OutboundReplayBegin { replay, .. } = &begin else {
             panic!("expected the operation's exact Begin token");
         };
-        let token = Arc::clone(replay);
-        if wait == ReplayAdmissionWait::Rib {
-            manager = Some(enroll_replay_with_real_bmp_manager(peer_up, begin).await);
-            // Enrollment is acknowledged; this poll reaches the full RIB queue.
-            assert!(
-                poll_fn(|cx| Poll::Ready(scheduling.as_mut().poll(cx)))
-                    .await
-                    .is_pending()
-            );
-        }
-        Some(token)
+        Some(Arc::clone(replay))
+    } else {
+        None
     };
     drop(response);
     let released = tokio::time::timeout(Duration::from_secs(2), scheduling.as_mut())
@@ -903,7 +768,11 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
             .is_continue()
     );
     let counters = counter_result.await.unwrap().unwrap();
-    assert_eq!(rib_tx.capacity(), 0);
+    assert_eq!(
+        rib_tx.capacity(),
+        usize::from(!held),
+        "cancellation releases an acquired RIB reservation"
+    );
     session.cancel_outbound_replay(); // Reap the pending operation on the red control too.
     if wait == ReplayAdmissionWait::Bmp {
         assert!(matches!(
@@ -911,10 +780,12 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
             BmpEvent::RouteMonitoring { .. }
         ));
     }
-    assert!(matches!(
-        rib_rx.try_recv().unwrap(),
-        RibUpdate::QueryLocRibCount { .. }
-    ));
+    if held {
+        assert!(matches!(
+            rib_rx.try_recv().unwrap(),
+            RibUpdate::QueryLocRibCount { .. }
+        ));
+    }
     tokio::task::yield_now().await;
     let no_late_admission = bmp_rx.try_recv().is_err() && rib_rx.try_recv().is_err();
 
@@ -938,13 +809,6 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
     let writer = session.writer_join.take().unwrap();
     writer.abort();
     let _ = writer.await;
-    if let Some((control, manager, _collector)) = manager {
-        control
-            .send(rustbgpd_bmp::BmpControlEvent::Shutdown)
-            .await
-            .unwrap();
-        manager.await.unwrap();
-    }
     assert!(
         released,
         "{wait:?}: canceled replay retained the session past the read budget"
@@ -958,10 +822,10 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
     );
     assert_eq!(
         mirrored,
-        wait == ReplayAdmissionWait::Bmp,
+        wait != ReplayAdmissionWait::Enrollment,
         "{wait:?}: ordinary BMP EoR mirroring must follow the Begin admission boundary"
     );
-    assert_eq!(suppressed, wait != ReplayAdmissionWait::Bmp);
+    assert_eq!(suppressed, wait == ReplayAdmissionWait::Enrollment);
 }
 
 fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingReplay {
@@ -1364,4 +1228,98 @@ async fn replay_terminal_pacing_fences_all_markers_and_cancels_tail() {
             }
         }
     }
+}
+
+/// A failed replay must not reset the BMP collector before the RIB can admit
+/// the request: an empty collector view with no terminal `EoR` is worse than a
+/// refused replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_does_not_reset_bmp_before_rib_admission() {
+    use rustbgpd_bmp::{BmpControlEvent, BmpManager, BmpMonitorFilter, BmpVersion};
+
+    let (mut session, _rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_out = true;
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    read_single_bgp_message(&mut server).await;
+    read_single_bgp_message(&mut server).await;
+
+    let (events, event_rx) = mpsc::channel(8);
+    let (control, control_rx) = mpsc::channel(8);
+    let (collector, mut collector_rx) = mpsc::channel(8);
+    let address = "127.0.0.1:11019".parse().unwrap();
+    let manager = BmpManager::new(
+        event_rx,
+        control_rx,
+        vec![(
+            address,
+            BmpMonitorFilter {
+                rib_in_pre: false,
+                rib_out_post: true,
+                ..BmpMonitorFilter::default()
+            },
+            BmpVersion::V3,
+        )],
+        BgpMetrics::new(),
+    );
+    let manager = tokio::spawn(manager.run());
+    let (bootstrap, initial) = oneshot::channel();
+    control
+        .send(BmpControlEvent::CollectorConnected {
+            collector_id: 0,
+            collector_addr: address,
+            sender: collector,
+            bootstrap,
+        })
+        .await
+        .unwrap();
+    let initial = initial.await.unwrap();
+    control
+        .send(BmpControlEvent::CollectorBootstrapComplete {
+            collector_id: 0,
+            generation: initial.generation,
+        })
+        .await
+        .unwrap();
+    while control.capacity() != control.max_capacity() {
+        tokio::task::yield_now().await;
+    }
+    session.bmp_tx = Some(events.clone());
+    events
+        .send(session.build_bmp_peer_up_event())
+        .await
+        .unwrap();
+    assert_eq!(collector_rx.recv().await.unwrap()[5], 3);
+
+    let (rib_tx, mut rib_rx) = mpsc::channel(1);
+    session.rib_tx = rib_tx.clone();
+    let (held, _held_reply) = oneshot::channel();
+    rib_tx
+        .try_send(RibUpdate::QueryLocRibCount { reply: held })
+        .unwrap();
+    let (commands, receiver) = mpsc::channel(8);
+    session.commands = receiver;
+    let (reply, _response) = oneshot::channel();
+    commands
+        .try_send(PeerCommand::ReplayOutbound { reply })
+        .unwrap();
+    let run = tokio::spawn(async move { session.run().await });
+
+    let reset = tokio::time::timeout(Duration::from_millis(100), collector_rx.recv()).await;
+    assert!(
+        reset.is_err(),
+        "collector was reset before the RIB admitted the replay: {reset:?}"
+    );
+
+    let _ = rib_rx.recv().await;
+    while let Ok(update) = rib_rx.try_recv() {
+        if let RibUpdate::ReplayPeerOutbound { reply, .. } = update {
+            let _ = reply.send(Ok(()));
+        }
+    }
+    run.abort();
+    let _ = run.await;
+    control.send(BmpControlEvent::Shutdown).await.unwrap();
+    manager.await.unwrap();
 }

@@ -215,6 +215,17 @@ impl PeerSession {
             reply: None,
         });
         let result = async {
+            // Take RIB capacity BEFORE the collector is touched. A replay that
+            // cannot be admitted must leave the collector's view unchanged;
+            // Begin resets that view and has no terminal EoR when this fails.
+            let (rib_reply, admitted) = oneshot::channel();
+            let rib_tx = self.rib_tx.clone();
+            let permit = self
+                .await_replay_admission(rib_tx.reserve_owned(), &mut response, deadline)
+                .await?
+                .map_err(|_| {
+                    PeerCommandError::ReplayUnavailable("RIB manager is unavailable".into())
+                })?;
             self.await_replay_admission(
                 bmp_tx.send(BmpEvent::OutboundReplayBegin {
                     peer_info,
@@ -245,23 +256,13 @@ impl PeerSession {
                     "replay scheduling canceled".into(),
                 ));
             }
-            let (rib_reply, admitted) = oneshot::channel();
-            let rib_tx = self.rib_tx.clone();
-            self.await_replay_admission(
-                rib_tx.send(RibUpdate::ReplayPeerOutbound {
-                    peer: self.rib_peer(),
-                    session_id: self.session_identity.id,
-                    families,
-                    replay: Arc::clone(&replay),
-                    reply: rib_reply,
-                }),
-                &mut response,
-                deadline,
-            )
-            .await?
-            .map_err(|_| {
-                PeerCommandError::ReplayUnavailable("RIB manager is unavailable".into())
-            })?;
+            permit.send(RibUpdate::ReplayPeerOutbound {
+                peer: self.rib_peer(),
+                session_id: self.session_identity.id,
+                families,
+                replay: Arc::clone(&replay),
+                reply: rib_reply,
+            });
             Ok(admitted)
         }
         .await;
