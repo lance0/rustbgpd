@@ -1453,9 +1453,10 @@ tests:
               summary: "Update-group withdrawal residue growing on edge1:9179"
               description: >-
                 bgp_update_group_residue_entries on edge1:9179 has grown
-                continuously for over an hour. A dirty update-group
-                member appears wedged; its resync is not draining
-                residue.
+                continuously for over an hour. A slow or stuck
+                update-group member is not catching up. Check the
+                per-peer bgp_peer_slow and bgp_peer_outbound_writer_bytes
+                series to find it.
 
   # ── BgpUpdateGroupRecoveryLimited ─────────────────────────────
   # Each limit cause fires; missing_proof never does. The 1m increment

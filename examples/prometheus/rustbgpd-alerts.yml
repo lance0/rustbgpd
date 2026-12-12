@@ -642,9 +642,10 @@ groups:
             on demand.
 
       - alert: BgpUpdateGroupResidueGrowing
-        # Withdrawal residue is bounded by the resync timer; a climb
-        # sustained for a full hour means a wedged update-group member
-        # is accumulating residue its resync never clears.
+        # Residue is added while any update-group member is behind and is
+        # freed only when the last behind member catches up or its session
+        # ends; the resync timer does not free it. A climb sustained for a
+        # full hour means a slow or stuck member is not catching up.
         expr: delta(bgp_update_group_residue_entries[1h]) > 0
         for: 1h
         labels:
@@ -653,8 +654,9 @@ groups:
           summary: "Update-group withdrawal residue growing on {{ $labels.instance }}"
           description: >-
             bgp_update_group_residue_entries on {{ $labels.instance }}
-            has grown continuously for over an hour. A dirty update-group
-            member appears wedged; its resync is not draining residue.
+            has grown continuously for over an hour. A slow or stuck
+            update-group member is not catching up. Check the per-peer
+            bgp_peer_slow and bgp_peer_outbound_writer_bytes series to find it.
 
       - alert: BgpUpdateGroupRecoveryLimited
         # Resource-limit causes only. missing_proof is an ordinary outcome of
