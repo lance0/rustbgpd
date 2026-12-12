@@ -749,14 +749,17 @@ const PASS_LINK_READS: usize = 3;
 /// one out. It flags that for the link dump, though recent kernels also
 /// raise the flag when nothing was lost. It never flags it for the bridge
 /// VLAN dump. So an interrupted or incomplete pair is read again at once.
-/// If no read is clean, older reads fill the gaps of the newest. A link
-/// counts as gone only if it is missing from all of them and from one of the
-/// bridge VLAN lists. Waiting for a clean read instead would stall every
-/// update while links keep changing.
+/// A clean, complete pair decides alone.
+///
+/// If no pair is clean, older reads fill the gaps of the newest. A link
+/// that no link list shows but every VLAN list names was lost, which is an
+/// error; without those VLAN rows it counts as gone. Waiting for a clean
+/// read instead would stall every update while links keep changing.
 ///
 /// A VLAN list that is still incomplete, or that the kernel refused, is
-/// reported as `vlan_inventory_error`, as in [`dump_links`]. A link that
-/// appeared during the last read is not a gap: the VLAN list is read first.
+/// reported as `vlan_inventory_error`, as in [`dump_links`]. After the last
+/// read, only a link in the newest link list and an older one can be such a
+/// gap: any other came or went between two lists.
 pub(super) async fn dump_pass_links(
     request: &mut super::request::FdbRequest,
 ) -> Result<LinkCache, DataplaneError> {
@@ -805,6 +808,7 @@ pub(super) async fn dump_pass_links(
             .map_err(|error| DataplaneError::Other(error.to_string()))?;
         let last = reads == PASS_LINK_READS;
         let known: HashSet<u32> = older_links.iter().map(|link| link.header.index).collect();
+        let newest: HashSet<u32> = links.iter().map(|link| link.header.index).collect();
         if interrupted {
             fill_missing_links(&mut links, older_links);
         }
@@ -815,7 +819,9 @@ pub(super) async fn dump_pass_links(
         }
         let vlan_gap = match &refused {
             Some(error) => Some(error.to_string()),
-            None => missing_vlan_row(&state, &vlans, |ifindex| !last || known.contains(&ifindex)),
+            None => missing_vlan_row(&state, &vlans, |ifindex| {
+                !last || (known.contains(&ifindex) && newest.contains(&ifindex))
+            }),
         };
         let complete = !interrupted && (refused.is_some() || vlan_gap.is_none());
         if complete || last {
@@ -832,7 +838,7 @@ pub(super) async fn dump_pass_links(
                 && let Some(lost) = always_listed
                     .iter()
                     .flatten()
-                    .find(|&ifindex| !state.link_ifindex_to_name.contains_key(ifindex))
+                    .find(|&ifindex| !known.contains(ifindex) && !newest.contains(ifindex))
             {
                 return Err(DataplaneError::Other(format!(
                     "{reads} interrupted link dumps in a row left out ifindex {lost}"
@@ -2920,9 +2926,9 @@ mod pass_inventory_tests {
         let mut reads = vec![without_vlan_row(VXLAN), without_vlan_row(BRIDGE)];
         assert_ready(&pass_ok(reads.clone()).await);
         // The newest row wins over an older one.
-        reads[1].vlan_rows = Some(vec![vlan_row(VXLAN, &[])]);
-        reads[0].vlan_rows = Some(vec![vlan_row(BRIDGE, &[VLAN])]);
+        reads[0] = healthy();
         reads[0].links.push(port(12, "swp1", BRIDGE));
+        reads[1].vlan_rows = Some(vec![vlan_row(VXLAN, &[])]);
         assert_not_ready(&pass_ok(reads).await, "has no VLAN inventory");
     }
 
@@ -3036,6 +3042,31 @@ mod pass_inventory_tests {
             lists
         };
         assert_ready(&pass_ok(vec![created(20), created(21), created(22)]).await);
+    }
+
+    /// A port that only older link lists show, and no VLAN list, came and
+    /// went between two reads.
+    #[tokio::test]
+    async fn port_gone_again_after_one_read_does_not_hold_the_pass() {
+        let mut quiet = healthy();
+        quiet.interrupted = true;
+        let mut created = quiet.clone();
+        created.links.push(port(20, "swp1", BRIDGE));
+        assert_ready(&pass_ok(vec![created, quiet]).await);
+    }
+
+    /// A port deleted and created again under its name, between the lists
+    /// of the last read, was not lost: earlier link lists show it.
+    #[tokio::test]
+    async fn port_replaced_during_the_last_read_does_not_hold_the_pass() {
+        let mut old = healthy();
+        old.interrupted = true;
+        let rows = old.vlan_rows.as_mut().unwrap();
+        rows.push(vlan_row(20, &[VLAN]));
+        let mut new = old.clone();
+        old.links.push(port(20, "swp1", BRIDGE));
+        new.links.push(port(21, "swp1", BRIDGE));
+        assert_ready(&pass_ok(vec![old.clone(), old, new]).await);
     }
 
     #[tokio::test]
