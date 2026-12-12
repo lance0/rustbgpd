@@ -392,3 +392,95 @@ async fn a_lost_reply_settles_as_our_vxlan_row() {
     assert_eq!(rows(&h), [bridge_row(1, None)]);
     h.shutdown().await;
 }
+
+/// Publish 1,100 wanted MACs, more than one pass looks up, for a few intents.
+/// Returns how many rows were reported as blocked or relinquished.
+async fn want_many(h: &mut Harness, generations: std::ops::RangeInclusive<u64>) -> u64 {
+    let mut macs = RemoteMacTable::builder();
+    for i in 1..=MANY {
+        let entry = grouped().unwrap();
+        macs.insert(vni(100), numbered_mac(i), entry).unwrap();
+    }
+    let macs = macs.build();
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let mut foreign = 0;
+    for generation in generations {
+        h.intent_tx
+            .send(intent(generation, instances.clone(), macs.clone()))
+            .unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(Some(report)) = tokio::time::timeout_at(end, h.report_rx.recv()).await {
+            let counters = report.foreign_state_counters;
+            foreign += counters.replaces_blocked + counters.owned_relinquished;
+        }
+    }
+    foreign
+}
+
+const MANY: u32 = 1_100;
+
+fn load_many(h: &Harness, row: &KernelFdbEntry) {
+    for i in 1..=MANY {
+        let mac = numbered_mac(i);
+        h.handle
+            .pre_load_fdb(vni(100), KernelFdbEntry { mac, ..row.clone() });
+    }
+}
+
+/// Rows that block a MAC get no lookups. Above the cap of one pass, those
+/// would also report every row again each round.
+#[tokio::test(start_paused = true)]
+async fn blocked_macs_are_reported_once_without_lookups() {
+    let mut h = harness(&[]);
+    load_many(&h, &static_row(1, None));
+    assert_eq!(want_many(&mut h, 1..=3).await, u64::from(MANY));
+    assert_eq!(h.handle.remote_fdb_lookup_calls(), 0);
+    h.shutdown().await;
+}
+
+/// A flush can hit more MACs of one group than one pass looks up. The MACs
+/// that still wait must not hold back the others, and each is read once.
+#[tokio::test(start_paused = true)]
+async fn many_flushed_macs_share_one_group() {
+    let mut h = harness(&[]);
+    assert_eq!(want_many(&mut h, 1..=1).await, 0);
+    load_many(&h, &bridge_row(1, None));
+    assert_eq!(want_many(&mut h, 2..=4).await, 0);
+    let group = Some(group_id(&h));
+    let repaired = rows(&h)
+        .iter()
+        .filter(|row| row.is_repaired_self() && row.nh_id == group)
+        .count();
+    assert_eq!(repaired, MANY as usize);
+    assert_eq!(h.handle.remote_fdb_lookup_calls(), u64::from(MANY));
+    h.shutdown().await;
+}
+
+/// The shutdown read can skip the VXLAN row whose reply was lost. The lookup
+/// finds it, and it goes like any other VXLAN row of ours.
+#[tokio::test(start_paused = true)]
+async fn shutdown_removes_a_skipped_vxlan_row_after_a_lost_reply() {
+    let mut h = harness(&[bridge_row(1, None)]);
+    h.handle.inject_self_lost_reply(true);
+    want(&mut h, 1, single()).await;
+    assert!(rows(&h)[0].is_repaired_self());
+    h.handle
+        .omit_remote_self_in_next_dump(vni(100), None, mac(1));
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    let left = handle.kernel_snapshot();
+    assert_eq!(left.find_fdb(vni(100), mac(1)), Some(&bridge_row(1, None)));
+}
+
+/// The VXLAN row is lost and the MAC moves before the repair: the repair
+/// goes straight to the new VTEP.
+#[tokio::test(start_paused = true)]
+async fn a_lost_vxlan_row_is_repaired_to_the_new_vtep() {
+    let mut h = harness(&[]);
+    want(&mut h, 1, single()).await;
+    h.handle.pre_load_fdb(vni(100), bridge_row(1, None));
+    let moved = entry("10.0.0.9", None);
+    assert_eq!(want(&mut h, 2, Some(moved)).await, (0, 0));
+    assert_eq!(rows(&h)[0].dst, Some(ipa("10.0.0.9")));
+    h.shutdown().await;
+}
