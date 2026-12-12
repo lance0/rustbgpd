@@ -56,8 +56,9 @@
 //! local paths. Not modelled: IPv6, LLGR, leases, export policy edits, a
 //! second hold, more than one receiver, and timer expiry other than GR
 //! stale deadlines (the ORF and RT-Constrain End-of-RIB caps and selection
-//! deferral are 60 s, beyond every advance). I8 after the release stands in
-//! for a second hold's starting state; a direct test runs a real one
+//! deferral are 60 s, beyond every advance). The one waiter always releases by
+//! End-of-RIB, which retires the receipt, so no case reaches a receipt that
+//! outlives a release; a direct test covers that and the second hold
 //! (`a_second_hold_never_reads_a_receipt_the_first_release_outran`).
 //!
 //! Known open defects are allowed only by their exact signature, each
