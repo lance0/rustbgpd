@@ -934,16 +934,13 @@ async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner() {
     loop {
         let _ = tokio::time::timeout(Duration::from_millis(50), report_rx.recv()).await;
         let view = nexthop_view();
-        if !view.groups.contains_key(&victim_group) {
-            assert!(
-                view.members_by_ip.is_empty() && view.groups.is_empty(),
-                "held group and members must all be collected: {view:?}"
-            );
+        // The group and its members go in separate netlink calls.
+        if view.groups.is_empty() && view.members_by_ip.is_empty() {
             break;
         }
         assert!(
             reclaim_window.elapsed() < Duration::from_secs(15),
-            "held group was never collected after foreign row removal: {view:?}"
+            "held group and members were not all collected after foreign row removal: {view:?}"
         );
     }
 
