@@ -1,4 +1,3 @@
 ### Fixed
-- A failed outbound replay no longer clears a BMP collector's view before
-  the RIB has admitted the replay. If the RIB queue cannot take it, no BMP
-  reset or replay traffic is sent, so the collector keeps its current view.
+- A failed outbound replay no longer empties a BMP collector's view of the
+  neighbor when the RIB is too busy to take the request.
