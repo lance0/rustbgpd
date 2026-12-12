@@ -356,6 +356,7 @@ async fn inject_svi_mac(
         .rib_tx
         .send(RibUpdate::InjectEvpn {
             route,
+            origin: rustbgpd_rib::LocalEvpnOrigin::Native,
             reply: reply_tx,
         })
         .await
@@ -402,6 +403,7 @@ async fn withdraw_svi_mac(inst: &EvpnInstance, key: EvpnRouteKey, runtime: &SviR
         .rib_tx
         .send(RibUpdate::WithdrawEvpn {
             key,
+            origin: rustbgpd_rib::LocalEvpnOrigin::Native,
             reply: reply_tx,
         })
         .await
@@ -554,11 +556,11 @@ mod tests {
         tokio::spawn(async move {
             while let Some(msg) = rib_rx.recv().await {
                 match msg {
-                    RibUpdate::InjectEvpn { route, reply } => {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
                         captured.lock().await.push(route);
                         let _ = reply.send(Ok(()));
                     }
-                    RibUpdate::WithdrawEvpn { key, reply } => {
+                    RibUpdate::WithdrawEvpn { key, reply, .. } => {
                         withdraws.lock().await.push(key);
                         let _ = reply.send(Ok(()));
                     }

@@ -414,11 +414,11 @@ impl ScriptedRib {
                         RibUpdate::QueryEvpnRoutes { reply, .. } => {
                             let _ = reply.send(vec![]);
                         }
-                        RibUpdate::InjectEvpn { route, reply } => {
+                        RibUpdate::InjectEvpn { route, reply, .. } => {
                             injects.lock().unwrap().push(route.key());
                             respond(*mode.lock().unwrap(), reply, &held);
                         }
-                        RibUpdate::WithdrawEvpn { key, reply } => {
+                        RibUpdate::WithdrawEvpn { key, reply, .. } => {
                             withdraws.lock().unwrap().push(key);
                             respond(*mode.lock().unwrap(), reply, &held);
                         }

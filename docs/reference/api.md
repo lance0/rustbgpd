@@ -3653,8 +3653,8 @@ export policy).
 | `ListLeasedKeys` | List the keys one lease owner holds; see [reconcile an owner's keys](#reconcile-an-owners-keys) |
 | `IssueMutationWindow` / `AddGuardedFlowSpec` / `DeleteGuardedFlowSpec` / `RenewGuardedLease` | Window- and revision-fenced FlowSpec mutations; see [guarded FlowSpec mutations](#guarded-flowspec-mutations) |
 | `MarkReplayComplete` | Signal that a controller finished replaying after a planned restart; see [replay-complete signal](#replay-complete-signal) |
-| `AddEvpnRoute` | Inject an EVPN Type 2 (MAC/IP), Type 3 (IMET), or Type 5 (IP Prefix) route; Type 5 may be interface-less or carry an overlay-index gateway |
-| `DeleteEvpnRoute` | Withdraw a previously injected EVPN route by its EVPN route key |
+| `AddEvpnRoute` | Inject an EVPN Type 2 (MAC/IP), Type 3 (IMET), or Type 5 (IP Prefix) route; Type 5 may be interface-less or carry an overlay-index gateway; returns `FAILED_PRECONDITION` if the key is originated by the daemon |
+| `DeleteEvpnRoute` | Withdraw an EVPN route previously injected via `AddEvpnRoute`; returns `FAILED_PRECONDITION` if the key is originated by the daemon |
 
 ### Inject an IPv4 route
 
@@ -4859,6 +4859,15 @@ plus 16 hex digits, preserves all eight bytes, including RD types 3 and
 above. The RD type is independent of the EVPN `route_type`, which accepts
 2, 3, and 5.
 
+The RIB tracks which local EVPN keys were injected through the API separately
+from routes originated by the daemon itself (IMET, local Type 2, SVI gateway,
+Type 5 IP-VRF, and Ethernet Segment Type 1/4). Calling `AddEvpnRoute` at a key
+currently originated by the daemon returns `FAILED_PRECONDITION` and leaves
+the RIB unchanged. If native daemon origination later produces a route at a
+key that was previously injected through the API, the native route replaces
+the API route, takes ownership, and logs a warning naming the key. API-injected
+EVPN routes are held in memory only and are not persisted across a restart.
+
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{
@@ -4962,8 +4971,9 @@ matches the EVPN route identity used by rustbgpd. Type 5 gateway is
 payload, not part of the local route key.
 Omit `ip` when withdrawing a MAC-only Type 2 route or the key will not
 match. Requests that include key fields from another route type are
-rejected with `INVALID_ARGUMENT`. Returns `NOT_FOUND` if no such route
-was previously injected.
+rejected with `INVALID_ARGUMENT`. Returns `NOT_FOUND` if no local route
+exists for the key, and `FAILED_PRECONDITION` (leaving the RIB unchanged) if
+the key is originated by the daemon rather than `AddEvpnRoute`.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

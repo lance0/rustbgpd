@@ -4246,9 +4246,15 @@ service InjectionService {
   // desired state. A malformed owner is INVALID_ARGUMENT.
   rpc MarkReplayComplete(MarkReplayCompleteRequest) returns (MarkReplayCompleteResponse);
   // Inject a locally-originated EVPN route (RFC 7432). SDN controllers
-  // push Type 2 / Type 5 / etc. routes to the RR's Loc-RIB, and the RR
-  // reflects them to iBGP peers negotiating L2VPN/EVPN.
+  // push Type 2 / Type 3 / Type 5 routes to the local Adj-RIB-In, and the
+  // daemon advertises or reflects them to peers negotiating L2VPN/EVPN.
+  // Returns FAILED_PRECONDITION without changing the RIB if the key is
+  // currently originated by the daemon itself. Native daemon origination at
+  // an API-injected key replaces the route and takes ownership.
   rpc AddEvpnRoute(AddEvpnRouteRequest) returns (AddEvpnRouteResponse);
+  // Withdraw an EVPN route previously injected through AddEvpnRoute. Returns
+  // NOT_FOUND if no local route exists for the key, or FAILED_PRECONDITION
+  // without changing the RIB if the key is originated by the daemon itself.
   rpc DeleteEvpnRoute(DeleteEvpnRouteRequest) returns (DeleteEvpnRouteResponse);
 }
 

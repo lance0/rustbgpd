@@ -1446,6 +1446,9 @@ pub struct RibManager {
     /// Owner label values already used on the lease-expiry counter; at most
     /// [`crate::injection_lease::MAX_LIVE_OWNERS`], then `_other`.
     lease_metric_owners: HashSet<Arc<str>>,
+    /// Local EVPN keys in `ribs[LOCAL_PEER]` that were injected through
+    /// `InjectionService::AddEvpnRoute` rather than a native daemon originator.
+    api_owned_evpn: HashSet<rustbgpd_wire::EvpnRouteKey>,
     /// Test-only fail-stop probe. Captured once at construction so a live
     /// process cannot change supervision behavior by mutating its environment.
     test_panic_on_peer_up: Option<()>,
@@ -3608,6 +3611,7 @@ impl RibManager {
             lease_metric_owners: HashSet::new(),
             injected_owners: HashMap::new(),
             owner_keys: HashMap::new(),
+            api_owned_evpn: HashSet::new(),
             test_panic_on_peer_up: test_panic_on_peer_up.then_some(()),
         }
     }
@@ -7163,10 +7167,15 @@ impl RibManager {
                 });
             }
             RibUpdate::BeginClose => self.begin_outbound_close(),
-            RibUpdate::InjectEvpn { route, reply } => self.handle_inject_evpn(route, reply),
-            RibUpdate::WithdrawEvpn { key, reply } => {
-                self.handle_withdraw_evpn(key, reply);
-                self.retire_exact_export_rejections([ExactExportKey::Evpn(key)]);
+            RibUpdate::InjectEvpn {
+                route,
+                origin,
+                reply,
+            } => self.handle_inject_evpn(route, origin, reply),
+            RibUpdate::WithdrawEvpn { key, origin, reply } => {
+                if self.handle_withdraw_evpn(key, origin, reply) {
+                    self.retire_exact_export_rejections([ExactExportKey::Evpn(key)]);
+                }
             }
             RibUpdate::QueryFlowSpecRoutes { filter, reply } => {
                 queries::send_filtered_rows(self.loc_rib.iter_flowspec(), filter.as_ref(), reply);
