@@ -278,6 +278,13 @@ fn export_edit(mgr: &PeerManager) -> rustbgpd_api::peer_types::ConfigEvent {
     event
 }
 
+/// Fail an edit that would wait for room as long as the mailbox stays full.
+async fn bounded<T>(edit: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(600), edit)
+        .await
+        .expect("the edit waits for room without a bound")
+}
+
 /// Two members or neighbors, one edit: it waits for room once, and before
 /// its first session, whether or not room comes.
 #[tokio::test(start_paused = true)]
@@ -292,7 +299,8 @@ async fn a_group_edit_waits_for_room_once() {
     let slots = rib.reserve_many(rib.max_capacity()).await.unwrap();
     let members = keys([SOURCE, SIBLING]);
     let event = export_edit(&mgr);
-    let refused = Box::pin(mgr.apply_peer_group_change_owned(event, members.clone())).await;
+    let edit = mgr.apply_peer_group_change_owned(event, members.clone());
+    let refused = Box::pin(bounded(edit)).await;
     assert!(
         matches!(refused, OwnedCatalogMutationOutcome::RejectedNoEffect(_)),
         "{refused:?}"
@@ -324,12 +332,12 @@ async fn a_reload_of_several_neighbors_waits_for_room_once() {
     }
     let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
     let slots = rib.reserve_many(rib.max_capacity()).await.unwrap();
-    let refused = Box::pin(mgr.apply_reload_generation(
+    let reload = mgr.apply_reload_generation(
         candidate.clone(),
         actions.clone(),
         PreparedDatasetGeneration::default(),
-    ))
-    .await;
+    );
+    let refused = Box::pin(bounded(reload)).await;
     assert!(
         matches!(refused, ReloadGenerationOutcome::RejectedNoEffect(_)),
         "{refused:?}"
@@ -384,6 +392,32 @@ async fn a_catalog_edit_checks_for_room_before_its_conditional_install() {
     assert_eq!(mgr.conditional_advertisements, installed);
     assert_eq!(mgr.current_config, saved);
     assert!(seen.lock().unwrap().is_empty());
+    rib_task.abort();
+}
+
+/// A reload generation installs its conditional advertisements first too.
+#[tokio::test]
+async fn a_reload_checks_for_room_before_its_conditional_install() {
+    let (mut mgr, rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
+    let seen = [SOURCE, SIBLING].map(|peer| scripted(&mut mgr, peer, &[], &[]));
+    mgr.conditional_advertisements
+        .attachments
+        .insert(SOURCE.into(), vec![Arc::from("backup")]);
+    let installed = mgr.conditional_advertisements.clone();
+    let mut candidate = mgr.current_config.clone();
+    for neighbor in candidate.neighbors.all_mut() {
+        neighbor.export_policy_chain = vec!["deny-all".to_string()];
+    }
+    let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    let reload =
+        mgr.apply_reload_generation(candidate, actions, PreparedDatasetGeneration::default());
+    let outcome = Box::pin(over_a_full_mailbox(&rib, PAST_THE_ANSWER, reload)).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::RejectedNoEffect(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(mgr.conditional_advertisements, installed);
+    assert!(seen.iter().all(|seen| seen.lock().unwrap().is_empty()));
     rib_task.abort();
 }
 
@@ -737,10 +771,14 @@ async fn a_failed_generation_restores_a_limit_while_a_session_holds_routes() {
 
 /// A confirmed-commit abort, timeout or failed publication restores the
 /// policies a committed change replaced.
-async fn an_aborted_commit_is_undone(busy: Busy, import: bool) {
-    let mut front = Box::pin(Front::new(plain())).await;
+async fn an_aborted_commit_is_undone(busy: Busy, peers: &[IpAddr], import: bool) {
+    let mut front = Box::pin(Front::new(without_batch_setup())).await;
+    let _ = install_import_recording_peer_at(&mut front.f.mgr, &key(MEMBER), true, 0, None);
     let next = import.then(deny_policy_chain);
-    let change = vec![policy(SOURCE, next, Some(deny_policy_chain()))];
+    let change = peers
+        .iter()
+        .map(|&peer| policy(peer, next.clone(), Some(deny_policy_chain())))
+        .collect();
     let (class, reply) = apply_snapshot(&mut front.f.mgr, change).await;
     assert_eq!(class, Class::Applied, "{reply}");
     until(|| front.mailbox.capacity() == front.mailbox.max_capacity()).await;
@@ -762,7 +800,7 @@ async fn an_aborted_commit_is_undone(busy: Busy, import: bool) {
         async {
             let _ = Box::pin(front.f.mgr.dispatch_command(
                 PeerManagerCommand::RestoreResolvedPolicySnapshot {
-                    priors: vec![policy(SOURCE, None, None)],
+                    priors: peers.iter().map(|&peer| policy(peer, None, None)).collect(),
                     dynamic_ranges: Vec::new(),
                     reply,
                 },
@@ -786,15 +824,35 @@ async fn an_aborted_commit_is_undone(busy: Busy, import: bool) {
 
 #[tokio::test]
 async fn an_aborted_commit_is_undone_while_a_session_holds_routes() {
-    Box::pin(an_aborted_commit_is_undone(Busy::HoldsRoutes, false)).await;
+    Box::pin(an_aborted_commit_is_undone(
+        Busy::HoldsRoutes,
+        &[SOURCE],
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn an_aborted_import_commit_is_undone_while_a_session_holds_routes() {
-    Box::pin(an_aborted_commit_is_undone(Busy::HoldsRoutes, true)).await;
+    Box::pin(an_aborted_commit_is_undone(
+        Busy::HoldsRoutes,
+        &[SOURCE],
+        true,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn an_aborted_commit_is_undone_over_a_full_mailbox() {
-    Box::pin(an_aborted_commit_is_undone(Busy::Quiet, false)).await;
+    Box::pin(an_aborted_commit_is_undone(Busy::Quiet, &[SOURCE], false)).await;
+}
+
+#[tokio::test]
+async fn an_aborted_shared_commit_is_undone_while_a_session_holds_routes() {
+    Box::pin(an_aborted_commit_is_undone(
+        Busy::HoldsRoutes,
+        &[SOURCE, MEMBER],
+        false,
+    ))
+    .await;
 }

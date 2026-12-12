@@ -294,6 +294,78 @@ async fn a_waiting_export_policy_report_takes_later_policies_and_refuses_nothing
     assert_eq!(export_policy, Some(export_chain(PolicyAction::Permit)));
 }
 
+/// The peer manager's command can reach the RIB ahead of everything the
+/// session still holds, and the RIB keeps the last policy it was told. So a
+/// new policy replaces the old one in every held message that names one, not
+/// only in the newest: none puts the old policy back.
+#[tokio::test]
+async fn no_held_message_puts_an_older_export_policy_back() {
+    let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+        session_id: 99,
+    })
+    .unwrap();
+    session.rib_tx = tx;
+    let old = Some(export_chain(PolicyAction::Deny));
+    let new = Some(export_chain(PolicyAction::Permit));
+    let change = crate::ImportPolicyInstall::Change;
+    assert_eq!(
+        answer_export_update(&mut session, old.clone(), change).await,
+        Ok(())
+    );
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
+            negotiated_session(65002, false),
+        ))])
+        .await;
+    let named = |session: &PeerSession| {
+        session
+            .rib_backlog
+            .iter()
+            .filter_map(|(held, _)| match held {
+                RibUpdate::PeerUp { export_policy, .. }
+                | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } => {
+                    Some(export_policy.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named(&session), vec![old; 2], "a report and the PeerUp");
+    assert_eq!(
+        answer_export_update(
+            &mut session,
+            new.clone(),
+            crate::ImportPolicyInstall::Restore
+        )
+        .await,
+        Ok(())
+    );
+    assert_eq!(named(&session), vec![new.clone(); 2]);
+
+    // The peer manager's command for `new` is ahead of both.
+    let record = tokio::spawn(async move {
+        let mut told = vec![new];
+        while let Some(update) = rx.recv().await {
+            if let RibUpdate::PeerUp { export_policy, .. }
+            | RibUpdate::SetPeerSessionExportPolicy { export_policy, .. } = update
+            {
+                told.push(export_policy);
+            }
+        }
+        told
+    });
+    session.flush_rib_backlog().await;
+    drop(session);
+    let told = record.await.unwrap();
+    assert_eq!(told.len(), 3);
+    assert!(told.iter().all(|policy| *policy == told[0]));
+}
+
 /// With the RIB gone, an export update fails explicitly and leaves the
 /// session's policy unchanged, also when an earlier report is still held.
 #[tokio::test]
