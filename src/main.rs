@@ -58,6 +58,9 @@ mod policy_admin;
 mod ra_discovery;
 mod reload;
 mod runtime_probe;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../crates/evpn-linux/src/linux/scripted_socket.rs"]
+mod scripted_socket;
 mod sd_notify;
 #[cfg(test)]
 mod test_support;

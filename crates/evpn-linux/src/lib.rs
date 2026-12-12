@@ -113,6 +113,9 @@ pub use linux::link_carrier::{
 };
 
 #[cfg(target_os = "linux")]
+pub use linux::{read_addresses, read_links};
+
+#[cfg(target_os = "linux")]
 pub use linux::nexthop_raw::{
     NexthopError, NexthopGroupMember, NexthopSocket, NexthopValidationError,
 };

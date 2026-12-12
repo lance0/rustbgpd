@@ -32,6 +32,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use super::link_carrier::RTNLGRP_LINK;
+use super::read_links;
 use crate::error::DataplaneError;
 
 /// One kernel link as the core-isolation hold sees it.
@@ -74,8 +75,10 @@ impl AdminLinks {
     /// # Errors
     /// [`DataplaneError::Io`] when the netlink socket cannot be opened.
     pub fn open() -> Result<Self, DataplaneError> {
-        let (connection, handle, _messages) =
+        let (mut connection, handle, _messages) =
             rtnetlink::new_connection().map_err(DataplaneError::Io)?;
+        // `read_links` waits for the end of a dump.
+        connection.set_forward_done(true);
         tokio::spawn(connection);
         Ok(Self { handle })
     }
@@ -96,6 +99,8 @@ impl AdminLinks {
             .socket_mut()
             .add_membership(RTNLGRP_LINK)
             .map_err(DataplaneError::Io)?;
+        // `read_links` waits for the end of a dump.
+        connection.set_forward_done(true);
         tokio::spawn(connection);
         let (tx, rx) = watch::channel(0_u64);
         tokio::spawn(async move {
@@ -121,23 +126,13 @@ impl AdminLinks {
         Ok((Self { handle }, rx))
     }
 
-    /// Walk every link.
+    /// Walk every link; see [`read_links`].
     ///
     /// # Errors
     /// [`DataplaneError::Other`] on a netlink dump failure.
     pub async fn dump(&self) -> Result<Vec<AdminLinkState>, DataplaneError> {
-        let mut out = Vec::new();
-        let mut stream = self.handle.link().get().execute();
-        while let Some(message) = stream
-            .try_next()
-            .await
-            .map_err(|e| DataplaneError::Other(format!("link dump: {e}")))?
-        {
-            if let Some(state) = parse_link(&message) {
-                out.push(state);
-            }
-        }
-        Ok(out)
+        let links = read_links(&self.handle).await?;
+        Ok(links.iter().filter_map(parse_link).collect())
     }
 
     /// Read one link by ifindex; `Ok(None)` when no such link exists.
@@ -278,5 +273,34 @@ mod tests {
             .attributes
             .retain(|a| !matches!(a, LinkAttribute::IfName(_)));
         assert_eq!(parse_link(&message), None);
+    }
+
+    #[tokio::test]
+    async fn a_dump_reads_an_interrupted_list_again() {
+        let link = |ifindex, name: &str| {
+            let mut link = LinkMessage::default();
+            link.header.index = ifindex;
+            link.attributes.push(LinkAttribute::IfName(name.into()));
+            RouteNetlinkMessage::NewLink(link)
+        };
+        let full = vec![link(1, "eth1"), link(2, "eth2")];
+        let (handle, _) = super::super::scripted_socket::lists(
+            vec![(vec![link(1, "eth1")], true), (full, false)],
+            vec![],
+        );
+        assert_eq!(AdminLinks { handle }.dump().await.unwrap().len(), 2);
+    }
+
+    /// Both kinds of connection report the end of a dump.
+    #[tokio::test]
+    async fn opened_connections_complete_a_dump() {
+        let (Ok(plain), Ok((with_events, _events))) =
+            (AdminLinks::open(), AdminLinks::open_with_events())
+        else {
+            return;
+        };
+        for links in [plain, with_events] {
+            assert_ne!(links.dump().await.unwrap(), []);
+        }
     }
 }

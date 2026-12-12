@@ -81,6 +81,7 @@ mod routes;
 mod scripted_socket;
 mod vlan_tunnel;
 
+pub use links::{read_addresses, read_links};
 #[cfg(debug_assertions)]
 pub use request::FdbRequestCounts;
 
@@ -243,6 +244,8 @@ impl LinuxDataplane {
         // the connection task read/write the netlink socket while the
         // Handle issues commands; both must run for any request to
         // make progress.
+        // `read_links` waits for the end of a dump.
+        connection.set_forward_done(true);
         tokio::spawn(connection);
 
         let link_cache: SharedLinkCache =

@@ -1,23 +1,66 @@
-//! Test socket that answers rtnetlink requests from a closure.
+//! Test socket that answers rtnetlink requests from a closure. The daemon's
+//! tests include this file too.
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
 use netlink_packet_route::RouteNetlinkMessage;
+use rtnetlink::Handle;
+use rtnetlink::packet_core::{
+    DoneMessage, NLM_F_DUMP_INTR, NLM_F_MULTIPART, NetlinkMessage, NetlinkPayload,
+};
 use rtnetlink::sys::{AsyncSocket, Socket, SocketAddr, protocols::NETLINK_ROUTE};
-
-use super::request::FdbRequest;
 
 pub(super) type Message = NetlinkMessage<RouteNetlinkMessage>;
 /// One reply: its payload and the netlink header flags.
 pub(super) type Reply = (NetlinkPayload<RouteNetlinkMessage>, u16);
 
-/// A request socket whose kernel is `answer`. An empty answer stays
-/// silent. Needs a running Tokio runtime.
-pub(super) fn request(answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'static) -> FdbRequest {
+/// One dump: its rows, and whether the kernel flags it as interrupted.
+pub(super) type List = (Vec<RouteNetlinkMessage>, bool);
+
+/// A kernel that answers each link dump with the next list of `links` and
+/// each address dump with the next one of `addresses`. The last one
+/// repeats. Also returns how many dumps it answered.
+pub(super) fn lists(links: Vec<List>, addresses: Vec<List>) -> (Handle, Arc<AtomicUsize>) {
+    let dumps = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&dumps);
+    let (mut links, mut addresses) = (VecDeque::from(links), VecDeque::from(addresses));
+    let handle = handle(move |request| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let lists = match &request.payload {
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => &mut links,
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetAddress(_)) => &mut addresses,
+            _ => panic!("unexpected request: {request:?}"),
+        };
+        if lists.len() > 1 {
+            dump(lists.pop_front().unwrap())
+        } else {
+            dump(lists[0].clone())
+        }
+    });
+    (handle, dumps)
+}
+
+/// The replies that make up one dump.
+pub(super) fn dump((rows, interrupted): List) -> Vec<Reply> {
+    let flags = if interrupted {
+        NLM_F_MULTIPART | NLM_F_DUMP_INTR
+    } else {
+        NLM_F_MULTIPART
+    };
+    rows.into_iter()
+        .map(NetlinkPayload::InnerMessage)
+        .chain([NetlinkPayload::Done(DoneMessage::default())])
+        .map(|payload| (payload, flags))
+        .collect()
+}
+
+/// A connection whose kernel is `answer`. An empty answer stays silent.
+/// Needs a running Tokio runtime.
+pub(super) fn handle(answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'static) -> Handle {
     let (mut connection, handle, _messages) = rtnetlink::from_socket(ScriptedSocket {
         unused: Socket::new(NETLINK_ROUTE).unwrap(),
         wire: Mutex::new(Wire {
@@ -29,7 +72,7 @@ pub(super) fn request(answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'stati
     connection.set_forward_ack(true);
     connection.set_forward_done(true);
     tokio::spawn(connection);
-    FdbRequest::from_handle(handle)
+    handle
 }
 
 type Answer = dyn FnMut(&Message) -> Vec<Reply> + Send;
