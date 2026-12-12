@@ -2657,6 +2657,11 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "the bounded shutdowns of every reaped dynamic neighbor",
     ),
     (
+        "lifecycle.rs::quiesce_retiring_session",
+        1,
+        "one retiring session's bounded collision dump and shutdown",
+    ),
+    (
         "lifecycle.rs::shutdown_handle_bounded",
         1,
         "one session's bounded shutdown",
@@ -2776,10 +2781,10 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         PREDATES_SESSION_INVENTORY,
     ),
-    // Three alternative conditional retirements; one runs per call.
+    // Two alternative conditional retirements; one runs per call.
     (
         "inbound.rs::retire_primary_for_promotion",
-        3,
+        2,
         PREDATES_SESSION_INVENTORY,
     ),
     (
@@ -2816,11 +2821,6 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     ),
     (
         "lifecycle.rs::sync_owned_session_metrics",
-        1,
-        PREDATES_SESSION_INVENTORY,
-    ),
-    (
-        "lifecycle.rs::quiesce_retiring_session",
         1,
         PREDATES_SESSION_INVENTORY,
     ),
