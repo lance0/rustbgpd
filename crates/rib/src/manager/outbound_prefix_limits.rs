@@ -1595,12 +1595,19 @@ impl RibManager {
             }
             if let LimitStep::Finish(commit) = step {
                 let (_, prior) = *control.staged.take().expect("matched staged generation");
-                if commit {
-                    control.activated = Some(txn);
-                } else {
-                    control.config = prior;
-                }
-                self.release_staged_limits();
+                // Staging already checked the tighter limits. Resolve the live
+                // registrations again, without a second usage veto at finish.
+                let prepared = PreparedOutboundLimits {
+                    txn,
+                    epoch: control.epoch,
+                    config: if commit {
+                        std::mem::take(&mut control.config)
+                    } else {
+                        prior
+                    },
+                    sessions: Vec::new(),
+                };
+                return self.install_prepared_limits(prepared, step, reply);
             }
             let _ = reply.send(Ok(()));
             return;
@@ -1705,7 +1712,7 @@ impl RibManager {
         let prior = std::mem::replace(&mut control.config, prepared.config);
         if step == LimitStep::Stage {
             control.staged = Some(Box::new((txn, prior)));
-        } else {
+        } else if step == LimitStep::Finish(true) {
             control.activated = Some(txn);
         }
         for ((peer, candidate), counts) in targets.drain(..).zip(seeded) {
@@ -1723,54 +1730,6 @@ impl RibManager {
         self.metrics
             .observe_rib_outbound_prefix_limit_apply(started.elapsed());
         let _ = reply.send(Ok(()));
-    }
-
-    /// A live policy-context update can change inheritance without `PeerUp`.
-    /// Charge existing advertisements like a late registration. Do not open
-    /// extra capacity until the generation settles.
-    pub(super) fn tighten_staged_group_limits(&mut self, peer: PeerId) {
-        if self.outbound_limit_control.staged.is_none() || !self.outbound_peers.contains_key(&peer)
-        {
-            return;
-        }
-        let limits = self.live_limits(peer);
-        for afi in LIMITED_FAMILIES {
-            if let Some(limit) = self.tightened_outbound_limit(peer, afi, limits) {
-                let usage = self.outbound_limit_install_usage(
-                    peer,
-                    afi,
-                    self.grouped_member_of(peer).is_some(),
-                );
-                self.install_outbound_limit(peer, afi, Some(limit), usage);
-            }
-        }
-        self.refresh_outbound_limit_gauges(peer);
-    }
-
-    /// Both outcomes only release capacity. Registrations and live group
-    /// changes already enforced the stricter cap, including any seeding.
-    fn release_staged_limits(&mut self) {
-        let started = std::time::Instant::now();
-        let peers: Vec<_> = self
-            .outbound_peers
-            .keys()
-            .copied()
-            .inspect(|_| {
-                self.replacement_checkpoint_at("outbound_limit_install_targets", false);
-            })
-            .collect();
-        for peer in peers {
-            self.replacement_checkpoint_at("outbound_limit_install_targets", false);
-            let limits = self.live_limits(peer);
-            for afi in LIMITED_FAMILIES {
-                debug_assert!(self.tightened_outbound_limit(peer, afi, limits).is_none());
-                self.install_outbound_limit(peer, afi, limits.family(afi), 0);
-            }
-            self.refresh_outbound_limit_gauges(peer);
-        }
-        self.outbound_limit_control.epoch = self.outbound_limit_control.epoch.wrapping_add(1);
-        self.metrics
-            .observe_rib_outbound_prefix_limit_apply(started.elapsed());
     }
 
     /// Whether `peer`'s live session is the one `sessions`, sorted by peer,

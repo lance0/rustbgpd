@@ -6322,7 +6322,6 @@ impl RibManager {
                     if current {
                         self.advance_advertised_pages();
                         self.handle_set_peer_policy_context(peer, peer_group);
-                        self.tighten_staged_group_limits(peer);
                     }
                 } else {
                     // Establishment sends this before PeerUp, while an older

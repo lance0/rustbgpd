@@ -576,8 +576,10 @@ detached), with a few semantics of its own:
   the generation route, a failure restores the prior generation and
   reports a clean rejection (`reload generation failed; the peer
   manager restored the prior generation and the candidate file is left
-  for correction`); a restore that leaves state uncertain fences as
-  `known_divergence`. `rustbgpd --diff` prints which route a candidate
+  for correction`). A lost reply while restoring outbound prefix limits
+  fences as `acknowledgement_lost`. A failed listener inventory restore,
+  including a lost listener reply, fences as `known_divergence`.
+  `rustbgpd --diff` prints which route a candidate
   takes as `SIGHUP reload route`; see
   [configuration reload](../reference/operations.md#configuration-reload-sighup).
   Either way, fix the failing TOML and reload again. Partial and

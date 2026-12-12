@@ -472,6 +472,9 @@ per peer and family. It resolves inheritance separately in each configuration
 and treats an absent maximum as unlimited. The activation checks above apply
 at staging. New and replacement sessions use the same rule before their first
 export, including after a peer-group change.
+When a reload removes limits and changes policy or sessions, the affected
+clients still have limits during that walk, so they cannot use paced initial
+replay or a shared first-group build for that reload.
 
 The peer manager's reply settles the same transaction. Acceptance releases
 the candidate's raises and removals. A confirmed rejection releases any

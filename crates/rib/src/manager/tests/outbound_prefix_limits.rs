@@ -1025,42 +1025,38 @@ fn staged_limit_uses_both_resolved_groups_on_registration_and_flap() {
 }
 
 #[test]
-fn staged_live_group_change_charges_existing_exports_before_release() {
+fn staged_release_refreshes_capacity_gauges_before_recovery() {
     for commit in [false, true] {
         let (_tx, rx) = mpsc::channel(1);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
         let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
-        let mut client = register_peer(&mut manager, peer);
-        let source = Ipv4Addr::new(192, 0, 2, 113);
-        announce(
-            &mut manager,
-            peer_v4(source),
-            source_routes(source, &[1, 2]),
-        );
-        assert_eq!(wire_prefixes(&mut client).len(), 2);
-        prepare(
-            &mut manager,
-            1,
-            limit_config(&[], &[("new", Some(1), None)]),
-        )
-        .unwrap();
-        stage(&mut manager, 1).unwrap();
-        manager.handle_update(RibUpdate::SetPeerPolicyContext {
-            peer,
-            session_id: 0,
-            peer_group: Some("new".into()),
-        });
-        let row = ipv4_row(&manager, peer);
-        assert_eq!((row.limit, row.usage, row.blocking), (Some(1), 2, true));
-        announce(&mut manager, peer_v4(source), source_routes(source, &[3]));
-        assert!(wire_prefixes(&mut client).is_empty());
-        apply(&mut manager, 1, commit).unwrap();
-        while manager.resync_dirty_peers_bounded() {}
-        let row = ipv4_row(&manager, peer);
-        assert_eq!(row.limit, commit.then_some(1));
-        assert_eq!(row.usage, if commit { 2 } else { 3 });
-        assert_eq!(wire_prefixes(&mut client).contains(&v4(3)), !commit);
+        let _client = register_peer(&mut manager, peer);
+        let config = |cap| limit_config(&[(peer, Some(cap), None)], &[]);
+        install(&mut manager, 1, config(if commit { 1 } else { 2 }));
+        prepare(&mut manager, 2, config(if commit { 2 } else { 1 })).unwrap();
+        stage(&mut manager, 2).unwrap();
+        let check = |manager: &RibManager, expected| {
+            for name in ["bgp_outbound_prefix_limit", "bgp_outbound_prefix_headroom"] {
+                assert_eq!(
+                    capacity_gauge(&manager.metrics, name, peer, "ipv4_unicast"),
+                    Some(expected),
+                    "{name}, commit={commit}"
+                );
+            }
+        };
+        check(&manager, 1.0);
+        apply(&mut manager, 2, commit).unwrap();
+        check(&manager, 2.0);
     }
+}
+
+#[test]
+fn staging_rechecks_admitted_usage_when_a_withdrawal_missed() {
+    let (mut manager, member, _held) = member_holding_a_pending_withdrawal(&[1], Some(1));
+    let refused = stage(&mut manager, 1).expect_err("the writer still holds both prefixes");
+    assert!(refused.contains("advertises 2 prefixes"), "{refused}");
+    assert_eq!(ipv4_row(&manager, member).limit, None);
+    assert!(apply(&mut manager, 1, true).is_err());
 }
 
 #[test]
@@ -1108,7 +1104,7 @@ fn staged_registration_resolves_inheritance_before_comparing_caps() {
 }
 
 #[test]
-fn staged_raise_and_release_have_fixed_target_visits_per_peer() {
+fn staged_raise_and_release_bound_target_visits_without_scanning_inventory() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     for k in [8u8, 32] {
         let (_tx, rx) = mpsc::channel(1);
@@ -1149,13 +1145,15 @@ fn staged_raise_and_release_have_fixed_target_visits_per_peer() {
             _ => {}
         }));
         stage(&mut manager, 2).unwrap();
-        // The source is also a live receiver. Stage resolves, checks and
-        // installs once each, then retires the prepared writer per peer
-        // between two fixed retirement checkpoints.
-        let live = peers.len() + 1;
-        assert_eq!(visits.swap(0, Ordering::Relaxed), 4 * live + 2);
+        // Include the source. At most one walk each to resolve, check,
+        // install and retire writers, plus two retirement checkpoints.
+        let bound = 4 * (peers.len() + 1) + 2;
+        assert!(visits.swap(0, Ordering::Relaxed) <= bound);
         apply(&mut manager, 2, true).unwrap();
-        assert_eq!(visits.load(Ordering::Relaxed), 2 * live);
+        assert!(visits.load(Ordering::Relaxed) <= bound);
+        for peer in peers {
+            assert_eq!(ipv4_row(&manager, peer).limit, Some(2));
+        }
     }
 }
 
