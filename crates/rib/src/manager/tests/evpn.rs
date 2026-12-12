@@ -4724,6 +4724,7 @@ async fn evpn_export_policy_never_rewrites_next_hop() {
 )]
 fn evpn_local_ownership_transition_table() {
     use crate::update::{LocalEvpnOrigin, RibCommandError};
+    use std::sync::{Arc as StdArc, Mutex};
 
     let (_tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -4791,8 +4792,6 @@ fn evpn_local_ownership_transition_table() {
             .and_then(|r| r.get_evpn(&key))
             .map(|r| r.next_hop)
     };
-
-    use std::sync::{Arc as StdArc, Mutex};
 
     let captured = StdArc::new(Mutex::new(Vec::new()));
     let subscriber = CaptureSubscriber {
