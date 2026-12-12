@@ -768,6 +768,9 @@ async fn dataset_change_reevaluates_peers_with_an_attached_advertise_policy() {
             .into_iter()
             .collect(),
     };
+    // The candidate keeps the neighbor and drops the attachment, so only the
+    // installed one names the dataset.
+    *mgr.current_config.neighbors = vec![config_neighbor(attached, 65002)];
     for dataset in ["controlled", "primary", "unrelated"] {
         let changed = [dataset.to_string()];
         let candidate = mgr.current_config.clone();

@@ -4749,6 +4749,8 @@ async fn dataset_generation_sends_published_swaps_to_export_reevaluation() {
         }
     });
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    // Drop the time that startup stamped.
+    harness.mgr.metrics.reap_policy_dataset_series("members");
     let outcome = Box::pin(
         harness
             .mgr
