@@ -1218,17 +1218,22 @@ impl PeerSession {
                         }
                     }
 
-                    if matches!(new, SessionState::Idle | SessionState::Active) {
+                    if matches!(new, SessionState::Idle | SessionState::Active)
+                        || old == SessionState::Idle
+                    {
                         // Facts about how this connection ended. SessionDown
                         // consumes them before an Established exit reaches
                         // Idle; a pre-Established exit (to Idle, or to Active
                         // on a TCP failure in Connect or OpenSent) has no
                         // SessionDown, and they must not decide the next
                         // session's Graceful Restart retention or BMP Peer
-                        // Down reason. The route tables are deliberately not
-                        // cleared here: they are written only in Established,
-                        // and clearing them without a PeerDown would hide a
-                        // leak (see above).
+                        // Down reason. A writer's send-hold expiry can still
+                        // arrive in Idle, after this reset, so starting the
+                        // next session (`old == Idle`) clears them again. The
+                        // route tables are deliberately not cleared here:
+                        // they are written only in Established, and clearing
+                        // them without a PeerDown would hide a leak (see
+                        // above).
                         self.last_down_reason = None;
                         self.notification_teardown = false;
                         self.received_hard_reset = false;
