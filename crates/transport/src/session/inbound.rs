@@ -664,9 +664,9 @@ fn external_neighbor_discard(is_ebgp: bool, type_code: u8) -> bool {
 /// feature can exercise the type; the enclosing `session` module is
 /// `pub(crate)`, so nothing here is reachable in a normal build.
 pub struct RouteAttrBundle {
-    pub unicast: Arc<AttrSet>,
-    pub mp: Arc<AttrSet>,
-    pub mp_unicast: Arc<AttrSet>,
+    unicast: Arc<AttrSet>,
+    mp: Arc<AttrSet>,
+    mp_unicast: Arc<AttrSet>,
 }
 impl RouteAttrBundle {
     /// Build the three variants from the MP-filtered base attributes.
@@ -697,6 +697,24 @@ impl RouteAttrBundle {
             mp: AttrSet::new(mp),
             mp_unicast: AttrSet::new(mp_unicast),
         }
+    }
+
+    /// Return the IPv4 body-unicast attribute set (`NEXT_HOP` + optional OTC).
+    #[must_use]
+    pub fn unicast(&mut self) -> &Arc<AttrSet> {
+        &self.unicast
+    }
+
+    /// Return the non-unicast MP attribute set (`NEXT_HOP` stripped, no OTC).
+    #[must_use]
+    pub fn mp(&mut self) -> &Arc<AttrSet> {
+        &self.mp
+    }
+
+    /// Return the MP unicast attribute set (`NEXT_HOP` stripped + optional OTC).
+    #[must_use]
+    pub fn mp_unicast(&mut self) -> &Arc<AttrSet> {
+        &self.mp_unicast
     }
 }
 /// Produce the stored attribute set for one accepted route, sharing the
@@ -3329,7 +3347,7 @@ impl PeerSession {
             OtcIngressAction::Add(asn) => Some(asn),
             _ => None,
         };
-        let attr_bundle = RouteAttrBundle::new(&route_attrs, otc_add);
+        let mut attr_bundle = RouteAttrBundle::new(&route_attrs, otc_add);
         let mut import_attr_memo = ImportAttrMemo::default();
         // Single pass over the (MP-filtered) attribute vector pulls every
         // policy-context field the RouteContext sites read — replacing
@@ -3585,7 +3603,7 @@ impl PeerSession {
                             .push(((prefix, entry.path_id), Some((RetainedReach::Body, true))));
                     }
                     let (attrs, nh_action) =
-                        import_attr_memo.materialize(&attr_bundle.unicast, &result.modifications);
+                        import_attr_memo.materialize(attr_bundle.unicast(), &result.modifications);
                     let next_hop = resolve_import_nexthop(
                         nh_action.as_ref(),
                         body_next_hop,
@@ -3744,7 +3762,7 @@ impl PeerSession {
                                 // modifications share one modified set. FlowSpec
                                 // has no next hop, so the policy action is unused.
                                 let (attrs, _) = import_attr_memo
-                                    .materialize(&attr_bundle.mp, &result.modifications);
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 flowspec_announced.push(FlowSpecRoute {
                                     rule: rule.clone(),
                                     afi: mp.afi,
@@ -3819,7 +3837,7 @@ impl PeerSession {
                             if result.action == rustbgpd_policy::PolicyAction::Permit {
                                 // EVPN uses mp.next_hop, not the policy nh_action.
                                 let (attrs, _) = import_attr_memo
-                                    .materialize(&attr_bundle.mp, &result.modifications);
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 evpn_announced.push(EvpnRibRoute {
                                     route: route.clone(),
                                     next_hop: mp.next_hop,
@@ -3883,7 +3901,7 @@ impl PeerSession {
                             );
                             if result.action == rustbgpd_policy::PolicyAction::Permit {
                                 let (attrs, _) = import_attr_memo
-                                    .materialize(&attr_bundle.mp, &result.modifications);
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 bgpls_announced.push(BgpLsRibRoute {
                                     family: bgpls_family,
                                     nlri: nlri.clone(),
@@ -3951,7 +3969,7 @@ impl PeerSession {
                             );
                             if result.action == rustbgpd_policy::PolicyAction::Permit {
                                 let (attrs, _) = import_attr_memo
-                                    .materialize(&attr_bundle.mp, &result.modifications);
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 vpn_announced.push(VpnRibRoute {
                                     nlri: entry.nlri.clone(),
                                     next_hop: mp.next_hop,
@@ -4026,7 +4044,7 @@ impl PeerSession {
                             );
                             if result.action == rustbgpd_policy::PolicyAction::Permit {
                                 let (attrs, _) = import_attr_memo
-                                    .materialize(&attr_bundle.mp, &result.modifications);
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 labeled_announced.push(LabeledRibRoute {
                                     nlri: entry.nlri.clone(),
                                     next_hop: mp.next_hop,
@@ -4100,7 +4118,7 @@ impl PeerSession {
                             );
                             if result.action == rustbgpd_policy::PolicyAction::Permit {
                                 let (attrs, _) = import_attr_memo
-                                    .materialize(&attr_bundle.mp, &result.modifications);
+                                    .materialize(attr_bundle.mp(), &result.modifications);
                                 rtc_announced.push(RtcRibRoute {
                                     nlri: *nlri,
                                     next_hop: mp.next_hop,
@@ -4211,7 +4229,7 @@ impl PeerSession {
                                     .push(((entry.prefix, entry.path_id), Some((mp_reach, true))));
                             }
                             let (attrs, nh_action) = import_attr_memo
-                                .materialize(&attr_bundle.mp_unicast, &result.modifications);
+                                .materialize(attr_bundle.mp_unicast(), &result.modifications);
                             let next_hop = resolve_import_nexthop(
                                 nh_action.as_ref(),
                                 mp.next_hop,
@@ -5012,23 +5030,23 @@ mod route_attr_bundle_tests {
     }
     #[test]
     fn bundle_variant_shapes_with_otc() {
-        let bundle = RouteAttrBundle::new(&base_attrs(), Some(65002));
+        let mut bundle = RouteAttrBundle::new(&base_attrs(), Some(65002));
         // unicast: keeps body NEXT_HOP + carries OTC.
-        assert!(has_next_hop(&bundle.unicast));
-        assert!(has_otc(&bundle.unicast));
+        assert!(has_next_hop(bundle.unicast()));
+        assert!(has_otc(bundle.unicast()));
         // mp (FlowSpec/EVPN): NEXT_HOP stripped, NO OTC.
-        assert!(!has_next_hop(&bundle.mp));
-        assert!(!has_otc(&bundle.mp));
+        assert!(!has_next_hop(bundle.mp()));
+        assert!(!has_otc(bundle.mp()));
         // mp_unicast: NEXT_HOP stripped, OTC kept.
-        assert!(!has_next_hop(&bundle.mp_unicast));
-        assert!(has_otc(&bundle.mp_unicast));
+        assert!(!has_next_hop(bundle.mp_unicast()));
+        assert!(has_otc(bundle.mp_unicast()));
     }
     #[test]
     fn bundle_variant_shapes_without_otc() {
-        let bundle = RouteAttrBundle::new(&base_attrs(), None);
-        assert!(has_next_hop(&bundle.unicast) && !has_otc(&bundle.unicast));
-        assert!(!has_next_hop(&bundle.mp) && !has_otc(&bundle.mp));
-        assert!(!has_next_hop(&bundle.mp_unicast) && !has_otc(&bundle.mp_unicast));
+        let mut bundle = RouteAttrBundle::new(&base_attrs(), None);
+        assert!(has_next_hop(bundle.unicast()) && !has_otc(bundle.unicast()));
+        assert!(!has_next_hop(bundle.mp()) && !has_otc(bundle.mp()));
+        assert!(!has_next_hop(bundle.mp_unicast()) && !has_otc(bundle.mp_unicast()));
     }
     #[test]
     fn received_path_provenance_allocates_only_for_an_actual_path_change() {
@@ -5082,25 +5100,27 @@ mod route_attr_bundle_tests {
 
     #[test]
     fn materialize_shares_arc_when_no_modifications() {
-        let bundle = RouteAttrBundle::new(&base_attrs(), None);
+        let mut bundle = RouteAttrBundle::new(&base_attrs(), None);
         let mods = RouteModifications::default();
-        let (attrs, nh) = materialize_attrs(&bundle.unicast, &mods);
+        let canonical = Arc::clone(bundle.unicast());
+        let (attrs, nh) = materialize_attrs(&canonical, &mods);
         assert!(
-            Arc::ptr_eq(&attrs, &bundle.unicast),
+            Arc::ptr_eq(&attrs, &canonical),
             "no-mods path must share the canonical Arc, not deep-clone"
         );
         assert!(nh.is_none(), "nh_action derives from set_next_hop only");
     }
     #[test]
     fn materialize_clones_and_applies_when_modified() {
-        let bundle = RouteAttrBundle::new(&base_attrs(), None);
+        let mut bundle = RouteAttrBundle::new(&base_attrs(), None);
         let mods = RouteModifications {
             set_local_pref: Some(200),
             ..RouteModifications::default()
         };
-        let (attrs, nh) = materialize_attrs(&bundle.unicast, &mods);
+        let canonical = Arc::clone(bundle.unicast());
+        let (attrs, nh) = materialize_attrs(&canonical, &mods);
         assert!(
-            !Arc::ptr_eq(&attrs, &bundle.unicast),
+            !Arc::ptr_eq(&attrs, &canonical),
             "modified path must own a fresh Arc"
         );
         assert!(
