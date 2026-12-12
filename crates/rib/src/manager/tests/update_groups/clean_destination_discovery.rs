@@ -329,3 +329,141 @@ fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() 
     commit_fenced(&mut manager, &peers, &next);
     expect_marker(&mut feeds, 0xFDE8_2102);
 }
+
+/// Retags one prefix, and changes only the next hop of `hops`.
+fn next_hop_edit(hops: [Ipv4Prefix; 2]) -> PolicyChain {
+    let mut entries: Vec<_> = hops
+        .map(|prefix| {
+            let mut entry = deny_statement(prefix);
+            entry.action = PolicyAction::Permit;
+            entry.modifications.set_next_hop = Some(rustbgpd_policy::NextHopAction::Self_);
+            entry
+        })
+        .into();
+    entries.extend(
+        one_prefix_chain(0xFDE8_2102).policies[0]
+            .entries
+            .iter()
+            .cloned(),
+    );
+    PolicyChain::new(vec![Policy {
+        entries,
+        default_action: PolicyAction::Permit,
+    }])
+}
+
+fn assert_stopped_row_recheck(rows: usize, clear: bool, add: bool) {
+    let old = one_prefix_chain(0xFDE8_2101);
+    let [stopped, joined] = [5000, 5001].map(overlap_prefix);
+    let next = next_hop_edit([stopped, joined]);
+    let fenced_rows = || {
+        crate::manager::slice_timing::checkpoints()
+            .get("shared_inventory")
+            .copied()
+            .unwrap_or(0)
+    };
+    let case = format!("rows={rows} clear={clear} add={add}");
+    let fixture = || {
+        let (mut manager, peers, mut feeds) =
+            direct_clean_transition_manager_with_policy(&old, 8, 1, None);
+        seed(&mut manager, &mut feeds, u32::try_from(rows).unwrap() - 1);
+        churn_fixture_source(
+            &mut manager,
+            vec![make_route_with_lp(stopped, OVERLAP_SOURCE, 100)],
+            vec![],
+        );
+        for feed in &mut feeds {
+            while feed.try_recv().map(delivered).is_ok() {}
+        }
+        assert_eq!(manager.loc_rib.len(), rows);
+        (manager, peers, feeds)
+    };
+    let (mut manager, peers, mut feeds) = fixture();
+    let (mut control, members, mut controls) = fixture();
+    manager.flush_poll_budget = Duration::MAX;
+    let (reply, mut response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&next), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::InventoryRejected),
+        "{case}"
+    );
+    for actor in [&mut manager, &mut control] {
+        churn_fixture_source(
+            actor,
+            add.then(|| make_route_with_lp(joined, OVERLAP_SOURCE, 100))
+                .into_iter()
+                .collect(),
+            clear.then_some(Prefix::V4(stopped)).into_iter().collect(),
+        );
+    }
+    compare_exports(
+        &mut feeds,
+        &mut controls,
+        usize::from(add),
+        usize::from(clear),
+    );
+
+    let before = fenced_rows();
+    let _reply = start_clean_transition(&mut manager, &peers, &next);
+    let outcome = loop {
+        match step_parked_transition(&mut manager).1 {
+            "continue" => {}
+            outcome => break outcome,
+        }
+    };
+    let walked = fenced_rows() - before;
+    let fallbacks: &[_] = if clear {
+        assert!(walked >= rows - 1, "{case}: {walked}");
+        &[("policy_inventory", "inventory_incomplete", 1.0)]
+    } else {
+        assert_eq!(walked, 0, "{case}");
+        &[]
+    };
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, fallbacks);
+    assert!(manager.prestaged_inventory.is_none(), "{case}");
+    if clear && !add {
+        assert_eq!(outcome, "committed", "{case}");
+    } else {
+        assert_eq!(outcome, "fallback", "{case}");
+        manager
+            .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &next))
+            .unwrap();
+    }
+    control
+        .apply_export_policy_replacements_synchronously(batch_replacements(&members, &next))
+        .unwrap();
+    let changed = 1 + usize::from(!clear) + usize::from(add);
+    compare_exports(&mut feeds, &mut controls, changed, 0);
+    let table = |manager: &RibManager| {
+        let gid = manager.grouped_member_of(peers[0]).unwrap();
+        let group = &manager.group_ribs[&gid];
+        assert_eq!(group.members.len(), peers.len(), "{case}");
+        group
+            .table
+            .iter()
+            .map(|route| {
+                let key = (route.prefix, route.path_id);
+                let tags = route.communities().to_vec();
+                (key, (route.local_pref(), tags, group.nh_override(key)))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(table(&manager), table(&control), "{case}");
+}
+
+/// Prepare stops at the first row that cannot ride the shared transition.
+/// Commit rechecks that row alone: it copies no keys and walks no rows while
+/// the failure stands, and walks both tables once churn has cleared it.
+#[test]
+fn commit_rechecks_only_the_row_that_stopped_prepare() {
+    for rows in [2048, 4096] {
+        // Whether churn after Prepare clears the failure and adds another.
+        for (clear, add) in [(false, false), (false, true), (true, true), (true, false)] {
+            assert_stopped_row_recheck(rows, clear, add);
+        }
+    }
+}

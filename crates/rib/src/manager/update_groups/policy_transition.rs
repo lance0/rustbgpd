@@ -384,8 +384,8 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
     /// fenced walk would, under the cause the fenced walk reports.
     Degraded(PacedFallbackCause),
     /// The prestaged walk cannot vouch for the current tables (none, for
-    /// another pair, unfinished, a group recreated, or an RS ASN outside
-    /// the walk's set): run the fenced walk.
+    /// another pair, stopped at a failure that has since cleared, a group
+    /// recreated, or an RS ASN outside the walk's set): run the fenced walk.
     Unusable(PacedFallbackCause),
 }
 
@@ -736,8 +736,8 @@ impl RibManager {
             match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
                 Err(term) => {
                     prestaged.fail(key, term);
-                    // Stop at this key. A partial proof can never be consumed
-                    // as complete if the initial cohort proceeds under fence.
+                    // Stop at this key. The fence rechecks it, and walks the
+                    // tables afresh if churn has cleared the failure.
                     prestaged.cursor = slot + 1;
                     return Some(prestaged.cursor == prestaged.initial_slots);
                 }
@@ -787,7 +787,6 @@ impl RibManager {
             return PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryMissing);
         };
         let usable = (prestaged.source, prestaged.destination) == (source, destination)
-            && prestaged.complete
             && logs.iter().all(Option::is_some)
             && rs_asns
                 .iter()
@@ -975,6 +974,24 @@ impl RibManager {
         };
         if !clean_inventory_pair(old, new) {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
+        }
+        if !prestaged.complete {
+            // The walk stopped at its first failure. While that key still
+            // fails, it refutes the pair without the rows behind it.
+            let key = prestaged.failed.keys().next().copied();
+            let term = key.and_then(|(prefix, path_id)| {
+                let route = new.table.get(&prefix, path_id)?;
+                inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes).err()
+            });
+            return match term {
+                Some(term) => {
+                    inventory_degraded(source, destination, key, term);
+                    PrestagedInventoryOutcome::Degraded(degraded_cause(term))
+                }
+                None => {
+                    PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryIncomplete)
+                }
+            };
         }
         let checkpoint = || {
             self.replacement_checkpoint_at("shared_inventory", false);
