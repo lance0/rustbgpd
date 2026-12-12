@@ -1632,6 +1632,24 @@ fn take_universal_failure(state: &mut State) -> Option<DataplaneError> {
     Some(f.error.realize())
 }
 
+/// Whether a nexthop-group FDB row write reaches the kernel, and the
+/// reply its caller sees. Those trait methods carry no op, so `is_target`
+/// compares the key with an injected lost reply.
+fn take_row_reply(
+    state: &mut State,
+    is_target: impl Fn(&DataplaneOp) -> bool,
+) -> (bool, Result<(), DataplaneError>) {
+    let lost = state.failures.iter().position(|f| {
+        matches!(f.error, ErrorTemplate::LostReply { .. })
+            && f.target.as_ref().is_some_and(&is_target)
+    });
+    let Some(failure) = lost.and_then(|idx| state.failures.remove(idx)) else {
+        return (true, Ok(()));
+    };
+    let applied = matches!(failure.error, ErrorTemplate::LostReply { applied: true });
+    (applied, Err(failure.error.realize()))
+}
+
 #[allow(unknown_lints, reason = "Clippy 1.97 predates this lint")]
 #[expect(
     clippy::unused_async_trait_impl,
@@ -1708,6 +1726,13 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::InstallFdbNhg { vni: v, mac: m, vlan: l, .. }
+                if (*v, *m, *l) == (vni, mac, vlan))
+        });
+        if !lands {
+            return reply;
+        }
         // Mirror into `state.kernel` so a subsequent `dump_snapshot`
         // reflects the row — without this, the slice 3b drift check
         // in `compute_diff` Pass 1b would see no row, treat it as
@@ -1727,7 +1752,7 @@ impl NexthopOps for InMemoryDataplane {
                 },
             },
         );
-        Ok(())
+        reply
     }
 
     async fn remove_fdb_nhg_row(
@@ -1740,10 +1765,17 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::RemoveFdbNhg { vni: v, mac: m, vlan: l, .. }
+                if (*v, *m, *l) == (vni, mac, vlan))
+        });
+        if !lands {
+            return reply;
+        }
         // Idempotent — slice 3b coordinator may issue this on
         // already-removed rows during stale cleanup.
         state.kernel.remove_fdb_in_vlan(vni, mac, vlan);
-        Ok(())
+        reply
     }
 
     async fn install_l3_fdb_nhg_row(

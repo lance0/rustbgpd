@@ -1,0 +1,276 @@
+//! Lost kernel replies to nexthop-group FDB row writes. The next
+//! snapshot decides what the write did before any ownership changes.
+
+use super::*;
+
+const VTEPS: [&str; 2] = ["10.0.0.2", "10.0.0.3"];
+
+fn instances() -> EvpnInstanceTable {
+    one_instance_table(instance(100, Some("br100"), "10.0.0.1"))
+}
+
+/// Remote MACs that all share one multihomed segment.
+fn grouped(macs: &[u8]) -> RemoteMacTable {
+    let mut table = RemoteMacTable::builder();
+    for &id in macs {
+        table
+            .insert(
+                vni(100),
+                mac(id),
+                entry_multi_homed(VTEPS[0], &[VTEPS[1]], 7),
+            )
+            .unwrap();
+    }
+    table.build()
+}
+
+fn install(id: u8, convert_from_dst: bool) -> DataplaneOp {
+    DataplaneOp::InstallFdbNhg {
+        vni: vni(100),
+        mac: mac(id),
+        vlan: None,
+        group_key: group_key(),
+        members: VTEPS.iter().map(|ip| ipa(ip)).collect(),
+        standby: None,
+        convert_from_dst,
+    }
+}
+
+fn remove(id: u8) -> DataplaneOp {
+    DataplaneOp::RemoveFdbNhg {
+        vni: vni(100),
+        mac: mac(id),
+        vlan: None,
+        group_key: group_key(),
+    }
+}
+
+fn group_key() -> rustbgpd_evpn_linux::group_state::AliasGroupKey {
+    rustbgpd_evpn_linux::group_state::AliasGroupKey::new(
+        vni(100),
+        EthernetSegmentIdentifier::new([7; 10]),
+        EthernetTagId(0),
+    )
+}
+
+/// Another controller's marked row at the same key.
+fn other_group_row(id: u8) -> KernelFdbEntry {
+    KernelFdbEntry {
+        mac: mac(id),
+        vlan: None,
+        dst: None,
+        nh_id: Some(77),
+        protocol: None,
+        flags: KernelFdbFlags {
+            extern_learn: true,
+            master: true,
+            ..Default::default()
+        },
+    }
+}
+
+async fn publish(
+    h: &mut Harness,
+    generation: u64,
+    macs: RemoteMacTable,
+) -> rustbgpd_evpn::DataplaneReport {
+    h.intent_tx
+        .send(intent(generation, instances(), macs))
+        .unwrap();
+    wait_for_generation(h, generation).await
+}
+
+fn spawn() -> Harness {
+    let h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h
+}
+
+async fn lost_install(applied: bool) -> Harness {
+    let mut h = spawn();
+    // Startup adoption also collects unused groups; finish it first.
+    publish(&mut h, 1, grouped(&[])).await;
+    h.handle.inject_lost_reply(install(1, false), applied);
+    let report = publish(&mut h, 2, grouped(&[1, 2])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), applied);
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(2)),
+        "a later FDB write ran before the unknown one was settled"
+    );
+    h
+}
+
+async fn lost_remove(applied: bool) -> Harness {
+    let mut h = spawn();
+    let report = publish(&mut h, 1, grouped(&[1])).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    h.handle.inject_lost_reply(remove(1), applied);
+    let report = publish(&mut h, 2, grouped(&[])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), !applied);
+    assert!(
+        !h.handle.nexthop_ops().is_empty(),
+        "the group was released before the delete was settled"
+    );
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_install_is_owned_and_removed_on_withdrawal() {
+    let mut h = lost_install(true).await;
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(
+        !h.handle.kernel_has_fdb(vni(100), mac(1)),
+        "the row of a lost but applied install stayed after withdrawal"
+    );
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "{:?}",
+        h.handle.nexthop_ops()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_install_keeps_its_group() {
+    let mut h = lost_install(true).await;
+    let group = h.handle.kernel_fdb_nh_id(vni(100), mac(1));
+    let report = publish(&mut h, 3, grouped(&[1, 2])).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.applied.len(), 1, "{:?}", report.applied);
+    for id in [1, 2] {
+        assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(id)), group);
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_install_is_drained_at_shutdown() {
+    let h = lost_install(true).await;
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert!(!handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(handle.nexthop_ops().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_install_is_retried_or_dropped_by_intent() {
+    let mut h = lost_install(false).await;
+    let report = publish(&mut h, 3, grouped(&[1, 2])).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    for id in [1, 2] {
+        let group = h.handle.kernel_fdb_nh_id(vni(100), mac(id)).unwrap();
+        assert!(h.handle.nexthop_ops().contains_key(&group));
+    }
+    assert_eq!(h.handle.nexthop_ops().len(), 3, "two members, one group");
+    h.shutdown().await;
+
+    let mut h = lost_install(false).await;
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "the group of an install that never landed leaked: {:?}",
+        h.handle.nexthop_ops()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn install_replaced_by_another_owner_is_released() {
+    let mut h = lost_install(true).await;
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    publish(&mut h, 3, grouped(&[])).await;
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+    assert!(h.handle.nexthop_ops().is_empty());
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    assert_eq!(handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+}
+
+/// A drift repair of an owned row does not lose the reference that the
+/// owned row already held.
+#[tokio::test(start_paused = true)]
+async fn missing_repair_keeps_the_owned_reference() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    let group = h.handle.kernel_fdb_nh_id(vni(100), mac(1));
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    h.handle.inject_lost_reply(install(1, false), false);
+    let report = publish(&mut h, 2, grouped(&[1])).await;
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    let report = publish(&mut h, 3, grouped(&[1])).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), group);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn conversion_from_a_plain_row_settles_either_way() {
+    for (lost, applied) in [
+        (remove(1), true),
+        (remove(1), false),
+        (install(1, true), true),
+        (install(1, true), false),
+    ] {
+        let mut h = spawn();
+        let mut plain = RemoteMacTable::builder();
+        plain
+            .insert(vni(100), mac(1), entry(VTEPS[0], None))
+            .unwrap();
+        publish(&mut h, 1, plain.build()).await;
+        h.handle.inject_lost_reply(lost.clone(), applied);
+        let report = publish(&mut h, 2, grouped(&[1])).await;
+        assert_eq!(report.failed.len(), 1, "{lost:?} {applied}");
+        let report = publish(&mut h, 3, grouped(&[1])).await;
+        assert!(report.failed.is_empty(), "{lost:?} {applied}: {report:?}");
+        let group = h.handle.kernel_fdb_nh_id(vni(100), mac(1)).unwrap();
+        assert!(h.handle.nexthop_ops().contains_key(&group));
+        publish(&mut h, 4, grouped(&[])).await;
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(h.handle.nexthop_ops().is_empty(), "{lost:?} {applied}");
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_remove_releases_the_group() {
+    let mut h = lost_remove(true).await;
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(
+        h.handle.nexthop_ops().is_empty(),
+        "{:?}",
+        h.handle.nexthop_ops()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_remove_is_retried_or_cancelled_by_intent() {
+    let mut h = lost_remove(false).await;
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+
+    let mut h = lost_remove(false).await;
+    let group = h.handle.kernel_fdb_nh_id(vni(100), mac(1));
+    let report = publish(&mut h, 3, grouped(&[1])).await;
+    assert!(report.applied.is_empty(), "{:?}", report.applied);
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), group);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_replaced_by_another_owner_spares_its_row() {
+    let mut h = lost_remove(true).await;
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    publish(&mut h, 3, grouped(&[])).await;
+    assert_eq!(
+        h.handle.kernel_fdb_nh_id(vni(100), mac(1)),
+        Some(77),
+        "the retry deleted another owner's row"
+    );
+    assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+}
