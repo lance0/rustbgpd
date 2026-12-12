@@ -2596,6 +2596,77 @@ async fn an_update_queued_behind_a_defer_filter_is_exported_under_it() {
     );
 }
 
+/// The unmatchable warning names at most three entries and counts the rest.
+#[tokio::test]
+async fn orf_unmatchable_warning_limits_examples_to_three() {
+    use std::sync::{Arc as StdArc, Mutex};
+
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let entries: Vec<AddressPrefixOrf> = (0..5)
+        .map(|seq| {
+            orf_permit(
+                seq,
+                0,
+                4,
+                Ipv4Prefix::new(Ipv4Addr::new(10, u8::try_from(seq).unwrap(), 0, 0), 16),
+            )
+        })
+        .collect();
+    let (mut manager, _out_rx) = manager_with_outbound_peer(peer);
+    let captured = StdArc::new(Mutex::new(Vec::new()));
+    let subscriber = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: StdArc::clone(&captured),
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        let (mut warm, _warm_rx) = manager_with_outbound_peer(peer);
+        let (warm_reply, _) = oneshot::channel();
+        warm.handle_peer_orf_update(
+            peer,
+            Afi::Ipv4,
+            Safi::Unicast,
+            WhenToRefresh::Defer,
+            std::slice::from_ref(&entries),
+            warm_reply,
+        );
+        tracing::callsite::rebuild_interest_cache();
+        captured.lock().unwrap().clear();
+
+        let (reply, _) = oneshot::channel();
+        manager.handle_peer_orf_update(
+            peer,
+            Afi::Ipv4,
+            Safi::Unicast,
+            WhenToRefresh::Defer,
+            std::slice::from_ref(&entries),
+            reply,
+        );
+    });
+
+    let events = captured.lock().unwrap();
+    let warned: Vec<&CapturedFields> = events
+        .iter()
+        .filter(|fields| {
+            fields
+                .0
+                .get("message")
+                .is_some_and(|message| message.contains("can never match"))
+        })
+        .collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "one warning for the whole message: {events:?}"
+    );
+    let fields = warned[0];
+    assert_eq!(
+        fields.0["examples"].matches(" min ").count(),
+        3,
+        "examples are capped at three: {fields:?}"
+    );
+    assert_eq!(fields.0["omitted"], "2", "{fields:?}");
+}
+
 /// The RIB's ORF WARNs follow a per-session power-of-two schedule. The
 /// schedule lives in the live session, so an empty-filter reap from a
 /// malformed or capacity rejection does not reset it.
@@ -2670,12 +2741,16 @@ async fn orf_rib_warnings_follow_the_session_schedule_across_reaps() {
             max_len: 0,
             prefix: None,
         };
-        send(&mut manager, WhenToRefresh::Immediate, &[vec![remove_all]]);
-        send(&mut manager, WhenToRefresh::Immediate, &[vec![unmatchable]]);
+        for _ in 0..2 {
+            send(&mut manager, WhenToRefresh::Immediate, &[vec![remove_all]]);
+            send(&mut manager, WhenToRefresh::Immediate, &[vec![unmatchable]]);
+        }
         let capacity: Vec<AddressPrefixOrf> = (0..=u32::try_from(crate::orf::MAX_ORF_ENTRIES)
             .unwrap())
             .map(|seq| orf_permit(seq, 0, 32, Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)))
             .collect();
+        // Start each capacity rejection from an empty (reaped) filter.
+        send(&mut manager, WhenToRefresh::Immediate, &[vec![remove_all]]);
         for _ in 0..3 {
             send(
                 &mut manager,
