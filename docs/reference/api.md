@@ -737,13 +737,13 @@ recorded for the current session (`peer_limit`, `daemon_limit`,
 `prefixes_sent_pending` is true while `prefixes_sent` is not the number of
 routes the peer is known to hold. The peer is then a grouped member awaiting
 resync, and the count is the update group's desired count, or its resync still
-owes withdrawals for routes that the count leaves out. `ListAdvertisedRoutes`
-for that peer reads its admitted baseline or returns `FAILED_PRECONDITION`
-during the same window. While a
-paged export-policy reload is building, a member still in its initial replay
-reports the `prefixes_sent` it had when the build started, which can be lower
-than the routes already sent, with `prefixes_sent_pending` false. The two
-optional booleans are absent from an older daemon. Both
+owes withdrawals for routes that the count leaves out. During the same window,
+`ListAdvertisedRoutes` for that peer returns `FAILED_PRECONDITION` if it has no
+admitted baseline or such withdrawals are owed. Otherwise it reads the
+baseline. While a paged export-policy reload is building, a member still in its
+initial replay reports the `prefixes_sent` it had when the build started, which
+can be lower than the routes already sent, with `prefixes_sent_pending` false.
+The two optional booleans are absent from an older daemon. Both
 `update_group_recovery_fallback` and `prefixes_sent_pending` are update-group
 diagnostics and explicitly unstable. See
 [Update-group recovery fallback](operations.md#update-group-recovery-fallback).
@@ -2792,9 +2792,11 @@ Best source returns an empty page. Group-owned VPN advertised pages return
 `FAILED_PRECONDITION` while the destination is dirty, awaiting resync, or its
 outbound receiver is closed before peer teardown: shared staging cannot
 reconstruct that peer's last admitted announcements or undelivered withdrawals.
-Retry after export settles or a new session registers. The existing operator
-count projection retains its behavior; the new page never presents deferred
-desired rows as committed advertised routes.
+The same applies to a peer outside a group while its resync still owes VPN
+withdrawals, for example after it left its group with a full queue. Retry after
+export settles or a new session registers. The existing operator count
+projection retains its behavior; the new page never presents deferred desired
+rows as committed advertised routes.
 
 VPN and labeled pages take typed `AddressFamily` values in `afi_safi`:
 `ADDRESS_FAMILY_L3VPN_IPV4_UNICAST` (8),
