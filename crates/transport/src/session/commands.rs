@@ -2003,16 +2003,14 @@ impl PeerSession {
             }
             PeerCommand::ConfirmDownImport { reply } => {
                 // A read from the manager could overtake a held UPDATE or End.
-                // Never bypass our backlog or a predecessor's detached delivery.
+                // Wait for inherited delivery, not for our own PeerUp: the
+                // predecessor ID outlives its End. The RIB checks for any
+                // remaining registration, staged context or retained rows.
                 let session_id = self.session_identity.id;
-                let registration = self.established.registration();
                 if self.fsm.state() != SessionState::Established
                     && self.rib_backlog.is_empty()
                     && self.rib_reserve.is_none()
-                    && registration.pending_tail().is_none()
-                    && registration
-                        .owner(session_id)
-                        .is_none_or(|id| id == session_id)
+                    && self.established.registration().pending_tail().is_none()
                 {
                     let _ = self
                         .rib_tx

@@ -669,7 +669,10 @@ These also retarget a left-behind peer:
   that the session has ended and the RIB holds no routes for it. Retry
   after any GR or LLGR retention expires. If the daemon cannot confirm
   either outcome, or an affected export policy is still pending, it rejects
-  the reload before publishing the new data.
+  the reload before publishing the new data. A rejected reload can still
+  have requested refreshes under the installed policy. If an affected
+  peer still owes a refresh, the daemon rejects a dataset change that
+  also removes or replaces that peer. Make those changes in separate reloads.
 - A later per-peer policy apply that reaches the peer: a sequential policy,
   peer-group or neighbor edit or a runtime policy mutation that touches it,
   or a full validation-state refresh, which delivers an owed Route Refresh.

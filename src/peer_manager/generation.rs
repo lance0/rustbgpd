@@ -60,7 +60,8 @@ impl std::fmt::Display for ReloadGenerationReceipt {
 pub(crate) enum ReloadGenerationOutcome {
     /// Every action landed; the candidate is the manager's snapshot.
     Applied(ReloadGenerationReceipt),
-    /// Rejected before any runtime effect.
+    /// Rejected before any candidate effect. Preflight may already have
+    /// requested refreshes owed under the installed import policy.
     RejectedNoEffect(String),
     /// A step failed and every earlier effect was restored from retained priors.
     FullyCompensated(String),
@@ -395,9 +396,9 @@ impl PeerManager {
         //    candidate chains and prior gates. A changed definition that
         //    reads a dataset this generation swaps keeps its prior applied
         //    state until the re-observation, since the dataset handles still
-        //    hold the prior contents. Nothing precedes this step, so an
-        //    install that never left the mailbox rejects the generation with
-        //    no effect. An unacknowledged install is ambiguous: the RIB may
+        //    hold the prior contents. This is the first candidate step, so
+        //    failure to dispatch leaves the prior generation in place.
+        //    An unacknowledged install is ambiguous: the RIB may
         //    have committed it. The reply has no deadline of its own; the
         //    reload's settlement budget bounds it.
         match self
