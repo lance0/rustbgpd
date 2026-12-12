@@ -714,25 +714,22 @@ async fn old_mac_wanted_from_the_start_is_claimed_without_a_report() {
     wanted_again_after_restart(false).await;
 }
 
-/// An entry that really belongs to another program is looked up once, then
-/// reported once.
+/// Another program's entry for VLAN 1 blocks the MAC. It is reported once,
+/// and looked up once before that unless it is static and so never ours.
 #[tokio::test(start_paused = true)]
-async fn a_foreign_bridge_entry_is_looked_up_once_and_reported() {
-    for vlan_copy in [false, true] {
+async fn a_foreign_vlan_entry_is_looked_up_once_and_reported() {
+    for noarp in [false, true] {
         let mut h = Harness::spawn(config());
         h.handle.set_probe(vni(100), InstanceProbe::Ready);
         let mut row = master_only_row(mac(1));
-        if vlan_copy {
-            row.vlan = Some(1);
-        }
+        row.vlan = Some(1);
+        row.flags.noarp = noarp;
         h.handle.pre_load_fdb(vni(100), row);
         let mut reports = 0;
         for generation in 1..=5 {
-            if vlan_copy {
-                h.handle.edit_next_dump(|snapshot| {
-                    snapshot.vlan_copies.insert((vni(100), Some(1), mac(1)));
-                });
-            }
+            h.handle.edit_next_dump(|snapshot| {
+                snapshot.vlan_copies.insert((vni(100), Some(1), mac(1)));
+            });
             let mut macs = RemoteMacTable::builder();
             macs.insert(vni(100), mac(1), entry("10.0.0.3", None))
                 .unwrap();
@@ -742,7 +739,8 @@ async fn a_foreign_bridge_entry_is_looked_up_once_and_reported() {
             let report = wait_for_generation(&mut h, generation).await;
             reports += report.foreign_state_counters.replaces_blocked;
         }
-        assert_eq!((reports, h.handle.remote_fdb_lookup_calls()), (1, 1));
+        let lookups = h.handle.remote_fdb_lookup_calls();
+        assert_eq!((reports, lookups), (1, u64::from(!noarp)));
         assert_eq!(h.handle.kernel_snapshot().fdb_len(), 1);
         h.shutdown().await;
     }

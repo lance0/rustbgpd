@@ -683,6 +683,14 @@ impl KernelFdbEntry {
             && (self.dst.is_some() || self.nh_id.is_some() || self.protocol == Some(RTPROT_BGP))
     }
 
+    /// Where the SELF leg sends traffic. `None` for a lone bridge-master leg.
+    pub(crate) fn self_target(&self) -> Option<crate::dataplane::SelfTarget> {
+        use crate::dataplane::SelfTarget;
+        self.nh_id
+            .map(SelfTarget::Group)
+            .or(self.dst.map(SelfTarget::Vtep))
+    }
+
     /// `true` when this row forwards through something other than
     /// `nh_id` (`None` is a plain row). A lone bridge-master leg names
     /// nothing and never differs.
@@ -701,7 +709,7 @@ impl KernelFdbEntry {
     /// adoptable or reapable.
     #[must_use]
     pub fn is_repaired_self(&self) -> bool {
-        self.flags.self_repair && self.dst.is_some()
+        self.flags.self_repair && self.self_target().is_some()
     }
 
     /// `true` if this entry is dynamic (no static/permanent flags) and
