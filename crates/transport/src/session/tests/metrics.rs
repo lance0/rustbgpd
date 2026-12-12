@@ -428,12 +428,9 @@ async fn collision_dump_and_abrupt_drop_each_count_once() {
         collision_metrics.clone(),
         SessionIdentity::primary(50),
     );
-    transition(
-        &mut collision,
-        SessionState::OpenConfirm,
-        SessionState::Established,
-    )
-    .await;
+    let (client, _server) = connected_stream_pair().await;
+    collision.test_install_stream(client);
+    establish_test_session(&mut collision, 65002).await;
     assert_eq!(
         collision.handle_command(PeerCommand::CollisionDump).await,
         ControlFlow::Break(())
