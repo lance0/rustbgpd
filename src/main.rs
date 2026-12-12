@@ -14466,7 +14466,7 @@ sys_descr = ""
 "#,
         )
         .expect("parse BMP config with explicit empty sys_name");
-        assert!(bmp_config.sys_name.is_empty());
+        assert_eq!(bmp_config.sys_name, "");
 
         let (sys_name, sys_descr) = effective_bmp_initiation_strings(&bmp_config);
         assert_eq!(sys_name, config::DEFAULT_BMP_SYS_NAME);

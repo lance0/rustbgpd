@@ -1209,6 +1209,73 @@ impl PeerManager {
         }
     }
 
+    fn build_periodic_bmp_stats_report(
+        &self,
+        peer: &PeerKey,
+        managed: &super::ManagedPeer,
+        state: &PeerSessionState,
+        bmp_peer_stats: Option<&rustbgpd_rib::BmpPeerStats>,
+    ) -> Option<BmpEvent> {
+        let peer_addr = peer.address;
+        let rib_peer = self.rib_peer_of(peer);
+        let (adj_rib_in_routes, rfc9972_adj_rib_in_pre) = bmp_pre_policy_counts(state);
+        let rfc9972_adj_rib_in_post = rfc9972_adj_rib_in_counts(state);
+        let rfc9972_policy_rejects = rfc9972_policy_reject_counts(state);
+        let rfc9972_rpki_adj_rib_in_post = rfc9972_rpki_validation_counts(
+            rib_peer,
+            state,
+            bmp_peer_stats.and_then(|stats| stats.rpki_adj_rib_in_post.as_ref()),
+        );
+        let remote_asn = effective_remote_asn(managed, Some(state));
+        // RFC 8671 types 15/17: a peer absent from the RIB's Adj-RIB-Out map
+        // simply has nothing advertised — report an honest empty set
+        // (type 15 = 0) rather than omitting.
+        let adj_rib_out_post = bmp_peer_stats.map(|stats| {
+            stats
+                .adj_rib_out_post
+                .get(&rib_peer)
+                .map(|families| {
+                    families
+                        .iter()
+                        .map(|&((afi, safi), count)| (afi as u16, safi as u8, count))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        // RFC 7854 §4.8: "if an SR message is transmitted, at least one
+        // statistic MUST be carried in it." When the RIB stats query misses
+        // its deadline, a peer without session-side unicast counts (e.g.
+        // EVPN-only, or Add-Path-receive without rejected-route retention)
+        // has nothing to report this tick.
+        let has_any_stat = adj_rib_in_routes.is_some()
+            || rfc9972_adj_rib_in_pre
+                .as_ref()
+                .is_some_and(|counts| !counts.is_empty())
+            || rfc9972_adj_rib_in_post.is_some()
+            || rfc9972_policy_rejects
+                .as_ref()
+                .is_some_and(|counts| !counts.is_empty())
+            || rfc9972_rpki_adj_rib_in_post
+                .as_ref()
+                .is_some_and(|counts| !counts.is_empty())
+            || adj_rib_out_post.is_some();
+        has_any_stat.then(|| BmpEvent::StatsReport {
+            peer_info: Self::bmp_peer_info(
+                peer_addr,
+                rib_peer,
+                remote_asn,
+                state.remote_router_id,
+                state.four_octet_as,
+            ),
+            adj_rib_in_routes,
+            rfc9972_adj_rib_in_pre,
+            rfc9972_adj_rib_in_post,
+            rfc9972_policy_rejects,
+            rfc9972_rpki_adj_rib_in_post,
+            adj_rib_out_post,
+        })
+    }
+
     pub(super) async fn emit_periodic_bmp_stats(&self) {
         let Some(ref bmp_tx) = self.bmp_tx else {
             return;
@@ -1234,7 +1301,6 @@ impl PeerManager {
                 continue;
             }
             let peer_addr = peer.address;
-            let rib_peer = self.rib_peer_of(peer);
             let state = match states.get(peer) {
                 Some(StateQueryOutcome::State(state)) => state,
                 Some(StateQueryOutcome::TimedOut) => {
@@ -1252,51 +1318,9 @@ impl PeerManager {
             if state.fsm_state != SessionState::Established {
                 continue;
             }
-
-            let (adj_rib_in_routes, rfc9972_adj_rib_in_pre) = bmp_pre_policy_counts(state);
-            let rfc9972_adj_rib_in_post = rfc9972_adj_rib_in_counts(state);
-            let rfc9972_policy_rejects = rfc9972_policy_reject_counts(state);
-            let rfc9972_rpki_adj_rib_in_post = rfc9972_rpki_validation_counts(
-                rib_peer,
-                state,
-                bmp_peer_stats
-                    .as_ref()
-                    .and_then(|stats| stats.rpki_adj_rib_in_post.as_ref()),
-            );
-            let remote_asn = effective_remote_asn(managed, Some(state));
-            // RFC 8671 types 15/17: a peer absent from the RIB's
-            // Adj-RIB-Out map simply has nothing advertised — report
-            // an honest empty set (type 15 = 0) rather than omitting.
-            let adj_rib_out_post = bmp_peer_stats.as_ref().map(|stats| {
-                stats
-                    .adj_rib_out_post
-                    .get(&rib_peer)
-                    .map(|families| {
-                        families
-                            .iter()
-                            .map(|&((afi, safi), count)| (afi as u16, safi as u8, count))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-            // RFC 7854 §4.8: "if an SR message is transmitted, at least one
-            // statistic MUST be carried in it." When the RIB stats query misses
-            // its deadline, a peer without session-side unicast counts (e.g.
-            // EVPN-only, or Add-Path-receive without rejected-route retention)
-            // has nothing to report this tick — omit it and record the drop.
-            let has_any_stat = adj_rib_in_routes.is_some()
-                || rfc9972_adj_rib_in_pre
-                    .as_ref()
-                    .is_some_and(|counts| !counts.is_empty())
-                || rfc9972_adj_rib_in_post.is_some()
-                || rfc9972_policy_rejects
-                    .as_ref()
-                    .is_some_and(|counts| !counts.is_empty())
-                || rfc9972_rpki_adj_rib_in_post
-                    .as_ref()
-                    .is_some_and(|counts| !counts.is_empty())
-                || adj_rib_out_post.is_some();
-            if !has_any_stat {
+            let Some(event) =
+                self.build_periodic_bmp_stats_report(peer, managed, state, bmp_peer_stats.as_ref())
+            else {
                 let peer_label = self.peer_metric_label(peer);
                 self.metrics
                     .record_bmp_source_drop(&peer_label, "no_stats_available");
@@ -1305,21 +1329,6 @@ impl PeerManager {
                     "no BMP statistics available for peer this tick, omitting empty periodic stats report"
                 );
                 continue;
-            }
-            let event = BmpEvent::StatsReport {
-                peer_info: Self::bmp_peer_info(
-                    peer_addr,
-                    rib_peer,
-                    remote_asn,
-                    state.remote_router_id,
-                    state.four_octet_as,
-                ),
-                adj_rib_in_routes,
-                rfc9972_adj_rib_in_pre,
-                rfc9972_adj_rib_in_post,
-                rfc9972_policy_rejects,
-                rfc9972_rpki_adj_rib_in_post,
-                adj_rib_out_post,
             };
 
             if let Err(e) = bmp_tx.try_send(event) {
