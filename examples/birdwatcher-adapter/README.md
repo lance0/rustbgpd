@@ -360,16 +360,17 @@ the session-local stores. A member whose inventory changes on every attempt
 therefore fails the request, and Alice retries a failed routes-store refresh
 after ten seconds.
 
-**Cost:** each attempt is `2 + N` RPCs for `N` members aliased to the table.
-With stable `N`, three attempts have a ceiling of `3 × (2 + N)` RPCs. One
-attempt can carry up to `N × capacity` rows (`[policy.reject_retention]`,
-default 1024 per peer). A dual-stack Alice source issues four table dumps
-per refresh (accepted and filtered for each main table), so size
-`routes_store_refresh_interval` and the retention capacity together. The
-pinned compat gate prints the refresh duration Alice logs (which starts at
-its refresh lock and so includes Alice's 0-30 s start jitter) next to the
-adapter's directly timed four dumps at its five-member, nine-route shape;
-those lines are evidence for that shape only, not a production figure.
+**Cost:** each attempt is two `ListNeighbors` calls plus, for each of the `N`
+members aliased to the table, one `ListRejectedRoutes` call per 1,000 retained
+rows (at least one). Three attempts are the most a request makes. One attempt
+can carry up to `N × capacity` rows (`[policy.reject_retention]`, default 1024
+per peer). A dual-stack Alice source issues four table dumps per refresh
+(accepted and filtered for each main table), so size
+`routes_store_refresh_interval` and the retention capacity together. The pinned
+compat gate prints the refresh duration Alice logs (which starts at its refresh
+lock and so includes Alice's 0-30 s start jitter) next to the adapter's directly
+timed four dumps at its five-member, nine-route shape; those lines are evidence
+for that shape only, not a production figure.
 
 ### Reject-reason → large-community mapping
 
