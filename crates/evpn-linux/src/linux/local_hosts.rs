@@ -110,6 +110,7 @@ pub(super) async fn serve(
 ) {
     let mut resume = None;
     let mut vlans = BTreeMap::new();
+    let mut ip_ifindices = BTreeMap::new();
     let mut warned_no_ip_lookup = false;
     while let Some(query) = queries.recv().await {
         if query.reply.is_closed() {
@@ -122,6 +123,7 @@ pub(super) async fn serve(
             &query,
             &mut resume,
             &mut vlans,
+            &mut ip_ifindices,
             &mut warned_no_ip_lookup,
         )
         .await;
@@ -146,6 +148,11 @@ pub(super) async fn serve(
 /// VLAN on the port, so the port's VLANs alone do not name every key.
 type HostVlans = BTreeMap<EvpnInstanceId, BTreeSet<u16>>;
 
+/// Last known IP-neighbour device ifindex per VNI so lookups can still
+/// prove an entry gone (including via `ENODEV`) after a VLAN upper leaves
+/// the link inventory.
+type HostIpIfindices = BTreeMap<EvpnInstanceId, u32>;
+
 /// Compare once. `resume` is the host or IP to look up first; it is set when
 /// the time ran out before every entry was checked. `vlans` grows with every
 /// dump, because a later one can leave the row out.
@@ -159,6 +166,7 @@ async fn read(
     query: &LocalHostQuery,
     resume: &mut Option<ResumeCursor>,
     vlans: &mut HostVlans,
+    ip_ifindices: &mut HostIpIfindices,
     warned_no_ip_lookup: &mut bool,
 ) -> LocalHostChanges {
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -181,9 +189,11 @@ async fn read(
             .dump_ips(family, deadline, |row| match notify::ip_row(row, cache) {
                 IpRow::Live { vni, mac, ip } if query.instances.get(vni).is_some() => {
                     ips.live(vni, mac, ip);
+                    ip_ifindices.insert(vni, row.header.ifindex);
                 }
                 IpRow::Revalidating { vni, mac, ip } if query.instances.get(vni).is_some() => {
                     ips.revalidating(vni, mac, ip);
+                    ip_ifindices.insert(vni, row.header.ifindex);
                 }
                 _ => {}
             })
@@ -302,7 +312,7 @@ async fn read(
                 continue;
             };
             if let Entry::Vacant(slot) = ip_devices.entry(vni) {
-                slot.insert(ip_device(source, cache, instance).await?);
+                slot.insert(ip_device(source, cache, instance, ip_ifindices).await?);
             }
             let ifindex = match ip_devices[&vni] {
                 IpDevice::Unknown => continue,
@@ -314,6 +324,9 @@ async fn read(
             };
             match source.lookup_ip(ifindex, ip).await {
                 Ok(None) => ip_removed.push((vni, held_mac, ip)),
+                Err(DataplaneError::Io(ref err)) if err.raw_os_error() == Some(libc::ENODEV) => {
+                    ip_removed.push((vni, held_mac, ip));
+                }
                 Ok(Some(row)) => match notify::ip_row(&row, cache) {
                     IpRow::Live { mac, .. } | IpRow::Revalidating { mac, .. }
                         if mac == held_mac => {}
@@ -374,22 +387,52 @@ async fn ip_device(
     source: &mut impl HostSource,
     cache: &LinkCache,
     instance: &EvpnInstance,
+    last_ifindices: &mut HostIpIfindices,
 ) -> Result<IpDevice, DataplaneError> {
-    let Some((bridge_name, cached_ifindex)) = cache.ip_neighbour_device(instance) else {
-        return Ok(IpDevice::Unknown);
-    };
-    if let Some(name) = bridge_name {
-        match source.bridge_ifindex(name).await? {
-            None => return Ok(IpDevice::Deleted),
-            Some(live) if live != cached_ifindex => {
-                return Err(DataplaneError::Other(format!(
-                    "bridge {name} changed ifindex during local host IP read"
-                )));
+    if let Some((bridge_name, cached_ifindex)) = cache.ip_neighbour_device(instance) {
+        if let Some(name) = bridge_name {
+            match source.bridge_ifindex(name).await? {
+                None => return Ok(IpDevice::Deleted),
+                Some(live) if live != cached_ifindex => {
+                    return Err(DataplaneError::Other(format!(
+                        "bridge {name} changed ifindex during local host IP read"
+                    )));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
+        last_ifindices.insert(instance.id, cached_ifindex);
+        return Ok(IpDevice::Present(cached_ifindex));
     }
-    Ok(IpDevice::Present(cached_ifindex))
+    // The interface left the current link inventory (for example a removed
+    // VLAN upper). Probe its last remembered ifindex so ENODEV or ENOENT
+    // proves the held IPs gone instead of keeping them indefinitely.
+    if let Some(&ifindex) = last_ifindices.get(&instance.id) {
+        return Ok(IpDevice::Present(ifindex));
+    }
+    // On the first read after a VLAN upper disappears (no remembered ifindex
+    // yet), a clean link inventory whose configured bridge has no VLAN upper
+    // entry for this VLAN (neither present nor duplicate) proves no attributed
+    // IP neighbours can exist for the instance.
+    if let Some(vlan) = instance.bridge_vlan
+        && cache.vlan_inventory_error.is_none()
+        && let Some(bridge) = instance
+            .bridge
+            .as_deref()
+            .and_then(|name| cache.bridges.get(name))
+            .filter(|bridge| bridge.vlan_filtering)
+        && !cache
+            .vlan_upper_links
+            .contains_key(&(bridge.ifindex, vlan.as_u16()))
+    {
+        return Ok(IpDevice::Deleted);
+    }
+    if let Some(name) = instance.bridge.as_deref()
+        && source.bridge_ifindex(name).await?.is_none()
+    {
+        return Ok(IpDevice::Deleted);
+    }
+    Ok(IpDevice::Unknown)
 }
 
 /// Held `(VNI, MAC, IP)` bindings checked off against one `AF_INET` + `AF_INET6`
@@ -941,8 +984,11 @@ mod tests {
         }
 
         async fn bridge_ifindex(&mut self, bridge: &str) -> Result<Option<u32>, DataplaneError> {
-            assert_eq!(bridge, "br100");
             tokio::task::yield_now().await;
+            if bridge == "br-a" {
+                return Ok(Some(BRIDGE + 1));
+            }
+            assert_eq!(bridge, "br100");
             Ok(self.bridge)
         }
     }
@@ -1810,5 +1856,134 @@ mod tests {
             "10k hosts x 2 IPs reader: startup={startup_elapsed:?} ({} msgs), steady={steady_elapsed:?} (0 msgs, 0 lookups)",
             startup.len()
         );
+    }
+
+    fn vlan_aware_cache_and_table(upper: bool) -> (LinkCache, Arc<EvpnInstanceTable>) {
+        let mut aware = cache();
+        aware.bridge_port_to_vni.clear();
+        aware.bridge_ports_requiring_vlan_attribution.insert(PORT);
+        aware.bridge_port_vlan_to_vni.insert((PORT, 10), 100);
+        if upper {
+            aware.ip_neighbour_vlan_upper_to_vni.insert(VLAN_UPPER, 100);
+            aware
+                .vlan_upper_links
+                .insert((BRIDGE, 10), Some(VLAN_UPPER));
+        }
+        aware.bridges.get_mut("br100").unwrap().vlan_filtering = true;
+        let mut table = EvpnInstanceTable::new();
+        table
+            .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())))
+            .unwrap();
+        (aware, Arc::new(table))
+    }
+
+    /// Removing a VLAN upper ends its held IPs both on a first read (clean
+    /// inventory shows no upper for that VLAN) and across reads (remembered
+    /// ifindex returns `ENODEV`), while duplicate uppers still fail closed.
+    #[tokio::test]
+    async fn removed_vlan_upper_ends_its_held_ips_and_duplicate_upper_fails_closed() {
+        // Case 1: upper already absent from the inventory on the first read.
+        let (aware, table) = vlan_aware_cache_and_table(false);
+        let kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
+        let changes = compare_with_ips_in(
+            Arc::new(Mutex::new(Arc::new(aware))),
+            Arc::clone(&table),
+            kernel,
+            &[(1, PORT)],
+            &[(1, v4(1))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(changes, vec![ip_removed(1, v4(1))]);
+
+        // Case 2: read 1 sees the upper (remembering its ifindex); read 2 sees
+        // the upper gone from the inventory and the kernel answers ENODEV.
+        let (aware_with_upper, table) = vlan_aware_cache_and_table(true);
+        let (aware_without_upper, _) = vlan_aware_cache_and_table(false);
+        let shared = Arc::new(Mutex::new(Arc::new(aware_with_upper)));
+        let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
+        kernel.ip_rows = vec![ip_live(VLAN_UPPER, v4(1), 1)];
+        // Read 1 finds v4(1) in the dump (0 lookups) and remembers VLAN_UPPER;
+        // Read 2 drops VLAN_UPPER from LinkCache and hits ENODEV on lookup.
+        kernel.ip_lookup_error = Some(libc::ENODEV);
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        let ip_lookups = Arc::clone(&kernel.ip_lookups);
+        tokio::spawn(serve(kernel, Arc::clone(&shared), queries, needed));
+        let held_macs = LocalHosts::from([(vni(), BTreeMap::from([(mac(1), PORT)]))]);
+        let held_ips =
+            LocalHostIps::from([(vni(), BTreeMap::from([(mac(1), BTreeSet::from([v4(1)]))]))]);
+        assert_eq!(
+            request_with_ips(&reader, Arc::clone(&table), &held_macs, &held_ips)
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(ip_lookups.load(Ordering::Relaxed), 0);
+        *shared.lock().await = Arc::new(aware_without_upper);
+        let changes = request_with_ips(&reader, Arc::clone(&table), &held_macs, &held_ips)
+            .await
+            .unwrap();
+        assert_eq!(ip_lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(changes, vec![ip_removed(1, v4(1))]);
+
+        // Case 3: duplicate VLAN uppers (ambiguous) must keep held IPs.
+        let (mut dup_aware, table) = vlan_aware_cache_and_table(false);
+        dup_aware.vlan_upper_links.insert((BRIDGE, 10), None);
+        let kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
+        let changes = compare_with_ips_in(
+            Arc::new(Mutex::new(Arc::new(dup_aware))),
+            table,
+            kernel,
+            &[(1, PORT)],
+            &[(1, v4(1))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(changes, Vec::new());
+    }
+
+    /// While the link inventory still lists a removed VLAN upper, the kernel
+    /// answers `RTM_GETNEIGH` with `ENODEV`. That must withdraw the held IP
+    /// without failing the read or blocking MAC differences.
+    #[tokio::test]
+    async fn enodev_ip_lookup_removes_ip_without_blocking_mac_differences() {
+        let (aware, table) = vlan_aware_cache_and_table(true);
+        let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
+        kernel.ip_lookup_error = Some(libc::ENODEV);
+        let changes = compare_with_ips_in(
+            Arc::new(Mutex::new(Arc::new(aware))),
+            table,
+            kernel,
+            &[(1, PORT), (2, PORT)],
+            &[(1, v4(1))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(changes, vec![aged(2), ip_removed(1, v4(1))]);
+    }
+
+    /// When two non-filtering bridges both carry a VXLAN device with the same
+    /// VNI, the IP lookup must use the instance's configured bridge rather
+    /// than whichever bridge appears first in the map.
+    #[tokio::test]
+    async fn ip_lookup_uses_configured_bridge_when_two_bridges_share_vni() {
+        let mut two = cache();
+        let mut other = two.bridges["br100"].clone();
+        other.ifindex = BRIDGE + 1;
+        two.bridges.insert("br-a".to_owned(), other);
+        let mut kernel = FakeKernel::new(vec![row(PORT, 1)]);
+        kernel.ip_rows = vec![ip_live(BRIDGE, v4(1), 1)];
+        kernel.omitted_ips = vec![v4(1)];
+        let changes = compare_with_ips_in(
+            Arc::new(Mutex::new(Arc::new(two))),
+            instances(),
+            kernel,
+            &[(1, PORT)],
+            &[(1, v4(1))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(changes, Vec::new());
     }
 }

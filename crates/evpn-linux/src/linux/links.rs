@@ -565,6 +565,11 @@ impl LinkCache {
                 .iter()
                 .find_map(|(&ifindex, &mapped)| (mapped == vni).then_some((None, ifindex)));
         }
+        if let Some(name) = instance.bridge.as_deref() {
+            let (key, bridge) = self.bridges.get_key_value(name)?;
+            return (!bridge.vlan_filtering && bridge.vxlan.as_ref().is_some_and(|v| v.vni == vni))
+                .then_some((Some(key.as_str()), bridge.ifindex));
+        }
         self.bridges.iter().find_map(|(name, b)| {
             (!b.vlan_filtering && b.vxlan.as_ref().is_some_and(|v| v.vni == vni))
                 .then_some((Some(name.as_str()), b.ifindex))

@@ -858,3 +858,127 @@ async fn startup_ten_thousand_hosts_with_two_ips_emits_zero_mac_only_writes() {
     );
     r.h.originator.shutdown().await;
 }
+
+/// When an IP moves to another MAC while the RIB snapshot is unavailable,
+/// the previous owner's MAC+IP route must be withdrawn immediately rather
+/// than waiting for the next snapshot poll — and if the new MAC ages out
+/// before the snapshot arrives, neither the old owner nor a superseded
+/// queued activation may remain advertised.
+#[tokio::test(start_paused = true)]
+async fn ip_rebind_without_rib_snapshot_withdraws_old_owner_immediately() {
+    for then_age_new in [false, true] {
+        for with_events in [true, false] {
+            let mut r = ManualReader::spawn_with_events(&instance_table(100), with_events);
+            let (v, ip) = (vni(100), ipa("192.0.2.10"));
+            r.start_with(&[(1, 22), (2, 22)]).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            r.live(LocalMacObservation::IpAdded {
+                vni: v,
+                mac: mac(1),
+                ip,
+            })
+            .await;
+            // Let the snapshot cache expire so the next IpAdded must wait for
+            // a fresh RIB view.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert!(
+                r.h.advertised()
+                    .contains(&macip_key_with(100, 1, Some("192.0.2.10")))
+            );
+
+            let t0 = tokio::time::Instant::now();
+            r.live
+                .send(LocalMacObservation::IpAdded {
+                    vni: v,
+                    mac: mac(2),
+                    ip,
+                })
+                .await
+                .unwrap();
+            if then_age_new {
+                r.live.send(aged(2)).await.unwrap();
+            }
+
+            let mut withdrawn_after = None;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if !r
+                    .h
+                    .advertised()
+                    .contains(&macip_key_with(100, 1, Some("192.0.2.10")))
+                {
+                    withdrawn_after = Some(t0.elapsed());
+                    break;
+                }
+            }
+            assert!(
+                withdrawn_after.is_some_and(|d| d <= Duration::from_millis(100)),
+                "events={with_events} then_age_new={then_age_new}: old MAC+IP was not withdrawn promptly ({withdrawn_after:?})"
+            );
+            // Once the next RIB snapshot arrives, the old MAC downgrades to
+            // MAC-only and the new MAC advertises the IP only if it did not
+            // age out while waiting.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let advertised = r.h.advertised();
+            assert!(
+                advertised.contains(&macip_key_with(100, 1, None)),
+                "old MAC should downgrade to MAC-only after snapshot recovery"
+            );
+            assert!(
+                !advertised.contains(&macip_key_with(100, 1, Some("192.0.2.10"))),
+                "old MAC+IP must stay withdrawn"
+            );
+            assert_eq!(
+                advertised.contains(&macip_key_with(100, 2, Some("192.0.2.10"))),
+                !then_age_new,
+                "new MAC+IP must advertise iff MAC 2 did not age out"
+            );
+            r.h.originator.shutdown().await;
+        }
+    }
+}
+
+/// If an IP queues on MAC B while the snapshot is unavailable, then moves to
+/// MAC C and MAC C ages out before the snapshot arrives, MAC B's superseded
+/// activation must not resurrect once the snapshot becomes ready.
+#[tokio::test(start_paused = true)]
+async fn queued_ip_rebind_cancels_superseded_queued_activation() {
+    let mut r = ManualReader::spawn_with_events(&instance_table(100), false);
+    let (v, ip) = (vni(100), ipa("192.0.2.20"));
+    r.start_with(&[(1, 22), (2, 22), (3, 22)]).await;
+    // Pause snapshot readiness by advancing past staleness and withholding
+    // nothing further until after the queued sequence settles.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    r.live
+        .send(LocalMacObservation::IpAdded {
+            vni: v,
+            mac: mac(2),
+            ip,
+        })
+        .await
+        .unwrap();
+    r.live
+        .send(LocalMacObservation::IpAdded {
+            vni: v,
+            mac: mac(3),
+            ip,
+        })
+        .await
+        .unwrap();
+    r.live.send(aged(3)).await.unwrap();
+
+    // Advance past the next snapshot poll so any surviving queued activation
+    // would be replayed.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        !r.h.advertised()
+            .contains(&macip_key_with(100, 2, Some("192.0.2.20"))),
+        "superseded queued IpAdded for MAC 2 must not resurrect"
+    );
+    assert!(
+        !r.h.advertised()
+            .contains(&macip_key_with(100, 3, Some("192.0.2.20"))),
+        "aged MAC 3 must not advertise the IP"
+    );
+    r.h.originator.shutdown().await;
+}

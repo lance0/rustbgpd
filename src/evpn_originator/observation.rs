@@ -282,7 +282,46 @@ pub(super) async fn process_observation_batch(
     for mut obs in batch.drain(..) {
         if !state.remote_snapshot_ready {
             match obs {
-                LocalMacObservation::Learned { .. } | LocalMacObservation::IpAdded { .. } => {
+                LocalMacObservation::Learned { .. } => {
+                    observations.push(obs);
+                    continue;
+                }
+                LocalMacObservation::IpAdded { vni, mac, ip } => {
+                    // Withdraw the previous owner's MAC+IP immediately when an
+                    // IP moves while the RIB snapshot is unavailable, instead
+                    // of waiting for the snapshot to activate the new owner.
+                    if let Some(&old_mac) = state.ip_owners.get(&(vni, ip))
+                        && old_mac != mac
+                    {
+                        handle_observation(
+                            &LocalMacObservation::IpRemoved {
+                                vni,
+                                mac: Some(old_mac),
+                                ip,
+                            },
+                            state,
+                            &runtime.instances,
+                            &runtime.rib_tx,
+                            &runtime.metrics,
+                            &runtime.originated_local_mac_counts,
+                            &runtime.vni_to_esi,
+                            &runtime.drained_esis,
+                        )
+                        .await;
+                    }
+                    // Drop any earlier queued activation for the same IP under
+                    // another MAC so a superseded owner cannot resurrect if
+                    // this MAC later ages out before the snapshot arrives.
+                    observations.retain(|queued| {
+                        !matches!(
+                            queued,
+                            LocalMacObservation::IpAdded {
+                                vni: qv,
+                                mac: qm,
+                                ip: qi,
+                            } if *qv == vni && *qi == ip && *qm != mac
+                        )
+                    });
                     observations.push(obs);
                     continue;
                 }
