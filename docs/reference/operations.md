@@ -944,7 +944,8 @@ dataset restoration; compensation alone does not imply a full fence. During
 API publication compensation, chains restore before staged configuration;
 reads report the current values of each source. Honor-only SIGHUP changes to
 `honor_graceful_shutdown` and `honor_blackhole` use the same admission after
-each acknowledged import-chain update. Candidate classification keeps those
+each acknowledged import-chain update, and answer one waiting read after each
+neighbor whose update failed. Candidate classification keeps those
 setters outside policy/dataset generation unwind; hot-knob restoration keeps
 its existing fences. Desired configuration publication and ordinary mutations
 retain their command ordering.

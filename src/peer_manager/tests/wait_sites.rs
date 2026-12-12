@@ -5111,3 +5111,53 @@ async fn honor_walk_operator_read_after_failed_peer_shows_old_policy() {
         manager_task.await.unwrap();
     }
 }
+
+/// Read servicing after a failed peer is not RIB time: 1,230 silent sessions
+/// with one 100 ms read each spend 123 s on reads alone, and the last healthy
+/// peer must still get its RIB step.
+#[tokio::test(start_paused = true)]
+async fn honor_walk_reads_after_failed_peers_do_not_exhaust_rib_budget() {
+    const SILENT_COUNT: usize = 1_230;
+
+    for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
+        let (mut manager, _cmd_tx, operator_tx, mut rib_rx) = honor_manager_with_operator_lane();
+        let rib = tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        });
+        let (_first, last) = populate_honor_walk_peers(&mut manager, SILENT_COUNT);
+        let silent = manager.peers.iter().nth(1).unwrap().0.clone();
+        // One read is always waiting, and a silent session costs it 100 ms.
+        let reader = tokio::spawn(async move {
+            let mut served = 0_usize;
+            loop {
+                let info = query_operator_peer_state(&operator_tx, &silent).await;
+                assert!(info.stale);
+                served += 1;
+                if served == SILENT_COUNT {
+                    return;
+                }
+            }
+        });
+
+        let partial = kind.apply(&mut manager, true).await.unwrap_err();
+        assert_eq!(partial.failed.len(), SILENT_COUNT);
+        assert!(
+            !partial.failed.iter().any(|(peer, _)| peer.address == last),
+            "healthy peer {last} must not lose its RIB step to served reads"
+        );
+        tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("one read is served after every failed peer")
+            .unwrap();
+
+        for (_, managed) in manager.peers.drain() {
+            managed.into_parts().0.shutdown().await.unwrap().unwrap();
+        }
+        drop(manager);
+        rib.await.unwrap();
+    }
+}
