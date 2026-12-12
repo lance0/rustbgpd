@@ -244,9 +244,11 @@ pub(super) struct L3Confirm {
     backoff: Option<Duration>,
     /// The first row that had no turn.
     resume: Option<L3RowKey>,
+    /// Rows whose last lookup failed.
+    failed: BTreeSet<L3RowKey>,
     /// Complete reads in a row that left out a row which no lookup can settle.
     missed: BTreeMap<L3RowKey, u8>,
-    /// `foreign_in_lookup` of the last lookups, for the passes that wait.
+    /// `foreign_in_lookup` of the last pass, for rows still to be withdrawn.
     foreign: BTreeSet<L3RowKey>,
 }
 
@@ -271,6 +273,31 @@ pub(super) fn resolves_standing_route(
             .contains(&row)
 }
 
+impl L3Confirm {
+    /// Set when the next pass is due: after the backoff if a row stayed
+    /// `open`, at once if some had no turn.
+    fn schedule(&mut self, open: bool, last_backoff: Option<Duration>, at_once: Duration) {
+        if open {
+            let delay = last_backoff.map_or(REMOTE_FDB_CONFIRM_BACKOFF_INITIAL, |last| {
+                (last * 2).min(REMOTE_FDB_CONFIRM_BACKOFF_MAX)
+            });
+            self.backoff = Some(delay);
+            self.followup = Some(Instant::now() + delay);
+        } else if self.resume.is_some() {
+            self.followup = Some(Instant::now() + at_once);
+        }
+    }
+}
+
+/// What one pass did for the rows of one VRF that the kernel had lost.
+#[derive(Default)]
+pub(super) struct RestoredL3 {
+    pub(super) routes: usize,
+    pub(super) neighbors: usize,
+    pub(super) failed: usize,
+    pub(super) first_error: Option<String>,
+}
+
 impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// Look up each of `rows` that the full read `live` left out, before the
     /// caller takes it for gone.
@@ -280,7 +307,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// settle it at all, [`MAX_MISSED_READS`] reads in a row must miss it.
     ///
     /// When a pass reaches its limit, the next one goes on with the first row
-    /// that had no turn, so a row that fails every time holds up no other.
+    /// that had no turn. Rows whose last lookup failed come last: one that
+    /// hangs uses up the time of its pass.
     pub(super) async fn confirm_skipped_l3(
         &mut self,
         live: &mut L3AdoptionDump,
@@ -298,6 +326,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 device_owners.get(&device).copied()
             }
         };
+        let mut last = std::mem::take(&mut self.state.l3_confirm[source as usize]);
+        // What an earlier lookup found holds until another one settles it, a
+        // read shows the row, or enough reads missed it. A read that does not
+        // verify the VRF settles nothing.
+        let shown = |row| owner(row).is_some_and(|vrf_id| live.saw(vrf_id, row));
+        let mut foreign = rows.clone();
+        foreign.retain(|row| last.foreign.contains(row) && !shown(*row));
+        last.foreign = foreign.into_iter().collect();
+        live.foreign_in_lookup.clone_from(&last.foreign);
         let mut skipped = BTreeSet::new();
         rows.retain(|&row| {
             let missing = match (owner(row), row) {
@@ -311,14 +348,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             };
             missing && skipped.insert(row)
         });
-        let mut last = std::mem::take(&mut self.state.l3_confirm[source as usize]);
         if rows.is_empty() {
+            self.state.l3_confirm[source as usize].foreign = last.foreign;
             return;
         }
         last.missed.retain(|row, _| skipped.contains(row));
         if last.backoff.is_some() && last.followup.is_some() {
-            let foreign = last.foreign.intersection(&skipped);
-            live.foreign_in_lookup.extend(foreign);
             live.unconfirmed.extend(skipped);
             self.state.l3_confirm[source as usize] = last;
             return;
@@ -326,9 +361,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if let Some(at) = rows.iter().position(|&row| Some(row) == last.resume) {
             rows.rotate_left(at);
         }
+        last.failed.retain(|row| skipped.contains(row));
+        rows.sort_by_key(|row| last.failed.contains(row));
 
         let mut next = L3Confirm {
             missed: last.missed,
+            failed: last.failed,
             ..L3Confirm::default()
         };
         let (mut open, mut warned) = (false, false);
@@ -339,18 +377,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 live.unconfirmed.insert(row);
                 continue;
             }
+            let was_foreign = live.foreign_in_lookup.remove(&row);
             let answer = if let Some(vrf_id) = owner(row) {
                 let lookup = self.dataplane.lookup_l3_row(vrf_id, row, live);
                 self.state.lookup_budget.spend(lookup).await
             } else {
                 Ok(false)
             };
+            next.failed.remove(&row);
             match answer {
                 Ok(true) => {
                     next.missed.remove(&row);
                     continue;
                 }
                 Err(error) if !error.is_unsupported_read() => {
+                    next.failed.insert(row);
                     if !std::mem::replace(&mut warned, true) {
                         tracing::warn!(
                             %error,
@@ -368,26 +409,54 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                 }
             }
+            if was_foreign {
+                live.foreign_in_lookup.insert(row);
+            }
             open = true;
             live.unconfirmed.insert(row);
         }
-        if open {
-            let delay = last
-                .backoff
-                .map_or(REMOTE_FDB_CONFIRM_BACKOFF_INITIAL, |last| {
-                    (last * 2).min(REMOTE_FDB_CONFIRM_BACKOFF_MAX)
-                });
-            next.backoff = Some(delay);
-            next.followup = Some(Instant::now() + delay);
-        } else if next.resume.is_some() {
-            next.followup = Some(Instant::now() + self.config.coalesce_window);
-        }
+        next.schedule(open, last.backoff, self.config.coalesce_window);
         next.foreign.clone_from(&live.foreign_in_lookup);
         self.state.l3_confirm[source as usize] = next;
     }
 }
 
 impl ActorState {
+    /// Note which recorded routes and neighbors the complete read `live`
+    /// does not show.
+    ///
+    /// A missing route also counts while its VRF is not ready: it forwards
+    /// nothing, and the report must not call it installed. A VRF that was
+    /// ready in the probe but not in this read waits for the next pass, so
+    /// that nothing is written to a device that just went down. Until then,
+    /// its lost routes still count as installed.
+    pub(super) fn note_missing_l3(
+        &mut self,
+        live: &L3AdoptionDump,
+        ready: &BTreeMap<IpVrfId, u32>,
+        ip_vrfs: &IpVrfTable,
+    ) {
+        let settled: BTreeSet<_> = ip_vrfs
+            .iter()
+            .filter(|vrf| {
+                ready.get(&vrf.id).is_none_or(|&device| {
+                    live.verified_scopes.get(&vrf.id) == Some(&(vrf.table_id, device))
+                })
+            })
+            .map(|vrf| vrf.id)
+            .collect();
+        let owned = &mut self.l3_owned;
+        let routes = owned.installs.iter();
+        let routes = routes.map(|(&key, install)| (install.vrf_id, L3RowKey::Route(key)));
+        let neighbors = owned.kernel_neighbors.iter();
+        let neighbors = neighbors.map(|(&key, row)| (row.vrf_id, L3RowKey::Neighbor(key)));
+        owned.missing = routes
+            .chain(neighbors)
+            .filter(|&(vrf_id, row)| settled.contains(&vrf_id) && !live.saw(vrf_id, row))
+            .map(|(_, row)| row)
+            .collect();
+    }
+
     pub(super) fn l3_receipt_scopes(
         &self,
     ) -> impl Iterator<Item = (ReceiptSource, ReceiptScope)> + '_ {

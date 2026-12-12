@@ -778,6 +778,10 @@ impl Dataplane for LinuxDataplane {
         fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan).await
     }
 
+    async fn add_missing_ip_route(&mut self, op: &DataplaneOp) -> Result<bool, DataplaneError> {
+        l3::add_missing_ip_route(&self.handle, op).await
+    }
+
     async fn lookup_l3_row(
         &mut self,
         vrf_id: IpVrfId,
