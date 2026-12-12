@@ -1140,8 +1140,13 @@ the daemon cannot derive from its accepted config — fails the transaction with
 rename that fails after the stage is compensated and carries the
 fully-compensated marker described under the
 [error taxonomy](#error-taxonomy) when the runtime change reached a peer or
-the kernel; an ambiguous publication or lost acknowledgement fences as described
-under `RecoveryRequired`. FIB
+the kernel; an ambiguous publication or lost acknowledgement fences the daemon.
+The caller gets no status for that call: it sees its own deadline, or a closed
+connection when the daemon exits. The daemon then exits for supervised restart (see
+[the settlement watchdog](../how-to/settlement-watchdog.md)). After the restart,
+plan again and compare the live config before re-issuing the change; the
+mutation may already have applied
+([ADR-0127](../adr/0127-config-transaction-settlement-watchdog.md)). FIB
 transactions still require the FIB
 reconciler to already be running, so adding the first `[[fib_tables]]` entry to
 a daemon that started without any tables requires a restart.
@@ -1893,8 +1898,13 @@ daemon recomputes effective per-neighbor config and reconciles only the peers
 that reference that group. Read responses redact `md5_password` and expose
 only the non-secret `has_md5_password` presence flag. `SetPeerGroup` preserves
 the existing stored MD5 password when the field is omitted or set to `true`
-without a new `md5_password`; set `has_md5_password = false` with no
-`md5_password` to clear it explicitly. Use the configuration file or write-side
+without a new `md5_password`. Setting `has_md5_password = false` with no
+`md5_password` creates a new group without a password; it can't remove the
+password of an existing group. On an existing group, any change to
+`md5_password`, `ttl_security`, or `ttl_security_hops` returns
+`FAILED_PRECONDITION`, even when the group has no password yet. Edit the
+configuration file and send SIGHUP (or restart the
+daemon) to change these fields. Use the configuration file or write-side
 source of truth to inspect credential material.
 
 `GetPeerGroup` and `SetPeerGroup` preserve an empty `families` list. A member
