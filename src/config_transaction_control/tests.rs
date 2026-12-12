@@ -13179,8 +13179,14 @@ async fn run_confirmed_live_policy_fault_child(root: &Path) {
     );
     // A loaded host can spend the short budget before the scheduled fault is
     // even accepted. That proves nothing about the fault, so report it and let
-    // the parent repeat this one case with the full budget.
-    if fault.is_some() && !schedule.injected.load(Ordering::SeqCst) && result.is_none() {
+    // the parent repeat this one case with the full budget. Only an expired
+    // budget is retried; any other fence (a panicked apply) falls through and
+    // fails below.
+    if fault.is_some()
+        && !schedule.injected.load(Ordering::SeqCst)
+        && result.is_none()
+        && fence == Some("budget_expired")
+    {
         let receipt = serde_json::json!({
             "interactions": *schedule.interactions.lock().unwrap(),
             "outstanding": outstanding,
