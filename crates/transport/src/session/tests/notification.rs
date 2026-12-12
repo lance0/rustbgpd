@@ -581,6 +581,8 @@ async fn received_notification_events_report_direct_and_hard_reset_shutdown_reas
     ] {
         let expected_subcode = notification.subcode;
         let mut session = make_test_session(65001, 65002);
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
         let (event_tx, mut event_rx) = mpsc::channel(2);
         session.session_event_tx = Some(event_tx);
         session.read_buf.buf.extend_from_slice(
@@ -686,6 +688,8 @@ async fn locally_sent_notification_events_report_direct_and_hard_reset_shutdown_
     ] {
         let expected_subcode = notification.subcode;
         let mut session = make_test_session(65001, 65002);
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
         let (event_tx, mut event_rx) = mpsc::channel(2);
         session.session_event_tx = Some(event_tx);
 
@@ -3457,5 +3461,101 @@ async fn a_malformed_orf_capability_rejects_the_open_before_negotiation() {
     assert!(
         session.negotiated.is_none(),
         "the session never negotiated with the malformed OPEN"
+    );
+}
+
+async fn establish_with_extended(session: &mut PeerSession, extended: bool) {
+    session.drive_fsm(Event::ManualStart).await;
+    let mut capabilities = vec![
+        Capability::MultiProtocol {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        },
+        Capability::FourOctetAs { asn: 65002 },
+    ];
+    if extended {
+        capabilities.push(Capability::ExtendedMessage);
+    }
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities,
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+}
+
+#[tokio::test]
+async fn oversized_notification_without_extended_message_drops_data() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_with_extended(&mut session, false).await;
+    let before = session.config.neighbor_counters.notifications_sent();
+
+    let mut data = vec![0x80, 14, 0x13, 0x88, 0, 1];
+    data.resize(5_004, 0);
+    session
+        .execute_actions(vec![Action::SendNotification(
+            rustbgpd_wire::NotificationMessage::new(
+                NotificationCode::UpdateMessage,
+                rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
+                bytes::Bytes::from(data),
+            ),
+        )])
+        .await;
+    let notification = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_until_notification(&mut server),
+    )
+    .await
+    .expect("NOTIFICATION on the socket");
+    assert_eq!(notification.code, NotificationCode::UpdateMessage);
+    assert_eq!(
+        notification.subcode,
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
+    );
+    assert!(notification.data.is_empty(), "data must be dropped");
+    assert_eq!(
+        session.config.neighbor_counters.notifications_sent(),
+        before + 1,
+        "one NOTIFICATION is recorded sent"
+    );
+}
+
+#[tokio::test]
+async fn oversized_notification_with_extended_message_keeps_data() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_with_extended(&mut session, true).await;
+
+    let mut data = vec![0x80, 14, 0x13, 0x88, 0, 1];
+    data.resize(5_004, 0);
+    session
+        .execute_actions(vec![Action::SendNotification(
+            rustbgpd_wire::NotificationMessage::new(
+                NotificationCode::UpdateMessage,
+                rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
+                bytes::Bytes::from(data),
+            ),
+        )])
+        .await;
+    let raw = loop {
+        let raw = read_single_raw_bgp_message(&mut server).await;
+        if raw[18] == 3 {
+            break raw;
+        }
+    };
+    assert_eq!(raw.len(), 19 + 2 + 5_004, "complete attribute is echoed");
+    assert_eq!(raw[18], 3, "NOTIFICATION message type");
+    assert_eq!(raw[19], NotificationCode::UpdateMessage.as_u8());
+    assert_eq!(
+        raw[20],
+        rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR
     );
 }

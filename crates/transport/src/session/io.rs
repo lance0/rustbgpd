@@ -697,17 +697,21 @@ impl PeerSession {
         // Best-effort: the writer's priority channel is unbounded, so
         // this only fails if we already dropped the writer (e.g. a
         // double-trigger race). Either way, proceed with teardown.
-        self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
         let subcode = notif.subcode;
-        let _ = self.enqueue_priority(&Message::Notification(notif));
-        self.config.neighbor_counters.record_notification_sent();
-        self.metrics.record_notification_sent(
-            &self.peer_label,
-            &NotificationCode::Cease.as_u8().to_string(),
-            &subcode.to_string(),
-        );
-        self.metrics
-            .record_message_sent(&self.peer_label, "notification");
+        if self
+            .enqueue_priority(&Message::Notification(notif.clone()))
+            .is_ok()
+        {
+            self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
+            self.config.neighbor_counters.record_notification_sent();
+            self.metrics.record_notification_sent(
+                &self.peer_label,
+                &NotificationCode::Cease.as_u8().to_string(),
+                &subcode.to_string(),
+            );
+            self.metrics
+                .record_message_sent(&self.peer_label, "notification");
+        }
         // Signal the hard close BEFORE dropping the senders: the writer
         // races this watch against any in-flight (wedged) write, so the
         // teardown is never gated on the peer draining its window.
@@ -1001,20 +1005,18 @@ impl PeerSession {
                     let received_length =
                         u16::try_from(raw_pdu.len()).expect("validated BGP frame length fits u16");
                     let limit = self.outbound_max_message_len();
-                    let data = if raw_pdu.len() <= usize::from(limit) - 21 {
-                        raw_pdu
-                    } else {
-                        // RFC 8654's receive limit prevents including the whole
-                        // PDU required by RFC 7313; never send a truncated PDU.
-                        warn!(peer = %self.peer_label, received_length, limit,
-                            "ROUTE-REFRESH error PDU exceeds notification data budget; omitting data");
-                        Bytes::new()
-                    };
-                    let notification = rustbgpd_wire::NotificationMessage::new(
+                    let (notification, omitted) = rustbgpd_wire::NotificationMessage::new(
                         NotificationCode::RouteRefreshMessage,
                         rustbgpd_wire::notification::route_refresh_subcode::INVALID_MESSAGE_LENGTH,
-                        data,
-                    );
+                        raw_pdu,
+                    )
+                    .fitted_to_limit(limit);
+                    if omitted > 0 {
+                        // RFC 8654's receive limit prevents including the whole
+                        // PDU required by RFC 7313; never send a truncated PDU.
+                        warn!(peer = %self.peer_label, received_length, limit, omitted,
+                            "ROUTE-REFRESH error PDU exceeds notification data budget; omitting data");
+                    }
                     self.drive_fsm_with_notification(
                         Event::DecodeError(rustbgpd_wire::DecodeError::InvalidTypeLength {
                             message_type: rustbgpd_wire::MessageType::RouteRefresh,

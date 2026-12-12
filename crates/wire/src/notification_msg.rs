@@ -105,6 +105,26 @@ impl NotificationMessage {
         Ok(())
     }
 
+    /// Fit this NOTIFICATION into `max_message_len`. If it does not fit,
+    /// return the same code and subcode with empty data and the number of
+    /// data bytes left out. RFC 4271 §6.3 allows dropping the diagnostic.
+    #[must_use]
+    pub fn fitted_to_limit(&self, max_message_len: u16) -> (Self, usize) {
+        if self.encoded_len() <= usize::from(max_message_len) {
+            (self.clone(), 0)
+        } else {
+            let omitted = self.data.len();
+            (
+                Self {
+                    code: self.code,
+                    subcode: self.subcode,
+                    data: Bytes::new(),
+                },
+                omitted,
+            )
+        }
+    }
+
     /// Total encoded size in bytes.
     #[must_use]
     pub fn encoded_len(&self) -> usize {

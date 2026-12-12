@@ -1001,9 +1001,10 @@ impl PeerSession {
         let notification_limit = self.outbound_max_message_len();
         let mut notification_pdu = actions.iter().find_map(|action| {
             if let Action::SendNotification(notification) = action {
+                let (fitted, _) = notification.fitted_to_limit(notification_limit);
                 Some(
                     rustbgpd_wire::encode_message_with_limit(
-                        &Message::Notification(notification.clone()),
+                        &Message::Notification(fitted),
                         notification_limit,
                     )
                     .map(bytes::BytesMut::freeze),
@@ -1078,6 +1079,15 @@ impl PeerSession {
                         .record_message_sent(&self.peer_label, "keepalive");
                 }
                 Action::SendNotification(notif) => {
+                    let (notif, omitted) = notif.fitted_to_limit(notification_limit);
+                    if omitted > 0 {
+                        warn!(
+                            peer = %self.peer_label,
+                            limit = notification_limit,
+                            omitted,
+                            "NOTIFICATION exceeds the peer's receive limit; omitting data"
+                        );
+                    }
                     let code = notif.code;
                     let subcode = notif.subcode;
                     let shutdown_reason =
@@ -1095,31 +1105,39 @@ impl PeerSession {
                                 None
                             }
                         };
-                    self.log_notification(
-                        SessionNotificationDirection::Sent,
-                        &notif,
-                        shutdown_reason.as_deref(),
-                    );
-                    self.record_notification_cause(
-                        SessionNotificationDirection::Sent,
-                        &notif,
-                        shutdown_reason.as_deref(),
-                    );
-                    // RFC 8538: track outbound Hard Reset to bypass GR
-                    if code == NotificationCode::Cease && subcode == cease_subcode::HARD_RESET {
-                        self.sent_hard_reset = true;
-                    }
                     let msg = Message::Notification(notif);
                     let encoded = notification_pdu.take().unwrap_or_else(|| {
                         rustbgpd_wire::encode_message_with_limit(&msg, notification_limit)
                             .map(bytes::BytesMut::freeze)
                     });
-                    if let Err(e) = encoded
+                    let sent = encoded
                         .map_err(crate::TransportError::from)
-                        .and_then(|pdu| self.enqueue_priority_encoded(&msg, pdu))
-                    {
+                        .and_then(|pdu| self.enqueue_priority_encoded(&msg, pdu));
+                    if let Err(e) = sent {
                         warn!(peer = %self.peer_label, error = %e, "failed to send NOTIFICATION");
-                        // Continue — we're tearing down anyway
+                        // Continue — we're tearing down anyway. A NOTIFICATION
+                        // that never reached the peer is not recorded as sent.
+                        continue;
+                    }
+                    self.log_notification(
+                        SessionNotificationDirection::Sent,
+                        match &msg {
+                            Message::Notification(notif) => notif,
+                            _ => unreachable!("constructed as notification"),
+                        },
+                        shutdown_reason.as_deref(),
+                    );
+                    self.record_notification_cause(
+                        SessionNotificationDirection::Sent,
+                        match &msg {
+                            Message::Notification(notif) => notif,
+                            _ => unreachable!("constructed as notification"),
+                        },
+                        shutdown_reason.as_deref(),
+                    );
+                    // RFC 8538: track outbound Hard Reset to bypass GR
+                    if code == NotificationCode::Cease && subcode == cease_subcode::HARD_RESET {
+                        self.sent_hard_reset = true;
                     }
                     self.emit_notification_event(
                         SessionNotificationDirection::Sent,
@@ -1461,7 +1479,7 @@ impl PeerSession {
                             ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
                         ));
                     }
-                    // RFC 8654 §2: OUR advertised Extended Message capability
+                    // RFC 8654 §4: OUR advertised Extended Message capability
                     // governs what we accept INBOUND; the peer's capability
                     // (neg.peer_extended_message) only governs what we may
                     // SEND (see outbound_max_message_len). FsmConfig::
@@ -1917,7 +1935,7 @@ impl PeerSession {
                     if let Some(retention) = self.validation_retention.as_mut() {
                         retention.clear();
                     }
-                    // Reset framing limit for the next session (RFC 8654 §2:
+                    // Reset framing limit for the next session (RFC 8654 §4:
                     // extended messages are per-session, not persistent).
                     self.read_buf
                         .set_max_message_len(rustbgpd_wire::MAX_MESSAGE_LEN);

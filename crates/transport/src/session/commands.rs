@@ -2492,14 +2492,18 @@ impl PeerSession {
             self.session_telemetry_metric_lease.latch_down_reason(
                 rustbgpd_telemetry::reason_labels::SessionDownReason::LocalNotification,
             );
-            self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
-            let _ = self.enqueue_priority(&Message::Notification(notif));
-            self.config.neighbor_counters.record_notification_sent();
-            self.metrics.record_notification_sent(
-                &self.peer_label,
-                &NotificationCode::Cease.as_u8().to_string(),
-                &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
-            );
+            if self
+                .enqueue_priority(&Message::Notification(notif.clone()))
+                .is_ok()
+            {
+                self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
+                self.config.neighbor_counters.record_notification_sent();
+                self.metrics.record_notification_sent(
+                    &self.peer_label,
+                    &NotificationCode::Cease.as_u8().to_string(),
+                    &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
+                );
+            }
         }
         // Clean up RIB if Established
         if self.fsm.state() == SessionState::Established {
