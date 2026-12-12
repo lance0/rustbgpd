@@ -1141,8 +1141,8 @@ rename that fails after the stage is compensated and carries the
 fully-compensated marker described under the
 [error taxonomy](#error-taxonomy) when the runtime change reached a peer or
 the kernel; an ambiguous publication or lost acknowledgement fences the daemon.
-The caller gets no status for that call and sees its own deadline instead. The
-daemon then exits for supervised restart (see
+The caller gets no status for that call: it sees its own deadline, or a closed
+connection when the daemon exits. The daemon then exits for supervised restart (see
 [the settlement watchdog](../how-to/settlement-watchdog.md)). After the restart,
 plan again and compare the live config before re-issuing the change; the
 mutation may already have applied
@@ -1899,10 +1899,11 @@ that reference that group. Read responses redact `md5_password` and expose
 only the non-secret `has_md5_password` presence flag. `SetPeerGroup` preserves
 the existing stored MD5 password when the field is omitted or set to `true`
 without a new `md5_password`. Setting `has_md5_password = false` with no
-`md5_password` clears the password only when the group is created. On an
-existing group, any change to `md5_password`, `ttl_security`, or
-`ttl_security_hops` returns `FAILED_PRECONDITION`, even when the group has no
-password yet. Edit the configuration file and send SIGHUP (or restart the
+`md5_password` creates a new group without a password; it can't remove the
+password of an existing group. On an existing group, any change to
+`md5_password`, `ttl_security`, or `ttl_security_hops` returns
+`FAILED_PRECONDITION`, even when the group has no password yet. Edit the
+configuration file and send SIGHUP (or restart the
 daemon) to change these fields. Use the configuration file or write-side
 source of truth to inspect credential material.
 
