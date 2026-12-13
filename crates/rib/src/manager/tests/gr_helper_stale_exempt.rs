@@ -3836,5 +3836,77 @@ fn oversized_carried_set_retires_chunk_by_chunk() {
     assert_eq!(carried(&manager), 0);
 }
 
+/// A second session ends before a resync tick, having advertised nothing
+/// exempt. The first session's carry must name the second as its ended
+/// session, or that end's own pass spends the withdrawal on the dying
+/// session and the third session never gets it. A blackhole route that
+/// appears afterward and still exists is not withdrawn.
+#[test]
+fn second_session_loss_keeps_the_stale_blackhole_withdrawal_for_the_third() {
+    for grouped in [false, true] {
+        for closed in [false, true] {
+            for gr_end in [true, false] {
+                let case = format!("grouped={grouped} closed={closed} gr_end={gr_end}");
+                let mut manager = manager_with_dormant_waiter();
+                let _source = connect(&mut manager, SOURCE, 64, false, false);
+                let (tx, mut rx, _) = register_rs_client(&mut manager, 82, grouped);
+                let mut rib = PeerRib::new();
+                apply(&mut rx, &mut rib, None);
+                let _waiter = connect(&mut manager, WAITER, 64, true, false);
+                let gone = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+                let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+                inject_rtbh(&mut manager, gone);
+                apply(&mut rx, &mut rib, None);
+                let (gone_key, kept_key) = ((Prefix::V4(gone), 0), (Prefix::V4(kept), 0));
+                assert_eq!(rib.len(), 1, "{case}");
+                clean_end(&mut manager, 82);
+                drop((tx, rx));
+                for stale in rib.values_mut() {
+                    *stale = true;
+                }
+                delete(&mut manager, gone);
+
+                // The second session ends before its table is built.
+                let (tx, rx, _) = register_rs_client(&mut manager, 182, grouped);
+                let receiver = if closed {
+                    drop(rx);
+                    None
+                } else {
+                    Some(rx)
+                };
+                if gr_end {
+                    clean_end(&mut manager, 182);
+                } else {
+                    manager.handle_update(RibUpdate::PeerDown {
+                        peer: peer_v4(OBSERVER),
+                        session_id: 182,
+                    });
+                }
+                drop((tx, receiver));
+                inject_rtbh(&mut manager, kept);
+
+                let (_tx, mut rx, _) = register_rs_client(&mut manager, 282, grouped);
+                let mut withdrawn = [0, 0];
+                for _ in 0..4 {
+                    manager.resync_dirty_peers_bounded();
+                    apply_observing(&mut rx, &mut rib, None, |update, _| {
+                        for key in update.unicast_withdrawals() {
+                            withdrawn[0] += usize::from(*key == gone_key);
+                            withdrawn[1] += usize::from(*key == kept_key);
+                        }
+                    });
+                }
+                assert!(manager.selection_deferred(FAMILY), "{case}");
+                assert_eq!(withdrawn, [1, 0], "{case}: withdrawals of [gone, kept]");
+                assert_eq!(
+                    rib.keys().copied().collect::<Vec<_>>(),
+                    [kept_key],
+                    "{case}: only the live blackhole route stays at the helper"
+                );
+            }
+        }
+    }
+}
+
 mod carry_cap;
 mod held_policy_move;
