@@ -325,6 +325,7 @@ impl RibManager {
                     }
 
                     let mut modified = (*candidate).clone();
+                    modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
                         let nh = AttrSet::apply_export_modifications(
@@ -487,7 +488,15 @@ impl RibManager {
                 "llgr",
                 "llgr",
                 crate::update::ExportGateVerdict::Pass,
-                || "route is not suppressed by the RFC 9494 LLGR export restriction".to_string(),
+                || {
+                    super::llgr_stale_pass_detail(
+                        best.is_llgr_stale,
+                        best.communities(),
+                        family,
+                        target_is_ebgp,
+                        llgr,
+                    )
+                },
             );
 
             // RFC 4684 outbound gate: a peer that negotiated RT-Constrain
@@ -682,7 +691,14 @@ impl RibManager {
             if let Some(trace) = target.trace() {
                 // Record staged modifications only after the Permit above — a
                 // denied route carries none (mirrors the unicast arm; #722).
-                trace.modifications = result.modifications.clone();
+                trace.modifications = super::effective_explain_modifications(
+                    result.modifications.clone(),
+                    best.is_llgr_stale,
+                    best.communities(),
+                    family,
+                    target_is_ebgp,
+                    llgr,
+                );
                 match trace.policy_label.clone() {
                     Some(label) => trace.push(
                         "export_policy",
@@ -700,6 +716,7 @@ impl RibManager {
             }
 
             let mut modified = best.clone();
+            modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
                 let nh = AttrSet::apply_export_modifications(

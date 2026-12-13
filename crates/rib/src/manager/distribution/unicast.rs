@@ -1198,7 +1198,13 @@ impl RibManager {
             "llgr",
             "llgr",
             Pass,
-            "route is not suppressed by the RFC 9494 LLGR export restriction".to_string(),
+            super::llgr_stale_pass_detail(
+                best.is_llgr_stale,
+                best.communities(),
+                family,
+                target_is_ebgp,
+                llgr,
+            ),
         );
 
         // RFC 1997 — a route carrying NO_ADVERTISE is ineligible before
@@ -1358,7 +1364,14 @@ impl RibManager {
             );
         }
 
-        explain.modifications = result.modifications.clone();
+        explain.modifications = super::effective_explain_modifications(
+            result.modifications.clone(),
+            best.is_llgr_stale,
+            best.communities(),
+            family,
+            target_is_ebgp,
+            llgr,
+        );
         let mut post_policy_memo = super::ExportMemo::default();
         let (mut post_policy_candidate, post_policy_action) =
             post_policy_memo.apply(best, &result.modifications);
@@ -2882,16 +2895,13 @@ impl RibManager {
             return;
         }
         target.gate("llgr", "llgr", Pass, || {
-            if best.is_llgr_stale
-                || best
-                    .communities()
-                    .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE)
-            {
-                "LLGR-stale route permitted (peer advertised the LLGR capability or is iBGP)"
-                    .to_string()
-            } else {
-                "route is not LLGR-stale".to_string()
-            }
+            super::llgr_stale_pass_detail(
+                best.is_llgr_stale,
+                best.communities(),
+                family,
+                target_is_ebgp,
+                llgr,
+            )
         });
 
         // Outbound Route Filter check (RFC 5291): a peer-pushed prefix filter
@@ -3043,7 +3053,14 @@ impl RibManager {
             // denied route carries no modifications (mirrors the
             // per-client-best arm, which sets `explain.modifications`
             // after its own deny early-return).
-            trace.modifications = policy_result.modifications.clone();
+            trace.modifications = super::effective_explain_modifications(
+                policy_result.modifications.clone(),
+                best.is_llgr_stale,
+                best.communities(),
+                family,
+                target_is_ebgp,
+                llgr,
+            );
             match trace.policy_label.clone() {
                 Some(label) => trace.push(
                     "export_policy",

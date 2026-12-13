@@ -511,7 +511,15 @@ impl RibManager {
                 "llgr",
                 "llgr",
                 crate::update::ExportGateVerdict::Pass,
-                || "LLGR export restriction cleared".to_string(),
+                || {
+                    super::llgr_stale_pass_detail(
+                        best.is_llgr_stale,
+                        best.communities(),
+                        evpn_family,
+                        target_is_ebgp,
+                        llgr,
+                    )
+                },
             );
 
             // RFC 4684 §6 outbound gate, applied to EVPN per RFC 7432 §7.10:
@@ -701,7 +709,14 @@ impl RibManager {
             }
 
             if let Some(trace) = target.trace() {
-                trace.modifications = result.modifications.clone();
+                trace.modifications = super::effective_explain_modifications(
+                    result.modifications.clone(),
+                    best.is_llgr_stale,
+                    best.communities(),
+                    evpn_family,
+                    target_is_ebgp,
+                    llgr,
+                );
                 let (code, verdict, detail) = match &trace.policy_label {
                     Some(label) => (
                         "policy_permitted",
@@ -721,6 +736,7 @@ impl RibManager {
             // Skip the deep attribute clone when nothing changes.
             // Interning the result lets every receiver's row share it.
             let mut modified = best.clone();
+            modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint();
                 let (attrs, nh) = memo.apply_attrs(&best.attributes, &result.modifications);

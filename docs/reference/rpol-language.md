@@ -1602,6 +1602,16 @@ to the loop's 4,096-element bound. Large and extended communities have no
 well-known range: `remove large-community *:*:*` and `remove ext-community *`
 remove every value.
 
+**Export cannot strip `LLGR_STALE` (`65535:6`) from a stale route.** An export
+policy may run `remove community 65535:6`, a loop that removes all communities,
+or TOML `set_community_remove = ["65535:6"]`, but wire export decides LLGR
+staleness from the pre-policy route (local LLGR stale state or a received
+`LLGR_STALE` community) across unicast and multiprotocol families. Permitted
+readvertisements always re-attach `LLGR_STALE` (RFC 9494 §4.3), and toward a
+non-LLGR iBGP peer wire export also attaches `NO_EXPORT` and rewrites
+`LOCAL_PREF` to `0` (RFC 9494 §4.6). Removing `65535:6` in export policy
+therefore cannot make an LLGR-stale route appear fresh to a peer.
+
 ### Removing by set membership
 
 `remove <kind> in SET` removes every arrived community of the kind that is a

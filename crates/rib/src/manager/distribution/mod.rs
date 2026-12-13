@@ -2604,6 +2604,72 @@ fn llgr_stale_export_suppressed(
         && (is_llgr_stale || communities.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE))
 }
 
+/// Describe why the RFC 9494 LLGR export gate permitted a route and what wire
+/// rewrite transport enforces when the route is LLGR-stale.
+pub(super) fn llgr_stale_pass_detail(
+    is_llgr_stale: bool,
+    communities: &[u32],
+    family: (Afi, Safi),
+    target_is_ebgp: bool,
+    llgr: Option<&Vec<(Afi, Safi)>>,
+) -> String {
+    let stale = is_llgr_stale || communities.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE);
+    if !stale {
+        return "route is not LLGR-stale".to_string();
+    }
+    let peer_accepts_llgr = llgr.is_some_and(|families| families.contains(&family));
+    if !target_is_ebgp && !peer_accepts_llgr {
+        "LLGR-stale route permitted toward non-LLGR iBGP peer; wire export keeps LLGR_STALE \
+         and attaches NO_EXPORT and LOCAL_PREF 0 (RFC 9494 §4.6)"
+            .to_string()
+    } else {
+        "LLGR-stale route permitted (peer advertised the LLGR capability); wire export keeps \
+         LLGR_STALE (RFC 9494 §4.3)"
+            .to_string()
+    }
+}
+
+/// Adjust `ExplainAdvertisedRoute` modifications to match the RFC 9494
+/// attributes transport enforces on the wire for an LLGR-stale route.
+pub(super) fn effective_explain_modifications(
+    mut mods: rustbgpd_policy::RouteModifications,
+    is_llgr_stale: bool,
+    communities: &[u32],
+    family: (Afi, Safi),
+    target_is_ebgp: bool,
+    llgr: Option<&Vec<(Afi, Safi)>>,
+) -> rustbgpd_policy::RouteModifications {
+    let source_has_llgr_stale = communities.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE);
+    if !(is_llgr_stale || source_has_llgr_stale) {
+        return mods;
+    }
+    mods.communities_remove
+        .retain(|&c| c != rustbgpd_wire::COMMUNITY_LLGR_STALE);
+    if !source_has_llgr_stale
+        && !mods
+            .communities_add
+            .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE)
+    {
+        mods.communities_add
+            .push(rustbgpd_wire::COMMUNITY_LLGR_STALE);
+    }
+    let peer_accepts_llgr = llgr.is_some_and(|families| families.contains(&family));
+    if !target_is_ebgp && !peer_accepts_llgr {
+        mods.communities_remove
+            .retain(|&c| c != rustbgpd_wire::COMMUNITY_NO_EXPORT);
+        if !communities.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT)
+            && !mods
+                .communities_add
+                .contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT)
+        {
+            mods.communities_add
+                .push(rustbgpd_wire::COMMUNITY_NO_EXPORT);
+        }
+        mods.set_local_pref = Some(0);
+    }
+    mods
+}
+
 /// RFC 1997 well-known-community export restriction. `NO_ADVERTISE`
 /// means that a route "MUST NOT be advertised to any BGP peer", so the
 /// source route is ineligible before export policy can remove the community,

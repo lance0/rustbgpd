@@ -1269,3 +1269,335 @@ async fn vpn_srv6_prefix_sid_value_survives_receive_and_export() {
         }
     }
 }
+
+fn make_ibgp_llgr_route(prefix: Prefix, next_hop: IpAddr, is_llgr_stale: bool) -> Route {
+    Route {
+        prefix,
+        next_hop,
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+        ]),
+        received_at: rustbgpd_rib::route::ReceivedAt::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        is_stale: false,
+        is_llgr_stale,
+        path_id: 0,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        received_as_path: None,
+        aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
+    }
+}
+
+#[test]
+fn llgr_stale_flag_without_community_rewrites_for_non_llgr_ibgp() {
+    let session = make_test_session(65001, 65001);
+    let route = make_ibgp_llgr_route(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        true,
+    );
+    let attrs =
+        session.prepare_outbound_attributes(&route, false, Ipv4Addr::new(10, 0, 0, 1), None);
+
+    let local_prefs: Vec<u32> = attrs
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::LocalPref(lp) => Some(*lp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        local_prefs,
+        vec![0],
+        "non-LLGR iBGP must receive exactly one LOCAL_PREF 0"
+    );
+
+    let comm_attrs: Vec<&[u32]> = attrs
+        .iter()
+        .filter_map(PathAttribute::communities)
+        .collect();
+    assert_eq!(comm_attrs.len(), 1, "exactly one COMMUNITIES attribute");
+    assert!(
+        comm_attrs[0].contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
+        "LLGR_STALE must be re-attached: {:?}",
+        comm_attrs[0]
+    );
+    assert!(
+        comm_attrs[0].contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT),
+        "NO_EXPORT must be attached: {:?}",
+        comm_attrs[0]
+    );
+
+    // Partial COMMUNITIES attribute is preserved and re-tagged in place (no duplicate).
+    let mut partial_route = route;
+    partial_route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(100),
+        PathAttribute::CommunitiesPartial(vec![0xFDE9_0064]),
+    ]);
+    let partial_attrs = session.prepare_outbound_attributes(
+        &partial_route,
+        false,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+    );
+    let partial_comms: Vec<&[u32]> = partial_attrs
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::CommunitiesPartial(v) => Some(v.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(partial_comms.len(), 1, "must keep CommunitiesPartial");
+    assert!(
+        !partial_attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::Communities(_))),
+        "must not emit duplicate Communities alongside CommunitiesPartial"
+    );
+    assert!(partial_comms[0].contains(&0xFDE9_0064));
+    assert!(partial_comms[0].contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(partial_comms[0].contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+}
+
+#[test]
+fn llgr_stale_flag_mp_ipv6_unicast_and_vpn_for_non_llgr_ibgp() {
+    // 1. IPv6 unicast (MP_REACH) to non-LLGR iBGP.
+    let session = make_test_session(65001, 65001);
+    let v6_route = make_ibgp_llgr_route(
+        Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            "2001:db8:1::".parse().unwrap(),
+            48,
+        )),
+        IpAddr::V6("2001:db8::2".parse().unwrap()),
+        true,
+    );
+    let v6_attrs =
+        session.prepare_outbound_attributes(&v6_route, false, Ipv4Addr::new(10, 0, 0, 1), None);
+    let v6_lps: Vec<u32> = v6_attrs
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::LocalPref(lp) => Some(*lp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(v6_lps, vec![0]);
+    let v6_comms = v6_attrs
+        .iter()
+        .find_map(PathAttribute::communities)
+        .expect("IPv6 MP_REACH stale route must carry COMMUNITIES");
+    assert!(v6_comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(v6_comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+
+    // 2. VPNv4 to non-LLGR iBGP.
+    let vpn_route = rustbgpd_rib::VpnRibRoute {
+        nlri: rustbgpd_wire::VpnNlri {
+            labels: vec![rustbgpd_wire::MplsLabelEntry::try_new(100, 0, true).unwrap()],
+            route_distinguisher: rustbgpd_wire::RouteDistinguisher([0, 0, 0xFD, 0xE9, 0, 0, 0, 1]),
+            prefix: rustbgpd_wire::VpnPrefix::V4 {
+                addr: Ipv4Addr::new(198, 51, 100, 0),
+                len: 24,
+            },
+        },
+        next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+        ]),
+        received_at: std::time::Instant::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        is_stale: false,
+        is_llgr_stale: true,
+        path_id: 0,
+    };
+    let vpn_attrs = session.prepare_outbound_attributes_vpn(&vpn_route, false);
+    let vpn_lps: Vec<u32> = vpn_attrs
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::LocalPref(lp) => Some(*lp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vpn_lps, vec![0]);
+    let vpn_comms = vpn_attrs
+        .iter()
+        .find_map(PathAttribute::communities)
+        .expect("VPNv4 stale route must carry COMMUNITIES");
+    assert!(vpn_comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(vpn_comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+}
+
+#[test]
+fn llgr_stale_flag_llgr_capable_peers_keep_llgr_stale_without_no_export_or_lp0() {
+    // 1. LLGR-capable iBGP peer gets LLGR_STALE without NO_EXPORT or LOCAL_PREF 0.
+    let mut internal_session = make_test_session(65001, 65001);
+    let mut negotiated = negotiated_session(65001, false);
+    negotiated.peer_llgr_capable = true;
+    negotiated.peer_llgr_families = vec![
+        rustbgpd_wire::LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+            stale_time: 3600,
+        },
+        rustbgpd_wire::LlgrFamily {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+            stale_time: 3600,
+        },
+    ];
+    internal_session.negotiated = Some(Arc::new(negotiated));
+    let route = make_ibgp_llgr_route(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        true,
+    );
+    let attrs = internal_session.prepare_outbound_attributes(
+        &route,
+        false,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+    );
+    let lps: Vec<u32> = attrs
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::LocalPref(lp) => Some(*lp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lps, vec![100], "LLGR-capable iBGP keeps LOCAL_PREF 100");
+    let comms = attrs
+        .iter()
+        .find_map(PathAttribute::communities)
+        .expect("LLGR-capable iBGP still receives LLGR_STALE");
+    assert!(comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(
+        !comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT),
+        "LLGR-capable peer must not receive NO_EXPORT: {comms:?}"
+    );
+
+    // 2. LLGR-capable eBGP peer gets LLGR_STALE without NO_EXPORT or LOCAL_PREF.
+    let mut external_session = make_test_session(65001, 65002);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_llgr_capable = true;
+    negotiated.peer_llgr_families = vec![rustbgpd_wire::LlgrFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        forwarding_preserved: false,
+        stale_time: 3600,
+    }];
+    external_session.negotiated = Some(Arc::new(negotiated));
+    let attrs = external_session.prepare_outbound_attributes(
+        &route,
+        true,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+    );
+    assert!(
+        !attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::LocalPref(_))),
+        "eBGP must not receive LOCAL_PREF"
+    );
+    let comms = attrs
+        .iter()
+        .find_map(PathAttribute::communities)
+        .expect("LLGR-capable eBGP still receives LLGR_STALE");
+    assert!(comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(!comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+}
+
+#[test]
+fn prepared_attr_cache_separates_fresh_and_stale_routes_with_equal_post_policy_attrs() {
+    let session = make_test_session(65001, 65001);
+    let profile = session.publish_export_profile();
+    let shared_attrs = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(100),
+    ]);
+    let mut fresh = make_ibgp_llgr_route(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        false,
+    );
+    fresh.attributes = Arc::clone(&shared_attrs);
+    let mut stale = fresh.clone();
+    stale.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 128), 25));
+    stale.is_llgr_stale = true;
+
+    let mut cache = export::PreparedAttrCache::default();
+    let fresh_attrs = profile
+        .prepared_unicast_attributes_cached(&mut cache, &fresh, None)
+        .with_next_hop();
+    let stale_attrs = profile
+        .prepared_unicast_attributes_cached(&mut cache, &stale, None)
+        .with_next_hop();
+
+    assert!(fresh_attrs.contains(&PathAttribute::LocalPref(100)));
+    assert!(
+        fresh_attrs
+            .iter()
+            .find_map(PathAttribute::communities)
+            .is_none()
+    );
+
+    assert!(
+        stale_attrs.contains(&PathAttribute::LocalPref(0)),
+        "stale route must not reuse fresh cached attributes: {stale_attrs:?}"
+    );
+    let stale_comms = stale_attrs
+        .iter()
+        .find_map(PathAttribute::communities)
+        .expect("stale route must carry LLGR_STALE and NO_EXPORT");
+    assert!(stale_comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(stale_comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+
+    // MpAttrCache must also separate fresh and stale MP routes sharing one AttrSet Arc.
+    let mut mp_cache = export::MpAttrCache::default();
+    let mp_fresh = profile.prepare_mp_attributes_cached(
+        &mut mp_cache,
+        &shared_attrs,
+        rustbgpd_rib::RouteOrigin::Ibgp,
+        Ipv4Addr::new(10, 0, 0, 2),
+        (Afi::Ipv4, Safi::MplsVpn),
+        false,
+    );
+    let mp_stale = profile.prepare_mp_attributes_cached(
+        &mut mp_cache,
+        &shared_attrs,
+        rustbgpd_rib::RouteOrigin::Ibgp,
+        Ipv4Addr::new(10, 0, 0, 2),
+        (Afi::Ipv4, Safi::MplsVpn),
+        true,
+    );
+    assert!(!Arc::ptr_eq(&mp_fresh, &mp_stale));
+    assert!(mp_fresh.contains(&PathAttribute::LocalPref(100)));
+    assert!(
+        mp_fresh
+            .iter()
+            .find_map(PathAttribute::communities)
+            .is_none()
+    );
+    assert!(mp_stale.contains(&PathAttribute::LocalPref(0)));
+    let mp_stale_comms = mp_stale
+        .iter()
+        .find_map(PathAttribute::communities)
+        .expect("stale MP route must carry LLGR_STALE and NO_EXPORT");
+    assert!(mp_stale_comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
+    assert!(mp_stale_comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+}
