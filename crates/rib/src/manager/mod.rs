@@ -7512,7 +7512,7 @@ impl RibManager {
         // The liveness probe reads the route tables only, so the overlay can
         // leave the manager for the pass.
         let mut overlay = std::mem::take(&mut self.peer_unexportable);
-        let mut live = self.resolve_unindexed_export_liveness(overlay.values().flatten().cloned());
+        let mut live = self.resolve_unindexed_export_liveness(overlay.values().flatten());
         overlay.retain(|peer, rejected| {
             checkpoint();
             rejected.retain(|key| {
@@ -7552,9 +7552,9 @@ impl RibManager {
     /// RT-Constrain): probe each distinct identity at path id 0 first, then
     /// settle all path-0 misses in one walk per affected family under the
     /// readiness lane.
-    fn resolve_unindexed_export_liveness(
+    fn resolve_unindexed_export_liveness<'a>(
         &mut self,
-        keys: impl IntoIterator<Item = ExactExportKey>,
+        keys: impl IntoIterator<Item = &'a ExactExportKey>,
     ) -> HashMap<ExactExportKey, bool> {
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || {
@@ -7817,7 +7817,7 @@ impl RibManager {
         mut withdrawn: HashSet<ExactExportKey>,
         mut rejected_withdrawn: HashSet<ExactExportKey>,
     ) {
-        let mut live = self.resolve_unindexed_export_liveness(rejected_withdrawn.iter().cloned());
+        let mut live = self.resolve_unindexed_export_liveness(&rejected_withdrawn);
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
