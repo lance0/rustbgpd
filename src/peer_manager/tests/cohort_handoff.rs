@@ -3671,105 +3671,206 @@ async fn paced_admission_rechecks_the_deadline_after_waiting_for_capacity() {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Suffix {
+    ExemplarGone,
+    FullWriter,
+    InventoryRejected,
+    LostPrepare,
+    LatePrepare,
+    Reconnected,
+    FailedBatch,
+    LostCommit,
+    Success,
+}
+
+#[tokio::test(start_paused = true)]
+async fn yielded_cohort_hands_off_after_a_second_departure() {
+    check_suffix(Suffix::ExemplarGone).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn yielded_cohort_hands_off_when_the_inventory_is_unavailable() {
+    check_suffix(Suffix::FullWriter).await;
+    check_suffix(Suffix::InventoryRejected).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn yielded_cohort_hands_off_on_a_late_or_lost_prepare() {
+    check_suffix(Suffix::LatePrepare).await;
+    check_suffix(Suffix::LostPrepare).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn yielded_cohort_hands_off_when_a_reconnect_refuses_resume() {
+    check_suffix(Suffix::Reconnected).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn yielded_cohort_keeps_the_original_priors_until_the_suffix_settles() {
+    check_suffix(Suffix::Success).await;
+    check_suffix(Suffix::LostCommit).await;
+    check_suffix(Suffix::FailedBatch).await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same mailbox transcript checks the exact handoff and compensation boundaries"
+)]
+async fn check_suffix(case: Suffix) {
     use rustbgpd_rib::update::{
         CohortPreparation, DestinationPreparation, ExportPolicyCohortOutcome,
     };
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Case {
-        Refused,
-        LostPrepare,
-        LostCommit,
-        Full,
-        Success,
-    }
-    use Case::{Full, LostCommit, LostPrepare, Refused, Success};
-    for case in [Refused, LostPrepare, LostCommit, Full, Success] {
-        let (mut manager, mut rx, peers, installs) = paced_handoff_fixture(47, 4);
-        let next = deny_policy_chain();
-        let apply = manager.apply_resolved_policy_snapshot(paced_targets(&peers, &next));
-        let drive = async {
-            let initial = prepare_for_handoff(&mut rx, true).await.unwrap();
-            let RibUpdate::ReplacePeerExportPolicies {
-                preparation,
-                replacements,
-                reply,
-            } = recv_rib(&mut rx).await
-            else {
-                panic!("initial cohort")
-            };
-            assert_eq!(preparation, Some(CohortPreparation::Initial(initial)));
-            let first = replacements[1].peer;
-            let exemplar = replacements[2].peer;
-            reply
-                .send(Ok(ExportPolicyCohortOutcome::Yielded { first, exemplar }))
-                .unwrap();
-            let RibUpdate::PrepareExportPolicyDestination {
-                preparation: Some(id),
-                peer,
-                reply,
-                ..
-            } = recv_rib(&mut rx).await
-            else {
-                panic!("fresh Prepare")
-            };
-            assert_ne!(id, initial);
-            assert_eq!(peer, exemplar);
-            assert_eq!(installs.load(Ordering::SeqCst), peers.len());
-            match case {
-                Case::Refused => reply.send(Err("fresh Prepare refused".into())).unwrap(),
-                Case::LostPrepare => drop(reply),
-                _ => {
-                    reply.send(Ok(DestinationPreparation::Staged)).unwrap();
-                    let RibUpdate::ReplacePeerExportPolicies {
-                        preparation,
-                        replacements: suffix,
-                        reply,
-                    } = recv_rib(&mut rx).await
-                    else {
-                        panic!("resumed cohort")
-                    };
-                    assert_eq!(preparation, Some(CohortPreparation::Resume(id)));
-                    assert!(
-                        suffix
-                            .iter()
-                            .map(|r| r.peer)
-                            .eq(replacements[1..].iter().map(|r| r.peer))
-                    );
-                    match case {
-                        Case::LostCommit => drop(reply),
-                        Case::Full => reply
-                            .send(Ok(
-                                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
-                            ))
-                            .unwrap(),
-                        Case::Success => {
-                            reply
-                                .send(Ok(ExportPolicyCohortOutcome::Committed))
-                                .unwrap();
-                            return;
-                        }
-                        _ => unreachable!(),
+    let (mut manager, mut rx, peers, installs) = paced_handoff_fixture(47, 4);
+    let next = deny_policy_chain();
+    let apply = manager.apply_resolved_policy_snapshot(paced_targets(&peers, &next));
+    let drive = async {
+        let initial = prepare_for_handoff(&mut rx, true).await.unwrap();
+        let RibUpdate::ReplacePeerExportPolicies {
+            preparation,
+            replacements,
+            reply,
+        } = recv_rib(&mut rx).await
+        else {
+            panic!("initial cohort")
+        };
+        assert_eq!(preparation, Some(CohortPreparation::Initial(initial)));
+        let first = replacements[1].peer;
+        let exemplar = replacements[2].peer;
+        reply
+            .send(Ok(ExportPolicyCohortOutcome::Yielded { first, exemplar }))
+            .unwrap();
+        let RibUpdate::PrepareExportPolicyDestination {
+            preparation: Some(id),
+            peer,
+            reply,
+            ..
+        } = recv_rib(&mut rx).await
+        else {
+            panic!("fresh Prepare")
+        };
+        assert_ne!(id, initial);
+        assert_eq!(peer, exemplar);
+        assert_eq!(installs.load(Ordering::SeqCst), peers.len());
+        match case {
+            Suffix::ExemplarGone => reply.send(Err("exemplar left".into())).unwrap(),
+            Suffix::FullWriter => reply
+                .send(Err("occupied destination failed inventory checks".into()))
+                .unwrap(),
+            Suffix::InventoryRejected => reply
+                .send(Ok(DestinationPreparation::InventoryRejected))
+                .unwrap(),
+            Suffix::LostPrepare => drop(reply),
+            Suffix::LatePrepare => {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                assert!(reply.send(Ok(DestinationPreparation::Staged)).is_err());
+            }
+            _ => {
+                reply.send(Ok(DestinationPreparation::Staged)).unwrap();
+                let RibUpdate::ReplacePeerExportPolicies {
+                    preparation,
+                    replacements: suffix,
+                    reply,
+                } = recv_rib(&mut rx).await
+                else {
+                    panic!("resumed cohort")
+                };
+                assert_eq!(preparation, Some(CohortPreparation::Resume(id)));
+                assert!(
+                    suffix
+                        .iter()
+                        .map(|r| r.peer)
+                        .eq(replacements[1..].iter().map(|r| r.peer))
+                );
+                match case {
+                    Suffix::LostCommit => drop(reply),
+                    Suffix::Reconnected | Suffix::FailedBatch => reply
+                        .send(Ok(
+                            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ))
+                        .unwrap(),
+                    Suffix::Success => {
+                        reply
+                            .send(Ok(ExportPolicyCohortOutcome::Committed))
+                            .unwrap();
+                        return;
                     }
+                    _ => unreachable!(),
                 }
             }
-            expect_preparation_settled(&mut rx, id).await;
-            answer_restore(&mut rx, &peers).await;
-        };
-        let (result, ()) = tokio::join!(apply, drive);
-        let success = case == Case::Success;
-        assert_eq!(result.is_ok(), success, "{case:?}: {result:?}");
-        assert_eq!(
-            installs.load(Ordering::SeqCst),
-            peers.len() * if success { 1 } else { 2 }
-        );
-        for peer in peers {
-            let state = manager.peers.get(&key(peer)).unwrap();
-            assert_eq!(state.export_policy.as_ref(), success.then_some(&next));
-            assert!(!state.pending_export_apply);
-            manager.delete_peer(key(peer), false).await.unwrap();
         }
+        expect_preparation_settled(&mut rx, id).await;
+        if case != Suffix::LostCommit {
+            let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch,
+                reply,
+            } = recv_rib(&mut rx).await
+            else {
+                panic!("{case:?}: expected a suffix handoff, not rollback");
+            };
+            assert!(
+                batch
+                    .iter()
+                    .map(|r| r.peer)
+                    .eq(replacements[1..].iter().map(|r| r.peer))
+            );
+            assert!(
+                batch
+                    .iter()
+                    .all(|r| r.export_policy.as_ref() == Some(&next))
+            );
+            if case != Suffix::FailedBatch {
+                reply.send(Ok(Vec::new())).unwrap();
+                return;
+            }
+            reply
+                .send(Err(rustbgpd_rib::RibCommandError::internal(
+                    "suffix failed",
+                )))
+                .unwrap();
+        }
+        answer_restore(&mut rx, &peers).await;
+    };
+    let (result, ()) = tokio::join!(apply, drive);
+    let success = !matches!(case, Suffix::LostCommit | Suffix::FailedBatch);
+    assert!(rx.try_recv().is_err(), "duplicate release or application");
+    // Explicit refusals are counted by the real RIB. Only the owner
+    // can count these three handoffs.
+    let expected = match case {
+        Suffix::LatePrepare => Some("lag"),
+        Suffix::LostPrepare => Some("inventory_missing"),
+        Suffix::InventoryRejected => Some("inventory_rejected"),
+        _ => None,
+    };
+    let metrics = manager.metrics.registry().gather();
+    let mut fallbacks = metrics
+        .iter()
+        .filter(|f| f.name() == "bgp_rib_paced_fallback_total")
+        .flat_map(prometheus::proto::MetricFamily::get_metric)
+        .filter(|m| m.get_counter().get_value() > 0.0);
+    if let Some(reason) = expected {
+        let metric = fallbacks.next().unwrap();
+        assert!((metric.get_counter().get_value() - 1.0).abs() < f64::EPSILON);
+        for (name, value) in [("job", "destination_prestage"), ("cause", reason)] {
+            assert!(
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|l| l.name() == name && l.value() == value)
+            );
+        }
+    }
+    assert!(fallbacks.next().is_none(), "{case:?}: duplicate fallback");
+    assert_eq!(result.is_ok(), success, "{case:?}: {result:?}");
+    assert_eq!(
+        installs.load(Ordering::SeqCst),
+        peers.len() * if success { 1 } else { 2 }
+    );
+    for peer in peers {
+        let state = manager.peers.get(&key(peer)).unwrap();
+        assert_eq!(state.export_policy.as_ref(), success.then_some(&next));
+        assert!(!state.pending_export_apply);
+        manager.delete_peer(key(peer), false).await.unwrap();
     }
 }
 

@@ -234,6 +234,11 @@ async fn scenario(size: usize, event: Event) -> Count {
         handled.await.unwrap();
         if event == Event::Down {
             let terminal = TERMINAL.get();
+            // The cut must release every unsent writer reservation, even
+            // though the departure can already have queued a withdrawal.
+            for rx in &receivers[1..] {
+                assert_eq!(rx.capacity() + rx.len(), rx.max_capacity());
+            }
             eprintln!("yielded {size}: terminal checkpoints {terminal}");
             // Release one bundle per unsent client, never revisit its table.
             assert!((size - 1..128 + 8 * size).contains(&terminal));
@@ -472,6 +477,256 @@ async fn only_the_initial_cohort_requires_two_members_and_can_yield() {
     assert_eq!(actor.await.unwrap().policy_transition_stats.plan_builds, 0);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Churn {
+    Reconnect,
+    Full,
+    Leave { count: usize, exemplar: bool },
+}
+
+async fn authoritative_suffix(tx: &mpsc::Sender<RibUpdate>, id: NonZeroU64) {
+    tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: member(0),
+        export_policy: Some(community_chain(NEW)),
+        prepared_batch: Some(id),
+    })
+    .await
+    .unwrap();
+    let (reply, rx) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: replacements(1..LARGE, NEW),
+        reply,
+    })
+    .await
+    .unwrap();
+    let mut pending = rx.await.unwrap().unwrap();
+    while !pending.is_empty() {
+        let remaining = pending.len();
+        let (reply, rx) = oneshot::channel();
+        tx.send(RibUpdate::ApplyPacedExportPolicies {
+            replacements: pending
+                .into_iter()
+                .map(|peer| PeerExportPolicyReplacement {
+                    peer,
+                    export_policy: Some(community_chain(NEW)),
+                    original_registration: None,
+                })
+                .collect(),
+            cost: Some(TWO_PER_COMMAND),
+            reply,
+        })
+        .await
+        .unwrap();
+        let next = rx.await.unwrap().unwrap().pending;
+        assert!(next.len() < remaining);
+        pending = next;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real actor and wire image compare the same cut with and without the exemplar"
+)]
+async fn churn_at_cut(churn: Churn) {
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let mut feeds = members(&mut m, LARGE, true, Some(&community_chain(OLD)));
+    register_test_peer(&mut m, backup(), 0);
+    for u in [
+        input(backup(), 0, [1, 3]),
+        input(backup(), 0, 10..135),
+        input(external(), 0, [0, 1]),
+    ] {
+        m.handle_update(u);
+        drain_route_chunks(&mut m);
+    }
+    let mut wires: Vec<_> = (0..LARGE).map(|_| Wire::default()).collect();
+    record_all(&mut wires, &mut feeds, false);
+    let slow = m.outbound_peers[&member(6)].clone();
+    let mut replacement = None;
+    let mut events = match churn {
+        Churn::Leave { count, exemplar } => (1..LARGE)
+            .filter(|&i| exemplar || i != 2)
+            .take(count)
+            .map(|i| down(member(i), 1))
+            .collect(),
+        Churn::Full => vec![down(external(), 0)],
+        Churn::Reconnect => {
+            let peer = member(5);
+            let (out, rx) = mpsc::channel(64);
+            let mut up = test_peer_up(peer, 2, out);
+            if let RibUpdate::PeerUp {
+                export_policy,
+                peer_asn,
+                ..
+            } = &mut up
+            {
+                *export_policy = Some(community_chain(NEW));
+                *peer_asn = 65_105;
+            }
+            replacement = Some(rx);
+            vec![
+                down(peer, 1),
+                RibUpdate::SetPeerExportEncoder {
+                    peer,
+                    session_id: 2,
+                    encoder: ReusableExactExportEncoder::new(1005, WIRE_PROFILE),
+                },
+                RibUpdate::SetPeerRsControl {
+                    peer,
+                    session_id: 2,
+                    rs_control_asn: Some(RS_AS),
+                },
+                up,
+            ]
+        }
+    };
+    let (reply, handled) = oneshot::channel();
+    events.push(RibUpdate::QueryLocRibCount { reply });
+    m.actor_turn_check = Some(inject);
+    ARRIVAL.with_borrow_mut(|s| {
+        *s = Some(Trigger {
+            at: installs() + 1,
+            tx: tx.clone(),
+            events,
+        });
+    });
+    let actor = tokio::spawn(m.run_actor());
+    prepare(&tx, member(0), NonZeroU64::MIN).await;
+    let ExportPolicyCohortOutcome::Yielded { first, exemplar } =
+        apply(&tx, 0..LARGE, CohortPreparation::Initial(NonZeroU64::MIN)).await
+    else {
+        panic!("no cut")
+    };
+    // Fill before the queued departure runs: missing its withdrawal is
+    // what dirties this member and invalidates the destination proof.
+    let permits = (churn == Churn::Full).then(|| {
+        slow.try_reserve_many(slow.capacity())
+            .unwrap()
+            .collect::<Vec<_>>()
+    });
+    handled.await.unwrap();
+    assert_eq!(first, member(1));
+    if let Some(rx) = replacement {
+        feeds[5] = rx;
+        wires[5] = Wire::default();
+    }
+    record_all(&mut wires, &mut feeds, false);
+    for w in &mut wires {
+        w.sequence.clear();
+    }
+    let gone = prefix(42, 0).to_string();
+    let held: Vec<_> = wires
+        .iter()
+        .map(|w| w.held.len() - usize::from(churn == Churn::Full && w.held.contains_key(&gone)))
+        .collect();
+    let before = slice_timing::checkpoint_count();
+    let slots = work("prepared_inventory_slots");
+    let fenced = work("fenced_inventory_rows");
+    let id = NonZeroU64::new(2).unwrap();
+    let (reply, rx) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(id),
+        peer: exemplar,
+        export_policy: Some(community_chain(NEW)),
+        reply,
+    })
+    .await
+    .unwrap();
+    let prepared = rx.await.unwrap();
+    drop(permits);
+    match churn {
+        Churn::Full | Churn::Leave { exemplar: true, .. } => {
+            assert!(prepared.is_err(), "{churn:?}: {prepared:?}");
+            authoritative_suffix(&tx, id).await;
+        }
+        Churn::Reconnect => {
+            assert_eq!(prepared, Ok(DestinationPreparation::Staged));
+            assert_eq!(
+                apply(&tx, 1..LARGE, CohortPreparation::Resume(id)).await,
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            );
+            authoritative_suffix(&tx, id).await;
+        }
+        Churn::Leave {
+            exemplar: false, ..
+        } => {
+            assert_eq!(prepared, Ok(DestinationPreparation::Staged));
+            assert_eq!(
+                apply(&tx, 1..LARGE, CohortPreparation::Resume(id)).await,
+                ExportPolicyCohortOutcome::Committed
+            );
+        }
+    }
+    let checks = slice_timing::checkpoint_count() - before;
+    eprintln!(
+        "suffix {churn:?}: {checks} checkpoints, {} slots, {} fenced rows",
+        work("prepared_inventory_slots") - slots,
+        work("fenced_inventory_rows") - fenced
+    );
+    drop(tx);
+    let m = actor.await.unwrap();
+    record_all(&mut wires, &mut feeds, false);
+    assert!(wires[0].sequence.is_empty(), "committed prefix sent twice");
+    assert_eq!(
+        (0..LARGE)
+            .filter(|&i| m.outbound_peers.contains_key(&member(i)))
+            .count(),
+        LARGE
+            - match churn {
+                Churn::Leave { count, .. } => count,
+                _ => 0,
+            }
+    );
+    for (i, w) in wires.iter().enumerate() {
+        if m.outbound_peers.contains_key(&member(i)) {
+            assert_eq!(w.held.len(), held[i], "{churn:?} client {i}");
+            assert_eq!(w.held.contains_key(&gone), churn != Churn::Full);
+            assert!(
+                w.held.contains_key(&prefix(42, 10).to_string())
+                    && w.held.values().all(|v| v.contains("new")),
+                "{churn:?} client {i}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn suffix_handoff_after_reconnect_or_full_writer() {
+    churn_at_cut(Churn::Reconnect).await;
+    churn_at_cut(Churn::Full).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn suffix_handoff_with_and_without_the_exemplar() {
+    for count in [4, 8] {
+        for exemplar in [false, true] {
+            churn_at_cut(Churn::Leave { count, exemplar }).await;
+        }
+    }
+}
+
+// A helper carry outside the cohort makes the scoped settlement observable:
+// the cut must check just the installed client, not zero or the whole group.
+fn check_cut_scope(manager: &RibManager) {
+    thread_local! { static BEFORE: Cell<Option<usize>> = const { Cell::new(None) }; }
+    let visits = || {
+        slice_timing::checkpoints()
+            .get("helper_stale_candidate")
+            .copied()
+            .unwrap_or(0)
+    };
+    if let Some(before) = BEFORE.get() {
+        if manager.pending_clean_policy_transition.is_none() {
+            assert_eq!(visits() - before, 1, "helper checks at first commit");
+            BEFORE.set(None);
+        }
+    } else if ARRIVAL.with_borrow(|t| t.as_ref().is_some_and(|t| installs() == t.at)) {
+        BEFORE.set(Some(visits()));
+    }
+    inject(manager);
+}
+
 // A mover cannot start with an outstanding initial marker. Outside clients
 // can: hold their markers for GR, then deliver the wire changes and expire
 // grace between the two commands.
@@ -482,7 +737,7 @@ async fn grace_markers_follow_the_withdrawal_across_a_cut() {
     let grace = Duration::from_secs(30);
     let peers = [member(90), member(91)];
     let mut m = m.with_eor_grace(EorGraceConfig {
-        peers: peers
+        peers: [peers[0], peers[1], member(92)]
             .map(|peer| EorGracePeerConfig {
                 peer: peer.into(),
                 deadline: tokio::time::Instant::now() + grace,
@@ -515,7 +770,19 @@ async fn grace_markers_follow_the_withdrawal_across_a_cut() {
         m.handle_update(update);
         drain_route_chunks(&mut m);
     }
-    m.actor_turn_check = Some(inject);
+    let (ended, _) = mpsc::channel(1);
+    m.helper_stale_exempt.insert(
+        member(92),
+        crate::manager::HelperStaleExempt {
+            ended: ended.downgrade(),
+            keys: [(Prefix::V4(prefix(42, 0)), 0)].into(),
+            settled: true,
+            release_changed: [false; 2],
+            orf_blocked: vec![],
+            gate_blocked: vec![],
+        },
+    );
+    m.actor_turn_check = Some(check_cut_scope);
     ARRIVAL.with_borrow_mut(|s| {
         *s = Some(Trigger {
             at: installs() + 1,

@@ -1244,8 +1244,12 @@ The peer manager retains every original prior while the event runs in FIFO
 order. It prepares the suffix from a member other than the departing one and
 submits it once, without repeating session changes. One surviving registered
 member can use this fresh proof. An initial request still requires two.
-The two commits are visible separately. A failed preparation, refused retry
-or lost reply triggers compensation for both parts under the original owner.
+The two commits are visible separately. If the second preparation fails,
+expires or has no identifier, or the RIB refuses the retry before moving
+anyone, the authoritative walk applies only the unsent suffix. The manager
+releases the second preparation by ID. A lost retry commit reply leaves the
+suffix's state unknown. That loss or a failed authoritative walk triggers
+compensation for both parts under the original owner.
 A second event, a closed or guarded seam, rollback and a cohort with deferred
 members retain the original fence. The change gives no scheduling guarantee
 to timers, general reads or later reloads.

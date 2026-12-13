@@ -4060,19 +4060,17 @@ impl PeerManager {
                 }
                 outcome
             }
-            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) if start != 0 => {
-                Err("RIB refused the resumed export-policy cohort".into())
-            }
             Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
                 phase_timings.authoritative_fallback = true;
-                // A fallback that never reached the transition's staging
-                // phase leaves the prepared destination unowned; remove it
-                // before the per-peer applies rebuild membership through the
-                // ordinary join path (memberless-only removal, so this is a
-                // no-op whenever the group is actually in use).
-                if prestaged {
-                    self.discard_prepared_export_destination(targets[0], None)
-                        .await;
+                // Keep the initial handoff's ordered discard. After a cut
+                // the destination is live: settle only the suffix's proof,
+                // once, even if the authoritative batch then fails.
+                if let Some(id) = prepared_id.take() {
+                    self.discard_prepared_export_destination(
+                        targets[start],
+                        (start != 0).then_some(id),
+                    )
+                    .await;
                 }
                 // A refused promotion still bounds each synchronous RIB
                 // command. The session legs have already run exactly once.
@@ -4413,6 +4411,7 @@ impl PeerManager {
         export_policy: Option<PolicyChain>,
         context: &mut PolicySnapshotContext,
     ) -> Option<Result<DestinationPreparation, String>> {
+        use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
         let rib_tx = self.rib_tx.clone();
         let round_trip = async move {
             let (reply, rx) = oneshot::channel();
@@ -4431,12 +4430,16 @@ impl PeerManager {
         let prepared = self
             .await_with_readiness_budget(round_trip, RIB_REPLY_TIMEOUT, context.operator_reads)
             .await;
+        // Only the caller sees a lost reply or the entire wait, including admission.
         if prepared.is_none() {
-            use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
-            // Only the caller sees the entire wait, including admission.
             self.metrics
                 .record_rib_paced_fallback(PacedJob::DestinationPrestage, PacedFallbackCause::Lag);
             context.preparation_timed_out = true;
+        } else if matches!(prepared, Some(None)) {
+            self.metrics.record_rib_paced_fallback(
+                PacedJob::DestinationPrestage,
+                PacedFallbackCause::InventoryMissing,
+            );
         }
         prepared.flatten()
     }
@@ -4449,19 +4452,37 @@ impl PeerManager {
         context: &mut PolicySnapshotContext,
         promoted: bool,
     ) -> Result<ExportPolicyCohortOutcome, String> {
-        let id = preparation.ok_or("exhausted export-policy preparation identifiers")?;
+        use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
+        let handoff = Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply);
+        let Some(id) = preparation else {
+            self.metrics.record_rib_paced_fallback(
+                PacedJob::DestinationPrestage,
+                PacedFallbackCause::InventoryMissing,
+            );
+            return handoff;
+        };
         let policy = suffix
             .iter()
             .find(|r| r.peer == exemplar)
             .expect("Prepare exemplar belongs to the unsent suffix")
             .export_policy
             .clone();
-        let prepared = self
+        // Prepare never moves a member. Only a lost reply to the actual
+        // Resume below makes the suffix's application unknown.
+        match self
             .prepare_cohort_destination(Some(id), exemplar, policy, context)
             .await
-            .ok_or("no reply preparing the remaining export-policy cohort")??;
-        if prepared != DestinationPreparation::Staged {
-            return Err("RIB rejected the remaining export-policy inventory".into());
+        {
+            Some(Ok(DestinationPreparation::Staged)) => {}
+            Some(Ok(DestinationPreparation::InventoryRejected)) => {
+                self.metrics.record_rib_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::InventoryRejected,
+                );
+                return handoff;
+            }
+            // Explicit refusals are counted in the RIB, timeouts by Prepare.
+            Some(Err(_)) | None => return handoff,
         }
         let (reply, rx) = oneshot::channel();
         let command = RibUpdate::ReplacePeerExportPolicies {
