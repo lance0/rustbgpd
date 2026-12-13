@@ -6492,6 +6492,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ) -> bool {
         let rows = self.state.owned.iter_flood();
         let rows: Vec<_> = rows.filter(|&(vni, _)| of(vni)).collect();
+        self.drain_flood_rows(snapshot, rows).await
+    }
+
+    /// The flood rows of one VNI, reached by a range without scanning the
+    /// other VNIs.
+    async fn drain_flood_vni(&mut self, snapshot: &KernelSnapshot, vni: EvpnInstanceId) -> bool {
+        let rows: Vec<_> = self.state.owned.iter_flood_vni(vni).collect();
+        self.drain_flood_rows(snapshot, rows).await
+    }
+
+    async fn drain_flood_rows(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        rows: Vec<(EvpnInstanceId, IpAddr)>,
+    ) -> bool {
         for (vni, dst) in rows {
             if snapshot.flood(vni).is_some_and(|entry| !entry.owned) {
                 self.state.owned.record_flood_withdrawn(vni, dst);
@@ -6531,7 +6546,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if let Some(row) = &row {
                         snapshot.insert_flood_answer(vni, row);
                     }
-                    if self.drain_flood(snapshot, |of| of == vni).await {
+                    if self.drain_flood_vni(snapshot, vni).await {
                         return true;
                     }
                 }
@@ -7143,7 +7158,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         };
         self.state.progress.checkpoint();
         match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
-            Ok(Some(row)) => snapshot.insert_fdb(vni, row),
+            Ok(Some(row)) => {
+                let native = vlan.is_none() && row.flags.master && row.is_extern_learned();
+                snapshot.insert_fdb(vni, row);
+                if native {
+                    snapshot.remove_vlan_copies(vni, mac);
+                }
+            }
             // Without a VXLAN device for the VNI its row is gone too.
             Ok(None) | Err(DataplaneError::LinkNotFound { .. }) => {
                 snapshot.remove_fdb_in_vlan(vni, mac, vlan);
@@ -14857,6 +14878,47 @@ mod l3_delete_bookkeeping_tests {
             _intent_tx: intent_tx,
             _report_rx: report_rx,
         }
+    }
+
+    #[tokio::test]
+    async fn pending_lookup_answer_drops_vlan_copies() {
+        let mut f = fixture();
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        f.handle.pre_load_fdb(
+            vni,
+            crate::snapshot::KernelFdbEntry {
+                mac,
+                vlan: None,
+                dst: Some("10.0.0.2".parse().unwrap()),
+                nh_id: None,
+                protocol: None,
+                flags: crate::snapshot::KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    self_flag: true,
+                    ..Default::default()
+                },
+            },
+        );
+        f.actor.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(
+            crate::dataplane::DataplaneOp::UpdateRemoteFdb {
+                vni,
+                mac,
+                vlan: None,
+                dst: "10.0.0.2".parse().unwrap(),
+            },
+        ));
+        let mut snapshot = KernelSnapshot::new();
+        snapshot.vlan_copies.insert((vni, mac, 1));
+        f.actor
+            .confirm_pending_fdb_attempt(&mut snapshot)
+            .await
+            .unwrap();
+        assert!(
+            snapshot.vlan_copies.is_empty(),
+            "the keyed answer must retire per-VLAN copies"
+        );
     }
 
     fn vrf() -> IpVrfId {

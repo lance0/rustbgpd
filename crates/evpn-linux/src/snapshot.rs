@@ -1338,6 +1338,17 @@ impl OwnedSet {
         self.flood.iter().copied()
     }
 
+    /// Iterate only the flood rows of `vni`, without scanning other VNIs.
+    pub fn iter_flood_vni(
+        &self,
+        vni: EvpnInstanceId,
+    ) -> impl Iterator<Item = (EvpnInstanceId, IpAddr)> + '_ {
+        self.flood
+            .range((vni, IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))..)
+            .take_while(move |(row_vni, _)| *row_vni == vni)
+            .map(|&(vni, dst)| (vni, dst))
+    }
+
     /// Empty owned set — the actor's startup state.
     #[must_use]
     pub fn new() -> Self {
@@ -1753,6 +1764,27 @@ mod tests {
     }
 
     /// The work for one MAC does not grow with the copies of other MACs.
+    #[test]
+    fn flood_range_visits_each_entry_once() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let other = EvpnInstanceId::new(200).unwrap();
+        for size in [3usize, 50] {
+            let mut owned = OwnedSet::new();
+            for i in 0..size {
+                let last = u8::try_from(i).unwrap();
+                owned
+                    .record_flood_applied(vni, IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, last)));
+                owned.record_flood_applied(
+                    other,
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, last)),
+                );
+            }
+            let visited: Vec<_> = owned.iter_flood_vni(vni).collect();
+            assert_eq!(visited.len(), size);
+            assert!(visited.iter().all(|(row_vni, _)| *row_vni == vni));
+        }
+    }
+
     #[test]
     fn vlan_copies_of_one_mac_are_found_without_visiting_others() {
         let vni = EvpnInstanceId::new(100).unwrap();
