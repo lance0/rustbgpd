@@ -162,6 +162,11 @@ impl ReplayChanges {
         self.coalesce_new = true;
     }
 
+    /// The log's remaining body budget holds `charge` bytes.
+    fn charge_fits(&self, charge: usize) -> bool {
+        charge <= MAX_BODY_BYTES - self.body_bytes
+    }
+
     /// Log one change, or return `false` without side effects when it does not fit.
     fn push(&mut self, peer: PeerId, delta: &GroupDelta, stage: &GroupStageOutput) -> bool {
         let row = delta.new.as_ref().filter(|(row, _)| row.peer != peer);
@@ -173,7 +178,7 @@ impl ReplayChanges {
         }
         let change = if let Some((route, action)) = row {
             let Some(charge) = retained_route_bytes(route, size_of::<Announcement>())
-                .filter(|charge| *charge <= MAX_BODY_BYTES - self.body_bytes)
+                .filter(|charge| self.charge_fits(*charge))
             else {
                 return false;
             };
@@ -347,5 +352,23 @@ impl RibManager {
             changes.absent.insert(prefix);
         }
         self.initial_member_replays.ready.push_back(peer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BODY_BYTES, ReplayChanges};
+
+    #[test]
+    fn a_change_fills_the_log_body_exactly() {
+        let changes = ReplayChanges::default();
+        assert!(changes.charge_fits(MAX_BODY_BYTES - 1));
+        assert!(changes.charge_fits(MAX_BODY_BYTES));
+        assert!(!changes.charge_fits(MAX_BODY_BYTES + 1));
+        assert_eq!(
+            MAX_BODY_BYTES,
+            256 * 1024,
+            "the replay body limit is a contract"
+        );
     }
 }
