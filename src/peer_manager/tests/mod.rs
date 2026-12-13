@@ -1846,6 +1846,7 @@ fn test_negotiated_session(route_refresh: bool) -> rustbgpd_transport::Negotiate
         peer_enhanced_route_refresh: false,
         peer_extended_message: false,
         outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
+        notification_graceful_restart: false,
         graceful_restart: None,
     }
 }

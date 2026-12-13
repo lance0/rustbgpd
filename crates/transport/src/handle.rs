@@ -1383,9 +1383,6 @@ pub struct NegotiatedGracefulRestartState {
     /// Initial disconnected retention after applying the live local cap.
     /// Absent when the local GR helper is disabled.
     pub effective_retention_time: Option<u16>,
-    /// Whether RFC 8538 notification graceful restart is negotiated for this
-    /// session: both speakers advertised the N bit.
-    pub notification_graceful_restart: bool,
 }
 
 /// Authoritative negotiation values for the current Established session.
@@ -1422,6 +1419,9 @@ pub struct NegotiatedSessionState {
     /// Maximum BGP message size this session may send to the peer. This is
     /// directional: the peer's Extended Messages capability controls it.
     pub outbound_max_message_bytes: u16,
+    /// Both sides advertised RFC 8538 notification support, independent of
+    /// the families the neighbor itself can preserve.
+    pub notification_graceful_restart: bool,
     /// Usable peer Graceful Restart coverage, when any exists.
     pub graceful_restart: Option<NegotiatedGracefulRestartState>,
 }

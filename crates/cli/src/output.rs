@@ -646,6 +646,8 @@ pub struct JsonNegotiatedSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outbound_max_message_bytes: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_graceful_restart: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub graceful_restart: Option<JsonNegotiatedGracefulRestart>,
 }
 
@@ -656,8 +658,6 @@ pub struct JsonNegotiatedGracefulRestart {
     pub peer_restart_time_seconds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_retention_time_seconds: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub notification_graceful_restart: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -2301,11 +2301,11 @@ mod tests {
                 peer_enhanced_route_refresh: Some(false),
                 peer_extended_message: Some(false),
                 outbound_max_message_bytes: Some(4096),
+                notification_graceful_restart: Some(false),
                 graceful_restart: Some(JsonNegotiatedGracefulRestart {
                     peer_families: vec!["ipv4_unicast".to_string()],
                     peer_restart_time_seconds: Some(0),
                     effective_retention_time_seconds: None,
-                    notification_graceful_restart: Some(false),
                 }),
             }),
             peer_group: "rs-clients".to_string(),
@@ -2537,7 +2537,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            value["negotiated_session"]["graceful_restart"]["notification_graceful_restart"],
+            value["negotiated_session"]["notification_graceful_restart"],
             false
         );
         let negotiated = detail.negotiated_session.as_mut().unwrap();

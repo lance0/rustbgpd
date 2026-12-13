@@ -122,13 +122,13 @@
         "peer_families-value"
       ],
       "peer_restart_time_seconds": 0,
-      "effective_retention_time_seconds": 103,
-      "notification_graceful_restart": true
+      "effective_retention_time_seconds": 103
     },
     "peer_route_refresh": true,
     "peer_enhanced_route_refresh": false,
     "peer_extended_message": true,
     "outbound_max_message_bytes": 109,
+    "notification_graceful_restart": true,
     "local_address": "fe80::1",
     "keepalive_interval_seconds": 0
   },
