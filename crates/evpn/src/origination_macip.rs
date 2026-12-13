@@ -183,6 +183,8 @@ pub struct LocalMacIpOriginator {
     rd: RouteDistinguisher,
     ethernet_tag: EthernetTagId,
     by_key: BTreeMap<MacIpKey, LocalMacIpOriginationState>,
+    #[cfg(test)]
+    lookup_entries_visited: std::sync::atomic::AtomicUsize,
 }
 
 impl LocalMacIpOriginator {
@@ -195,6 +197,8 @@ impl LocalMacIpOriginator {
             rd,
             ethernet_tag: EthernetTagId(0),
             by_key: BTreeMap::new(),
+            #[cfg(test)]
+            lookup_entries_visited: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -296,6 +300,20 @@ impl LocalMacIpOriginator {
             mac,
             ip: Some(ip),
         }
+    }
+
+    /// Currently-advertised `(MAC, IP)` route keys for `mac`, using a range
+    /// lookup over the MAC-ordered key space.
+    pub fn outstanding_keys_for_mac(
+        &self,
+        mac: MacAddress,
+    ) -> impl Iterator<Item = EvpnRouteKey> + '_ {
+        self.by_key.range(mac_ip_range(mac)).filter_map(|(_, s)| {
+            #[cfg(test)]
+            self.lookup_entries_visited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            s.originated_key
+        })
     }
 
     /// Snapshot of the currently-advertised set, suitable for the
@@ -471,10 +489,10 @@ impl LocalMacIpOriginator {
     /// the contention history to reset.
     pub fn on_local_mac_aged(&mut self, mac: MacAddress) -> Vec<OriginationAction> {
         let mut out = Vec::new();
-        for (k, state) in &mut self.by_key {
-            if k.mac != mac {
-                continue;
-            }
+        for (_k, state) in self.by_key.range_mut(mac_ip_range(mac)) {
+            #[cfg(test)]
+            self.lookup_entries_visited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             state.yielded_to = None;
             if let Some(key) = state.originated_key.take() {
                 out.push(OriginationAction::Withdraw { mac, key });
@@ -504,10 +522,10 @@ impl LocalMacIpOriginator {
     ) -> Vec<OriginationAction> {
         let mut out = Vec::new();
         let (rd, ethernet_tag) = (self.rd, self.ethernet_tag);
-        for (k, state) in &mut self.by_key {
-            if k.mac != mac {
-                continue;
-            }
+        for (k, state) in self.by_key.range_mut(mac_ip_range(mac)) {
+            #[cfg(test)]
+            self.lookup_entries_visited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if state.originated_key.is_none() && state.yielded_to.is_none() {
                 continue;
             }
@@ -1286,5 +1304,301 @@ mod tests {
             unchanged.is_empty(),
             "second (MAC, IP) ratchet must be untouched"
         );
+    }
+
+    #[test]
+    fn local_mac_age_and_move_work_per_host_stays_flat_from_1000_to_10000_hosts() {
+        use std::sync::atomic::Ordering;
+
+        let make_mac = |i: usize| {
+            let n = u64::try_from(i + 1).unwrap();
+            MacAddress::new([
+                0x02,
+                0x00,
+                ((n >> 24) & 0xff) as u8,
+                ((n >> 16) & 0xff) as u8,
+                ((n >> 8) & 0xff) as u8,
+                (n & 0xff) as u8,
+            ])
+        };
+        let make_v4 = |i: usize| {
+            let n = u32::try_from(i + 1).unwrap();
+            IpAddr::V4(Ipv4Addr::new(
+                10,
+                ((n >> 16) & 0xff) as u8,
+                ((n >> 8) & 0xff) as u8,
+                (n & 0xff) as u8,
+            ))
+        };
+        let make_v6 = |i: usize| {
+            let n = u128::try_from(i + 1).unwrap();
+            IpAddr::V6(Ipv6Addr::from(
+                0x2001_0db8_0000_0000_0000_0000_0000_0000u128 | n,
+            ))
+        };
+
+        let measure = |host_count: usize| -> usize {
+            let mut o = fresh();
+            for i in 0..host_count {
+                let m = make_mac(i);
+                let _ = o.on_local_ip_learned(m, make_v4(i), false, None);
+                let _ = o.on_local_ip_learned(m, make_v6(i), false, None);
+            }
+            o.lookup_entries_visited.store(0, Ordering::Relaxed);
+            let sample = 10;
+            for k in 0..sample {
+                let idx = (k * host_count) / sample;
+                let m = make_mac(idx);
+                let keys: Vec<_> = o.outstanding_keys_for_mac(m).collect();
+                assert_eq!(keys.len(), 2);
+                let moved = o.on_local_mac_moved(m, None);
+                assert_eq!(moved.len(), 2);
+                let aged = o.on_local_mac_aged(m);
+                assert_eq!(aged.len(), 2);
+            }
+            o.lookup_entries_visited.load(Ordering::Relaxed) / sample
+        };
+
+        let per_host_1000 = measure(1_000);
+        let per_host_10000 = measure(10_000);
+        assert_eq!(
+            per_host_1000, per_host_10000,
+            "per-host entries visited must stay flat from 1,000 ({per_host_1000}) to 10,000 ({per_host_10000}) hosts"
+        );
+        assert_eq!(
+            per_host_1000, 6,
+            "expected 2 entries visited each on lookup, move, and age per 2-IP host, got {per_host_1000}"
+        );
+    }
+
+    #[test]
+    fn mac_ip_range_bounds_isolate_neighbor_and_extreme_macs_across_ipv4_and_ipv6() {
+        let mut o = fresh();
+        let lowest = MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let lowest_next = MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let mid_prev = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xfe]);
+        let mid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xff]);
+        let mid_next = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        let highest_prev = MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+        let highest = MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let all_macs = [
+            lowest,
+            lowest_next,
+            mid_prev,
+            mid,
+            mid_next,
+            highest_prev,
+            highest,
+        ];
+        let extreme_ips = [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::BROADCAST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6(Ipv6Addr::from(u128::MAX)),
+        ];
+
+        for m in all_macs {
+            for ip in extreme_ips {
+                let _ = o.on_local_ip_learned(m, ip, false, None);
+            }
+        }
+
+        // Verify lookup, move, and age on lowest, interior carry boundary, and highest MAC
+        // never touch or return any neighboring MAC's keys.
+        for target in [lowest, mid, highest] {
+            let expected: Vec<_> = o
+                .outstanding_keys()
+                .filter_map(|(k, key)| (k.mac == target).then_some(key))
+                .collect();
+            let got: Vec<_> = o.outstanding_keys_for_mac(target).collect();
+            assert_eq!(got, expected, "lookup mismatch for {target}");
+            assert_eq!(got.len(), extreme_ips.len());
+
+            let moved = o.on_local_mac_moved(target, None);
+            assert_eq!(moved.len(), extreme_ips.len());
+            assert!(
+                moved
+                    .iter()
+                    .all(|a| matches!(a, OriginationAction::Inject { mac, .. } if *mac == target))
+            );
+
+            let aged = o.on_local_mac_aged(target);
+            assert_eq!(aged.len(), extreme_ips.len());
+            assert!(
+                aged.iter().all(
+                    |a| matches!(a, OriginationAction::Withdraw { mac, .. } if *mac == target)
+                )
+            );
+            assert!(o.outstanding_keys_for_mac(target).next().is_none());
+        }
+
+        // All four untouched neighbors must still have every IP advertising at seq 0.
+        for untouched in [lowest_next, mid_prev, mid_next, highest_prev] {
+            assert_eq!(
+                o.outstanding_keys_for_mac(untouched).count(),
+                extreme_ips.len(),
+                "neighbor {untouched} must remain untouched"
+            );
+            assert_eq!(o.sequence_for_mac(untouched), Some(0));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential oracle compares range lookup against inline full-scan loops across five event types"
+    )]
+    fn range_lookup_matches_full_scan_oracle_across_random_sequences() {
+        let macs = [
+            MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xfe]),
+            MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xff]),
+            MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]),
+            MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]),
+            MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        ];
+        let ips = [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::BROADCAST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6(Ipv6Addr::from(u128::MAX)),
+        ];
+
+        for seed in [1_u64, 7, 42, 1337, 99_991] {
+            let mut rng = seed;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut o = fresh();
+            let mut o_ref = fresh();
+
+            for step in 0..400 {
+                let m = macs[usize::try_from(next_u64() % (macs.len() as u64)).unwrap()];
+                let ip = ips[usize::try_from(next_u64() % (ips.len() as u64)).unwrap()];
+                match next_u64() % 5 {
+                    0 => {
+                        let got = o.on_local_ip_learned(m, ip, false, None);
+                        let expected = o_ref.on_local_ip_learned(m, ip, false, None);
+                        assert_eq!(got, expected, "seed={seed} step={step} learn mismatch");
+                    }
+                    1 => {
+                        let got = o.on_local_ip_aged(m, ip);
+                        let expected = o_ref.on_local_ip_aged(m, ip);
+                        assert_eq!(got, expected, "seed={seed} step={step} ip-age mismatch");
+                    }
+                    2 => {
+                        // Reference full-scan implementation of on_local_mac_aged.
+                        let mut expected = Vec::new();
+                        for (k, state) in &mut o_ref.by_key {
+                            if k.mac != m {
+                                continue;
+                            }
+                            state.yielded_to = None;
+                            if let Some(key) = state.originated_key.take() {
+                                expected.push(OriginationAction::Withdraw { mac: m, key });
+                            }
+                        }
+                        let got = o.on_local_mac_aged(m);
+                        assert_eq!(
+                            got, expected,
+                            "seed={seed} step={step} age mismatch for {m}"
+                        );
+                    }
+                    3 => {
+                        // Reference full-scan implementation of on_local_mac_moved.
+                        let contender_seq = if next_u64().is_multiple_of(3) {
+                            Some(u32::try_from(step % 5).unwrap())
+                        } else {
+                            None
+                        };
+                        let mut expected = Vec::new();
+                        let (rd, ethernet_tag) = (o_ref.rd, o_ref.ethernet_tag);
+                        for (k, state) in &mut o_ref.by_key {
+                            if k.mac != m {
+                                continue;
+                            }
+                            if state.originated_key.is_none() && state.yielded_to.is_none() {
+                                continue;
+                            }
+                            let contender = state.last_seen_remote_seq.max(contender_seq);
+                            state.our_seq = contender
+                                .map_or(state.our_seq, |remote| remote.max(state.our_seq))
+                                .saturating_add(1);
+                            let key = match (state.originated_key, state.yielded_to) {
+                                (Some(key), _) => key,
+                                (None, Some(contender))
+                                    if contender.still_wins(state.our_seq, state.sticky) =>
+                                {
+                                    continue;
+                                }
+                                (None, _) => {
+                                    let key = EvpnRouteKey::MacIp {
+                                        rd,
+                                        ethernet_tag,
+                                        mac: m,
+                                        ip: Some(k.ip),
+                                    };
+                                    state.yielded_to = None;
+                                    state.originated_key = Some(key);
+                                    key
+                                }
+                            };
+                            expected.push(OriginationAction::Inject {
+                                mac: m,
+                                mobility_seq: state.rendered_seq(),
+                                sticky: state.sticky,
+                                key,
+                            });
+                        }
+                        let got = o.on_local_mac_moved(m, contender_seq);
+                        assert_eq!(
+                            got, expected,
+                            "seed={seed} step={step} move mismatch for {m}"
+                        );
+                    }
+                    _ => {
+                        let view = if next_u64().is_multiple_of(2) {
+                            Some(RemoteMacIpView {
+                                mac: m,
+                                ip,
+                                mobility_sequence: Some(u32::try_from(step + 10).unwrap()),
+                                sticky: false,
+                                next_hop: ipa("10.0.0.99"),
+                                esi: EthernetSegmentIdentifier::ZERO,
+                            })
+                        } else {
+                            None
+                        };
+                        let got = o.on_remote_ip_changed(m, ip, view.as_ref(), local_ip());
+                        let expected = o_ref.on_remote_ip_changed(m, ip, view.as_ref(), local_ip());
+                        assert_eq!(got, expected, "seed={seed} step={step} remote mismatch");
+                    }
+                }
+
+                assert_eq!(
+                    o.by_key, o_ref.by_key,
+                    "seed={seed} step={step} state diverged"
+                );
+                for &check_mac in &macs {
+                    let full_scan: Vec<_> = o_ref
+                        .outstanding_keys()
+                        .filter_map(|(k, key)| (k.mac == check_mac).then_some(key))
+                        .collect();
+                    let range_lookup: Vec<_> = o.outstanding_keys_for_mac(check_mac).collect();
+                    assert_eq!(
+                        range_lookup, full_scan,
+                        "seed={seed} step={step} lookup mismatch for {check_mac}"
+                    );
+                }
+            }
+        }
     }
 }
