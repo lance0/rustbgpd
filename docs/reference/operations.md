@@ -5601,8 +5601,9 @@ all-peers toggle:
   after it reconnects.
 
 The command returns once every live session has accepted the toggle (a
-session that could not is reported as a failure; it picks the toggle up when
-it next starts). The re-emission of routes already in `AdjRibOut`, which puts
+session that times out or cannot accept it keeps its previous setting and is
+reported as a failure; re-running the command is safe, and it also picks the
+toggle up when it next starts). The re-emission of routes already in `AdjRibOut`, which puts
 the change on the wire without waiting for an unrelated RIB event, follows in
 the background: one peer at a time, each after the RIB finished the previous
 one, so the peers' own route updates are not held behind every replay. A reload

@@ -446,7 +446,11 @@ async fn export_profile_generation_changes_once_per_wire_runtime_mutation() {
         let (reply, done) = oneshot::channel();
         assert_eq!(
             session
-                .handle_command(PeerCommand::UpdateGracefulShutdown { enabled, reply })
+                .handle_command(PeerCommand::UpdateGracefulShutdown {
+                    enabled,
+                    ticket: crate::CommandTicket::default(),
+                    reply,
+                })
                 .await,
             ControlFlow::Continue(())
         );

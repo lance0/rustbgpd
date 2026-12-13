@@ -897,6 +897,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
             },
             _ => PeerCommand::UpdateGracefulShutdown {
                 enabled: true,
+                ticket: crate::CommandTicket::default(),
                 reply,
             },
         };
@@ -1005,6 +1006,7 @@ async fn parked_mutation_then_close(command: PeerCommand, expected_subcode: u8) 
     commands
         .try_send(PeerCommand::UpdateGracefulShutdown {
             enabled: true,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .unwrap();
@@ -1164,6 +1166,7 @@ async fn rib_park_holds_orf_update_and_observes_following_stop() {
     commands
         .try_send(PeerCommand::UpdateGracefulShutdown {
             enabled: true,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .unwrap();

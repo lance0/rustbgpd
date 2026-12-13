@@ -4006,7 +4006,7 @@ async fn detached_snapshot_lets_the_reload_finish_while_a_session_reply_is_held(
     resume.send(()).unwrap();
 
     let (command, resume) = first.observed.recv().await.unwrap();
-    let PeerCommand::UpdateGracefulShutdown { enabled, reply } = command else {
+    let PeerCommand::UpdateGracefulShutdown { enabled, reply, .. } = command else {
         panic!("expected the graceful-shutdown update");
     };
     assert!(enabled);

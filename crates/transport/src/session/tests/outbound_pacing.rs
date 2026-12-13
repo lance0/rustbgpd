@@ -1111,6 +1111,7 @@ async fn outbound_pacing_keeps_original_snapshot_across_config_publication() {
     let _ = session
         .handle_command(PeerCommand::UpdateGracefulShutdown {
             enabled: true,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
