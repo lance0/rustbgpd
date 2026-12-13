@@ -207,8 +207,8 @@ impl PeerManager {
     /// Whether the range that accepted a dynamic member still selects it for
     /// an RFC 4724 §4.2 graceful-restart reconnect, outside a staged config
     /// transaction. Static and interface-only neighbors are always admitted
-    /// here (their admission gates run separately). This is the whole check
-    /// at accept, ahead of the accept rate: it resolves no configuration.
+    /// here (their admission gates run separately). Resolves no
+    /// configuration, so an accept checks it ahead of the accept rate.
     fn dynamic_takeover_in_range(
         &self,
         peer_key: &PeerKey,
@@ -236,8 +236,9 @@ impl PeerManager {
     /// [`Self::dynamic_takeover_in_range`], and, since the new session starts
     /// from the member's running settings, a fresh accept must resolve to
     /// those settings. Otherwise the old session ends on its own and the next
-    /// accept takes the current ones. Compiles the group's policies, so it
-    /// runs at the reconnect's promotion, not at its accept.
+    /// accept takes the current ones. Compiles the group's policies, so an
+    /// accept runs it last, after the accept rate; it runs again at the
+    /// reconnect's promotion, for an edit made in between.
     fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
         if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
@@ -1069,12 +1070,22 @@ impl PeerManager {
                 // side sees the old connection fail. The candidate reads the
                 // OPEN off this actor; its verdict decides whether the old
                 // session is closed as a graceful-restart loss. For a dynamic
-                // member this is another dynamic accept, and its OPEN also
-                // decides whether the member's settings are still current.
-                if self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic)
-                    && !self.admit_dynamic_accept(peer_ip)
+                // member this is another dynamic accept, unless a candidate is
+                // already pending, which drops it below. Refused here, the
+                // connection closes before our OPEN: a NOTIFICATION could
+                // make the peer back off.
+                if self
+                    .peers
+                    .get(&peer_key)
+                    .is_some_and(|m| m.is_dynamic && m.pending_inbound.is_none())
                 {
-                    return;
+                    if !self.admit_dynamic_accept(peer_ip) {
+                        return;
+                    }
+                    if !self.dynamic_takeover_admitted(&peer_key) {
+                        info!(peer = %peer_addr, "inbound connection for established peer whose settings changed, dropping");
+                        return;
+                    }
                 }
                 info!(peer = %peer_addr, "inbound connection for established graceful-restart peer, reading its OPEN");
                 self.spawn_pending_inbound(

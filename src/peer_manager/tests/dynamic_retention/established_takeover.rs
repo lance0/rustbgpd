@@ -905,9 +905,9 @@ async fn edit_group(
 
 /// The promoted session starts from the member's running settings. An edit
 /// already applied to the live member leaves the takeover available; one that
-/// applies on the next session refuses it at the reconnect's OPEN, whether it
-/// lands before or after the accept. The old session then ends on its own and
-/// the next accept takes the new settings.
+/// applies on the next session refuses it, at the candidate's OPEN when it
+/// lands in between and before any OPEN afterwards. The old session then ends
+/// on its own and the next accept takes the new settings.
 #[tokio::test]
 async fn takeover_is_refused_once_the_group_has_settings_for_the_next_session() {
     let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
@@ -940,13 +940,9 @@ async fn takeover_is_refused_once_the_group_has_settings_for_the_next_session() 
     assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
 
-    let (mut dropped, _) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    let mut dropped = accept_at(&mut mgr, MEMBER).await;
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
-    let sent = read_to_close(&mut dropped).await;
-    assert!(
-        !sent.iter().any(|m| matches!(m, Message::Keepalive)),
-        "{sent:?}"
-    );
+    assert_closed_without_a_byte(&mut dropped).await;
     assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
     assert!(mgr.peers[&key(MEMBER)].handle().is_established());
     rib_task.abort();
@@ -1453,43 +1449,64 @@ async fn old_sessions_end_under_a_bfd_hold_closes_the_reconnect() {
     rib_task.abort();
 }
 
-/// The accept checks the range and then the rate, and leaves the settings
-/// comparison, which compiles the group's policies, to the reconnect's OPEN.
-/// After an edit that comparison would refuse, an accept within the rate
-/// still becomes a candidate and one over it is counted as rate-limited.
+/// The accept checks the range, that no candidate is pending, the rate, and
+/// last the settings comparison, which compiles the group's policies. After
+/// an edit that comparison refuses, an accept within the rate closes before
+/// our OPEN, and one over it is counted as rate-limited, not compared. Only a
+/// connection that could become the candidate spends a token.
 #[tokio::test]
-async fn accept_checks_the_rate_without_resolving_the_group() {
+async fn accept_compares_the_settings_only_within_the_rate() {
     let (mut mgr, _rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
     mgr.inbound_admission = crate::peer_manager::admission::InboundAdmission::from_config(
         &crate::config::InboundAdmissionConfig {
             enabled: true,
             rate_per_minute: 1,
-            burst: 2,
+            burst: 3,
             ..crate::config::InboundAdmissionConfig::default()
         },
     );
-    let limited =
-        || crate::peer_manager::tests::inbound_drop_metric(&metrics, "rate_limited").unwrap_or(0.0);
+    let limited = || crate::peer_manager::tests::inbound_drop_metric(&metrics, "rate_limited");
     let mut old = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut old).await;
-    edit_group(&mut mgr, |group| group.hold_time = Some(30)).await;
 
-    // Outside its range the connection is no takeover case: no token.
+    // No token: outside the range, or beside a pending candidate.
     let ranges = std::mem::take(&mut mgr.dynamic_ranges);
     let mut unmatched = accept_at(&mut mgr, MEMBER).await;
-    assert_eq!(read_to_close(&mut unmatched).await.len(), 0);
+    assert_closed_without_a_byte(&mut unmatched).await;
     mgr.dynamic_ranges = ranges;
+    let mut pending = accept_at(&mut mgr, MEMBER).await;
+    let candidate = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("the second token admits a candidate")
+        .session_id;
+    let mut extra = accept_at(&mut mgr, MEMBER).await;
+    assert_closed_without_a_byte(&mut extra).await;
 
-    start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
-    assert!(
-        mgr.peers[&key(MEMBER)].handle().is_established(),
-        "the comparison at the OPEN keeps the old session"
-    );
-    assert!((limited() - 0.0).abs() < f64::EPSILON);
+    // An edit between the accept and the OPEN refuses the reconnect there.
+    edit_group(&mut mgr, |group| group.hold_time = Some(30)).await;
+    answer_open(&mut mgr, &mut pending, candidate).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    assert_eq!(limited(), Some(0.0));
+
+    let mut within = accept_at(&mut mgr, MEMBER).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    assert_closed_without_a_byte(&mut within).await;
+    assert_eq!(limited(), Some(0.0), "the third token was left for it");
 
     let mut over = accept_at(&mut mgr, MEMBER).await;
-    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
-    assert_eq!(read_to_close(&mut over).await.len(), 0);
-    assert!((limited() - 1.0).abs() < f64::EPSILON);
+    assert_closed_without_a_byte(&mut over).await;
+    assert_eq!(limited(), Some(1.0));
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
     rib_task.abort();
+}
+
+/// The connection ends with nothing from us: no OPEN and no NOTIFICATION.
+async fn assert_closed_without_a_byte(stream: &mut TcpStream) {
+    let mut sent = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut sent))
+        .await
+        .expect("the connection closes")
+        .expect("it closes cleanly");
+    assert!(sent.is_empty(), "{sent:?}");
 }
