@@ -5286,9 +5286,11 @@ leaves the prior committed model authoritative; it does not undo earlier
 primitive commits. SIGHUP still fences that partial sequence for recovery.
 
 `ApplyEvpnRuntime` changes only the running EVPN model. It isn't written to
-the configuration file. The next SIGHUP without neighbor, peer-group, policy
-or dataset changes returns the model to the file, even if the file didn't
-change; a SIGHUP with such changes leaves the running model in place. To keep
+the configuration file. A reload on the [sequential route](configuration.md#sighup-reload)
+returns the model to the file, even if the file didn't change. A file without
+neighbor, peer-group, policy or dataset changes always takes that route; with
+such changes it usually takes the generation route, which leaves the running
+model in place. `rbgp config last-reload` shows the route that was used. To keep
 a change, put it in the configuration file too. Restart-required identity
 changes still need a restart, and configuration transactions don't manage the
 EVPN tables.
