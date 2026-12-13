@@ -1509,3 +1509,167 @@ async fn interface_grace_deleted_before_first_binding_is_not_inherited_by_a_read
     assert!(manager.next_eor_hold_deadline().is_none());
     assert!(peer.release());
 }
+
+/// Inside a planned-restart `EoR` grace window (before the initial End-of-RIB
+/// has gone out), both the first and a second `IMMEDIATE` ORF update take
+/// effect at once (withdrawing newly denied routes and announcing newly
+/// permitted routes) without emitting `BoRR`/`EoRR` or an early `EoR`. Once
+/// the grace window ends and emits the single initial `EoR`, a subsequent
+/// `IMMEDIATE` ORF uses the `BoRR`/`EoRR` refresh path.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises first, second, grace-release, and post-EoR IMMEDIATE ORF transitions for both ERR modes"
+)]
+async fn immediate_orf_updates_apply_immediately_under_eor_grace() {
+    use rustbgpd_wire::{
+        AddressPrefixOrf, OrfAction, OrfMatch, RouteRefreshSubtype, WhenToRefresh,
+    };
+
+    for enhanced in [true, false] {
+        let metrics = BgpMetrics::new();
+        let mut manager = manager_with(&metrics);
+        let (mut messages, mut rx) = session_messages(UPSTREAM, 1, HELPER, vec![V4], 64);
+        if let RibUpdate::SetPeerGracefulRestartContext {
+            peer_enhanced_refresh,
+            ..
+        } = &mut messages[0]
+        {
+            *peer_enhanced_refresh = enhanced;
+        }
+        if let RibUpdate::PeerUp {
+            negotiated_orf_recv,
+            ..
+        } = &mut messages[1]
+        {
+            *negotiated_orf_recv = vec![V4];
+        }
+        for message in messages {
+            manager.handle_update(message);
+        }
+        inject(&mut manager, KEPT);
+        inject(&mut manager, 9);
+        assert!(
+            rx.try_recv().is_err(),
+            "ORF gate holds routes before first filter"
+        );
+
+        let p_kept = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, KEPT), 32));
+        let p_nine = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32));
+        let remove_all = AddressPrefixOrf {
+            action: OrfAction::RemoveAll,
+            match_: OrfMatch::Permit,
+            sequence: 0,
+            min_len: 0,
+            max_len: 0,
+            prefix: None,
+        };
+        let permit_host = |octet| AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 1,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::new(203, 0, 113, octet),
+                32,
+            ))),
+        };
+        let push = |manager: &mut RibManager, octet| {
+            let (reply, mut r) = oneshot::channel();
+            manager.handle_update(RibUpdate::PeerOrfUpdate {
+                peer: UPSTREAM,
+                session_id: 1,
+                afi: V4.0,
+                safi: V4.1,
+                when: WhenToRefresh::Immediate,
+                groups: vec![vec![remove_all, permit_host(octet)]],
+                reply,
+            });
+            r.try_recv().unwrap().unwrap();
+        };
+
+        // First IMMEDIATE permits .7 -> announced at once, grace still holds EoR, no BoRR/EoRR.
+        push(&mut manager, KEPT);
+        let first: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(
+            first
+                .iter()
+                .flat_map(|u| u.announce.iter().map(|r| r.prefix))
+                .collect::<Vec<_>>(),
+            vec![p_kept],
+            "enhanced={enhanced}: first IMMEDIATE announces .7"
+        );
+        assert!(first.iter().all(|u| u.end_of_rib.is_empty()));
+        assert!(first.iter().all(|u| u.refresh_markers.is_empty()));
+
+        // Second IMMEDIATE permits .9 only while grace is STILL open -> .7 withdrawn
+        // and .9 announced immediately without waiting for the grace window to expire.
+        push(&mut manager, 9);
+        let second: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(
+            second
+                .iter()
+                .flat_map(|u| u.unicast_withdrawals().map(|(p, _)| *p))
+                .collect::<Vec<_>>(),
+            vec![p_kept],
+            "enhanced={enhanced}: second IMMEDIATE under grace must withdraw .7 at once"
+        );
+        assert_eq!(
+            second
+                .iter()
+                .flat_map(|u| u.announce.iter().map(|r| r.prefix))
+                .collect::<Vec<_>>(),
+            vec![p_nine],
+            "enhanced={enhanced}: second IMMEDIATE under grace must announce .9 at once"
+        );
+        assert!(second.iter().all(|u| u.end_of_rib.is_empty()));
+        assert!(second.iter().all(|u| u.refresh_markers.is_empty()));
+
+        // Grace ends -> single initial EoR, no BoRR/EoRR.
+        release(&mut manager).await;
+        for _ in 0..4 {
+            manager.resync_dirty_peers_bounded();
+        }
+        let released: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(
+            released
+                .iter()
+                .flat_map(|u| u.end_of_rib.iter().copied())
+                .collect::<Vec<_>>(),
+            vec![V4],
+            "enhanced={enhanced}: grace release emits exactly one initial EoR"
+        );
+        assert!(released.iter().all(|u| u.refresh_markers.is_empty()));
+
+        // Third IMMEDIATE after initial EoR -> uses the family refresh path with no trailing EoR.
+        // The RIB always attaches BoRR/EoRR markers to refresh answers; transport emits them on
+        // the wire only when the peer negotiated Enhanced Route Refresh.
+        push(&mut manager, KEPT);
+        let third: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(third.len(), 1);
+        assert_eq!(
+            third[0].refresh_markers,
+            vec![
+                (V4.0, V4.1, RouteRefreshSubtype::BoRR),
+                (V4.0, V4.1, RouteRefreshSubtype::EoRR),
+            ]
+        );
+        assert_eq!(third[0].end_of_rib, [] as [(Afi, Safi); 0]);
+        assert_eq!(
+            third[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![p_nine]
+        );
+        assert_eq!(
+            third[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![p_kept]
+        );
+    }
+}
