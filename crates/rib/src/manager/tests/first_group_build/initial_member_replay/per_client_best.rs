@@ -805,7 +805,7 @@ fn outbound_limit_transitions_mid_initial_replay() {
                 }
                 Edit::Raised | Edit::Removed => {
                     apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
-                    while !paced.manager.outbound_blocking(peer, FAMILY.0) {
+                    while paced.replaying() && !paced.manager.outbound_blocking(peer, FAMILY.0) {
                         paced.turn();
                     }
                     assert!(paced.replaying(), "{shape:?} {edit:?}");
@@ -861,7 +861,7 @@ fn start_delayed_recovery_replay(peer: PeerId) -> Run {
         paced.turn();
     }
     apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
-    while !paced.manager.outbound_blocking(peer, FAMILY.0) {
+    while paced.replaying() && !paced.manager.outbound_blocking(peer, FAMILY.0) {
         paced.turn();
     }
     assert!(paced.replaying());
