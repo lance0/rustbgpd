@@ -637,42 +637,116 @@ async fn gr_expiry_keeps_a_row_refreshed_by_a_deferred_session_above_the_page_si
     assert!(m.outbound_peers.contains_key(&p));
 }
 
-/// A second restart during LLGR retention starts a GR wait for the same
-/// source. The original LLGR deadline still purges every LLGR-stale row,
-/// and that GR wait (with its own deadline) survives.
-#[tokio::test]
-async fn llgr_expiry_during_a_second_restart_sweeps_rows_and_keeps_the_gr_wait() {
-    let (_tx, rx) = mpsc::channel(8);
-    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+fn refresh_first_row(session: u64) -> RibUpdate {
+    super::super::lifecycle::test_session_routes_received(
+        peer_v4(SOURCE),
+        session,
+        vec![make_route(prefix(0), SOURCE)],
+    )
+}
+
+fn second_restart(m: &mut RibManager, refresh: bool) {
     let p = peer_v4(SOURCE);
-    register_test_peer(&mut m, p, 0);
-    seed(&mut m, Shape::Grouped, PAGED_ROWS);
-    let family = ipv4_sendable();
-    m.handle_update(gr_with_llgr(p, 2, family.clone(), family.clone(), 20));
-    m.sweep_gr_stale(p);
-    assert!(m.llgr_peers.contains_key(&p), "promoted to LLGR");
     m.handle_update(registering_peer_up(p, 1));
-    let mut second = gr_with_llgr(p, 100, family.clone(), family, 20);
-    let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut second else {
-        unreachable!()
-    };
-    *session_id = 1;
+    if refresh {
+        m.handle_update(refresh_first_row(1));
+        drain_route_chunks(m);
+    }
+    let mut second = gr_with_llgr(p, 100, ipv4_sendable(), ipv4_sendable(), 20);
+    if let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut second {
+        *session_id = 1;
+    }
     m.handle_update(second);
-    assert!(m.gr_peers.contains_key(&p));
+    let family = (Afi::Ipv4, Safi::Unicast);
+    assert_eq!(m.ribs[&p].gr_stale_family_len(family), usize::from(refresh));
     assert_eq!(
-        m.ribs[&p].retained_family_len((Afi::Ipv4, Safi::Unicast), true),
-        PAGED_ROWS as usize
+        m.ribs[&p].retained_family_len(family, true),
+        PAGED_ROWS as usize - usize::from(refresh)
     );
-    assert!(m.can_detach_reset_input(p));
+}
 
-    m.sweep_expired_llgr_stale(tokio::time::Instant::now() + Duration::from_secs(3600));
+/// The second restart cannot outlive the original LLST, with or without
+/// refreshed rows. Events arriving during the purge follow its withdrawals.
+#[tokio::test(start_paused = true)]
+async fn llgr_expiry_during_a_second_restart_pages_before_session_events() {
+    for reconnect in [false, true] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let p = peer_v4(SOURCE);
+        let mut observer = gr_llgr_source_with_observer(&mut m, PAGED_ROWS);
+        second_restart(&mut m, reconnect);
+        while observer.try_recv().is_ok() {}
+        tokio::time::advance(Duration::from_secs(10)).await;
+        observe_input_work(&mut m);
+        m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+        assert!(m.source_departure.is_some());
+        assert_eq!(m.next_gr_deadline(), None);
+        assert_eq!(m.next_llgr_deadline(), None);
 
-    assert!(m.source_departure.is_none());
-    assert_eq!(m.ribs.get(&p).map(AdjRibIn::len), Some(0));
-    assert!(m.loc_rib.get(&Prefix::V4(prefix(0))).is_none());
-    assert_eq!(m.llgr_stale_deadlines.for_peer(p), []);
-    assert!(m.gr_peers.contains_key(&p));
-    assert!(m.gr_stale_deadlines.contains_key(&p));
+        let mut withdrawn = BTreeSet::new();
+        let mut sender = Some(tx);
+        let mut actor = Box::pin(m.run_actor());
+        let mut announced = false;
+        let end = poll_fn(|cx| {
+            let state = actor.as_mut().poll(cx);
+            let work = INPUT_WORK.replace([0; 2]);
+            assert!(
+                work.iter().all(|&n| n <= ROUTES_RECEIVED_CHUNK_SIZE),
+                "{work:?}"
+            );
+            while let Ok(update) = observer.try_recv().map(delivered) {
+                for &(key, _) in update.unicast_withdrawals() {
+                    assert!(withdrawn.insert(key), "duplicate withdrawal");
+                }
+                for row in update.announce.iter() {
+                    assert_eq!(withdrawn.len(), PAGED_ROWS as usize);
+                    assert_eq!(row.prefix, Prefix::V4(prefix(0)));
+                    assert!(!row.is_stale && !row.is_llgr_stale);
+                    announced = true;
+                }
+            }
+            if !withdrawn.is_empty()
+                && let Some(tx) = sender.take()
+            {
+                assert!(withdrawn.len() < PAGED_ROWS as usize);
+                if reconnect {
+                    tx.try_send(registering_peer_up(p, 2)).unwrap();
+                    tx.try_send(refresh_first_row(2)).unwrap();
+                    tx.try_send(RibUpdate::EndOfRib {
+                        peer: p,
+                        session_id: 2,
+                        afi: Afi::Ipv4,
+                        safi: Safi::Unicast,
+                    })
+                    .unwrap();
+                } else {
+                    tx.try_send(RibUpdate::PeerDeleted {
+                        peer: p,
+                        label: None,
+                        keep_series: false,
+                    })
+                    .unwrap();
+                }
+                tx.try_send(RibUpdate::LateSessionEnd(Box::new(
+                    super::super::timer_cutoffs::restart(SOURCE, 1, 100, 360),
+                )))
+                .unwrap();
+            }
+            state
+        })
+        .await;
+        assert_eq!(withdrawn, expected_rows(PAGED_ROWS));
+        assert_eq!(announced, reconnect);
+        assert_eq!(end.current_session_id(p), reconnect.then_some(2));
+        assert_eq!(
+            end.ribs.get(&p).map_or(0, AdjRibIn::len),
+            usize::from(reconnect)
+        );
+        assert_eq!(end.loc_rib.get(&Prefix::V4(prefix(0))).is_some(), reconnect);
+        assert!(!end.gr_peers.contains_key(&p));
+        assert_eq!(end.llgr_stale_deadlines.for_peer(p), []);
+        assert_paced_fallbacks(&end.metrics, &[]);
+    }
 }
 
 /// A paged endpoint rebind withdraws under the old endpoint: every

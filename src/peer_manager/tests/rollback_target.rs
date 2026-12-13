@@ -244,3 +244,44 @@ async fn disabled_notification_replacement_requires_both_restored_chains() {
         rib_task.abort();
     }
 }
+
+impl PeerManager {
+    /// Run a single-peer no-op rollback with an armed rollback RIB budget and
+    /// return how far the deadline moved (excluding operator read service).
+    pub(in crate::peer_manager) async fn rollback_read_drain_budget_advance(
+        &mut self,
+        addr: std::net::IpAddr,
+    ) -> std::time::Duration {
+        let peer = PeerKey::new(addr, None);
+        let session_id = self.peers[&peer].session_id();
+        let prior = CapturedResolvedPolicy {
+            policy: ResolvedPeerPolicy {
+                address: addr,
+                interface: None,
+                import_policy: None,
+                export_policy: None,
+            },
+            session_id,
+            changed_import: None,
+            work: PriorPolicyWork {
+                export_owner: None,
+                import: PriorDirection {
+                    unchanged: true,
+                    pending: false,
+                },
+                export: PriorDirection {
+                    unchanged: true,
+                    pending: false,
+                },
+            },
+            adj_rib_in_may_have_moved: false,
+            known_down: true,
+        };
+        let mut ctx = context();
+        let before = ctx.rollback.deadline();
+        self.restore_resolved_policies(vec![prior], &mut ctx, false)
+            .await
+            .unwrap_or_else(|error| panic!("restore failed: {error}"));
+        ctx.rollback.deadline().saturating_duration_since(before)
+    }
+}

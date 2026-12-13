@@ -2907,6 +2907,10 @@ If that timer expires during replay, rustbgpd removes unrefreshed routes.
 Refreshed routes stay usable, but another reset before the family synchronizes
 (End-of-RIB or expiry of the applicable selection deferral timer) withdraws
 them immediately instead of starting a new retention period.
+If the session drops before synchronization and is still down when the
+original timer expires, rustbgpd withdraws all remaining stale routes of
+that family, including routes refreshed during the interrupted replay.
+Other families keep their own deadlines.
 
 ```toml
 [[neighbors]]
