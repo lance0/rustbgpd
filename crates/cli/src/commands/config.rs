@@ -1295,8 +1295,20 @@ pub(crate) fn normalize_candidate_paths(
 }
 
 fn read_candidate_toml(from_file: &str) -> Result<String, CliError> {
-    let raw = std::fs::read_to_string(from_file)
-        .map_err(|error| CliError::Argument(format!("failed to read {from_file}: {error}")))?;
+    use std::io::Read as _;
+
+    let raw = (|| -> std::io::Result<String> {
+        let mut file = std::fs::File::open(from_file)?;
+        let before = file.metadata()?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)?;
+        if before.is_file() {
+            let after = file.metadata()?;
+            rustbgpd_policy::datasets::check_unchanged_after_read(&before, &after, raw.len())?;
+        }
+        Ok(raw)
+    })()
+    .map_err(|error| CliError::Argument(format!("failed to read {from_file}: {error}")))?;
     normalize_candidate_paths(&raw, std::path::Path::new(from_file))
 }
 

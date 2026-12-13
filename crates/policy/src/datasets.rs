@@ -515,6 +515,35 @@ pub use crate::source_file::{
     MAX_BACKUP_DIRECTORY_ENTRIES, SourceFileProtection, SourceFileTarget,
 };
 
+/// Confirm the same open file did not change while its bytes were read.
+///
+/// Compares size, read byte count, and modification time across the read.
+/// Unix change time (`ctime`) is excluded because a rename over the path,
+/// `chmod`, or hard link updates `ctime` while the open descriptor's contents
+/// remain complete.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::Other`] when the file changed during the read, or
+/// any error reading the file's modification time.
+#[doc(hidden)]
+pub fn check_unchanged_after_read(
+    before: &std::fs::Metadata,
+    after: &std::fs::Metadata,
+    bytes_read: usize,
+) -> std::io::Result<()> {
+    let bytes_read = u64::try_from(bytes_read).unwrap_or(u64::MAX);
+    let changed = before.len() != after.len()
+        || after.len() != bytes_read
+        || before.modified()? != after.modified()?;
+    if changed {
+        return Err(std::io::Error::other(
+            "changed while reading; retry after the save finishes",
+        ));
+    }
+    Ok(())
+}
+
 /// Read a whole regular file holding at most `max_bytes`.
 ///
 /// External policy inputs (`.rpol` modules, dataset files) can name
@@ -524,13 +553,17 @@ pub use crate::source_file::{
 /// opened descriptor is checked again with `fstat`. The read itself is
 /// capped at `max_bytes + 1` bytes, so a file that grows after the
 /// check, or a size the kernel reports as zero, still cannot exceed
-/// the bound.
+/// the bound. After reading, the open descriptor is checked again for
+/// size, byte count, and modification time so an in-place save cannot
+/// be accepted half-written, while a file replaced by rename stays
+/// accepted.
 ///
 /// # Errors
 ///
 /// The open or read failure, [`std::io::ErrorKind::InvalidInput`] for
-/// a FIFO, device, socket or directory, and
-/// [`std::io::ErrorKind::FileTooLarge`] for a file over the bound.
+/// a FIFO, device, socket or directory,
+/// [`std::io::ErrorKind::FileTooLarge`] for a file over the bound, and
+/// [`std::io::ErrorKind::Other`] if the file changed while being read.
 #[doc(hidden)]
 pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     read_regular_file_bounded_protected(path, max_bytes, &SourceFileProtection::default())
@@ -586,13 +619,80 @@ pub fn read_regular_file_bounded_protected(
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     crate::source_file::mark_read();
-    file.take(max_bytes.saturating_add(1))
+    (&file)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    #[cfg(any(test, feature = "test-support"))]
+    run_after_read_hook(path);
     protection.check_directory()?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(too_large());
     }
+    let after = file.metadata()?;
+    check_unchanged_after_read(&meta, &after, bytes.len())?;
     Ok(bytes)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Runs once right after `read_to_end` on a matching path (or any path when
+    /// `target` is `None`), to simulate an in-place edit or atomic rename
+    /// occurring mid-read without sleeps or racing threads.
+    #[expect(
+        clippy::type_complexity,
+        reason = "test-only thread-local hook holding an optional target path and closure"
+    )]
+    static AFTER_READ: std::cell::RefCell<Option<(Option<PathBuf>, Box<dyn FnOnce(&Path)>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_after_read_hook(path: &Path) {
+    let hook = AFTER_READ.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(target, _)| target.as_deref().is_none_or(|t| t == path));
+        if matches {
+            slot.take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook(path);
+    }
+}
+
+/// Guard that clears the mid-read test hook on drop so panicking tests cannot
+/// leak a hook to later tests on the same thread.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct AfterReadHookGuard;
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for AfterReadHookGuard {
+    fn drop(&mut self) {
+        AFTER_READ.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+/// Register a one-shot hook that runs right after `read_to_end` inside
+/// [`read_regular_file_bounded_protected`] for `target` (or any path when
+/// `None`).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn set_after_read_hook(
+    target: Option<PathBuf>,
+    hook: impl FnOnce(&Path) + 'static,
+) -> AfterReadHookGuard {
+    AFTER_READ.with(|cell| {
+        *cell.borrow_mut() = Some((target, Box::new(hook)));
+    });
+    AfterReadHookGuard
 }
 
 /// Lossless path and byte identity captured by the dataset loader.
@@ -825,6 +925,119 @@ mod tests {
         );
         let error = read_regular_file_bounded(&path, 64).expect_err("over the bound");
         assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn bounded_read_rejects_in_place_append_and_same_size_rewrite() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("customers.txt");
+        std::fs::write(&path, "64500\n").expect("write");
+        for append in [true, false] {
+            let target = path.clone();
+            let _guard = set_after_read_hook(None, move |_| {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .append(append)
+                    .open(&target)
+                    .unwrap();
+                if append {
+                    writeln!(file, "64501").unwrap();
+                } else {
+                    file.write_all(b"64500\n").unwrap();
+                    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+                }
+            });
+            let error = load_dataset_file(&path, DatasetKind::Asn)
+                .expect_err("in-place edit mid-read must be refused");
+            assert!(
+                error.contains("changed while reading; retry after the save finishes"),
+                "append={append}: {error}"
+            );
+        }
+        // Complete save loads cleanly once writes stop.
+        let data = load_dataset_file(&path, DatasetKind::Asn).expect("complete save loads");
+        assert_eq!(data.records(), 2);
+    }
+
+    #[test]
+    fn bounded_read_accepts_file_replaced_by_rename_during_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("customers.txt");
+        let replacement = dir.path().join("customers.txt.new");
+        std::fs::write(&path, "64500\n").expect("write");
+        std::fs::write(&replacement, "64500\n64501\n").expect("write replacement");
+        let target = path.clone();
+        let _guard = set_after_read_hook(None, move |_| {
+            std::fs::rename(&replacement, &target).unwrap();
+        });
+        let during = load_dataset_file(&path, DatasetKind::Asn)
+            .expect("rename leaves the open descriptor complete");
+        assert_eq!(during.records(), 1);
+        let next = load_dataset_file(&path, DatasetKind::Asn).expect("renamed file loads");
+        assert_eq!(next.records(), 2);
+    }
+
+    #[test]
+    fn rpol_main_and_imported_module_reject_mid_read_edit_and_accept_rename() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_path = dir.path().join("main.rpol");
+        let lib_path = dir.path().join("lib.rpol");
+        std::fs::write(&lib_path, "prefix-set p { 192.0.2.0/24 }\n").unwrap();
+        std::fs::write(
+            &main_path,
+            "import \"lib.rpol\"\npolicy main { term t { accept } }\n",
+        )
+        .unwrap();
+
+        // Main file edited mid-read -> LoadError::Io with retry message.
+        let main_canon = main_path.canonicalize().unwrap();
+        let edit_main = main_path.clone();
+        let _guard = set_after_read_hook(Some(main_canon), move |_| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&edit_main)
+                .unwrap();
+            writeln!(file, "# rest of save").unwrap();
+        });
+        let err = crate::rpol::RpolFile::load(&main_path, &[], 1024 * 1024)
+            .expect_err("mid-read main .rpol edit must fail")
+            .render(false);
+        assert!(
+            err.contains("changed while reading; retry after the save finishes"),
+            "{err}"
+        );
+
+        // Imported module edited mid-read -> diagnostic with retry message.
+        let lib_canon = lib_path.canonicalize().unwrap();
+        let edit_lib = lib_path.clone();
+        let _guard = set_after_read_hook(Some(lib_canon.clone()), move |_| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&edit_lib)
+                .unwrap();
+            writeln!(file, "# rest of save").unwrap();
+        });
+        let err = crate::rpol::RpolFile::load(&main_path, &[], 1024 * 1024)
+            .expect_err("mid-read imported .rpol edit must fail")
+            .render(false);
+        assert!(
+            err.contains("changed while reading; retry after the save finishes"),
+            "{err}"
+        );
+
+        // Imported module replaced by rename mid-read -> loads cleanly.
+        let replacement = dir.path().join("lib.rpol.new");
+        std::fs::write(&replacement, "prefix-set p { 198.51.100.0/24 }\n").unwrap();
+        let swap_lib = lib_path.clone();
+        let _guard = set_after_read_hook(Some(lib_canon), move |_| {
+            std::fs::rename(&replacement, &swap_lib).unwrap();
+        });
+        crate::rpol::RpolFile::load(&main_path, &[], 1024 * 1024)
+            .expect("rename of imported .rpol leaves open file complete");
     }
 
     fn asn_data(asns: &[u32]) -> DatasetData {
