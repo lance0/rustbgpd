@@ -211,6 +211,15 @@ async fn establish_inbound(
     (handle, peer_stream, buf)
 }
 
+async fn gate_barrier(gate_tx: &mpsc::Sender<PeerCommand>) {
+    let (reply, rx) = oneshot::channel();
+    gate_tx
+        .send(PeerCommand::QueryState { reply })
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap().fsm_state, SessionState::Established);
+}
+
 async fn run_never_queued(
     mgr: &mut PeerManager,
     gate_tx: &mpsc::Sender<PeerCommand>,
@@ -303,10 +312,7 @@ async fn run_case(initial: bool, target: bool, mode: Mode) {
             tokio::time::resume();
             assert!(res.unwrap_err().to_string().contains("timed out"));
             let _ = paused.send(false);
-            assert_eq!(
-                real_handle.query_state().await.unwrap().fsm_state,
-                SessionState::Established
-            );
+            gate_barrier(&gate_tx).await;
             (gen_before, 0, vec![(p2, initial)])
         }
         Mode::NeverQueued => {
@@ -480,10 +486,7 @@ async fn run_reconnect_case(
         }
         Mode::InTime => unreachable!("reconnect table tests timed-out toggles"),
     }
-    assert_eq!(
-        handle.query_state().await.unwrap().fsm_state,
-        SessionState::Established
-    );
+    gate_barrier(&gate_tx).await;
     assert_eq!(
         mgr.peers[&key(PEER_ADDR)].advertise_graceful_shutdown,
         target
