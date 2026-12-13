@@ -159,13 +159,14 @@ impl Parser<'_> {
     /// Skip tokens until one of `stops` at local brace depth zero (or
     /// EOF). A closing brace that would take the depth negative is
     /// consumed and resets to zero — it closed the enclosing block the
-    /// error occurred in. `stop_at_fn` additionally stops at the
-    /// top-level contextual `fn` identifier (LAN-304) — it is not a
-    /// keyword token, so top-level recovery names it explicitly.
+    /// error occurred in. `top_level` additionally stops at the
+    /// top-level contextual `fn`, `dataset` and `as-path-set` identifiers
+    /// (LAN-304) — they are not keyword tokens, so top-level recovery
+    /// names them explicitly.
     ///
     /// At the diagnostic cap the compile fails anyway, so recovery skips
     /// to EOF and parsing ends instead of visiting every later bad region.
-    fn recover_to(&mut self, stops: &[Tok], stop_at_fn: bool) {
+    fn recover_to(&mut self, stops: &[Tok], top_level: bool) {
         if self.diags.len() >= MAX_DIAGNOSTICS {
             self.pos = self.tokens.len();
             return;
@@ -174,7 +175,9 @@ impl Parser<'_> {
         while let Some(token) = self.peek() {
             if depth == 0
                 && (stops.contains(&token.kind)
-                    || (stop_at_fn && token.kind == Tok::Ident && self.text(token) == "fn"))
+                    || (top_level
+                        && token.kind == Tok::Ident
+                        && matches!(self.text(token), "fn" | "dataset" | "as-path-set")))
             {
                 return;
             }

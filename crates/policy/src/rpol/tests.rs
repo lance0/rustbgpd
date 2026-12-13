@@ -1529,6 +1529,16 @@ mod as_path_sets {
     }
 
     #[test]
+    fn recovery_stops_at_contextual_set_declarations() {
+        let source = "asn-set bad { nope } as-path-set paths { \"_64500_\" } \
+            dataset asn-set members policy p { term t { if route.as-path in paths \
+            && route.origin-as in members { reject } } }";
+        let (diags, rendered) = diagnostics_of(source);
+        assert_eq!(diags.len(), 1, "{rendered}");
+        assert!(!rendered.contains("unknown"), "{rendered}");
+    }
+
+    #[test]
     fn independent_pattern_scopes_match_inline_including_comments_and_captures() {
         let patterns = [
             "(?P<hop>^64500_)",
