@@ -1083,6 +1083,9 @@ fn history_to_json(resp: &ListConfigHistoryResponse) -> serde_json::Value {
             "summary": entry.summary,
             "source_sha256": entry.source_sha256,
             "provenance_status": history_provenance_label(entry.provenance_status),
+            // `None` (unrecorded/legacy/unreadable row) is JSON null; an empty
+            // string records a transaction with no authenticated caller.
+            "principal": entry.principal.as_deref(),
             "normalized_toml_bytes": entry.normalized_toml_bytes,
             "metadata_only_reason": entry.metadata_only_reason,
             "rollback_eligible": entry.index > 0 && entry.provenance_status == crate::proto::ConfigHistoryProvenanceStatus::Recorded as i32,
@@ -1106,13 +1109,14 @@ fn history_human_line(entry: &crate::proto::ConfigHistoryEntry) -> String {
         entry.sha256.get(..12).unwrap_or(&entry.sha256)
     };
     let mut line = format!(
-        "{:>3}  {}  {}  {}{}  provenance={} source_sha256={}",
+        "{:>3}  {}  {}  {}{}  provenance={} principal={} source_sha256={}",
         entry.index,
         format_unix_utc_or_seconds(entry.timestamp_unix_seconds),
         short_hash,
         entry.summary,
         history_index_marker(entry.index),
         history_provenance_label(entry.provenance_status),
+        history_principal_label(entry.principal.as_deref()),
         if entry.source_sha256.is_empty() {
             "-"
         } else {
@@ -1128,6 +1132,22 @@ fn history_human_line(entry: &crate::proto::ConfigHistoryEntry) -> String {
         );
     }
     line
+}
+
+/// Render the optional principal as a human-line field. `None` is a row that
+/// predates principal recording (or an unreadable/legacy row), shown as
+/// `unknown`. `Some("")` records a transaction with no authenticated caller
+/// (startup, SIGHUP reload, or an automatic rollback), shown as
+/// `none (local or automatic)`. A resolved principal is quoted and escaped so
+/// it stays one visually delimited value and cannot inject terminal control
+/// sequences into the line.
+fn history_principal_label(principal: Option<&str>) -> String {
+    match principal {
+        None => "unknown".to_string(),
+        Some("") => "none (local or automatic)".to_string(),
+        // Debug quoting escapes quotes, backslashes, and control characters.
+        Some(name) => format!("{name:?}"),
+    }
 }
 
 fn history_provenance_label(status: i32) -> &'static str {
@@ -3430,6 +3450,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
                     normalized_toml_bytes: u64::MAX,
                     metadata_only_reason: "retained metadata reason".to_string(),
                     provenance_status: status,
+                    principal: Some("ops@example".to_string()),
                 }],
                 human_text: "history response\n".to_string(),
             };
@@ -3444,6 +3465,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
                     "normalized_toml_bytes": u64::MAX,
                     "metadata_only_reason": "retained metadata reason",
                     "provenance_status": label,
+                    "principal": "ops@example",
                     "rollback_eligible": eligible,
                 }],
                 "human_text": "history response\n",
@@ -3451,10 +3473,13 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             let mut older = response.entries[0].clone();
             older.index = u32::MAX - 1;
             older.summary = "distinct older row".to_string();
+            // A row recorded before principals were stored has no field.
+            older.principal = None;
             response.entries.push(older);
             let mut expected_older = expected["entries"][0].clone();
             expected_older["index"] = serde_json::json!(u32::MAX - 1);
             expected_older["summary"] = serde_json::json!("distinct older row");
+            expected_older["principal"] = serde_json::Value::Null;
             expected["entries"]
                 .as_array_mut()
                 .unwrap()
@@ -3487,11 +3512,12 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             normalized_toml_bytes: 0,
             metadata_only_reason: String::new(),
             provenance_status: crate::proto::ConfigHistoryProvenanceStatus::Recorded.into(),
+            principal: Some("ops@example".to_string()),
         };
         assert_eq!(
             history_human_line(&recorded),
             format!(
-                "  0  2026-08-17T20:53:20Z  {}  asn 65001 (latest)  provenance=recorded source_sha256={}",
+                "  0  2026-08-17T20:53:20Z  {}  asn 65001 (latest)  provenance=recorded principal=\"ops@example\" source_sha256={}",
                 "ab".repeat(6),
                 "cd".repeat(32)
             )
@@ -3506,10 +3532,11 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             normalized_toml_bytes: 0,
             metadata_only_reason: String::new(),
             provenance_status: crate::proto::ConfigHistoryProvenanceStatus::Unreadable.into(),
+            principal: None,
         };
         assert_eq!(
             history_human_line(&unreadable),
-            "  1  1970-01-01T00:00:00Z  -  (unreadable config history entry)  provenance=unreadable source_sha256=-"
+            "  1  1970-01-01T00:00:00Z  -  (unreadable config history entry)  provenance=unreadable principal=unknown source_sha256=-"
         );
     }
 
@@ -3549,7 +3576,73 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         );
         for (index, expected) in [false, true, false, false].into_iter().enumerate() {
             assert_eq!(json["entries"][index]["rollback_eligible"], expected);
+            assert!(json["entries"][index]["principal"].is_null());
         }
+    }
+
+    #[test]
+    fn history_principal_preserves_absent_empty_and_named() {
+        let entry =
+            |index: u32, principal: Option<&str>, status| crate::proto::ConfigHistoryEntry {
+                index,
+                timestamp_unix_seconds: 1_787_000_000,
+                sha256: "ab".repeat(32),
+                summary: "asn 65001".to_string(),
+                source_sha256: String::new(),
+                normalized_toml_bytes: 0,
+                metadata_only_reason: String::new(),
+                provenance_status: status,
+                principal: principal.map(str::to_string),
+            };
+        let recorded = crate::proto::ConfigHistoryProvenanceStatus::Recorded as i32;
+        let metadata = crate::proto::ConfigHistoryProvenanceStatus::MetadataOnly as i32;
+        let json = history_to_json(&ListConfigHistoryResponse {
+            entries: vec![
+                entry(0, None, recorded),
+                entry(1, Some(""), recorded),
+                entry(2, Some("ops@example"), recorded),
+                entry(3, Some("svc \"rbgp\""), metadata),
+            ],
+            ..Default::default()
+        });
+        // Absent is a pre-change/unrecorded row; an empty string records a
+        // transaction with no authenticated caller; names stay verbatim.
+        assert!(json["entries"][0]["principal"].is_null());
+        assert_eq!(json["entries"][1]["principal"], "");
+        assert_eq!(json["entries"][2]["principal"], "ops@example");
+        assert_eq!(json["entries"][3]["principal"], "svc \"rbgp\"");
+
+        assert_eq!(history_principal_label(None), "unknown");
+        assert_eq!(
+            history_principal_label(Some("")),
+            "none (local or automatic)"
+        );
+        assert_eq!(
+            history_principal_label(Some("ops@example")),
+            "\"ops@example\""
+        );
+        // Quoting keeps quotes, control characters, and line breaks from
+        // spilling into adjacent fields or terminal control sequences.
+        assert_eq!(
+            history_principal_label(Some("svc \"rbgp\"")),
+            "\"svc \\\"rbgp\\\"\""
+        );
+        assert_eq!(history_principal_label(Some("two words")), "\"two words\"");
+        assert_eq!(
+            history_principal_label(Some("line\nbreak")),
+            "\"line\\nbreak\""
+        );
+        assert_eq!(history_principal_label(Some("tab\tsep")), "\"tab\\tsep\"");
+        assert_eq!(
+            history_principal_label(Some("esc\u{1b}[31m")),
+            "\"esc\\u{1b}[31m\""
+        );
+        let absent = history_human_line(&entry(0, None, recorded));
+        assert!(absent.contains("principal=unknown "));
+        // Principal projection does not depend on provenance status.
+        let metadata_line = history_human_line(&entry(3, Some("ops@example"), metadata));
+        assert!(metadata_line.contains("principal=\"ops@example\" "));
+        assert!(metadata_line.contains("metadata-only rollback-ineligible"));
     }
 
     #[test]

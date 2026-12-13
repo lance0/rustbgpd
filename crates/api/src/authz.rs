@@ -7,6 +7,8 @@
 //! ceilings — unconditionally: the pre-v0.24.0 "legacy" mode that
 //! skipped role ceilings was removed. Typed config accepts only `tier`.
 
+use std::sync::Arc;
+
 /// Authorization tier assigned to one gRPC method.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum AuthTier {
@@ -55,6 +57,38 @@ impl CallerTier {
         extensions
             .get::<Self>()
             .is_some_and(|tier| tier.0 == AuthTier::OperatorOnly)
+    }
+}
+
+/// Request extension set by the authorization layer: the exact principal
+/// label it resolved for this admitted call.
+///
+/// The layer attaches it only to RPCs that carry the label into an owned
+/// config transaction, so other admitted calls pay no copy. Handlers must
+/// take the label from here — never from request fields, metadata, or the
+/// caller-supplied role.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedPrincipal(Arc<str>);
+
+impl ResolvedPrincipal {
+    /// Build the extension from a resolved principal label.
+    #[must_use]
+    pub fn new(principal: &str) -> Self {
+        Self(Arc::from(principal))
+    }
+
+    /// The exact resolved principal label.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The label attached to `extensions`, shared without copying the text.
+    #[must_use]
+    pub fn from_extensions(extensions: &tonic::Extensions) -> Option<Arc<str>> {
+        extensions
+            .get::<Self>()
+            .map(|principal| Arc::clone(&principal.0))
     }
 }
 

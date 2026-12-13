@@ -1089,7 +1089,7 @@ def inline_manifest_source_sha256(manifest: dict, raw_sha: str) -> str:
     return digest.hexdigest()
 
 
-def canonical_json(path: Path, cap: int, context: str) -> tuple[dict, bytes]:
+def canonical_json(path: Path, cap: int, context: str, versions: tuple[int, ...] = (3,)) -> tuple[dict, bytes]:
     raw = path.read_bytes()
     if not raw or len(raw) > cap:
         fail(f"{context}: file is empty or exceeds its cap")
@@ -1098,8 +1098,9 @@ def canonical_json(path: Path, cap: int, context: str) -> tuple[dict, bytes]:
     except json.JSONDecodeError as error:
         fail(f"{context}: invalid JSON: {error}")
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-    if encoded != raw or not raw.startswith(b'{"version":3,'):
-        fail(f"{context}: JSON is not canonical v3")
+    prefixes = tuple(f'{{"version":{version},'.encode() for version in versions)
+    if encoded != raw or not raw.startswith(prefixes):
+        fail(f"{context}: JSON is not canonical")
     return value, raw
 
 
@@ -1404,28 +1405,41 @@ def validate_process_json(value, expected: tuple[int, int], context: str) -> Non
 
 HISTORY_REASON = "normalized_toml_exceeds_v2_payload_limit"
 HISTORY_FIELDS = ("version", "sequence", "timestamp_unix_seconds", "normalized_toml_bytes", "sha256", "source_sha256", "summary", "metadata_only_reason")
+HISTORY_PRINCIPAL = "principal"
+HISTORY_MAX_PRINCIPAL_BYTES = 4096
+HISTORY_FIELDS_BY_VERSION = {3: set(HISTORY_FIELDS), 5: {*HISTORY_FIELDS, HISTORY_PRINCIPAL}}
 
 
 def history_encoded(row):
-    return json.dumps({key: row[key] for key in HISTORY_FIELDS}, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+    fields = HISTORY_FIELDS + ((HISTORY_PRINCIPAL,) if HISTORY_PRINCIPAL in row else ())
+    return json.dumps({key: row[key] for key in fields}, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
 
 
 def validate_metadata_history(value, context):
     if set(value or {}) != {"entries", "files"} or not 1 <= len(value["entries"]) <= 20 or len(value["files"]) != len(value["entries"]):
         fail(f"{context}: metadata history roster is invalid")
     files = value["files"]
-    if [file["name"] for file in files] != sorted({file["name"] for file in files}, reverse=True):
-        fail(f"{context}: metadata history order is invalid")
+    previous_sequence = None
     for index, (entry, file) in enumerate(zip(value["entries"], files)):
-        row = file.get("row", {})
-        if set(row) != set(HISTORY_FIELDS) or row.get("version") != 3 or any(type(row.get(key)) is not int or row[key] <= 0 for key in ("sequence", "timestamp_unix_seconds", "normalized_toml_bytes")) or row["normalized_toml_bytes"] <= 10 * 1024 * 1024 or row.get("metadata_only_reason") != HISTORY_REASON:
+        row = file.get("row", {}) if isinstance(file, dict) else {}
+        version = row.get("version") if isinstance(row, dict) else None
+        if type(version) is not int or row.keys() != HISTORY_FIELDS_BY_VERSION.get(version):
             fail(f"{context}: invalid metadata-only envelope")
+        if any(type(row[key]) is not int or row[key] <= 0 for key in ("sequence", "timestamp_unix_seconds", "normalized_toml_bytes")) or row["normalized_toml_bytes"] <= 10 * 1024 * 1024 or row["metadata_only_reason"] != HISTORY_REASON:
+            fail(f"{context}: invalid metadata-only envelope")
+        if previous_sequence is not None and row["sequence"] >= previous_sequence:
+            fail(f"{context}: metadata history order is invalid")
+        previous_sequence = row["sequence"]
+        if version == 5:
+            principal = row[HISTORY_PRINCIPAL]
+            if type(principal) is not str or len(principal.encode()) > HISTORY_MAX_PRINCIPAL_BYTES:
+                fail(f"{context}: invalid metadata history principal")
         for key in ("sha256", "source_sha256"):
             if not isinstance(row[key], str) or not re.fullmatch("[0-9a-f]{64}", row[key]):
                 fail(f"{context}: invalid history digest")
         if not re.fullmatch(r"asn [1-9][0-9]*, router-id [0-9.]+, [0-9]+ neighbor\(s\), [0-9]+ dynamic range\(s\), [0-9]+ fib table\(s\), [0-9]+ policy definition\(s\)", row["summary"]) or len(row["summary"].encode()) > 4096:
             fail(f"{context}: history summary is not redacted")
-        name = f'v3-{row["sequence"]:020}-{row["timestamp_unix_seconds"]}-{row["source_sha256"]}.json'
+        name = f'v{version}-{row["sequence"]:020}-{row["timestamp_unix_seconds"]}-{row["source_sha256"]}.json'
         identity = {key: val for key, val in file.items() if key != "row"}
         validate_file_identity(identity, name, context)
         encoded = history_encoded(row)
@@ -1435,6 +1449,9 @@ def validate_metadata_history(value, context):
         expected.update(index=index, provenance_status="metadata_only", rollback_eligible=False,
                         timestamp=datetime.fromtimestamp(row["timestamp_unix_seconds"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
         # The presentation timestamp is checked against the CLI's UTC rendering.
+        # Older CLI captures omitted principal. Today's CLI renders v3 as null.
+        if version == 5 or (isinstance(entry, dict) and "principal" in entry):
+            expected["principal"] = row.get("principal")
         if entry != expected:
             fail(f"{context}: API history is not bound to its canonical metadata row")
         raw_sha = row["sha256"]
@@ -1446,13 +1463,14 @@ def inspect_history(directory, entries):
     metadata = directory.lstat()
     if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o700 or metadata.st_uid != os.geteuid():
         fail("metadata history directory type, mode, or owner is invalid")
-    paths = sorted(directory.iterdir(), reverse=True)
+    # The fixed-width sequence, not the version prefix, orders a mixed roster.
+    paths = sorted(directory.iterdir(), key=lambda path: path.name.partition("-")[2], reverse=True)
     if not 1 <= len(paths) <= 20:
         fail("metadata history directory roster is invalid")
     files = []
     for path in paths:
         identity = secure_file_identity(path, 65536, "metadata history")
-        row, raw = canonical_json(path, 65536, "metadata history")
+        row, raw = canonical_json(path, 65536, "metadata history", (3, 5))
         if raw != history_encoded(row):
             fail("metadata history field order is not canonical")
         files.append({**identity, "row": row})
@@ -2492,14 +2510,18 @@ def self_test_metadata_history():
         lifecycle = read_json(lifecycle_path)
         retained = []
 
-        def snapshot(digest):
+        def snapshot(digest, principal=None):
             sequence = len(retained) + 1
             raw_sha = digest * 64
             source_sha = inline_manifest_source_sha256({"toml_sha256": raw_sha, "rpol_units": [], "datasets": []}, raw_sha)
-            row = dict(zip(HISTORY_FIELDS, (3, sequence, 1000 + sequence, 11 * 1024 * 1024, raw_sha, source_sha,
+            # Mix legacy rows with attributed and automatic writes.
+            version = 5 if principal is not None else 3
+            row = dict(zip(HISTORY_FIELDS, (version, sequence, 1000 + sequence, 11 * 1024 * 1024, raw_sha, source_sha,
                 "asn 65000, router-id 192.0.2.1, 0 neighbor(s), 0 dynamic range(s), 0 fib table(s), 1 policy definition(s)", HISTORY_REASON)))
+            if version == 5:
+                row[HISTORY_PRINCIPAL] = principal
             encoded = history_encoded(row)
-            retained.insert(0, {"name": f"v3-{sequence:020}-{1000 + sequence}-{source_sha}.json", "device": 1,
+            retained.insert(0, {"name": f"v{version}-{sequence:020}-{1000 + sequence}-{source_sha}.json", "device": 1,
                 "inode": sequence, "bytes": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest(),
                 "mode": "0600", "owner_current_uid": True, "row": row})
             entries = []
@@ -2507,6 +2529,7 @@ def self_test_metadata_history():
                 r = file["row"]
                 entry = {key: r[key] for key in ("timestamp_unix_seconds", "normalized_toml_bytes", "sha256", "source_sha256", "summary", "metadata_only_reason")}
                 entry.update(index=index, timestamp=datetime.fromtimestamp(r["timestamp_unix_seconds"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), provenance_status="metadata_only", rollback_eligible=False)
+                entry[HISTORY_PRINCIPAL] = r.get(HISTORY_PRINCIPAL)
                 entries.append(entry)
             return json.loads(json.dumps({"entries": entries, "files": retained}))
 
@@ -2516,7 +2539,7 @@ def self_test_metadata_history():
         history = snapshot("a")
         for number, cycle in enumerate(cycles, 1):
             before = history
-            history = snapshot("b" if number % 2 else "a")
+            history = snapshot("b" if number % 2 else "a", "ops@example" if number % 2 else None)
             cycle["schema"] = 3
             cycle["history"] = {"before": before, "after": history, "outcome": "metadata_only"}
             state(cycle["pending"], history)
@@ -2527,9 +2550,9 @@ def self_test_metadata_history():
             phase = lifecycle[name]
             phase["history_before"] = history
             del phase["apply_history_warning"]
-            history = snapshot("b")
+            history = snapshot("b", "ops@example")
             state(phase["pending"], history)
-            history = snapshot("a")
+            history = snapshot("a", "" if name == "timeout" else "on-call")
             state(phase["terminal"], history)
             phase["terminal"]["history_after"] = history
             del phase["terminal"]["history_warning"]
@@ -2609,6 +2632,18 @@ def self_test_metadata_history():
             path.chmod(0o600)
         observed = inspect_history(directory, history["entries"])
         assert observed["entries"] == history["entries"]
+        versions = {file["row"]["version"] for file in history["files"]}
+        assert versions == {3, 5}, versions
+        assert any(file["row"].get(HISTORY_PRINCIPAL) == "" for file in history["files"])
+        v3_index = next(index for index, file in enumerate(history["files"]) if file["row"]["version"] == 3)
+        v5_index = next(index for index, file in enumerate(history["files"]) if file["row"]["version"] == 5)
+        assert history["entries"][v3_index][HISTORY_PRINCIPAL] is None
+        assert isinstance(history["entries"][v5_index][HISTORY_PRINCIPAL], str)
+        # Committed pre-principal CLI output omits the field; the current CLI
+        # emits JSON null. Both bind the same v3 row.
+        unkeyed = json.loads(json.dumps(history["entries"]))
+        unkeyed[v3_index].pop(HISTORY_PRINCIPAL)
+        assert inspect_history(directory, unkeyed)["entries"] == unkeyed
         (directory / history["files"][0]["name"]).chmod(0o644)
         try:
             inspect_history(directory, history["entries"])
@@ -2616,6 +2651,45 @@ def self_test_metadata_history():
             pass
         else:
             fail("metadata history accepted a public row")
+        (directory / history["files"][0]["name"]).chmod(0o600)
+
+        def entries_rejected(name, mutate):
+            candidate = json.loads(json.dumps(history["entries"]))
+            mutate(candidate)
+            try:
+                inspect_history(directory, candidate)
+            except InvalidReceipt:
+                print(f"red-proof metadata-history-{name}=pass")
+            else:
+                fail(f"metadata history accepted {name}")
+
+        entries_rejected("v3-string-principal", lambda entries: entries[v3_index].update({HISTORY_PRINCIPAL: "ops@example"}))
+        entries_rejected("v5-missing-principal", lambda entries: entries[v5_index].pop(HISTORY_PRINCIPAL))
+        entries_rejected("v5-null-principal", lambda entries: entries[v5_index].update({HISTORY_PRINCIPAL: None}))
+        entries_rejected("v5-nonstring-principal", lambda entries: entries[v5_index].update({HISTORY_PRINCIPAL: 7}))
+
+        def row_rejected(name, version, mutate):
+            case = Path(tmp) / f"history-{name}"
+            case.mkdir(mode=0o700)
+            data = json.loads(json.dumps(history))
+            file = next(item for item in data["files"] if item["row"]["version"] == version)
+            mutate(file["row"])
+            for item in data["files"]:
+                path = case / item["name"]
+                path.write_bytes(history_encoded(item["row"]))
+                path.chmod(0o600)
+            try:
+                inspect_history(case, data["entries"])
+            except InvalidReceipt:
+                print(f"red-proof metadata-history-{name}=pass")
+            else:
+                fail(f"metadata history accepted {name}")
+
+        row_rejected("v5-without-principal", 5, lambda row: row.pop(HISTORY_PRINCIPAL))
+        row_rejected("v3-with-principal", 3, lambda row: row.update({HISTORY_PRINCIPAL: "ops@example"}))
+        row_rejected("v5-oversize-principal", 5, lambda row: row.update({HISTORY_PRINCIPAL: "x" * (HISTORY_MAX_PRINCIPAL_BYTES + 1)}))
+        row_rejected("v3-float-version", 3, lambda row: row.update(version=3.0))
+        row_rejected("v3-bool-version", 3, lambda row: row.update(version=True))
 
 
 def self_test() -> None:

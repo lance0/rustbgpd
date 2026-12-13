@@ -464,7 +464,7 @@ separate inventory entry explicitly pins them. The exit-code entry pins the exit
 every command, so a usage error never reads as "changes present" or "red
 checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
 differences, 1 differences, 2 an error. The versioned machine formats
-currently include `rbgp-json/1.5` (explicit `-j --json-version 1` documents),
+currently include `rbgp-json/1.6` (explicit `-j --json-version 1` documents),
 `rbgp-rib/1.1` (explicit `--json-lines` accepted-unicast
 listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header
 declares `format: "rbgp-rib"` and `format_version: "1.1"`; additive optional

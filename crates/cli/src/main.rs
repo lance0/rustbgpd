@@ -874,11 +874,10 @@ enum ConfigAction {
 
     /// List retained config-history rows (newest first)
     ///
-    /// The daemon keeps bounded v2 history under its runtime state directory.
     /// Each line shows the index (0 = newest config-history row), timestamp,
-    /// content hash, provenance status, and one-line summary. Restore a
-    /// provenance-verified row with `config rollback N`; unreadable rows are
-    /// refused. Retired TOML rows are ignored and retained.
+    /// content hash, provenance, principal and summary. The principal is `unknown` if not
+    /// recorded and `none (local or automatic)` for boot, reload or automatic
+    /// rollback. Restore a verified payload with `config rollback N`.
     History,
 
     /// Roll back to an eligible config snapshot (Junos `rollback N`)

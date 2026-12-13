@@ -14,7 +14,7 @@ use crate::audit::{
     get_last_sighup_reload_summary, list_config_history_summary, plan_config_transaction_summary,
     preview_config_rollback_summary, rollback_config_transaction_summary, set_request_summary,
 };
-use crate::authz::AuthTier;
+use crate::authz::{AuthTier, ResolvedPrincipal};
 use crate::peer_types::{
     PeerManagerCommand, RuntimeConfigDiff, RuntimeConfigDiffError, RuntimeConfigTransactionPlan,
     RuntimeConfigTransactionPlanError, RuntimeConfigTransactionStatus,
@@ -403,13 +403,14 @@ impl proto::config_service_server::ConfigService for ConfigService {
                 request.get_ref().confirm_timeout_seconds,
             ),
         );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let request = request.into_inner();
         let Some(transaction_apply) = &self.transaction_apply else {
             return Err(Status::failed_precondition(
                 "ConfigService.ApplyConfigTransaction executor is unavailable",
             ));
         };
-        let (context, _attachment) = ConfigTransactionApplyContext::unary();
+        let (context, _attachment) = ConfigTransactionApplyContext::unary_with_principal(principal);
         transaction_apply(request, context)
             .await
             .map(Response::new)
@@ -451,13 +452,15 @@ impl proto::config_service_server::ConfigService for ConfigService {
             &request,
             abort_config_transaction_summary(&request.get_ref().confirm_id),
         );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let request = request.into_inner();
         let Some(transaction_abort) = &self.transaction_abort else {
             return Err(Status::failed_precondition(
                 "ConfigService.AbortConfigTransaction executor is unavailable",
             ));
         };
-        let (context, _attachment) = OwnedRuntimeConfigRequestContext::unary();
+        let (context, _attachment) =
+            OwnedRuntimeConfigRequestContext::unary_with_principal(principal);
         transaction_abort(request, context)
             .await
             .map(Response::new)
@@ -566,13 +569,15 @@ impl proto::config_service_server::ConfigService for ConfigService {
                 request.get_ref().confirm_timeout_seconds,
             ),
         );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let request = request.into_inner();
         let Some(rollback) = &self.rollback else {
             return Err(Status::failed_precondition(
                 "ConfigService.RollbackConfigTransaction executor is unavailable",
             ));
         };
-        let (context, _attachment) = OwnedRuntimeConfigRequestContext::unary();
+        let (context, _attachment) =
+            OwnedRuntimeConfigRequestContext::unary_with_principal(principal);
         rollback(request, context)
             .await
             .map(Response::new)
@@ -817,6 +822,8 @@ mod tests {
             decoded.provenance_status,
             proto::ConfigHistoryProvenanceStatus::Unspecified as i32
         );
+        // A row written before the principal field existed loads as unknown.
+        assert_eq!(decoded.principal, None);
 
         let current = proto::ConfigHistoryEntry {
             index: 8,
@@ -827,7 +834,20 @@ mod tests {
             normalized_toml_bytes: 0,
             metadata_only_reason: String::new(),
             provenance_status: proto::ConfigHistoryProvenanceStatus::Recorded.into(),
+            principal: Some("ops.example".to_string()),
         };
+        let decoded_current =
+            proto::ConfigHistoryEntry::decode(current.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_current.principal.as_deref(), Some("ops.example"));
+        // Boot and automatic rollback have no caller. An owner-only socket
+        // RPC, in contrast, has the named principal `local-operator`.
+        let local = proto::ConfigHistoryEntry {
+            principal: Some(String::new()),
+            ..Default::default()
+        };
+        let decoded_local =
+            proto::ConfigHistoryEntry::decode(local.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_local.principal.as_deref(), Some(""));
         let decoded_by_legacy =
             LegacyConfigHistoryEntry::decode(current.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded_by_legacy.index, 8);
@@ -1656,6 +1676,7 @@ mod tests {
                             metadata_only_reason: String::new(),
                             provenance_status: proto::ConfigHistoryProvenanceStatus::Recorded
                                 .into(),
+                            principal: Some("ops.example".to_string()),
                         }],
                         human_text: "1 applied config(s) retained.\n".to_string(),
                     })
@@ -1669,6 +1690,7 @@ mod tests {
                                 .response_attached()
                                 .load(std::sync::atomic::Ordering::Acquire)
                         );
+                        assert!(context.principal().is_none());
                         assert_eq!(request.index, 2);
                         assert_eq!(request.confirm_id, "rollback-1");
                         Ok(proto::ConfigTransactionApplyResponse {
@@ -1705,6 +1727,63 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(rolled_back.runtime_snapshot_token, "kv1:rolledback:3");
+    }
+
+    #[tokio::test]
+    async fn config_mutation_hooks_receive_the_authorizing_principal() {
+        let (tx, _rx) = mpsc::channel(1);
+        let svc = ConfigService::new(AuthTier::OperatorOnly, tx).with_transaction_hooks(
+            Some(Arc::new(|_, context| {
+                Box::pin(async move {
+                    assert_eq!(
+                        context.request_context().principal().map(AsRef::as_ref),
+                        Some("ops.example")
+                    );
+                    Ok(proto::ConfigTransactionApplyResponse::default())
+                })
+            })),
+            None,
+            Some(Arc::new(|_, context| {
+                Box::pin(async move {
+                    assert_eq!(context.principal().map(AsRef::as_ref), Some("ops.example"));
+                    Ok(proto::AbortConfigTransactionResponse::default())
+                })
+            })),
+            None,
+            None,
+            Some(Arc::new(|_, context| {
+                Box::pin(async move {
+                    assert_eq!(context.principal().map(AsRef::as_ref), Some("ops.example"));
+                    Ok(proto::ConfigTransactionApplyResponse::default())
+                })
+            })),
+        );
+
+        let mut apply = Request::new(proto::ApplyConfigTransactionRequest {
+            client_request_id: "deploy-1".to_string(),
+            ..Default::default()
+        });
+        apply
+            .extensions_mut()
+            .insert(ResolvedPrincipal::new("ops.example"));
+        svc.apply_config_transaction(apply).await.unwrap();
+
+        let mut abort = Request::new(proto::AbortConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        });
+        abort
+            .extensions_mut()
+            .insert(ResolvedPrincipal::new("ops.example"));
+        svc.abort_config_transaction(abort).await.unwrap();
+
+        let mut rollback = Request::new(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            ..Default::default()
+        });
+        rollback
+            .extensions_mut()
+            .insert(ResolvedPrincipal::new("ops.example"));
+        svc.rollback_config_transaction(rollback).await.unwrap();
     }
 
     #[tokio::test]
