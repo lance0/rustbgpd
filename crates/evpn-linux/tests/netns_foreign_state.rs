@@ -567,6 +567,31 @@ async fn l2_foreign_pvid_stale_operations_are_rechecked_before_apply() {
         .await
         .expect("remote mobility resumes after conflict removal");
     assert!(l2_mac_rows().iter().any(|row| row.contains("dst 10.0.0.3")));
+    // The old removal was planned for 10.0.0.2: it leaves the moved row alone.
+    let moved_rows = l2_mac_rows();
+    dp.apply(&remove.ops[0])
+        .await
+        .expect("a removal for the old destination is a no-op");
+    assert_eq!(l2_mac_rows(), moved_rows);
+    // Plan the removal again from what the daemon last wrote.
+    owned.record_applied(
+        vni,
+        l2_mac(),
+        OwnedEntry::single_dst("10.0.0.3".parse().unwrap(), None),
+    );
+    let snapshot = dp.dump_snapshot().await.unwrap();
+    let remove = compute_diff(
+        &RemoteMacTable::new(),
+        &snapshot,
+        &owned,
+        &probes,
+        &GroupOwnedMap::new(),
+        &instances,
+    );
+    assert!(matches!(
+        remove.ops.as_slice(),
+        [DataplaneOp::RemoveRemoteFdb { .. }]
+    ));
     dp.apply(&remove.ops[0])
         .await
         .expect("owned cleanup remains permitted");
