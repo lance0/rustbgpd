@@ -977,6 +977,14 @@ impl RibManager {
         replay: &std::sync::Arc<rustbgpd_bmp::BmpReplay>,
         mut operation: OutboundOperation,
     ) -> bool {
+        // Fault injection: with a channel exactly the size of the reservation,
+        // hold back slots so a later publication fails after acceptance.
+        #[cfg(test)]
+        let _held = self.test_replay_slots_after_accept.take().map(|keep| {
+            (keep..operation.reserved())
+                .map(|_| operation.slot().unwrap())
+                .collect::<Vec<_>>()
+        });
         // Absorption publishes too. Answer before any of it, and withhold
         // the terminal if a reserved write fails, just as for the tables.
         for &family in &families {

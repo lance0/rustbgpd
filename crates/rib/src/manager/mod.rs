@@ -1316,6 +1316,8 @@ pub struct RibManager {
     actor_turn_check: Option<fn(&RibManager)>,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    #[cfg(test)]
+    test_replay_slots_after_accept: Option<usize>,
     #[cfg(feature = "bench-internals")]
     group_capture_observer: Option<bench_support::GroupCaptureObserver>,
     /// Runs synchronously at the start of every applied primary update.
@@ -3665,6 +3667,8 @@ impl RibManager {
             actor_turn_check: None,
             #[cfg(test)]
             marker_retry_test_hook: None,
+            #[cfg(test)]
+            test_replay_slots_after_accept: None,
             #[cfg(test)]
             test_primary_update_hook: None,
             #[cfg(feature = "bench-internals")]
