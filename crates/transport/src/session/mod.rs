@@ -876,6 +876,8 @@ pub(crate) struct PeerSession {
     reject_retention_enabled: bool,
     #[cfg(test)]
     rejected_route_prototype_builds: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    explain_overlap_builds: usize,
     /// Bounded per-session store of rejected inbound routes with their
     /// reject reason (LAN-472) — the looking-glass filtered-route
     /// surface behind `PolicyService.ListRejectedRoutes`. Cleared on
@@ -2926,6 +2928,8 @@ impl PeerSession {
             reject_retention_enabled,
             #[cfg(test)]
             rejected_route_prototype_builds: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            explain_overlap_builds: 0,
             rejected_routes: rejected_routes::RejectedRouteStore::with_capacity(
                 reject_retention_capacity,
             ),

@@ -1304,8 +1304,8 @@ impl PeerSession {
             communities_dropped: 0,
             large_communities,
             large_communities_dropped: 0,
-            rpki: rustbgpd_wire::RpkiValidation::NotFound,
-            aspa: rustbgpd_wire::AspaValidation::Unknown,
+            rpki: None,
+            aspa: None,
             aspa_invalid_hop: None,
             rejected_at: SystemTime::now(),
         };
@@ -1337,8 +1337,8 @@ impl PeerSession {
             communities_dropped: 0,
             large_communities: large_communities.to_vec(),
             large_communities_dropped: 0,
-            rpki: rustbgpd_wire::RpkiValidation::NotFound,
-            aspa: rustbgpd_wire::AspaValidation::Unknown,
+            rpki: None,
+            aspa: None,
             aspa_invalid_hop: None,
             rejected_at: SystemTime::now(),
         };
@@ -3828,8 +3828,8 @@ impl PeerSession {
                                 reject_term.as_deref(),
                             );
                             reject_entry.next_hop = Some(body_next_hop);
-                            reject_entry.rpki = rpki_state;
-                            reject_entry.aspa = body_aspa_state;
+                            reject_entry.rpki = Some(rpki_state);
+                            reject_entry.aspa = Some(body_aspa_state);
                             reject_entry.aspa_invalid_hop = body_aspa.invalid_hop;
                             rejected_retained.push((prefix, entry.path_id, reject_entry));
                         }
@@ -4537,8 +4537,8 @@ impl PeerSession {
                                     reject_term.as_deref(),
                                 );
                                 reject_entry.next_hop = Some(mp.next_hop);
-                                reject_entry.rpki = mp_rpki_state;
-                                reject_entry.aspa = mp_aspa_state;
+                                reject_entry.rpki = Some(mp_rpki_state);
+                                reject_entry.aspa = Some(mp_aspa_state);
                                 reject_entry.aspa_invalid_hop = mp_aspa.invalid_hop;
                                 rejected_retained.push((entry.prefix, entry.path_id, reject_entry));
                             }
@@ -4602,13 +4602,8 @@ impl PeerSession {
             }
         }
         let original_unicast_withdrawals = withdrawn.len();
-        // ADR-0073: tombstone any cached decision for a withdrawn prefix
-        // as WITHDRAWN, so the explain surface distinguishes "seen then
-        // withdrawn" from "never seen". Runs here — after the attribute
-        // loop — so `withdrawn` already includes both IPv4 body and
-        // IPv6 MP_UNREACH prefixes. AFI is derived per-prefix (the vec
-        // mixes families); SAFI is unicast on this path. No-op for keys
-        // the cache never held; skipped entirely when explain is off.
+        // Both body and MP decisions are now cached. Resolve overlap before
+        // admission can trim the evaluated paths: explain describes policy.
         if explain_enabled {
             // Nothing between the snapshot above and here resets the cache.
             let evictions = self
@@ -4619,18 +4614,29 @@ impl PeerSession {
                 self.metrics
                     .record_import_explain_cache_evictions(&self.peer_label, evictions);
             }
-            for (prefix, path_id) in &withdrawn {
-                let afi = match prefix {
-                    Prefix::V4(_) => Afi::Ipv4,
-                    Prefix::V6(_) => Afi::Ipv6,
-                };
-                self.import_decision_cache
-                    .mark_withdrawn(&ImportDecisionKey {
-                        afi,
-                        safi: Safi::Unicast,
-                        prefix: *prefix,
-                        path_id: *path_id,
-                    });
+            if !withdrawn.is_empty() {
+                // RFC 4271 §4.3: a reannouncement wins over a withdrawal
+                // of the same path in this UPDATE, not of a sibling ID.
+                #[cfg(test)]
+                {
+                    self.explain_overlap_builds += 1;
+                }
+                let evaluated: std::collections::HashSet<_> = announced
+                    .iter()
+                    .map(|route| (route.prefix, route.path_id))
+                    .chain(denied_unicast.iter().copied())
+                    .collect();
+                for &(prefix, path_id) in &withdrawn {
+                    if !evaluated.contains(&(prefix, path_id)) {
+                        self.import_decision_cache
+                            .mark_withdrawn(&ImportDecisionKey {
+                                afi: super::prefix_afi(prefix),
+                                safi: Safi::Unicast,
+                                prefix,
+                                path_id,
+                            });
+                    }
+                }
             }
         }
         // 4. Max-prefix enforcement — ordinary unicast uses the compact

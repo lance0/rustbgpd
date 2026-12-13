@@ -1815,8 +1815,11 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 Each `matches` entry carries an outcome — `PERMIT` / `DENY` / `WITHDRAWN` /
-`EVICTED` / `STALE` / `NOT_SEEN` — plus decision attribution and the
-modifications applied. A Deny names its configured denying member; a Permit
+`EVICTED` / `STALE` / `NOT_SEEN` / `NO_SESSION` / `CACHE_DISABLED` — plus
+decision attribution and the modifications applied. With no record, a peer
+that is not Established returns `NO_SESSION`, not `NOT_SEEN`. Only a
+previously permitted path becomes `WITHDRAWN`. A Deny names its
+configured denying member; a Permit
 after a nonempty chain uses `chain_default_permit`, while an absent or empty
 chain stays inline. Compare a match's
 `policy_generation` to the response's `current_policy_generation` to spot a
@@ -1842,7 +1845,8 @@ Each retained rejection carries the prefix identity, the canonical reason
 token with its bounded sub-reason detail (`policy:term` for a named `.rpol`
 deciding term, otherwise the matched policy name for `policy_reject`), the
 announcement's next hop, AS_PATH, communities, RPKI/ASPA
-validation states, and the rejection timestamp. `retention_enabled: false`
+validation states, and the rejection timestamp. A rejection before policy
+evaluation leaves both validation strings empty. `retention_enabled: false`
 means the empty listing is a configuration fact. Present
 `evictions_since_reset: 0` proves no retained row was displaced this session;
 a positive count means the listing may be incomplete, while absent means the

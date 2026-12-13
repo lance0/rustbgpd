@@ -274,6 +274,11 @@ instead of pretending `not_seen` — against a daemon that has not
 enabled the cache, `rbgp policy explain` names the two config lines
 above and exits nonzero. `--path-id` narrows to one Add-Path identity.
 
+A withdrawal clears the path from `rib received --rejected` but leaves a
+cached `deny` available to explain why the route was never accepted. If one
+UPDATE withdraws and announces the same prefix and path ID, explain shows
+the new decision.
+
 `cache_size` (default 4096) is **per session**, and both settings are
 global — there is no per-peer or per-group override. At the default
 size retention is **partial-table**: a peer announcing more than 4096

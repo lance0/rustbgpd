@@ -229,6 +229,8 @@ pub struct ResolvedMatch {
 /// nothing, so an empty match set says nothing about the prefix).
 #[derive(Debug, Clone)]
 pub struct ImportExplainReply {
+    /// A session task can answer while waiting for the peer to connect.
+    pub established: bool,
     pub current_generation: u64,
     /// Whether this session records import decisions at all
     /// (`[policy.explain] enabled`, snapshotted at session build).
@@ -483,9 +485,8 @@ impl ImportDecisionCache {
         }
     }
 
-    /// Tombstone the entry under `key` as `Withdrawn`. No-op when the
-    /// key is absent — withdrawing a prefix we never accepted carries
-    /// no operator value.
+    /// Tombstone a permitted path. An explicit withdrawal clears the live
+    /// reject listing, but a denied path was never installed: keep its reason.
     ///
     /// The tombstone is **lighter** than a live entry: the cached policy
     /// context and modifications are dropped, keeping only outcome,
@@ -496,7 +497,9 @@ impl ImportDecisionCache {
     /// the least useful field for the "why is it gone?" question
     /// anyway.
     pub fn mark_withdrawn(&mut self, key: &ImportDecisionKey) {
-        if let Some(decision) = self.entries.as_mut().and_then(|e| e.get_mut(key)) {
+        if let Some(decision) = self.entries.as_mut().and_then(|e| e.get_mut(key))
+            && decision.outcome == CachedOutcome::Permit
+        {
             // Tombstones must release the UPDATE without allocating a
             // replacement context for each withdrawn prefix.
             static EMPTY: std::sync::LazyLock<Arc<CachedPolicyContext>> =
