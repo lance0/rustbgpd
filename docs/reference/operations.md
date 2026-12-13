@@ -4531,8 +4531,8 @@ The same captured value appears as `Peer Source` in
 `rbgp neighbor <address>` and as `Source` in the TUI peer detail.
 
 A stale row, whose session did not answer in time or has just ended, still
-reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC, policy, and
-total message counters.
+reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC and policy
+counters. Its total message counts read 0 until a session answers again.
 
 Neighbor detail includes an Effective Posture block for the resolved running
 NEXT_HOP ownership, RFC 1997 interpretation, route-server control-community
