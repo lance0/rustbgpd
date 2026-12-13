@@ -1801,19 +1801,22 @@ fn parse_family_route_target(value: &str) -> Result<Option<u64>, Status> {
     if value.is_empty() {
         return Ok(None);
     }
-    if let Some(hex) = value.strip_prefix("0x") {
-        // `extcomm::format` prints every extended community without a
-        // lossless `RT:` form as `0x` plus 16 hex digits, including the
-        // ES-Import RT that RFC 7432 §7.6 makes subject to RT-Constrain.
-        // Accept that exact form so every /96 membership the list prints
-        // can select itself; matching decides which types can match.
-        return parse_page_octets(hex).map(Some);
+    // `extcomm::parse` is the inverse of the form the list prints: RT:,
+    // RO:, OV_*, and 0x plus 16 hex digits. Accept every one so each /96
+    // membership can select itself; matching decides which types can match.
+    if let Some(value) = rustbgpd_policy::extcomm::parse(value) {
+        return Ok(Some(value));
+    }
+    if value.starts_with("0x") {
+        return Err(Status::invalid_argument(
+            "route_target_filter must be a form printed by ListRtcRibRoutes",
+        ));
     }
     let community =
         crate::injection_service::parse_route_target(value.strip_prefix("RT:").unwrap_or(value))?;
     if community.route_target().is_none() {
         return Err(Status::invalid_argument(
-            "route_target_filter must be RT:<admin>:<n> or 0x plus 16 hex digits",
+            "route_target_filter must be a form printed by ListRtcRibRoutes",
         ));
     }
     Ok(Some(community.as_u64()))
@@ -8067,21 +8070,22 @@ mod tests {
             Some(0x0202_0000_FDE9_0009)
         );
 
-        // ES-Import and another non-Route-Target /96 membership print as
-        // hex; both round-trip through the filter.
+        // Every form the list prints round-trips, including non-RT values.
         for value in [
+            rustbgpd_wire::ExtendedCommunity::new(0x0002_FDE9_0000_0064),
+            rustbgpd_wire::ExtendedCommunity::new(0x0003_FDE9_0000_0064),
+            rustbgpd_wire::ExtendedCommunity::ORIGIN_VALIDATION_VALID,
             rustbgpd_wire::ExtendedCommunity::es_import_rt([0x02, 0, 0, 0, 0, 1]),
             rustbgpd_wire::ExtendedCommunity::new(0x0601_0000_0000_0001),
         ] {
             let text = rustbgpd_policy::extcomm::format(value.as_u64());
-            assert!(text.starts_with("0x"), "{text}");
             assert_eq!(
                 parse_family_route_target(&text).unwrap(),
-                Some(value.as_u64())
+                Some(value.as_u64()),
+                "{text}"
             );
         }
         assert!(parse_family_route_target("0x06020000000000").is_err());
-        assert!(parse_family_route_target("RO:65000:1").is_err());
 
         let default = RtcRibRoute {
             nlri: rustbgpd_wire::RtcNlri::DEFAULT,
