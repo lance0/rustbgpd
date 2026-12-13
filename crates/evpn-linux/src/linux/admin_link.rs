@@ -37,6 +37,9 @@ use super::read_links;
 use super::request::LOOKUP_TIMEOUT;
 use crate::error::DataplaneError;
 
+#[cfg(test)]
+static READBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// One kernel link as the core-isolation hold sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminLinkState {
@@ -196,21 +199,24 @@ impl AdminLinks {
         match outcome {
             Ok(RequestOutcome::Confirmed) => Ok(()),
             Ok(RequestOutcome::Rejected(error)) => Err(classify_link_error(ifindex, &error)),
-            // Only a positive ACK is a definite success. Anything else is
-            // read back so a confirmed write cannot be mistaken for a lost
-            // reply and fought on the next poll.
-            Ok(
-                RequestOutcome::Build(_)
-                | RequestOutcome::NotSent(_)
-                | RequestOutcome::Unconfirmed(_),
-            )
-            | Err(_) => self.check_after_write(ifindex, up).await,
+            // A message that was never built or sent leaves the kernel state
+            // unchanged. Only an ambiguous reply or timeout needs a readback.
+            Ok(RequestOutcome::Build(message) | RequestOutcome::NotSent(message)) => {
+                Err(DataplaneError::Other(format!(
+                    "link {ifindex} admin state was not sent: {message}"
+                )))
+            }
+            Ok(RequestOutcome::Unconfirmed(_)) | Err(_) => {
+                self.check_after_write(ifindex, up).await
+            }
         }
     }
 
     /// Confirm the link's actual admin state after a write without a
     /// definite kernel answer.
     async fn check_after_write(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
+        #[cfg(test)]
+        READBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self.get(ifindex).await {
             Ok(Some(state)) if state.admin_up == up => Ok(()),
             Ok(Some(_)) => Err(DataplaneError::Other(format!(
@@ -432,5 +438,63 @@ mod tests {
         for links in [plain, with_events] {
             assert_ne!(links.dump().await.unwrap(), []);
         }
+    }
+}
+
+#[cfg(test)]
+mod write_answer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_closed_connection_is_definite_not_unconfirmed() {
+        let (connection, handle, messages) = rtnetlink::new_connection().unwrap();
+        drop(connection);
+        drop(messages);
+        let result = AdminLinks::from_handle(handle).set_admin_up(1, false).await;
+        assert!(
+            matches!(result, Err(DataplaneError::Other(_))),
+            "a request that was never sent must be definite: {result:?}"
+        );
+    }
+
+    /// A real connection must forward the positive ACK; otherwise every
+    /// successful write takes the readback path. Requires `EVPN_LINUX_NETNS=1`
+    /// and `CAP_NET_ADMIN`.
+    #[tokio::test]
+    async fn open_acknowledges_without_reading_back() {
+        if std::env::var("EVPN_LINUX_NETNS").as_deref() != Ok("1") {
+            eprintln!("skipping: set EVPN_LINUX_NETNS=1 to test real write ACKs");
+            return;
+        }
+        let name = format!("rbgp-ack-{}", std::process::id());
+        let _ = std::process::Command::new("ip")
+            .args(["link", "del", &name])
+            .output();
+        let added = std::process::Command::new("ip")
+            .args(["link", "add", &name, "type", "dummy"])
+            .status()
+            .expect("run ip");
+        if !added.success() {
+            eprintln!("skipping: CAP_NET_ADMIN is unavailable");
+            return;
+        }
+        let ifindex: u32 = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let links = AdminLinks::open().unwrap();
+        READBACKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        links.set_admin_up(ifindex, false).await.unwrap();
+        assert_eq!(
+            READBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a confirmed write must not read the link back"
+        );
+        links.set_admin_up(ifindex, true).await.unwrap();
+        assert_eq!(READBACKS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let _ = std::process::Command::new("ip")
+            .args(["link", "del", &name])
+            .output();
     }
 }
