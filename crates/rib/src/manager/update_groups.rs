@@ -5764,6 +5764,14 @@ impl RibManager {
                 rustbgpd_telemetry::BgpMetrics::UPDATE_GROUP_UNGROUPED
             };
             self.peer_series(*peer).set_peer_update_group(group_id);
+            // A reload's shared inventory commits members without their own
+            // per-envelope commit, so publish their admitted usage here, once
+            // per membership change, from maintained counts (no table scan).
+            if self.outbound_prefix_limits.contains_key(peer) {
+                self.refresh_outbound_limit_gauges(*peer);
+            } else {
+                self.refresh_outbound_usage_gauges(*peer);
+            }
         }
         self.metrics
             .set_update_groups(i64::try_from(member_counts.len()).unwrap_or(i64::MAX));

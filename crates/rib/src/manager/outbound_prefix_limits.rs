@@ -1161,7 +1161,7 @@ impl RibManager {
     /// Republish one peer's capacity gauges from the same admitted truth the
     /// API reports. A family that became unlimited drops its limit and
     /// headroom series instead of keeping a stale finite value.
-    pub(in crate::manager) fn refresh_outbound_limit_gauges(&mut self, peer: PeerId) {
+    pub(in crate::manager) fn refresh_outbound_limit_gauges(&self, peer: PeerId) {
         self.replacement_checkpoint(true);
         let series = self.peer_series(peer);
         for row in self.outbound_prefix_limit_rows(peer) {
