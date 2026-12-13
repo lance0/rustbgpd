@@ -69,13 +69,14 @@ fn spawn_rib_tap(real_tx: mpsc::Sender<RibUpdate>) -> RibTap {
 }
 
 fn wrap_gate(
-    real_tx: mpsc::Sender<PeerCommand>,
+    real: &PeerHandle,
 ) -> (
     PeerHandle,
     mpsc::Sender<PeerCommand>,
     watch::Sender<bool>,
     watch::Receiver<bool>,
 ) {
+    let real_tx = real.commands_sender();
     let (tx, mut rx) = mpsc::channel::<PeerCommand>(1);
     let (paused_tx, mut paused_rx) = watch::channel(false);
     let (held_tx, held_rx) = watch::channel(false);
@@ -95,12 +96,9 @@ fn wrap_gate(
         }
         Ok(())
     });
-    (
-        PeerHandle::from_parts(tx.clone(), task),
-        tx,
-        paused_tx,
-        held_rx,
-    )
+    let mut handle = PeerHandle::from_parts(tx.clone(), task);
+    handle.share_desired_graceful_shutdown(real);
+    (handle, tx, paused_tx, held_rx)
 }
 
 async fn inject_ipv4(rib_tx: &mpsc::Sender<RibUpdate>, prefix: Ipv4Prefix) {
@@ -263,7 +261,7 @@ async fn run_case(initial: bool, target: bool, mode: Mode) {
     let (real_handle, mut peer_stream, mut buf) = establish_inbound(tap.tx.clone(), initial).await;
     tap.encoder.wait_for(Option::is_some).await.unwrap();
 
-    let (gated, gate_tx, paused, mut held) = wrap_gate(real_handle.commands_sender());
+    let (gated, gate_tx, paused, mut held) = wrap_gate(&real_handle);
     let mut mgr = test_mgr(tap.tx.clone());
     insert_test_managed_peer(&mut mgr, PEER_ADDR, gated, false);
     mgr.peers
@@ -389,4 +387,139 @@ async fn graceful_shutdown_claimed_at_deadline_queues_refresh() {
     assert_eq!(peer, PeerId::from_addr(PEER_ADDR));
     let _ = reply.send(Ok(()));
     assert!(rib_rx.try_recv().is_err());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReconnectKind {
+    TcpFlap,
+    DisableEnable,
+}
+
+async fn peer_handshake(stream: &mut TcpStream, buf: &mut BytesMut) {
+    let mut open = mock_open(Ipv4Addr::new(10, 0, 0, 2));
+    open.hold_time = 0;
+    send_bgp_message(stream, &Message::Open(open)).await;
+    let _ = (
+        read_bgp_message(stream, buf).await,
+        read_bgp_message(stream, buf).await,
+    );
+    send_bgp_message(stream, &Message::Keepalive).await;
+}
+
+async fn run_reconnect_case(
+    initial: bool,
+    target: bool,
+    reconnect: ReconnectKind,
+    timeout_mode: Mode,
+) {
+    let p1 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let (real_rib_tx, real_rib_rx) = mpsc::channel(64);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            real_rib_rx,
+            mpsc::channel(4).1,
+            None,
+            None,
+            BgpMetrics::new(),
+        )
+        .run(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = rustbgpd_fsm::PeerConfig::new(LOCAL_ASN, PEER_ASN, LOCAL_ID);
+    cfg.hold_time = 0;
+    cfg.connect_retry_secs = 1;
+    let handle = PeerHandle::spawn(
+        TransportConfig::new(cfg, listener.local_addr().unwrap()),
+        BgpMetrics::new(),
+        real_rib_tx.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        initial,
+    );
+    handle.start().await.unwrap();
+    let (gated, gate_tx, paused, mut held) = wrap_gate(&handle);
+    let mut mgr = test_mgr(real_rib_tx.clone());
+    insert_test_managed_peer(&mut mgr, PEER_ADDR, gated, true);
+    mgr.peers
+        .get_mut(&key(PEER_ADDR))
+        .unwrap()
+        .advertise_graceful_shutdown = initial;
+
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut buf = BytesMut::new();
+    peer_handshake(&mut stream, &mut buf).await;
+    inject_ipv4(&real_rib_tx, p1).await;
+    assert_eq!(
+        read_updates_until(&mut stream, &mut buf, p1).await,
+        vec![(p1, initial)]
+    );
+
+    match timeout_mode {
+        Mode::LateAfterTimeout => {
+            let _ = paused.send(true);
+            tokio::time::pause();
+            let toggle = tokio::spawn(async move {
+                let res = mgr
+                    .set_graceful_shutdown(Some(key(PEER_ADDR)), target)
+                    .await;
+                (mgr, res)
+            });
+            held.wait_for(|&h| h).await.unwrap();
+            tokio::time::advance(PEER_POLICY_UPDATE_TIMEOUT + Duration::from_millis(1)).await;
+            let (returned_mgr, res) = toggle.await.unwrap();
+            mgr = returned_mgr;
+            tokio::time::resume();
+            assert!(res.unwrap_err().to_string().contains("timed out"));
+            let _ = paused.send(false);
+        }
+        Mode::NeverQueued => {
+            run_never_queued(&mut mgr, &gate_tx, &paused, target).await;
+        }
+        Mode::InTime => unreachable!("reconnect table tests timed-out toggles"),
+    }
+    assert_eq!(
+        handle.query_state().await.unwrap().fsm_state,
+        SessionState::Established
+    );
+    assert_eq!(
+        mgr.peers[&key(PEER_ADDR)].advertise_graceful_shutdown,
+        target
+    );
+
+    if matches!(reconnect, ReconnectKind::DisableEnable) {
+        mgr.disable_peer(key(PEER_ADDR), None).await.unwrap();
+        mgr.enable_peer(key(PEER_ADDR)).await.unwrap();
+    }
+    drop(stream);
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("session dials again")
+        .unwrap();
+    let mut buf = BytesMut::new();
+    peer_handshake(&mut stream, &mut buf).await;
+    let seen = read_updates_until(&mut stream, &mut buf, p1).await;
+    assert_eq!(
+        seen,
+        vec![(p1, target)],
+        "first UPDATE after {reconnect:?} must carry desired gshut={target} without a second toggle (initial={initial})"
+    );
+    rib_task.abort();
+}
+
+/// A toggle whose live command timed out (queued-and-withdrawn or never queued)
+/// must take effect on the first UPDATE when the same session task reconnects,
+/// whether after a TCP drop with redial or after disable/enable, for both
+/// enabling and clearing graceful shutdown.
+#[tokio::test]
+async fn graceful_shutdown_timed_out_toggle_applies_on_reconnect() {
+    for (initial, target) in [(false, true), (true, false)] {
+        for reconnect in [ReconnectKind::TcpFlap, ReconnectKind::DisableEnable] {
+            for timeout_mode in [Mode::LateAfterTimeout, Mode::NeverQueued] {
+                run_reconnect_case(initial, target, reconnect, timeout_mode).await;
+            }
+        }
+    }
 }

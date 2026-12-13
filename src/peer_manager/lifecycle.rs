@@ -3970,12 +3970,18 @@ impl PeerManager {
             None => self.peers.keys().cloned().collect(),
         };
 
-        // (1) Update authoritative state on ManagedPeer so it survives
-        // session restart.
+        // (1) Update authoritative state on ManagedPeer and the handle's
+        // shared atomic before sending the command, so a reconnect within the
+        // same session task (TCP flap or disable/enable) picks it up on
+        // Established, while a live Established session changes only if it
+        // claims the command below. Storing before sending guarantees
+        // Established never overwrites an applied command with an older value.
         let mut toggles = Vec::with_capacity(targets.len());
         for peer in &targets {
             // Targets were read from the table with no await since.
-            let commands = self.peers[peer].handle().commands_sender();
+            let handle = self.peers[peer].handle();
+            handle.set_desired_graceful_shutdown(enabled);
+            let commands = handle.commands_sender();
             if let Some(managed) = self.peers.get_mut(peer) {
                 managed.advertise_graceful_shutdown = enabled;
             }

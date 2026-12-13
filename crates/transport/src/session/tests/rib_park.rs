@@ -887,6 +887,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     let config = limit_update(&session, 1);
 
     let mut replies = Vec::new();
+    let gshut_ticket = crate::CommandTicket::default();
     for update in ["import", "graceful-shutdown"] {
         let (reply, answer) = oneshot::channel();
         let command = match update {
@@ -897,13 +898,17 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
             },
             _ => PeerCommand::UpdateGracefulShutdown {
                 enabled: true,
-                ticket: crate::CommandTicket::default(),
+                ticket: gshut_ticket.clone(),
                 reply,
             },
         };
         assert!(session.handle_command(command).await.is_continue());
         replies.push((update, answer));
     }
+    assert!(
+        !gshut_ticket.claim(),
+        "session must claim the ticket when refusing UpdateGracefulShutdown"
+    );
     for (update, mut answer) in replies {
         assert_eq!(
             answer.try_recv(),
