@@ -113,6 +113,7 @@ impl SummaryProjection {
                     .map(|(peer, _)| *peer),
             );
         }
+        let mut counts = super::selection_deferral::WaiterCounts::new();
         super::queries::send_neighbor_rib_snapshot(
             reply,
             peers,
@@ -122,7 +123,7 @@ impl SummaryProjection {
                 self.neighbors.get(&peer).cloned().unwrap_or_else(|| {
                     let proof = proofs.map(|proofs| proofs.contains(&peer));
                     live.expect("live neighbor row")
-                        .neighbor_rib_snapshot_with_proof(peer, proof)
+                        .neighbor_rib_snapshot_with_proof(peer, proof, &mut counts)
                 })
             },
             |left, right| {
@@ -421,10 +422,14 @@ impl RibManager {
         let mut neighbors = HashMap::with_capacity(peers.len());
         let mut memberships = HashMap::with_capacity(peers.len());
         let mut group_keys = HashMap::new();
+        let mut counts = super::selection_deferral::WaiterCounts::new();
         for &peer in peers {
             #[cfg(test)]
             super::grouped_move_work::count("summary neighbor rows", 1);
-            neighbors.insert(peer, self.neighbor_rib_snapshot(peer));
+            neighbors.insert(
+                peer,
+                self.neighbor_rib_snapshot_with_proof(peer, None, &mut counts),
+            );
             #[cfg(test)]
             self.replacement_checkpoint_at("summary_neighbor_row", false);
             #[cfg(not(test))]
