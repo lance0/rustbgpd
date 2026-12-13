@@ -252,6 +252,469 @@ async fn a_marker_leaves_only_from_the_release_that_empties_its_hold_set() {
         poke(&mut manager, &[]);
         assert_eq!(markers(&mut output), 0, "{case}: sent twice");
     }
+
+    // Combined holds for the five reasons absent from `REASONS` above:
+    // SourceDeparture, OwedKeys, Writer, InitialReplay (with rewind and
+    // replacement session), and test-only EvpnFeed, each cleared in both orders.
+    for other_first in [false, true] {
+        check_source_departure_with_grace(other_first);
+        check_owed_keys_with_grace(other_first);
+        check_writer_with_source_departure(other_first);
+        check_initial_replay_with_grace(other_first, false);
+        check_initial_replay_with_grace(other_first, true);
+        check_evpn_feed_with_grace_test_only(other_first);
+    }
+    check_initial_replay_replacement_session();
+}
+
+fn family_markers(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, family: (Afi, Safi)) -> usize {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|u| u.end_of_rib.iter().filter(|&&f| f == family).count())
+        .sum()
+}
+
+fn v4_grace_manager(peer: PeerId, deadline: tokio::time::Instant) -> RibManager {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_eor_grace(EorGraceConfig {
+            peers: vec![EorGracePeerConfig {
+                peer: peer.into(),
+                deadline,
+                families: vec![V4],
+            }],
+            replay_owners: vec![],
+        });
+    m.outbound_row_credit_override = None;
+    super::distribution_window::untimed_window(&mut m);
+    m
+}
+
+fn connect_v4_with_cap(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    cap: usize,
+    private_policy: bool,
+    supersedes: Option<u64>,
+) -> (
+    mpsc::Sender<OutboundRouteUpdate>,
+    mpsc::Receiver<OutboundRouteUpdate>,
+) {
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder: super::exportability::ReusableExactExportEncoder::new(1, 1),
+    });
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![V4],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    let (tx, rx) = mpsc::channel(cap);
+    let mut up = super::lifecycle::test_peer_up(peer, session_id, tx.clone());
+    if let RibUpdate::PeerUp {
+        supersedes: sup,
+        is_ebgp,
+        route_reflector_client,
+        export_policy,
+        ..
+    } = &mut up
+    {
+        *sup = supersedes.and_then(std::num::NonZeroU64::new);
+        *is_ebgp = false;
+        *route_reflector_client = true;
+        if private_policy {
+            *export_policy = Some(super::update_groups::peer_context_chain());
+        }
+    }
+    manager.handle_update(up);
+    (tx, rx)
+}
+
+fn announce_v4_bulk(manager: &mut RibManager, source: PeerId, session_id: u64, count: u16) {
+    let routes = (0..count)
+        .map(|i| {
+            let p = Ipv4Prefix::new(
+                Ipv4Addr::new(
+                    10,
+                    60,
+                    u8::try_from(i / 256).unwrap(),
+                    u8::try_from(i % 256).unwrap(),
+                ),
+                32,
+            );
+            let mut r = make_route(p, Ipv4Addr::new(10, 0, 0, 1));
+            r.peer = source;
+            r
+        })
+        .collect();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id,
+        peer: source,
+        announced: routes,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(manager);
+}
+
+fn check_source_departure_with_grace(grace_first: bool) {
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    let mut m = v4_grace_manager(TARGET, deadline);
+    std::mem::forget(connect(&mut m, SOURCE, 1, V4));
+    let (_tx, mut out) = connect_v4_with_cap(&mut m, TARGET, 2, 256, true, None);
+    announce_v4_bulk(&mut m, SOURCE, 1, 260);
+    assert_eq!(family_markers(&mut out, V4), 0);
+
+    m.handle_update(RibUpdate::PeerDown {
+        peer: SOURCE,
+        session_id: 1,
+    });
+    assert!(m.source_departure.is_some());
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
+
+    let finish_dep = |m: &mut RibManager| {
+        while m.source_departure.is_some() {
+            m.advance_source_departure();
+        }
+        while m.marker_release_pending() {
+            m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+        }
+    };
+    let mut withdrawals = 0usize;
+    let mut drain_checking_order = |out: &mut mpsc::Receiver<OutboundRouteUpdate>,
+                                    expect_eor: bool| {
+        let mut eors = 0;
+        while let Ok(u) = out.try_recv().map(delivered) {
+            for _ in u.unicast_withdrawals() {
+                assert_eq!(eors, 0, "withdrawal after EoR");
+                withdrawals += 1;
+            }
+            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+        }
+        assert_eq!(eors, usize::from(expect_eor), "grace_first={grace_first}");
+    };
+    if grace_first {
+        m.expire_eor_grace(deadline);
+        m.settle_eor_now(TARGET);
+        m.retry_eor_markers_bounded();
+        drain_checking_order(&mut out, false);
+        assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
+        finish_dep(&mut m);
+        drain_checking_order(&mut out, true);
+    } else {
+        finish_dep(&mut m);
+        m.settle_eor_now(TARGET);
+        m.retry_eor_markers_bounded();
+        drain_checking_order(&mut out, false);
+        assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
+        m.expire_eor_grace(deadline);
+        drain_checking_order(&mut out, true);
+    }
+    assert_eq!(withdrawals, 260);
+    assert!(!m.eor.owes(TARGET, V4));
+    m.settle_eor_now(TARGET);
+    m.retry_eor_markers_bounded();
+    assert_eq!(family_markers(&mut out, V4), 0, "sent twice");
+}
+
+fn check_owed_keys_with_grace(grace_first: bool) {
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    let mut m = v4_grace_manager(TARGET, deadline);
+    std::mem::forget(connect(&mut m, SOURCE, 1, V4));
+    let (tx, mut out) = connect_v4_with_cap(&mut m, TARGET, 2, 16, true, None);
+    assert_eq!(family_markers(&mut out, V4), 0);
+
+    let permits: Vec<_> = std::iter::from_fn(|| tx.clone().try_reserve_owned().ok()).collect();
+    announce(&mut m, SOURCE, 1, 7);
+    drop(permits);
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::OwedKeys));
+
+    let mut route_seen = false;
+    let drain =
+        |out: &mut mpsc::Receiver<OutboundRouteUpdate>, expect_eor: bool, route_seen: &mut bool| {
+            let mut eors = 0;
+            while let Ok(u) = out.try_recv().map(delivered) {
+                if u.announce.iter().any(|r| r.prefix == v4_prefix(7)) {
+                    assert_eq!(eors, 0, "route after EoR");
+                    *route_seen = true;
+                }
+                eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+            }
+            assert_eq!(eors, usize::from(expect_eor), "grace_first={grace_first}");
+        };
+    if grace_first {
+        m.expire_eor_grace(deadline);
+        m.settle_eor_now(TARGET);
+        m.retry_eor_markers_bounded();
+        drain(&mut out, false, &mut route_seen);
+        assert!(m.eor_holds(TARGET, V4).contains(EorHold::OwedKeys));
+        while m.owes(TARGET, V4) {
+            m.resync_dirty_peers_bounded();
+        }
+        drain(&mut out, true, &mut route_seen);
+    } else {
+        while m.owes(TARGET, V4) {
+            m.resync_dirty_peers_bounded();
+        }
+        m.settle_eor_now(TARGET);
+        m.retry_eor_markers_bounded();
+        drain(&mut out, false, &mut route_seen);
+        assert!(route_seen && m.eor_holds(TARGET, V4).contains(EorHold::Grace));
+        m.expire_eor_grace(deadline);
+        drain(&mut out, true, &mut route_seen);
+    }
+    assert!(route_seen && !m.eor.owes(TARGET, V4));
+    m.retry_eor_markers_bounded();
+    assert_eq!(family_markers(&mut out, V4), 0, "sent twice");
+}
+
+fn check_writer_with_source_departure(writer_first: bool) {
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    let mut m = v4_grace_manager(TARGET, deadline);
+    std::mem::forget(connect(&mut m, SOURCE, 1, V4));
+    let (tx, mut out) = connect_v4_with_cap(&mut m, TARGET, 2, 256, true, None);
+    announce_v4_bulk(&mut m, SOURCE, 1, 260);
+    assert_eq!(family_markers(&mut out, V4), 0);
+
+    // Grace expires while writer is full, then a resync-style retry (`retry_refused=true`)
+    // leaves TARGET held by ONLY EorHold::Writer (not Resync).
+    let permits: Vec<_> = std::iter::from_fn(|| tx.clone().try_reserve_owned().ok()).collect();
+    m.expire_eor_grace(deadline);
+    m.dirty_peers.remove(&TARGET);
+    m.settle_eor_behind_resync(TARGET);
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::Writer));
+    assert!(!m.eor_holds(TARGET, V4).contains(EorHold::Resync));
+    assert_eq!(family_markers(&mut out, V4), 0);
+
+    // Source disconnects while Writer is still held: both holds are active.
+    m.handle_update(RibUpdate::PeerDown {
+        peer: SOURCE,
+        session_id: 1,
+    });
+    assert!(m.source_departure.is_some());
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::Writer));
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
+
+    let finish_dep = |m: &mut RibManager| {
+        while m.source_departure.is_some() {
+            m.advance_source_departure();
+        }
+        while m.marker_release_pending() {
+            m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+        }
+    };
+    let mut withdrawals = 0usize;
+    let mut drain_with_order = |out: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let mut eors = 0;
+        while let Ok(u) = out.try_recv().map(delivered) {
+            for _ in u.unicast_withdrawals() {
+                assert_eq!(eors, 0, "withdrawal after EoR");
+                withdrawals += 1;
+            }
+            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+        }
+        eors
+    };
+    if writer_first {
+        drop(permits);
+        m.retry_eor_markers_bounded();
+        assert_eq!(drain_with_order(&mut out), 0, "held by SourceDeparture");
+        finish_dep(&mut m);
+        assert_eq!(drain_with_order(&mut out), 1);
+    } else {
+        finish_dep(&mut m);
+        assert!(m.eor_holds(TARGET, V4).contains(EorHold::Writer));
+        assert_eq!(drain_with_order(&mut out), 0, "still full");
+        drop(permits);
+        let mut eors = 0;
+        while m.owes(TARGET, V4) || m.eor.owes(TARGET, V4) {
+            m.resync_dirty_peers_bounded();
+            m.retry_eor_markers_bounded();
+            while m.marker_release_pending() {
+                m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+            }
+            eors += drain_with_order(&mut out);
+        }
+        assert_eq!(eors, 1);
+    }
+    assert_eq!(withdrawals, 260, "writer_first={writer_first}");
+    assert!(!m.eor.owes(TARGET, V4));
+    m.retry_eor_markers_bounded();
+    assert_eq!(family_markers(&mut out, V4), 0, "sent twice");
+}
+
+fn setup_initial_replay_with_grace(
+    deadline: tokio::time::Instant,
+) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
+    const ROWS: u16 = 1200;
+    let mut m = v4_grace_manager(TARGET, deadline);
+    m.initial_member_replays.min_routes = Some(1);
+    std::mem::forget(connect(&mut m, SOURCE, 1, V4));
+    let (_founder_tx, mut founder_rx) = connect_v4_with_cap(&mut m, OTHER, 1, 256, false, None);
+    announce_v4_bulk(&mut m, SOURCE, 1, ROWS);
+    while founder_rx.try_recv().is_ok() {}
+    let (_tx, mut out) = connect_v4_with_cap(&mut m, TARGET, 2, 256, false, None);
+    for _ in 0..8 {
+        if m.is_initial_member_replay(TARGET) && out.try_recv().is_ok() {
+            break;
+        }
+        m.advance_pending_initial_registration();
+    }
+    assert!(m.is_initial_member_replay(TARGET));
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
+    assert!(m.eor_holds(TARGET, V4).contains(EorHold::InitialReplay));
+    (m, out)
+}
+
+fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    let (mut m, mut out) = setup_initial_replay_with_grace(deadline);
+    if rewind {
+        let (reply, mut res) = oneshot::channel();
+        m.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer: TARGET,
+            reply,
+        });
+        res.try_recv().unwrap().unwrap();
+        assert!(m.is_initial_member_replay(TARGET));
+    }
+    let drain_replay = |m: &mut RibManager, out: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let mut eors = 0;
+        let mut announced = HashSet::new();
+        while m.is_initial_member_replay(TARGET) {
+            m.service_initial_member_replay();
+            while let Ok(u) = out.try_recv().map(delivered) {
+                for r in u.announce.iter() {
+                    assert_eq!(eors, 0, "route after EoR");
+                    announced.insert(r.prefix);
+                }
+                eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+            }
+        }
+        while let Ok(u) = out.try_recv().map(delivered) {
+            for r in u.announce.iter() {
+                assert_eq!(eors, 0, "route after EoR");
+                announced.insert(r.prefix);
+            }
+            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+        }
+        (eors, announced)
+    };
+    if grace_first {
+        m.expire_eor_grace(deadline);
+        m.settle_eor_now(TARGET);
+        m.retry_eor_markers_bounded();
+        assert_eq!(family_markers(&mut out, V4), 0, "held by InitialReplay");
+        let (eors, announced) = drain_replay(&mut m, &mut out);
+        assert_eq!(eors, 1, "grace_first rewind={rewind}");
+        assert!(!announced.is_empty());
+    } else {
+        let (eors, announced) = drain_replay(&mut m, &mut out);
+        assert_eq!(eors, 0, "held by Grace rewind={rewind}");
+        assert!(!announced.is_empty());
+        assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
+        m.expire_eor_grace(deadline);
+        assert_eq!(family_markers(&mut out, V4), 1, "rewind={rewind}");
+    }
+    assert!(!m.eor.owes(TARGET, V4));
+    m.retry_eor_markers_bounded();
+    assert_eq!(family_markers(&mut out, V4), 0, "sent twice");
+}
+
+fn check_initial_replay_replacement_session() {
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    let (mut m, mut old_out) = setup_initial_replay_with_grace(deadline);
+    // Replace the replaying session mid-flight: old gets 0 EoRs; new finishes with 1.
+    let (_new_tx, mut new_out) = connect_v4_with_cap(&mut m, TARGET, 3, 256, false, Some(2));
+    assert_eq!(family_markers(&mut old_out, V4), 0, "superseded session");
+    let mut eors = 0;
+    let mut announced = HashSet::new();
+    for _ in 0..64 {
+        if !m.is_initial_member_replay(TARGET) && !m.registration_runnable() {
+            break;
+        }
+        m.advance_pending_initial_registration();
+        while let Ok(u) = new_out.try_recv().map(delivered) {
+            for r in u.announce.iter() {
+                announced.insert(r.prefix);
+            }
+            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+        }
+    }
+    assert_eq!((eors, announced.len()), (0, 1200));
+    m.expire_eor_grace(deadline);
+    assert_eq!(family_markers(&mut new_out, V4), 1);
+    assert_eq!(family_markers(&mut old_out, V4), 0);
+    assert!(!m.eor.owes(TARGET, V4));
+}
+
+/// Test-only: `GroupRibOut::owns_evpn` is `false` in production and only
+/// enabled via `set_evpn_ownership_for_test(true)` inside `evpn_group_storage`.
+fn check_evpn_feed_with_grace_test_only(grace_first: bool) {
+    const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    let (mut m, peer, gid, mut out) = super::evpn_group_storage::fixture();
+    let route = super::evpn_group_storage::received(1);
+    super::evpn_group_storage::stage(&mut m, gid, &route);
+    m = m.with_eor_grace(EorGraceConfig {
+        peers: vec![EorGracePeerConfig {
+            peer: peer.into(),
+            deadline,
+            families: vec![EVPN],
+        }],
+        replay_owners: vec![],
+    });
+    m.eor_grace_classify_session(peer, true, false);
+    m.owe_eor(peer, EVPN);
+    assert!(m.eor_holds(peer, EVPN).contains(EorHold::Grace));
+    assert!(m.eor_holds(peer, EVPN).contains(EorHold::EvpnFeed));
+
+    let mut evpn_seen = false;
+    let drain =
+        |out: &mut mpsc::Receiver<OutboundRouteUpdate>, expect_eor: bool, evpn_seen: &mut bool| {
+            let mut eors = 0;
+            while let Ok(u) = out.try_recv().map(delivered) {
+                if !u.evpn_announce.is_empty() {
+                    assert_eq!(eors, 0, "EVPN route after EoR");
+                    *evpn_seen = true;
+                }
+                eors += u.end_of_rib.iter().filter(|&&f| f == EVPN).count();
+            }
+            assert_eq!(eors, usize::from(expect_eor), "grace_first={grace_first}");
+        };
+    if grace_first {
+        m.expire_eor_grace(deadline);
+        m.settle_eor_now(peer);
+        m.retry_eor_markers_bounded();
+        drain(&mut out, false, &mut evpn_seen);
+        assert!(m.eor_holds(peer, EVPN).contains(EorHold::EvpnFeed));
+        m.mark_outbound_dirty(peer);
+        m.resync_dirty_peers_bounded();
+        drain(&mut out, true, &mut evpn_seen);
+    } else {
+        m.mark_outbound_dirty(peer);
+        m.resync_dirty_peers_bounded();
+        drain(&mut out, false, &mut evpn_seen);
+        assert!(evpn_seen && m.eor_holds(peer, EVPN).contains(EorHold::Grace));
+        m.expire_eor_grace(deadline);
+        drain(&mut out, true, &mut evpn_seen);
+    }
+    assert!(evpn_seen && !m.eor.owes(peer, EVPN));
+    m.retry_eor_markers_bounded();
+    assert_eq!(family_markers(&mut out, EVPN), 0, "sent twice");
 }
 
 /// A refused send is the one state the resync tick may end: the marker
