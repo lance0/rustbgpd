@@ -2966,6 +2966,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of legacy copy shapes keeps the shared cache setup visible"
+    )]
     fn legacy_master_copy_folds_without_encap_leg_and_preserves_foreign_vlan1_rows() {
         use crate::linux::links::BridgeLink;
         use crate::snapshot::{
@@ -3093,6 +3097,43 @@ mod tests {
             .push((vxlan_ifindex, ((vni, Some(1), mac), lone)));
         legacy.finish(&mut rows);
         assert!(rows.contains_key(&(vni, Some(1), mac)));
+
+        // 7. A VLAN copy on another port is not this port's copy.
+        let mut legacy = LegacyMasterCopies::new(&cache);
+        assert!(!legacy.is_candidate(vxlan_ifindex + 1, &master_row(Some(1), true, None)));
+
+        // 8. An encapsulation leg without a native master row is foreign.
+        let mut legacy = LegacyMasterCopies::new(&cache);
+        let encap = KernelFdbEntry {
+            dst: Some("10.0.0.2".parse().unwrap()),
+            ..master_row(Some(1), true, None)
+        };
+        assert!(!legacy.is_candidate(vxlan_ifindex, &encap));
+
+        // 9. A VLAN-aware bridge is not the legacy copy path.
+        let mut filtered = cache.clone();
+        filtered.bridges.get_mut("br100").unwrap().vlan_filtering = true;
+        let mut legacy = LegacyMasterCopies::new(&filtered);
+        assert!(!legacy.is_candidate(vxlan_ifindex, &master_row(Some(1), true, None)));
+
+        // 10. A fixed-VNI self leg takes its bound bridge VLAN; without that
+        //     binding the unscoped key stays unscoped.
+        cache.vxlan_ifindex_to_vni.insert(vxlan_ifindex, 100);
+        cache
+            .vxlan_port_vlan_to_vni
+            .insert((vxlan_ifindex, 10), 100);
+        assert_eq!(
+            fixed_self_vlans(&cache).get(&vxlan_ifindex),
+            Some(&Some(10))
+        );
+        assert_eq!(
+            fixed_self_vlan(&cache, vxlan_ifindex),
+            Some((vxlan_ifindex, Some(10)))
+        );
+        let mut unscoped = cache.clone();
+        unscoped.vxlan_port_vlan_to_vni.clear();
+        assert_eq!(fixed_self_vlans(&unscoped).get(&vxlan_ifindex), None);
+        assert_eq!(fixed_self_vlan(&unscoped, vxlan_ifindex), None);
     }
 
     type ScriptedAnswer = std::sync::Arc<
