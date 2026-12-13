@@ -2373,7 +2373,9 @@ group.
 Dynamic peers:
 
 - inherit transport and policy defaults from the referenced peer group
-- never initiate outbound TCP connections
+- never initiate outbound TCP connections. If the connection closes before
+  the peer sends its OPEN, the member releases its slot unless it was already
+  retained for graceful restart. A failed reconnect does not extend that deadline.
 - the ephemeral peer entry is not written back to `[[neighbors]]` (the *range*,
   however, is persisted to `[[dynamic_neighbors]]` when added at runtime — see
   "Runtime management" below)
@@ -5772,7 +5774,10 @@ crossings, not to applying a configuration change.
   `vlan_filtering=1` bridge remains `NotReady`.
 - `advertise_svi_mac = true` is inert until the instance has a Ready
   bridge report with a bridge MAC; configs without `bridge` are accepted
-  but originate nothing.
+  but originate nothing. When `local_vtep_ip` changes, the daemon's own
+  gateway and host MACs do not count as remote sites, even while the old
+  routes are being withdrawn. A route injected through the API with a
+  different next hop still counts as a remote site.
 - `route_targets` may be omitted or empty only when
   `auto_derive_route_target = true`; otherwise at least one explicit RT is
   required.

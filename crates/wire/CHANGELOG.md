@@ -5,6 +5,29 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- **Breaking (wire behavior):** Fallible NLRI encoders now return
+  `EncodeError::ValueOutOfRange` instead of panicking or writing corrupt bytes
+  when a prefix constructed via a struct literal carries an out-of-range length
+  (`> 32` for IPv4, `> 128` for IPv6). This covers `UpdateMessage::try_build`,
+  `UpdateMessage::try_build_from_attribute_iter`, `MP_REACH_NLRI` /
+  `MP_UNREACH_NLRI` unicast (plain and Add-Path), labeled-unicast announce and
+  withdraw (plain and Add-Path), VPNv4/VPNv6 announce and withdraw (plain and
+  Add-Path), Address-Prefix ORF (`encode_route_refresh_orf`), and EVPN Type 5
+  (`encode_evpn_nlri`). The `()`-returning `encode_nlri`, `encode_ipv6_nlri`,
+  `encode_nlri_addpath`, and `encode_ipv6_nlri_addpath` keep their signatures
+  and document the panic precondition.
+- **Breaking (wire behavior):** `encode_path_attributes` (and
+  `UpdateMessage::try_build`) now return `EncodeError::ValueOutOfRange` when an
+  encoded attribute value exceeds 65,535 bytes instead of silently truncating
+  the 16-bit extended length field, and when encoding an empty `Communities`,
+  `CommunitiesPartial`, `ExtendedCommunities`, `ExtendedCommunitiesPartial`,
+  `LargeCommunities`, `LargeCommunitiesPartial`, or `ClusterList` attribute
+  (matching `Ipv6ExtendedCommunities` and RFC 7606 / RFC 8092). No Rust type
+  or function signature changed.
+- `UpdateValidationOptions::allow_scoped_unspecified_link_local_next_hop` now
+  also accepts the 48-octet VPNv6 pair with an unspecified first address and
+  a link-local second address (RFC 4659 §3.2.1.1). The default remains strict.
+  Enable this only on scoped link-local sessions.
 - **Breaking (wire behavior):** `FlowSpec` numeric and bitmask operators now
   treat the first operator's AND bit as unset on decode and never emit it on
   encode, as RFC 8955 §4.2.1.1 and §4.2.1.2 require. `NumericMatch::and_bit`

@@ -526,6 +526,27 @@ async fn connection_reset_in_open_sent_counts_one_failure() {
     }
 }
 
+/// A static candidate can be claimed before its OPEN. From the claim until
+/// activation it may be the only remaining owner of the configured retry.
+#[tokio::test]
+async fn pre_open_retry_belongs_only_to_the_claimed_static_candidate() {
+    for claimed in [false, true] {
+        let (mut session, _cmd_tx, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+        let (client, _peer) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        session.collision_hold = super::super::fsm::CollisionHold::Armed;
+        session.drive_fsm(Event::ManualStart).await;
+        assert_eq!(session.fsm.state(), SessionState::OpenSent);
+        if claimed {
+            assert!(session.claim_collision_promotion());
+        }
+        session.handle_tcp_read_result(Ok(0)).await;
+        assert_eq!(session.timers.connect_retry.is_some(), claimed);
+        assert!(session.reconnect_timer.is_none());
+        assert_eq!(session.claim_collision_promotion(), claimed);
+    }
+}
+
 /// The reader sees a plain end of stream in `OpenSent` and records no reason;
 /// the same connection's writer error is then the only one. It is counted once
 /// and named in `last_error`.

@@ -44,8 +44,8 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 
 `BmpManager` receives every `BmpEvent` variant through an `mpsc` channel:
 `PeerUp`, `PeerDown`, `RouteMonitoring`, `StatsReport`,
-`LocRibRouteMonitoring`, `LocRibStats`, `OutboundReplayBegin`, and
-`OutboundReplayComplete`.
+`LocRibRouteMonitoring`, `LocRibStats`, `OutboundReplayBegin`,
+`OutboundReplayReset`, and `OutboundReplayComplete`.
 
 `BmpManager` encodes events and distributes to per-collector `BmpClient`
 tasks. Explicit outbound replay retains only bounded operation metadata,

@@ -3298,7 +3298,8 @@ fn runtime_converger_rib_responder(
                         synced: true,
                     });
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRoutes { reply, .. }
+                | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -3336,7 +3337,8 @@ fn runtime_converger_rib_recorder(
                         synced: true,
                     });
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRoutes { reply, .. }
+                | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -11087,7 +11089,8 @@ fn scripted_imet_rib(
                 RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                     let _ = reply.send(events_tx.subscribe());
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRoutes { reply, .. }
+                | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { reply, .. } => {
@@ -11245,7 +11248,8 @@ async fn converge_failure_with_unacknowledged_first_step_is_internal() {
                     RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                         let _ = reply.send(events_tx.subscribe());
                     }
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRoutes { reply, .. }
+                    | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         let _ = reply.send(vec![]);
                     }
                     // Hold the reply open past the acknowledgement timeout.
@@ -11293,7 +11297,8 @@ async fn converge_rollback_withdraws_imet_applied_after_ack_timeout() {
                     RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                         let _ = reply.send(events_tx.subscribe());
                     }
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRoutes { reply, .. }
+                    | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         let _ = reply.send(vec![]);
                     }
                     RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -11795,7 +11800,8 @@ async fn mixed_redefine_withdraw_failure(
                     RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                         let _ = reply.send(events_tx.subscribe());
                     }
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRoutes { reply, .. }
+                    | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         let _ = reply.send(vec![]);
                     }
                     RibUpdate::InjectEvpn { reply, .. } => {

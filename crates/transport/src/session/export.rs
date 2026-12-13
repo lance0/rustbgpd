@@ -483,34 +483,41 @@ impl SessionExportProfile {
         attrs: &mut Vec<PathAttribute>,
         family: (Afi, Safi),
         is_ebgp: bool,
+        is_llgr_stale: bool,
     ) {
-        if is_ebgp || self.peer_accepts_llgr_stale(family) {
-            return;
-        }
-        let is_llgr_stale = attrs.iter().any(|attr| {
-            attr.communities()
-                .is_some_and(|comms| comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE))
-        });
         if !is_llgr_stale {
             return;
         }
+        let non_llgr_ibgp = !is_ebgp && !self.peer_accepts_llgr_stale(family);
+        let mut has_communities = false;
         let mut has_local_pref = false;
         for attr in attrs.iter_mut() {
             match attr {
-                PathAttribute::LocalPref(local_pref) => {
+                PathAttribute::LocalPref(local_pref) if non_llgr_ibgp => {
                     *local_pref = 0;
                     has_local_pref = true;
                 }
                 _ => {
-                    if let Some(comms) = attr.communities_mut()
-                        && !comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT)
-                    {
-                        comms.push(rustbgpd_wire::COMMUNITY_NO_EXPORT);
+                    if !has_communities && let Some(comms) = attr.communities_mut() {
+                        has_communities = true;
+                        if !comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE) {
+                            comms.push(rustbgpd_wire::COMMUNITY_LLGR_STALE);
+                        }
+                        if non_llgr_ibgp && !comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT) {
+                            comms.push(rustbgpd_wire::COMMUNITY_NO_EXPORT);
+                        }
                     }
                 }
             }
         }
-        if !has_local_pref {
+        if !has_communities {
+            let mut comms = vec![rustbgpd_wire::COMMUNITY_LLGR_STALE];
+            if non_llgr_ibgp {
+                comms.push(rustbgpd_wire::COMMUNITY_NO_EXPORT);
+            }
+            attrs.push(PathAttribute::Communities(comms));
+        }
+        if non_llgr_ibgp && !has_local_pref {
             attrs.push(PathAttribute::LocalPref(0));
         }
     }
@@ -780,7 +787,8 @@ impl SessionExportProfile {
             Prefix::V6(_) => (Afi::Ipv6, Safi::Unicast),
         };
         self.attach_graceful_shutdown_if_enabled(&mut attrs);
-        self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp);
+        let is_llgr_stale = route.is_llgr_stale || route.attributes.summary().llgr_stale;
+        self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp, is_llgr_stale);
         (attrs, missing_local_ipv4)
     }
 
@@ -790,6 +798,7 @@ impl SessionExportProfile {
         origin_type: rustbgpd_rib::RouteOrigin,
         peer_router_id: Ipv4Addr,
         family: (Afi, Safi),
+        is_llgr_stale: bool,
     ) -> Vec<PathAttribute> {
         #[cfg(test)]
         super::outbound::probe_slice(super::outbound::SliceProbePoint::Prepare);
@@ -859,7 +868,8 @@ impl SessionExportProfile {
         }
         self.apply_reflector_attributes(&mut attrs, origin_type, peer_router_id, is_ebgp);
         self.attach_graceful_shutdown_if_enabled(&mut attrs);
-        self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp);
+        let is_llgr_stale = is_llgr_stale || attributes.summary().llgr_stale;
+        self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp, is_llgr_stale);
         attrs
     }
 
@@ -898,6 +908,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             route.family(),
+            route.is_llgr_stale,
         )
     }
 
@@ -907,6 +918,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             (Afi::L2Vpn, Safi::Evpn),
+            route.is_llgr_stale,
         )
     }
 
@@ -916,6 +928,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             route.family.to_afi_safi(),
+            route.is_llgr_stale,
         )
     }
 
@@ -925,6 +938,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             route.afi_safi(),
+            route.is_llgr_stale,
         )
     }
 
@@ -934,6 +948,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             route.afi_safi(),
+            route.is_llgr_stale,
         )
     }
 
@@ -943,6 +958,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             (Afi::Ipv4, Safi::RtConstrain),
+            route.is_llgr_stale,
         )
     }
 
@@ -999,15 +1015,24 @@ impl SessionExportProfile {
         origin_type: rustbgpd_rib::RouteOrigin,
         peer_router_id: Ipv4Addr,
         family: (Afi, Safi),
+        is_llgr_stale: bool,
     ) -> Arc<Vec<PathAttribute>> {
+        let is_llgr_stale = is_llgr_stale || attributes.summary().llgr_stale;
         let key = MpAttrCacheKey {
             attrs_ptr: Arc::as_ptr(attributes) as usize,
             origin_type: Self::route_origin_key(origin_type),
             peer_router_id,
             family,
+            is_llgr_stale,
         };
         Arc::clone(cache.0.entry(key).or_insert_with(|| {
-            Arc::new(self.prepare_mp_attributes(attributes, origin_type, peer_router_id, family))
+            Arc::new(self.prepare_mp_attributes(
+                attributes,
+                origin_type,
+                peer_router_id,
+                family,
+                is_llgr_stale,
+            ))
         }))
     }
 
@@ -1050,14 +1075,23 @@ impl SessionExportProfile {
         if afi == Afi::Ipv6 && route.next_hop.is_ipv4() {
             return Err(ExportProbeError::MissingIpv6NextHop);
         }
+        let link_local_next_hop = self.link_local_companion_on_its_link(
+            route.link_local_next_hop,
+            route.next_hop_scope.as_deref(),
+        );
+        // RFC 4659 §3.2.1.1: :: means there is no global address to
+        // advertise off-link. The label stays bound to the original hop.
+        if afi == Afi::Ipv6
+            && route.next_hop.is_unspecified()
+            && (!self.scoped_link_local_peer || link_local_next_hop.is_none())
+        {
+            return Err(ExportProbeError::LinkLocalNextHopScope);
+        }
         Ok(PreparedMpCandidate {
             afi,
             safi,
             next_hop: route.next_hop,
-            link_local_next_hop: self.link_local_companion_on_its_link(
-                route.link_local_next_hop,
-                route.next_hop_scope.as_deref(),
-            ),
+            link_local_next_hop,
             attrs: attrs(),
             nlri: rustbgpd_wire::VpnNlriEntry {
                 path_id: route.path_id,
@@ -1170,6 +1204,7 @@ impl SessionExportProfile {
             origin_type: Self::route_origin_key(route.origin_type),
             peer_router_id: route.peer_router_id,
             next_hop_override: next_hop_override.into(),
+            is_llgr_stale: route.is_llgr_stale || route.attributes.summary().llgr_stale,
         }
     }
 
@@ -1962,6 +1997,7 @@ pub(super) struct PreparedAttrCacheKey {
     origin_type: u8,
     peer_router_id: Ipv4Addr,
     next_hop_override: NextHopOverrideKey,
+    is_llgr_stale: bool,
 }
 
 /// Prepared unicast attributes keyed by source attribute `Arc` address.
@@ -2069,6 +2105,7 @@ struct MpAttrCacheKey {
     origin_type: u8,
     peer_router_id: Ipv4Addr,
     family: (Afi, Safi),
+    is_llgr_stale: bool,
 }
 
 /// Prepared multiprotocol attributes for one envelope, keyed by the source
@@ -2433,6 +2470,12 @@ fn exact_export_result(
 ) -> Result<ExactExportResult, ExactExportError> {
     let probe = probe.map_err(|error| {
         let code = match &error {
+            // An attribute over its 16-bit length field is over every message
+            // ceiling too; the encoder just refuses it before the size check.
+            ExportProbeError::Encode(EncodeError::ValueOutOfRange {
+                field: "attribute length",
+                ..
+            }) => ExactExportErrorCode::MessageTooLong,
             // Unmodeled EVPN route types are encoding failures too; the
             // error text names the precise cause.
             ExportProbeError::Encode(_) | ExportProbeError::UnmodeledEvpnRouteType => {
@@ -3625,6 +3668,7 @@ mod tests {
                 rustbgpd_rib::RouteOrigin::Ibgp,
                 Ipv4Addr::new(192, 0, 2, 2),
                 (Afi::L2Vpn, Safi::Evpn),
+                false,
             )
         };
         let a = prepare(&first);
@@ -3758,6 +3802,7 @@ mod tests {
                 origin,
                 route.peer_router_id,
                 (Afi::L2Vpn, Safi::Evpn),
+                route.is_llgr_stale,
             );
             for attrs in [classic, mp] {
                 let med = attrs.iter().find_map(|attr| match attr {
@@ -4369,6 +4414,30 @@ mod tests {
         };
         assert_eq!(error.code(), ExactExportErrorCode::MessageTooLong);
         assert!(error.detail().contains("4105"), "{}", error.detail());
+    }
+
+    /// One attribute over 65,535 octets fails in the encoder, before a length
+    /// can be compared; it is still a route too long for any message.
+    #[test]
+    fn attribute_over_the_length_field_is_reported_as_too_long() {
+        let mut route = as4_projection_route(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        );
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities((0..16_384).collect()));
+        });
+        let Err(error) = <SessionExportProfile as ExactExportSnapshot>::probe_announcement(
+            as4_projection_snapshot(true).as_ref(),
+            ExactExportCandidate::Unicast {
+                route: &route,
+                next_hop_override: None,
+            },
+        ) else {
+            panic!("a 65536-octet attribute cannot be exported");
+        };
+        assert_eq!(error.code(), ExactExportErrorCode::MessageTooLong);
+        assert!(error.detail().contains("65536"), "{}", error.detail());
     }
 
     fn encoded(message: UpdateMessage) -> Vec<u8> {
