@@ -1232,6 +1232,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "the table spells every observed/expected/desired axis in one place"
     )]
+    #[expect(
+        clippy::match_same_arms,
+        reason = "conflict and other must each accept only their own error kind"
+    )]
     fn plan_self_leg_table_matches_the_documented_post_conditions() {
         #[derive(Debug)]
         enum Want {
@@ -1399,12 +1403,10 @@ mod tests {
             match (want, actual) {
                 (Want::Action(expected), Ok(actual)) => assert_eq!(actual, expected, "{name}"),
                 (
-                    Want::Conflict | Want::Other,
-                    Err(
-                        crate::dataplane::DataplaneError::LocalMacConflict { .. }
-                        | crate::dataplane::DataplaneError::Other(_),
-                    ),
+                    Want::Conflict,
+                    Err(crate::dataplane::DataplaneError::LocalMacConflict { .. }),
                 ) => {}
+                (Want::Other, Err(crate::dataplane::DataplaneError::Other(_))) => {}
                 (want, actual) => panic!("{name}: want {want:?}, got {actual:?}"),
             }
         }

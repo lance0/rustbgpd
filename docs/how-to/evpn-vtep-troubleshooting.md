@@ -796,6 +796,10 @@ If the MAC is still wanted, the daemon warns that the foreign row blocks it:
 foreign row goes away (fail-closed)`, and
 `evpn_foreign_replaces_blocked_total` increases. If the MAC is no longer
 wanted, there is no warning and the row keeps forwarding to the old VTEP.
+A running daemon can also find that its own repaired leg was changed before it
+could withdraw it. It then logs `tracked VXLAN SELF leg cannot be withdrawn
+because the kernel entry changed` once, keeps retrying, and leaves the entry
+alone. Check that entry the same way.
 
 Before deleting, confirm no other controller manages this VXLAN device and
 that the destination is no longer current or the daemon reports the MAC as
