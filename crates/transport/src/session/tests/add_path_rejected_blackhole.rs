@@ -20,19 +20,22 @@ fn blackhole_path(prefix: Ipv4Prefix, path_id: u32, local_pref: u32, filler: u32
 /// A received path from `SOURCE` carrying `communities`.
 fn path_with(prefix: Ipv4Prefix, path_id: u32, local_pref: u32, communities: Vec<u32>) -> Route {
     let source = SOURCE;
+    let mut attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65_009])],
+        }),
+        PathAttribute::NextHop(source),
+        PathAttribute::LocalPref(local_pref),
+    ];
+    if !communities.is_empty() {
+        attrs.push(PathAttribute::Communities(communities));
+    }
     Route {
         prefix: Prefix::V4(prefix),
         peer: PeerId::from_addr(IpAddr::V4(source)),
         next_hop: IpAddr::V4(source),
-        attributes: AttrSet::new(vec![
-            PathAttribute::Origin(Origin::Igp),
-            PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(vec![65_009])],
-            }),
-            PathAttribute::NextHop(source),
-            PathAttribute::LocalPref(local_pref),
-            PathAttribute::Communities(communities),
-        ]),
+        attributes: AttrSet::new(attrs),
         path_id,
         ..make_route(local_pref)
     }

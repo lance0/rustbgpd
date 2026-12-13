@@ -125,6 +125,12 @@ fn decode_nlri_mapped<T>(
 }
 
 /// Encode a sequence of NLRI prefixes into wire format.
+///
+/// # Panics
+///
+/// Panics if any prefix has `len > 32`. Callers constructing prefixes from
+/// untrusted or raw struct literals should use [`crate::UpdateMessage::try_build`]
+/// or ensure `prefix.len <= 32` (as [`Ipv4Prefix::new`] guarantees).
 pub fn encode_nlri(prefixes: &[Ipv4Prefix], buf: &mut Vec<u8>) {
     for prefix in prefixes {
         buf.push(prefix.len);
@@ -132,6 +138,80 @@ pub fn encode_nlri(prefixes: &[Ipv4Prefix], buf: &mut Vec<u8>) {
         let octets = prefix.addr.octets();
         buf.extend_from_slice(&octets[..byte_count]);
     }
+}
+
+pub(crate) fn try_encode_ipv4_prefix(
+    prefix: Ipv4Prefix,
+    buf: &mut Vec<u8>,
+) -> Result<(), crate::error::EncodeError> {
+    if prefix.len > 32 {
+        return Err(crate::error::EncodeError::ValueOutOfRange {
+            field: "IPv4 prefix length",
+            value: prefix.len.to_string(),
+        });
+    }
+    buf.push(prefix.len);
+    let byte_count = usize::from(prefix.len.div_ceil(8));
+    let octets = prefix.addr.octets();
+    buf.extend_from_slice(&octets[..byte_count]);
+    Ok(())
+}
+
+pub(crate) fn try_encode_ipv6_prefix(
+    prefix: Ipv6Prefix,
+    buf: &mut Vec<u8>,
+) -> Result<(), crate::error::EncodeError> {
+    if prefix.len > 128 {
+        return Err(crate::error::EncodeError::ValueOutOfRange {
+            field: "IPv6 prefix length",
+            value: prefix.len.to_string(),
+        });
+    }
+    buf.push(prefix.len);
+    let byte_count = usize::from(prefix.len.div_ceil(8));
+    let octets = prefix.addr.octets();
+    buf.extend_from_slice(&octets[..byte_count]);
+    Ok(())
+}
+
+pub(crate) fn try_encode_ipv4_entries(
+    entries: &[Ipv4NlriEntry],
+    add_path: bool,
+    buf: &mut Vec<u8>,
+) -> Result<(), crate::error::EncodeError> {
+    let start_len = buf.len();
+    for entry in entries {
+        if add_path {
+            buf.extend_from_slice(&entry.path_id.to_be_bytes());
+        }
+        if let Err(err) = try_encode_ipv4_prefix(entry.prefix, buf) {
+            buf.truncate(start_len);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn try_encode_mp_nlri_entries(
+    entries: &[NlriEntry],
+    add_path: bool,
+    buf: &mut Vec<u8>,
+) -> Result<(), crate::error::EncodeError> {
+    let start_len = buf.len();
+    for entry in entries {
+        if add_path {
+            buf.extend_from_slice(&entry.path_id.to_be_bytes());
+        }
+        let result = match entry.prefix {
+            Prefix::V4(p) => try_encode_ipv4_prefix(p, buf),
+            Prefix::V6(p) => try_encode_ipv6_prefix(p, buf),
+        };
+        if let Err(err) = result {
+            buf.truncate(start_len);
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// An IPv6 prefix (network address + prefix length).
@@ -279,6 +359,12 @@ pub fn decode_ipv6_nlri(mut buf: &[u8]) -> Result<Vec<Ipv6Prefix>, DecodeError> 
 }
 
 /// Encode a sequence of IPv6 NLRI prefixes into wire format.
+///
+/// # Panics
+///
+/// Panics if any prefix has `len > 128`. Callers constructing prefixes from
+/// untrusted or raw struct literals should use [`crate::UpdateMessage::try_build`]
+/// or ensure `prefix.len <= 128` (as [`Ipv6Prefix::new`] guarantees).
 pub fn encode_ipv6_nlri(prefixes: &[Ipv6Prefix], buf: &mut Vec<u8>) {
     for prefix in prefixes {
         buf.push(prefix.len);
@@ -350,6 +436,12 @@ pub fn decode_nlri_addpath(mut buf: &[u8]) -> Result<Vec<Ipv4NlriEntry>, DecodeE
 }
 
 /// Encode a sequence of Add-Path IPv4 NLRI entries into wire format.
+///
+/// # Panics
+///
+/// Panics if any entry has `prefix.len > 32`. Callers constructing prefixes
+/// from untrusted or raw struct literals should use
+/// [`crate::UpdateMessage::try_build`] or ensure `prefix.len <= 32`.
 pub fn encode_nlri_addpath(entries: &[Ipv4NlriEntry], buf: &mut Vec<u8>) {
     for entry in entries {
         buf.extend_from_slice(&entry.path_id.to_be_bytes());
@@ -422,6 +514,13 @@ pub fn decode_ipv6_nlri_addpath(mut buf: &[u8]) -> Result<Vec<NlriEntry>, Decode
 }
 
 /// Encode a sequence of Add-Path IPv6 NLRI entries into wire format.
+///
+/// # Panics
+///
+/// Panics if any IPv4 prefix has `len > 32` or any IPv6 prefix has `len > 128`.
+/// Callers constructing prefixes from untrusted or raw struct literals should
+/// use [`crate::UpdateMessage::try_build`] or ensure prefix lengths are in
+/// range.
 pub fn encode_ipv6_nlri_addpath(entries: &[NlriEntry], buf: &mut Vec<u8>) {
     for entry in entries {
         buf.extend_from_slice(&entry.path_id.to_be_bytes());

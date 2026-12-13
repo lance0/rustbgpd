@@ -365,7 +365,7 @@ type HeldRibReplies = Arc<
 
 /// Minimal scripted RIB actor for EVPN inject/withdraw tests: records
 /// the keys it saw and answers per the current [`RibReplyMode`].
-/// `QueryEvpnRoutes` always gets an empty snapshot; the event
+/// `QueryEvpnRemoteMacs` always gets an empty snapshot; the event
 /// subscription is ignored (poll-only mode).
 pub(crate) struct ScriptedRib {
     pub(crate) rib_tx: tokio::sync::mpsc::Sender<rustbgpd_rib::RibUpdate>,
@@ -411,7 +411,8 @@ impl ScriptedRib {
                 }
                 while let Some(update) = rib_rx.recv().await {
                     match update {
-                        RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                        RibUpdate::QueryEvpnRoutes { reply, .. }
+                        | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                             let _ = reply.send(vec![]);
                         }
                         RibUpdate::InjectEvpn {

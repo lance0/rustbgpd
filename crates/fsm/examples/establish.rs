@@ -16,7 +16,6 @@ fn drive(session: &mut Session, event: Event) {
 fn main() {
     let mut config = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
     config.hold_time = 90;
-    config.families = vec![(Afi::Ipv4, Safi::Unicast)];
 
     let peer_open = OpenMessage {
         version: 4,
