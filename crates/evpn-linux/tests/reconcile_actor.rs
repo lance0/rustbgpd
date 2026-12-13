@@ -11982,9 +11982,9 @@ async fn first_install_actor_keeps_hidden_foreign_route() {
         Some(ipa("10.0.0.2"))
     );
     h.intent_tx
-        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .send(l3_intent(4, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
         .unwrap();
-    let _ = wait_for_generation(&mut h, 3).await;
+    let _ = wait_for_generation(&mut h, 4).await;
     assert!(
         !h.handle.l3_routes().contains_key(&(L3_TABLE_ID, p1)),
         "the receipt must authorize a withdrawal"
@@ -11998,31 +11998,33 @@ async fn lost_exclusive_create_reply_is_taken_over_next_pass() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
     h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
-    h.handle.inject_lost_reply(
-        DataplaneOp::AddRemoteIpRoute {
-            vrf_id: l3_vrf_id(),
-            prefix: p1,
-            table_id: L3_TABLE_ID,
-            l3vxlan_ifindex: L3_IFINDEX,
-            next_hop: ipa("10.0.0.2"),
-            router_mac: l3_router_mac(),
-        },
-        true,
-    );
+    // The lost-reply write landed: the kernel has our marked route, but no
+    // ownership receipt survived. Hide it from the census so the create gets
+    // EEXIST and the keyed lookup must take it over.
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, p1, L3_IFINDEX, ipa("10.0.0.2"), true);
+    h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, p1);
     let table = first_install_table(&[(p1, ipa("10.0.0.2"))]);
-    h.intent_tx
-        .send(l3_intent(1, l3_ip_vrfs(), table.clone()))
-        .unwrap();
+    h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
     let _ = wait_for_generation(&mut h, 1).await;
-    h.intent_tx.send(l3_intent(2, l3_ip_vrfs(), table)).unwrap();
-    let report = wait_for_generation(&mut h, 2).await;
-    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+    assert!(
+        !h.handle.l3_row_lookups().is_empty(),
+        "the pass must reach the EEXIST lookup"
+    );
     assert_eq!(
         h.handle
             .l3_routes()
             .get(&(L3_TABLE_ID, p1))
             .map(|row| row.next_hop),
         Some(ipa("10.0.0.2"))
+    );
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert!(
+        !h.handle.l3_routes().contains_key(&(L3_TABLE_ID, p1)),
+        "the receipt must authorize a withdrawal"
     );
     h.shutdown().await;
 }
