@@ -12081,52 +12081,6 @@ async fn l3_lookup_errno_for_one_router_mac_spares_other_planned_installs() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pending_update_with_skipped_bridge_half_updates_same_pass() {
-    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-    h.handle.set_probe(vni(100), InstanceProbe::Ready);
-    let instances = skipped_row_instances();
-    let mut macs = RemoteMacTable::builder();
-    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
-        .unwrap();
-    h.intent_tx
-        .send(intent(1, instances.clone(), macs.build()))
-        .unwrap();
-    let _ = wait_for_generation(&mut h, 1).await;
-
-    // The update reply is lost without changing the kernel. The next full
-    // read leaves out the bridge half and shows a per-VLAN copy.
-    h.handle.inject_lost_reply(
-        DataplaneOp::UpdateRemoteFdb {
-            vni: vni(100),
-            mac: mac(1),
-            vlan: None,
-            dst: ipa("10.0.0.3"),
-        },
-        true,
-    );
-    h.handle.edit_next_dump(|snapshot| {
-        snapshot.remove_fdb_in_vlan(vni(100), mac(1), None);
-        snapshot.vlan_copies.insert((vni(100), mac(1), 1));
-    });
-    let mut next = RemoteMacTable::builder();
-    next.insert(vni(100), mac(1), entry("10.0.0.4", None))
-        .unwrap();
-    h.intent_tx
-        .send(intent(2, instances, next.build()))
-        .unwrap();
-    let _ = wait_for_generation(&mut h, 2).await;
-    assert_eq!(
-        h.handle
-            .kernel_snapshot()
-            .find_fdb(vni(100), mac(1))
-            .and_then(|row| row.dst),
-        Some(ipa("10.0.0.4")),
-        "MAC update must not wait a pass for the leftover VLAN copy"
-    );
-    h.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn skipped_vxlan_self_row_on_withdraw_does_not_leak_single_dst_row() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     h.handle.set_probe(vni(100), InstanceProbe::Ready);

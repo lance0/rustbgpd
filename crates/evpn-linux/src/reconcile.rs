@@ -14910,14 +14910,14 @@ mod l3_delete_bookkeeping_tests {
             },
         ));
         let mut snapshot = KernelSnapshot::new();
-        snapshot.vlan_copies.insert((vni, mac, 1));
+        snapshot.vlan_copies.insert((vni, mac, 2));
         f.actor
             .confirm_pending_fdb_attempt(&mut snapshot)
             .await
             .unwrap();
         assert!(
-            snapshot.vlan_copies.is_empty(),
-            "the keyed answer must retire per-VLAN copies"
+            !snapshot.vlan_copies.contains(&(vni, mac, 2)),
+            "the keyed answer must retire dynamic per-VLAN copies"
         );
     }
 

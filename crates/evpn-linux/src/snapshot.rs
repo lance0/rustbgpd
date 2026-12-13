@@ -1763,7 +1763,6 @@ mod tests {
         }
     }
 
-    /// The work for one MAC does not grow with the copies of other MACs.
     #[test]
     fn flood_range_visits_each_entry_once() {
         let vni = EvpnInstanceId::new(100).unwrap();
@@ -1785,6 +1784,7 @@ mod tests {
         }
     }
 
+    /// The work for one MAC does not grow with the copies of other MACs.
     #[test]
     fn vlan_copies_of_one_mac_are_found_without_visiting_others() {
         let vni = EvpnInstanceId::new(100).unwrap();
