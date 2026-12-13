@@ -364,28 +364,10 @@ impl RibManager {
             job.writer = Some(Box::new(command));
             job.reload = Some(source);
         } else {
-            // A batch that changes no registered member's export moves
-            // nothing, so its one turn is no fallback: a grouped member's
-            // group already exports the new policy, or an ungrouped one has
-            // it installed. The kernel skips an unregistered peer.
-            let moves = replacements.iter().any(|r| {
-                let new = r.export_policy.as_ref();
-                match self
-                    .grouped_member_of(r.peer)
-                    .and_then(|gid| self.group_ribs.get(&gid))
-                {
-                    Some(group) => group.export_chain.as_ref() != new,
-                    None => {
-                        self.outbound_peers.contains_key(&r.peer)
-                            && self.export_chains.get(&r.peer).and_then(Option::as_ref) != new
-                    }
-                }
-            });
-            if self.loc_rib.len() >= threshold
-                && moves
-                && let Some(first) = replacements.first()
-            {
-                let cause = if self.pending_clean_policy_transition.is_some() {
+            // Preserve the reason at admission. Only the terminal planner
+            // knows whether this batch will actually build a missing table.
+            let fallback = (self.loc_rib.len() >= threshold).then(|| {
+                if self.pending_clean_policy_transition.is_some() {
                     PacedFallbackCause::CleanTransition
                 } else if self.unicast_release_partial() {
                     PacedFallbackCause::SelectionRelease
@@ -393,10 +375,9 @@ impl RibManager {
                     PacedFallbackCause::SlotBusy
                 } else {
                     PacedFallbackCause::IneligibleShape
-                };
-                self.note_paced_fallback(PacedJob::ReloadBuild, cause, first.peer);
-            }
-            self.finish_authoritative_replacement(command);
+                }
+            });
+            self.finish_authoritative_replacement(command, fallback);
         }
     }
 
@@ -1332,7 +1313,8 @@ impl RibManager {
             .expect("accepted reload")
             .destination = destination;
         self.advance_advertised_pages();
-        self.finish_authoritative_replacement(command);
+        // A canceled scan already counted its cause in retire_reload_build.
+        self.finish_authoritative_replacement(command, None);
         if let Some(unused) = self
             .authoritative_reload
             .take()

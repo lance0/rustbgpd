@@ -1593,7 +1593,7 @@ async fn joiner_states_and_places() {
 
 /// Two joiners, and one ready member with a joiner ahead of it, still page
 /// the build. With every member replaying, no member can use the table, so
-/// none is built (`reload_build/ineligible_shape`).
+/// none is built and there is no build fallback.
 #[tokio::test(start_paused = true)]
 async fn a_paged_build_needs_one_ready_member() {
     let two = run(case(8, &[0, 5], Quiet)).await;
@@ -1606,7 +1606,7 @@ async fn a_paged_build_needs_one_ready_member() {
             (o, rules)
         })
         .collect();
-    let refused = none.pages == 0 && none.counted("ineligible_shape/reload_build");
+    let refused = none.pages == 0 && none.built[0] == 0 && none.reload.is_empty();
     let rules = vec![("refused", refused), ("split", none.split(&none.joined))];
     cases.push((none, rules));
     judge(&cases);

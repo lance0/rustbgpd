@@ -2345,6 +2345,12 @@ time (480 seconds with the default hold time) applies to a stalled writer,
 not to a waiting peer. A slow reader can keep making progress and hold its
 slot longer.
 
+For `reload_build`, a large batch that cannot start a paged build counts
+once, when it builds its first missing destination table in one turn.
+Reusing a table, including one the batch waited for, or deferring all
+members without a build does not count. A paged build that starts and
+then stops early counts its cancellation cause instead.
+
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
 slots normally retires its input in pages. `slot_busy` means another
 departure owns the cursor. `selection_release` means selection deferral may
@@ -2398,7 +2404,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: no member has an open session, members are ungrouped, in different groups, take different policies or send different family sets, a selection deferral can hold a sendable family, no member is both unlimited and past its initial replay or a paced reconcile, the source group is per-client-best or not plain unicast, or the destination group already exists. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
