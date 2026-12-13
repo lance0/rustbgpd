@@ -1150,3 +1150,123 @@ fn a_session_that_ends_before_its_owed_resync_leaves_no_debt() {
         "the departed session's one-turn resync is still owed"
     );
 }
+
+fn set_resync_limit(manager: &mut RibManager, peer: PeerId, txn: u64, lim: Option<u32>) {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    prepare(manager, txn, limit_config(&[(peer, lim, None)], &[])).unwrap();
+    apply(manager, txn, true).unwrap();
+}
+
+fn finish_resync(lagged: &mut Lagged) -> crate::OutboundPrefixLimitFamilyState {
+    while lagged.reconciling() {
+        lagged.turn();
+    }
+    lagged.read();
+    lagged
+        .manager
+        .outbound_prefix_limit_rows(lagged.peer)
+        .into_iter()
+        .find(|r| r.family == "ipv4_unicast")
+        .unwrap()
+}
+
+#[test]
+fn outbound_limit_transitions_mid_grouped_resync() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Added,
+        RefusedPrepare,
+        RefusedApplyAfterGrowth,
+        Lowered,
+        Raised,
+        Removed,
+    }
+    let rows = u16::try_from(2 * REGISTRATION_PAGE_SIZE).unwrap();
+    for edit in [
+        Edit::Added,
+        Edit::RefusedPrepare,
+        Edit::RefusedApplyAfterGrowth,
+        Edit::Lowered,
+        Edit::Raised,
+        Edit::Removed,
+    ] {
+        let mut lagged = Lagged::new(rows, 2, 0);
+        for n in 0..200_u16 {
+            lagged.set(rows + n, OTHER, Some(100));
+        }
+        lagged.tick();
+        let peer = lagged.peer;
+        assert!(lagged.reconciling() && lagged.manager.pending_group_admitted.contains_key(&peer));
+        let base = u32::try_from(lagged.state.len()).unwrap();
+        let full = lagged.expected();
+        match edit {
+            Edit::RefusedPrepare => {
+                let cfg = limit_config(&[(peer, Some(base - 1), None)], &[]);
+                assert!(prepare(&mut lagged.manager, 1, cfg).is_err());
+                let r = finish_resync(&mut lagged);
+                assert_eq!(
+                    (lagged.state, lagged.markers, r.limit, r.blocking),
+                    (full, 1, None, false)
+                );
+            }
+            Edit::RefusedApplyAfterGrowth => {
+                let cap = base + 5;
+                let cfg = limit_config(&[(peer, Some(cap), None)], &[]);
+                prepare(&mut lagged.manager, 1, cfg).unwrap();
+                while lagged.state.len() <= cap as usize && lagged.reconciling() {
+                    lagged.turn();
+                }
+                assert!(
+                    lagged.state.len() > cap as usize
+                        && apply(&mut lagged.manager, 1, true).is_err()
+                );
+                let _ = finish_resync(&mut lagged);
+                assert_eq!((lagged.state, lagged.markers), (full, 1));
+            }
+            Edit::Added | Edit::Lowered => {
+                let cap = base + 40;
+                if matches!(edit, Edit::Lowered) {
+                    set_resync_limit(&mut lagged.manager, peer, 1, Some(base + 80));
+                }
+                set_resync_limit(&mut lagged.manager, peer, 2, Some(cap));
+                let r = finish_resync(&mut lagged);
+                assert_eq!(
+                    (
+                        lagged.markers,
+                        lagged.state.len(),
+                        r.usage,
+                        r.limit,
+                        r.blocking
+                    ),
+                    (1, cap as usize, u64::from(cap), Some(cap), true),
+                    "{edit:?}"
+                );
+            }
+            Edit::Raised | Edit::Removed => {
+                set_resync_limit(&mut lagged.manager, peer, 1, Some(base + 10));
+                while !lagged.manager.outbound_blocking(peer, Afi::Ipv4) && lagged.reconciling() {
+                    lagged.turn();
+                }
+                assert!(lagged.reconciling() && lagged.manager.outbound_blocking(peer, Afi::Ipv4));
+                let next = matches!(edit, Edit::Raised).then_some(base + 80);
+                set_resync_limit(&mut lagged.manager, peer, 2, next);
+                assert!(lagged.manager.outbound_limit_recovery_pending());
+                assert!(!lagged.manager.drain_outbound_limit_recovery());
+                let _ = finish_resync(&mut lagged);
+                assert!(lagged.manager.drain_outbound_limit_recovery());
+                let r = finish_resync(&mut lagged);
+                assert!(!lagged.manager.outbound_limit_recovery_pending() && lagged.markers == 1);
+                if let Some(lim) = next {
+                    assert_eq!(
+                        (lagged.state.len(), r.usage, r.limit, r.blocking),
+                        (lim as usize, u64::from(lim), Some(lim), true)
+                    );
+                } else {
+                    assert_eq!((lagged.state, r.limit, r.blocking), (full, None, false));
+                }
+            }
+        }
+    }
+}
