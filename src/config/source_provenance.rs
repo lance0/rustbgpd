@@ -1573,6 +1573,7 @@ log_format = "json"
             .unwrap();
         let prior_data = prior_handle.pin().data.clone();
         assert_eq!(prior_data.records(), 1);
+        assert_eq!(prior_handle.status().last_error, None);
 
         // Simulate an in-place save that has written the first line when the
         // reload reads the file, then appends the remaining line before the
@@ -1604,31 +1605,36 @@ log_format = "json"
             failed[0].1
         );
         assert_eq!(reloaded.config.policy.dataset_events.swapped.len(), 0);
-        // Committing the staged dataset plan records the error and keeps the
-        // previous dataset serving probes.
+        // SIGHUP prepares the staged dataset generation and rejects any
+        // failed refresh without mutating the live handle's data or status.
         let plan = Arc::make_mut(&mut reloaded.config)
             .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
-        plan.commit();
-        assert_eq!(prior_handle.pin().data, prior_data);
+        let err = plan
+            .prepare_generation(&prior.config, &reloaded.config)
+            .err()
+            .expect("generation preparation must reject a failed dataset refresh");
         assert!(
-            prior_handle
-                .status()
-                .last_error
-                .as_deref()
-                .is_some_and(|e| e.contains("changed while reading; retry after the save finishes"))
+            err.contains("changed while reading; retry after the save finishes"),
+            "{err}"
         );
+        assert_eq!(prior_handle.pin().data, prior_data);
+        assert_eq!(prior_handle.status().last_error, None);
 
-        // Once the save has finished, the next reload loads the complete file.
+        // Once the save has finished, the next reload starts from `prior`
+        // (not the refused candidate) and publishes the complete file.
         let mut next = AcceptedConfigSnapshot::load_for_reload(
             &path,
-            &reloaded,
+            &prior,
             &prior.config.policy.dataset_bindings,
         )
         .unwrap();
         assert_eq!(next.config.policy.dataset_events.failed.len(), 0);
         let plan = Arc::make_mut(&mut next.config)
             .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
-        plan.commit();
+        let prepared = plan
+            .prepare_generation(&prior.config, &next.config)
+            .expect("clean reload prepares generation");
+        drop(prepared.publish());
         assert_eq!(prior_handle.pin().data.records(), 2);
         assert_eq!(prior_handle.status().last_error, None);
     }
@@ -1658,7 +1664,10 @@ log_format = "json"
         assert_eq!(during.config.policy.dataset_events.failed.len(), 0);
         let plan = Arc::make_mut(&mut during.config)
             .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
-        plan.commit();
+        let prepared = plan
+            .prepare_generation(&prior.config, &during.config)
+            .expect("rename leaves open descriptor complete for generation");
+        drop(prepared.publish());
         let handle = prior
             .config
             .policy
@@ -1666,6 +1675,7 @@ log_format = "json"
             .get("customers")
             .unwrap();
         assert_eq!(handle.pin().data.records(), 2);
+        assert_eq!(handle.status().last_error, None);
     }
 
     #[test]

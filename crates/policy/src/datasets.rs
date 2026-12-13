@@ -515,12 +515,12 @@ pub use crate::source_file::{
     MAX_BACKUP_DIRECTORY_ENTRIES, SourceFileProtection, SourceFileTarget,
 };
 
-/// Confirm the same open file did not change while its bytes were read.
+/// Refuse a file that changed during the read.
 ///
-/// Compares size, read byte count, and modification time across the read.
-/// Unix change time (`ctime`) is excluded because a rename over the path,
-/// `chmod`, or hard link updates `ctime` while the open descriptor's contents
-/// remain complete.
+/// Compares the open descriptor's size, read byte count, and modification time
+/// across the read. Unix change time (`ctime`) is excluded because a rename
+/// over the path, `chmod`, or hard link updates `ctime` while the open
+/// descriptor's contents remain complete.
 ///
 /// # Errors
 ///
@@ -554,8 +554,8 @@ pub fn check_unchanged_after_read(
 /// capped at `max_bytes + 1` bytes, so a file that grows after the
 /// check, or a size the kernel reports as zero, still cannot exceed
 /// the bound. After reading, the open descriptor is checked again for
-/// size, byte count, and modification time so an in-place save cannot
-/// be accepted half-written, while a file replaced by rename stays
+/// size, byte count, and modification time and refuses a file that
+/// changed during the read, while a file replaced by rename stays
 /// accepted.
 ///
 /// # Errors
