@@ -76,15 +76,28 @@ struct Lab {
     seen: Vec<Seen>,
     rs: Vec<bool>,
     sent: Candidates,
-    _tx: mpsc::Sender<RibUpdate>,
+    tx: mpsc::Sender<RibUpdate>,
 }
 
 impl Lab {
     /// A restarted speaker holding `family` for SOURCE's End-of-RIB.
     fn cold(family: (Afi, Safi)) -> Self {
+        Self::cold_families(&[family])
+    }
+
+    /// The same hold over several families. Clients receive the first.
+    fn cold_families(families: &[(Afi, Safi)]) -> Self {
         let (tx, rx) = mpsc::channel(8);
         let source = peer_v4(SOURCE);
-        let mut manager = held_families(rx, &[(source, family)]);
+        let family = families[0];
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_mins(1),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: source.into(),
+                    families: families.to_vec(),
+                }],
+            });
         manager.test_force_ungrouped = false;
         manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
             peer: source,
@@ -92,7 +105,7 @@ impl Lab {
             peer_restart_state: false,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: vec![family],
+            peer_gr_families: families.to_vec(),
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,
@@ -100,7 +113,9 @@ impl Lab {
         register_test_peer(&mut manager, source, 1);
         register_test_peer(&mut manager, peer_v4(OTHER_SOURCE), 1);
         register_test_peer(&mut manager, peer_v4(THIRD), 1);
-        assert!(manager.selection_deferred(family));
+        for &family in families {
+            assert!(manager.selection_deferred(family));
+        }
         Self {
             family,
             manager,
@@ -108,7 +123,7 @@ impl Lab {
             seen: Vec::new(),
             rs: Vec::new(),
             sent: Candidates::default(),
-            _tx: tx,
+            tx,
         }
     }
 
@@ -713,7 +728,7 @@ impl Lab {
             seen: Vec::new(),
             rs: Vec::new(),
             sent: Candidates::default(),
-            _tx: tx,
+            tx,
         }
     }
 
@@ -1036,6 +1051,156 @@ fn shared_stage_carries_local_provenance_and_role_blocked_winners() {
     lab.manager.distribute_changes(&all, &all);
     lab.receive();
     assert!(lab.seen.iter().all(|seen| seen.envelopes == 1));
+}
+
+/// What reaches the actor while a release page still ranks a crowded prefix.
+#[derive(Clone, Copy, Debug)]
+enum CandidateChange {
+    Withdrawal,
+    SessionEnd,
+    StaleExpiry,
+}
+
+const LAST_RANKED: u32 = 1;
+
+/// Release a crowded IPv4 prefix while an IPv6 release waits behind it, and
+/// remove candidates either mid-page or after the release. Every client must
+/// end with the model's table. Returns the tables on the wire.
+async fn tables_after_candidate_change(
+    change: CandidateChange,
+    mid_page: bool,
+) -> Vec<BTreeMap<Prefix, (PeerId, u32)>> {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    const CANDIDATES: u32 = 512;
+    let what = format!("{change:?} mid_page={mid_page}");
+    let other = peer_v4(OTHER_SOURCE);
+    let mut lab = Lab::cold_families(&[V4, V6]);
+    lab.clients(2, 64);
+    // The first path read ranks behind every other denied one. One more
+    // prefix shows the change to the clients.
+    let mut paths = denied_paths(50, LAST_RANKED..=CANDIDATES);
+    paths[0] = path(V4, 50, OTHER_SOURCE, DENIED_FROM, vec![]);
+    paths[0].path_id = LAST_RANKED;
+    paths.push(path(V4, 51, OTHER_SOURCE, 110, vec![]));
+    lab.send(1, paths);
+    lab.send(1, vec![path(V4, 50, THIRD, 120, vec![])]);
+    // The IPv6 walk is still selecting when the IPv4 page opens.
+    let crowded_v6 = (1..=10 * 1_024)
+        .map(|id| {
+            let mut route = path(V6, 50, THIRD, 100, vec![]);
+            route.path_id = id;
+            route
+        })
+        .collect();
+    lab.send(1, crowded_v6);
+    lab.sent.0.remove(&prefix_of(V6, 50));
+    if matches!(change, CandidateChange::StaleExpiry) {
+        lab.manager
+            .handle_update(super::super::timer_cutoffs::restart(OTHER_SOURCE, 1, 2, 60));
+    }
+    for (afi, safi) in [V4, V6] {
+        lab.manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+            afi,
+            safi,
+        });
+    }
+    if mid_page {
+        // Stop after the first poll that reads a page of the crowded prefix.
+        let mut turns = 0;
+        loop {
+            let page_open = lab.manager.unicast_release.page_open(V4.0);
+            let _ = crate::adj_rib_in::AdjRibIn::take_path_visits();
+            lab.manager.advance_unicast_release();
+            let read = crate::adj_rib_in::AdjRibIn::take_path_visits();
+            if page_open && (64..=128).contains(&read) {
+                break;
+            }
+            turns += 1;
+            assert!(turns < 64, "{what}: no page ranked the crowded prefix");
+        }
+        assert!(lab.manager.unicast_release.page_open(V4.0), "{what}");
+        assert!(lab.manager.unicast_release_in_progress(V6.0), "{what}");
+    } else {
+        drain_unicast_release(&mut lab.manager);
+    }
+
+    let (crowded, visible) = (prefix_of(V4, 50), prefix_of(V4, 51));
+    let tx = std::mem::replace(&mut lab.tx, mpsc::channel(1).0);
+    match change {
+        CandidateChange::Withdrawal => {
+            let mut update = routes_from(other, 1, vec![], vec![visible]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.push((crowded, LAST_RANKED));
+            tx.try_send(update).unwrap();
+        }
+        CandidateChange::SessionEnd => tx
+            .try_send(RibUpdate::PeerDown {
+                peer: other,
+                session_id: 1,
+            })
+            .unwrap(),
+        CandidateChange::StaleExpiry => tokio::time::advance(Duration::from_secs(2)).await,
+    }
+    // The actor returns once it has settled everything queued before EOF.
+    drop(tx);
+    for paths in lab.sent.0.values_mut() {
+        paths.retain(|route| match change {
+            CandidateChange::Withdrawal => {
+                route.prefix != visible && (route.peer, route.path_id) != (other, LAST_RANKED)
+            }
+            CandidateChange::SessionEnd | CandidateChange::StaleExpiry => route.peer != other,
+        });
+    }
+    lab.sent.0.retain(|_, paths| !paths.is_empty());
+
+    let mut actor = Box::pin(lab.manager.run_actor());
+    let mut end = None;
+    for _ in 0..1_000 {
+        if let Poll::Ready(manager) = poll_fn(|cx| Poll::Ready(actor.as_mut().poll(cx))).await {
+            end = Some(manager);
+            break;
+        }
+        // Timer service comes due between any two polls.
+        tokio::time::advance(Duration::from_millis(25)).await;
+    }
+    drop(actor);
+    lab.manager = end.unwrap_or_else(|| panic!("{what}: the actor never settled"));
+    assert!(!lab.manager.release_owns_selection(), "{what}");
+    lab.finish();
+    report(&lab.check(&what, false));
+    lab.seen.into_iter().map(|seen| seen.rows).collect()
+}
+
+/// The page ranks candidates it reads from the source tables over many polls.
+/// A change to those tables waits for the page, whatever brings it, and the
+/// clients end as if it had arrived after the release.
+async fn check_change_waits_for_the_ranking_page(change: CandidateChange) {
+    assert_eq!(
+        Box::pin(tables_after_candidate_change(change, true)).await,
+        Box::pin(tables_after_candidate_change(change, false)).await,
+        "{change:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_waits_for_the_release_page_that_ranks_its_path() {
+    check_change_waits_for_the_ranking_page(CandidateChange::Withdrawal).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_end_waits_for_the_release_page_that_ranks_its_paths() {
+    check_change_waits_for_the_ranking_page(CandidateChange::SessionEnd).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_expiry_waits_for_the_release_page_that_ranks_its_paths() {
+    check_change_waits_for_the_ranking_page(CandidateChange::StaleExpiry).await;
 }
 
 mod otc;
