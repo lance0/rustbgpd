@@ -7230,14 +7230,14 @@ impl BgpMetrics {
     /// Record a failed route-notify multicast-group subscription.
     ///
     /// `actor` is bounded: `"general_fib"` or `"blackhole_discard"`.
-    /// `group` is bounded: `"ipv4_route"` or `"ipv6_route"`.
+    /// `group` is bounded: `"ipv4_route"`, `"ipv6_route"`, or `"link"`.
     pub fn record_kernel_route_notify_subscription_failure(&self, actor: &str, group: &str) {
         debug_assert!(
             matches!(actor, "general_fib" | "blackhole_discard"),
             "unbounded kernel route-notify actor label: {actor:?}"
         );
         debug_assert!(
-            matches!(group, "ipv4_route" | "ipv6_route"),
+            matches!(group, "ipv4_route" | "ipv6_route" | "link"),
             "unbounded kernel route-notify group label: {group:?}"
         );
         self.0

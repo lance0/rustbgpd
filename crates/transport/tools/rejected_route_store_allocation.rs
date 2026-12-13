@@ -101,8 +101,8 @@ fn entry(reason: ImportRejectReason) -> RejectedRouteEntry {
         communities_dropped: 0,
         large_communities: Vec::new(),
         large_communities_dropped: 0,
-        rpki: RpkiValidation::NotFound,
-        aspa: AspaValidation::Unknown,
+        rpki: Some(RpkiValidation::NotFound),
+        aspa: Some(AspaValidation::Unknown),
         aspa_invalid_hop: None,
         rejected_at: SystemTime::UNIX_EPOCH,
     }

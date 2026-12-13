@@ -83,7 +83,7 @@ impl RtcNlri {
     /// A /32 membership has no RT bits and covers every Route Target.
     #[must_use]
     pub fn matches(&self, rt: ExtendedCommunity) -> bool {
-        if rt.route_target().is_none() {
+        if rt.route_target().is_none() || self.prefix_len > 96 {
             return false;
         }
         if self.prefix_len == 0 {
@@ -415,6 +415,17 @@ mod tests {
         let err = encode_rtc_nlri(&[entry], &mut buf).unwrap_err();
         assert!(matches!(err, EncodeError::ValueOutOfRange { .. }));
         assert_eq!(buf, vec![0xAA]);
+    }
+
+    #[test]
+    fn a_prefix_length_above_96_matches_nothing() {
+        let nlri = RtcNlri {
+            origin_as: 65000,
+            route_target_bits: u64::MAX,
+            prefix_len: 97,
+        };
+        assert!(!nlri.matches(ExtendedCommunity::new(0x0002_FDE9_0000_0064)));
+        assert!(!nlri.matches(ExtendedCommunity::es_import_rt([2, 0, 0, 0, 0, 1])));
     }
 
     #[test]

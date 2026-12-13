@@ -241,6 +241,17 @@ fn statement_step_to_proto(
     }
 }
 
+// A down actor can still reply. Exact-path misses are a single NotSeen,
+// all-path misses an empty list. Keep any real evidence.
+fn explain_session(reply: ImportExplainReply) -> Option<ImportExplainReply> {
+    let available = reply.established
+        || reply
+            .matches
+            .iter()
+            .any(|m| !matches!(m.result, LookupResult::NotSeen));
+    available.then_some(reply)
+}
+
 /// Render one resolved cache entry into the proto match. The echoed
 /// scope (`peer_address`, `prefix`, `prefix_length`, `afi_safi`) is
 /// stamped on every match; decision-specific fields are populated only
@@ -262,6 +273,7 @@ fn resolved_match_to_proto(
         prefix: prefix.to_string(),
         prefix_length,
         path_id: resolved.path_id,
+        trace_superseded_by_dataset: resolved.trace_superseded_by_dataset,
         afi_safi,
         matched_policy: String::new(),
         rpki_validation: String::new(),
@@ -982,8 +994,14 @@ fn rejected_route_to_proto(
             .map(ToString::to_string)
             .collect(),
         large_communities_dropped: entry.large_communities_dropped,
-        rpki_validation: entry.rpki.to_string(),
-        aspa_validation: entry.aspa.to_string(),
+        rpki_validation: entry
+            .rpki
+            .map(|state| state.to_string())
+            .unwrap_or_default(),
+        aspa_validation: entry
+            .aspa
+            .map(|state| state.to_string())
+            .unwrap_or_default(),
         rejected_at_unix_ns: entry
             .rejected_at
             .duration_since(UNIX_EPOCH)
@@ -1638,8 +1656,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         })
         .await?
         .ok_or_else(|| Status::not_found(format!("neighbor {peer} not found")))?;
-        let reply: Option<ImportExplainReply> = match reply {
-            SessionQueryOutcome::Reply(Ok(reply)) => Some(reply),
+        let reply = match reply {
+            SessionQueryOutcome::Reply(Ok(reply)) => explain_session(reply),
             SessionQueryOutcome::Reply(Err(_)) => {
                 return Err(Status::resource_exhausted(
                     "import-policy explain has more than 4096 paths; specify --path-id",
@@ -1659,7 +1677,6 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         // never records decisions renders as CACHE_DISABLED; only an
         // enabled cache with no record is a genuine NOT_SEEN.
         let no_session = reply.is_none();
-        let cache_enabled = reply.as_ref().is_some_and(|r| r.cache_enabled);
         let (cache_size, evictions_since_reset) = match &reply {
             Some(r) if r.cache_enabled => (
                 Some(u64::try_from(r.cache_size).unwrap_or(u64::MAX)),
@@ -1690,7 +1707,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if matches.is_empty() {
             let outcome = if no_session {
                 proto::ImportExplainOutcome::NoSession
-            } else if cache_enabled {
+            } else if cache_size.is_some() {
                 proto::ImportExplainOutcome::NotSeen
             } else {
                 proto::ImportExplainOutcome::CacheDisabled
@@ -1705,6 +1722,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 req.afi_safi,
                 ResolvedMatch {
                     path_id: req.path_id.unwrap_or(0),
+                    trace_superseded_by_dataset: false,
                     result: LookupResult::NotSeen,
                     statements: Vec::new(),
                 },
@@ -3626,6 +3644,7 @@ mod tests {
         use std::time::SystemTime;
 
         let resolved = ResolvedMatch {
+            trace_superseded_by_dataset: false,
             path_id: 0,
             result: LookupResult::Hit(CachedDecision {
                 outcome: CachedOutcome::Permit,
@@ -3664,14 +3683,26 @@ mod tests {
                 },
             ],
         };
-        let m = resolved_match_to_proto(
-            "10.0.0.2",
-            &PeerKey::new("10.0.0.2".parse().unwrap(), None),
-            "192.0.2.0",
-            24,
-            proto::AddressFamily::Ipv4Unicast as i32,
-            resolved,
-        );
+        let render = |row| {
+            resolved_match_to_proto(
+                "10.0.0.2",
+                &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                "192.0.2.0",
+                24,
+                proto::AddressFamily::Ipv4Unicast as i32,
+                row,
+            )
+        };
+        let old = render(ResolvedMatch {
+            trace_superseded_by_dataset: true,
+            statements: vec![],
+            ..resolved.clone()
+        });
+        assert!(old.trace_superseded_by_dataset);
+        assert_eq!(old.outcome, proto::ImportExplainOutcome::Permit as i32);
+        assert_eq!(old.matched_policy, "edge-import");
+        assert_eq!(old.statements, []);
+        let m = render(resolved);
         assert_eq!(m.matched_policy, "edge-import");
         assert_eq!(m.statements.len(), 2);
         let matched = &m.statements[0];
@@ -3845,8 +3876,8 @@ mod tests {
                     communities_dropped: 0,
                     large_communities: Vec::new(),
                     large_communities_dropped: 0,
-                    rpki: rustbgpd_wire::RpkiValidation::NotFound,
-                    aspa: rustbgpd_wire::AspaValidation::Unknown,
+                    rpki: Some(rustbgpd_wire::RpkiValidation::NotFound),
+                    aspa: Some(rustbgpd_wire::AspaValidation::Unknown),
                     aspa_invalid_hop: None,
                     rejected_at: std::time::SystemTime::UNIX_EPOCH,
                 },
@@ -4037,11 +4068,23 @@ mod tests {
             communities_dropped: 3,
             large_communities: Vec::new(),
             large_communities_dropped: 0,
-            rpki: rustbgpd_wire::RpkiValidation::Invalid,
-            aspa: rustbgpd_wire::AspaValidation::Unknown,
+            rpki: Some(rustbgpd_wire::RpkiValidation::Invalid),
+            aspa: Some(rustbgpd_wire::AspaValidation::Unknown),
             aspa_invalid_hop: None,
             rejected_at: std::time::UNIX_EPOCH + Duration::from_secs(1),
         };
+        let gate = rejected_route_to_proto(
+            &key,
+            RejectedRouteEntry {
+                reason: ImportRejectReason::AsPathLoop,
+                detail: None,
+                rpki: None,
+                aspa: None,
+                ..entry.clone()
+            },
+        );
+        assert_eq!(gate.rpki_validation, "");
+        assert_eq!(gate.aspa_validation, "");
         entry.set_aspa_invalid_hop(65010, 65002);
         let resp = list_rejected_routes_response(Some(RejectedRoutesReply {
             enabled: true,
@@ -4086,6 +4129,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn explain_down_actor_misses_are_no_session() {
+        for matches in [
+            Vec::new(),
+            vec![ResolvedMatch {
+                trace_superseded_by_dataset: false,
+                path_id: 7,
+                result: LookupResult::NotSeen,
+                statements: Vec::new(),
+            }],
+        ] {
+            let response = explain_response_for(Some(ImportExplainReply {
+                established: false,
+                current_generation: 0,
+                cache_enabled: true,
+                cache_size: 4096,
+                evictions_since_reset: 0,
+                matches,
+            }))
+            .await;
+            assert_eq!(
+                response.matches[0].outcome,
+                proto::ImportExplainOutcome::NoSession as i32
+            );
+            assert_eq!(response.cache_size, None);
+        }
+    }
+
     /// LAN-320: a live session whose cache never records decisions
     /// (`[policy.explain] enabled = false`) must report `CACHE_DISABLED`,
     /// not `not_seen`.
@@ -4093,6 +4164,7 @@ mod tests {
     async fn explain_cache_disabled_reports_cache_disabled() {
         assert_eq!(
             explain_outcome_for(Some(ImportExplainReply {
+                established: true,
                 current_generation: 0,
                 cache_enabled: false,
                 cache_size: 4096,
@@ -4110,6 +4182,7 @@ mod tests {
     async fn explain_enabled_unseen_prefix_reports_not_seen() {
         assert_eq!(
             explain_outcome_for(Some(ImportExplainReply {
+                established: true,
                 current_generation: 0,
                 cache_enabled: true,
                 cache_size: 4096,
@@ -4127,11 +4200,13 @@ mod tests {
     async fn explain_reports_cache_size_and_evictions() {
         let reply = |cache_enabled| {
             Some(ImportExplainReply {
+                established: true,
                 current_generation: 0,
                 cache_enabled,
                 cache_size: 4096,
                 evictions_since_reset: 995_000,
                 matches: vec![ResolvedMatch {
+                    trace_superseded_by_dataset: false,
                     path_id: 0,
                     result: LookupResult::Evicted,
                     statements: Vec::new(),

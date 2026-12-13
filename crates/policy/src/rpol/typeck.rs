@@ -2894,7 +2894,16 @@ impl<'a> Checker<'a> {
             }
             Field::PeerAddress => {
                 eq_only(self);
-                if !matches!(rhs, Rhs::Ip(..)) {
+                if let Rhs::Ip(addr, span) = rhs {
+                    if let Err(why) = crate::sets::check_neighbor_address(*addr) {
+                        self.push_diag(Diagnostic::coded(
+                            DiagnosticCode::Typecheck,
+                            *span,
+                            format!("invalid peer.address {addr}: {why}"),
+                            "match peer.group or peer.asn instead",
+                        ));
+                    }
+                } else {
                     self.push_diag(type_mismatch(field, "an IP address", rhs));
                 }
             }
@@ -3942,7 +3951,8 @@ fn bound_policy<'a>(
 
 /// How a policy uses its parameters where an argument has a range: as a
 /// `prepend` count (1–255), a `prepend` ASN (not 0, RFC 7607), a `set
-/// next-hop` operand (a usable unicast address), or the set of `remove
+/// next-hop` operand (a usable unicast address), a `peer.address`
+/// comparison (no IPv6 link-local addresses), or the set of `remove
 /// <kind> in` / `not in` (a community-set, not a dataset). A parameter
 /// passed on through `apply(q(...))` inherits the uses of `q`'s parameter,
 /// so an argument is checked against every place its value reaches.
@@ -3951,6 +3961,7 @@ pub(super) struct ValueUses<'a> {
     counts: Vec<&'a str>,
     prepend_asns: Vec<&'a str>,
     next_hops: Vec<&'a str>,
+    peer_addresses: Vec<&'a str>,
     /// Each removal by membership a parameter names: the parameter, the
     /// community kind and whether it is `not in`.
     removal_sets: Vec<(&'a str, CommunityKind, bool)>,
@@ -3992,35 +4003,38 @@ pub(super) fn param_value_uses<'a>(file: &'a SourceFile, def: &'a PolicyDef) -> 
     /// A reference to another policy and its arguments: an `apply(...)`
     /// condition or an `apply` statement.
     type Reference<'a> = (&'a str, &'a [Spanned<CallArg>]);
-    fn exprs<'a>(expr: &'a Expr, out: &mut Vec<Reference<'a>>) {
+    fn exprs<'a>(expr: &'a Expr, uses: &mut ValueUses<'a>, applies: &mut Vec<Reference<'a>>) {
         match expr {
             Expr::And(lhs, rhs) | Expr::Or(lhs, rhs) => {
-                exprs(lhs, out);
-                exprs(rhs, out);
+                exprs(lhs, uses, applies);
+                exprs(rhs, uses, applies);
             }
-            Expr::Not(inner, _) => exprs(inner, out),
-            Expr::Apply { policy, args, .. } => out.push((&policy.node, args)),
+            Expr::Not(inner, _) => exprs(inner, uses, applies),
+            Expr::Apply { policy, args, .. } => applies.push((&policy.node, args)),
+            Expr::Cmp {
+                field,
+                rhs: Rhs::Ident(name),
+                ..
+            } if matches!(resolve_field(field), Ok(Field::PeerAddress)) => {
+                uses.peer_addresses.push(&name.node);
+            }
             _ => {}
         }
     }
-    fn walk<'a>(
-        stmts: &'a [Stmt],
-        actions: &mut Vec<&'a ActionStmt>,
-        applies: &mut Vec<Reference<'a>>,
-    ) {
+    fn walk<'a>(stmts: &'a [Stmt], uses: &mut ValueUses<'a>, applies: &mut Vec<Reference<'a>>) {
         for stmt in stmts {
             match stmt {
-                Stmt::Action(action) => actions.push(action),
+                Stmt::Action(action) => uses.record(action),
                 Stmt::Call(call) => applies.push((&call.policy.node, &call.args)),
                 Stmt::If(if_stmt) => {
                     for branch in &if_stmt.branches {
-                        exprs(&branch.cond, applies);
+                        exprs(&branch.cond, uses, applies);
                     }
                     for body in if_stmt.bodies() {
-                        walk(body, actions, applies);
+                        walk(body, uses, applies);
                     }
                 }
-                Stmt::For(for_stmt) => walk(&for_stmt.body, actions, applies),
+                Stmt::For(for_stmt) => walk(&for_stmt.body, uses, applies),
             }
         }
     }
@@ -4039,14 +4053,10 @@ pub(super) fn param_value_uses<'a>(file: &'a SourceFile, def: &'a PolicyDef) -> 
             None => {}
         }
         memo.insert(&def.name.node, None);
-        let mut actions = Vec::new();
+        let mut out = ValueUses::default();
         let mut applies = Vec::new();
         for term in &def.terms {
-            walk(&term.stmts, &mut actions, &mut applies);
-        }
-        let mut out = ValueUses::default();
-        for action in actions {
-            out.record(action);
+            walk(&term.stmts, &mut out, &mut applies);
         }
         for (policy, args) in applies {
             let Some(callee) = file.policy(policy) else {
@@ -4066,6 +4076,7 @@ pub(super) fn param_value_uses<'a>(file: &'a SourceFile, def: &'a PolicyDef) -> 
                     (&inner.counts, &mut out.counts),
                     (&inner.prepend_asns, &mut out.prepend_asns),
                     (&inner.next_hops, &mut out.next_hops),
+                    (&inner.peer_addresses, &mut out.peer_addresses),
                 ] {
                     if theirs.contains(&param) && !ours.contains(&own) {
                         ours.push(own);
@@ -4114,6 +4125,13 @@ pub(super) fn check_call_arg(
         }
         (ParamType::Community, CallArg::Community(_)) => Ok(()),
         (ParamType::Ip, CallArg::Ip(addr)) => {
+            if uses.peer_addresses.contains(&param)
+                && let Err(why) = crate::sets::check_neighbor_address(*addr)
+            {
+                return Err(format!(
+                    "invalid peer.address {addr} for parameter `{param}`: {why}"
+                ));
+            }
             if uses.next_hops.contains(&param)
                 && let Err(why) = crate::engine::NextHopAction::check_specific(*addr)
             {

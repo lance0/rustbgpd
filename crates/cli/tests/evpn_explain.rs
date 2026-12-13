@@ -755,3 +755,170 @@ fn invalid_argument_pairs_fail_before_connecting() {
             .contains("cannot reach rustbgpd")
     );
 }
+
+fn explain_scope_sample_route() -> proto::EvpnRouteEntry {
+    proto::EvpnRouteEntry {
+        route_type: 3,
+        rd: "65000:100".into(),
+        next_hop: "fe80::1".into(),
+        peer_address: "fe80::1".into(),
+        ..Default::default()
+    }
+}
+
+fn explain_line_for<'a>(text: &'a str, prefix: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.contains(prefix))
+        .unwrap_or_else(|| panic!("missing line {prefix:?} in:\n{text}"))
+}
+
+fn explain_route_row_after<'a>(text: &'a str, section: &str) -> &'a str {
+    let mut lines = text.lines();
+    lines
+        .find(|line| line.contains(section))
+        .unwrap_or_else(|| panic!("missing section {section:?} in:\n{text}"));
+    lines
+        .find(|line| line.contains("65000:100"))
+        .unwrap_or_else(|| panic!("missing route row after {section:?} in:\n{text}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_explain_keeps_non_received_rows_bare_when_received_from_is_scoped() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.explain_evpn_response.lock().await = proto::ExplainEvpnRouteResponse {
+        received_from: "fe80::1".into(),
+        received: Some(explain_scope_sample_route()),
+        best: Some(explain_scope_sample_route()),
+        selection_best: Some(explain_scope_sample_route()),
+        compared: Some(explain_scope_sample_route()),
+        export: Some(proto::ExplainEvpnExport {
+            peer_address: "fe80::1".into(),
+            decision: 1,
+            staged: Some(explain_scope_sample_route()),
+            advertised: Some(explain_scope_sample_route()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let base_args = [
+        "evpn",
+        "explain",
+        "imet",
+        "--rd",
+        "65000:100",
+        "--originator-ip",
+        "192.0.2.3",
+        "--received-from",
+        "fe80::1%eth0",
+        "--advertised-to",
+        "fe80::1%eth2",
+    ];
+    let json_out = run(&server.addr, &[&["--json"], &base_args[..]].concat());
+    assert!(json_out.status.success(), "{json_out:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(value["received_from"], "fe80::1%eth0");
+    assert_eq!(value["received"]["peer_address"], "fe80::1%eth0");
+    assert_eq!(value["best"]["peer_address"], "fe80::1");
+    assert_eq!(value["selection_best"]["peer_address"], "fe80::1");
+    assert_eq!(value["compared"]["peer_address"], "fe80::1");
+    assert_eq!(value["export"]["peer_address"], "fe80::1%eth2");
+    assert_eq!(value["export"]["staged"]["peer_address"], "fe80::1");
+    assert_eq!(value["export"]["advertised"]["peer_address"], "fe80::1");
+
+    let human_out = run(&server.addr, &base_args);
+    assert!(human_out.status.success(), "{human_out:?}");
+    let text = String::from_utf8(human_out.stdout).unwrap();
+    assert!(explain_line_for(&text, "Retained accepted source").contains("fe80::1%eth0"));
+    assert!(explain_route_row_after(&text, "Retained accepted source").contains("fe80::1%eth0"));
+    assert!(explain_line_for(&text, "Current export to").contains("fe80::1%eth2"));
+    for label in [
+        "Installed best:",
+        "Fresh selection:",
+        "Compared candidate:",
+        "Current staged export:",
+        "Committed local Adj-RIB-Out:",
+    ] {
+        let row = explain_route_row_after(&text, label);
+        assert!(
+            row.contains("fe80::1") && !row.contains("fe80::1%eth0"),
+            "{label} stamped received_from scope: {row}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_explain_companion_restores_scope_only_for_received_scope() {
+    let server = test_support::spawn_mock_server(None).await;
+    let esi = "00:01:02:03:04:05:06:07:08:09";
+    for (scope, flag, peer, expected_companion) in [
+        (
+            "received",
+            "--received-from",
+            "fe80::1%eth0",
+            "fe80::1%eth0",
+        ),
+        ("best", "--received-from", "fe80::1%eth0", "fe80::1"),
+        ("advertised", "--advertised-to", "fe80::1%eth0", "fe80::1"),
+    ] {
+        *server.state.explain_evpn_response.lock().await = proto::ExplainEvpnRouteResponse {
+            received_from: if flag == "--received-from" {
+                "fe80::1".into()
+            } else {
+                String::new()
+            },
+            srv6_argument: Some(proto::ExplainSrv6Argument {
+                companion: Some(explain_scope_sample_route()),
+                scope: scope.into(),
+                scope_peer: if scope == "best" {
+                    String::new()
+                } else {
+                    "fe80::1".into()
+                },
+                status: proto::Srv6ArgumentStatus::Composed as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let args = [
+            "evpn",
+            "explain",
+            "imet",
+            "--rd",
+            "65000:100",
+            "--originator-ip",
+            "192.0.2.3",
+            "--argument-rd",
+            "65000:200",
+            "--argument-esi",
+            esi,
+            flag,
+            peer,
+        ];
+        let json_out = run(&server.addr, &[&["--json"], &args[..]].concat());
+        assert!(json_out.status.success(), "{scope}: {json_out:?}");
+        let value: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(
+            value["srv6_argument"]["companion"]["peer_address"], expected_companion,
+            "scope={scope}: {value}"
+        );
+        if scope != "best" {
+            assert_eq!(value["srv6_argument"]["scope_peer"], peer);
+        }
+        let human_out = run(&server.addr, &args);
+        assert!(human_out.status.success(), "{scope}: {human_out:?}");
+        let text = String::from_utf8(human_out.stdout).unwrap();
+        let companion_row = explain_route_row_after(&text, "Companion snapshot:");
+        if expected_companion.contains('%') {
+            assert!(
+                companion_row.contains(expected_companion),
+                "{companion_row}"
+            );
+        } else {
+            assert!(
+                companion_row.contains("fe80::1") && !companion_row.contains("fe80::1%eth0"),
+                "scope={scope}: {companion_row}"
+            );
+        }
+    }
+}

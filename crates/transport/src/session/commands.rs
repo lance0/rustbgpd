@@ -1600,6 +1600,7 @@ impl PeerSession {
                     path_id,
                 };
                 vec![ResolvedMatch {
+                    trace_superseded_by_dataset: false,
                     path_id,
                     result: self.import_decision_cache.lookup(&key, generation),
                     statements: Vec::new(),
@@ -1625,9 +1626,10 @@ impl PeerSession {
         // (LAN-295).
         let family = rustbgpd_policy::RouteFamily::from_afi_safi(afi, safi);
         for m in &mut matches {
-            m.statements = self.statement_trace_for(prefix, family, &m.result);
+            self.fill_statement_trace(prefix, family, m);
         }
         let _ = reply.send(Ok(super::import_decision_cache::ImportExplainReply {
+            established: self.fsm.state() == SessionState::Established,
             current_generation: generation,
             cache_enabled: self.import_explain_enabled,
             cache_size: self.import_decision_cache.capacity(),
@@ -2551,14 +2553,10 @@ impl PeerSession {
     /// Re-derive the statement-level trace for one resolved explain
     /// match (ADR-0073 statement-level enrichment).
     ///
-    /// Only a current-generation `Hit` with a `Permit` / `Deny` outcome
-    /// qualifies: a same-generation hit guarantees the session's import
-    /// chain is byte-for-byte the chain that produced the cached
-    /// decision, so walking it again against the cached pre-policy
-    /// context reproduces the original evaluation. `Stale` entries
-    /// are skipped (their chain is gone — tracing the *current* chain
-    /// could contradict the recorded outcome) and `Withdrawn`
-    /// tombstones shed the context the reconstruction needs.
+    /// A current-generation `Hit` proves the chain is still installed,
+    /// not that its datasets are unchanged. Only trace `Permit` / `Deny`
+    /// when all slots still have their original generations. `Withdrawn`
+    /// tombstones no longer have the inputs needed for a trace.
     ///
     /// The cached context is an owned copy of the fields produced by the same
     /// extractor the inbound hot path uses (`PolicyAttrSummary::from_route_attrs`)
@@ -2567,25 +2565,34 @@ impl PeerSession {
     /// a trace whose terminal action disagrees with the recorded outcome is
     /// dropped rather than rendered — an explain surface must never contradict
     /// its own headline answer.
-    fn statement_trace_for(
+    fn fill_statement_trace(
         &self,
         prefix: rustbgpd_wire::Prefix,
         family: Option<rustbgpd_policy::RouteFamily>,
-        result: &super::import_decision_cache::LookupResult,
-    ) -> Vec<rustbgpd_policy::StatementAttribution> {
+        resolved: &mut super::import_decision_cache::ResolvedMatch,
+    ) {
         use super::import_decision_cache::{CachedOutcome, LookupResult};
+        use super::inbound::dataset_generations;
         use rustbgpd_policy::{PolicyAction, RouteContext, RouteType, explain_chain_statements};
 
-        let LookupResult::Hit(decision) = result else {
-            return Vec::new();
+        let LookupResult::Hit(decision) = &resolved.result else {
+            return;
         };
         let expected_action = match decision.outcome {
             CachedOutcome::Permit => PolicyAction::Permit,
             CachedOutcome::Deny => PolicyAction::Deny,
-            CachedOutcome::Withdrawn => return Vec::new(),
+            CachedOutcome::Withdrawn => return,
         };
 
         let cached = &decision.policy_context;
+        let datasets_changed = || {
+            !dataset_generations(self.import_policy.as_ref())
+                .eq(cached.dataset_generations.iter().copied())
+        };
+        if datasets_changed() {
+            resolved.trace_superseded_by_dataset = true;
+            return;
+        }
         // Rendered from the cached typed `AS_PATH` with the same
         // formatter the inbound extractor uses, so the string the
         // re-derivation matches against is byte-identical to the one
@@ -2629,14 +2636,14 @@ impl PeerSession {
             med: cached.med,
         };
         let trace = explain_chain_statements(self.import_policy.as_ref(), &ctx);
-        if trace.action == expected_action {
-            trace.steps
+        // The trace walk pins independently. A swap after the first
+        // check also invalidates a trace that reached the same action.
+        if datasets_changed() {
+            resolved.trace_superseded_by_dataset = true;
+        } else if trace.action == expected_action {
+            resolved.statements = trace.steps;
         } else {
-            // Should be unreachable for a same-generation hit; pinned
-            // by the policy-crate agreement tests. Prefer "no trace"
-            // over a trace that contradicts the recorded outcome.
             debug_assert_eq!(trace.action, expected_action, "explain trace diverged");
-            Vec::new()
         }
     }
 }

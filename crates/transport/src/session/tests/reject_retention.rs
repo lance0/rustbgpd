@@ -181,6 +181,7 @@ async fn reject_retention_shares_prototype_across_body_and_mp_policy_denies() {
 /// both.
 #[tokio::test]
 async fn reject_retention_records_policy_deny_and_clears_on_withdraw() {
+    use super::import_decision_cache::{CachedOutcome, LookupResult};
     use rustbgpd_telemetry::reason_labels::ImportRejectReason;
     let denied = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
     let permitted = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
@@ -191,7 +192,8 @@ async fn reject_retention_records_policy_deny_and_clears_on_withdraw() {
         )],
         default_action: PolicyAction::Permit,
     }]);
-    let (mut session, metrics) = retention_session_with_chain(Some(chain), |_| {});
+    let (mut session, metrics) =
+        retention_session_with_chain(Some(chain), |config| config.explain_enabled = true);
     session
         .process_update(retention_update(&[denied, permitted], &[]))
         .await;
@@ -228,6 +230,13 @@ async fn reject_retention_records_policy_deny_and_clears_on_withdraw() {
         session.rejected_routes.is_empty(),
         "withdrawal clears the retained reject"
     );
+    let LookupResult::Hit(decision) = session
+        .import_decision_cache
+        .lookup(&retention_key(denied), session.import_policy_generation)
+    else {
+        panic!("withdrawal must keep the last denial available to explain");
+    };
+    assert_eq!(decision.outcome, CachedOutcome::Deny);
     assert_eq!(metrics.rejected_routes_retained("10.0.0.2"), 0);
     let (reply, count) = oneshot::channel();
     let _ = session
@@ -534,6 +543,8 @@ async fn reject_retention_records_as_path_loop_reason() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, retention_key(looped));
     assert_eq!(entries[0].1.reason, ImportRejectReason::AsPathLoop);
+    assert_eq!(entries[0].1.rpki, None);
+    assert_eq!(entries[0].1.aspa, None);
     assert_eq!(entries[0].1.as_path, "65002 65001");
     assert_eq!(metrics.rejected_routes_retained("10.0.0.2"), 1);
 }
@@ -621,6 +632,8 @@ async fn reject_retention_records_otc_ingress_drop_with_detail() {
     for (key, entry) in entries {
         assert!(key == retention_key(first) || key == retention_key(second));
         assert_eq!(entry.reason, ImportRejectReason::OtcRouteLeak);
+        assert_eq!(entry.rpki, None);
+        assert_eq!(entry.aspa, None);
         assert_eq!(entry.next_hop, None, "OTC does not invent a next-hop");
         assert_eq!(
             entry.detail.as_deref(),

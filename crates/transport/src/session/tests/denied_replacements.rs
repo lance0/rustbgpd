@@ -35,6 +35,157 @@ async fn query_received_routes(
     }
 }
 
+async fn check_body_overlap(
+    action: PolicyAction,
+    expected: super::import_decision_cache::CachedOutcome,
+) {
+    use super::import_decision_cache::LookupResult;
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24);
+    let chain = PolicyChain::new(vec![Policy {
+        entries: vec![],
+        default_action: action,
+    }]);
+    let (mut session, _) =
+        retention_session_with_chain(Some(chain), |config| config.explain_enabled = true);
+    session
+        .process_update(retention_update(&[prefix], &[prefix]))
+        .await;
+    let LookupResult::Hit(decision) = session
+        .import_decision_cache
+        .lookup(&retention_key(prefix), session.import_policy_generation)
+    else {
+        panic!("same UPDATE must leave an import decision");
+    };
+    assert_eq!(decision.outcome, expected);
+}
+
+#[tokio::test]
+async fn explain_overlap_index_requires_explain_and_withdrawals() {
+    let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let prefix = v4_prefix(1);
+    session.import_explain_enabled = false;
+    session
+        .process_update(retention_update(&[prefix], &[prefix]))
+        .await;
+    assert_eq!(session.explain_overlap_builds, 0);
+    session.import_explain_enabled = true;
+    session
+        .process_update(retention_update(&[prefix], &[]))
+        .await;
+    assert_eq!(session.explain_overlap_builds, 0);
+    session
+        .process_update(retention_update(&[prefix], &[prefix]))
+        .await;
+    assert_eq!(session.explain_overlap_builds, 1);
+}
+
+#[tokio::test]
+async fn explain_body_overlap_keeps_permit() {
+    check_body_overlap(
+        PolicyAction::Permit,
+        super::import_decision_cache::CachedOutcome::Permit,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn explain_body_overlap_keeps_deny() {
+    check_body_overlap(
+        PolicyAction::Deny,
+        super::import_decision_cache::CachedOutcome::Deny,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn explain_mp_overlap_distinguishes_add_path_ids() {
+    use super::import_decision_cache::{CachedOutcome, ImportDecisionKey, LookupResult};
+    use rustbgpd_wire::{MpReachNlri, MpUnreachNlri, NlriEntry};
+
+    let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
+    session.import_explain_enabled = true;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+    negotiated
+        .add_path_families
+        .insert((Afi::Ipv6, Safi::Unicast), AddPathMode::Both);
+    install_test_negotiated_session(&mut session, negotiated);
+    let prefix = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 64));
+    let nlri = |path_id| NlriEntry { path_id, prefix };
+    let mut attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            next_hop: "2001:db8::2".parse().unwrap(),
+            link_local_next_hop: None,
+            announced: vec![nlri(8)],
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        })),
+    ];
+    session
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &attrs,
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    let PathAttribute::MpReachNlri(reach) = &mut attrs[2] else {
+        unreachable!()
+    };
+    reach.announced[0] = nlri(7);
+    attrs.push(PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        withdrawn: vec![nlri(7), nlri(8)],
+        flowspec_withdrawn: vec![],
+        evpn_withdrawn: vec![],
+        bgpls_withdrawn: vec![],
+        labeled_withdrawn: vec![],
+        vpn_withdrawn: vec![],
+        rtc_withdrawn: vec![],
+        vpn_flowspec_withdrawn: vec![],
+    })));
+    session
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &attrs,
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    for (path_id, outcome) in [(7, CachedOutcome::Permit), (8, CachedOutcome::Withdrawn)] {
+        let key = ImportDecisionKey {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            prefix,
+            path_id,
+        };
+        let LookupResult::Hit(entry) = session
+            .import_decision_cache
+            .lookup(&key, session.import_policy_generation)
+        else {
+            panic!("expected cached decision for path {path_id}");
+        };
+        assert_eq!(entry.outcome, outcome, "path {path_id}");
+    }
+}
+
 #[tokio::test]
 async fn denied_classic_replacement_withdraws_exact_route_and_remains_explainable() {
     use super::import_decision_cache::{CachedOutcome, ImportDecisionKey, LookupResult};
@@ -267,8 +418,8 @@ async fn denied_mp_add_path_replacements_preserve_sibling_and_deduplicate_overla
         .import_decision_cache
         .lookup(&decision(22), session.import_policy_generation)
     {
-        LookupResult::Hit(entry) => assert_eq!(entry.outcome, CachedOutcome::Withdrawn),
-        other => panic!("expected explicit withdrawal tombstone, got {other:?}"),
+        LookupResult::Hit(entry) => assert_eq!(entry.outcome, CachedOutcome::Deny),
+        other => panic!("expected denied reannouncement, got {other:?}"),
     }
 }
 

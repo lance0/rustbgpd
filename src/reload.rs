@@ -2747,7 +2747,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         error!(
             "[managed_netdevs] changed — the ADR-0091 managed-netdev lifecycle \
              reads this table once at startup. Restart rustbgpd to apply; the \
-             dataplane keeps reconciling the startup netdev set until then."
+             dataplane keeps reconciling the startup netdev set until then. \
+             Changing a protected attribute of an existing link is not \
+             repaired by a restart (ADR-0091); delete the link first."
         );
     }
     if let Err(error) = new_config.validate() {

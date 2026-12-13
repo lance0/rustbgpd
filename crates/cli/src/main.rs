@@ -2016,7 +2016,7 @@ enum RibAction {
         view: Option<FamilyRibViewAction>,
         #[command(flatten)]
         page: FamilyPageArgs,
-        /// Exact full Route Target membership (text or 0x plus 16 raw hex digits).
+        /// Exact full RT membership; any form ListRtcRibRoutes prints.
         #[arg(long, global = true)]
         route_target: Option<String>,
         /// Membership origin AS.

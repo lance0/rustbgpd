@@ -2,6 +2,67 @@ use super::*;
 use rustbgpd_rib::AttrSet;
 
 #[tokio::test]
+async fn abandoned_peer_down_never_replays_a_phantom_peer_up() {
+    use rustbgpd_bmp::{BmpControlEvent, BmpManager, BmpMonitorFilter, BmpVersion};
+
+    let mut phantom = Vec::new();
+    for handoff in [false, true] {
+        let (mut session, _rib, events) = make_test_session_with_rib_and_bmp(65001, 65002);
+        let (control, controls) = mpsc::channel(1);
+        let address = "127.0.0.1:11019".parse().unwrap();
+        let manager = BmpManager::new(
+            events,
+            controls,
+            vec![(address, BmpMonitorFilter::default(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        );
+        let task = tokio::spawn(manager.run());
+        let bootstrap = || async {
+            let (sender, _rx) = mpsc::channel(1);
+            let (bootstrap, reply) = oneshot::channel();
+            control
+                .send(BmpControlEvent::CollectorConnected {
+                    collector_id: 0,
+                    collector_addr: address,
+                    sender,
+                    bootstrap,
+                })
+                .await
+                .unwrap();
+            reply.await.unwrap().messages
+        };
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        session
+            .execute_actions(vec![Action::SessionEstablished(Box::new(
+                negotiated_session(65002, false),
+            ))])
+            .await;
+        // Reserving all capacity proves the manager dequeued Peer Up and
+        // keeps the channel full even while it serves the next collector.
+        let tx = session.bmp_tx.clone().unwrap();
+        let _full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+        assert_eq!(bootstrap().await.len(), 1);
+        if handoff {
+            session.hand_off_peer_down(
+                tx.clone(),
+                BmpEvent::PeerDown {
+                    peer_info: session.build_bmp_peer_info(),
+                    reason: PeerDownReason::RemoteNoNotification,
+                },
+            );
+        }
+        drop(session);
+        if !bootstrap().await.is_empty() {
+            phantom.push(handoff);
+        }
+        control.send(BmpControlEvent::Shutdown).await.unwrap();
+        task.await.unwrap();
+    }
+    assert_eq!(phantom, [false; 0], "replayed retired peer (handoff mode)");
+}
+
+#[tokio::test]
 async fn session_established_emits_bmp_peer_up() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     let (client, _server) = connected_stream_pair().await;

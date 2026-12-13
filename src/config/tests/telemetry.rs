@@ -102,6 +102,43 @@ fn bmp_invalid_collector_address_rejected() {
 }
 
 #[test]
+fn bmp_zero_port_collector_address_rejected() {
+    for bad in ["127.0.0.1:0", "[::1]:0"] {
+        let err = parse(&bmp_toml("").replace("127.0.0.1:11019", bad)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidBmpCollector { .. }),
+            "expected InvalidBmpCollector for {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn rpki_zero_port_cache_server_address_rejected() {
+    for bad in ["127.0.0.1:0", "[::1]:0"] {
+        let toml = format!(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[rpki]
+[[rpki.cache_servers]]
+address = {bad:?}
+"#
+        );
+        let err = parse(&toml).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidRpkiConfig { .. }),
+            "expected InvalidRpkiConfig for {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
 fn bmp_zero_reconnect_interval_rejected() {
     let err = parse(&bmp_toml("reconnect_interval = 0")).unwrap_err();
     assert!(matches!(err, ConfigError::InvalidBmpCollector { .. }));
@@ -264,12 +301,47 @@ fn gnmi_dialout_duplicate_target_name_rejected() {
 
 #[test]
 fn gnmi_dialout_invalid_address_rejected() {
-    for bad in ["no-port", ":57400", "192.0.2.10:notaport", ""] {
+    for bad in [
+        "no-port",
+        ":57400",
+        "192.0.2.10:notaport",
+        "",
+        "2001:db8::10:57400",
+        "[2001:db8::gg]:57400",
+        "[fe80::1%]:57400",
+        "127.0.0.1: 57400",
+        "col lector:57400",
+        " 127.0.0.1:57400",
+        "127.0.0.1:0",
+        "[2001:db8::10]:0",
+        "collector.example:0",
+        "host/x:57400",
+        "host:57400/",
+        "user@host:57400",
+        "host?q=1:57400",
+    ] {
         let err = parse(&gnmi_dialout_toml("").replace("192.0.2.10:57400", bad)).unwrap_err();
         assert!(
             matches!(err, ConfigError::InvalidGnmiDialout { .. }),
             "expected InvalidGnmiDialout for address {bad:?}, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn gnmi_dialout_bracketed_ipv6_and_hostname_accepted() {
+    for (addr, expected) in [
+        ("[2001:db8::10]:57400", "http://[2001:db8::10]:57400"),
+        ("[fe80::1%eth0]:57400", "http://[fe80::1%eth0]:57400"),
+        (
+            "collector.example.com:57400",
+            "http://collector.example.com:57400",
+        ),
+    ] {
+        let config = parse(&gnmi_dialout_toml("").replace("192.0.2.10:57400", addr))
+            .unwrap_or_else(|e| panic!("expected {addr:?} to be accepted: {e}"));
+        let targets = super::gnmi_dialout_targets(&config).unwrap();
+        assert_eq!(targets[0].endpoint, expected);
     }
 }
 

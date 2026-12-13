@@ -132,6 +132,55 @@ advertise_svi_mac = true
 }
 
 #[test]
+fn evpn_instance_rejects_invalid_kernel_bridge_names() {
+    for bad in [
+        "0123456789abcdef",
+        "br/100",
+        "br:100",
+        "br 100",
+        "br100 ",
+        "brà1",
+        ".",
+        "..",
+    ] {
+        let toml = evpn_toml_with(&format!(
+            r#"
+[[evpn_instances]]
+vni = 200
+rd = "10.0.0.100:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.100"
+bridge = {bad:?}
+"#
+        ));
+        let err = parse(&toml).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidEvpnInstance { .. }),
+            "expected InvalidEvpnInstance for bridge {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn evpn_instance_accepts_non_managed_charset_bridge_names() {
+    for ok in ["br+100", "br@100", "0123456789abcde", "br\u{2003}1"] {
+        let toml = evpn_toml_with(&format!(
+            r#"
+[[evpn_instances]]
+vni = 200
+rd = "10.0.0.100:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.100"
+bridge = "{ok}"
+"#
+        ));
+        let config = parse(&toml).unwrap_or_else(|e| panic!("expected {ok:?} to parse: {e}"));
+        let table = config.resolve_evpn_instances().unwrap();
+        assert_eq!(table.sorted()[0].bridge.as_deref(), Some(ok));
+    }
+}
+
+#[test]
 fn evpn_instance_rejects_unknown_field() {
     // `deny_unknown_fields` — typos must surface, not silently drop.
     let toml = evpn_toml_with(

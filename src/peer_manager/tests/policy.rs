@@ -11,6 +11,43 @@ fn assert_catalog_success(outcome: &OwnedCatalogMutationOutcome) {
 }
 
 #[tokio::test]
+async fn set_neighbor_set_refuses_link_local_before_catalog_publication() {
+    use rustbgpd_api::peer_types::NeighborSetDefinition;
+    let mut mgr = test_peer_manager();
+    let mut neighbor = config_neighbor("fe80::1".parse().unwrap(), 65002);
+    neighbor.interface = Some("eth0".to_string());
+    *mgr.current_config.neighbors = vec![neighbor];
+    let outcome = mgr
+        .apply_policy_change_owned(
+            ConfigEvent::SetNeighborSet {
+                name: "uplink".to_string(),
+                definition: NeighborSetDefinition {
+                    addresses: vec!["192.0.2.1".to_string(), "fe80::1".to_string()],
+                    remote_asns: vec![],
+                    peer_groups: vec![],
+                },
+                ack: None,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::Invalid(message))
+                if ["uplink", "fe80::1", "peer_groups", "remote_asns"].iter().all(|s| message.contains(s))
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        !mgr.current_config
+            .policy
+            .neighbor_sets
+            .contains_key("uplink")
+    );
+}
+
+#[tokio::test]
 async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgement() {
     for (accepted_first, drop_reply, report_timeout) in [
         (false, false, false),

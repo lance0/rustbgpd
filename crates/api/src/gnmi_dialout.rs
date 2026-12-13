@@ -241,6 +241,70 @@ pub fn endpoint_uri(address: &str, tls: bool) -> String {
     }
 }
 
+/// Validate a dial-out collector `host:port` address and return its full
+/// endpoint URI (`http://...` or `https://...`).
+///
+/// Builds [`endpoint_uri`] and parses it with `tonic`'s URI parser so
+/// unbracketed IPv6 literals, embedded whitespace, paths/queries/userinfo
+/// that would misparse the host or port, and port `0` are rejected at config
+/// load rather than failing repeatedly in the background dial loop.
+///
+/// # Errors
+/// Returns a human-readable explanation when `address` is not a valid
+/// `host:port` authority with a non-zero port.
+pub fn validate_target_endpoint(address: &str, tls: bool) -> Result<String, String> {
+    if address.is_empty() || address.chars().any(char::is_whitespace) {
+        return Err(format!("address {address:?} must be host:port"));
+    }
+    let uri_str = endpoint_uri(address, tls);
+    let uri: tonic::transport::Uri = uri_str
+        .parse()
+        .map_err(|e| format!("address {address:?} is not a valid host:port URI: {e}"))?;
+    if uri.path_and_query().is_some_and(|pq| pq.as_str() != "/")
+        || address.contains(['/', '?', '#', '@'])
+    {
+        return Err(format!(
+            "address {address:?} must be host:port without a path, query, or userinfo"
+        ));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(format!("address {address:?} must be host:port"));
+    };
+    let host = authority.host();
+    if authority.as_str() != address || host.is_empty() {
+        return Err(format!("address {address:?} must be host:port"));
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // `http::Uri` only checks bracket pairing, so validate the IPv6 literal
+        // explicitly. A raw `%zone` suffix (e.g. `[fe80::1%eth0]`) dials via
+        // `hyper-util`'s `GaiResolver` (`getaddrinfo`), so accept a non-empty
+        // zone after a single `%` and validate the IPv6 address before it.
+        let addr_part = match inner.split_once('%') {
+            Some((addr, zone)) if !zone.is_empty() && !zone.contains('%') => addr,
+            Some(_) => {
+                return Err(format!(
+                    "address {address:?}: IPv6 zone identifier must be non-empty"
+                ));
+            }
+            None => inner,
+        };
+        if addr_part.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "address {address:?}: bracketed host {host:?} is not a valid IPv6 address"
+            ));
+        }
+    }
+    let Some(port) = authority.port_u16() else {
+        return Err(format!("address {address:?} must include a valid port"));
+    };
+    if port == 0 {
+        return Err(format!("address {address:?}: port must be > 0"));
+    }
+    Endpoint::from_shared(uri_str.clone())
+        .map_err(|e| format!("address {address:?} is not a valid endpoint: {e}"))?;
+    Ok(uri_str)
+}
+
 /// Owns the per-target dial-out tasks. The daemon holds one manager and
 /// calls [`DialoutManager::apply`] at startup and after every successful
 /// SIGHUP reload; the manager diffs the desired target set against the
@@ -1696,5 +1760,33 @@ mod tests {
         tls12_provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
         let (version, _group, _kind) = connect_to(Arc::new(tls12_provider), TLS12).await;
         assert_eq!(version, Some(ProtocolVersion::TLSv1_2));
+    }
+
+    #[test]
+    fn validate_target_endpoint_checks_bracketed_ipv6_and_zone() {
+        for bad in [
+            "[2001:db8::gg]:57400",
+            "[not-an-ip]:57400",
+            "[fe80::1%]:57400",
+            "[fe80::1%eth0%1]:57400",
+            "[2001:db8::gg%eth0]:57400",
+        ] {
+            assert!(
+                validate_target_endpoint(bad, false).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_target_endpoint("[2001:db8::10]:57400", false).unwrap(),
+            "http://[2001:db8::10]:57400"
+        );
+        assert_eq!(
+            validate_target_endpoint("[fe80::1%eth0]:57400", false).unwrap(),
+            "http://[fe80::1%eth0]:57400"
+        );
+        assert_eq!(
+            validate_target_endpoint("[fe80::1%3]:57400", true).unwrap(),
+            "https://[fe80::1%3]:57400"
+        );
     }
 }

@@ -5141,6 +5141,28 @@ fn membership(rts: &[u64]) -> RtcMembership {
     }
 }
 
+#[test]
+fn rtc_membership_matches_es_import_and_ignores_length_above_96() {
+    let es_import = ExtendedCommunity::es_import_rt([0x02, 0, 0, 0, 0, 1]);
+    let exact = RtcMembership {
+        has_default: false,
+        entries: vec![rustbgpd_wire::RtcNlri::new(0, es_import.as_u64(), 96).unwrap()],
+    };
+    assert!(exact.matches_any(&[es_import]));
+    assert!(!exact.matches_any(&[ExtendedCommunity::new(0x0002_FDE8_0000_0001)]));
+
+    let too_long = RtcMembership {
+        has_default: false,
+        entries: vec![rustbgpd_wire::RtcNlri {
+            origin_as: 0,
+            route_target_bits: u64::MAX,
+            prefix_len: 97,
+        }],
+    };
+    assert!(!too_long.matches_any(&[es_import]));
+    assert!(!too_long.matches_any(&[ExtendedCommunity::new(0x0002_FDE8_0000_0001)]));
+}
+
 /// RT extended community `65000:n` (two-octet-AS route target).
 const fn rt(n: u64) -> u64 {
     0x0002_FDE8_0000_0000 | n

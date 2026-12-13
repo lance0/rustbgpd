@@ -1801,14 +1801,22 @@ fn parse_family_route_target(value: &str) -> Result<Option<u64>, Status> {
     if value.is_empty() {
         return Ok(None);
     }
-    let community = if let Some(hex) = value.strip_prefix("0x") {
-        rustbgpd_wire::ExtendedCommunity::new(parse_page_octets(hex)?)
-    } else {
-        crate::injection_service::parse_route_target(value.strip_prefix("RT:").unwrap_or(value))?
-    };
+    // `extcomm::parse` is the inverse of the form the list prints: RT:,
+    // RO:, OV_*, and 0x plus 16 hex digits. Accept every one so each /96
+    // membership can select itself; matching decides which types can match.
+    if let Some(value) = rustbgpd_policy::extcomm::parse(value) {
+        return Ok(Some(value));
+    }
+    if value.starts_with("0x") {
+        return Err(Status::invalid_argument(
+            "route_target_filter must be a form printed by ListRtcRibRoutes",
+        ));
+    }
+    let community =
+        crate::injection_service::parse_route_target(value.strip_prefix("RT:").unwrap_or(value))?;
     if community.route_target().is_none() {
         return Err(Status::invalid_argument(
-            "route_target_filter must encode a Route Target extended community",
+            "route_target_filter must be a form printed by ListRtcRibRoutes",
         ));
     }
     Ok(Some(community.as_u64()))
@@ -1960,12 +1968,14 @@ fn parse_rtc_page_key(value: &str) -> Result<rustbgpd_rib::RtcRouteQueryKey, Sta
     let [origin, rt, length, peer, path] = parts.as_slice() else {
         return Err(invalid());
     };
+    let nlri = rustbgpd_wire::RtcNlri::new(
+        origin.parse().map_err(|_| invalid())?,
+        rt.parse().map_err(|_| invalid())?,
+        length.parse().map_err(|_| invalid())?,
+    )
+    .map_err(|_| invalid())?;
     Ok((
-        rustbgpd_wire::RtcNlri {
-            origin_as: origin.parse().map_err(|_| invalid())?,
-            route_target_bits: rt.parse().map_err(|_| invalid())?,
-            prefix_len: length.parse().map_err(|_| invalid())?,
-        },
+        nlri,
         peer.parse().map_err(|_| invalid())?,
         path.parse().map_err(|_| invalid())?,
     ))
@@ -7997,6 +8007,25 @@ mod tests {
     }
 
     #[test]
+    fn rtc_page_cursor_accepts_only_valid_lengths() {
+        let peer = rustbgpd_rib::PageSource::of(rustbgpd_rib::PeerId::from_addr(
+            "192.0.2.1".parse().unwrap(),
+        ));
+        for length in [0u8, 32, 48, 96] {
+            let nlri = rustbgpd_wire::RtcNlri::new(65000, 0x0002_FDE9_0000_0064, length).unwrap();
+            let cursor = format!(
+                "{}~{}~{}~{peer}~7",
+                nlri.origin_as, nlri.route_target_bits, nlri.prefix_len
+            );
+            assert_eq!(parse_rtc_page_key(&cursor).unwrap(), (nlri, peer, 7));
+        }
+        for length in [31u8, 97] {
+            let cursor = format!("65000~169869312000100~{length}~{peer}~7");
+            assert!(parse_rtc_page_key(&cursor).is_err(), "length {length}");
+        }
+    }
+
+    #[test]
     fn rtc_route_to_proto_renders_default_and_full_nlri() {
         let full = RtcRibRoute {
             // RT:65001:100 from origin AS 65001, /96.
@@ -8040,6 +8069,23 @@ mod tests {
             parse_family_route_target(&entry.route_target).unwrap(),
             Some(0x0202_0000_FDE9_0009)
         );
+
+        // Every form the list prints round-trips, including non-RT values.
+        for value in [
+            rustbgpd_wire::ExtendedCommunity::new(0x0002_FDE9_0000_0064),
+            rustbgpd_wire::ExtendedCommunity::new(0x0003_FDE9_0000_0064),
+            rustbgpd_wire::ExtendedCommunity::ORIGIN_VALIDATION_VALID,
+            rustbgpd_wire::ExtendedCommunity::es_import_rt([0x02, 0, 0, 0, 0, 1]),
+            rustbgpd_wire::ExtendedCommunity::new(0x0601_0000_0000_0001),
+        ] {
+            let text = rustbgpd_policy::extcomm::format(value.as_u64());
+            assert_eq!(
+                parse_family_route_target(&text).unwrap(),
+                Some(value.as_u64()),
+                "{text}"
+            );
+        }
+        assert!(parse_family_route_target("0x06020000000000").is_err());
 
         let default = RtcRibRoute {
             nlri: rustbgpd_wire::RtcNlri::DEFAULT,
@@ -12645,7 +12691,6 @@ mod tests {
     async fn assert_stale_flag_views(
         phase: &'static str,
         expected: (bool, bool),
-        expected_evpn_adv: (bool, bool),
         src_ip: IpAddr,
         dst_ip: IpAddr,
         svc: &RibService,
@@ -12736,7 +12781,7 @@ mod tests {
         assert_eq!(evpn_adv.routes.len(), 1, "{phase}: evpn adv len");
         assert_eq!(
             (evpn_adv.routes[0].stale, evpn_adv.routes[0].llgr_stale),
-            expected_evpn_adv,
+            expected,
             "{phase}: evpn adv flags"
         );
 
@@ -12781,7 +12826,7 @@ mod tests {
         );
         assert_eq!(
             (advertised.stale, advertised.llgr_stale),
-            expected_evpn_adv,
+            expected,
             "{phase}: explain export advertised flags"
         );
     }
@@ -12976,15 +13021,7 @@ mod tests {
         );
 
         // Phase 1: Fresh routes.
-        assert_stale_flag_views(
-            "fresh",
-            (false, false),
-            (false, false),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("fresh", (false, false), src_ip, dst_ip, &svc).await;
         let initial_evt = crate::event_service::convert::evpn_event_to_bgp_event(
             &evpn_events.recv().await.unwrap(),
         );
@@ -12995,8 +13032,6 @@ mod tests {
         assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, false));
 
         // Phase 2: Peer enters Graceful Restart -> GR stale = true, llgr_stale = false.
-        // EVPN advertised row stays as originally sent (wire attributes unchanged during GR,
-        // matching unicast routes_equal_for_target).
         tx.send(RibUpdate::PeerGracefulRestart {
             peer: src_peer,
             session_id: 1,
@@ -13023,15 +13058,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_stale_flag_views(
-            "gr-stale",
-            (true, false),
-            (false, false),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("gr-stale", (true, false), src_ip, dst_ip, &svc).await;
         let gr_evt = crate::event_service::convert::evpn_event_to_bgp_event(
             &evpn_events.recv().await.unwrap(),
         );
@@ -13053,15 +13080,7 @@ mod tests {
         };
         let evt_route = evpn_payload.route.as_ref().unwrap();
         assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, true));
-        assert_stale_flag_views(
-            "llgr-stale",
-            (false, true),
-            (false, true),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("llgr-stale", (false, true), src_ip, dst_ip, &svc).await;
 
         // Phase 4: Peer reconnects, refreshes routes, and sends End-of-RIB -> both false.
         let (src_out_tx2, _src_out_rx2) = mpsc::channel(32);
@@ -13111,15 +13130,7 @@ mod tests {
         };
         let evt_route = evpn_payload.route.as_ref().unwrap();
         assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, false));
-        assert_stale_flag_views(
-            "refreshed",
-            (false, false),
-            (false, false),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("refreshed", (false, false), src_ip, dst_ip, &svc).await;
 
         drop(query_tx);
         drop(tx);

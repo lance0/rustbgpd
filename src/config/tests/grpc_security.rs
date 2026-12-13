@@ -830,6 +830,28 @@ fn grpc_uds_relative_path_rejected() {
 }
 
 #[test]
+fn grpc_uds_parent_dir_path_rejected() {
+    for bad in ["/run/rustbgpd/../grpc.sock", "/run/rustbgpd/.."] {
+        let toml_str = format!(
+            "{}\n[global.telemetry.grpc_uds]\npath = {bad:?}\n",
+            valid_toml()
+        );
+        let err = parse_strict(&toml_str).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidGrpcConfig { .. }),
+            "expected InvalidGrpcConfig for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Negative case: a clean absolute path without `..` is accepted.
+    let ok = format!(
+        "{}\n[global.telemetry.grpc_uds]\npath = \"/run/rustbgpd/grpc.sock\"\n",
+        valid_toml()
+    );
+    assert!(parse_strict(&ok).is_ok());
+}
+
+#[test]
 fn grpc_tls_partial_config_rejected() {
     // Only cert_file set — must reject because mTLS requires all three.
     let toml_str = format!(

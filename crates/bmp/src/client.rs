@@ -587,6 +587,7 @@ where
     Fut: std::future::Future<Output = std::io::Result<TcpStream>>,
 {
     let mut backoff = Duration::from_secs(1);
+    let mut logged_failure = false;
 
     loop {
         if reconnect_shutdown_requested(shutdown) {
@@ -610,7 +611,12 @@ where
                 return Some(stream);
             }
             Err(e) => {
-                debug!(collector = %addr, error = %e, backoff_secs = backoff.as_secs(), "BMP connect failed");
+                if logged_failure {
+                    debug!(collector = %addr, error = %e, backoff_secs = backoff.as_secs(), "BMP connect failed");
+                } else {
+                    logged_failure = true;
+                    warn!(collector = %addr, error = %e, backoff_secs = backoff.as_secs(), "BMP connect failed");
+                }
             }
         }
 
@@ -1511,5 +1517,121 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn connect_failure_warns_once_per_outage_and_resets_after_connect() {
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber, span};
+
+        struct ConnectFailureCollector {
+            levels: Arc<Mutex<Vec<Level>>>,
+        }
+
+        struct MessageMatcher {
+            matched: bool,
+        }
+
+        impl Visit for MessageMatcher {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" && format!("{value:?}").contains("BMP connect failed")
+                {
+                    self.matched = true;
+                }
+            }
+        }
+
+        impl Subscriber for ConnectFailureCollector {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut matcher = MessageMatcher { matched: false };
+                event.record(&mut matcher);
+                if matcher.matched {
+                    self.levels.lock().unwrap().push(*event.metadata().level());
+                }
+            }
+            fn enter(&self, _span: &span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
+        }
+
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = ConnectFailureCollector {
+            levels: Arc::clone(&levels),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+                // First outage: two failed attempts, then a successful connect.
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let stream = connect_with_reconnect_shutdown(
+                    addr,
+                    Duration::from_secs(2),
+                    &mut shutdown_rx,
+                    |target| {
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionRefused,
+                                    "refused",
+                                ))
+                            } else {
+                                TcpStream::connect(target).await
+                            }
+                        }
+                    },
+                )
+                .await;
+                assert!(stream.is_some());
+                drop(stream);
+                assert_eq!(*levels.lock().unwrap(), vec![Level::WARN, Level::DEBUG]);
+
+                // Second outage after a successful connect: first failure warns again,
+                // second stays debug, then shutdown terminates the loop.
+                levels.lock().unwrap().clear();
+                let attempts2 = Arc::new(AtomicUsize::new(0));
+                let shutdown_tx2 = shutdown_tx.clone();
+                let stream2 = connect_with_reconnect_shutdown(
+                    addr,
+                    Duration::from_secs(2),
+                    &mut shutdown_rx,
+                    |_target| {
+                        let attempts2 = Arc::clone(&attempts2);
+                        let shutdown_tx2 = shutdown_tx2.clone();
+                        async move {
+                            let n = attempts2.fetch_add(1, Ordering::SeqCst);
+                            if n >= 1 {
+                                let _ = shutdown_tx2.send(true);
+                            }
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionRefused,
+                                "refused again",
+                            ))
+                        }
+                    },
+                )
+                .await;
+                assert!(stream2.is_none());
+                assert_eq!(*levels.lock().unwrap(), vec![Level::WARN, Level::DEBUG]);
+            });
+        });
     }
 }

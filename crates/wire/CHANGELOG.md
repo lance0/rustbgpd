@@ -60,6 +60,8 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   decoded directly into entries, short large-community lists deduplicate
   without a set, and the attribute vector is presized to eight entries
   (empty attribute blocks still allocate nothing). No public API change.
+- `RtcNlri::matches` now returns false for a prefix length above 96 instead of
+  panicking on the subtraction.
 
 ## 0.29.0 - 2026-12-11
 

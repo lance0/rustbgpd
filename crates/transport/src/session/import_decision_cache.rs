@@ -123,6 +123,9 @@ impl From<PolicyAction> for CachedOutcome {
 /// attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CachedPolicyContext {
+    /// Slot order is stable until the next chain install. Shared by all
+    /// paths in this UPDATE; no snapshot data survives with the decision.
+    pub dataset_generations: Box<[u64]>,
     pub extended_communities: Vec<ExtendedCommunity>,
     pub communities: Vec<u32>,
     pub large_communities: Vec<LargeCommunity>,
@@ -204,6 +207,8 @@ pub enum LookupResult {
 /// all-paths (Add-Path) query can disambiguate the entries it returns.
 #[derive(Debug, Clone)]
 pub struct ResolvedMatch {
+    /// The decision is still useful, but a dataset swap prevents attribution.
+    pub trace_superseded_by_dataset: bool,
     pub path_id: u32,
     pub result: LookupResult,
     /// Statement-level attribution, re-derived at query time by the
@@ -229,6 +234,8 @@ pub struct ResolvedMatch {
 /// nothing, so an empty match set says nothing about the prefix).
 #[derive(Debug, Clone)]
 pub struct ImportExplainReply {
+    /// A session task can answer while waiting for the peer to connect.
+    pub established: bool,
     pub current_generation: u64,
     /// Whether this session records import decisions at all
     /// (`[policy.explain] enabled`, snapshotted at session build).
@@ -483,9 +490,8 @@ impl ImportDecisionCache {
         }
     }
 
-    /// Tombstone the entry under `key` as `Withdrawn`. No-op when the
-    /// key is absent — withdrawing a prefix we never accepted carries
-    /// no operator value.
+    /// Tombstone a permitted path. An explicit withdrawal clears the live
+    /// reject listing, but a denied path was never installed: keep its reason.
     ///
     /// The tombstone is **lighter** than a live entry: the cached policy
     /// context and modifications are dropped, keeping only outcome,
@@ -496,7 +502,9 @@ impl ImportDecisionCache {
     /// the least useful field for the "why is it gone?" question
     /// anyway.
     pub fn mark_withdrawn(&mut self, key: &ImportDecisionKey) {
-        if let Some(decision) = self.entries.as_mut().and_then(|e| e.get_mut(key)) {
+        if let Some(decision) = self.entries.as_mut().and_then(|e| e.get_mut(key))
+            && decision.outcome == CachedOutcome::Permit
+        {
             // Tombstones must release the UPDATE without allocating a
             // replacement context for each withdrawn prefix.
             static EMPTY: std::sync::LazyLock<Arc<CachedPolicyContext>> =
@@ -552,6 +560,7 @@ impl ImportDecisionCache {
                 }
                 live_ids.insert(key.path_id);
                 matches.push(ResolvedMatch {
+                    trace_superseded_by_dataset: false,
                     path_id: key.path_id,
                     result: Self::classify(decision.clone(), current_generation),
                     statements: Vec::new(),
@@ -572,6 +581,7 @@ impl ImportDecisionCache {
             evicted.push(0);
         }
         matches.extend(evicted.into_iter().map(|path_id| ResolvedMatch {
+            trace_superseded_by_dataset: false,
             path_id,
             result: LookupResult::Evicted,
             statements: Vec::new(),
