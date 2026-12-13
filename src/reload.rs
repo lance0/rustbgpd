@@ -5508,7 +5508,8 @@ log_format = "json"
             (concat!("load_tier", "_test_config("), 42),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
-            (concat!("load_tier", "_test_toml("), 13),
+            // +2: the two TCP-AO pin tests for new and inherited chains.
+            (concat!("load_tier", "_test_toml("), 15),
             (concat!("tier_authorized_uds", "_test_config("), 4),
             (concat!("assert_tier_authorized", "_test_config("), 13),
         ];
