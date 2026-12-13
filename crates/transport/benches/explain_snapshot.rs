@@ -37,6 +37,7 @@ fn policy_context(as_path_hops: u32, communities: usize) -> Arc<CachedPolicyCont
         )],
     };
     Arc::new(CachedPolicyContext {
+        dataset_generations: Box::default(),
         extended_communities: vec![ExtendedCommunity::new(0x0002_FDE8_0000_0064)],
         communities: (0..communities as u32)
             .map(|i| (65_001u32 << 16) | i)

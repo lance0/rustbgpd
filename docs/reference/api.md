@@ -1828,6 +1828,12 @@ answered, the response also carries `cache_size` and `evictions_since_reset`
 (absent from older daemons). An evicted prefix answers `EVICTED`, not
 `NOT_SEEN`, however many decisions have been evicted.
 
+A dataset refresh can change which term matches without changing the policy
+generation. When `trace_superseded_by_dataset` is true, the decision and
+`matched_policy` describe the original evaluation. `statements` is empty.
+The next evaluation of that path records the current dataset generations.
+Older servers omit this flag.
+
 ### List a peer's rejected routes
 
 Answer "show me everything of mine you filtered, and why" without knowing a

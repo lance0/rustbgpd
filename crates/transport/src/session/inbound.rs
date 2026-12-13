@@ -646,8 +646,14 @@ impl<'a> PolicyAttrSummary<'a> {
             med,
         }
     }
-    pub(super) fn to_cached_context(&self) -> CachedPolicyContext {
+    fn to_cached_context(
+        &self,
+        chain: Option<&rustbgpd_policy::PolicyChain>,
+    ) -> CachedPolicyContext {
         CachedPolicyContext {
+            // Capture before evaluation. A swap during this UPDATE may
+            // conservatively suppress a later trace, never misattribute it.
+            dataset_generations: dataset_generations(chain).collect(),
             extended_communities: self.extended_communities.to_vec(),
             communities: self.communities.to_vec(),
             large_communities: self.large_communities.to_vec(),
@@ -659,6 +665,16 @@ impl<'a> PolicyAttrSummary<'a> {
         }
     }
 }
+
+pub(super) fn dataset_generations(
+    chain: Option<&rustbgpd_policy::PolicyChain>,
+) -> impl Iterator<Item = u64> + '_ {
+    chain
+        .into_iter()
+        .flat_map(|chain| chain.compiled().referenced_datasets())
+        .map(|slot| slot.handle.pin().generation)
+}
+
 /// RFC 7606 §7.9/§7.10: a well-formed `ORIGINATOR_ID` or `CLUSTER_LIST`
 /// received from an external neighbor is discarded. The decoder has already
 /// removed the length and Partial-only error cases (attribute discard); a wrong
@@ -3609,8 +3625,8 @@ impl PeerSession {
         let explain_evictions_before = self.import_decision_cache.evictions_since_reset();
         let policy_summary =
             PolicyAttrSummary::from_route_attrs(&route_attrs, self.import_needs_as_path_string);
-        let cached_policy_context =
-            explain_enabled.then(|| Arc::new(policy_summary.to_cached_context()));
+        let cached_policy_context = explain_enabled
+            .then(|| Arc::new(policy_summary.to_cached_context(self.import_policy.as_ref())));
         // A scrub can remove every received community. Keep just the last
         // result across body and MP decisions, never across UPDATEs.
         let mut previous: Option<Arc<RouteModifications>> = None;

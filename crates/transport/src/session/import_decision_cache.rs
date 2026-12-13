@@ -123,6 +123,9 @@ impl From<PolicyAction> for CachedOutcome {
 /// attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CachedPolicyContext {
+    /// Slot order is stable until the next chain install. Shared by all
+    /// paths in this UPDATE; no snapshot data survives with the decision.
+    pub dataset_generations: Box<[u64]>,
     pub extended_communities: Vec<ExtendedCommunity>,
     pub communities: Vec<u32>,
     pub large_communities: Vec<LargeCommunity>,
@@ -204,6 +207,8 @@ pub enum LookupResult {
 /// all-paths (Add-Path) query can disambiguate the entries it returns.
 #[derive(Debug, Clone)]
 pub struct ResolvedMatch {
+    /// The decision is still useful, but a dataset swap prevents attribution.
+    pub trace_superseded_by_dataset: bool,
     pub path_id: u32,
     pub result: LookupResult,
     /// Statement-level attribution, re-derived at query time by the
@@ -555,6 +560,7 @@ impl ImportDecisionCache {
                 }
                 live_ids.insert(key.path_id);
                 matches.push(ResolvedMatch {
+                    trace_superseded_by_dataset: false,
                     path_id: key.path_id,
                     result: Self::classify(decision.clone(), current_generation),
                     statements: Vec::new(),
@@ -575,6 +581,7 @@ impl ImportDecisionCache {
             evicted.push(0);
         }
         matches.extend(evicted.into_iter().map(|path_id| ResolvedMatch {
+            trace_superseded_by_dataset: false,
             path_id,
             result: LookupResult::Evicted,
             statements: Vec::new(),
