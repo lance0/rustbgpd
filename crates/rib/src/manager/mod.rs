@@ -7503,15 +7503,33 @@ impl RibManager {
         if self.peer_unexportable.is_empty() {
             return;
         }
+        // The liveness probe reads the route tables only, so the overlay can
+        // leave the manager for the pass.
+        let overlay = std::mem::take(&mut self.peer_unexportable);
+        // A FlowSpec, BGP-LS or RT-Constrain identity missing at path id 0
+        // is confirmed gone by walking that family's rows in every
+        // Adj-RIB-In, so the whole prune (walk and overlay cleanup) takes
+        // the readiness lane when one is present. Nested sections reuse the
+        // outer owner.
+        if overlay.values().flatten().any(|key| {
+            matches!(
+                key,
+                ExactExportKey::FlowSpec(_) | ExactExportKey::BgpLs(_) | ExactExportKey::Rtc(_)
+            )
+        }) {
+            self.with_ingest_readiness(|manager| manager.prune_overlay_rejections(overlay));
+        } else {
+            self.prune_overlay_rejections(overlay);
+        }
+    }
+
+    fn prune_overlay_rejections(&mut self, mut overlay: HashMap<PeerId, HashSet<ExactExportKey>>) {
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
         };
         #[cfg(test)]
         let reads = std::cell::Cell::new(0_u64);
-        // The liveness probe reads the route tables only, so the overlay can
-        // leave the manager for the pass.
-        let mut overlay = std::mem::take(&mut self.peer_unexportable);
         let mut live = self.resolve_unindexed_export_liveness(overlay.values().flatten());
         overlay.retain(|peer, rejected| {
             checkpoint();
@@ -7807,7 +7825,22 @@ impl RibManager {
             retire_hash_set(&mut rejected_withdrawn, &mut checkpoint);
             return;
         }
-        self.retire_withdrawn_rejections(withdrawn, rejected_withdrawn);
+        // A FlowSpec, BGP-LS or RT-Constrain identity missing at path id 0
+        // is confirmed gone by walking that family's rows in every
+        // Adj-RIB-In, so then the rest takes the readiness lane. The other
+        // families' liveness is indexed and needs no owner.
+        if rejected_withdrawn.iter().any(|identity| {
+            matches!(
+                identity,
+                ExactExportKey::FlowSpec(_) | ExactExportKey::BgpLs(_) | ExactExportKey::Rtc(_)
+            )
+        }) {
+            self.with_ingest_readiness(|manager| {
+                manager.retire_withdrawn_rejections(withdrawn, rejected_withdrawn);
+            });
+        } else {
+            self.retire_withdrawn_rejections(withdrawn, rejected_withdrawn);
+        }
     }
 
     /// [`Self::retire_exact_export_rejections`] for the withdrawn identities

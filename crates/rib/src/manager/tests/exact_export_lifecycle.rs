@@ -846,6 +846,85 @@ fn eorr_rejection_retirement_answers_readiness_under_selection_owner() {
     );
 }
 
+#[test]
+fn rtc_rejection_cleanup_answers_readiness_without_outer_owner() {
+    let src_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let (src, target) = (peer_v4(src_ip), peer_v4(Ipv4Addr::new(192, 0, 2, 10)));
+    let fill_overlay = |m: &mut RibManager, rtc_key: ExactExportKey| {
+        let mut entries: HashSet<_> = (0..128_u8)
+            .map(|i| {
+                ExactExportKey::Unicast(
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 45, 0, i), 32)),
+                    0,
+                )
+            })
+            .collect();
+        entries.insert(rtc_key);
+        m.peer_unexportable.insert(target, entries);
+    };
+
+    // Withdrawal path (`retire_exact_export_rejections`): with no other RTC
+    // route in any Adj-RIB-In, the unindexed walk visits zero rows, so every
+    // answered probe comes from the overlay cleanup and set retirement.
+    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
+    peer_up(&mut m, src, 1);
+    let r = rtc_rule(src_ip, 1, 0);
+    let r_key = ExactExportKey::Rtc(r.key());
+    m.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![r.clone()],
+        withdrawn: vec![],
+    });
+    fill_overlay(&mut m, r_key.clone());
+    assert!(m.replacement_readiness.is_none());
+    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
+        m.handle_update(RibUpdate::RtcRoutesReceived {
+            peer: src,
+            session_id: 1,
+            announced: vec![],
+            withdrawn: vec![r.key()],
+        });
+    });
+    assert!(!m.peer_unexportable[&target].contains(&r_key));
+    assert!(
+        counts
+            .get("exact_rejection_retirement")
+            .copied()
+            .unwrap_or(0)
+            >= 128,
+        "RTC withdrawal overlay cleanup must answer readiness without an outer owner: {counts:?}"
+    );
+
+    // Full prune path (`prune_exact_export_rejections` from `PeerDown`, which
+    // runs outside any readiness section): same zero-row walk, large overlay.
+    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
+    peer_up(&mut m, src, 1);
+    m.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![r.clone()],
+        withdrawn: vec![],
+    });
+    fill_overlay(&mut m, r_key.clone());
+    assert!(m.replacement_readiness.is_none());
+    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
+        m.handle_update(RibUpdate::PeerDown {
+            peer: src,
+            session_id: 1,
+        });
+    });
+    assert!(m.peer_unexportable.is_empty());
+    assert!(
+        counts
+            .get("exact_rejection_retirement")
+            .copied()
+            .unwrap_or(0)
+            >= 128,
+        "PeerDown overlay prune with an RTC refusal must answer readiness without an outer owner: {counts:?}"
+    );
+}
+
 fn fs_rule(ip: Ipv4Addr, id: u8, path_id: u32) -> crate::route::FlowSpecRoute {
     let mut r = make_flowspec_route(ip);
     r.path_id = path_id;
