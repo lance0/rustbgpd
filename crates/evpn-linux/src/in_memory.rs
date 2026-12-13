@@ -91,6 +91,7 @@ enum L3RouteCover {
 
 #[derive(Debug)]
 struct State {
+    next_dump_edits: DumpEdits<KernelSnapshot>,
     next_l3_dump_edits: DumpEdits<L3AdoptionDump>,
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
@@ -321,6 +322,7 @@ enum ErrorTemplate {
     Unanswered(String),
     LostReply { applied: bool },
     KernelTooOld,
+    LinkNotFound,
     PermissionDenied,
 }
 
@@ -333,6 +335,9 @@ impl ErrorTemplate {
             Self::LostReply { .. } => DataplaneError::Unconfirmed("injected lost reply".into()),
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
+            },
+            Self::LinkNotFound => DataplaneError::LinkNotFound {
+                name: "injected device".to_string(),
             },
             Self::PermissionDenied => DataplaneError::PermissionDenied("injected EPERM".into()),
         }
@@ -395,6 +400,7 @@ impl InMemoryDataplane {
                 omit_remote_self_in_next_dump: BTreeSet::new(),
                 omit_remote_self_persistent: BTreeSet::new(),
                 omit_remote_fdb_in_next_dump: BTreeSet::new(),
+                next_dump_edits: DumpEdits(VecDeque::new()),
                 next_l3_dump_edits: DumpEdits(VecDeque::new()),
                 remote_fdb_lookup_calls: 0,
                 remote_fdb_lookup_failures: 0,
@@ -507,6 +513,9 @@ impl Dataplane for InMemoryDataplane {
         let omit_all = std::mem::take(&mut state.omit_remote_fdb_in_next_dump);
         for (vni, vlan, mac) in omit_all {
             snap.remove_fdb_in_vlan(vni, mac, vlan);
+        }
+        if let Some(edit) = state.next_dump_edits.0.pop_front() {
+            edit(&mut snap);
         }
         let gate = state.snapshot_gate.take();
         let delay = state.snapshot_delay;
@@ -685,7 +694,22 @@ impl Dataplane for InMemoryDataplane {
                 "injected remote FDB keyed lookup failure",
             )))
         } else {
-            Ok(state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned())
+            Ok(match state.kernel.flood(vni) {
+                Some(entry) if mac == crate::snapshot::ZERO_MAC => Some(KernelFdbEntry {
+                    mac,
+                    vlan,
+                    dst: entry.dsts.first().copied(),
+                    nh_id: None,
+                    protocol: None,
+                    flags: KernelFdbFlags {
+                        extern_learn: entry.owned,
+                        permanent: true,
+                        self_flag: true,
+                        ..KernelFdbFlags::default()
+                    },
+                }),
+                _ => state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned(),
+            })
         };
         async move {
             if let Some(wait) = silent {
@@ -2690,6 +2714,18 @@ impl InMemoryHandle {
             });
     }
 
+    /// Let the next matching apply call find no device.
+    pub fn inject_failure_link_not_found(&self, target: DataplaneOp) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target: Some(target),
+                error: ErrorTemplate::LinkNotFound,
+            });
+    }
+
     /// Inject a `PermissionDenied` failure (permanent, unretryable).
     pub fn inject_failure_permission_denied(&self, target: Option<DataplaneOp>) {
         self.state
@@ -3324,9 +3360,19 @@ impl InMemoryHandle {
             .insert((l3vxlan_ifindex, router_mac));
     }
 
-    /// Change what the next `dump_l3_adoption_candidates` reports, not the
-    /// simulated kernel. A Linux dump can skip live rows without an error.
-    /// Further calls queue edits for the dumps after it.
+    /// Change what the next `dump_snapshot` reports, not the simulated
+    /// kernel. A Linux dump can skip live rows without an error. Further
+    /// calls queue edits for the dumps after it.
+    pub fn edit_next_dump(&self, edit: impl FnOnce(&mut KernelSnapshot) + Send + 'static) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .next_dump_edits
+            .0
+            .push_back(Box::new(edit));
+    }
+
+    /// The same for the next `dump_l3_adoption_candidates`.
     pub fn edit_next_l3_dump(&self, edit: impl FnOnce(&mut L3AdoptionDump) + Send + 'static) {
         self.state
             .lock()

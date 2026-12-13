@@ -180,3 +180,25 @@ the sweep model is left as a future simplification, not a requirement.
 - The per-table set-based unicast signature ends the
   quarantine-freeze-on-edit class without weakening the value-match
   adoption rule.
+
+## Amendment (2026-12-12): adoption repeats until the cleanup deadline
+
+Rule 1 adopted the EVPN rows from one kernel dump per process lifetime. Linux
+can leave live rows out of a dump without reporting it, for example while
+bridge ports come and go. A row that this one dump left out was never adopted
+and stayed in the kernel for good. Reading again at once is not enough,
+because two dumps in a row can leave out the same rows.
+
+The single-destination, peer-sync and flood rows and the L3 rows are now
+adopted in every reconcile pass until the cleanup deadline. The first adoption
+sets the deadline, and later ones do not move it. Nothing is adopted after it,
+so a row that every one of these dumps leaves out still stays.
+
+This widens an existing limit. If another program writes a row with our marker
+on a device or in a table that we manage, at any time before the deadline, the
+daemon adopts the row and removes it at the deadline unless a route wants it.
+Before, this applied only to rows that existed at startup. It includes MACs
+that bridge hardware reports with `extern_learn` on a local port. A key at
+which the daemon has already given up a row in this lifetime is left alone.
+That includes a write whose reply was lost and at whose key another row stands
+afterwards.

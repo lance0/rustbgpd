@@ -900,6 +900,10 @@ pub trait Dataplane: Send {
     /// `NLMSG_DONE` and no `NLM_F_DUMP_INTR`. The actor calls this before
     /// relinquishing ownership or retiring a receipt based on a missing or
     /// partial dump row.
+    ///
+    /// With the all-zero MAC and no VLAN, this reads the instance's flood
+    /// entry. The kernel names only its first destination, but the ownership
+    /// marker belongs to the whole entry.
     fn lookup_remote_fdb(
         &mut self,
         vni: EvpnInstanceId,

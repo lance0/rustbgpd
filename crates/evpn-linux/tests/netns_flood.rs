@@ -26,9 +26,9 @@ use std::time::Duration;
 use rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable;
 use rustbgpd_evpn::{
     BridgeVlan, BumEnforcementTable, DataplaneIntent, EvpnInstance, EvpnInstanceId,
-    EvpnInstanceTable, IpVrfTable, RemoteMacTable, RouteDistinguisher, RouteTarget,
+    EvpnInstanceTable, IpVrfTable, MacAddress, RemoteMacTable, RouteDistinguisher, RouteTarget,
 };
-use rustbgpd_evpn_linux::{LinuxDataplane, ReconcileActor, ReconcileActorConfig};
+use rustbgpd_evpn_linux::{Dataplane, LinuxDataplane, ReconcileActor, ReconcileActorConfig};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -326,6 +326,19 @@ async fn linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry() {
     assert_eq!(flood_rows("vxlan100"), owned_rows(&["10.0.0.2"], None));
     assert_eq!(flood_rows("vxlan200"), foreign);
 
+    // A lookup names one destination, but its marker is the whole entry's.
+    let mut dataplane = LinuxDataplane::connect().await.expect("connect");
+    dataplane.dump_snapshot().await.expect("dump");
+    let zero = MacAddress::new([0; 6]);
+    let found = dataplane.lookup_remote_fdb(vni(200), zero, None).await;
+    let found = found.expect("lookup").expect("foreign entry");
+    assert_eq!(found.dst, Some("10.0.0.99".parse().unwrap()));
+    assert!(!found.is_extern_learned());
+    let found = dataplane.lookup_remote_fdb(vni(100), zero, None).await;
+    let found = found.expect("lookup").expect("owned entry");
+    assert_eq!(found.dst, Some("10.0.0.2".parse().unwrap()));
+    assert!(found.is_extern_learned());
+
     actor.shutdown().await;
     assert!(
         flood_rows("vxlan100").is_empty(),
@@ -335,6 +348,22 @@ async fn linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry() {
         flood_rows("vxlan200"),
         foreign,
         "shutdown drain spares the foreign entry"
+    );
+    let found = dataplane.lookup_remote_fdb(vni(100), zero, None).await;
+    assert_eq!(found.expect("lookup"), None);
+    for args in [
+        "dst 10.0.0.2 self permanent extern_learn",
+        "dst 10.0.0.9 self permanent",
+    ] {
+        let args = format!("fdb append 00:00:00:00:00:00 dev vxlan100 {args}");
+        run("bridge", &args.split(' ').collect::<Vec<_>>());
+    }
+    let found = dataplane.lookup_remote_fdb(vni(100), zero, None).await;
+    let found = found.expect("lookup").expect("taken over entry");
+    assert_eq!(found.dst, Some("10.0.0.2".parse().unwrap()));
+    assert!(
+        !found.is_extern_learned(),
+        "an append takes the whole entry"
     );
 }
 
@@ -442,6 +471,17 @@ async fn linux_reconcile_programs_svd_flood_rows_per_vni() {
     let mut want = owned_rows(&["10.0.0.2"], Some("100"));
     want.extend(owned_rows(&["10.0.0.3"], Some("200")));
     assert_eq!(flood_rows("vxlan0"), want);
+
+    let mut dataplane = LinuxDataplane::connect().await.expect("connect");
+    let table = &flood_intent(3, &instances, &[]).instances;
+    dataplane.probe(table).await.expect("probe");
+    for (raw, dst) in [(100, "10.0.0.2"), (200, "10.0.0.3")] {
+        let zero = MacAddress::new([0; 6]);
+        let found = dataplane.lookup_remote_fdb(vni(raw), zero, None).await;
+        let found = found.expect("lookup").expect("entry of this VNI");
+        assert_eq!(found.dst, Some(dst.parse().unwrap()));
+        assert!(found.is_extern_learned());
+    }
 
     actor.shutdown().await;
     assert!(

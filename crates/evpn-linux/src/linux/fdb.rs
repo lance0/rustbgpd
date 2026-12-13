@@ -55,7 +55,7 @@ use crate::dataplane::{
     DataplaneOp, SelfLegAction, SelfTarget, bridge_row_blocks_self, plan_self_leg,
 };
 use crate::error::DataplaneError;
-use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
+use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP, ZERO_MAC};
 
 use super::links::{
     FdbVxlanTarget, LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni,
@@ -299,17 +299,15 @@ impl<'a> DumpRows<'a> {
             legacy,
             ..
         } = self;
-        legacy.finish(&mut unicast);
+        let vlan_copies = legacy.finish(&mut unicast);
         FdbDump {
             local,
             unicast,
+            vlan_copies,
             flood,
         }
     }
 }
-
-/// All-zero MAC: the VXLAN driver's default-destination (flood) entry.
-const ZERO_MAC: MacAddress = MacAddress::new([0; 6]);
 
 /// Result of one bridge FDB dump.
 #[derive(Debug)]
@@ -317,6 +315,8 @@ pub(crate) struct FdbDump {
     pub(crate) local: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
     /// Per-MAC rows keyed by `(VNI, VLAN, MAC)`.
     pub(crate) unicast: HashMap<(EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry>,
+    /// See [`KernelSnapshot::vlan_copies`](crate::KernelSnapshot::vlan_copies).
+    pub(crate) vlan_copies: BTreeSet<(EvpnInstanceId, MacAddress, u16)>,
     /// Zero-MAC flood rows as `(VNI, dst, ownership marker)`.
     pub(crate) flood: Vec<(EvpnInstanceId, IpAddr, bool)>,
 }
@@ -575,6 +575,21 @@ pub(crate) async fn lookup_remote_fdb(
     vlan: Option<u16>,
 ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    if mac == ZERO_MAC {
+        let request = self_lookup_message(target.ifindex, mac, vni);
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let answer = fdb_request.lookup_neighbour("VXLAN flood FDB", request, deadline);
+        let Some(row) = answer.await? else {
+            return Ok(None);
+        };
+        let row = parse_fdb_entry(&row, cache)
+            .filter(|((row_vni, ..), entry)| *row_vni == vni && entry.dst.is_some());
+        return row.map(|(_, entry)| Some(entry)).ok_or_else(|| {
+            DataplaneError::Other(format!(
+                "flood entry lookup for VNI {vni:?} named another row"
+            ))
+        });
+    }
     let read = GuardRead::pair(&target, vni, mac, GuardScope::Exact(vlan));
     let Ok(result) =
         tokio::time::timeout(DUMP_TIMEOUT, read_guard_rows(fdb_request, cache, read)).await
@@ -819,7 +834,9 @@ impl<'a> LegacyMasterCopies<'a> {
         false
     }
 
-    fn finish(self, rows: &mut UnicastRows) {
+    /// Add the copies whose native master was not seen, and return their keys.
+    fn finish(self, rows: &mut UnicastRows) -> BTreeSet<(EvpnInstanceId, MacAddress, u16)> {
+        let mut alone = BTreeSet::new();
         for (ifindex, (key, row)) in self.copies {
             // Linux never makes these copies static: another writer pinned
             // this one, and it blocks a MAC that has only bridge rows. Next
@@ -832,8 +849,10 @@ impl<'a> LegacyMasterCopies<'a> {
             if self.native_masters.contains(&(ifindex, row.mac)) && !pinned {
                 continue;
             }
+            alone.extend(row.vlan.map(|vlan| (key.0, row.mac, vlan)));
             insert_fdb_row(rows, (key, row));
         }
+        alone
     }
 }
 
