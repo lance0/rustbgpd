@@ -280,15 +280,38 @@ fn owned_transaction_phase_boundaries_are_closed() {
         ),
     ] {
         let preflight = body(rotation, start, end);
-        assert!(preflight.contains("&self,"), "{start}");
-        for mutation in [
-            "retain_desired_inventory",
-            "mark_tcp_ao_rotation_failed",
-            "self.tcp_ao_rotation =",
-            ".get_mut(",
-        ] {
-            assert!(!preflight.contains(mutation), "{start}: {mutation}");
-        }
+        // Each preflight owns only the plan: no access to manager state,
+        // even while the manager pumps readiness around it.
+        assert!(!preflight.contains("self"), "{start}");
+    }
+    for (start, end) in [
+        (
+            "fn build_tcp_ao_add_only_plan(",
+            "fn build_tcp_ao_selection_plan(",
+        ),
+        (
+            "fn build_tcp_ao_selection_plan(",
+            "fn build_tcp_ao_deletion_plan(",
+        ),
+        (
+            "fn build_tcp_ao_deletion_plan(",
+            "async fn preflight_tcp_ao_rotation(",
+        ),
+    ] {
+        assert!(body(rotation, start, end).contains("&self,"), "{start}");
+    }
+    let dispatch = body(
+        rotation,
+        "async fn preflight_tcp_ao_rotation(",
+        "async fn apply_tcp_ao_rotation(",
+    );
+    for mutation in [
+        "retain_desired_inventory",
+        "mark_tcp_ao_rotation_failed",
+        "self.tcp_ao_rotation =",
+        ".get_mut(",
+    ] {
+        assert!(!dispatch.contains(mutation), "preflight: {mutation}");
     }
     for (start, end, first_session_mutation, phase) in [
         (

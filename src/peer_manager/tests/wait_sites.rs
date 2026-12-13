@@ -2709,6 +2709,43 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "the bounded shutdowns of every reaped dynamic neighbor",
     ),
     (
+        "inbound.rs::retire_primary_for_promotion",
+        2,
+        "one conditional retirement, 500 ms: a primary can answer QueryState during a \
+         shared encode while holding the collision dump or GR close behind it",
+    ),
+    (
+        "lifecycle.rs::hot_update_peer_in_place",
+        1,
+        "runtime knobs after any policy step, 500 ms including reply",
+    ),
+    (
+        "mod.rs::dispatch_command",
+        2,
+        "ExplainImportPolicy or ListRejectedRoutes, 500 ms including reply; like a knob \
+         update or rotation these can follow a reset that is still draining output",
+    ),
+    (
+        "rotation.rs::preflight_tcp_ao_rotation",
+        3,
+        "one read-only plan: serial add, parallel select or delete; 500 ms send + 500 ms reply per session",
+    ),
+    (
+        "rotation.rs::apply_tcp_ao_add_only",
+        2,
+        "each serial apply and the failed peer's sibling resets",
+    ),
+    (
+        "rotation.rs::apply_tcp_ao_delete",
+        2,
+        "parallel deletion and affected cohort reset on failure",
+    ),
+    (
+        "rotation.rs::apply_tcp_ao_selection",
+        5,
+        "parallel apply, observe and commit phases, plus cohort reset on apply or observation failure",
+    ),
+    (
         "lifecycle.rs::quiesce_retiring_session",
         1,
         "one retiring session's bounded collision dump and shutdown",
@@ -2855,25 +2892,20 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "inbound.rs::claim_pending_inbound",
         1,
-        "direct promotion claim after candidate sync, 500 ms including acknowledgement",
-    ),
-    // Two alternative conditional retirements; one runs per call.
-    (
-        "inbound.rs::retire_primary_for_promotion",
-        2,
-        "direct collision dump or graceful-restart close: 500 ms to withdraw an unclaimed \
-         command; a claimed command replies in the claiming turn",
+        "500 ms including reply, still before release_collision_hold: only a candidate \
+         without a prior Established session, not the primary that can be encoding",
     ),
     (
         "inbound.rs::sync_promotion_candidate",
         4,
-        "direct before claim: import, export, graceful shutdown, runtime config in order, \
-         each 500 ms including reply (2 s total)",
+        "import, export, graceful shutdown and knobs before claim, 500 ms each. A candidate \
+         holds KEEPALIVE at OpenConfirm: no PeerUp, export or replay yet; reset removes it",
     ),
     (
         "inbound.rs::activate_promoted_max_prefix_metrics",
         1,
-        "finish_inbound_promotion directly waits for metric activation after retirement, 500 ms",
+        "500 ms for the newly promoted winner: activation itself releases the collision hold. \
+         Buffered input can run before ack, but no old output drain precedes this command",
     ),
     (
         "inbound.rs::replace_with_inbound",
@@ -2901,18 +2933,14 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "lifecycle.rs::sync_owned_session_metrics",
         1,
-        "a configured or dynamic add directly awaits metric activation, 500 ms including reply",
+        "500 ms on a newly spawned handle after Start, still inside the add: no earlier \
+         manager reset or replacement to drain on that session",
     ),
     (
         "lifecycle.rs::shutdown_handle_until_owned",
         1,
         "an owned future: every caller polls it under await_session_sweep, alone \
          (shutdown_handle_bounded), in a fan-out, or inside a round's retirement",
-    ),
-    (
-        "lifecycle.rs::hot_update_peer_in_place",
-        1,
-        "direct runtime-knob install after any policy step, 500 ms including reply",
     ),
     (
         "lifecycle.rs::request_outbound_refresh",
@@ -2928,9 +2956,8 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     ),
     (
         "mod.rs::dispatch_command",
-        3,
-        "direct ExplainImportPolicy or ListRejectedRoutes query, 500 ms including reply; \
-         shutdown is the unnumbered discovery actor, not a peer command",
+        1,
+        "shutdown is the unnumbered discovery actor, not a peer command",
     ),
     (
         "notifications.rs::wait",
@@ -2967,42 +2994,42 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "rotation.rs::apply_to_session",
         1,
-        "apply_tcp_ao_add_only directly visits sessions serially, 500 ms send + 500 ms reply each",
+        "apply_tcp_ao_add_only uses await_session_sweep per session, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::preflight_session",
         1,
-        "preflight_tcp_ao_add_only directly visits sessions serially, 500 ms send + 500 ms reply each",
+        "serial visits inside the add preflight sweep, 500 ms send + 500 ms reply each",
     ),
     (
         "rotation.rs::preflight_selection_session",
         1,
-        "preflight_tcp_ao_selection directly joins the cohort, 500 ms send + 500 ms reply",
+        "parallel selection preflight sweep, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::apply_selection_session",
         1,
-        "apply_tcp_ao_selection directly joins the apply phase, 500 ms send + 500 ms reply",
+        "parallel selection apply sweep, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::observe_selection_session",
         1,
-        "apply_tcp_ao_selection directly joins observations, 500 ms send + 500 ms reply",
+        "parallel selection observation sweep, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::commit_selection_session",
         1,
-        "apply_tcp_ao_selection directly joins commits, 500 ms send + 500 ms reply",
+        "parallel selection commit sweep, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::preflight_delete_session",
         1,
-        "preflight_tcp_ao_delete directly joins the cohort, 500 ms send + 500 ms reply",
+        "parallel deletion preflight sweep, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::apply_delete_session",
         1,
-        "apply_tcp_ao_delete directly joins deletes, 500 ms send + 500 ms reply",
+        "parallel deletion apply sweep, 500 ms send + 500 ms reply",
     ),
     (
         "snapshot.rs::collect_session_states",
