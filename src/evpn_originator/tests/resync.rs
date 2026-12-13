@@ -45,7 +45,7 @@ impl Harness {
                 }
                 let mut view = view.lock().unwrap();
                 match update {
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         view.queries += 1;
                         let _ = reply.send(view.remote.clone());
                     }
