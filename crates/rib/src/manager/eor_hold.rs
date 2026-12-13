@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use rustbgpd_wire::{Afi, Safi};
 use tracing::{debug, warn};
@@ -1179,50 +1179,25 @@ impl RibManager {
         // across back-to-back departures cannot starve a higher-sorting waiter.
         // Between two turns of the same waiter every other peer is served at
         // most once, so a waiter waits at most ceil(connected_clients / 8)
-        // finished departures (`RESYNC_PEERS_PER_TICK` = 8).
-        let start = self.eor.departure_waiters_cursor;
-        let mut wrapped = false;
+        // finished departures (`RESYNC_PEERS_PER_TICK` = 8). No waiter can
+        // return during this call because `refresh_eor_retry` only inserts
+        // while `source_departure` is `Some`.
         let mut spent = 0;
         while spent < budget {
-            let next = if wrapped {
-                let bound = start.expect("wrap requires a starting cursor");
-                match self.eor.departure_waiters_cursor {
-                    Some(last) if last < bound => self
-                        .eor
-                        .departure_waiters
-                        .range((Excluded(last), Included(bound)))
-                        .next()
-                        .map(|(&peer, _)| peer),
-                    _ => None,
-                }
-            } else {
-                let after = self
-                    .eor
-                    .departure_waiters_cursor
-                    .map_or(Unbounded, Excluded);
-                self.eor
-                    .departure_waiters
-                    .range((after, Unbounded))
-                    .next()
-                    .map(|(&peer, _)| peer)
-                    .or_else(|| {
-                        let bound = start?;
-                        wrapped = true;
-                        self.eor
-                            .departure_waiters
-                            .range((Unbounded, Included(bound)))
-                            .next()
-                            .map(|(&peer, _)| peer)
-                    })
-            };
-            let Some(peer) = next else {
+            let after = self
+                .eor
+                .departure_waiters_cursor
+                .map_or(Unbounded, Excluded);
+            let waiters = &mut self.eor.departure_waiters;
+            let Some(peer) = waiters
+                .range((after, Unbounded))
+                .next()
+                .or_else(|| waiters.first_key_value())
+                .map(|(&peer, _)| peer)
+            else {
                 break;
             };
-            let families = self
-                .eor
-                .departure_waiters
-                .remove(&peer)
-                .expect("selected waiter exists");
+            let families = waiters.remove(&peer).expect("selected waiter exists");
             self.eor.departure_waiters_cursor = Some(peer);
             spent += 1;
             #[cfg(test)]

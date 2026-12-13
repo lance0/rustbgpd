@@ -1,6 +1,5 @@
 ### Fixed
 
-- Clients waiting for an End-of-RIB marker across back-to-back source
-  disconnects could starve behind lower-addressed peers that re-entered the
-  wait list. Waiters now rotate past the last peer served so every waiting
-  client gets its turn in bounded time.
+- A client waiting for its End-of-RIB could wait without limit while sources
+  kept disconnecting and clients with lower addresses kept reconnecting.
+  Waiting clients now take turns.
