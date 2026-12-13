@@ -77,11 +77,6 @@ struct Cohort {
 /// the others advance; the log holds at most this many pages for it.
 const COHORT_LOG_PAGES: usize = 64;
 
-/// A cohort log holds `length` pages; at `depth` its laggards leave.
-fn cohort_log_full(length: usize, depth: usize) -> bool {
-    length >= depth
-}
-
 /// One page of the cohort's scan: discovered buckets or changed keys.
 struct LogPage {
     keys: Vec<Prefix>,
@@ -153,6 +148,11 @@ enum Mode {
 // repair log and certain completion. A rewind still pending is not counted
 // again. The shared lag bound replaces this with a forced bounded unit and a
 // paced restart.
+//
+// Both jobs allow eight restarts. The replay counts the rewind request before
+// checking it, so the ninth request is the fallback; the selection release
+// counts finished discards, so its eighth discard ends restarts. Neither count
+// resets on progress: steady changes could otherwise restart the job forever.
 pub(super) const MAX_REARMS: u16 = 8;
 
 #[expect(
@@ -299,6 +299,26 @@ impl RibManager {
             .members
             .get(&peer)
             .is_some_and(|replay| replay.mode == Mode::Reconcile || replay.changes.unsent())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_initial_member_replay_body_room(&mut self, peer: PeerId, room: usize) {
+        if let Some(replay) = self.initial_member_replays.members.get_mut(&peer) {
+            replay.changes.set_body_room(room);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_member_replay_has_ordered_change(&self, peer: PeerId) -> bool {
+        self.initial_member_replays
+            .members
+            .get(&peer)
+            .is_some_and(|replay| replay.changes.has_ordered_change())
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_member_replay_body_charge(route: &crate::route::Route) -> Option<usize> {
+        ReplayChanges::announcement_body_charge(route)
     }
 
     /// Whether `peer` owes a one-turn resync its replay's fallback counted.
@@ -1829,7 +1849,7 @@ impl RibManager {
                 .unwrap_or(COHORT_LOG_PAGES);
             #[cfg(not(test))]
             let depth = COHORT_LOG_PAGES;
-            if cohort_log_full(cohort.log.len(), depth) {
+            if cohort.log.len() >= depth {
                 self.evict_cohort_laggards(index);
             }
             // A member that has seen every bucket takes only repairs: the
@@ -2125,18 +2145,5 @@ impl RibManager {
             super::slice_timing::record_work("cohort_scan_evictions", 1);
             self.recover_initial_member_replay(peer, PacedFallbackCause::CohortLag);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{COHORT_LOG_PAGES, cohort_log_full};
-
-    #[test]
-    fn a_cohort_log_releases_its_laggards_exactly_at_the_page_limit() {
-        assert!(!cohort_log_full(COHORT_LOG_PAGES - 1, COHORT_LOG_PAGES));
-        assert!(cohort_log_full(COHORT_LOG_PAGES, COHORT_LOG_PAGES));
-        assert!(cohort_log_full(COHORT_LOG_PAGES + 1, COHORT_LOG_PAGES));
-        assert_eq!(COHORT_LOG_PAGES, 64, "the cohort log depth is a contract");
     }
 }

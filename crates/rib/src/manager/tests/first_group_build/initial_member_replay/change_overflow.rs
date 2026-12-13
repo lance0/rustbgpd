@@ -152,6 +152,42 @@ async fn change_log_overflow_mid_replay_keeps_latest_state_and_withdrawals() {
     );
 }
 
+// The ordered log's body budget is inclusive: a change whose charge exactly
+// fills the remaining bytes is logged; one byte less coalesces it into the
+// scan repair. Both still reach the member. The private body counter is set
+// on purpose: no staged route's charge lands on the byte boundary otherwise.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_fills_the_body_budget_exactly_is_logged() {
+    for (room_short, logged) in [(0, true), (1, false)] {
+        let (mut manager, tx, mut expected) = replay_fixture();
+        let peer = receiver(1);
+        let mut rx = member(&mut manager, peer, 1, false, false);
+        let first = first_page(&mut manager, &mut rx);
+        let route = route(prefixes(V4_ROWS)[0], OTHER, 200);
+        let charge = RibManager::initial_member_replay_body_charge(&route)
+            .expect("a route with a retained body charge");
+        manager.set_initial_member_replay_body_room(peer, charge - room_short);
+        manager.handle_update(test_routes_received(peer_v4(OTHER), vec![route.clone()]));
+        drain_route_chunks(&mut manager);
+        assert!(manager.initial_member_replay_changes_pending(peer));
+        assert_eq!(
+            manager.initial_member_replay_has_ordered_change(peer),
+            logged,
+            "charge {charge}, room {}",
+            charge - room_short
+        );
+        expected.insert(route.prefix, (peer_v4(OTHER), 200));
+        let (state, announced, clean) = Box::pin(finish(manager, tx, rx, first, peer)).await;
+        assert!(clean);
+        assert_eq!(state, expected);
+        assert_eq!(
+            announced.get(&route.prefix),
+            Some(&1),
+            "the route arrives once"
+        );
+    }
+}
+
 // The log sends one change per writer operation. Churn of two changes per
 // operation must not hold pages back: once the log overflows, later changes
 // coalesce, the log drains and the remaining table reaches the member while the

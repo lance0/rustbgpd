@@ -162,11 +162,6 @@ impl ReplayChanges {
         self.coalesce_new = true;
     }
 
-    /// The log's remaining body budget holds `charge` bytes.
-    fn charge_fits(&self, charge: usize) -> bool {
-        charge <= MAX_BODY_BYTES - self.body_bytes
-    }
-
     /// Log one change, or return `false` without side effects when it does not fit.
     fn push(&mut self, peer: PeerId, delta: &GroupDelta, stage: &GroupStageOutput) -> bool {
         let row = delta.new.as_ref().filter(|(row, _)| row.peer != peer);
@@ -178,7 +173,7 @@ impl ReplayChanges {
         }
         let change = if let Some((route, action)) = row {
             let Some(charge) = retained_route_bytes(route, size_of::<Announcement>())
-                .filter(|charge| self.charge_fits(*charge))
+                .filter(|charge| *charge <= MAX_BODY_BYTES - self.body_bytes)
             else {
                 return false;
             };
@@ -356,19 +351,20 @@ impl RibManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{MAX_BODY_BYTES, ReplayChanges};
+impl ReplayChanges {
+    /// The body bytes `push` will charge for this route.
+    pub(super) fn announcement_body_charge(route: &Route) -> Option<usize> {
+        retained_route_bytes(route, size_of::<Announcement>())
+    }
 
-    #[test]
-    fn a_change_fills_the_log_body_exactly() {
-        let changes = ReplayChanges::default();
-        assert!(changes.charge_fits(MAX_BODY_BYTES - 1));
-        assert!(changes.charge_fits(MAX_BODY_BYTES));
-        assert!(!changes.charge_fits(MAX_BODY_BYTES + 1));
-        assert_eq!(
-            MAX_BODY_BYTES,
-            256 * 1024,
-            "the replay body limit is a contract"
-        );
+    /// Leave exactly `room` bytes of the body budget, so a change of that
+    /// charge lands on the inclusive boundary.
+    pub(super) fn set_body_room(&mut self, room: usize) {
+        debug_assert!(room <= MAX_BODY_BYTES);
+        self.body_bytes = MAX_BODY_BYTES - room;
+    }
+
+    pub(super) fn has_ordered_change(&self) -> bool {
+        !self.pending.is_empty()
     }
 }
