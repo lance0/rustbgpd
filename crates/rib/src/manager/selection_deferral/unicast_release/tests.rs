@@ -48,6 +48,13 @@ impl UnicastReleases {
         };
         walk.discards = discards;
     }
+
+    /// Whether `afi` has a distribution page open, wherever its job queues.
+    pub(in crate::manager) fn page_open(&self, afi: Afi) -> bool {
+        self.jobs.iter().any(|job| {
+            job.afi == afi && matches!(&job.phase, Phase::Walk(walk) if walk.distribution.is_some())
+        })
+    }
 }
 
 fn manager() -> RibManager {

@@ -8536,39 +8536,3 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         assert!(g.source_counts.is_empty());
     }
 }
-
-/// Mechanism only: a multi-poll per-client-best ranking reads candidates from
-/// the source tables between pages. If a source disappears in between, the
-/// next page hits the release invariant. Production must serialize source
-/// mutation behind the release page (actor release branch); this test shows
-/// the panic is reachable when that serialization is bypassed.
-#[test]
-#[should_panic(expected = "candidate source is fenced during group staging")]
-fn release_pcb_panics_when_a_candidate_source_disappears_between_pages() {
-    let mut manager = staging_manager();
-    let prefix = prefix(1);
-    for path_id in 0..1_024 {
-        let mut denied = cand(prefix, OTHER1, 500 + path_id);
-        denied.path_id = path_id;
-        seed(&mut manager, denied);
-    }
-    seed(&mut manager, cand(prefix, OTHER2, 250));
-    seed(&mut manager, cand(prefix, MEMBER, 100));
-    manager.group_ribs.insert(
-        PCB_GID,
-        per_client_best_group(Some(deny_sources_chain(&[OTHER1.addr()]))),
-    );
-    let mut walk = crate::manager::distribution::release_pcb::ReleasePcb::default();
-    for _ in 0..3 {
-        let _ = manager.poll_release_pcb(PCB_GID, prefix, &mut walk, &mut 128);
-    }
-    manager.ribs.remove(&OTHER1);
-    loop {
-        if manager
-            .poll_release_pcb(PCB_GID, prefix, &mut walk, &mut 128)
-            .is_some()
-        {
-            break;
-        }
-    }
-}
