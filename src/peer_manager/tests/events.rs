@@ -2,6 +2,8 @@ use super::*;
 
 use rustbgpd_api::peer_types::{POLICY_EVENT_HISTORY_CAPACITY, SESSION_EVENT_HISTORY_CAPACITY};
 
+mod drain_readiness;
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn event_storage_layout_savings_and_lazy_history_capacity_are_pinned() {

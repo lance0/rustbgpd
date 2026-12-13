@@ -2319,21 +2319,23 @@ impl PeerManager {
                 .peers
                 .get(&peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
-            ipv6_unlock_only = managed
-                .handle()
-                .update_runtime_config_timeout(
-                    config.max_prefixes,
-                    config.max_prefixes_ipv4,
-                    config.max_prefixes_ipv6,
-                    config.max_prefixes_received_ipv4,
-                    config.max_prefixes_received_ipv6,
-                    config.max_prefixes_family,
-                    config.max_prefix_action,
-                    config.max_prefix_warning_percent,
-                    config.gr_stale_routes_time,
-                    config.gr_peer_restart_time_max,
-                    config.local_ipv6_nexthop,
-                    config.remove_private_as,
+            ipv6_unlock_only = self
+                .await_session_sweep(PeerHandle::update_runtime_config_with(
+                    managed.handle().commands_sender(),
+                    rustbgpd_transport::PeerRuntimeConfigUpdate {
+                        max_prefixes: config.max_prefixes,
+                        max_prefixes_ipv4: config.max_prefixes_ipv4,
+                        max_prefixes_ipv6: config.max_prefixes_ipv6,
+                        max_prefixes_received_ipv4: config.max_prefixes_received_ipv4,
+                        max_prefixes_received_ipv6: config.max_prefixes_received_ipv6,
+                        max_prefixes_family: config.max_prefixes_family,
+                        max_prefix_action: config.max_prefix_action,
+                        max_prefix_warning_percent: config.max_prefix_warning_percent,
+                        gr_stale_routes_time: config.gr_stale_routes_time,
+                        gr_peer_restart_time_max: config.gr_peer_restart_time_max,
+                        local_ipv6_nexthop: config.local_ipv6_nexthop,
+                        remove_private_as: config.remove_private_as,
+                    },
                     // A refusal leaves the whole update without effect only
                     // when this is its first step. Once the session took the
                     // policy step, its limits follow whatever it holds. Nor
@@ -2344,7 +2346,7 @@ impl PeerManager {
                         && previous_unlock.is_none()
                         && install == rustbgpd_transport::ImportPolicyInstall::Change,
                     PEER_POLICY_UPDATE_TIMEOUT,
-                )
+                ))
                 .await
                 .map_err(|error| {
                     let refused = matches!(
