@@ -851,6 +851,38 @@ fn runtime_state_dir_override_is_used() {
 }
 
 #[test]
+fn runtime_state_dir_rejects_relative_and_parent_dir_paths() {
+    for bad in [
+        "var/lib/rustbgpd",
+        "./state",
+        "state",
+        "/var/lib/../tmp/rustbgpd",
+        "/var/lib/rustbgpd/..",
+    ] {
+        let toml_str = valid_toml().replace(
+            "listen_port = 179",
+            &format!("listen_port = 179\nruntime_state_dir = {bad:?}"),
+        );
+        let err = parse(&toml_str).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidRuntimeStateDir { .. }),
+            "expected InvalidRuntimeStateDir for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Negative case: a clean absolute path is accepted.
+    let ok = valid_toml().replace(
+        "listen_port = 179",
+        "listen_port = 179\nruntime_state_dir = \"/var/lib/rustbgpd-clean\"",
+    );
+    let config = parse(&ok).unwrap();
+    assert_eq!(
+        config.runtime_state_dir(),
+        PathBuf::from("/var/lib/rustbgpd-clean")
+    );
+}
+
+#[test]
 fn ipv6_neighbor_address_accepted() {
     let toml_str = valid_toml().replace("10.0.0.2", "2001:db8::1");
     let config = parse(&toml_str).unwrap();
