@@ -1188,7 +1188,9 @@ and evaluation enforce the following bounds:
   named-set loops, and counting loops inside `apply` targets per call site
   — and rejects chains whose cumulative static iterations exceed
   `MAX_EVAL_COST` before installation (loops over route attributes are
-  data-dependent and are left to runtime fuel). Staged entries also have no
+  data-dependent and are left to runtime fuel). The sum is the worst case:
+  loops in terms that exclude each other by their conditions both count.
+  Staged entries also have no
   compile-time bound — loops stage one per iteration and chain members
   carry them forward — so this is the work the compile-time bound cannot
   pre-pay. Other straight-line code is pre-paid, so a chain with no loops

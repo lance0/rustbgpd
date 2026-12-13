@@ -1945,12 +1945,20 @@ impl PolicyChain {
         struct PolicyIdentity<'a>(&'a crate::ir::CompiledPolicy);
         impl std::fmt::Debug for PolicyIdentity<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let crate::ir::CompiledPolicy {
+                    name,
+                    terms,
+                    default_action,
+                    source,
+                    prepend_bound,
+                    static_loop_iterations: _,
+                } = self.0;
                 f.debug_struct("CompiledPolicy")
-                    .field("name", &self.0.name)
-                    .field("terms", &self.0.terms)
-                    .field("default_action", &self.0.default_action)
-                    .field("source", &self.0.source)
-                    .field("prepend_bound", &self.0.prepend_bound)
+                    .field("name", name)
+                    .field("terms", terms)
+                    .field("default_action", default_action)
+                    .field("source", source)
+                    .field("prepend_bound", prepend_bound)
                     .finish()
             }
         }
