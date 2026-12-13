@@ -37,14 +37,7 @@ fn manager(filters: &[(BmpMonitorFilter, BmpVersion)]) -> (BmpManager, Vec<mpsc:
 }
 
 fn peer_up() -> BmpEvent {
-    BmpEvent::PeerUp {
-        peer_info: sample_peer_info(),
-        local_open: Bytes::from_static(&[0xFF; 29]),
-        remote_open: Bytes::from_static(&[0xFE; 29]),
-        local_addr: "10.0.0.1".parse().unwrap(),
-        local_port: 179,
-        remote_port: 54321,
-    }
+    super::tests::peer_up_event(sample_peer_info())
 }
 
 fn outbound_info() -> BmpPeerInfo {
@@ -79,6 +72,113 @@ async fn reset(manager: &mut BmpManager, replay: &Arc<BmpReplay>) -> bool {
         })
         .await;
     answer.try_recv().unwrap()
+}
+
+#[tokio::test]
+async fn abandoned_session_queued_up_is_not_published() {
+    assert_abandoned_session_silent(true).await;
+}
+
+#[tokio::test]
+async fn abandoned_session_evicted_before_routes_is_silent() {
+    assert_abandoned_session_silent(false).await;
+}
+
+async fn assert_abandoned_session_silent(queued_up: bool) {
+    let (mut manager, mut receivers) = manager(&[
+        (outbound_filter(), BmpVersion::V3),
+        (outbound_filter(), BmpVersion::V4),
+    ]);
+    let up = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &up else {
+        unreachable!()
+    };
+    if !queued_up {
+        manager.handle_event(&up).await;
+        for rx in &mut receivers {
+            assert_eq!(rx.try_recv().unwrap()[5], 3);
+        }
+    }
+    epoch.abandon();
+    // The second collector reconnects before the manager dequeues
+    // the session's remaining events. The first stays connected.
+    let (sender, rx) = mpsc::channel(16);
+    let (tx, bootstrap) = tokio::sync::oneshot::channel();
+    manager.handle_collector_connected(1, collector_addr(1), sender, tx);
+    let bootstrap = bootstrap.await.unwrap();
+    assert_eq!(bootstrap.messages.len(), 0);
+    manager.handle_bootstrap_complete(1, bootstrap.generation);
+    receivers[1] = rx;
+    if queued_up {
+        manager.handle_event(&up).await;
+    }
+    let route = BmpEvent::RouteMonitoring {
+        peer_info: outbound_info(),
+        update_pdu: Bytes::from_static(&[0xAA; 23]),
+    };
+    let stats = BmpEvent::StatsReport {
+        peer_info: sample_peer_info(),
+        adj_rib_in_routes: Some(7),
+        rfc9972_adj_rib_in_pre: None,
+        rfc9972_adj_rib_in_post: None,
+        rfc9972_policy_rejects: None,
+        rfc9972_rpki_adj_rib_in_post: None,
+        adj_rib_out_post: None,
+    };
+    manager.handle_event(&route).await;
+    manager.handle_event(&stats).await;
+    let drain = |rx: &mut mpsc::Receiver<Bytes>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|msg| msg[5])
+            .collect::<Vec<_>>()
+    };
+    for rx in &mut receivers {
+        assert_eq!(drain(rx), Vec::<u8>::new(), "queued_up={queued_up}");
+    }
+
+    manager.handle_event(&peer_up()).await;
+    manager.handle_event(&route).await;
+    manager.handle_event(&stats).await;
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
+    complete(&mut manager, &replay).await;
+    for rx in &mut receivers {
+        assert_eq!(drain(rx), [3, 0, 1, 2, 3, 0]);
+    }
+}
+
+#[tokio::test]
+async fn abandoned_session_cannot_complete_replay_before_eviction() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    let up = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &up else {
+        unreachable!()
+    };
+    manager.handle_event(&up).await;
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
+    for kind in [3, 2, 3] {
+        assert_eq!(receivers[0].try_recv().unwrap()[5], kind);
+    }
+
+    // The completion beats the eviction wake, just like the queued route.
+    epoch.abandon();
+    manager
+        .handle_event(&BmpEvent::RouteMonitoring {
+            peer_info: outbound_info(),
+            update_pdu: Bytes::from_static(&[0xAA; 23]),
+        })
+        .await;
+    assert!(replay.is_valid());
+    complete(&mut manager, &replay).await;
+    assert_eq!(
+        receivers[0].try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
 }
 
 #[tokio::test]
@@ -384,6 +484,7 @@ async fn same_address_neighbors_keep_their_own_peer_up_and_replay() {
         unreachable!()
     };
     let second_up = BmpEvent::PeerUp {
+        epoch: Arc::default(),
         peer_info: second_info.clone(),
         local_open,
         remote_open,

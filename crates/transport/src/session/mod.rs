@@ -645,11 +645,9 @@ pub(crate) struct PeerSession {
     /// awaits room so the close does not. The next Peer Up and the end of
     /// the session task wait for it; dropping the session aborts it.
     bmp_peer_down_handoff: Option<JoinHandle<()>>,
-    /// The collectors saw this session's last Peer Up and no Peer Down
-    /// after it: set once a Peer Up is in the BMP channel, cleared when a
-    /// Peer Down is queued or handed off. A session dropped while it is set
-    /// owes them a Peer Down (see [`Self::close_bmp_epoch`]).
-    bmp_peer_up_sent: bool,
+    /// The queued Peer Up until its Peer Down is queued or its hand-off
+    /// settles. On abort this also invalidates the manager's cached copy.
+    bmp_epoch: Option<Arc<rustbgpd_bmp::types::BmpPeerEpoch>>,
     /// RPKI/ASPA validation snapshot for import policy evaluation.
     /// `None` when RPKI not configured or in tests.
     validation_rx: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
@@ -2856,7 +2854,7 @@ impl PeerSession {
             bmp_stream_diverged: false,
             bmp_repair_timer: None,
             bmp_peer_down_handoff: None,
-            bmp_peer_up_sent: false,
+            bmp_epoch: None,
             validation_rx,
             local_open_pdu: None,
             remote_open_pdu: None,
@@ -3042,6 +3040,7 @@ impl PeerSession {
                     )
                 });
         BmpEvent::PeerUp {
+            epoch: Arc::default(),
             peer_info: self.build_bmp_peer_info(),
             local_open: self.local_open_pdu.clone().unwrap_or_default(),
             remote_open: self.remote_open_pdu.clone().unwrap_or_default(),
@@ -3148,13 +3147,16 @@ impl PeerSession {
             return;
         }
         self.settle_bmp_peer_down().await;
-        let peer_up = matches!(event, BmpEvent::PeerUp { .. });
+        let BmpEvent::PeerUp { ref epoch, .. } = event else {
+            unreachable!("reliable events are Peer Up or Peer Down");
+        };
+        let epoch = Arc::clone(epoch);
         if tx.send(event).await.is_err() {
             self.metrics
                 .record_bmp_source_drop(&self.peer_label, "channel_closed");
             debug!(peer = %self.peer_label, "BMP event channel closed");
-        } else if peer_up {
-            self.bmp_peer_up_sent = true;
+        } else {
+            self.bmp_epoch = Some(epoch);
         }
     }
 
@@ -3168,7 +3170,7 @@ impl PeerSession {
     /// cannot overtake it, and daemon shutdown delivers it before the BMP
     /// manager stops.
     fn hand_off_peer_down(&mut self, tx: mpsc::Sender<BmpEvent>, event: BmpEvent) {
-        self.bmp_peer_up_sent = false;
+        let epoch = self.bmp_epoch.take();
         let event = match tx.try_send(event) {
             Ok(()) => return,
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -3183,6 +3185,7 @@ impl PeerSession {
             peer = %self.peer_label,
             "BMP event channel full; Peer Down queued behind it without delaying the close"
         );
+        self.bmp_epoch = epoch;
         let (metrics, peer) = (self.metrics.clone(), self.peer_label.clone());
         self.bmp_peer_down_handoff = Some(tokio::spawn(async move {
             if tx.send(event).await.is_err() {
@@ -3199,6 +3202,7 @@ impl PeerSession {
         if let Some(handoff) = self.bmp_peer_down_handoff.as_mut() {
             let _ = handoff.await;
             self.bmp_peer_down_handoff = None;
+            self.bmp_epoch = None;
         }
     }
 
@@ -3213,10 +3217,15 @@ impl PeerSession {
         // the Peer Down, which is then counted and warned here too: an
         // accepted overcount. Order holds: the push precedes any successor's
         // Peer Up, which first needs a TCP and OPEN exchange.
-        if let Some(handoff) = self.bmp_peer_down_handoff.take()
-            && !handoff.is_finished()
-        {
+        let Some(handoff) = self.bmp_peer_down_handoff.take() else {
+            return;
+        };
+        let epoch = self.bmp_epoch.take();
+        if !handoff.is_finished() {
             handoff.abort();
+            if let Some(epoch) = epoch {
+                epoch.abandon();
+            }
             self.metrics
                 .record_bmp_source_drop(&self.peer_label, "channel_full");
             warn!(
@@ -3238,9 +3247,9 @@ impl PeerSession {
         let Some(tx) = self.bmp_tx.as_ref() else {
             return;
         };
-        if !std::mem::take(&mut self.bmp_peer_up_sent) {
+        let Some(epoch) = self.bmp_epoch.take() else {
             return;
-        }
+        };
         let event = BmpEvent::PeerDown {
             peer_info: self.build_bmp_peer_info(),
             reason: self
@@ -3255,6 +3264,7 @@ impl PeerSession {
                     .record_bmp_source_drop(&self.peer_label, "channel_closed");
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                epoch.abandon();
                 self.metrics
                     .record_bmp_source_drop(&self.peer_label, "channel_full");
                 warn!(
@@ -3299,11 +3309,15 @@ impl PeerSession {
         if tx.try_send(down).is_err() {
             return false;
         }
-        self.bmp_peer_up_sent = false;
-        if tx.try_send(self.build_bmp_peer_up_event()).is_err() {
+        self.bmp_epoch = None;
+        let Ok(permit) = tx.try_reserve() else {
             return false;
+        };
+        let up = self.build_bmp_peer_up_event();
+        if let BmpEvent::PeerUp { ref epoch, .. } = up {
+            self.bmp_epoch = Some(Arc::clone(epoch));
         }
-        self.bmp_peer_up_sent = true;
+        permit.send(up);
         self.bmp_stream_diverged = false;
         self.metrics
             .set_bmp_stream_diverged(&self.peer_label, false);
