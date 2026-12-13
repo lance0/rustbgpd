@@ -2455,6 +2455,15 @@ mod tests {
         );
         assert_eq!(cache.bridge_port_vlan_to_vni.get(&(PORT, 10)), Some(&100));
         assert_eq!(cache.bridge_port_vlan_to_vni.get(&(PORT, 30)), None);
+
+        cache.bind_local_mac_vlan_attribution(&none);
+        assert!(
+            !cache
+                .bridge_ports_requiring_vlan_attribution
+                .contains(&PORT)
+        );
+        assert_eq!(cache.bridge_port_vlan_to_vni.get(&(PORT, 10)), None);
+        assert_eq!(cache.bridge_port_to_vni.get(&PORT), Some(&100));
     }
 
     /// Two bridges carry the VNI, and host 3 is on both. The first config and
