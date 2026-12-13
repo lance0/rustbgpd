@@ -1267,7 +1267,11 @@ async fn external_neighbor_empty_cluster_list_is_discarded() {
         &mut session,
         &mut rib_rx,
         65002,
-        vec![PathAttribute::ClusterList(vec![])],
+        vec![PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
+            flags: rustbgpd_wire::constants::attr_flags::OPTIONAL,
+            type_code: rustbgpd_wire::constants::attr_type::CLUSTER_LIST,
+            data: bytes::Bytes::new(),
+        })],
     )
     .await;
     assert!(!has_rr_attribute(&route.attributes));

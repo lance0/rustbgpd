@@ -194,6 +194,7 @@ impl ExportMemo {
         mods: &RouteModifications,
     ) -> (Route, Option<NextHopAction>) {
         let mut modified = route.clone();
+        modified.is_llgr_stale |= route.attributes.summary().llgr_stale;
         if mods.is_empty() {
             return (modified, None);
         }

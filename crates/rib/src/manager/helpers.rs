@@ -126,6 +126,7 @@ pub(super) fn routes_equal(a: &crate::route::Route, b: &crate::route::Route) -> 
         // Interface scope controls whether a link-local hop can be exported.
         && a.next_hop_scope == b.next_hop_scope
         && a.peer == b.peer
+        && a.is_llgr_stale == b.is_llgr_stale
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
 }
 
@@ -195,6 +196,7 @@ pub(super) fn evpn_routes_equal(
     a.next_hop == b.next_hop
         && a.peer == b.peer
         && a.route == b.route
+        && a.is_llgr_stale == b.is_llgr_stale
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
 }
 
@@ -225,6 +227,7 @@ pub(super) fn bgpls_routes_equal(
         && a.next_hop == b.next_hop
         && a.peer == b.peer
         && a.path_id == b.path_id
+        && a.is_llgr_stale == b.is_llgr_stale
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
         && same_reflection(
             target_is_ebgp,
@@ -251,6 +254,7 @@ pub(super) fn vpn_routes_equal(
         && a.next_hop_scope == b.next_hop_scope
         && a.peer == b.peer
         && a.path_id == b.path_id
+        && a.is_llgr_stale == b.is_llgr_stale
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
 }
 
@@ -286,6 +290,7 @@ pub(super) fn labeled_routes_equal(
         && a.next_hop_scope == b.next_hop_scope
         && a.peer == b.peer
         && a.path_id == b.path_id
+        && a.is_llgr_stale == b.is_llgr_stale
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
         && same_reflection(
             target_is_ebgp,
@@ -307,6 +312,7 @@ pub(super) fn rtc_routes_equal(
         && a.next_hop == b.next_hop
         && a.peer == b.peer
         && a.path_id == b.path_id
+        && a.is_llgr_stale == b.is_llgr_stale
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
         && same_reflection(
             target_is_ebgp,

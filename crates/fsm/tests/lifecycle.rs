@@ -243,3 +243,29 @@ fn open_validation_failure_in_opensent() {
         Action::CloseTcpConnection
     )));
 }
+
+#[test]
+fn peer_config_new_establishes_ipv4_unicast_without_setting_families() {
+    let config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    assert_eq!(config.families, vec![(Afi::Ipv4, Safi::Unicast)]);
+
+    let mut s = Session::new(config);
+    s.handle_event(Event::ManualStart);
+    s.handle_event(Event::TcpConnectionConfirmed);
+    assert_eq!(s.state(), SessionState::OpenSent);
+
+    let actions = s.handle_event(Event::OpenReceived(peer_open()));
+    assert_eq!(s.state(), SessionState::OpenConfirm, "actions: {actions:?}");
+    s.handle_event(Event::KeepaliveReceived);
+    assert_eq!(s.state(), SessionState::Established);
+    assert_eq!(
+        s.negotiated().unwrap().negotiated_families,
+        vec![(Afi::Ipv4, Safi::Unicast)]
+    );
+}
+
+#[test]
+fn peer_config_default_leaves_families_empty() {
+    let config = PeerConfig::default();
+    assert!(config.families.is_empty());
+}

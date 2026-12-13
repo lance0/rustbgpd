@@ -2306,6 +2306,72 @@ async fn oversized_withdrawal_resumes_to_existing_post_commit_failure() {
     );
 }
 
+/// A batch that stops after one frame still has more than 65,535 bytes of
+/// entries left. The resumed builds split it like the first ones did.
+#[tokio::test(start_paused = true)]
+async fn batch_over_the_attribute_limit_resumes_in_smaller_updates() {
+    let template = make_bgpls_route(1);
+    let routes: Vec<_> = (0..40)
+        .map(|tag| {
+            let mut route = template.clone();
+            route.nlri.payload = Bytes::from(vec![tag; 2_000]);
+            route
+        })
+        .collect();
+    let keys = routes
+        .iter()
+        .map(rustbgpd_rib::BgpLsRibRoute::key)
+        .collect();
+    for update in [
+        OutboundRouteUpdate {
+            bgpls_announce: routes.clone(),
+            ..OutboundRouteUpdate::default()
+        },
+        OutboundRouteUpdate {
+            bgpls_withdraw: keys,
+            ..OutboundRouteUpdate::default()
+        },
+    ] {
+        let (mut session, _commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        Arc::make_mut(session.negotiated.as_mut().unwrap())
+            .negotiated_families
+            .push((Afi::BgpLs, Safi::BgpLs));
+        session.timers.hold = None;
+        let (mut frames, completed) = hand_writer(&mut session);
+        session.writer_bulk_admitted = BYTE_BUDGET - u64::from(rustbgpd_wire::MAX_MESSAGE_LEN);
+        session
+            .handle_outbound_route_update(OutboundRouteUpdate {
+                exact_export_snapshot: Some(session.publish_export_profile()),
+                ..update
+            })
+            .await;
+        assert!(session.pending_outbound.as_ref().unwrap().bytes_blocked());
+        let first = frames.try_recv().expect("one frame fits before the wait");
+        assert!(frames.try_recv().is_err());
+        completed.send_replace(session.writer_bulk_admitted);
+        admit_until_blocked(&mut session);
+        assert!(session.pending_outbound.is_none());
+        assert!(
+            session.writer_priority_tx.is_some(),
+            "a batch that splits is no reason to tear down"
+        );
+        let mut sent = Vec::new();
+        let rest = std::iter::from_fn(|| frames.try_recv().ok());
+        for frame in std::iter::once(first).chain(rest) {
+            assert!(frame.len() <= usize::from(rustbgpd_wire::MAX_MESSAGE_LEN));
+            sent.extend((0..40_u8).filter(|tag| {
+                frame
+                    .windows(2_000)
+                    .any(|window| window.iter().all(|byte| byte == tag))
+            }));
+        }
+        assert_eq!(sent, (0..40).collect::<Vec<_>>());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn every_family_waits_for_complete_announcement_and_withdrawal_frames() {
     macro_rules! family {
