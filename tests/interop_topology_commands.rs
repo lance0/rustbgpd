@@ -2954,6 +2954,46 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+
+    // Second leg: ARouteServer 1.27.0 blackhole client_community differential.
+    for required in [
+        "ARS_127_MANIFEST_DIGEST=\"sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8\"",
+        "ARS_127_IMAGE=\"pierky/arouteserver@$ARS_127_MANIFEST_DIGEST\"",
+        "ARS_127_CONFIG_DIGEST=\"sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c\"",
+        "ARS_127_VERSION=\"1.27.0\"",
+        "--preflight-arouteserver-1-27-image",
+        "--leg-1-27",
+        "--red-proof-drop-client-community",
+        "require_equal \"$pass\" 46",
+    ] {
+        assert!(
+            script.contains(required),
+            "M104 1.27.0 leg lost `{required}`"
+        );
+    }
+    for required in [
+        "AROUTESERVER_127_IMAGE: pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8",
+        "AROUTESERVER_127_CONFIG: sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c",
+        "--preflight-arouteserver-1-27-image",
+        "Run M104 1.27.0 leg (single-attempt client_community differential)",
+        "M104_LEG: \"1.27\"",
+        "label: M104-1.27",
+    ] {
+        assert!(
+            m104.contains(required),
+            "M104 workflow 1.27.0 leg lost `{required}`"
+        );
+    }
+    for file in ["general.yml", "clients.yml", "bgpq4-stub.sh"] {
+        let path = interop_path(&format!(
+            "m104-arouteserver-current-rs-differential/site-1.27/{file}"
+        ));
+        assert!(
+            path.is_file(),
+            "missing M104 1.27.0 site file {}",
+            path.display()
+        );
+    }
 }
 
 #[test]
