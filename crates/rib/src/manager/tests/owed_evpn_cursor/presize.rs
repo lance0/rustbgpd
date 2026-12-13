@@ -301,6 +301,7 @@ async fn an_evpn_release_through_the_actor_loop_sizes_the_joiner_table_once() {
         session_id: 7,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![EVPN],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],

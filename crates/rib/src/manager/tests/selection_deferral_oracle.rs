@@ -678,6 +678,7 @@ impl Harness {
             session_id: OBSERVER_SESSION,
             peer_restart_state: false,
             peer_gr_helper: true,
+            peer_restart_time: 120,
             peer_gr_families: vec![],
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
@@ -754,6 +755,7 @@ impl Harness {
                 session_id,
                 peer_restart_state: false,
                 peer_gr_helper: self.helper,
+                peer_restart_time: 120,
                 peer_gr_families: if self.gr_families {
                     vec![FAMILY]
                 } else {

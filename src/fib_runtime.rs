@@ -2380,6 +2380,24 @@ fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwned
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FibOwnedState::default(),
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to read general FIB owned-state file");
+            // Don't turn a refused symlink, FIFO or directory into evidence.
+            // Check the pinned directory, just like the read and rename.
+            let regular = if let Some(directory) = directory {
+                use nix::sys::stat::{SFlag, fstatat};
+                fstatat(
+                    directory,
+                    path.file_name().expect("owned state name"),
+                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .is_ok_and(|s| {
+                    SFlag::from_bits_truncate(s.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+                })
+            } else {
+                path.symlink_metadata().is_ok_and(|m| m.is_file())
+            };
+            if regular {
+                quarantine_owned_state_file(config, "read_error");
+            }
             return FibOwnedState::default();
         }
     };
@@ -2387,6 +2405,7 @@ fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwned
         Ok(persisted) => persisted,
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to parse general FIB owned-state file");
+            quarantine_owned_state_file(config, "parse_error");
             return FibOwnedState::default();
         }
     };
@@ -5321,6 +5340,30 @@ mod tests {
         assert_eq!(load_owned_state(&config), owned, "a private receipt loads");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert_eq!(load_owned_state(&config), FibOwnedState::default());
+    }
+
+    #[test]
+    fn owned_state_load_preserves_unreadable_and_malformed_receipts() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("fib-owned.json");
+        let evidence = stale_owned_state_path(&path);
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        config.owned_state_directory = Some(Arc::new(
+            crate::PinnedRuntimeStateDirectory::prepare(&state).unwrap(),
+        ));
+        for (bytes, mode) in [("{", 0o600), ("untrusted", 0o664)] {
+            write_private_fixture(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(load_owned_state(&config), FibOwnedState::default());
+            assert!(!path.exists(), "live receipt not quarantined: {bytes}");
+            assert_eq!(load_owned_state(&config), FibOwnedState::default());
+            write_owned_state(&path, &config.tables, &one_owned_route()).unwrap();
+            assert_eq!(std::fs::read_to_string(&evidence).unwrap(), bytes);
+        }
     }
 
     #[test]

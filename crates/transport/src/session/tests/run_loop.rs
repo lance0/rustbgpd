@@ -274,6 +274,7 @@ pub(super) fn negotiate_graceful_restart(session: &mut PeerSession, notification
     session.config.peer.graceful_restart = true;
     let mut negotiated = (*session.negotiated.clone().unwrap()).clone();
     negotiated.peer_gr_capable = true;
+    negotiated.peer_restart_time = 120;
     negotiated.peer_notification_gr = notification_gr;
     negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
         afi: Afi::Ipv4,

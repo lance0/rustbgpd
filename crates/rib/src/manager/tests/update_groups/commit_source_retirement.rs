@@ -228,6 +228,7 @@ fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibU
             session_id,
             peer_restart_state: false,
             peer_gr_helper: false,
+            peer_restart_time: 120,
             peer_gr_families: vec![],
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],

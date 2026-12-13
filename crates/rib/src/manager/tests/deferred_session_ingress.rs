@@ -20,6 +20,7 @@ fn context(peer: PeerId, session_id: u64) -> RibUpdate {
         session_id,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY],
         peer_enhanced_refresh: true,
         peer_llgr_families: Vec::new(),
