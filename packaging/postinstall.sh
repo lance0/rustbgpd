@@ -6,7 +6,8 @@ set -e
 # file may be a deliberate `systemctl edit --full` copy.
 for unit in rustbgpd.service rustbgpd@.service; do
     path="/etc/systemd/system/$unit"
-    if [ -f "$path" ] && grep -q '^ExecStart=.*/usr/local/bin/rustbgpd' "$path"; then
+    if [ -f "$path" ] && awk '/^ExecStart[ \t]*=/ { sub(/^[^=]*=[ \t]*[-@:+!]*/, ""); cmd = $1 }
+        END { exit cmd != "/usr/local/bin/rustbgpd" }' "$path"; then
         echo "warning: $path from an earlier tarball install still starts /usr/local/bin/rustbgpd." >&2
         echo "         Remove it and run systemctl daemon-reload; see docs/how-to/deployment.md." >&2
     fi

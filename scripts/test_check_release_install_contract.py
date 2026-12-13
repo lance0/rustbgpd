@@ -643,6 +643,19 @@ class ReleaseInstallContractTest(unittest.TestCase):
             "drop-in": {"rustbgpd.service.d/extra.conf": "ExecStart=/usr/bin/rustbgpd\n"},
             "edited": {"rustbgpd.service": "ExecStart=/usr/bin/rustbgpd /etc/rustbgpd/config.toml\n"},
             "tarball": {"rustbgpd.service": "ExecStart=/usr/local/bin/rustbgpd\n"},
+            "spaces-dash": {
+                "rustbgpd.service": "ExecStart = -/usr/local/bin/rustbgpd --config /etc/rustbgpd/config.toml\n"
+            },
+            "path-argument": {
+                "rustbgpd.service": "ExecStart=/usr/bin/rustbgpd /usr/local/bin/rustbgpd.toml\n"
+            },
+            "wrapper": {"rustbgpd.service": "ExecStart=/usr/local/bin/rustbgpd-wrapper\n"},
+            "reset-to-package": {
+                "rustbgpd.service": "ExecStart=/usr/local/bin/rustbgpd\nExecStart=\nExecStart=/usr/bin/rustbgpd\n"
+            },
+            "reset-to-tarball": {
+                "rustbgpd.service": "ExecStart=/usr/bin/rustbgpd\nExecStart=\nExecStart=/usr/local/bin/rustbgpd\n"
+            },
             "template": {"rustbgpd@.service": "ExecStart=/usr/local/bin/rustbgpd %i\n"},
         }
         for name, files in cases.items():
@@ -660,7 +673,7 @@ class ReleaseInstallContractTest(unittest.TestCase):
                 stderr = execute()
                 self.assertEqual(
                     "still starts /usr/local/bin/rustbgpd" in stderr,
-                    name in ("tarball", "template"),
+                    name in ("tarball", "spaces-dash", "reset-to-tarball", "template"),
                     stderr,
                 )
         # A masked unit is a link to /dev/null, not a regular file.

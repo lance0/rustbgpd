@@ -397,7 +397,7 @@ sudo systemctl daemon-reload
 # After deleting the unit, is-enabled still reports "enabled" while the symlink points at the deleted file.
 if systemctl is-enabled --quiet rustbgpd; then sudo systemctl reenable rustbgpd; fi
 systemctl show -P FragmentPath rustbgpd
-/usr/bin/rustbgpd --check --strict /etc/rustbgpd/config.toml
+sudo -u rustbgpd /usr/bin/rustbgpd --check --strict /etc/rustbgpd/config.toml
 sudo systemctl restart rustbgpd
 # For each configured template instance:
 # sudo systemctl restart rustbgpd@<handle>
