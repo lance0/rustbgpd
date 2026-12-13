@@ -15,7 +15,7 @@ const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
 
 /// The dynamic test config, its `127.0.0.0/8` range running BFD with the
 /// `fast` profile; a `slow` one is defined too.
-fn range_bfd_config() -> Config {
+pub(super) fn range_bfd_config() -> Config {
     let mut config = make_dynamic_manager_config();
     for (name, interval, multiplier) in [("fast", 300, 3), ("slow", 1000, 5)] {
         config.bfd_profiles.push(crate::config::BfdProfileConfig {
@@ -127,7 +127,7 @@ impl Lab {
         .await
     }
 
-    async fn accept(&mut self, addr: IpAddr) {
+    pub(super) async fn accept(&mut self, addr: IpAddr) {
         let (server, client) = localhost_inbound_stream().await;
         self.mgr
             .handle_inbound(server, sock(addr), None, None)
