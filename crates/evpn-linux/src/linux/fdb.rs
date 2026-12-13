@@ -962,14 +962,7 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
         // our programmer even when a remote Type 2 names the same MAC.
         // Reuse local-port attribution, including its VLAN ambiguity gate.
         from_svd = false;
-        let vni = if cache
-            .bridge_ports_requiring_vlan_attribution
-            .contains(&port_ifindex)
-        {
-            *cache.bridge_port_vlan_to_vni.get(&(port_ifindex, vlan?))?
-        } else {
-            *cache.bridge_port_to_vni.get(&port_ifindex)?
-        };
+        let vni = cache.bridge_port_vni(port_ifindex, vlan)?;
         if explicit_vni.is_some_and(|explicit| explicit != vni) {
             return None;
         }

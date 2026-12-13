@@ -2600,8 +2600,9 @@ Graceful Restart is enabled by default. rustbgpd implements:
   restarts, routes for families listed in its GR capability are preserved as
   stale during the restart window, including IPv4/IPv6 FlowSpec. IPv4 VPN
   FlowSpec also participates in GR negotiation, though received VPN rules
-  are currently discarded. Routes for families the peer omits from its
-  capability are immediately withdrawn. Re-advertisements replace
+  are currently discarded. A Restart Time of zero or an unlisted family
+  skips this window: routes are withdrawn immediately unless
+  [LLGR](#long-lived-graceful-restart-rfc-9494) applies. Re-advertisements replace
   stale routes; each End-of-RIB marker removes the remaining stale routes
   for that family. If the timer expires first, remaining stale routes are swept.
 - **Minimal restarting-speaker mode:** after a coordinated daemon restart,
@@ -2883,10 +2884,11 @@ timer expires, routes for LLGR-negotiated families are promoted to LLGR-stale
 (with the `LLGR_STALE` well-known community added) instead of being purged.
 Routes carrying `NO_LLGR` are purged at the GR-to-LLGR transition.
 
-A family that the peer lists in its LLGR capability but not in its GR
-capability skips the GR phase: its routes become LLGR-stale as soon as the
-session goes down (RFC 9494 §4.2 deems its Restart Time zero). This includes a
-peer that sends a GR capability with no families alongside LLGR. When the peer
+A Restart Time of zero skips the GR phase, even for a family listed in
+the GR capability. RFC 9494 §4.2 also treats an unlisted family as having
+a Restart Time of zero. If both sides allow a positive Long-Lived Stale
+Time for the family, its routes become LLGR-stale on disconnect. Otherwise
+they are withdrawn. A reconnect does not extend the LLGR deadline. When the peer
 re-establishes, a retained family that its new OPEN no longer lists (in the GR
 capability for a family still in the GR phase, in the LLGR capability for a
 family already LLGR-stale) has its stale routes removed at once instead of at

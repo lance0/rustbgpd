@@ -287,7 +287,8 @@ groups:
             It stays down until `rbgp neighbor <addr> enable` or, when
             max_prefix_restart_seconds is set, until the hold-down expires
             into a successful restart or, under strict BFD, into the BFD
-            withhold.
+            withhold. For an interface-only neighbor use its interface name;
+            enable is refused until the neighbor has a bound address.
 
       - alert: BgpSessionCrashLatched
         # Level alert for the session-task crash latch: 1 from the third crash

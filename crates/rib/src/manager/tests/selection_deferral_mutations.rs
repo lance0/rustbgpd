@@ -146,6 +146,7 @@ fn removing_blackhole_from_same_key(prefix: Prefix, leased: bool) {
         session_id: 11,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![family],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],

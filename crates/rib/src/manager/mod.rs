@@ -62,6 +62,7 @@ mod slice_timing;
 pub(crate) use slice_timing::record_work;
 mod source_departure;
 mod update_groups;
+mod vrp_validation;
 
 #[cfg(test)]
 mod tests;
@@ -1232,6 +1233,9 @@ pub struct RibManager {
     local_as: Option<u32>,
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
+    validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
+    /// One admitted snapshot per kind behind an older startup release.
+    waiting_validation: VecDeque<RibUpdate>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
     aspa_table: Option<Arc<rustbgpd_rpki::AspaTable>>,
     route_events_tx: broadcast::Sender<Arc<RouteEvent>>,
@@ -2566,6 +2570,8 @@ struct PeerSelectionDeferralContext {
     /// The OPEN carried a Graceful Restart capability, even one listing no
     /// family (helper-only, RFC 4724 §3): the peer retains our routes.
     peer_gr_helper: bool,
+    /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
+    peer_restart_time: u16,
     peer_gr_families: Vec<(Afi, Safi)>,
     /// Peer negotiated both basic and enhanced route refresh (RFC 7313). Collision
     /// failback only arms a `BoRR`/`EoRR` convergence wait when the
@@ -3624,6 +3630,8 @@ impl RibManager {
             adj_rib_out_commit_stats: AdjRibOutCommitStats::default(),
             local_as: None,
             vrp_table: None,
+            validation_walk: None,
+            waiting_validation: VecDeque::new(),
             aspa_table: None,
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
@@ -4659,13 +4667,10 @@ impl RibManager {
             | RibUpdate::PeerDeleted { .. }
             | RibUpdate::RebindPeer { .. }
             | RibUpdate::ExpireInjectionLeases { .. } => self.advance_all_route_pages(),
-            // Unicast origination and validation inputs: `FlowSpec`
-            // feasibility reacts only through its own selection.
+            // Cache updates advance at publication, only on changed pages.
             RibUpdate::InjectRoute { .. }
             | RibUpdate::InjectLeasedRoute { .. }
-            | RibUpdate::WithdrawInjected { .. }
-            | RibUpdate::RpkiCacheUpdate { .. }
-            | RibUpdate::AspaTableUpdate { .. } => self.advance_all_route_pages_except_flowspec(),
+            | RibUpdate::WithdrawInjected { .. } => self.advance_all_route_pages_except_flowspec(),
             // Even a no-op re-add advances, as unicast injection does.
             RibUpdate::InjectFlowSpec { .. }
             | RibUpdate::InjectLeasedFlowSpec { .. }
@@ -5649,6 +5654,17 @@ impl RibManager {
                 return None;
             }
         }
+        if self.validation_waits(&primary.update) {
+            // Count admission against due timers now. Keep the envelope
+            // (including its permit) off the FIFO until delivery finishes.
+            if self.release_owns_selection() && !self.validation_queued(&primary.update) {
+                self.charge_primary_admission();
+                self.waiting_validation.push_back(primary.update);
+            } else {
+                self.parked.put_classified(primary);
+            }
+            return None;
+        }
         self.charge_primary_admission();
         Some(primary)
     }
@@ -5757,6 +5773,16 @@ impl RibManager {
         // A retained session end was admitted before this deadline. Let it
         // replay before the expiry, as it ran first when it held the head.
         if self.seal_behind_retained_session_end() {
+            return true;
+        }
+        // The pre-deadline head still owns its FIFO position. Give the older
+        // release a page here, since a due timer precedes its normal turn.
+        if remaining > 0 && self.parked.head().is_some_and(|u| self.validation_waits(u)) {
+            if self.validation_walk.is_none() {
+                self.advance_unicast_release();
+                self.drain_readiness_queries(None);
+                tokio::task::yield_now().await;
+            }
             return true;
         }
         self.expiry_cutoffs.clear(timer);
@@ -5917,6 +5943,7 @@ impl RibManager {
             && self.parked.indexed_rows() == 0;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
+            let caches = self.waiting_validation.len();
             // A read-ahead that hashed rows or probed tables takes this
             // unit: it admits nothing and serves the queries below.
             let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
@@ -5945,7 +5972,10 @@ impl RibManager {
                 {
                     self.traced_route_chunk();
                 }
-            } else if !read && parked == self.first_group_deferred_intents.len() {
+            } else if !read
+                && parked == self.first_group_deferred_intents.len()
+                && caches == self.waiting_validation.len()
+            {
                 return false;
             }
         }
@@ -6078,6 +6108,25 @@ impl RibManager {
                 "maintained stale counters diverged from a scan for {peer}"
             );
         }
+    }
+
+    fn dispatch_peer_down(&mut self, peer: PeerId, session_id: u64) {
+        let page_versions = self.route_page_versions_snapshot();
+        match self.handle_peer_down(peer, session_id) {
+            SessionTeardownDisposition::DiscardStale => return,
+            SessionTeardownDisposition::FailOver => {}
+            SessionTeardownDisposition::NoRegistration
+            | SessionTeardownDisposition::TeardownActive => {
+                if self
+                    .source_departure
+                    .as_ref()
+                    .is_none_or(|job| job.private_only)
+                {
+                    self.prune_exact_export_rejections();
+                }
+            }
+        }
+        self.ensure_all_route_pages_advanced(peer, page_versions);
     }
 
     #[expect(
@@ -6224,26 +6273,7 @@ impl RibManager {
                     self.retire_exact_export_rejections(retired);
                 }
             }
-            RibUpdate::PeerDown { peer, session_id } => {
-                let page_versions = self.route_page_versions_snapshot();
-                match self.handle_peer_down(peer, session_id) {
-                    SessionTeardownDisposition::DiscardStale => {}
-                    SessionTeardownDisposition::FailOver => {
-                        self.ensure_all_route_pages_advanced(peer, page_versions);
-                    }
-                    SessionTeardownDisposition::NoRegistration
-                    | SessionTeardownDisposition::TeardownActive => {
-                        if self
-                            .source_departure
-                            .as_ref()
-                            .is_none_or(|job| job.private_only)
-                        {
-                            self.prune_exact_export_rejections();
-                        }
-                        self.ensure_all_route_pages_advanced(peer, page_versions);
-                    }
-                }
-            }
+            RibUpdate::PeerDown { peer, session_id } => self.dispatch_peer_down(peer, session_id),
             RibUpdate::LateSessionEnd(end) => {
                 let stale = match *end {
                     RibUpdate::PeerDown { peer, session_id } => {
@@ -6471,6 +6501,7 @@ impl RibManager {
                 session_id,
                 peer_restart_state,
                 peer_gr_helper,
+                peer_restart_time,
                 peer_gr_families,
                 peer_enhanced_refresh,
                 peer_llgr_families,
@@ -6481,6 +6512,7 @@ impl RibManager {
                     PeerSelectionDeferralContext {
                         peer_restart_state,
                         peer_gr_helper,
+                        peer_restart_time,
                         peer_gr_families,
                         peer_enhanced_refresh,
                         peer_llgr_families,
@@ -7117,6 +7149,21 @@ impl RibManager {
                 peer_llgr_families,
                 llgr_stale_time,
             } => {
+                // Transport sends `PeerDown` for an end that retains nothing.
+                // A direct sender's zero timer would let an already queued
+                // `PeerUp` extend GR.
+                if restart_time == 0 {
+                    let local = if peer_llgr_capable {
+                        llgr_stale_time
+                    } else {
+                        0
+                    };
+                    let (_, llgr_only) =
+                        crate::update::retention_phases(0, vec![], &peer_llgr_families, local);
+                    if llgr_only.is_empty() {
+                        return self.dispatch_peer_down(peer, session_id);
+                    }
+                }
                 let page_versions = self.route_page_versions_snapshot();
                 if self.handle_peer_graceful_restart(
                     peer,
@@ -7137,17 +7184,14 @@ impl RibManager {
                 delta,
                 admission,
             } => {
-                self.handle_rpki_cache_update(table, delta);
-                // Applied: the sender may queue its next table.
-                drop(admission);
+                self.start_vrp_walk(table, delta, admission);
             }
             RibUpdate::AspaTableUpdate {
                 table,
                 changed_customer_asns,
                 admission,
             } => {
-                self.handle_aspa_cache_update(table, changed_customer_asns);
-                drop(admission);
+                self.start_aspa_walk(table, changed_customer_asns, admission);
             }
             RibUpdate::InjectFlowSpec { route, reply } => self.handle_inject_flowspec(route, reply),
             RibUpdate::InjectLeasedFlowSpec {
@@ -9148,10 +9192,12 @@ impl RibManager {
                 // One bounded validation slice per ordinary actor turn, including
                 // under sustained primary traffic. Clean transitions above retain
                 // their existing ownership fence.
+                let validated_unicast = self.advance_validation_walk();
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
-                let progressed = validated_flowspec || retired_dampening || released_read;
+                let progressed =
+                    validated_unicast || validated_flowspec || retired_dampening || released_read;
                 if progressed {
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
@@ -9503,7 +9549,7 @@ impl RibManager {
                 continue;
             }
 
-            if self.unicast_release_runnable() {
+            if self.validation_walk.is_none() && self.unicast_release_runnable() {
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {

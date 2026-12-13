@@ -288,6 +288,7 @@ async fn selection_release_preserves_the_initial_orf_hold_on_a_large_unicast_tab
         session_id: 7,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],

@@ -761,6 +761,7 @@ fn llgr_session(manager: &mut RibManager, peer: PeerId, session_id: u64, llgr: &
         session_id,
         peer_restart_state: true,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![V4, V6],
         peer_enhanced_refresh: false,
         peer_llgr_families: families(),

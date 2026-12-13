@@ -488,6 +488,7 @@ fn owned_evpn(event: EvpnEvent, count: usize) -> usize {
             session_id: 2,
             peer_restart_state: true,
             peer_gr_helper: true,
+            peer_restart_time: 120,
             peer_gr_families: vec![EVPN],
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],

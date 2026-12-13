@@ -3021,6 +3021,7 @@ fn sync_peer_up(
         session_id: 7,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: if waiter { vec![family] } else { vec![] },
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],

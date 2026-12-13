@@ -2321,6 +2321,14 @@ count. Deletion, failover, session replacement, GR entry and stale-route expiry 
 `ineligible_shape` when they synchronously remove routes. GR-to-LLGR
 promotion that retains every route and cleanup of an empty peer add zero.
 
+After a cache update the RIB checks unicast routes in batches. When a
+full VRP scan overlaps an ASPA update, the scan starts again with both
+tables. A VRP delta keeps its own place and checks only its affected
+ranges. Further updates of either kind wait for the last batch.
+Different prefixes can reflect
+different snapshots during the scan, but before choosing a best path the
+RIB checks competing paths for that prefix against the same tables.
+
 | `job` | Paced work |
 |-------|------------|
 | `first_group_build` | A cold group's first table, including export-policy groups |
@@ -2333,6 +2341,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 | `clean_transition` | A fenced policy cohort handed back for authoritative application |
+| `vrp_validation` | New routes extended a changed VRP's range beyond the original table size (`lag`). Validation finishes that range in fixed pages of the original route slots. |
 | `authoritative_cohort` | An export-policy change or rollback could not move a cohort together, or had to retry an individual member separately |
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
@@ -3830,6 +3839,13 @@ details stay in the structured daemon log and RPC status.
 
 ### RPKI / ASPA validation
 
+The VRP counts reflect the new snapshot as soon as the RIB installs it.
+Existing routes are checked in batches. During convergence, two prefixes can
+show results from different snapshots. Before selecting a route for a prefix,
+the RIB checks all its paths against the new snapshot, including retained
+paths. The `validation` turn covers installation and the first batch; later
+batches run between messages.
+
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded |
@@ -4175,8 +4191,9 @@ by interface:
   the link. A bound neighbor's session is checked as
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
-  holding an unbound neighbor down, with `rbgp neighbor <if> enable` to clear
-  it. Like a latched peer, it is yellow and turns red once the last retained
+  holding an unbound neighbor down; it stays down until a peer address is
+  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
+  peer, it is yellow and turns red once the last retained
   event on the interface is more than two minutes old. A max-prefix restart
   countdown is a timed hold instead: yellow with the time remaining, however
   long, unless a session-crash latch also holds the neighbor. While either

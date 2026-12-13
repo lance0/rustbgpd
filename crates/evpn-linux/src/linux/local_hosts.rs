@@ -771,6 +771,8 @@ mod tests {
     const OTHER_PORT: u32 = 23;
     const BRIDGE: u32 = 99;
     const VLAN_UPPER: u32 = 109;
+    /// The only host port of `br-a`, the bridge `BRIDGE + 1`.
+    const FOREIGN_PORT: u32 = 101;
 
     fn vni() -> EvpnInstanceId {
         EvpnInstanceId::new(100).unwrap()
@@ -981,7 +983,7 @@ mod tests {
             (bridge, vlan): HostKey,
             mac: MacAddress,
         ) -> Result<Option<NeighbourMessage>, DataplaneError> {
-            assert_eq!(bridge, BRIDGE);
+            assert!([BRIDGE, BRIDGE + 1].contains(&bridge));
             tokio::time::sleep(self.lookup_time).await;
             if self.lookup_fails {
                 return Err(DataplaneError::Other("no answer".to_owned()));
@@ -990,7 +992,9 @@ mod tests {
                 .rows
                 .iter()
                 .find(|row| {
-                    notify::extract_mac(row) == Some(mac) && notify::extract_vlan(row) == vlan
+                    (row.header.ifindex == FOREIGN_PORT) == (bridge != BRIDGE)
+                        && notify::extract_mac(row) == Some(mac)
+                        && notify::extract_vlan(row) == vlan
                 })
                 .cloned())
         }
@@ -2319,6 +2323,222 @@ mod tests {
                 vec![ip_removed(1, v4(1)), ip_removed(1, v4(2))]
             };
             assert_eq!(changes, expected, "{instance:?}");
+        }
+    }
+
+    fn vlan_cache() -> LinkCache {
+        let mut cache = cache();
+        let bridge = cache.bridges.get_mut("br100").unwrap();
+        bridge.vlan_filtering = true;
+        bridge.vlans = [10u16, 30]
+            .map(|vid| KernelBridgeVlanInfo {
+                vid,
+                flags: KernelBridgeVlanFlags::default(),
+            })
+            .to_vec();
+        bridge.vxlan_ports = bridge.vxlan.iter().cloned().collect();
+        bridge.port_vlan_inventory = [PORT, OTHER_PORT]
+            .map(|ifindex| KernelBridgePortVlanInfo {
+                ifindex,
+                name: None,
+                is_vxlan: false,
+                vlans: [10u16, 30]
+                    .map(|vid| KernelBridgeVlanInfo {
+                        vid,
+                        flags: KernelBridgeVlanFlags::default(),
+                    })
+                    .to_vec(),
+                vlan_tunnels: Vec::new(),
+            })
+            .to_vec();
+        bridge.port_vlan_inventory.push(KernelBridgePortVlanInfo {
+            ifindex: VXLAN,
+            name: None,
+            is_vxlan: true,
+            vlans: [10u16, 30]
+                .map(|vid| KernelBridgeVlanInfo {
+                    vid,
+                    flags: KernelBridgeVlanFlags::default(),
+                })
+                .to_vec(),
+            vlan_tunnels: Vec::new(),
+        });
+        cache
+    }
+
+    #[tokio::test]
+    async fn changing_bridge_vlan_withdraws_hosts_only_on_the_old_vlan() {
+        let unbound = vlan_cache();
+        let hosts = [
+            with_vlan(row(PORT, 1), 10),
+            with_vlan(row(PORT, 2), 30),
+            with_vlan(row(PORT, 3), 10),
+            with_vlan(row(PORT, 3), 30),
+        ];
+        let kernel = FakeKernel::new(hosts.to_vec());
+        let shared = Arc::new(Mutex::new(Arc::new(unbound.clone())));
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        tokio::spawn(serve(
+            kernel,
+            Arc::clone(&shared),
+            queries,
+            Arc::clone(&needed),
+            Arc::default(),
+        ));
+        let mut held = LocalHosts::new();
+
+        let mut table10 = EvpnInstanceTable::new();
+        table10
+            .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())))
+            .unwrap();
+        let mut cache10 = unbound.clone();
+        cache10.bind_local_mac_vlan_attribution(&table10);
+        super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(cache10), &needed);
+        tokio::time::timeout(Duration::ZERO, reader.resync_needed())
+            .await
+            .expect("the first publish asks for a comparison");
+        let changes = reader
+            .request(Arc::new(table10.clone()), held.clone(), LocalHostIps::new())
+            .expect("reader idle")
+            .await
+            .expect("read")
+            .expect("comparison");
+        assert_eq!(changes, vec![learned(1, PORT), learned(3, PORT)]);
+        held.insert(vni(), BTreeMap::from([(mac(1), PORT), (mac(3), PORT)]));
+
+        let mut table30 = EvpnInstanceTable::new();
+        table30
+            .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(30).unwrap())))
+            .unwrap();
+        let mut cache30 = unbound.clone();
+        cache30.bind_local_mac_vlan_attribution(&table30);
+        super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(cache30), &needed);
+        tokio::time::timeout(Duration::from_secs(1), reader.resync_needed())
+            .await
+            .expect("the VLAN 30 publish asks for a new comparison");
+        let changes = reader
+            .request(Arc::new(table30), held, LocalHostIps::new())
+            .expect("reader idle")
+            .await
+            .expect("read")
+            .expect("comparison");
+        assert_eq!(
+            changes,
+            vec![aged(1), learned(2, PORT)],
+            "host only on the old VLAN is withdrawn; host3 stays"
+        );
+    }
+
+    #[test]
+    fn bridge_vlan_add_and_remove_change_mac_attribution() {
+        let mut cache = vlan_cache();
+        let mut none = EvpnInstanceTable::new();
+        none.insert(instance(100)).unwrap();
+        cache.bind_local_mac_vlan_attribution(&none);
+        assert!(
+            !cache
+                .bridge_ports_requiring_vlan_attribution
+                .contains(&PORT)
+        );
+        assert_eq!(cache.bridge_port_to_vni.get(&PORT), Some(&100));
+
+        let mut vlan10 = EvpnInstanceTable::new();
+        vlan10
+            .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())))
+            .unwrap();
+        cache.bind_local_mac_vlan_attribution(&vlan10);
+        assert!(
+            cache
+                .bridge_ports_requiring_vlan_attribution
+                .contains(&PORT)
+        );
+        assert_eq!(cache.bridge_port_vlan_to_vni.get(&(PORT, 10)), Some(&100));
+        assert_eq!(cache.bridge_port_vlan_to_vni.get(&(PORT, 30)), None);
+
+        cache.bind_local_mac_vlan_attribution(&none);
+        assert!(
+            !cache
+                .bridge_ports_requiring_vlan_attribution
+                .contains(&PORT)
+        );
+        assert_eq!(cache.bridge_port_vlan_to_vni.get(&(PORT, 10)), None);
+        assert_eq!(cache.bridge_port_to_vni.get(&PORT), Some(&100));
+    }
+
+    /// Two bridges carry the VNI, and host 3 is on both. The first config and
+    /// each reload move the held hosts to the bridge they name.
+    #[tokio::test]
+    async fn hosts_follow_the_configured_bridge_across_reloads() {
+        let mut unbound = cache();
+        let mut foreign = unbound.bridges["br100"].clone();
+        foreign.ifindex = BRIDGE + 1;
+        foreign.ce_port_ifindexes = vec![FOREIGN_PORT];
+        unbound.bridges.insert("br-a".to_owned(), foreign);
+        unbound.bridge_port_to_vni.insert(FOREIGN_PORT, 100);
+
+        let hosts = [(PORT, 1), (FOREIGN_PORT, 2), (PORT, 3), (FOREIGN_PORT, 3)];
+        let kernel = FakeKernel::new(hosts.map(|(port, last)| row(port, last)).to_vec());
+        let shared = Arc::new(Mutex::new(Arc::new(unbound.clone())));
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        tokio::spawn(serve(
+            kernel,
+            Arc::clone(&shared),
+            queries,
+            Arc::clone(&needed),
+            Arc::default(),
+        ));
+
+        // Before the first config, the VNI alone counts.
+        let mut held = LocalHosts::new();
+        let changes = request(&reader, instances(), &held).await.unwrap();
+        let both = [
+            learned(1, PORT),
+            learned(2, FOREIGN_PORT),
+            learned(3, FOREIGN_PORT),
+        ];
+        assert_eq!(changes, both);
+        held.insert(
+            vni(),
+            BTreeMap::from([
+                (mac(1), PORT),
+                (mac(2), FOREIGN_PORT),
+                (mac(3), FOREIGN_PORT),
+            ]),
+        );
+
+        for (bridge, expected, now) in [
+            (
+                "br100",
+                vec![aged(2), learned(3, PORT)],
+                [(mac(1), PORT), (mac(3), PORT)],
+            ),
+            (
+                "br-a",
+                vec![aged(1), learned(2, FOREIGN_PORT), learned(3, FOREIGN_PORT)],
+                [(mac(2), FOREIGN_PORT), (mac(3), FOREIGN_PORT)],
+            ),
+            (
+                "br100",
+                vec![aged(2), learned(1, PORT), learned(3, PORT)],
+                [(mac(1), PORT), (mac(3), PORT)],
+            ),
+        ] {
+            let mut named = instance(100);
+            named.bridge = Some(bridge.to_owned());
+            let mut table = EvpnInstanceTable::new();
+            table.insert(named).unwrap();
+            let mut bound = unbound.clone();
+            bound.bind_local_mac_vlan_attribution(&table);
+            super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(bound), &needed);
+            tokio::time::timeout(Duration::ZERO, reader.resync_needed())
+                .await
+                .expect("the new bridge asks for a comparison");
+
+            let changes = request(&reader, Arc::new(table), &held).await.unwrap();
+            assert_eq!(changes, expected, "{bridge}");
+            held.insert(vni(), BTreeMap::from(now));
         }
     }
 

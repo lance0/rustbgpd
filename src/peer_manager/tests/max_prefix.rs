@@ -1309,3 +1309,326 @@ async fn max_prefix_latched_gauge_follows_latch_until_enable_or_timed_restart() 
         Some(1.0)
     );
 }
+
+/// A config transaction that stages the removal of a dynamic range and then
+/// fails must leave a latched dynamic neighbor's restart countdown as it was.
+#[tokio::test(start_paused = true)]
+async fn a_rolled_back_transaction_keeps_a_dynamic_neighbors_restart_countdown() {
+    let mut mgr = dynamic_test_manager();
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    mgr.rib_tx = rib_tx;
+    let (tx, rx) = mpsc::channel(4);
+    mgr.rx = rx;
+    let (internal_tx, internal_rx) = mpsc::channel(1);
+    mgr.internal_rx = Some(internal_rx);
+    let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 72));
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        72,
+        fake_peer_handle(addr, SessionState::Idle, None, counters.clone()),
+        false,
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+        8,
+        "ix-members",
+    );
+    mgr.current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .max_prefix_restart_seconds = std::num::NonZeroU32::new(30);
+    mgr.peers
+        .get_mut(&key(addr))
+        .unwrap()
+        .max_prefix_restart_seconds = Some(30);
+    mgr.install_max_prefix_latch(key(addr), 72, "max-prefix".to_string(), Some(30));
+    let mut candidate = mgr.current_config.clone();
+    candidate.dynamic_neighbors.clear();
+    let task = tokio::spawn(mgr.run());
+    let remaining = || async {
+        let (reply, response) = oneshot::channel();
+        tx.send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        response
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|peer| peer.address == addr)
+            .expect("latched dynamic neighbor kept")
+            .max_prefix_restart_remaining_millis
+    };
+    assert!(remaining().await.is_some(), "armed before the transaction");
+
+    let (reply, staged) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(candidate),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let rollback = staged.await.unwrap().expect("the candidate stages");
+    let (reply, restored) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
+        .await
+        .unwrap();
+    restored.await.unwrap();
+
+    assert!(
+        remaining().await.is_some(),
+        "the rolled-back transaction keeps the countdown"
+    );
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(counters.start.load(Ordering::SeqCst), 1, "one restart");
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    task.await.unwrap();
+    rib.abort();
+}
+
+/// A committed transaction still applies its countdown change, and a later
+/// committed removal cancels it.
+#[tokio::test(start_paused = true)]
+async fn a_committed_transaction_changes_a_dynamic_neighbors_restart_countdown() {
+    let mut mgr = dynamic_test_manager();
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    mgr.rib_tx = rib_tx;
+    let (tx, rx) = mpsc::channel(4);
+    mgr.rx = rx;
+    let (internal_tx, internal_rx) = mpsc::channel(1);
+    mgr.internal_rx = Some(internal_rx);
+    let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 73));
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        73,
+        fake_peer_handle(
+            addr,
+            SessionState::Idle,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+        false,
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+        8,
+        "ix-members",
+    );
+    mgr.current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .max_prefix_restart_seconds = std::num::NonZeroU32::new(30);
+    mgr.peers
+        .get_mut(&key(addr))
+        .unwrap()
+        .max_prefix_restart_seconds = Some(30);
+    mgr.install_max_prefix_latch(key(addr), 73, "max-prefix".to_string(), Some(30));
+    let mut candidate = mgr.current_config.clone();
+    candidate
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .max_prefix_restart_seconds = std::num::NonZeroU32::new(60);
+    let task = tokio::spawn(mgr.run());
+    let remaining = || async {
+        let (reply, response) = oneshot::channel();
+        tx.send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        response
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|peer| peer.address == addr)
+            .and_then(|peer| peer.max_prefix_restart_remaining_millis)
+    };
+    let (reply, staged) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(candidate.clone()),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let rollback = staged.await.unwrap().expect("the candidate stages");
+    drop(rollback);
+    let (reply, committed) = oneshot::channel();
+    tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+        .await
+        .unwrap();
+    committed.await.unwrap().unwrap();
+    let changed = remaining().await.expect("the countdown remains armed");
+    assert!(changed > 30_000, "the 60 s duration was applied: {changed}");
+
+    candidate.dynamic_neighbors.clear();
+    let (reply, staged) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(candidate),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    drop(staged.await.unwrap().expect("the removal stages"));
+    let (reply, committed) = oneshot::channel();
+    tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+        .await
+        .unwrap();
+    committed.await.unwrap().unwrap();
+    assert_eq!(remaining().await, None, "the committed removal cancels it");
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    task.await.unwrap();
+    rib.abort();
+}
+
+/// A countdown that ends while a transaction is staged waits for the result:
+/// a rollback restarts the neighbor at once, and a commit applies the new
+/// duration or, with the range gone, releases the neighbor.
+#[tokio::test(start_paused = true)]
+async fn a_dynamic_countdown_ending_while_staged_waits_for_the_transaction() {
+    for (commit, remove_range) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut mgr = dynamic_test_manager();
+        let (tx, rx) = mpsc::channel(4);
+        mgr.rx = rx;
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        mgr.internal_rx = Some(internal_rx);
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let (_query_tx, query_rx) = mpsc::channel(1);
+        let rib = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+        );
+        mgr.rib_tx = rib_tx;
+        mgr.current_config.dynamic_neighbors[0].prefix = "10.30.0.0/16".to_string();
+        mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+        let group_seconds = |config: &mut Config, seconds| {
+            config
+                .peer_groups
+                .get_mut("ix-members")
+                .unwrap()
+                .max_prefix_restart_seconds = std::num::NonZeroU32::new(seconds);
+        };
+        group_seconds(&mut mgr.current_config, 30);
+        let mut candidate = mgr.current_config.clone();
+        if remove_range {
+            candidate.dynamic_neighbors.clear();
+        } else {
+            group_seconds(&mut candidate, 60);
+        }
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5));
+        mgr.test_insert_latched_dynamic_peer(&key(addr), "ix-members", 30);
+        let task = tokio::spawn(mgr.run());
+        let peer = || async {
+            let (reply, response) = oneshot::channel();
+            tx.send(PeerManagerCommand::ListPeers { reply })
+                .await
+                .unwrap();
+            let peers = response.await.unwrap();
+            peers.into_iter().find(|p| p.address == addr)
+        };
+        let pass = |seconds| async move {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let (reply, staged) = oneshot::channel();
+        internal_tx
+            .send(InternalCommand::StageTransactionConfig {
+                candidate: Box::new(candidate),
+                scope: TransactionConfigScope::Full,
+                reply,
+            })
+            .await
+            .unwrap();
+        let rollback = staged.await.unwrap().expect("the candidate stages");
+        pass(31).await;
+        assert!(!peer().await.unwrap().enabled, "no restart while staged");
+
+        if commit {
+            let (reply, committed) = oneshot::channel();
+            tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+                .await
+                .unwrap();
+            committed.await.unwrap().unwrap();
+            if !remove_range {
+                let locked = peer().await.unwrap();
+                assert!(!locked.enabled);
+                assert_eq!(locked.max_prefix_restart_remaining_millis, Some(60_000));
+            }
+            pass(61).await;
+        } else {
+            let (reply, restored) = oneshot::channel();
+            internal_tx
+                .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
+                .await
+                .unwrap();
+            restored.await.unwrap();
+            pass(0).await;
+        }
+        assert_eq!(
+            peer().await.map(|p| p.enabled),
+            (!(commit && remove_range)).then_some(true),
+            "commit: {commit}, remove_range: {remove_range}"
+        );
+        tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+        task.await.unwrap();
+        rib.abort();
+    }
+}
+
+/// While a transaction is staged, an expired dynamic countdown neither wakes
+/// the run loop nor is consumed, and a static neighbor still restarts.
+#[tokio::test(start_paused = true)]
+async fn only_dynamic_restarts_wait_for_a_staged_transaction() {
+    let mut mgr = dynamic_test_manager();
+    let dynamic = key(IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5)));
+    mgr.test_insert_latched_dynamic_peer(&dynamic, "ix-members", 10);
+    let fixed = key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_managed_peer(
+        &mut mgr,
+        fixed.address,
+        fake_peer_handle(fixed.address, SessionState::Idle, None, counters.clone()),
+        false,
+    );
+    mgr.peers
+        .get_mut(&fixed)
+        .unwrap()
+        .max_prefix_restart_seconds = Some(20);
+    mgr.test_install_max_prefix_latch(&fixed, "max-prefix".to_string(), Some(20));
+    let start = tokio::time::Instant::now();
+    let after = |seconds| Some(start + Duration::from_secs(seconds));
+    assert_eq!(mgr.max_prefix_restart_wake(), after(10));
+
+    mgr.config_snapshot_staged = true;
+    assert_eq!(mgr.max_prefix_restart_wake(), after(20));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(counters.start.load(Ordering::SeqCst), 1);
+    assert!(mgr.peers[&fixed].enabled);
+    assert_eq!(mgr.max_prefix_restart_wake(), None, "no wake while staged");
+    assert_eq!(mgr.max_prefix_latches[&dynamic].deadline, after(10));
+
+    mgr.config_snapshot_staged = false;
+    assert_eq!(mgr.max_prefix_restart_wake(), after(10));
+}
