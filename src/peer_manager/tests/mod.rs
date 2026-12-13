@@ -2173,6 +2173,7 @@ mod events;
 mod export_cohorts;
 mod forwarding_state;
 mod gr_static_reload;
+mod gshut_late_toggle;
 mod import_roster;
 mod inbound_admission;
 mod lifecycle;

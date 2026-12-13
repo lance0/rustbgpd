@@ -938,8 +938,12 @@ impl PeerSession {
             });
             let actions = self.fsm.handle_event(event.clone());
             // The FSM changes state only here.
-            self.established
-                .publish(self.fsm.state() == SessionState::Established);
+            // Match the effective-retention gate in answer_state_query.
+            self.established.publish(
+                self.fsm.state() == SessionState::Established,
+                self.config.peer.graceful_restart
+                    && self.fsm.negotiated().is_some_and(|neg| neg.peer_gr_capable),
+            );
             let mut actions = self.hold_keepalive_for_collision_verdict(actions);
             if let Some(replacement) = notification.take()
                 && let Some(Action::SendNotification(original)) = actions
@@ -1575,6 +1579,15 @@ impl PeerSession {
                         Vec::new()
                     };
                     self.negotiated = Some(negotiated);
+                    // Sync with the manager's latest stored desired state so a
+                    // reconnect (TCP flap or disable/enable) within this task
+                    // applies a toggle whose live command timed out. The
+                    // manager stores this before sending any command, so
+                    // Established never overwrites a live command with an older
+                    // value; an already-Established session never reads it.
+                    self.advertise_graceful_shutdown = self
+                        .desired_graceful_shutdown
+                        .load(std::sync::atomic::Ordering::Acquire);
                     let export_profile = self.publish_export_profile();
                     // Once per session, like the IPv6 family suppression
                     // above: the RIB logs each refused route at DEBUG only,

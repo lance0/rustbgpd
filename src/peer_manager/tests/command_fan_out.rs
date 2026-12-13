@@ -107,6 +107,79 @@ fn readiness_manager(mgr: PeerManager) -> (PeerManager, mpsc::Sender<PeerManager
     (mgr.with_readiness_queries(readiness_rx), readiness_tx)
 }
 
+fn wedged_primary() -> (Box<PeerManager>, mpsc::Sender<PeerManagerReadinessQuery>) {
+    let (mut mgr, readiness) = readiness_manager(test_peer_manager());
+    insert_test_managed_peer(&mut mgr, WEDGED[0], wedged_session(), false);
+    (Box::new(mgr), readiness)
+}
+
+#[tokio::test(start_paused = true)]
+async fn enable_serves_readiness_during_session_admission() {
+    let (mut mgr, readiness) = wedged_primary();
+    mgr.peers.get_mut(&key(WEDGED[0])).unwrap().enabled = false;
+    one_readiness_serving_window(&readiness, WINDOW, async move {
+        mgr.enable_peer(key(WEDGED[0])).await.unwrap_err();
+        assert!(!mgr.peers[&key(WEDGED[0])].enabled);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disable_serves_readiness_during_session_admission() {
+    let (mut mgr, readiness) = wedged_primary();
+    one_readiness_serving_window(&readiness, WINDOW, async move {
+        mgr.disable_peer(key(WEDGED[0]), None).await.unwrap_err();
+        assert!(!mgr.peers[&key(WEDGED[0])].enabled);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_serves_readiness_during_session_admission() {
+    let (mut mgr, readiness) = wedged_primary();
+    one_readiness_serving_window(&readiness, WINDOW, async move {
+        mgr.reset_peer(key(WEDGED[0]), None).await.unwrap_err();
+        assert!(mgr.peers[&key(WEDGED[0])].enabled);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn soft_reset_serves_readiness_during_session_admission() {
+    let (mut mgr, readiness) = wedged_primary();
+    one_readiness_serving_window(&readiness, WINDOW, async move {
+        mgr.soft_reset_in(key(WEDGED[0]), vec![(Afi::Ipv4, Safi::Unicast)])
+            .await
+            .unwrap_err();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn import_serves_readiness_during_session_admission() {
+    let (mut mgr, readiness) = wedged_primary();
+    // After a failed install the manager still queries session state.
+    one_readiness_serving_window(&readiness, WINDOW + PEER_QUERY_TIMEOUT, async move {
+        mgr.update_runtime_policies(WEDGED[0], Some(deny_policy_chain()), None)
+            .await
+            .unwrap_err();
+        assert!(mgr.peers[&key(WEDGED[0])].import_install_unknown);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn export_serves_readiness_during_session_admission() {
+    let (mut mgr, readiness) = wedged_primary();
+    one_readiness_serving_window(&readiness, WINDOW + PEER_QUERY_TIMEOUT, async move {
+        mgr.update_runtime_policies(WEDGED[0], None, Some(deny_policy_chain()))
+            .await
+            .unwrap_err();
+        assert!(mgr.peers[&key(WEDGED[0])].export_install_unknown);
+    })
+    .await;
+}
+
 /// A peer-group change bounces every dynamic member at once.
 #[tokio::test(start_paused = true)]
 async fn peer_group_bounce_signals_wedged_dynamic_members_in_one_window() {

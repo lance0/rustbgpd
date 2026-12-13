@@ -5130,6 +5130,17 @@ async fn disabled_dynamic_respawn_names_the_retired_session_when_enabled() {
     );
 }
 
+async fn reset_residual_primary(handle: &PeerHandle) {
+    handle
+        .commands_sender()
+        .send_timeout(
+            PeerCommand::AdministrativeReset { reason: None },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+}
+
 /// The dynamic back-to-idle path reads the retired session's registration
 /// after its task ends. A full RIB mailbox holds `PeerUp` through the dynamic
 /// session's fall to Idle; a handshake pauses the manager before it ends that
@@ -5189,11 +5200,7 @@ async fn dynamic_idle_retirement_reads_registration_after_the_old_task_ends() {
         "test terminal latch".into(),
         None
     ));
-    mgr.peers[&peer]
-        .handle()
-        .administrative_reset_timeout(None, Duration::from_secs(5))
-        .await
-        .unwrap();
+    reset_residual_primary(mgr.peers[&peer].handle()).await;
     let idle = residual_notification(&mut mgr, retired, true).await;
     drop(primary);
     assert_eq!(
@@ -5288,11 +5295,7 @@ async fn inbound_replacement_reads_registration_after_the_old_task_ends() {
     .expect("the full mailbox holds an Established session's registration");
     // Administrative reset is serviced while Established and RIB-parked,
     // and leaves the manager enabled for a normal inbound replacement.
-    mgr.peers[&peer]
-        .handle()
-        .administrative_reset_timeout(None, Duration::from_secs(5))
-        .await
-        .unwrap();
+    reset_residual_primary(mgr.peers[&peer].handle()).await;
     let _idle = residual_notification(&mut mgr, retired, true).await;
     drop(primary);
     assert_eq!(
