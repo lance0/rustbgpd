@@ -736,6 +736,25 @@ resolved.
   If the route remains desired on a later pass, the same live row is then
   reported as ordinary foreign state after ownership is released.
 
+- **An interrupted FIB batch can make a foreign route look owned after a
+  restart.** The general FIB and the blackhole worker each save their owned
+  routes before every batch. If the daemon stops during a batch, or the last
+  save fails, the saved list can name routes that were never sent. After a
+  restart, a route that another program installed can match a saved entry
+  and be treated as owned. The daemon may then delete it, but only while it
+  still matches.
+  - General FIB (`fib-owned.json`): the route must match the table ID,
+    metric, prefix, next hop and `proto bgp`.
+  - Blackhole (`blackhole-owned.json`): the route must match the prefix,
+    table 254 (main), `proto bgp` and the blackhole type. The metric is not
+    compared.
+  - If another program on the same host writes `proto bgp` routes, give its
+    routes a different table or metric from the general FIB entry. The
+    blackhole worker always uses the main table and ignores the metric, so
+    change the other program's protocol instead.
+  - Linux keeps no other mark that tells the two routes apart. This is an
+    accepted limit, not a planned fix.
+
 - **No DelayOpen timer.** RFC 4271 §8 optional. Not planned for v1.
 - **gRPC listener shape is restart-required; credential bytes rotate on
   SIGHUP.** The listener *shape* — `address`, `max_tier`, the auth mode,
