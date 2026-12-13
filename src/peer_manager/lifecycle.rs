@@ -2505,7 +2505,11 @@ impl PeerManager {
                 .reconfigure_peer_classified(target, &mut effect, rollback_config, dataset_prior)
                 .await
             {
-                Ok(previous) => priors.push(previous),
+                Ok(previous) => {
+                    priors.push(previous);
+                    self.drain_operator_queries(OperatorReadAdmission::Served)
+                        .await;
+                }
                 Err(error) => {
                     let had_prior_effects = !priors.is_empty();
                     // Prior session construction must observe prior dataset
@@ -2513,8 +2517,18 @@ impl PeerManager {
                     if let Some(prior) = dataset_prior.take() {
                         prior.restore();
                     }
+                    let undo_reads = if matches!(
+                        effect,
+                        ReconfigurePeerFailureEffect::CompensationAmbiguous
+                    ) {
+                        OperatorReadAdmission::Fenced {
+                            reason: "failed peer reshape left the triggering neighbor ambiguous",
+                        }
+                    } else {
+                        OperatorReadAdmission::Served
+                    };
                     let restore = self
-                        .restore_peer_reshape_priors(priors, rollback_config)
+                        .restore_peer_reshape_priors(priors, rollback_config, undo_reads)
                         .await;
                     let restore_failed = restore.is_err();
                     let composed = match restore {
@@ -2548,10 +2562,15 @@ impl PeerManager {
         &mut self,
         priors: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
+        operator_reads: OperatorReadAdmission,
     ) -> Result<(), PeerLifecycleError> {
         let batch = self.peers.begin_batch();
-        let result =
-            Box::pin(self.restore_peer_reshape_priors_unbatched(priors, rollback_config)).await;
+        let result = Box::pin(self.restore_peer_reshape_priors_unbatched(
+            priors,
+            rollback_config,
+            operator_reads,
+        ))
+        .await;
         self.peers.end_batch(batch);
         result
     }
@@ -2560,6 +2579,7 @@ impl PeerManager {
         &mut self,
         priors: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
+        operator_reads: OperatorReadAdmission,
     ) -> Result<(), PeerLifecycleError> {
         // Internal cohort compensation must build from the accepted generation,
         // even while the enclosing reload still owns the candidate snapshot.
@@ -2584,6 +2604,8 @@ impl PeerManager {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
             if let Err(error) = self.reconfigure_peer(prior).await {
                 failures.push(format!("{peer}: {error}"));
+            } else if failures.is_empty() {
+                self.drain_operator_queries(operator_reads).await;
             }
         }
         if let Some(candidate) = candidate {
