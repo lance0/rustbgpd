@@ -108,6 +108,17 @@ struct Discovery {
 }
 
 impl Discovery {
+    // Siblings can span pages. Only the lowest path ID discovers the key;
+    // zero is always first. A change of representative between pages
+    // refreshes the whole key through first touch.
+    fn represents_prefix(rib: &crate::adj_rib_in::AdjRibIn, route: &Route) -> bool {
+        route.path_id == 0
+            || rib
+                .iter_prefix(&route.prefix)
+                .next()
+                .is_some_and(|first| first.path_id == route.path_id)
+    }
+
     fn pending(&self) -> bool {
         !self.sources.is_empty() || self.ready.len() != 0
     }
@@ -215,7 +226,8 @@ impl Discovery {
                 }
                 if range.is_none_or(|p| {
                     prefix_covers(p, route.prefix) && Some(route.prefix) > self.after
-                }) {
+                }) && Self::represents_prefix(rib, route)
+                {
                     collect(&mut keys, route.prefix);
                 }
             }

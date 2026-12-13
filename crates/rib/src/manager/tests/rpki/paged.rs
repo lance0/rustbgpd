@@ -150,6 +150,115 @@ fn host(i: u32) -> Route {
     )
 }
 
+fn full_swap_path_work(prefixes: u32, paths: u32) -> u64 {
+    let mut m = delta_manager();
+    // One wave per path ID, so siblings can be many pages apart. No
+    // path ID zero: discovery must also handle a nonzero representative.
+    let rows = (1..=paths)
+        .flat_map(|id| {
+            (0..prefixes).map(move |i| {
+                let mut route = host(i);
+                route.path_id = id;
+                route
+            })
+        })
+        .collect();
+    insert_routes(&mut m, A, rows);
+    VALIDATION_WORK.set((0, 0));
+    m.handle_rpki_cache_update(
+        delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
+        None,
+    );
+    VALIDATION_WORK.get().0
+}
+
+#[test]
+fn validation_visits_a_crowded_add_path_key_once_across_pages() {
+    let paths = u32::try_from(8 * PAGE).unwrap();
+    assert_eq!(full_swap_path_work(1, paths), u64::from(paths));
+}
+
+#[test]
+fn validation_visits_each_path_once_in_add_path_waves() {
+    let prefixes = u32::try_from(3 * PAGE + 1).unwrap();
+    for paths in [1, 8] {
+        assert_eq!(
+            full_swap_path_work(prefixes, paths),
+            u64::from(prefixes * paths)
+        );
+    }
+}
+
+#[test]
+fn validation_withdraws_unvisited_representative_after_passing_its_siblings() {
+    let mut m = delta_manager();
+    let mut rows: Vec<_> = (1..=2)
+        .map(|id| {
+            let mut route = host(0);
+            route.path_id = id;
+            route
+        })
+        .collect();
+    let key = rows[0].prefix;
+    rows.extend((1..=u32::try_from(PAGE).unwrap()).map(host));
+    rows.push(host(0)); // lowest ID, beyond page one
+    routes(&mut m, A, rows);
+    m.start_vrp_walk(
+        delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
+        None,
+        None,
+    );
+    assert!(m.validation_walk.is_some());
+    assert_eq!(
+        m.ribs[&peer_v4(A)].get(&key, 1).unwrap().validation_state,
+        RpkiValidation::NotFound
+    );
+    withdraw(&mut m, A, key);
+    while m.advance_validation_walk() {}
+    let rib = &m.ribs[&peer_v4(A)];
+    assert!(rib.get(&key, 0).is_none());
+    for id in [1, 2] {
+        assert_eq!(
+            rib.get(&key, id).unwrap().validation_state,
+            RpkiValidation::Valid
+        );
+    }
+    assert_eq!(
+        m.loc_rib.get(&key).unwrap().validation_state,
+        RpkiValidation::Valid
+    );
+}
+
+#[test]
+fn validation_new_representative_reuses_an_already_scanned_slot() {
+    let mut m = delta_manager();
+    let mut rows: Vec<_> = (1..=u32::try_from(PAGE).unwrap()).map(host).collect();
+    let mut sibling = host(0);
+    sibling.path_id = 7;
+    let key = sibling.prefix;
+    rows.push(sibling);
+    routes(&mut m, A, rows);
+    m.start_vrp_walk(
+        delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
+        None,
+        None,
+    );
+    assert!(m.validation_walk.is_some());
+    withdraw(&mut m, A, host(1).prefix);
+    routes(&mut m, A, vec![host(0)]);
+    let rib = &m.ribs[&peer_v4(A)];
+    assert_eq!(rib.unicast_slot(0).unwrap().prefix, key);
+    assert_eq!(
+        rib.get(&key, 7).unwrap().validation_state,
+        RpkiValidation::Valid
+    );
+    while m.advance_validation_walk() {}
+    assert_eq!(
+        m.loc_rib.get(&key).unwrap().validation_state,
+        RpkiValidation::Valid
+    );
+}
+
 #[test]
 fn validation_page_charges_each_source_path_not_just_the_shared_key() {
     let mut maxima = Vec::new();
