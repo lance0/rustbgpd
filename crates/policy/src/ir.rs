@@ -29,7 +29,7 @@ use crate::engine::{
     AsPathRegex, CommunityMatch, NeighborSetMatch, PolicyAction, RouteFamily, RouteModifications,
     RouteType,
 };
-use crate::sets::{AsnSet, CommunitySet, PrefixSet};
+use crate::sets::{AsPathSet, AsnSet, CommunitySet, PrefixSet};
 
 /// Index of a match set within its owning [`CompiledChain`]'s table
 /// (`prefix_sets` or `community_sets`, per the referencing node).
@@ -631,6 +631,8 @@ pub enum MatchExpr {
     CommunityKindInSet(SetId, CommunityAttribute),
     /// The rendered `AS_PATH` string matches a compiled regex.
     AsPathMatches(RegexId),
+    /// Any expression in a named set matches the rendered `AS_PATH`.
+    AsPathMatchesSet(SetId),
     /// Comparison against the `AS_PATH` ASN count.
     AsPathLen(Cmp),
     /// The route's origin AS (last ASN of the rightmost non-empty
@@ -836,7 +838,7 @@ impl MatchExpr {
             MatchExpr::CommunityContains(_)
             | MatchExpr::CommunityInSet(_)
             | MatchExpr::CommunityKindInSet(..) => 3,
-            MatchExpr::AsPathMatches(_) => 4,
+            MatchExpr::AsPathMatches(_) | MatchExpr::AsPathMatchesSet(_) => 4,
             MatchExpr::Not(inner) => inner.cost_class(),
             MatchExpr::And(children) | MatchExpr::Or(children) => {
                 children.iter().map(Self::cost_class).max().unwrap_or(0)
@@ -1270,6 +1272,8 @@ pub struct CompiledChain {
     /// ASN sets referenced by [`MatchExpr::OriginAsInSet`] /
     /// [`MatchExpr::PeerAsInSet`].
     pub asn_sets: Vec<Arc<AsnSet>>,
+    /// Named expression sets referenced by [`MatchExpr::AsPathMatchesSet`].
+    pub as_path_sets: Vec<Arc<AsPathSet>>,
     /// Compiled regexes referenced by [`MatchExpr::AsPathMatches`].
     pub as_path_regexes: Vec<Arc<AsPathRegex>>,
     /// Source names of `prefix_sets` entries (same indexing), for
@@ -1282,6 +1286,8 @@ pub struct CompiledChain {
     pub community_set_names: Vec<Option<String>>,
     /// Source names of `asn_sets` entries (same indexing).
     pub asn_set_names: Vec<Option<String>>,
+    /// Source names of `as_path_sets` entries (same indexing).
+    pub as_path_set_names: Vec<Option<String>>,
     /// External dataset bindings referenced by
     /// [`MatchExpr::InDataset`] nodes, indexed by [`DatasetId`]
     /// (LAN-305). Unlike the set tables — which carry every definition
@@ -1315,6 +1321,8 @@ impl CompiledChain {
             prefix_sets: Vec::new(),
             community_sets: Vec::new(),
             asn_sets: Vec::new(),
+            as_path_sets: Vec::new(),
+            as_path_set_names: Vec::new(),
             as_path_regexes: Vec::new(),
             prefix_set_names: Vec::new(),
             community_set_names: Vec::new(),
@@ -1420,12 +1428,17 @@ impl CompiledChain {
     }
 
     /// Whether evaluating this chain needs the rendered `AS_PATH`
-    /// string — true iff some guard contains an
-    /// [`MatchExpr::AsPathMatches`] node ([`MatchExpr::AsPathLen`] uses
+    /// string — true iff some guard contains a regex or regex-set
+    /// probe ([`MatchExpr::AsPathLen`] uses
     /// the cheap ASN count instead and does not count here).
     #[must_use]
     pub fn requires_as_path_string(&self) -> bool {
-        self.any_guard_node(&|expr| matches!(expr, MatchExpr::AsPathMatches(_)))
+        self.any_guard_node(&|expr| {
+            matches!(
+                expr,
+                MatchExpr::AsPathMatches(_) | MatchExpr::AsPathMatchesSet(_)
+            )
+        })
     }
 
     /// Whether evaluating this chain depends on RPKI origin-validation

@@ -21,12 +21,12 @@ use crate::sets::{
 };
 
 use super::ast::{
-    ActionStmt, AsnSetDef, CallArg, CallStmt, CmpOp, CommunityArg, CommunityKind, CommunityLit,
-    CommunitySetDef, DatasetDecl, DatasetEntryAst, ElseBody, ExpectCall, ExpectDef, ExpectVerdict,
-    Expr, FieldPath, FieldRoot, FnDef, FnLet, ForSource, ForStmt, IfBranch, IfStmt, NextHopArg,
-    ParamType, PeerField, PolicyDef, PrefixEntryAst, PrefixSetDef, PrependAsArg, Rhs, RouteField,
-    ScalarAttr, SourceFile, Stmt, TermDef, TestDatasetDef, TestDef, U32Arg, ValueExprAst,
-    WithAssertion,
+    ActionStmt, AsPathSetDef, AsnSetDef, CallArg, CallStmt, CmpOp, CommunityArg, CommunityKind,
+    CommunityLit, CommunitySetDef, DatasetDecl, DatasetEntryAst, ElseBody, ExpectCall, ExpectDef,
+    ExpectVerdict, Expr, FieldPath, FieldRoot, FnDef, FnLet, ForSource, ForStmt, IfBranch, IfStmt,
+    NextHopArg, ParamType, PeerField, PolicyDef, PrefixEntryAst, PrefixSetDef, PrependAsArg, Rhs,
+    RouteField, ScalarAttr, SourceFile, Stmt, TermDef, TestDatasetDef, TestDef, U32Arg,
+    ValueExprAst, WithAssertion,
 };
 use super::diag::{Diagnostic, DiagnosticCode, MAX_DIAGNOSTICS, Span, Spanned};
 use super::lexer::{Tok, Token, lex};
@@ -760,6 +760,9 @@ impl Parser<'_> {
                     .community_set_def()
                     .map(|def| file.community_sets.push(def)),
                 Tok::AsnSetKw => self.asn_set_def().map(|def| file.asn_sets.push(def)),
+                Tok::Ident if self.text(token) == "as-path-set" => {
+                    self.as_path_set_def().map(|def| file.as_path_sets.push(def))
+                }
                 Tok::PolicyKw => self.policy_def().map(|def| file.policies.push(def)),
                 Tok::TestKw => self.test_def().map(|def| file.tests.push(def)),
                 // Top-level contextual `fn` (LAN-304, ADR-0103
@@ -785,7 +788,7 @@ impl Parser<'_> {
                     self.dataset_decl().map(|decl| file.datasets.push(decl))
                 }
                 _ => Err(self.error_expected(
-                    "a top-level item (`import`, `prefix-set`, `community-set`, `asn-set`, `fn`, `policy`, or `test`)",
+                    "a top-level item (`import`, `prefix-set`, `community-set`, `asn-set`, `as-path-set`, `dataset`, `fn`, `policy`, or `test`)",
                 )),
             };
             if result.is_err() {
@@ -974,6 +977,25 @@ impl Parser<'_> {
         self.expect(Tok::RBrace, "`}` or `,` and another community")?;
         self.check_pattern_scan(entries.iter().map(|entry| &entry.node), &name);
         Ok(CommunitySetDef { name, entries })
+    }
+
+    fn as_path_set_def(&mut self) -> PResult<AsPathSetDef> {
+        self.bump();
+        let name = self.expect_ident("a set name")?;
+        self.expect(Tok::LBrace, "`{`")?;
+        let mut entries = Vec::new();
+        while !self.at(Tok::RBrace) {
+            entries.push(self.expect_str("a quoted AS-path regex")?);
+            if self.eat(Tok::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(Tok::RBrace, "`}` or `,` and another AS-path regex")?;
+        Ok(AsPathSetDef {
+            name,
+            entries,
+            compiled: std::sync::OnceLock::new(),
+        })
     }
 
     fn asn_set_def(&mut self) -> PResult<AsnSetDef> {

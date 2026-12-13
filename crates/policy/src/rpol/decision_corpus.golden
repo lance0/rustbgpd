@@ -1,10 +1,10 @@
-# rpol decision corpus: 284 programs, 2084 cases. Regenerate with
+# rpol decision corpus: 285 programs, 2107 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 57
 ast.policy.parameters 37
-ast.stmt.if 640
+ast.stmt.if 647
 ast.stmt.else-if 31
 ast.stmt.else 76
 ast.stmt.nested-if 13
@@ -12,8 +12,8 @@ ast.stmt.for 113
 ast.stmt.call 81
 ast.for.field 102
 ast.for.set 11
-ast.action.accept 1421
-ast.action.reject 525
+ast.action.accept 1431
+ast.action.reject 532
 ast.action.set-local-pref 213
 ast.action.set-med 371
 ast.action.set-next-hop-self 3
@@ -49,7 +49,7 @@ ast.expr.or 11
 ast.expr.and 45
 ast.expr.not 5
 ast.expr.cmp 332
-ast.expr.in 127
+ast.expr.in 134
 ast.expr.ident-in 69
 ast.expr.has 9
 ast.expr.has-parameter 1
@@ -61,7 +61,7 @@ ast.contains.parameter 1
 ast.expr.value-cmp 120
 ast.expr.apply 1
 ast.call-arg.integer 292
-ast.call-arg.name 301
+ast.call-arg.name 312
 ast.call-arg.community 178
 ast.call-arg.ip 178
 ast.value.literal 500
@@ -90,7 +90,7 @@ ast.field.route.communities 77
 ast.field.route.large-communities 1
 ast.field.route.ext-communities 10
 ast.field.route.any-community 5
-ast.field.route.as-path 90
+ast.field.route.as-path 97
 ast.field.route.as-path.len 68
 ast.field.route.as-path.first 5
 ast.field.route.as-path.unique-len 3
@@ -141,13 +141,14 @@ ast.decl.import 20
 ast.decl.prefix-set 784
 ast.decl.prefix-set.ge-le 499
 ast.decl.community-set 778
-ast.decl.asn-set 510
+ast.decl.asn-set 521
+ast.decl.as-path-set 24
 ast.decl.dataset.prefix-set 4
 ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 132
 ast.decl.fn 31
 ast.decl.fn.let 21
-ast.decl.test 1384
+ast.decl.test 1407
 ast.set.community.standard 768
 ast.set.community.large 173
 ast.set.community.route-target 132
@@ -165,11 +166,11 @@ ast.set.pattern-field.private-as 132
 ast.set.asn.range 27
 ast.set.asn.private-as 10
 ast.test.dataset-override 137
-ast.test.route.prefix 1292
+ast.test.route.prefix 1304
 ast.test.route.communities 986
 ast.test.route.large-communities 614
 ast.test.route.ext-communities 313
-ast.test.route.as-path 976
+ast.test.route.as-path 999
 ast.test.route.next-hop 294
 ast.test.route.local-pref 328
 ast.test.route.med 525
@@ -184,11 +185,11 @@ ast.test.peer.local-as 132
 ast.test.peer.group 186
 ast.test.expect.chain 161
 ast.test.expect.with-only 635
-ast.test.expect.accept 1373
-ast.test.expect.reject 1157
+ast.test.expect.accept 1396
+ast.test.expect.reject 1181
 ast.test.expect.error 23
 ast.test.with.local-pref 849
-ast.test.with.med 808
+ast.test.with.med 819
 ast.test.with.next-hop 299
 ast.test.with.community 736
 ast.test.with.prepend 299
@@ -202,7 +203,7 @@ ast.test.with.without.local-pref 256
 ast.test.with.without.med 132
 ast.test.with.without.next-hop 132
 ast.test.with.without.prepend 132
-ir.guard.true 1539
+ir.guard.true 1549
 ir.guard.prefix-in-set 222
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 286
@@ -211,6 +212,7 @@ ir.guard.community-contains 52
 ir.guard.community-in-set 25
 ir.guard.community-kind-in-set 85
 ir.guard.as-path-matches 127
+ir.guard.as-path-matches-set 23
 ir.guard.as-path-len 98
 ir.guard.origin-as-eq 21
 ir.guard.origin-as-ne 9
@@ -249,8 +251,8 @@ ir.value.binary 181
 ir.value.min 51
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1379
-ir.action.deny 469
+ir.action.permit 1389
+ir.action.deny 476
 ir.action.continue 346
 ir.action.bind 165
 ir.action.for-each 113
@@ -297,7 +299,7 @@ crates/policy/tests/decision_corpus/surface.rpol: policy feed-scrub probes a dat
 docs/adr/0096-policy-language.md#3a31b83af85b070c: does not compile (a deliberate error, or datasets bound by config)
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08: policy customer-in takes parameters (in-language tests only)
 docs/reference/rpol-language.md#9ea347e0d0bb861e: policy customer-in takes parameters (in-language tests only)
-docs/reference/rpol-language.md#9578cbf621840eff: does not compile (a deliberate error, or datasets bound by config)
+docs/reference/rpol-language.md#aa6e6ef6652448e8: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#5385c4f5957c146c: policy origin-guard probes a dataset (in-language tests only)
 docs/reference/rpol-language.md#26d7d85f21d694a7: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#4bda8464c1fc633c: policy customer-in takes parameters (in-language tests only)
@@ -549,6 +551,7 @@ crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.3
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.4 => #9 let penalty.base = penalty.len * penalty.weight
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.5 => #10 let penalty(x, 10) = min(penalty.base, 1000)
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.6 => #11 let padded(route.as-path.len) = penalty(x, 10) + 7
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | row guard deny => #1 reject
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | p(edges) | row p(edges) rest => #2 reject
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | p(edges) | row p(edges) t => #1 accept with set med route.as-path.unique-len + 1
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy-lp150.rpol | customer-in(200) | row customer-in(200) customer-routes => #3 accept with set local-pref 200; add community 65001:999
@@ -901,6 +904,8 @@ docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | row custom
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | row customer-origins rest => #2 reject
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins-old | row customer-origins-old match => #1 accept
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins-old | row customer-origins-old rest => #2 reject
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | row drop-transit-loops loop => #1 reject
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | row drop-transit-loops rest => #2 accept
 docs/reference/rpol-language.md#abe95d01360e284b | bogon-guard | row bogon-guard walk => #2 accept
 docs/reference/rpol-language.md#abe95d01360e284b | bogon-guard | row bogon-guard walk.1 => #1 for asn in route.as-path { reject }
 docs/reference/rpol-language.md#abe95d01360e284b | bogon-guard-regex | row bogon-guard-regex walk => #2 accept
@@ -1186,6 +1191,17 @@ crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m08-host-rout
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m09-evpn => deny
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m10-v6-bogon => deny
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | test repeated | p(edges) => permit with set med 2
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | test blocked | guard => deny
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m01-v4-transit => deny
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m02-v4-invalid-long => deny
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m03-v6-tagged => permit
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m04-bare => permit
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m05-internal => permit
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m06-local-as-set => deny
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m07-default => permit
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m08-host-routes => deny
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m09-evpn => permit
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m10-v6-bogon => permit
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy-lp150.rpol | test customer-in-tags-and-sets-lp | customer-in(200) => permit with set local-pref 200; add community 65001:999
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy-lp150.rpol | test customer-in-rejects-transit-aspath | customer-in(200) => deny
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy-lp150.rpol | test customer-in-scrubs-then-continues | customer-in(300) => permit with set local-pref 300; set med 0; add community 65001:999; remove community 65000:666
@@ -2368,6 +2384,18 @@ docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | m07-defaul
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | m08-host-routes => permit
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | m09-evpn => deny
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | m10-v6-bogon => deny
+docs/reference/rpol-language.md#a27a2639e16a5295 | test drops-a-path-through-a-private-asn | drop-transit-loops => deny
+docs/reference/rpol-language.md#a27a2639e16a5295 | test keeps-a-clean-path | drop-transit-loops => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m01-v4-transit => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m02-v4-invalid-long => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m03-v6-tagged => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m04-bare => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m05-internal => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m06-local-as-set => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m07-default => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m08-host-routes => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m09-evpn => permit
+docs/reference/rpol-language.md#a27a2639e16a5295 | drop-transit-loops | m10-v6-bogon => deny
 docs/reference/rpol-language.md#5385c4f5957c146c | test member-accepted | origin-guard => permit
 docs/reference/rpol-language.md#6fb3d78db189b2d7 | authorized-customers | m01-v4-transit => permit
 docs/reference/rpol-language.md#6fb3d78db189b2d7 | authorized-customers | m02-v4-invalid-long => deny

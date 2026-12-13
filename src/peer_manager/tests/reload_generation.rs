@@ -1233,6 +1233,11 @@ async fn exact_equal_generation_retries_each_pending_direction() {
 async fn generation_policy_normalization_preserves_referenced_sets_and_loop_fallback() {
     let prefix_policy = "prefix-set selected { 20.0.0.0/24 }\npolicy members-out { term selected { if route.prefix in selected { accept } } term rest { reject } }";
     let loop_policy = "community-set selected { 65000:1 }\npolicy members-out { term all { for c in route.communities { if c in selected { reject } } accept } }";
+    let paths = r#"as-path-set first { "^65001_" } as-path-set alias { "^65001_" }
+        policy members-out {
+            term one { if route.as-path in first && peer.asn == 1 { reject } }
+            term two { if route.as-path in alias { reject } }
+        }"#;
     for (before, after, compiled_equal) in [
         (
             prefix_policy,
@@ -1249,6 +1254,9 @@ async fn generation_policy_normalization_preserves_referenced_sets_and_loop_fall
             "asn-set selected { 65002 } policy members-out { term t { let x = route.origin-as; if x in selected { reject } accept } }".to_string(),
             false,
         ),
+        (paths, paths.replace("65001", "65002"), false),
+        // Sharing one matcher must not hide the second source name.
+        (paths, paths.replace("alias", "renamed"), false),
         (
             // A constant community binding probes the set at runtime
             // (LAN-2794: a community literal, never a u32).

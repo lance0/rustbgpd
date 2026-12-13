@@ -178,6 +178,13 @@ pub(super) fn retain_installed_policy(
                                 ),
                                 MatchExpr::CommunityInSet(id)
                                 | MatchExpr::CommunityKindInSet(id, _) => !community_named(*id),
+                                MatchExpr::AsPathMatchesSet(id) => !retains_set_name(
+                                    *id,
+                                    &rpol.as_path_sets,
+                                    &rpol.as_path_set_names,
+                                    &compiled.as_path_sets,
+                                    &compiled.as_path_set_names,
+                                ),
                                 MatchExpr::OriginAsInSet(id) | MatchExpr::PeerAsInSet(id)
                                 | MatchExpr::AsPathInSet(_, id) => {
                                     !retains_set_name(

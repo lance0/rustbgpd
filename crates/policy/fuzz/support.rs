@@ -94,11 +94,13 @@ pub fn mixed_chain(recipe: &ChainRecipe) -> PolicyChain {
 prefix-set p { 10.0.0.0/8 ge 16 le 28 }
 community-set c { 65000:1, 65000:2 }
 asn-set a { 64512, 64513 }
+as-path-set paths { "^64512_", "_64513$" }
 dataset asn-set external_asns
 policy donor {
   term indexed {
     if route.prefix in p && route.communities in c && route.origin-as in a
        && route.as-path matches "^64512" && route.origin-as in external_asns
+       && route.as-path in paths
        && route.as-path.first in a && route.as-path.unique-len <= 20 { accept }
   }
   term addresses { if peer.address in p || route.next-hop in p { reject } }
@@ -226,6 +228,7 @@ fn all_ids_resolve(expr: &MatchExpr, compiled: &rustbgpd_policy::ir::CompiledCha
             | MatchExpr::PeerAsInSet(id)
             | MatchExpr::LocalInAsnSet { set: id, .. } => (id.0 as usize) < compiled.asn_sets.len(),
             MatchExpr::AsPathMatches(id) => (id.0 as usize) < compiled.as_path_regexes.len(),
+            MatchExpr::AsPathMatchesSet(id) => (id.0 as usize) < compiled.as_path_sets.len(),
             MatchExpr::InDataset { id, .. } => (id.0 as usize) < compiled.datasets.len(),
             _ => true,
         };

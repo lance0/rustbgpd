@@ -67,7 +67,7 @@ use crate::ir::{
     ForEachNode, LoopSource, MatchExpr, PolicySource, RegexId, SetId, Term, TermAction,
     ValueCmpNode, ValueCmpOp, ValueExpr,
 };
-use crate::sets::{AsnSet, CommunitySet, PrefixSet, PrefixSetEntry, SetStore};
+use crate::sets::{AsPathSet, AsnSet, CommunitySet, PrefixSet, PrefixSetEntry, SetStore};
 
 use super::ast::{
     ActionStmt, CallArg, CmpOp, CommunityArg, CommunityLit, Expr, FnDef, ForSource, IfStmt,
@@ -255,6 +255,9 @@ pub(super) struct Lowerer<'a> {
     prefix_sets: Vec<Arc<PrefixSet>>,
     community_sets: Vec<Arc<CommunitySet>>,
     asn_sets: Vec<Arc<AsnSet>>,
+    as_path_sets: Vec<Arc<AsPathSet>>,
+    as_path_set_names: Vec<Option<String>>,
+    as_path_set_ids: HashMap<String, SetId>,
     as_path_regexes: Vec<Arc<AsPathRegex>>,
     prefix_set_names: Vec<Option<String>>,
     community_set_names: Vec<Option<String>>,
@@ -303,6 +306,7 @@ pub(super) struct SetTables {
     prefix: Vec<Arc<PrefixSet>>,
     community: Vec<Arc<CommunitySet>>,
     asn: Vec<Arc<AsnSet>>,
+    as_path: Vec<Arc<AsPathSet>>,
 }
 
 impl SetTables {
@@ -355,6 +359,13 @@ impl SetTables {
             prefix: prefix_sets,
             community: community_sets,
             asn: asn_sets,
+            as_path: file
+                .as_path_sets
+                .iter()
+                .map(|def| {
+                    store.intern_as_path_set(def.compiled.get().expect("typechecked AS-path set"))
+                })
+                .collect(),
         }
     }
 }
@@ -407,6 +418,9 @@ impl<'a> Lowerer<'a> {
             prefix_sets: tables.prefix.clone(),
             community_sets: tables.community.clone(),
             asn_sets: tables.asn.clone(),
+            as_path_sets: tables.as_path.clone(),
+            as_path_set_names: Vec::new(),
+            as_path_set_ids: HashMap::new(),
             as_path_regexes: Vec::new(),
             prefix_set_names: Vec::new(),
             community_set_names: Vec::new(),
@@ -440,6 +454,11 @@ impl<'a> Lowerer<'a> {
             let id = SetId(u32::try_from(index).expect("fits u32"));
             lowerer.asn_set_names.push(Some(def.name.node.clone()));
             lowerer.asn_set_ids.insert(def.name.node.clone(), id);
+        }
+        for (index, def) in file.as_path_sets.iter().enumerate() {
+            let id = SetId(u32::try_from(index).expect("fits u32"));
+            lowerer.as_path_set_names.push(Some(def.name.node.clone()));
+            lowerer.as_path_set_ids.insert(def.name.node.clone(), id);
         }
         // Regexes are interned lazily at each use site (they can be
         // parameter-dependent via `contains <param>`); the store is
@@ -546,6 +565,8 @@ impl<'a> Lowerer<'a> {
             prefix_sets: self.prefix_sets.clone(),
             community_sets: self.community_sets.clone(),
             asn_sets: self.asn_sets.clone(),
+            as_path_sets: self.as_path_sets.clone(),
+            as_path_set_names: self.as_path_set_names.clone(),
             as_path_regexes: self.as_path_regexes.clone(),
             prefix_set_names: self.prefix_set_names.clone(),
             community_set_names: self.community_set_names.clone(),
@@ -570,6 +591,8 @@ impl<'a> Lowerer<'a> {
             prefix_sets: self.prefix_sets.clone(),
             community_sets: self.community_sets.clone(),
             asn_sets: self.asn_sets.clone(),
+            as_path_sets: self.as_path_sets.clone(),
+            as_path_set_names: self.as_path_set_names.clone(),
             as_path_regexes: self.as_path_regexes.clone(),
             prefix_set_names: self.prefix_set_names.clone(),
             community_set_names: self.community_set_names.clone(),
@@ -601,6 +624,8 @@ impl<'a> Lowerer<'a> {
             prefix_sets: std::mem::take(&mut self.prefix_sets),
             community_sets: std::mem::take(&mut self.community_sets),
             asn_sets: std::mem::take(&mut self.asn_sets),
+            as_path_sets: std::mem::take(&mut self.as_path_sets),
+            as_path_set_names: std::mem::take(&mut self.as_path_set_names),
             as_path_regexes: std::mem::take(&mut self.as_path_regexes),
             prefix_set_names: std::mem::take(&mut self.prefix_set_names),
             community_set_names: std::mem::take(&mut self.community_set_names),
@@ -613,6 +638,8 @@ impl<'a> Lowerer<'a> {
         self.prefix_sets = donor.prefix_sets;
         self.community_sets = donor.community_sets;
         self.asn_sets = donor.asn_sets;
+        self.as_path_sets = donor.as_path_sets;
+        self.as_path_set_names = donor.as_path_set_names;
         self.as_path_regexes = donor.as_path_regexes;
         self.prefix_set_names = donor.prefix_set_names;
         self.community_set_names = donor.community_set_names;
@@ -1193,6 +1220,7 @@ impl<'a> Lowerer<'a> {
                     Field::PeerAddress => {
                         MatchExpr::AddressInSet(AddressField::Peer, self.prefix_set_ids[&set.node])
                     }
+                    Field::AsPath => MatchExpr::AsPathMatchesSet(self.as_path_set_ids[&set.node]),
                     Field::OriginAs => MatchExpr::OriginAsInSet(self.asn_set_ids[&set.node]),
                     Field::PathScalar(field) => {
                         MatchExpr::AsPathInSet(field, self.asn_set_ids[&set.node])

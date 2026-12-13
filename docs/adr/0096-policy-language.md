@@ -556,3 +556,25 @@ With the flag, a callee's cost is linear in its size at each call site.
     flag terms.
   - A call inside a `for` body attributes its hits, coverage and explain
     trace to the enclosing loop term.
+
+## Amendment (2026-12-13): contextual `as-path-set`
+
+The V1 deferral of `as-path-set` is lifted for AS-path regex sets. A
+top-level, contextual `as-path-set NAME { "re", ... }` declaration names
+a group of AS-path regexes in the existing `route.as-path matches`
+dialect, and `route.as-path in NAME` matches when any member matches.
+Members are deduplicated and sorted, so source order and repeated
+spellings do not change the set, and each distinct set compiles to one
+interned `regex::RegexSet` probed with `is_match` rather than a loop
+over separate expressions. Explain names the first
+matching member in canonical (sorted) order. An empty set matches
+nothing.
+
+Limits are 512 pattern strings and 64 KiB of unescaped pattern bytes per
+declaration before deduplication, plus the regex crate's 10 MiB combined
+compiled-size limit; a declaration over any bound is a compile error.
+Entries are strings only: there are no typed members, no as-path-set
+parameters, and no file-backed as-path dataset. The set shares the flat
+set namespace and lint behavior with the other set kinds, and inline
+`matches` is unchanged. Prefer an `asn-set` for a list of origins or
+first ASNs: those probes do not need a rendered path or regex engine.

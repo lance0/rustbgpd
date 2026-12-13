@@ -799,8 +799,10 @@ path = "customers.txt"
              prefix-set edge { 10.0.0.0/8 ge 8 le 32 }\n\
              community-set marked { 65000:1 }\n\
              asn-set origins { 64500 }\n\
+             as-path-set paths { \"^64500_\" }\n\
              policy inbound {\n\
                term customer { if route.prefix in edge && route.communities in marked && route.origin-as in origins && route.origin-as in customers { accept } }\n\
+               term path { if route.as-path in paths { reject } }\n\
                term rest { reject }\n\
              }\n",
         )
@@ -1152,6 +1154,12 @@ import_policy_chain = ["inbound"]
                 .iter()
                 .all(|chain| Arc::ptr_eq(&chain.prefix_sets[0], &prior_compiled[0].prefix_sets[0]))
         );
+        assert!(
+            prior_compiled[1..].iter().all(|chain| Arc::ptr_eq(
+                &chain.as_path_sets[0],
+                &prior_compiled[0].as_path_sets[0]
+            ))
+        );
 
         let unchanged = AcceptedConfigSnapshot::load(&path, Some(&prior)).unwrap();
         let unchanged_dataset = dataset(&unchanged);
@@ -1174,6 +1182,7 @@ import_policy_chain = ["inbound"]
             assert!(Arc::ptr_eq(&old.prefix_sets[0], &new.prefix_sets[0]));
             assert!(Arc::ptr_eq(&old.community_sets[0], &new.community_sets[0]));
             assert!(Arc::ptr_eq(&old.asn_sets[0], &new.asn_sets[0]));
+            assert!(Arc::ptr_eq(&old.as_path_sets[0], &new.as_path_sets[0]));
         }
 
         fs::write(dir.path().join("customers.txt"), "64501\n").unwrap();

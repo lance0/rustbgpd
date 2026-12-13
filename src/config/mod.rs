@@ -7551,6 +7551,8 @@ fn attribute_rpol_term_changes(
         if old.prefix_sets != new.prefix_sets
             || old.community_sets != new.community_sets
             || old.asn_sets != new.asn_sets
+            || old.as_path_sets != new.as_path_sets
+            || old.as_path_set_names != new.as_path_set_names
             || old.as_path_regexes != new.as_path_regexes
             || old.prefix_set_names != new.prefix_set_names
             || old.community_set_names != new.community_set_names
