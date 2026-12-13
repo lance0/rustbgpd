@@ -1024,7 +1024,7 @@ pub fn decode_path_attributes(
 }
 
 /// Like [`decode_path_attributes`] but also returns the number of BGP-LS NLRIs
-/// dropped for out-of-order descriptor TLVs (RFC 9552). The count lets the
+/// dropped for noncanonical descriptors (RFC 9552). The count lets the
 /// session layer observe an otherwise-silent recoverable discard; it never
 /// includes fatal framing/length errors, which still surface as `Err`.
 ///
@@ -1172,7 +1172,7 @@ pub struct RevisedAttributeDecode {
     /// may be retained here for observation alongside its treat-as-withdraw
     /// disposition.
     pub attributes: Vec<PathAttribute>,
-    /// BGP-LS NLRIs dropped for out-of-order descriptor TLVs (RFC 9552).
+    /// BGP-LS NLRIs dropped for noncanonical descriptors (RFC 9552).
     pub bgpls_nlri_discarded: u32,
     /// Malformed attributes recovered without aborting the decode, each with
     /// its RFC 7606 disposition. Empty means the UPDATE was clean.

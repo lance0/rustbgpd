@@ -6574,6 +6574,64 @@ policy client-x {
         }
     }
 
+    /// `ComparePolicy` rejects candidate chains whose combined static loop
+    /// iterations over named ASN sets exceed `MAX_EVAL_COST`.
+    #[test]
+    fn compare_candidates_enforce_static_loop_fuel_budget() {
+        use std::fmt::Write as _;
+
+        let mut source = String::from("asn-set deny_asns { 65501 }\nasn-set s { ");
+        for asn in 1..=4096u32 {
+            if asn > 1 {
+                source.push_str(", ");
+            }
+            write!(source, "{asn}").unwrap();
+        }
+        source.push_str(" }\npolicy p {\n");
+        for i in 0..81 {
+            writeln!(
+                source,
+                "  term t{i} {{ for a in s {{ if a in deny_asns {{ reject }} }} }}"
+            )
+            .unwrap();
+        }
+        source.push_str("}\n");
+
+        let file = rustbgpd_policy::rpol::RpolFile::parse(&source).unwrap();
+        let bindings = rustbgpd_policy::datasets::DatasetBindings::new();
+
+        // Control: three members fit under MAX_EVAL_COST.
+        let three = [("p", Vec::new()), ("p", Vec::new()), ("p", Vec::new())];
+        let mut budget = rustbgpd_policy::compile::ChainNodeBudget::default();
+        compile_compare_candidates(
+            &file,
+            &three,
+            &bindings,
+            &mut rustbgpd_policy::sets::SetStore::new(),
+            &mut |policy| charge_chain_budget(&mut budget, policy),
+        )
+        .unwrap();
+
+        // Four members exceed MAX_EVAL_COST -> INVALID_ARGUMENT.
+        let four = [
+            ("p", Vec::new()),
+            ("p", Vec::new()),
+            ("p", Vec::new()),
+            ("p", Vec::new()),
+        ];
+        let mut budget = rustbgpd_policy::compile::ChainNodeBudget::default();
+        let status = compile_compare_candidates(
+            &file,
+            &four,
+            &bindings,
+            &mut rustbgpd_policy::sets::SetStore::new(),
+            &mut |policy| charge_chain_budget(&mut budget, policy),
+        )
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("MAX_EVAL_COST"), "{status}");
+    }
+
     /// A composed chain whose dataset table exceeds the per-walk pin frame is
     /// refused instead of failing its extra probes closed as rejections.
     #[tokio::test]

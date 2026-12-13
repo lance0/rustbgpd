@@ -5391,6 +5391,165 @@ async fn ipv6_next_hop_override_without_extended_nexthop_uses_the_default_next_h
     }
 }
 
+async fn advertised_hop_case(
+    remote_asn: u32,
+    rs: bool,
+    extended: bool,
+    per_client_best: bool,
+    hop: IpAddr,
+) {
+    let (mut session, rib_rx) = make_test_session_with_rib(65001, remote_asn);
+    session.config.route_server_client = rs;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.negotiated = Some(Arc::new(negotiated_session(remote_asn, extended)));
+    let local = session.publish_export_profile().local_ipv4().unwrap();
+    let (_query_tx, query_rx) = mpsc::channel(8);
+    let manager = rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
+    let task = tokio::spawn(manager.run());
+    let peer = PeerId::from_addr(session.peer_ip);
+    let tx = &session.rib_tx;
+    tx.send(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id: 0,
+        encoder: session.export_encoder.clone(),
+    })
+    .await
+    .unwrap();
+    let (outbound_tx, _rx) = mpsc::channel(16);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 0,
+        peer_asn: remote_asn,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        outbound_tx,
+        export_policy: Some(set_next_hop_import(
+            rustbgpd_policy::NextHopAction::Specific(hop),
+        )),
+        sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        is_ebgp: remote_asn != 65001,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    })
+    .await
+    .unwrap();
+
+    let mut route = make_route(100);
+    route.peer = PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, 9));
+    let prefix = route.prefix;
+    let fallback = hop.is_ipv6() && !extended;
+    let expected = if !fallback {
+        hop
+    } else if remote_asn == 65001 || rs {
+        route.next_hop
+    } else {
+        IpAddr::V4(local)
+    };
+    register_test_source(tx, route.peer, 0).await;
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: route.peer,
+        announced: vec![route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+
+    export::WIRE_HOP_READS.take();
+    check_advertised_hop(tx, peer, prefix, expected, fallback).await;
+    task.abort();
+    assert_eq!(
+        export::WIRE_HOP_READS.take(),
+        if hop.is_ipv6() { 2 } else { 0 }
+    );
+}
+
+async fn check_advertised_hop(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    prefix: Prefix,
+    expected: IpAddr,
+    fallback: bool,
+) {
+    let (reply, explained) = oneshot::channel();
+    tx.send(RibUpdate::ExplainAdvertisedRoute {
+        peer,
+        prefix,
+        rd: None,
+        labeled: false,
+        source: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    let explain = explained.await.unwrap().unwrap();
+    let (reply, page) = oneshot::channel();
+    tx.send(RibUpdate::QueryRoutesPage {
+        scope: rustbgpd_rib::RouteQueryScope::Advertised { peer },
+        accept_releasing: false,
+        live: false,
+        filter: None,
+        after: None,
+        expected_version: None,
+        page_size: 8,
+        reply,
+    })
+    .await
+    .unwrap();
+    let page = page.await.unwrap().unwrap();
+    assert!(explain.already_advertised, "{:?}", explain.gates);
+    assert_eq!(page.routes.len(), 1);
+    assert_eq!(
+        (explain.next_hop, page.routes[0].next_hop),
+        (Some(expected), expected)
+    );
+    assert_eq!(
+        explain
+            .gates
+            .iter()
+            .any(|s| s.detail.contains("requires Extended Next Hop (RFC 8950)")),
+        fallback
+    );
+}
+
+#[tokio::test]
+async fn advertised_ipv4_hop_follows_the_wire_profile() {
+    for per_client_best in [false, true] {
+        advertised_hop_case(
+            65003,
+            false,
+            false,
+            per_client_best,
+            "192.0.2.22".parse().unwrap(),
+        )
+        .await;
+        for (remote_asn, rs) in [(65003, false), (65001, false), (65003, true)] {
+            for extended in [false, true] {
+                advertised_hop_case(
+                    remote_asn,
+                    rs,
+                    extended,
+                    per_client_best,
+                    "2001:db8::1".parse().unwrap(),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// Only an injected route (`RouteOrigin::Local`) turns an unspecified next
 /// hop into next-hop self. A learned route whose import policy set `0.0.0.0`
 /// or `::` keeps that next hop toward iBGP and route-server-client sessions:
