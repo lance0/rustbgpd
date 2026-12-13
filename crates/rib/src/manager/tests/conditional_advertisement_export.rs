@@ -293,6 +293,278 @@ fn conditional_step(explanation: &ExplainAdvertisedRoute) -> &crate::update::Exp
         .expect("conditional advertisement step in the ladder")
 }
 
+fn vrps(prefix: Ipv4Prefix, origins: &[u32]) -> RibUpdate {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(VrpTable::new(
+            origins
+                .iter()
+                .map(|&origin_asn| VrpEntry {
+                    prefix: prefix.addr.into(),
+                    prefix_len: prefix.len,
+                    max_len: prefix.len,
+                    origin_asn,
+                })
+                .collect(),
+        )),
+        delta: None,
+        admission: None,
+    }
+}
+
+fn validation_set(settle: Duration) -> ConditionalAdvertisementSet {
+    let mut set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    set.condition_prefixes = [condition(), other()]
+        .map(|p| rustbgpd_policy::sets::PrefixSetEntry::exact(v4(p)))
+        .to_vec();
+    set.condition_policy = Some(rpol(
+        "policy c { term v { if route.rpki == valid { accept } } term rest { reject } }",
+        "c",
+    ));
+    set.settle_time = settle;
+    install_set(set, &[TARGET])
+}
+
+fn validation_gate(settle: Duration) -> RibManager {
+    manager_with(validation_set(settle))
+}
+
+#[tokio::test(start_paused = true)]
+async fn validation_move_of_the_only_match_never_withdraws_the_controlled_route() {
+    for filler in [0, 1100_u32] {
+        let mut m = validation_gate(Duration::ZERO);
+        m.handle_update(vrps(condition(), &[65001]));
+        let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
+        let mut rows = vec![mk(condition())];
+        rows.extend((0..filler).map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32))));
+        rows.extend([mk(other()), mk(controlled())]);
+        announce(&mut m, SOURCE, rows);
+        let mut out = peer_up(&mut m, TARGET, Shape::default());
+        resync(&mut m);
+        assert!(drain(&mut out).announced.contains(&(v4(controlled()), 0)));
+        m.handle_update(vrps(other(), &[65001]));
+        loop {
+            resync(&mut m);
+            let w = drain(&mut out);
+            assert!(!w.withdrawn.contains(&(v4(controlled()), 0)), "{w:?}");
+            if !m.advance_validation_walk() {
+                break;
+            }
+        }
+        assert!(has(&m, TARGET, controlled()));
+    }
+}
+
+/// Both complete tables have exactly one match. The first page loses it
+/// before the last page finds the replacement, twice before the timer fires.
+#[tokio::test(start_paused = true)]
+async fn validation_moving_match_preserves_the_running_settle_interval() {
+    #[derive(Debug)]
+    enum DuringWalk {
+        NoChange,
+        Restore,
+        Reload,
+    }
+    use DuringWalk::{NoChange, Reload, Restore};
+
+    for action in [NoChange, Restore, Reload] {
+        let set = validation_set(SETTLE);
+        let mut m = manager_with(set.clone());
+        m.handle_update(vrps(condition(), &[65001]));
+        let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
+        let mut rows = vec![mk(condition())];
+        rows.extend(
+            (0..1100_u32).map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32))),
+        );
+        rows.extend([mk(other()), mk(controlled())]);
+        announce(&mut m, SOURCE, rows);
+        let start = tokio::time::Instant::now();
+        let due = start + SETTLE;
+        assert_eq!(m.next_conditional_advertisement_deadline(), Some(due));
+        for (index, target) in [other(), condition(), other()].into_iter().enumerate() {
+            advance(Duration::from_secs(1)).await;
+            m.handle_update(vrps(target, &[65001]));
+            assert!(m.validation_walk.is_some());
+            match action {
+                NoChange => {}
+                Restore => {
+                    let capture = m.handle_install_conditional_advertisements(
+                        ConditionalAdvertisementSet::default(),
+                        &[],
+                    );
+                    m.handle_restore_conditional_advertisements(capture);
+                }
+                Reload => {
+                    // The unchanged install reuses the definition. A source
+                    // context edit in the same reload forces a live rescan.
+                    m.handle_install_conditional_advertisements(set.clone(), &[]);
+                    m.reobserve_conditional_advertisement_source(ip(SOURCE));
+                }
+            }
+            if index == 2 {
+                advance(Duration::from_secs(2)).await;
+                assert_eq!(
+                    m.fire_conditional_advertisement_timers(due),
+                    Vec::<Arc<str>>::new()
+                );
+            }
+            while m.advance_validation_walk() {}
+            assert_eq!(
+                m.next_conditional_advertisement_deadline(),
+                Some(due),
+                "{action:?}"
+            );
+            assert_eq!(
+                m.conditional_advertisement_status()[0].observed_for,
+                start.elapsed()
+            );
+        }
+        assert_eq!(m.fire_conditional_advertisement_timers(due).len(), 1);
+        assert_eq!(applied(&m), "advertise");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn validation_aspa_condition_waits_for_the_complete_sweep() {
+    use rustbgpd_rpki::{AspaRecord, AspaTable};
+    let mut set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    set.condition_prefixes = [condition(), other()]
+        .map(|p| rustbgpd_policy::sets::PrefixSetEntry::exact(v4(p)))
+        .to_vec();
+    set.condition_policy = Some(rpol(
+        "policy c { term v { if route.aspa == valid { accept } } term rest { reject } }",
+        "c",
+    ));
+    set.settle_time = Duration::ZERO;
+    let mut m = manager_with(install_set(set, &[TARGET]));
+    let cache = |provider| RibUpdate::AspaTableUpdate {
+        table: Arc::new(AspaTable::new(vec![AspaRecord {
+            customer_asn: 65003,
+            provider_asns: vec![provider],
+        }])),
+        changed_customer_asns: None,
+        admission: None,
+    };
+    let mk = |p, provider| {
+        let mut r = make_route_with_as_path(p, SOURCE, vec![provider, 65003]);
+        r.aspa_context =
+            crate::route::AspaContextId::intern(rustbgpd_wire::AspaValidationContext {
+                neighbor_asn: Some(provider),
+                local_role: None,
+                first_as_check_exempt: false,
+            });
+        r
+    };
+    m.handle_update(cache(65001));
+    let mut rows = vec![mk(condition(), 65001)];
+    rows.extend((0..1100_u32).map(|n| make_indexed_route(n, SOURCE)));
+    rows.extend([mk(other(), 65002), mk(controlled(), 65002)]);
+    announce(&mut m, SOURCE, rows);
+    let mut out = peer_up(&mut m, TARGET, Shape::default());
+    resync(&mut m);
+    assert!(drain(&mut out).announced.contains(&(v4(controlled()), 0)));
+    m.handle_update(cache(65002));
+    assert!(m.validation_walk.is_some());
+    resync(&mut m);
+    while m.advance_validation_walk() {
+        resync(&mut m);
+    }
+    assert!(!drain(&mut out).withdrawn.contains(&(v4(controlled()), 0)));
+    m.handle_update(cache(65004));
+    while m.advance_validation_walk() {}
+    resync(&mut m);
+    assert!(drain(&mut out).withdrawn.contains(&(v4(controlled()), 0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn validation_freezes_armed_condition_through_input_and_departure() {
+    let mut m = validation_gate(SETTLE);
+    m.handle_update(vrps(condition(), &[65001]));
+    announce(
+        &mut m,
+        SOURCE,
+        vec![make_route_with_as_path(condition(), SOURCE, vec![65001])],
+    );
+    announce(
+        &mut m,
+        SOURCE2,
+        (0..2200_u32)
+            .map(|n| {
+                make_route_with_as_path(
+                    Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32),
+                    SOURCE2,
+                    vec![65001],
+                )
+            })
+            .chain([make_route_with_as_path(controlled(), SOURCE2, vec![65001])])
+            .collect(),
+    );
+    let mut out = peer_up(&mut m, TARGET, Shape::default());
+    resync(&mut m);
+    drain(&mut out);
+    assert!(m.next_conditional_advertisement_deadline().is_some());
+    m.handle_update(vrps(condition(), &[65001]));
+    assert!(m.validation_walk.is_some());
+    assert!(m.next_conditional_advertisement_deadline().is_none());
+    elapse(&mut m, SETTLE).await;
+    assert!(!has(&m, TARGET, controlled()));
+    m.handle_update(RibUpdate::PeerDown {
+        peer: ip(SOURCE),
+        session_id: 0,
+    });
+    drain_source_departure(&mut m);
+    announce(
+        &mut m,
+        SOURCE2,
+        vec![make_route_with_as_path(condition(), SOURCE2, vec![65001])],
+    );
+    assert!(m.next_conditional_advertisement_deadline().is_none());
+    while m.advance_validation_walk() {}
+    elapse(&mut m, JUST_BEFORE_SETTLE).await;
+    assert!(!has(&m, TARGET, controlled()));
+    elapse(&mut m, Duration::from_millis(1)).await;
+    assert!(has(&m, TARGET, controlled()));
+}
+
+#[test]
+fn validation_changed_loser_reaches_add_path_when_the_best_does_not_change() {
+    let mut m = manager_with(ConditionalAdvertisementSet::default());
+    let key = condition();
+    m.handle_update(vrps(key, &[65001]));
+    let announce_from = |m: &mut RibManager, source, asns| {
+        announce(m, source, vec![make_route_with_as_path(key, source, asns)]);
+    };
+    announce_from(&mut m, SOURCE, vec![65001]);
+    announce_from(&mut m, SOURCE2, vec![65002, 65003]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut up = registration_with_sender(ip(TARGET), 1, tx);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        peer_asn,
+        export_policy,
+        add_path_send_families,
+        add_path_send_max,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = ipv4_sendable();
+    *peer_asn = 65100;
+    *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
+    *add_path_send_max = 2;
+    *export_policy = Some(rpol(
+        "policy p { term v { if route.rpki == valid { accept } } term rest { reject } }",
+        "p",
+    ));
+    m.handle_update(up);
+    drain_resync_ticks(&mut m);
+    assert_eq!(drain(&mut rx).announced.len(), 1);
+    m.handle_update(vrps(key, &[65001, 65003]));
+    assert_eq!(m.loc_rib.get(&v4(key)).unwrap().peer, ip(SOURCE));
+    assert_eq!(drain(&mut rx).announced.len(), 1);
+}
+
 /// `advertise_if = "present"`: the controlled route follows the condition with
 /// exact withdrawals and re-advertisements after each settle window; other
 /// routes never move.
@@ -1159,11 +1431,11 @@ async fn dataset_swap_reaches_both_predicates() {
             le: None,
         })))
     };
-    let dataset_policy = |name: &str, handle: &Arc<DatasetHandle>| {
+    let dataset_policy = |name: &str, handle: &Arc<DatasetHandle>, extra: &str| {
         let mut bindings = DatasetBindings::new();
         bindings.insert(Arc::clone(handle));
         let compiled = RpolFile::parse(&format!(
-            "dataset prefix-set {name}\npolicy p {{ term t {{ if route.prefix in {name} {{ accept }} reject }} }}"
+            "dataset prefix-set {name}\npolicy p {{ term t {{ if route.prefix in {name}{extra} {{ accept }} reject }} }}"
         ))
         .unwrap()
         .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
@@ -1185,11 +1457,11 @@ async fn dataset_swap_reaches_both_predicates() {
         data(Some(condition())),
     ));
     let mut definition = definition(
-        dataset_policy("controlled", &advertised_set),
+        dataset_policy("controlled", &advertised_set, ""),
         ConditionalAdvertiseIf::Present,
     );
-    definition.condition_policy = Some(dataset_policy("primary", &condition_set));
-    let mut manager = manager_with(install_set(definition, &[TARGET]));
+    definition.condition_policy = Some(dataset_policy("primary", &condition_set, ""));
+    let mut manager = manager_with(install_set(definition.clone(), &[TARGET]));
     announce(
         &mut manager,
         SOURCE,
@@ -1224,6 +1496,36 @@ async fn dataset_swap_reaches_both_predicates() {
     );
     elapse(&mut manager, SETTLE).await;
     assert_eq!(drain(&mut rx), wire(&[], &[(controlled(), 0)]));
+
+    // Hold a changed definition for publication. Only the last validation
+    // page makes the published dataset's matching route valid.
+    let mut manager = open_walk();
+    definition.condition_policy = Some(dataset_policy(
+        "primary",
+        &condition_set,
+        " && route.rpki == valid",
+    ));
+    let swapping = ["primary".to_string()];
+    manager
+        .handle_install_conditional_advertisements(install_set(definition, &[TARGET]), &swapping);
+    condition_set.refresh(data(Some(condition())));
+    manager.handle_reobserve_conditional_advertisement_datasets(&swapping, &[Arc::from(NAME)]);
+    assert_eq!(applied(&manager), "suppress");
+    while manager.advance_validation_walk() {}
+    assert_eq!(applied(&manager), "advertise");
+    assert_eq!(manager.next_conditional_advertisement_deadline(), None);
+
+    // A dataset-only change still takes effect, but unlike the new
+    // definition above it owes a full interval after validation finishes.
+    manager.handle_update(vrps(condition(), &[65001]));
+    assert!(manager.validation_walk.is_some());
+    condition_set.refresh(data(None));
+    manager.handle_reobserve_conditional_advertisement_datasets(&swapping, &[]);
+    while manager.advance_validation_walk() {}
+    elapse(&mut manager, JUST_BEFORE_SETTLE).await;
+    assert_eq!(applied(&manager), "advertise");
+    elapse(&mut manager, Duration::from_millis(1)).await;
+    assert_eq!(applied(&manager), "suppress");
 }
 
 /// The actor's own run loop: the settle timer fires, the transition marks
@@ -1570,4 +1872,239 @@ async fn a_defined_conditional_advertisement_keeps_the_queue_in_arrival_order() 
         passed == 0.0,
         "an UPDATE passed the condition holder's session end"
     );
+}
+
+/// A reload installs a new condition while a validation walk is open.
+/// The condition holds before, during and after it; without a walk the
+/// install applies it at once and the client never loses the route.
+fn install_condition(walk: bool) -> Wire {
+    let mut manager = manager_with(ConditionalAdvertisementSet::default());
+    let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
+    let mut rows = vec![mk(condition()), mk(controlled())];
+    rows.extend((0..1100_u32).map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32))));
+    announce(&mut manager, SOURCE, rows);
+    let mut out = peer_up(&mut manager, TARGET, Shape::default());
+    resync(&mut manager);
+    assert!(drain(&mut out).announced.contains(&(v4(controlled()), 0)));
+    if walk {
+        manager.handle_update(vrps(condition(), &[65001]));
+        assert!(manager.validation_walk.is_some());
+    }
+    let set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    manager.handle_install_conditional_advertisements(install_set(set, &[TARGET]), &[]);
+    resync(&mut manager);
+    let wire = drain(&mut out);
+    assert!(has(&manager, TARGET, controlled()));
+    wire
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_installed_condition_applies_at_once() {
+    let wire = install_condition(false);
+    assert!(!wire.withdrawn.contains(&(v4(controlled()), 0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_condition_installed_during_a_validation_walk_applies_at_once() {
+    let wire = install_condition(true);
+    assert!(
+        !wire.withdrawn.contains(&(v4(controlled()), 0)),
+        "withdrawn by a true condition"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn validation_corrects_a_new_condition_on_the_last_page_without_debounce() {
+    let mut manager = open_walk();
+    manager.handle_install_conditional_advertisements(verdict_set(), &[]);
+    assert_eq!(applied(&manager), "suppress");
+    while manager.advance_validation_walk() {}
+    assert_eq!(applied(&manager), "advertise");
+    assert_eq!(manager.next_conditional_advertisement_deadline(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn validation_keeps_an_untouched_conditions_original_deadline() {
+    let mut manager = validation_gate(SETTLE);
+    manager.handle_update(vrps(condition(), &[65001]));
+    let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
+    let mut rows = vec![mk(condition()), mk(controlled())];
+    rows.extend((0..1100_u32).map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32))));
+    announce(&mut manager, SOURCE, rows);
+    let deadline = manager.next_conditional_advertisement_deadline().unwrap();
+    advance(Duration::from_secs(1)).await;
+    manager.handle_update(vrps(condition(), &[65001]));
+    assert!(manager.validation_walk.is_some());
+    while manager.advance_validation_walk() {}
+    assert_eq!(
+        manager.next_conditional_advertisement_deadline(),
+        Some(deadline)
+    );
+}
+
+/// End-of-RIB releases a held family while a validation walk is
+/// open. The startup condition must settle after it, as without the walk.
+async fn release_condition(walk: bool, settle: Duration) -> String {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let mut set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    let first = Ipv4Prefix::new([10, 1, 0, 0].into(), 24);
+    set.condition_prefixes = vec![rustbgpd_policy::sets::PrefixSetEntry::exact(v4(first))];
+    set.condition_policy = None;
+    set.settle_time = settle;
+    let (tx, rx) = mpsc::channel(64);
+    let mut manager = super::paced_selection_release::gated_source(rx)
+        .with_conditional_advertisements(install_set(set, &[TARGET]));
+    let source = super::paced_selection_release::SOURCE;
+    let mk = |p: Ipv4Prefix| {
+        let mut r = make_route_with_as_path(p, source, vec![65001]);
+        r.path_id = 0;
+        r
+    };
+    let mut rows = vec![mk(first), mk(controlled())];
+    rows.extend((0..3000_u32).map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32))));
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(source),
+        session_id: 1,
+        announced: rows,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    if walk {
+        let table = Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: IpAddr::V4([11, 0, 0, 0].into()),
+            prefix_len: 8,
+            max_len: 32,
+            origin_asn: 65001,
+        }]));
+        manager.handle_update(RibUpdate::RpkiCacheUpdate {
+            table,
+            delta: None,
+            admission: None,
+        });
+        assert!(manager.validation_walk.is_some());
+    }
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(source),
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    assert!(manager.release_owns_selection());
+    let actor = tokio::spawn(manager.run_actor());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    drop(tx);
+    let manager = actor.await.unwrap();
+    assert!(manager.loc_rib.len() > 3000);
+    manager.conditional_advertisement_status()[0]
+        .applied
+        .to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_released_family_settles_its_startup_condition() {
+    for s in [0, 5] {
+        assert_eq!(
+            release_condition(false, Duration::from_secs(s)).await,
+            "advertise"
+        );
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_family_released_during_a_validation_walk_settles_its_startup_condition() {
+    for s in [0, 5] {
+        assert_eq!(
+            release_condition(true, Duration::from_secs(s)).await,
+            "advertise",
+            "settle {s} s"
+        );
+    }
+}
+
+fn verdict_set() -> ConditionalAdvertisementSet {
+    let mut set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    set.condition_policy = Some(rpol(
+        "policy c { term v { if route.rpki == valid { accept } } term rest { reject } }",
+        "c",
+    ));
+    install_set(set, &[TARGET])
+}
+
+/// A walk over 1,102 routes; the condition becomes valid on its last page.
+fn open_walk() -> RibManager {
+    let mut manager = manager_with(ConditionalAdvertisementSet::default());
+    let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
+    let mut rows = (0..1100_u32)
+        .map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32)))
+        .collect::<Vec<_>>();
+    rows.extend([mk(condition()), mk(controlled())]);
+    announce(&mut manager, SOURCE, rows);
+    manager.handle_update(vrps(condition(), &[65001]));
+    assert!(manager.validation_walk.is_some());
+    manager
+}
+
+fn applied(m: &RibManager) -> String {
+    m.conditional_advertisement_status()[0].applied.to_string()
+}
+
+/// A capture taken during the walk and restored after it.
+#[tokio::test(start_paused = true)]
+async fn a_condition_restored_after_the_walk_is_corrected_at_once() {
+    let mut m = open_walk();
+    m.handle_install_conditional_advertisements(verdict_set(), &[]);
+    let capture =
+        m.handle_install_conditional_advertisements(ConditionalAdvertisementSet::default(), &[]);
+    while m.advance_validation_walk() {}
+    m.handle_restore_conditional_advertisements(capture);
+    assert_eq!(applied(&m), "advertise");
+    withdraw(&mut m, SOURCE, condition());
+    assert_eq!(applied(&m), "advertise", "skipped its settle wait");
+    assert!(m.next_conditional_advertisement_deadline().is_some());
+}
+
+/// The same, with no observation change between capture and restore.
+#[tokio::test(start_paused = true)]
+async fn a_condition_restored_after_the_walk_settles_its_next_change() {
+    let mut m = open_walk();
+    let mut set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    set.condition_policy = None;
+    m.handle_install_conditional_advertisements(install_set(set, &[TARGET]), &[]);
+    let capture =
+        m.handle_install_conditional_advertisements(ConditionalAdvertisementSet::default(), &[]);
+    while m.advance_validation_walk() {}
+    m.handle_restore_conditional_advertisements(capture);
+    assert_eq!(applied(&m), "advertise");
+    withdraw(&mut m, SOURCE, condition());
+    assert_eq!(applied(&m), "advertise", "skipped its settle wait");
+}
+
+/// A second edit keeps the correction; retiring cancels it.
+#[tokio::test(start_paused = true)]
+async fn a_second_edit_during_the_walk_is_corrected_at_once_and_then_settles() {
+    let mut m = open_walk();
+    m.handle_install_conditional_advertisements(verdict_set(), &[]);
+    assert_eq!(applied(&m), "suppress");
+    let mut second = verdict_set();
+    second.definitions[0].settle_time = Duration::from_secs(9);
+    m.handle_install_conditional_advertisements(second.clone(), &[]);
+    // Unchanged content keeps the pending correction.
+    m.handle_install_conditional_advertisements(second, &[]);
+    while m.advance_validation_walk() {}
+    assert_eq!(applied(&m), "advertise");
+    assert_eq!(m.next_conditional_advertisement_deadline(), None);
+    withdraw(&mut m, SOURCE, condition());
+    assert_eq!(applied(&m), "advertise", "skipped its settle wait");
+
+    let mut m = open_walk();
+    m.handle_install_conditional_advertisements(verdict_set(), &[]);
+    let mut gone = verdict_set();
+    gone.definitions[0].retiring = true;
+    m.handle_install_conditional_advertisements(gone, &[]);
+    while m.advance_validation_walk() {}
+    assert_eq!(m.next_conditional_advertisement_deadline(), None);
 }
