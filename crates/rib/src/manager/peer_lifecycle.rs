@@ -760,6 +760,7 @@ impl RibManager {
     /// removes the routes.
     fn abort_retention(&mut self, peer: PeerId, successor: Option<PeerId>) {
         self.retention_owner.remove(&peer);
+        self.llgr_expired_before_sync.remove(&peer);
         if self.gr_peers.remove(&peer).is_some() {
             self.gr_stale_deadlines.remove(&peer);
             self.gr_stale_timers.remove(&peer);
@@ -1478,6 +1479,7 @@ impl RibManager {
     pub(super) fn handle_release_peer(&mut self, peer: PeerId) {
         self.forget_helper_stale_exempt(peer);
         self.retention_owner.remove(&peer);
+        self.llgr_expired_before_sync.remove(&peer);
         self.superseded_session.remove(&peer);
         if !peer.release() {
             debug!(%peer, "release of a handle that was not live");
@@ -2556,7 +2558,7 @@ impl RibManager {
             if let Some(previous_session_id) = self.current_session_id(peer) {
                 self.carry_helper_stale_exempt(peer, previous_session_id);
             }
-            let retired_context = self
+            let mut retired_context = self
                 .live_sessions
                 .get(&peer)
                 .filter(|_| retires_registered)
@@ -2568,14 +2570,27 @@ impl RibManager {
                 .and_then(|record| record.gr_context.clone());
             // The decision its own end applies, which may arrive later and
             // be discarded. With nothing to retain that end is a `PeerDown`.
-            let phases = retired_context.as_ref().map(|context| {
-                crate::update::retention_phases(
+            let phases = retired_context.as_mut().map(|context| {
+                self.reset_retention_phases(
+                    peer,
                     context.peer_restart_time,
-                    context.peer_gr_families.clone(),
-                    &context.peer_llgr_families,
+                    std::mem::take(&mut context.peer_gr_families),
+                    &mut context.peer_llgr_families,
                     context.local_llgr_stale_time,
                 )
             });
+            // Without a staged OPEN the waiters themselves are the fallback
+            // retention list. The same original deadline applies.
+            if retires_registered
+                && phases.is_none()
+                && let Some(expired) = self.llgr_expired_before_sync.remove(&peer)
+                && let Some(awaiting) = self.gr_peers.get_mut(&peer)
+            {
+                awaiting.retain(|family| !expired.contains(family));
+                if awaiting.is_empty() && !self.llgr_peers.contains_key(&peer) {
+                    self.abort_retention(peer, self.label_successor(peer));
+                }
+            }
             if phases
                 .as_ref()
                 .is_some_and(|(gr, llgr_only)| gr.is_empty() && llgr_only.is_empty())

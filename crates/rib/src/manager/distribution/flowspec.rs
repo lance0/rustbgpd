@@ -425,6 +425,7 @@ impl RibManager {
             };
             if Self::flowspec_pre_policy_stop(
                 best,
+                target_peer,
                 peer_is_rr_client,
                 target_is_ebgp,
                 interpret_rfc1997,
@@ -485,6 +486,7 @@ impl RibManager {
         };
         if let Some(code) = Self::flowspec_pre_policy_stop(
             best,
+            peer,
             &self.peer_is_rr_client,
             self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
             self.peer_interpret_rfc1997.contains(&peer),
@@ -544,6 +546,7 @@ impl RibManager {
     )]
     pub(in crate::manager) fn flowspec_pre_policy_stop(
         best: &crate::route::FlowSpecRoute,
+        target_peer: PeerId,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         target_is_ebgp: bool,
         interpret_rfc1997: bool,
@@ -552,6 +555,9 @@ impl RibManager {
         sendable: Option<&Vec<(Afi, Safi)>>,
         llgr: Option<&Vec<(Afi, Safi)>>,
     ) -> Option<&'static str> {
+        if best.peer == target_peer {
+            return Some("split_horizon");
+        }
         let fs_family = best.family();
         if !sendable.is_some_and(|f| f.contains(&fs_family)) {
             return Some("family_not_sendable");

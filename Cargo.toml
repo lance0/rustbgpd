@@ -233,6 +233,7 @@ path = "src/main.rs"
 bench = false
 
 [dev-dependencies]
+rustbgpd-policy = { workspace = true, features = ["test-support"] }
 rustbgpd-rib = { workspace = true, features = ["bench-internals"] }
 rustbgpd-transport = { workspace = true, features = ["test-support"] }
 bgpkit-parser = { version = "=0.22.0", default-features = false, features = ["parser"] }

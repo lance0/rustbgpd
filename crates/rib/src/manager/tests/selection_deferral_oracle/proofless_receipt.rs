@@ -32,6 +32,73 @@ fn inject_path(prefix: usize, path: usize) -> Op {
     }
 }
 
+#[test]
+fn replay_missed_host_replacement_before_the_refusal() {
+    let hold = [
+        inject_path(1, 1),
+        Op::Backpressure(true),
+        injected(2, true),
+        inject_path(1, 1),
+        Op::RefuseProof {
+            required: true,
+            cause: RefusalCause::Allocation,
+        },
+        Op::Drain,
+    ];
+    for per_client_best in [false, true] {
+        assert_eq!(
+            failure(refusal_config(per_client_best, false), &[], &hold),
+            None
+        );
+    }
+}
+
+/// The writer can miss the replacement before the hold starts, or on the
+/// private path before it joins a group. Neither pass records the key, so the
+/// hold start or the regroup baseline must owe it, once.
+#[test]
+fn replay_host_replacement_missed_before_the_hold_or_a_join() {
+    let miss = [Op::Backpressure(true), injected(2, true), inject_path(1, 1)];
+    let slow = |on| Op::Regroup {
+        kind: RegroupKind::Slow,
+        on,
+    };
+    let refused = [
+        Op::RefuseProof {
+            required: true,
+            cause: RefusalCause::Allocation,
+        },
+        Op::Drain,
+    ];
+    let mut before_hold = vec![inject_path(1, 1)];
+    before_hold.extend(miss.clone());
+    let mut before_join = vec![inject_path(1, 1), slow(true)];
+    before_join.extend(miss);
+    before_join.push(slow(false));
+    before_join.extend(refused.clone());
+    for per_client_best in [false, true] {
+        for (setup, hold) in [(&before_hold[..], &refused[..]), (&[], &before_join)] {
+            let mut harness = Harness::new(refusal_config(per_client_best, false));
+            let rt = Rc::clone(&harness.rt);
+            let _clock = rt.enter();
+            start_hold(&mut harness, setup).unwrap();
+            for op in hold {
+                harness.apply(op);
+                harness.observe().unwrap();
+            }
+            harness.drain().unwrap();
+            harness.check_hold(true).unwrap();
+            let sent = harness.observed_body_envelopes;
+            harness.manager.mark_outbound_dirty(peer_v4(OBSERVER));
+            harness.manager.distribute_resync_request();
+            harness.drain().unwrap();
+            assert_eq!(harness.observed_body_envelopes, sent, "replayed twice");
+            harness.release().unwrap();
+            harness.check_converged().unwrap();
+        }
+    }
+}
+
 /// The generated case: a limit refusal, a local host sent on the successor
 /// session and then deleted, a Slow move to the private path, and a new
 /// local host at the same prefix. The deletion must leave the receipt
@@ -141,6 +208,31 @@ fn private_successor_joining_a_group_lets_a_new_exempt_host_through_the_hold() {
                 panic!("{cause:?}, per-client-best={per_client_best}: {reason}")
             });
         }
+    }
+}
+
+/// The join succeeds. Only the next resync or send runs out of proof space.
+#[test]
+fn refusal_after_private_rejoin_still_delivers_a_new_host_during_the_hold() {
+    for cause in [RefusalCause::PeerLimit, RefusalCause::DaemonLimit] {
+        let hold = [
+            per_peer_policy(true),
+            reconnect(false),
+            per_peer_policy(false),
+            Op::RefuseProof {
+                required: false,
+                cause,
+            },
+            injected(0, false),
+            Op::Drain,
+        ];
+        run_required(
+            refusal_config(false, false),
+            &[received(1)],
+            &hold,
+            Require::exempt_row(0).with_grouped(true).with_cause(cause),
+        )
+        .unwrap();
     }
 }
 

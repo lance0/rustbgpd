@@ -323,12 +323,10 @@ impl RibManager {
             if prev_gid.is_none() {
                 self.seed_dirty_private_join_proof(peer);
             }
-            // Counts need no proof memory, so they outlive a refused capture.
-            // Without them the RIB cannot prove any new blackhole absent
-            // from this writer until the hold releases.
-            if let Some(counts) = private_receipt
-                && self.admission_proof_refused(peer)
-            {
+            // Keep the exact counts even if capture succeeded: the next
+            // announcement can exhaust proof space after we release the
+            // private table below.
+            if let Some(counts) = private_receipt {
                 self.set_initial_group_admitted_counts(peer, counts);
             }
         }

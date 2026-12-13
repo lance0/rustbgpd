@@ -586,6 +586,39 @@ async fn reconcile_changed_peer_reaps_metrics_when_replacement_add_fails() {
 }
 
 #[tokio::test]
+async fn reconcile_changed_peer_failed_start_with_gshut_is_a_known_removal() {
+    use rustbgpd_api::peer_types::{
+        PeerReconcileAuthority, PeerReconcileEffect, ReconcileFailureKind,
+    };
+
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let peer = key(addr);
+    let mut changed = make_config(addr, 65002);
+    mgr.add_peer(changed.clone(), false).await.unwrap();
+    mgr.set_graceful_shutdown(Some(peer.clone()), true)
+        .await
+        .unwrap();
+
+    changed.hold_time = Some(30);
+    mgr.fail_next_peer_start = true;
+    let result = mgr
+        .reconcile_peers(Vec::new(), Vec::new(), vec![changed])
+        .await;
+
+    assert!(!mgr.fail_next_peer_start);
+    assert!(!mgr.peers.contains_key(&peer));
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].kind, ReconcileFailureKind::ChangeAdd);
+    assert_eq!(result.failures[0].peer, peer);
+    assert_eq!(
+        result.effects,
+        [PeerReconcileEffect::RemovedForFailedReplacement(peer)]
+    );
+    assert_eq!(result.authority, PeerReconcileAuthority::Known);
+}
+
+#[tokio::test]
 async fn reconcile_changed_peer_failed_replacement_preserves_scoped_sibling() {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);

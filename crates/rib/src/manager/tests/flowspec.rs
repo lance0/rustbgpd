@@ -2153,6 +2153,73 @@ fn receive_flowspec(manager: &mut RibManager, source: PeerId, routes: Vec<FlowSp
     drain_route_chunks(manager);
 }
 
+fn check_flowspec_source_split_horizon(rr: bool) {
+    let (_tx, rx) = mpsc::channel(64);
+    let cluster = rr.then_some(Ipv4Addr::new(10, 0, 0, 254));
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+    let [a, b] = [1, 2].map(|n| Ipv4Addr::new(10, 0, 0, n));
+    let [mut to_a, mut to_b] = [a, b].map(|addr| {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut up = registration_with_sender(peer_v4(addr), 0, tx);
+        let RibUpdate::PeerUp {
+            sendable_families,
+            is_ebgp,
+            route_reflector_client,
+            peer_router_id,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = ipv4_flowspec_sendable();
+        *is_ebgp = !rr;
+        *route_reflector_client = rr;
+        *peer_router_id = addr;
+        manager.handle_update(up);
+        assert_eq!(rx.try_recv().unwrap().end_of_rib, ipv4_flowspec_sendable());
+        rx
+    });
+    let [mut first, mut second] = [a, b].map(make_flowspec_route);
+    if rr {
+        first.origin_type = crate::route::RouteOrigin::Ibgp;
+        second.origin_type = crate::route::RouteOrigin::Ibgp;
+    }
+    let key = first.selection_key();
+    let (a, b) = (peer_v4(a), peer_v4(b));
+    receive_flowspec(&mut manager, a, vec![first]);
+    assert_eq!(to_b.try_recv().unwrap().flowspec_announce[0].peer, a);
+    assert!(manager.adj_ribs_out[&a].get_flowspec(&key).is_none());
+    assert!(matches!(
+        to_a.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let best = manager.loc_rib.get_flowspec(&key).unwrap();
+    assert_eq!(
+        manager.explain_flowspec_export(a, best).unwrap_err().code,
+        "split_horizon"
+    );
+    manager.send_route_refresh_response(a, Afi::Ipv4, Safi::FlowSpec);
+    let refresh = to_a.try_recv().unwrap();
+    assert_eq!(refresh.end_of_rib, ipv4_flowspec_sendable());
+    assert_eq!(refresh.flowspec_announce.len(), 0);
+
+    // When the winner changes, withdraw the former winner from its new source.
+    second.attributes = AttrSet::new(vec![PathAttribute::LocalPref(200)]);
+    receive_flowspec(&mut manager, b, vec![second]);
+    assert_eq!(to_a.try_recv().unwrap().flowspec_announce[0].peer, b);
+    assert_eq!(to_b.try_recv().unwrap().flowspec_withdraw, vec![key]);
+}
+
+#[test]
+fn flowspec_source_split_horizon_rr_clients() {
+    check_flowspec_source_split_horizon(true);
+}
+
+#[test]
+fn flowspec_source_split_horizon_ebgp() {
+    check_flowspec_source_split_horizon(false);
+}
+
 const EXPORT_ADDED: u32 = 0xFDE9_0063; // 65001:99
 
 /// A manager with a registered `FlowSpec` source and `targets` whose export
