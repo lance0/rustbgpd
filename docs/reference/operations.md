@@ -2237,6 +2237,14 @@ Each fallback carries one cause, the `cause` label of
 | `allocation_failure` | A proof allocation or checked capacity calculation failed |
 | `missing_proof` | No complete pre-commit proof or valid admitted batch existed for the missed delivery. This is the ordinary outcome of some missed sends, not resource pressure |
 
+During a restart hold, if a client's sent-route record cannot grow after an
+export policy change, an update that needs more space waits as a unit, including
+any withdrawals in it. The wait can last for the remaining selection window
+(`gr_restart_time`, 120 seconds by default), then the paged sweep of the old
+routes, subject to writer availability. Look for
+`bgp_update_group_recovery_fallback_total` by cause and
+`bgp_outbound_commit_refusals_total{reason="selection_gate"}` for the client.
+
 The two caps are compiled-in constants that account for reserved proof
 capacity, not configuration settings or RSS limits. The daemon exports them as
 `bgp_update_group_recovery_limit_bytes{scope="peer"}` and

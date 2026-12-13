@@ -1,0 +1,493 @@
+use super::*;
+use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+type Family = (Afi, Safi);
+
+fn extra(held: Family, n: u32) -> Route {
+    if held == V6 {
+        make_indexed_route(n, SOURCE)
+    } else {
+        let mut row = make_v6_route(
+            Ipv6Prefix::new(
+                Ipv6Addr::from(0x2001_0db8_9900_u128 << 80 | u128::from(n)),
+                128,
+            ),
+            Ipv6Addr::LOCALHOST,
+        );
+        set_peer(&mut row, peer_v4(SOURCE));
+        row
+    }
+}
+
+// The oracle is the two writers, not the group's (already changed) table.
+struct Case {
+    fleet: BatchedPcbFleet,
+    wire: [HashSet<(Prefix, u32)>; 2],
+    expected: HashSet<(Prefix, u32)>,
+    held: Family,
+    denied: Prefix,
+    markers: usize,
+    withdrawals: usize,
+    events: Vec<(bool, Prefix)>,
+    waiter_rx: Output,
+}
+
+impl Case {
+    fn new(held: Family, rows: u32) -> Self {
+        Self::with_holds(held, rows, &[held])
+    }
+
+    fn with_holds(held: Family, rows: u32, families: &[Family]) -> Self {
+        let (mut fleet, clients) = seed(rows, held == V6);
+        let denied = if held == V6 {
+            Prefix::V6(Ipv6Prefix::new("2001:db8:55::".parse().unwrap(), 48))
+        } else {
+            Prefix::V4(fleet.shared_prefix)
+        };
+        let next = deny_prefixes_chain(&[denied]);
+        replace(&mut fleet.manager, &fleet.members[3..], &next);
+        configure(&mut fleet, &[(FIRST, families)]);
+        let (messages, rx) = waiter(FIRST, 11, families);
+        for message in messages {
+            fleet.manager.handle_update(message);
+        }
+        let peer = fleet.members[0];
+        fleet.manager.owe_eor(peer, held);
+        replace(&mut fleet.manager, &[peer], &next);
+        let wire = clients.map(|client| client.routes.into_keys().collect::<HashSet<_>>());
+        let mut case = Self {
+            expected: wire[1].clone(),
+            fleet,
+            wire,
+            held,
+            denied,
+            markers: 0,
+            withdrawals: 0,
+            events: Vec::new(),
+            waiter_rx: rx,
+        };
+        case.read();
+        assert!(case.wire[0].contains(&(denied, 0)));
+        assert!(matches!(
+            case.fleet
+                .manager
+                .held_policy_page(peer, usize::from(held == V6)),
+            Some(crate::manager::distribution::HeldPolicyPage::Old(_))
+        ));
+        case
+    }
+
+    fn read(&mut self) {
+        for rx in self.fleet.receivers[2..]
+            .iter_mut()
+            .chain([&mut self.waiter_rx])
+        {
+            while rx.try_recv().map(delivered).is_ok() {}
+        }
+        for (i, wire) in self.wire.iter_mut().enumerate() {
+            while let Ok(update) = self.fleet.receivers[i].try_recv().map(delivered) {
+                for &key in update.unicast_withdrawals() {
+                    if i == 0 {
+                        self.events.push((false, key.0));
+                    }
+                    if i == 0 && key == (self.denied, 0) {
+                        self.withdrawals += 1;
+                    }
+                    wire.remove(&key);
+                }
+                for row in update.announce.iter() {
+                    if Some(row.peer) != update.announce_source_exclusion {
+                        if i == 0 {
+                            self.events.push((true, row.prefix));
+                        }
+                        wire.insert((row.prefix, row.path_id));
+                    }
+                }
+                if i == 0 {
+                    self.markers += update
+                        .end_of_rib
+                        .iter()
+                        .filter(|&&f| f == self.held)
+                        .count();
+                }
+            }
+        }
+    }
+
+    fn change(&mut self, announced: Vec<Route>, withdrawn: &[Prefix]) {
+        for p in withdrawn {
+            self.expected.remove(&(*p, 0));
+        }
+        self.expected
+            .extend(announced.iter().map(|r| (r.prefix, r.path_id)));
+        self.fleet
+            .manager
+            .handle_update(input(announced, withdrawn));
+        drain_route_chunks(&mut self.fleet.manager);
+        self.read();
+    }
+
+    fn miss(&mut self) {
+        let peer = self.fleet.members[0];
+        let tx = self.fleet.manager.outbound_peers[&peer].clone();
+        let slots: Vec<_> = (0..tx.capacity())
+            .map(|_| tx.clone().try_reserve_owned().unwrap())
+            .collect();
+        self.change(vec![extra(self.held, 0)], &[]);
+        drop(slots);
+        assert!(self.fleet.manager.dirty_peers.contains(&peer));
+    }
+
+    fn retry(&mut self) {
+        self.fleet.manager.resync_dirty_peers(true);
+        self.read();
+    }
+
+    fn finish(mut self, permit: bool) -> Vec<(bool, Prefix)> {
+        // A policy reversal *after* release may legitimately follow a
+        // withdrawal. Only a reversal inside the hold must be seamless.
+        let kept_during_hold = permit && self.fleet.manager.selection_deferred(self.held);
+        self.fleet.manager.expire_selection_deferral();
+        self.read();
+        for _ in 0..POLLS {
+            let m = &mut self.fleet.manager;
+            if m.unicast_release_runnable() {
+                m.advance_unicast_release();
+            } else if m.next_late_release_join().is_some() {
+                m.recover_late_release_join();
+            } else if m.resync_tick_pending() {
+                m.resync_dirty_peers(true);
+            } else {
+                break;
+            }
+            self.read();
+        }
+        let m = &self.fleet.manager;
+        assert!(
+            !m.unicast_release_runnable() && !m.resync_tick_pending(),
+            "dirty={:?} late={:?} tick={} release={}",
+            m.dirty_peers,
+            m.next_late_release_join(),
+            m.resync_tick_pending(),
+            m.unicast_release_runnable()
+        );
+        assert!(m.dirty_peers.is_empty());
+        assert_eq!(self.wire[1], self.expected, "unaffected sibling");
+        if !permit {
+            self.expected.remove(&(self.denied, 0));
+        }
+        assert_eq!(self.wire[0], self.expected, "moved member");
+        assert_eq!(self.markers, 1);
+        if kept_during_hold {
+            assert_eq!(self.withdrawals, 0, "re-permitted route must not flap");
+        }
+        self.events
+    }
+}
+
+#[test]
+fn timeout_release_withdraws_the_held_route_after_a_refused_partial_resync() {
+    for held in [FAMILY, V6] {
+        for cause in ["daemon_limit", "peer_limit", "allocation_failure"] {
+            let mut case = Case::new(held, 0);
+            case.miss();
+            let ledger = &mut case.fleet.manager.pending_group_admitted;
+            match cause {
+                "daemon_limit" => ledger.set_test_daemon_limit(0),
+                "peer_limit" => ledger.set_test_peer_limit(0),
+                _ => ledger.fail_next_allocation_for_test(),
+            }
+            case.retry();
+            let m = &case.fleet.manager;
+            let peer = case.fleet.members[0];
+            assert_eq!(m.group_recovery_fallback(peer).unwrap().as_str(), cause);
+            assert!(!m.dirty_peers.contains(&case.fleet.members[1]));
+            assert_eq!(case.markers, 0);
+            case.finish(false);
+        }
+    }
+}
+
+#[test]
+fn clean_delta_refusal_parks_until_old_is_fully_swept() {
+    let mut case = Case::new(FAMILY, ROWS);
+    let peer = case.fleet.members[0];
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    case.change(vec![extra(FAMILY, 0)], &[]);
+    let m = &case.fleet.manager;
+    assert!(m.dirty_peers.contains(&peer));
+    assert!(!m.dirty_unit_due(peer));
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    assert_eq!(
+        m.outbound_peers[&peer].capacity(),
+        m.outbound_peers[&peer].max_capacity()
+    );
+    case.finish(false);
+}
+
+#[test]
+fn standalone_withdrawal_passes_while_parked() {
+    let mut case = Case::new(V6, 0);
+    case.miss();
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_daemon_limit(0);
+    case.retry();
+    let a = Prefix::V4(case.fleet.shared_prefix);
+    assert!(!case.fleet.manager.resync_tick_pending());
+    case.change(vec![], &[a]);
+    assert!(!case.wire[0].contains(&(a, 0)));
+    assert!(
+        case.fleet
+            .manager
+            .dirty_peers
+            .contains(&case.fleet.members[0])
+    );
+    case.finish(false);
+}
+
+#[test]
+fn mixed_refusal_pays_both_duties_once_after_the_sweep() {
+    let mut case = Case::new(V6, 0);
+    let a = Prefix::V4(case.fleet.shared_prefix);
+    let b = extra(V6, 1);
+    let p = b.prefix;
+    let peer = case.fleet.members[0];
+    fill(&case.fleet.manager, peer);
+    case.change(vec![b], &[a]);
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    case.retry();
+    assert!(!case.wire[1].contains(&(a, 0)));
+    assert!(case.wire[0].contains(&(a, 0)));
+    assert!(!case.wire[0].contains(&(p, 0)));
+    let events = case.finish(false);
+    for event in [(false, a), (true, p)] {
+        assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
+    }
+}
+
+#[test]
+fn later_delta_on_a_dirty_parked_member_stays_owed() {
+    let mut case = Case::new(FAMILY, 0);
+    case.miss();
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    case.retry();
+    let row = extra(FAMILY, 1);
+    let p = row.prefix;
+    case.change(vec![row], &[]);
+    assert!(!case.wire[0].contains(&(p, 0)));
+    assert!(!case.fleet.manager.dirty_unit_due(case.fleet.members[0]));
+    case.finish(false);
+}
+
+#[test]
+fn budget_freed_then_explicit_send_or_second_policy_move_on_a_limited_member() {
+    for permit in [false, true] {
+        let mut case = Case::new(FAMILY, 0);
+        let peer = case.fleet.members[0];
+        let m = &mut case.fleet.manager;
+        prepare(m, 1, limit_config(&[(peer, Some(4), Some(3))], &[])).unwrap();
+        apply(m, 1, true).unwrap();
+        case.read();
+        case.miss();
+        case.fleet
+            .manager
+            .pending_group_admitted
+            .set_test_peer_limit(0);
+        case.retry();
+        let m = &mut case.fleet.manager;
+        assert!(m.pending_group_admitted.contains_key(&peer));
+        m.pending_group_admitted.set_test_peer_limit(usize::MAX);
+        if permit {
+            m.apply_export_policy_replacements_synchronously(batch_replacements(
+                &[peer],
+                &community_chain(OLD),
+            ))
+            .unwrap();
+        } else {
+            m.distribute_scoped_resync([peer], HashMap::new(), false);
+        }
+        case.read();
+        if !permit {
+            assert!(case.wire[0].contains(&(extra(FAMILY, 0).prefix, 0)));
+        }
+        case.finish(permit);
+    }
+}
+
+#[test]
+fn prefix_limit_recovery_sleeps_with_the_refused_member_then_delivers() {
+    let mut case = Case::new(FAMILY, 0);
+    let peer = case.fleet.members[0];
+    let set = |m: &mut RibManager, txn, cap| {
+        prepare(m, txn, limit_config(&[(peer, None, Some(cap))], &[])).unwrap();
+        apply(m, txn, true).unwrap();
+    };
+    set(&mut case.fleet.manager, 1, 2);
+    case.change(vec![extra(FAMILY, 1)], &[]);
+    assert!(case.fleet.manager.outbound_blocking(peer, V6.0));
+    fill(&case.fleet.manager, peer);
+    case.change((2..6).map(|i| extra(FAMILY, i)).collect(), &[]);
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    case.retry();
+    let m = &mut case.fleet.manager;
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    set(m, 2, 7);
+    assert_eq!(m.outbound_limit_recovery_for(peer), [V6.0]);
+    assert!(!m.outbound_limit_recovery_runnable());
+    assert!(!m.drain_outbound_limit_recovery());
+    assert_eq!(m.outbound_limit_recovery_for(peer), [V6.0]);
+    case.finish(false);
+}
+
+#[test]
+fn reconnect_while_parked_does_not_transfer_the_refused_resync() {
+    let mut case = Case::new(FAMILY, 0);
+    case.miss();
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    case.retry();
+    let m = &mut case.fleet.manager;
+    let peer = case.fleet.members[0];
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    let (up, rx) = session(
+        peer,
+        2,
+        &[FAMILY, V6],
+        Some(deny_prefixes_chain(&[case.denied])),
+    );
+    m.handle_update(up);
+    m.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 0,
+    });
+    case.fleet.receivers[0] = rx;
+    case.wire[0].clear();
+    case.read();
+    case.finish(false);
+}
+
+#[test]
+fn post_selection_delta_cannot_spend_the_pending_sweep_record() {
+    let mut case = Case::new(FAMILY, 0);
+    case.fleet.manager.expire_selection_deferral();
+    for _ in 0..POLLS {
+        if !case.fleet.manager.owed_release_open(FAMILY) {
+            break;
+        }
+        case.fleet.manager.advance_unicast_release();
+        case.read();
+    }
+    assert!(!case.fleet.manager.owed_release_open(FAMILY));
+    let peer = case.fleet.members[0];
+    assert!(!case.fleet.manager.selection_resync_held(peer));
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    case.change(vec![extra(FAMILY, 9)], &[]);
+    assert!(
+        case.fleet
+            .manager
+            .pending_group_admitted
+            .contains_key(&peer)
+    );
+    case.finish(false);
+}
+
+#[test]
+fn current_page_refusal_preserves_the_sibling_old_sweep() {
+    let mut case = Case::with_holds(FAMILY, 0, &[FAMILY, V6]);
+    let peer = case.fleet.members[0];
+    case.change(vec![extra(FAMILY, 9)], &[]);
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    case.fleet.manager.handle_update(eor(FIRST, 11, V6));
+    for _ in 0..POLLS {
+        let m = &mut case.fleet.manager;
+        if !m.unicast_release_runnable() {
+            break;
+        }
+        m.advance_unicast_release();
+        case.read();
+    }
+    let m = &case.fleet.manager;
+    assert!(m.selection_deferred(FAMILY));
+    assert!(m.group_recovery_fallback(peer).is_some());
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    assert!(m.held_policy_page(peer, 1).is_none());
+    case.finish(false);
+}
+
+#[test]
+fn randomized_held_policy_writer_schedules() {
+    for seed in 1..=200u32 {
+        let held = if seed % 2 == 0 { FAMILY } else { V6 };
+        let mut case = Case::new(held, 0);
+        let mut state = seed;
+        let mut permit = false;
+        let peer = case.fleet.members[0];
+        case.miss();
+        case.fleet
+            .manager
+            .pending_group_admitted
+            .set_test_peer_limit(0);
+        case.retry();
+        for turn in 0..12 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Vary the gate opening relative to the changes, including
+            // deltas after selection opened but before this writer's sweep.
+            if turn == seed % 16 {
+                case.fleet.manager.handle_update(eor(FIRST, 11, held));
+                case.read();
+            }
+            let row = extra(held, state >> 30);
+            match (state >> 16) % 6 {
+                0 | 1 => case.change(vec![row], &[]),
+                2 => case.change(vec![], &[row.prefix]),
+                3 => case.retry(),
+                4 => {
+                    let cap = if state & 1 == 0 { 0 } else { usize::MAX };
+                    case.fleet
+                        .manager
+                        .pending_group_admitted
+                        .set_test_peer_limit(cap);
+                }
+                _ => {
+                    permit = !permit;
+                    let policy = if permit {
+                        community_chain(OLD)
+                    } else {
+                        deny_prefixes_chain(&[case.denied])
+                    };
+                    case.fleet
+                        .manager
+                        .apply_export_policy_replacements_synchronously(batch_replacements(
+                            &[peer],
+                            &policy,
+                        ))
+                        .unwrap();
+                    case.read();
+                }
+            }
+        }
+        case.finish(permit);
+    }
+}

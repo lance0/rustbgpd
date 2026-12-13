@@ -5168,7 +5168,9 @@ impl RibManager {
     /// families, nor an evicted receiver's inside an EVPN selection hold
     /// ([`Self::resync_unit_held`]). The hold's release makes it due.
     fn dirty_unit_due(&self, peer: PeerId) -> bool {
-        !self.selection_partial_caught_up(peer) && !self.resync_unit_held(peer)
+        !self.selection_partial_caught_up(peer)
+            && !self.resync_unit_held(peer)
+            && !self.held_policy_retry_parked(peer)
     }
 
     /// The outcome label of a resync tick that re-arms: `still_dirty` while

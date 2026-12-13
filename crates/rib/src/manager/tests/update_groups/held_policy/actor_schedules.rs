@@ -2,6 +2,8 @@ use super::*;
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
+mod partial_resync;
+
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 54);
 const FIRST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 83);
 const SECOND: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 84);
