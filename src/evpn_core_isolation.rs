@@ -509,8 +509,9 @@ impl Controller {
                     }
                 } => {
                     if changed.is_err() {
-                        warn!("core-isolation link subscription closed; rediscovering on the 1 s poll");
+                        warn!("core-isolation link subscription closed; reopening the link connection");
                         self.link_events = None;
+                        self.links = None;
                     }
                     false
                 }
@@ -975,16 +976,24 @@ impl Controller {
                 }
             }
         }
+        let bound = links
+            .iter()
+            .find(|link| link.name == interface && link.is_bond);
         if let Some(runtime) = self.runtime.get_mut(interface) {
             for entry in self.receipt.iter().filter(|e| e.binding == interface) {
-                if links.iter().any(|link| {
-                    link.ifindex == entry.link.ifindex
-                        && link.name == entry.link.name
-                        && !link.admin_up
-                }) {
-                    runtime
-                        .unconfirmed
-                        .remove(&(entry.link.ifindex, entry.link.name.clone()));
+                let Some(link) = links.iter().find(|link| {
+                    link.ifindex == entry.link.ifindex && link.name == entry.link.name
+                }) else {
+                    continue;
+                };
+                let back_in_bond = match bound {
+                    Some(bound) => link.master == Some(bound.ifindex),
+                    None => true,
+                };
+                if !link.admin_up && back_in_bond {
+                    let key = (entry.link.ifindex, entry.link.name.clone());
+                    runtime.unconfirmed.remove(&key);
+                    runtime.left_bond.remove(&key);
                 }
             }
         }
@@ -1011,7 +1020,9 @@ impl Controller {
         ) {
             match action {
                 MemberAction::Redown { entry, key } => {
-                    self.redown(interface, &entry, key).await;
+                    if !self.redown(interface, &entry, key).await {
+                        break;
+                    }
                 }
                 MemberAction::Overridden { entry, key } => {
                     // Another writer raised a held member: report it, stop
@@ -1031,15 +1042,24 @@ impl Controller {
                         .overridden
                         .insert(key);
                 }
-                MemberAction::TakeDown(entry) => self.take_down(entry).await,
+                MemberAction::TakeDown(entry) => {
+                    if !self.take_down(entry).await {
+                        break;
+                    }
+                }
             }
         }
     }
 
     /// Take an owned member that was re-enslaved during the hold down
     /// again. Its receipt entry already exists and matches.
-    async fn redown(&mut self, interface: &str, entry: &OwnedLink, key: (u32, String)) {
+    async fn redown(&mut self, interface: &str, entry: &OwnedLink, key: (u32, String)) -> bool {
         let (result, ambiguous) = match self.fresh(&entry.link).await {
+            Ok(Some((identity, false))) if identity == entry.link => {
+                // The dump saw it up, but it is already down now. No write is
+                // needed, and the success path ends both retry reasons.
+                (Ok(()), false)
+            }
             Ok(Some((identity, true))) if identity == entry.link => {
                 let write = self
                     .links
@@ -1051,7 +1071,7 @@ impl Controller {
                 (write.map_err(|e| e.to_string()), ambiguous)
             }
             Ok(_) => (Err("link changed before the write".to_string()), false),
-            Err(error) => (Err(error), false),
+            Err(error) => (Err(error), true),
         };
         match result {
             Ok(()) => {
@@ -1065,6 +1085,7 @@ impl Controller {
                     runtime.left_bond.remove(&key);
                     runtime.unconfirmed.remove(&key);
                 }
+                true
             }
             Err(error) => {
                 if ambiguous {
@@ -1075,12 +1096,13 @@ impl Controller {
                         .insert(key);
                 }
                 self.fail(interface, &entry.link.name, &error);
+                !ambiguous
             }
         }
     }
 
     /// Publish the entry, re-read the link, then clear `IFF_UP`.
-    async fn take_down(&mut self, entry: OwnedLink) {
+    async fn take_down(&mut self, entry: OwnedLink) -> bool {
         self.receipt.push(entry.clone());
         if !self.persist() {
             self.receipt.pop();
@@ -1089,7 +1111,7 @@ impl Controller {
                 &entry.link.name,
                 "receipt publication failed",
             );
-            return;
+            return true;
         }
         let fresh = self.fresh(&entry.link).await;
         let (result, ambiguous) = match fresh {
@@ -1104,7 +1126,7 @@ impl Controller {
                 (write.map_err(|e| e.to_string()), ambiguous)
             }
             Ok(_) => (Err("link changed before the write".to_string()), false),
-            Err(error) => (Err(error), false),
+            Err(error) => (Err(error), true),
         };
         match result {
             Ok(()) => {
@@ -1119,6 +1141,7 @@ impl Controller {
                     member = %entry.link.name,
                     "core-isolation hold took a CE-facing member administratively down"
                 );
+                true
             }
             Err(error) => {
                 if ambiguous {
@@ -1132,6 +1155,7 @@ impl Controller {
                     self.persist();
                 }
                 self.fail(&entry.binding, &entry.link.name, &error);
+                !ambiguous
             }
         }
     }
@@ -1300,6 +1324,12 @@ impl Controller {
     /// Clean-shutdown release: every entry through the guarded path.
     async fn release_all(&mut self) {
         if self.store.is_none() || !self.receipt_loaded || self.receipt.is_empty() {
+            return;
+        }
+        if !self.ensure_kernel() {
+            warn!(
+                "core-isolation shutdown release could not reopen the link connection; the stop hook or next start releases them"
+            );
             return;
         }
         let Some(links) = self.dump().await else {

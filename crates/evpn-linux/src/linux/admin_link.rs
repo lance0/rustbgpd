@@ -21,7 +21,7 @@
 
 use futures::StreamExt;
 use futures::stream::TryStreamExt;
-use netlink_packet_core::NetlinkPayload;
+use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::link::{
     InfoBondPort, InfoKind, InfoPortData, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
@@ -32,6 +32,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use super::link_carrier::RTNLGRP_LINK;
+use super::netlink_request::{RequestOutcome, request_route_ack};
 use super::read_links;
 use super::request::LOOKUP_TIMEOUT;
 use crate::error::DataplaneError;
@@ -174,24 +175,31 @@ impl AdminLinks {
     pub async fn set_admin_up(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
         let builder = LinkUnspec::new_with_index(ifindex);
         let message = if up { builder.up() } else { builder.down() }.build();
-        let result =
-            tokio::time::timeout(LOOKUP_TIMEOUT, self.handle.link().set(message).execute()).await;
-        if let Ok(Err(rtnetlink::Error::NetlinkError(m))) = &result {
-            return Err(if matches!(-m.raw_code(), libc::EPERM | libc::EACCES) {
-                DataplaneError::PermissionDenied(format!("link {ifindex} admin state: {m}"))
-            } else if m.raw_code() == -libc::ENODEV {
-                DataplaneError::LinkNotFound {
-                    name: ifindex.to_string(),
-                }
-            } else {
-                DataplaneError::Other(format!("link {ifindex} admin state: {m}"))
-            });
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::SetLink(message));
+        // Match `LinkSetRequest::execute` so the kernel treats this as the
+        // same set-link request.
+        message.header.flags = rtnetlink::packet_core::NLM_F_REQUEST
+            | rtnetlink::packet_core::NLM_F_ACK
+            | rtnetlink::packet_core::NLM_F_EXCL
+            | rtnetlink::packet_core::NLM_F_CREATE;
+        let outcome = tokio::time::timeout(
+            LOOKUP_TIMEOUT,
+            request_route_ack(&self.handle, message, "link admin-state", false),
+        )
+        .await;
+        match outcome {
+            Ok(RequestOutcome::Confirmed) => Ok(()),
+            Ok(RequestOutcome::Rejected(error)) => Err(classify_link_error(ifindex, &error)),
+            // Only a positive ACK is a definite success. Anything else is
+            // read back so a confirmed write cannot be mistaken for a lost
+            // reply and fought on the next poll.
+            Ok(
+                RequestOutcome::Build(_)
+                | RequestOutcome::NotSent(_)
+                | RequestOutcome::Unconfirmed(_),
+            )
+            | Err(_) => self.check_after_write(ifindex, up).await,
         }
-        // Only a netlink error is a definite answer. A lost reply, an ended
-        // stream, or a successful execute whose stream ended without an
-        // acknowledgement all require a fresh read before the caller
-        // changes its receipt.
-        self.check_after_write(ifindex, up).await
     }
 
     /// Confirm the link's actual admin state after a write without a
@@ -209,6 +217,22 @@ impl AdminLinks {
                 "link {ifindex} admin state: no definite write answer and the state read failed: {error}"
             ))),
         }
+    }
+}
+
+fn classify_link_error(ifindex: u32, error: &rtnetlink::Error) -> DataplaneError {
+    match error {
+        rtnetlink::Error::NetlinkError(message)
+            if matches!(-message.raw_code(), libc::EPERM | libc::EACCES) =>
+        {
+            DataplaneError::PermissionDenied(format!("link {ifindex} admin state: {error}"))
+        }
+        rtnetlink::Error::NetlinkError(message) if message.raw_code() == -libc::ENODEV => {
+            DataplaneError::LinkNotFound {
+                name: ifindex.to_string(),
+            }
+        }
+        _ => DataplaneError::Other(format!("link {ifindex} admin state: {error}")),
     }
 }
 
