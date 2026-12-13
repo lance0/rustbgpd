@@ -1205,6 +1205,10 @@ struct ActorState {
     /// never left as a tombstone. The one exception is a group install
     /// whose reply was lost: its marker waits with the pending attempt.
     repaired_self: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Tracked SELF legs whose withdrawal conflict was already warned
+    /// about. Cleared on a successful write or when the receipt is gone,
+    /// so a later conflict warns again.
+    warned_self_conflict: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// When adopted-but-unclaimed single-dst rows become reapable.
     /// `None` until the first adoption; never moved within a process
     /// lifetime. Every pass before this time adopts, because one read can
@@ -1395,6 +1399,7 @@ impl ActorState {
             adoption_done: false,
             adopted_fdb: BTreeMap::new(),
             repaired_self: BTreeSet::new(),
+            warned_self_conflict: BTreeSet::new(),
             fdb_adoption_reap_after: None,
             leftover_stopped: BTreeMap::new(),
             adopted_l3_routes: BTreeMap::new(),
@@ -6159,6 +6164,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             },
         }
 
+        self.state
+            .warned_self_conflict
+            .retain(|key| self.state.repaired_self.contains(key));
         // Without this, a repaired MAC on such a segment would lose its row
         // here and get it back from the planner, in every pass. MACs that the
         // planner leaves out as foreign have a say here: at worst a repaired
@@ -6374,6 +6382,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 snapshot.insert_fdb(vni, row);
                             }
                             self.record_self_receipt(key, receipt, want, desired);
+                            self.state.warned_self_conflict.remove(&key);
                             self.state.retry.record_success((vni, mac));
                         }
                         Err(error) if error.stops_fdb_pass() => {
@@ -6413,10 +6422,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         Err(error) => match (error.class(), want.is_none()) {
                             (FailureClass::Transient, _) | (FailureClass::Conflict, true) => {
                                 let now = self.state.now_ms();
-                                let first = self.state.retry.next_due_for((vni, mac)).is_none();
                                 self.state.retry.record_failure((vni, mac), now);
                                 if matches!(error.class(), FailureClass::Conflict) {
-                                    if first {
+                                    if self.state.warned_self_conflict.insert(key) {
                                         tracing::warn!(
                                             error = %error,
                                             ?vni,
@@ -16652,6 +16660,21 @@ mod accepted_probe_tests {
             },
         };
 
+        let track = |actor: &mut ReconcileActor<InMemoryDataplane>| {
+            actor.state.owned.record_applied(
+                vni,
+                mac,
+                OwnedEntry {
+                    vlan: None,
+                    kind: OwnedEntryKind::SingleDst {
+                        dst: a,
+                        mobility_seq: None,
+                    },
+                },
+            );
+            actor.state.repaired_self.insert(key);
+        };
+
         let dp = InMemoryDataplane::new();
         let handle = dp.handle();
         let (_intent_tx, intent_rx) = tokio::sync::watch::channel(std::sync::Arc::new(
@@ -16665,18 +16688,7 @@ mod accepted_probe_tests {
             report_tx,
             tokio_util::sync::CancellationToken::new(),
         );
-        actor.state.owned.record_applied(
-            vni,
-            mac,
-            OwnedEntry {
-                vlan: None,
-                kind: OwnedEntryKind::SingleDst {
-                    dst: a,
-                    mobility_seq: None,
-                },
-            },
-        );
-        actor.state.repaired_self.insert(key);
+        track(&mut actor);
 
         let desired = RemoteMacTable::builder().build();
         let instances = EvpnInstanceTable::new();
@@ -16700,6 +16712,14 @@ mod accepted_probe_tests {
             });
         };
 
+        // A transient failure first schedules a retry but does not warn.
+        handle.pre_load_fdb(vni, repaired(b));
+        handle.inject_failure_other(None, "boom");
+        run(&mut actor);
+        assert!(actor.state.retry.next_due_for((vni, mac)).is_some());
+        assert_eq!(warns.load(Ordering::Relaxed), 0, "transient failure");
+        tokio::time::advance(Duration::from_secs(60)).await;
+
         for pass in 0..3 {
             handle.pre_load_fdb(vni, repaired(b));
             run(&mut actor);
@@ -16720,18 +16740,7 @@ mod accepted_probe_tests {
         // A new conflict on a fresh receipt warns again.
         handle.force_remove_fdb(vni, None, mac);
         handle.pre_load_fdb(vni, repaired(b));
-        actor.state.owned.record_applied(
-            vni,
-            mac,
-            OwnedEntry {
-                vlan: None,
-                kind: OwnedEntryKind::SingleDst {
-                    dst: a,
-                    mobility_seq: None,
-                },
-            },
-        );
-        actor.state.repaired_self.insert(key);
+        track(&mut actor);
         run(&mut actor);
         assert_eq!(warns.load(Ordering::Relaxed), 2);
     }
