@@ -594,7 +594,7 @@ fn trace_rpol_policy(
                     "term {}: {}{} => evaluation error: {kind} — fail closed => reject",
                     term.name.as_deref().unwrap_or("<unnamed>"),
                     render_expr(&term.guard, tables),
-                    dataset_note(&term.guard, tables, pinned),
+                    guard_note(&term.guard, tables, pinned, ctx),
                 ));
                 eval_failed = true;
                 decided = Some((index, term));
@@ -610,7 +610,7 @@ fn trace_rpol_policy(
                 "term {}: {}{} => {} [{}]",
                 term.name.as_deref().unwrap_or("<unnamed>"),
                 render_expr(&term.guard, tables),
-                dataset_note(&term.guard, tables, pinned),
+                guard_note(&term.guard, tables, pinned, ctx),
                 render_term_action(&term.action, tables),
                 if matched { "matched" } else { "not matched" },
             ));
@@ -899,7 +899,7 @@ fn trace_rpol_policy(
             matched_conditions: vec![format!(
                 "guard {}{}",
                 render_expr(&term.guard, tables),
-                dataset_note(&term.guard, tables, pinned)
+                guard_note(&term.guard, tables, pinned, ctx)
             )],
             modifications,
             term_name: term.name.clone(),
@@ -1367,6 +1367,11 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
         MatchExpr::AsPathLen(cmp) => render_cmp("route.as-path.len", *cmp),
         MatchExpr::OriginAsEq(asn) => format!("route.origin-as == {asn}"),
         MatchExpr::OriginAsNe(asn) => format!("route.origin-as != {asn}"),
+        MatchExpr::AsPathInSet(field, id) => format!(
+            "{} in {}",
+            field.as_str(),
+            set_label(&tables.asn_set_names, id.0, "asn-set")
+        ),
         MatchExpr::OriginAsInSet(id) => format!(
             "route.origin-as in {}",
             set_label(&tables.asn_set_names, id.0, "asn-set")
@@ -1496,6 +1501,7 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
             let name = dataset_label(tables, *id);
             match probe {
                 crate::ir::DatasetProbe::Prefix => format!("route.prefix in {name}"),
+                crate::ir::DatasetProbe::AsPath(field) => format!("{} in {name}", field.as_str()),
                 crate::ir::DatasetProbe::OriginAs => format!("route.origin-as in {name}"),
                 crate::ir::DatasetProbe::PeerAs => format!("peer.asn in {name}"),
                 crate::ir::DatasetProbe::Community => format!("route.any-community in {name}"),
@@ -1602,18 +1608,41 @@ fn dataset_label(tables: &CompiledChain, id: crate::ir::DatasetId) -> String {
         .map_or_else(|| format!("dataset#{}", id.0), |slot| slot.name.to_string())
 }
 
-/// The LAN-305 generation annotation for a guard: one
-/// ` [dataset <kind> <name>, gen <G>]` note per dataset the guard
-/// probes, from the trace walk's pinned snapshots — the operator sees
-/// which data generation the rendered verdict was computed against,
-/// without the content ever being dumped. Empty for dataset-free
-/// guards.
-fn dataset_note(
+/// Annotate the guard with arrived field values and the generations
+/// of the pinned datasets it probes, never the dataset contents.
+fn guard_note(
     expr: &MatchExpr,
     tables: &CompiledChain,
     pinned: &crate::eval::PinnedDatasets,
+    ctx: &RouteContext<'_>,
 ) -> String {
+    use crate::ir::{AsPathField, DatasetProbe, OptionalField, ValueExpr, ValueField};
     let mut note = String::new();
+    for field in [AsPathField::First, AsPathField::UniqueLen] {
+        let reads = |value: &ValueExpr| {
+            value.any_node(
+                &|node| matches!(node, ValueExpr::Field(ValueField::AsPath(f)) if *f == field),
+            )
+        };
+        if expr.any_node(&|node| match node {
+            MatchExpr::AsPathInSet(f, _)
+            | MatchExpr::InDataset {
+                probe: DatasetProbe::AsPath(f),
+                ..
+            }
+            | MatchExpr::Exists(OptionalField::AsPath(f)) => *f == field,
+            MatchExpr::ValueCmp(cmp) => reads(&cmp.lhs) || reads(&cmp.rhs),
+            _ => false,
+        }) {
+            let _ = write!(note, " [{}=", field.as_str());
+            match field.read(ctx) {
+                Some(value) => {
+                    let _ = write!(note, "{value}]");
+                }
+                None => note.push_str("absent]"),
+            }
+        }
+    }
     for (index, slot) in tables.datasets.iter().enumerate() {
         let id = u32::try_from(index).unwrap_or(u32::MAX);
         if !expr.any_node(&|node| matches!(node, MatchExpr::InDataset { id: d, .. } if d.0 == id)) {

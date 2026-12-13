@@ -3465,6 +3465,151 @@ fn path_first_ctx(segments: Vec<rustbgpd_wire::AsPathSegment>) -> RouteContext<'
 }
 
 #[test]
+fn path_fields_compare_compute_and_explain_the_arrived_path() {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+    let source = "asn-set edge { 64500 } asn-set hops { 3 }
+        policy p { term ok { if route.as-path.first in edge && route.as-path.unique-len in hops {
+            set med route.as-path.first - 64000 + route.as-path.unique-len; accept
+        } } term rest { reject } }";
+    let formatted = super::format_rpol(source).unwrap();
+    let compiled = compile_ok(&formatted);
+    assert!(compiled.requires_as_path_asns());
+    assert!(!compiled.requires_as_path_string());
+    assert!(!compiled.requires_peer_context());
+    let ctx = path_first_ctx(vec![
+        AsSequence(vec![64500, 64500, 64501]),
+        AsSet(vec![1, 2, 3]),
+        AsSequence(vec![64500]),
+    ]);
+    let mut hits = compiled.zero_term_hits();
+    let result = compiled.evaluate_recording_hits(&ctx, &mut hits);
+    assert_eq!(result.modifications.set_med, Some(503));
+    assert_eq!(hits, vec![vec![1, 0]]);
+    let chain = crate::engine::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+        "p".into(),
+        Arc::new(compiled),
+    )]);
+    let trace = crate::engine::explain::explain_chain_statements(Some(&chain), &ctx);
+    let guard = &trace.steps[0].matched_conditions[0];
+    for text in [
+        "route.as-path.first in edge",
+        "route.as-path.first=64500",
+        "route.as-path.unique-len=3",
+    ] {
+        assert!(guard.contains(text), "{guard}");
+    }
+    assert_eq!(
+        chain
+            .evaluate(&path_first_ctx(vec![
+                AsSet(vec![64500]),
+                AsSequence(vec![64500, 64501])
+            ]))
+            .action,
+        PolicyAction::Deny
+    );
+}
+
+#[test]
+fn path_fields_missing_and_empty_are_distinct() {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+    let empty = path_first_ctx(vec![]);
+    let missing = absent_ctx();
+    for field in ["route.as-path.first", "route.as-path.unique-len"] {
+        for guard in [
+            format!("{field} != 5"),
+            format!("{field} >= 0"),
+            format!("exists {field}"),
+            format!("route.med <= {field} + 1"),
+        ] {
+            let chain = reject_if(&guard);
+            assert!(chain.requires_as_path_asns(), "{guard}");
+            assert_eq!(
+                chain.evaluate(&missing).action,
+                PolicyAction::Permit,
+                "{guard}"
+            );
+        }
+        for action in [
+            format!("set med {field}"),
+            format!("let bound = {field} + 1; set med bound"),
+        ] {
+            let chain = compile_ok(&format!("policy p {{ term t {{ {action}; accept }} }}"));
+            assert!(chain.requires_as_path_asns());
+            assert_eq!(chain.evaluate(&missing).action, PolicyAction::Deny);
+        }
+        let (_, text) = diagnostics_of(&format!(
+            "prefix-set p {{ 10.0.0.0/8 }} policy bad {{ term t {{ if {field} in p {{ reject }} }} }}"
+        ));
+        assert!(text.contains("asn-set"), "{text}");
+    }
+    let first = reject_if("exists route.as-path.first || route.as-path.first != 7");
+    for ctx in [
+        empty,
+        path_first_ctx(vec![AsSequence(vec![0])]),
+        path_first_ctx(vec![AsSet(vec![1]), AsSequence(vec![8])]),
+    ] {
+        assert_eq!(first.evaluate(&ctx).action, PolicyAction::Permit);
+    }
+    assert_eq!(
+        reject_if("route.as-path.unique-len == 0")
+            .evaluate(&path_first_ctx(vec![]))
+            .action,
+        PolicyAction::Deny
+    );
+}
+
+#[test]
+fn path_fields_see_the_canonical_path_after_confederation_removal() {
+    use rustbgpd_wire::{PathAttribute, attribute::decode_path_attributes};
+    // A legacy path of two AS_TRANS placeholders and an AS4_PATH
+    // with a leading confederation sequence followed by two equal ASNs.
+    let attrs = decode_path_attributes(
+        &[
+            0x40, 2, 6, 2, 2, 0x5b, 0xa0, 0x5b, 0xa0, 0xc0, 17, 16, 3, 1, 0, 0, 0xfd, 0xea, 2, 2,
+            0, 1, 0, 1, 0, 1, 0, 1,
+        ],
+        false,
+        &[],
+    )
+    .unwrap();
+    let [PathAttribute::AsPath(path)] = attrs.as_slice() else {
+        panic!("{attrs:?}")
+    };
+    let ctx = RouteContext {
+        as_path: Some(path),
+        ..absent_ctx()
+    };
+    assert_eq!(
+        reject_if("route.as-path.first == 65537 && route.as-path.unique-len == 1")
+            .evaluate(&ctx)
+            .action,
+        PolicyAction::Deny
+    );
+}
+
+#[test]
+fn path_fields_count_distinct_sequence_asns_across_blocks() {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+    let chain = compile_ok("policy p { term t { set med route.as-path.unique-len; accept } }");
+    for len in [1, 32, 33, 1023, 1024, 1025, 3073] {
+        let values = (0..len).map(|i| 1 + i * 37 % 923).collect::<Vec<u32>>();
+        let expected = values
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let ctx = path_first_ctx(vec![
+            AsSequence(values),
+            AsSet(vec![1, 2]),
+            AsSet(vec![2, 3]),
+        ]);
+        assert_eq!(
+            chain.evaluate(&ctx).modifications.set_med,
+            Some(u32::try_from(expected + 2).unwrap())
+        );
+    }
+}
+
+#[test]
 fn prepend_path_first_uses_only_a_valid_leading_sequence() {
     use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
     let chain = compile_ok("policy p { term t { prepend as path-first 2; accept } }");
@@ -6696,6 +6841,31 @@ policy peer-guard {
     }
 
     #[test]
+    fn path_fields_dataset_swap_is_not_bounded_by_the_origin_as() {
+        let handle = asn_handle("edge", &[64500]);
+        let bindings = bindings_for(&[Arc::clone(&handle)]);
+        let ctx = super::path_first_ctx(vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![
+            64500, 64501,
+        ])]);
+        for (field, value) in [("first", 64500), ("unique-len", 2)] {
+            let source = format!(
+                "dataset asn-set edge policy p {{ term t {{ if route.as-path.{field} in edge {{ reject }} }} }}"
+            );
+            let file = RpolFile::parse(&source).unwrap();
+            let chain = file
+                .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+                .unwrap()
+                .unwrap();
+            assert!(!chain.dataset_probed_by_route_keys_only(&handle));
+            assert!(chain.requires_as_path_asns());
+            handle.refresh(DatasetData::Asn(AsnSet::new([value])));
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Deny);
+            handle.refresh(DatasetData::Asn(AsnSet::new([64501])));
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+        }
+    }
+
+    #[test]
     fn dataset_probes_evaluate_like_sets() {
         let file = RpolFile::parse(DATASET_POLICY).expect("clean rpol");
         let (_, bindings) = full_bindings();
@@ -7542,6 +7712,19 @@ test t {
 
     /// Unused sets, datasets, and fns are flagged; referenced ones are
     /// not (including fn-to-fn calls).
+    #[test]
+    fn path_fields_count_as_set_uses_and_warn_on_negation() {
+        let cov = coverage_of(
+            "asn-set edges { 64500 } policy p { term t { if !(route.as-path.first in edges) { reject } } }",
+        );
+        assert!(!cov.lints.iter().any(|l| l.kind == LintKind::UnusedSet));
+        assert!(
+            cov.lints
+                .iter()
+                .any(|l| l.kind == LintKind::OptionalFieldNegation)
+        );
+    }
+
     #[test]
     fn unused_definition_lints() {
         let cov = coverage_of(

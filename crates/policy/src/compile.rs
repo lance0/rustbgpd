@@ -415,6 +415,16 @@ fn remap_expr(expr: &MatchExpr, donor: &CompiledChain, sets: &mut ChainSets) -> 
                 *kind,
             )
         }
+        MatchExpr::AsPathInSet(field, id) => {
+            let index = id.0 as usize;
+            MatchExpr::AsPathInSet(
+                *field,
+                sets.asn_set_id(
+                    donor.asn_sets[index].clone(),
+                    donor.asn_set_names.get(index).cloned().flatten(),
+                ),
+            )
+        }
         MatchExpr::OriginAsInSet(id) => {
             let index = id.0 as usize;
             MatchExpr::OriginAsInSet(sets.asn_set_id(

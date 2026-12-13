@@ -11,6 +11,109 @@ use rustbgpd_wire::{
 };
 use tokio::io::AsyncReadExt;
 
+#[tokio::test]
+async fn serves_readiness_during_gr_retirement_behind_shared_export() {
+    let (rib, mut updates) = mpsc::channel(256);
+    let (ready, rx) = mpsc::channel(1);
+    let mut mgr = manager_on(rib).with_readiness_queries(rx);
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let primary = mgr.peers[&key(MEMBER)].handle().commands_sender();
+    let mut snapshot = None;
+    let out = loop {
+        match updates.recv().await.unwrap() {
+            RibUpdate::SetPeerExportEncoder { encoder, .. } => snapshot = Some(encoder.snapshot()),
+            RibUpdate::PeerUp { outbound_tx, .. } => break outbound_tx,
+            _ => {}
+        }
+    };
+    let mut new = accept_at(&mut mgr, MEMBER).await;
+    let candidate = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .unwrap()
+        .session_id;
+    assert!(matches!(
+        read_bgp_message(&mut new, &mut BytesMut::new()).await,
+        Message::Open(_)
+    ));
+    send_bgp_message(&mut new, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    let notice = mgr.session_notify_rx.recv().await.unwrap();
+    assert!(
+        matches!(&notice, SessionNotification::OpenReceived { session_id, .. } if *session_id == candidate)
+    );
+
+    // A clean policy transition can deliver the whole group inventory
+    // in one envelope. Start its elected encoder before handling the OPEN.
+    let mut base = route(PeerId::from_addr("192.0.2.1".parse().unwrap()), 1);
+    base.next_hop = "192.0.2.1".parse().unwrap();
+    let rows = 65_536;
+    let announce = (0..rows)
+        .map(|i| {
+            let mut row = base.clone();
+            row.prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                Ipv4Addr::from(0x0a00_0000 + i),
+                32,
+            ));
+            row
+        })
+        .collect::<Vec<_>>();
+    let cell = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    tokio::time::pause();
+    out.try_send(OutboundRouteUpdate {
+        exact_export_snapshot: snapshot,
+        next_hop_override: vec![None; announce.len()].into(),
+        announce: announce.into(),
+        shared_group_encode: Some(cell.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    for _ in 0..100 {
+        if cell.cell.get().is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(cell.cell.get().is_some());
+    {
+        let handler = mgr.handle_session_notification(notice);
+        tokio::pin!(handler);
+        // The primary answers QueryState between slices, but holds the
+        // conditional retirement behind the rest of the shared export.
+        let mut sends = 0;
+        for _ in 0..100 {
+            let before = primary.capacity();
+            tokio::select! {
+                biased;
+                () = &mut handler => panic!("takeover completed before the retirement probe"),
+                () = std::future::ready(()) => {}
+            }
+            if primary.capacity() < before {
+                sends += 1;
+                if sends == 2 {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sends, 2);
+        // Poll the owner before yielding back to the encoder. The old
+        // primary is still Established until it claims the retirement.
+        let (reply, mut active) = oneshot::channel();
+        ready
+            .try_send(PeerManagerReadinessQuery::ActivePeers { reply })
+            .unwrap();
+        tokio::select! {
+            biased;
+            () = &mut handler => panic!("retirement must wait for the encoder"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(active.try_recv(), Ok(1));
+        handler.await;
+    }
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), candidate);
+}
+
 fn gauge_value(metrics: &BgpMetrics, family_name: &str) -> Option<f64> {
     metrics
         .registry()
