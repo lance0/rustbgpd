@@ -334,10 +334,14 @@ fn owned_transaction_phase_boundaries_are_closed() {
         "pub(crate) async fn apply_config_if_changed",
         "fn reload_state(",
     );
+    // One occurrence in the function body: the apply compares the file
+    // against the committed baseline before it converges.
+    assert_eq!(
+        changed_apply.matches("changed(&config, &baseline)").count(),
+        1
+    );
     assert!(
-        changed_apply
-            .find("if !changed(&config, &baseline)")
-            .unwrap()
+        changed_apply.find("changed(&config, &baseline)").unwrap()
             < changed_apply
                 .find("apply_candidate_config_locked(&config, false, begin_mutation)")
                 .unwrap()

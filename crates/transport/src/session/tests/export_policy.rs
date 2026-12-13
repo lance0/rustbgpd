@@ -271,6 +271,7 @@ async fn a_waiting_export_policy_report_takes_later_policies_and_refuses_nothing
     let _ = session
         .handle_command(PeerCommand::UpdateGracefulShutdown {
             enabled: true,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;

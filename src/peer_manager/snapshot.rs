@@ -1318,6 +1318,17 @@ impl PeerManager {
             if state.fsm_state != SessionState::Established {
                 continue;
             }
+            // This producer bypasses the session's mirror queue. A previous
+            // connection's Down may still be waiting behind other BMP events.
+            if state
+                .negotiated_session
+                .as_ref()
+                .is_some_and(|s| s.bmp_peer_up_pending)
+            {
+                self.metrics
+                    .record_bmp_source_drop(&self.peer_metric_label(peer), "channel_full");
+                continue;
+            }
             let Some(event) =
                 self.build_periodic_bmp_stats_report(peer, managed, state, bmp_peer_stats.as_ref())
             else {

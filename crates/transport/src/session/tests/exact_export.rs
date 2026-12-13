@@ -444,11 +444,20 @@ async fn export_profile_generation_changes_once_per_wire_runtime_mutation() {
 
     async fn gshut(session: &mut PeerSession, enabled: bool) {
         let (reply, done) = oneshot::channel();
+        let ticket = crate::CommandTicket::default();
         assert_eq!(
             session
-                .handle_command(PeerCommand::UpdateGracefulShutdown { enabled, reply })
+                .handle_command(PeerCommand::UpdateGracefulShutdown {
+                    enabled,
+                    ticket: ticket.clone(),
+                    reply,
+                })
                 .await,
             ControlFlow::Continue(())
+        );
+        assert!(
+            !ticket.claim(),
+            "session must claim the ticket when applying UpdateGracefulShutdown"
         );
         done.await.unwrap().unwrap();
     }

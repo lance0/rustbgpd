@@ -1004,10 +1004,9 @@ pub(crate) mod tests {
     /// that socket would fail forever, so the address is bound again.
     #[tokio::test]
     async fn supervisor_rebinds_after_the_accept_loop_ends() {
-        let listener = MetricsListener::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let addr = listener.addr;
+        let reservation = crate::test_support::reserve_loopback_port();
+        let addr = reservation.local_addr().unwrap();
+        let listener = MetricsListener::bind(addr).await.unwrap();
         listener.shut_down_for_test();
         let metrics = BgpMetrics::new();
         let (_stop, stop_rx) = oneshot::channel();

@@ -1,5 +1,5 @@
 use super::{
-    Action, AddPathMode, Afi, Arc, BmpEvent, Bytes, Duration, Event, IpAddr, Ipv4Addr,
+    Action, AddPathMode, Afi, Arc, Bytes, Duration, Event, IpAddr, Ipv4Addr,
     MAX_GATE_HOLD_ADMISSIONS, MAX_PARKED_HOLD_RENEWALS, Message, NotificationCode,
     PARKED_HOLD_PROBE, PeerDownReason, PeerSession, RibUpdate, Safi, SessionDownReason,
     SessionLifecycleNotification, SessionNotification, SessionNotificationDirection, SessionState,
@@ -938,8 +938,12 @@ impl PeerSession {
             });
             let actions = self.fsm.handle_event(event.clone());
             // The FSM changes state only here.
-            self.established
-                .publish(self.fsm.state() == SessionState::Established);
+            // Match the effective-retention gate in answer_state_query.
+            self.established.publish(
+                self.fsm.state() == SessionState::Established,
+                self.config.peer.graceful_restart
+                    && self.fsm.negotiated().is_some_and(|neg| neg.peer_gr_capable),
+            );
             let mut actions = self.hold_keepalive_for_collision_verdict(actions);
             if let Some(replacement) = notification.take()
                 && let Some(Action::SendNotification(original)) = actions
@@ -1575,6 +1579,15 @@ impl PeerSession {
                         Vec::new()
                     };
                     self.negotiated = Some(negotiated);
+                    // Sync with the manager's latest stored desired state so a
+                    // reconnect (TCP flap or disable/enable) within this task
+                    // applies a toggle whose live command timed out. The
+                    // manager stores this before sending any command, so
+                    // Established never overwrites a live command with an older
+                    // value; an already-Established session never reads it.
+                    self.advertise_graceful_shutdown = self
+                        .desired_graceful_shutdown
+                        .load(std::sync::atomic::Ordering::Acquire);
                     let export_profile = self.publish_export_profile();
                     // Once per session, like the IPv6 family suppression
                     // above: the RIB logs each refused route at DEBUG only,
@@ -1598,13 +1611,8 @@ impl PeerSession {
                     // candidates remain suppressed until manager promotion.
                     self.sync_max_prefix_capacity_metrics();
 
-                    // Emit BMP Peer Up event — reliable (awaited): losing
-                    // it would leave collectors permanently blind to
-                    // this session's monitoring stream.
-                    if self.bmp_tx.is_some() {
-                        let peer_up = self.build_bmp_peer_up_event();
-                        self.emit_bmp_event_reliable(peer_up).await;
-                    }
+                    // Defer monitoring, never RIB registration, on BMP backpressure.
+                    self.start_bmp_stream();
 
                     // Stage the session-bound RFC 9234 role before `PeerUp`:
                     // `PeerUp` synchronously builds the initial Adj-RIB-Out,
@@ -1808,23 +1816,13 @@ impl PeerSession {
                     info!(peer = %self.peer_label, "session down");
                     self.session_telemetry_metric_lease.record_down();
 
-                    // Emit BMP Peer Down event before clearing state —
-                    // reliable (awaited): PeerDown is the collectors'
-                    // state-reset signal, and it must not be overtaken
-                    // or dropped after RouteMonitoring events that were
-                    // already emitted on the same channel. It also
-                    // supersedes any pending divergence repair (the
-                    // re-established session re-floods both views).
+                    // Close only an epoch the collectors could have seen.
                     if self.bmp_tx.is_some() && self.established_at.is_some() {
                         let reason = self
                             .last_down_reason
                             .take()
                             .unwrap_or(PeerDownReason::RemoteNoNotification);
-                        self.emit_bmp_event_reliable(BmpEvent::PeerDown {
-                            peer_info: self.build_bmp_peer_info(),
-                            reason,
-                        })
-                        .await;
+                        self.end_bmp_stream(reason);
                     }
 
                     // Check GR state before clearing negotiated info.

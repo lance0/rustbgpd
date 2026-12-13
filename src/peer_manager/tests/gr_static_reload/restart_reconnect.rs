@@ -282,6 +282,43 @@ async fn non_graceful_restart_session_drops_a_reconnect_before_its_open() {
     fixture.rib_task.abort();
 }
 
+/// Hold all session command slots. A duplicate connection must lose to the
+/// published non-GR Established state without even trying a state query.
+#[tokio::test]
+async fn wedged_established_peer_refuses_reconnects_without_a_query() {
+    assert_immediate_refusal(make_config(SOURCE, SOURCE_ASN), plain_open()).await;
+}
+
+#[tokio::test]
+async fn local_gr_disabled_refuses_a_gr_peers_reconnect_without_a_query() {
+    let mut config = make_config(SOURCE, SOURCE_ASN);
+    config.graceful_restart = false;
+    assert_immediate_refusal(config, graceful_open(SOURCE_ASN)).await;
+}
+
+async fn assert_immediate_refusal(config: PeerManagerNeighborConfig, open: OpenMessage) {
+    let (mut fixture, _old) = established_source(config, open).await;
+    let mgr = &mut fixture.mgr;
+    let primary = mgr.peers[&key(SOURCE)].handle();
+    assert!(primary.is_established());
+    let commands = primary.commands_sender();
+    let _held = commands.try_reserve_many(commands.max_capacity()).unwrap();
+    for _ in 0..32 {
+        let (server, mut client) =
+            super::super::inbound_admission::localhost_inbound_stream().await;
+        let accept = mgr.handle_inbound(server, sock(SOURCE), None, None);
+        tokio::pin!(accept);
+        assert!(
+            futures::poll!(accept.as_mut()).is_ready(),
+            "the manager must not wait for a session command slot"
+        );
+        assert_eq!(read_to_close(&mut client).await.len(), 0);
+    }
+    assert!(mgr.peers[&key(SOURCE)].pending_inbound.is_none());
+    assert!(mgr.peers[&key(SOURCE)].handle().is_established());
+    fixture.rib_task.abort();
+}
+
 /// Control: the exception covers only a connection accepted while the old
 /// session was already Established (RFC 4724 §5 amends the Established
 /// state's Event 16/17). A candidate accepted while the primary was still

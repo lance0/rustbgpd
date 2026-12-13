@@ -978,7 +978,7 @@ class ChangedRowCampaign(unittest.TestCase):
         check = source[start:source.index("\n}\n", start)]
         # The one allowed setting outside the guard applies to the harness process
         # alone (the daemon never inherits it); any other mention could reach the daemon.
-        harness = ('    env "${settlement_env[@]}" _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1 \\\n'
+        harness = ('    "${harness_guard[@]}" env "${settlement_env[@]}" _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1 \\\n'
                    '        "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &\n')
         self.assertEqual(source.count(harness), 1)
         rest = source.replace(harness, "")

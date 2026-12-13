@@ -336,9 +336,8 @@ async fn retained_route_replacement(promote_candidate: bool) {
     let original_id = mgr.allocate_session_id();
     let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
     let mut config = mgr.build_transport_config(&make_config(peer_addr, 65002));
-    let unused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    config.remote_addr = unused.local_addr().unwrap();
-    drop(unused);
+    let refuser = crate::test_support::reserve_loopback_port();
+    config.remote_addr = refuser.local_addr().unwrap();
     let retained_config = config.clone();
     let handle = PeerHandle::spawn_inbound_with_identity(
         config,
