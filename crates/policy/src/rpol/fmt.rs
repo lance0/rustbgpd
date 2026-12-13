@@ -443,7 +443,7 @@ fn is_starter(children: &[Node<'_>], i: usize, ctx: Ctx, prev: Tok, expr_head: b
                             peek_is_ident(children, i, 1)
                                 && peek_kind(children, i, 2) == Some(Tok::InKw)
                         }
-                        "break" | "continue" => true,
+                        "break" | "continue" | "done" => true,
                         _ => false,
                     } =>
             {
@@ -548,7 +548,15 @@ fn stmt_end(children: &[Node<'_>], start: usize, ctx: Ctx) -> usize {
                     i += 1;
                     break;
                 }
-                if !in_let_prefix && is_starter(children, i, ctx, prev, expr_head) {
+                // A contextual verdict can also name the callee, loop
+                // variable or operand (`apply done`, `set med done`).
+                let operand = match head {
+                    Some((Tok::ApplyKw, _) | (Tok::Ident, "for")) => i == start + 1,
+                    Some((Tok::SetKw | Tok::AddKw | Tok::RemoveKw, _)) => i == start + 2,
+                    Some((Tok::PrependKw, _)) => i == start + 3,
+                    _ => false,
+                };
+                if !in_let_prefix && !operand && is_starter(children, i, ctx, prev, expr_head) {
                     break;
                 }
                 if *kind == Tok::Eq {

@@ -1684,7 +1684,9 @@ fn unsafe_term(
 ) -> Option<&'static str> {
     use rustbgpd_policy::ir::TermAction;
     match &term.action {
-        TermAction::Permit(mods) | TermAction::Continue(mods) => unsafe_mods(mods, forbidden),
+        TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
+            unsafe_mods(mods, forbidden)
+        }
         TermAction::CommunityVar { .. } => Some("community variables are refused"),
         TermAction::RemoveLargeCommunityAdmin { .. }
         | TermAction::RemoveAllCommunities { .. }
