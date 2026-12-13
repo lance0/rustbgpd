@@ -431,7 +431,7 @@ impl RibManager {
                 stale_routes_time,
             };
             if !llgr_only.is_empty() {
-                info!(%peer, families = ?llgr_only, "families absent from the GR capability enter the LLGR stale phase");
+                info!(%peer, families = ?llgr_only, "families with zero Restart Time enter the LLGR stale phase");
                 self.enter_llgr_phase(peer, &llgr_only, &llgr_config, None);
             }
             self.llgr_peer_config.insert(peer, llgr_config);

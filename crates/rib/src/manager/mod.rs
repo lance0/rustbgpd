@@ -6080,6 +6080,25 @@ impl RibManager {
         }
     }
 
+    fn dispatch_peer_down(&mut self, peer: PeerId, session_id: u64) {
+        let page_versions = self.route_page_versions_snapshot();
+        match self.handle_peer_down(peer, session_id) {
+            SessionTeardownDisposition::DiscardStale => return,
+            SessionTeardownDisposition::FailOver => {}
+            SessionTeardownDisposition::NoRegistration
+            | SessionTeardownDisposition::TeardownActive => {
+                if self
+                    .source_departure
+                    .as_ref()
+                    .is_none_or(|job| job.private_only)
+                {
+                    self.prune_exact_export_rejections();
+                }
+            }
+        }
+        self.ensure_all_route_pages_advanced(peer, page_versions);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "dispatcher needs one arm per RibUpdate variant"
@@ -6224,26 +6243,7 @@ impl RibManager {
                     self.retire_exact_export_rejections(retired);
                 }
             }
-            RibUpdate::PeerDown { peer, session_id } => {
-                let page_versions = self.route_page_versions_snapshot();
-                match self.handle_peer_down(peer, session_id) {
-                    SessionTeardownDisposition::DiscardStale => {}
-                    SessionTeardownDisposition::FailOver => {
-                        self.ensure_all_route_pages_advanced(peer, page_versions);
-                    }
-                    SessionTeardownDisposition::NoRegistration
-                    | SessionTeardownDisposition::TeardownActive => {
-                        if self
-                            .source_departure
-                            .as_ref()
-                            .is_none_or(|job| job.private_only)
-                        {
-                            self.prune_exact_export_rejections();
-                        }
-                        self.ensure_all_route_pages_advanced(peer, page_versions);
-                    }
-                }
-            }
+            RibUpdate::PeerDown { peer, session_id } => self.dispatch_peer_down(peer, session_id),
             RibUpdate::LateSessionEnd(end) => {
                 let stale = match *end {
                     RibUpdate::PeerDown { peer, session_id } => {
@@ -7111,12 +7111,23 @@ impl RibManager {
                 session_id,
                 restart_time,
                 stale_routes_time,
-                gr_families,
+                mut gr_families,
                 peer_notification_gr,
                 peer_llgr_capable,
                 peer_llgr_families,
                 llgr_stale_time,
             } => {
+                // Direct RIB senders can supply the original OPEN list.
+                // A zero timer would let an already queued PeerUp extend GR.
+                if restart_time == 0 {
+                    if !peer_llgr_capable
+                        || llgr_stale_time == 0
+                        || !peer_llgr_families.iter().any(|f| f.stale_time > 0)
+                    {
+                        return self.dispatch_peer_down(peer, session_id);
+                    }
+                    gr_families.clear();
+                }
                 let page_versions = self.route_page_versions_snapshot();
                 if self.handle_peer_graceful_restart(
                     peer,

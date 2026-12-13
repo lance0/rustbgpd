@@ -949,6 +949,24 @@ async fn later_refresh_window_waits_for_its_own_backlog() {
     assert!(in_progress(a) < 0.5 && in_progress(b) < 0.5);
 }
 
+fn llgr_context(peer: PeerId, session_id: u64, peer_gr_families: Vec<(Afi, Safi)>) -> RibUpdate {
+    RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_gr_families,
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+            stale_time: 10,
+        }],
+        local_llgr_stale_time: 10,
+    }
+}
+
 /// Registers a session that negotiated LLGR for IPv4 unicast (RFC 9494), so
 /// it is sent LLGR-stale routes and keeps its own LLGR-stale routes across
 /// a reconnect.
@@ -958,21 +976,7 @@ fn connect_llgr_peer(
     session_id: u64,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(address);
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer,
-        session_id,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_gr_families: Vec::new(),
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
-            afi: Afi::Ipv4,
-            safi: Safi::Unicast,
-            forwarding_preserved: false,
-            stale_time: 10,
-        }],
-        local_llgr_stale_time: 10,
-    });
+    manager.handle_update(llgr_context(peer, session_id, Vec::new()));
     let (tx, rx) = mpsc::channel(16384);
     let mut up = super::lifecycle::test_peer_up(peer, session_id, tx);
     if let RibUpdate::PeerUp {
@@ -1004,6 +1008,89 @@ fn llgr_end(address: Ipv4Addr) -> RibUpdate {
             stale_time: 10,
         }],
         llgr_stale_time: 10,
+    }
+}
+
+fn zero_restart_end() -> RibUpdate {
+    let mut end = llgr_end(SOURCE);
+    if let RibUpdate::PeerGracefulRestart { gr_families, .. } = &mut end {
+        *gr_families = ipv4_sendable();
+    }
+    end
+}
+
+/// Listing a family in both capabilities does not buy a GR phase when
+/// the Restart Time is zero. A non-LLGR receiver loses the route now.
+#[tokio::test(start_paused = true)]
+async fn zero_restart_time_starts_llgr_before_the_next_turn() {
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let _sender = connect_llgr_peer(&mut manager, SOURCE, 1);
+    let mut out = connect_peer(&mut manager, Ipv4Addr::new(10, 0, 0, 2), 1, false, false);
+    manager.handle_update(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]));
+    while manager.process_next_route_chunk() {}
+    assert!(followed_trace(&mut out).contains(&"announce"));
+
+    manager.handle_update(zero_restart_end());
+    assert_eq!(
+        manager
+            .llgr_stale_deadlines
+            .get(&(source(), Afi::Ipv4, Safi::Unicast))
+            .copied(),
+        Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+    );
+    assert!(!manager.gr_stale_deadlines.contains_key(&source()));
+    assert_eq!(followed_trace(&mut out), ["withdraw"]);
+}
+
+/// Queue both sessions before the actor can poll. The primary backlog
+/// wins over a due timer, so arming GR for zero seconds is not equivalent
+/// to skipping it: `PeerUp` could extend the old routes by 360 seconds.
+#[tokio::test(start_paused = true)]
+async fn zero_restart_time_queued_reconnect_cannot_extend_retention() {
+    for llgr in [true, false] {
+        let (tx, rx) = mpsc::channel(16);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        for session_id in [1, 2] {
+            let mut up = registering_peer_up(source(), session_id);
+            if llgr
+                && let RibUpdate::PeerUp {
+                    negotiated_llgr_families,
+                    ..
+                } = &mut up
+            {
+                tx.try_send(llgr_context(source(), session_id, ipv4_sendable()))
+                    .unwrap();
+                *negotiated_llgr_families = ipv4_sendable();
+            }
+            tx.try_send(up).unwrap();
+            if session_id == 1 {
+                tx.try_send(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]))
+                    .unwrap();
+                tx.try_send(if llgr {
+                    zero_restart_end()
+                } else {
+                    restart(SOURCE, 1, 0, 360)
+                })
+                .unwrap();
+            }
+        }
+        let actor = tokio::spawn(manager.run());
+        let best = query_best_routes(&tx).await;
+        if llgr {
+            assert_eq!(best.len(), 1);
+            assert!(best[0].is_llgr_stale);
+            tokio::time::advance(Duration::from_secs(11)).await;
+            barrier(&tx).await;
+            assert!(
+                query_best_routes(&tx).await.is_empty(),
+                "original LLGR deadline must win"
+            );
+        } else {
+            assert!(best.is_empty(), "no retention without LLGR");
+        }
+        drop(tx);
+        actor.await.unwrap();
     }
 }
 

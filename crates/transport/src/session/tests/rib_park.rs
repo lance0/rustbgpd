@@ -644,6 +644,7 @@ async fn exhausted_with_graceful_restart(notification_gr: bool) -> RibUpdate {
     session.config.peer.graceful_restart = true;
     let mut negotiated = (*session.negotiated.clone().unwrap()).clone();
     negotiated.peer_gr_capable = true;
+    negotiated.peer_restart_time = 120;
     negotiated.peer_notification_gr = notification_gr;
     negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
         afi: Afi::Ipv4,
@@ -1373,6 +1374,7 @@ fn negotiate_graceful_restart(session: &mut PeerSession) {
     session.config.peer.graceful_restart = true;
     let mut negotiated = (*session.negotiated.clone().unwrap()).clone();
     negotiated.peer_gr_capable = true;
+    negotiated.peer_restart_time = 120;
     negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
