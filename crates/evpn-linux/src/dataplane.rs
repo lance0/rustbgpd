@@ -1213,6 +1213,7 @@ mod tests {
             KernelFdbFlags {
                 extern_learn: true,
                 permanent: true,
+                noarp: true,
                 master: true,
                 self_flag: true,
                 ..Default::default()
@@ -1231,64 +1232,168 @@ mod tests {
         let a = Some(target(2));
         let b = Some(target(3));
         let group = Some(SelfTarget::Group(7));
+        #[derive(Debug)]
+        enum Want {
+            Done,
+            Create(SelfTarget),
+            Replace(SelfTarget),
+            Delete(SelfTarget),
+            Conflict,
+            Other,
+        }
         let cases: Vec<(
             &str,
             Option<KernelFdbEntry>,
             Option<SelfTarget>,
             Option<SelfTarget>,
+            Want,
         )> = vec![
-            // no observation: replacement retries, withdrawal is idempotent
-            ("none, create", None, None, a),
-            ("none, withdraw", None, a, None),
-            // a bridge-master row without a SELF leg may complete the pair
-            ("master create", Some(master(true)), None, a),
-            ("master group", Some(master(true)), None, group),
-            ("master no extern_learn", Some(master(false)), None, a),
-            // an existing SELF leg is changed only at its exact repair target
-            ("repaired same", Some(repaired(target(2))), a, a),
-            ("repaired rekey", Some(repaired(target(2))), a, b),
-            ("repaired other", Some(repaired(target(3))), a, a),
+            ("none, create", None, None, a, Want::Other),
+            ("nothing withdraw", None, a, None, Want::Done),
+            (
+                "master create",
+                Some(master(true)),
+                None,
+                a,
+                Want::Create(target(2)),
+            ),
+            (
+                "master group",
+                Some(master(true)),
+                None,
+                group,
+                Want::Create(SelfTarget::Group(7)),
+            ),
+            (
+                "master no extern_learn",
+                Some(master(false)),
+                None,
+                a,
+                Want::Conflict,
+            ),
+            ("repaired same", Some(repaired(target(2))), a, a, Want::Done),
+            (
+                "repaired rekey",
+                Some(repaired(target(2))),
+                a,
+                b,
+                Want::Replace(target(3)),
+            ),
+            (
+                "repaired other",
+                Some(repaired(target(3))),
+                a,
+                a,
+                Want::Conflict,
+            ),
             (
                 "repaired group",
                 Some(repaired(SelfTarget::Group(7))),
                 group,
                 group,
+                Want::Done,
             ),
-            ("full pair", Some(full_pair()), a, a),
-            ("full pair withdraw", Some(full_pair()), a, None),
-            // withdrawal
-            ("repaired withdraw", Some(repaired(target(2))), a, None),
+            ("full pair", Some(full_pair()), a, a, Want::Conflict),
+            (
+                "full pair withdraw",
+                Some(full_pair()),
+                a,
+                None,
+                Want::Conflict,
+            ),
+            (
+                "repaired withdraw",
+                Some(repaired(target(2))),
+                a,
+                None,
+                Want::Delete(target(2)),
+            ),
             (
                 "repaired withdraw other",
                 Some(repaired(target(3))),
                 a,
                 None,
+                Want::Conflict,
             ),
-            ("master withdraw", Some(master(true)), a, None),
+            ("master withdraw", Some(master(true)), a, None, Want::Done),
+            (
+                "untracked repaired, create A",
+                Some(repaired(target(2))),
+                None,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "untracked repaired, create B",
+                Some(repaired(target(2))),
+                None,
+                b,
+                Want::Conflict,
+            ),
+            (
+                "full pair, create A",
+                Some(full_pair()),
+                None,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "group instead of destination",
+                Some(repaired(SelfTarget::Group(7))),
+                a,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "group instead of destination, withdraw",
+                Some(repaired(SelfTarget::Group(7))),
+                a,
+                None,
+                Want::Conflict,
+            ),
+            (
+                "destination instead of group",
+                Some(repaired(target(2))),
+                group,
+                group,
+                Want::Conflict,
+            ),
+            (
+                "group withdraw",
+                Some(repaired(SelfTarget::Group(7))),
+                group,
+                None,
+                Want::Delete(SelfTarget::Group(7)),
+            ),
+            (
+                "group rekey",
+                Some(repaired(SelfTarget::Group(7))),
+                group,
+                a,
+                Want::Replace(target(2)),
+            ),
+            ("master expected", Some(master(true)), a, a, Want::Conflict),
+            ("nothing, create B", None, a, b, Want::Other),
         ];
-        for (name, observed, expected, desired) in cases {
+        for (name, observed, expected, desired, want) in cases {
             let actual = plan_self_leg(vni(), mac(), observed.as_ref(), expected, desired);
-            let want = match name {
-                "none, withdraw" | "repaired same" | "repaired group" | "master withdraw" => {
-                    Ok(SelfLegAction::Done)
-                }
-                "repaired withdraw" => Ok(SelfLegAction::Delete(target(2))),
-                "repaired rekey" => Ok(SelfLegAction::Replace(target(3))),
-                "master create" => Ok(SelfLegAction::Create(target(2))),
-                "master group" => Ok(SelfLegAction::Create(SelfTarget::Group(7))),
-                "none, create"
-                | "master no extern_learn"
-                | "repaired other"
-                | "full pair"
-                | "full pair withdraw"
-                | "repaired withdraw other" => Err(()),
-                other => panic!("unclassified case {other}"),
-            };
             match (want, actual) {
-                (Ok(action), Ok(actual)) => assert_eq!(actual, action, "{name}"),
-                (Err(()), Err(_)) => {}
-                (Ok(action), Err(err)) => panic!("{name}: want {action:?}, got {err:?}"),
-                (Err(()), Ok(action)) => panic!("{name}: want error, got {action:?}"),
+                (Want::Done, Ok(SelfLegAction::Done)) => {}
+                (Want::Create(expected), Ok(SelfLegAction::Create(actual))) => {
+                    assert_eq!(actual, expected, "{name}");
+                }
+                (Want::Replace(expected), Ok(SelfLegAction::Replace(actual))) => {
+                    assert_eq!(actual, expected, "{name}");
+                }
+                (Want::Delete(expected), Ok(SelfLegAction::Delete(actual))) => {
+                    assert_eq!(actual, expected, "{name}");
+                }
+                (
+                    Want::Conflict,
+                    Err(crate::dataplane::DataplaneError::LocalMacConflict { .. }),
+                ) => {}
+                (Want::Other, Err(crate::dataplane::DataplaneError::Other(_))) => {}
+                (want, actual) => panic!("{name}: want {want:?}, got {actual:?}"),
             }
         }
         assert!(matches!(
