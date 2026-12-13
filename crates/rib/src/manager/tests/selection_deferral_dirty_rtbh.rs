@@ -1702,10 +1702,8 @@ fn check_refused_host_inventory(received_length: u8) {
     assert!(!manager.pending_group_admitted.contains_record(observer));
 }
 
-/// The refused-proof replay candidate exists only for a refused proof. A
-/// proved held receiver's resync already carries its changed body, so it
-/// must get no `pending_extra_withdraws` entry, no residue-gauge growth and
-/// therefore no lagging flag before release.
+/// Even when the proof survives the retry, the changed body must retire
+/// its candidate at admission, not when the selection hold ends.
 #[test]
 fn proved_held_receiver_keeps_no_replay_candidate_or_residue() {
     let mut manager = manager_with_dormant_waiter();
@@ -1742,16 +1740,15 @@ fn proved_held_receiver_keeps_no_replay_candidate_or_residue() {
     assert!(manager.selection_resync_held(observer));
     assert!(!manager.held_admission_proof_refused(observer));
     assert!(manager.initial_group_admitted(observer).is_some());
-    // Block the writer and replace the proven key's body in place, so the
-    // pass defers exactly where the refused-proof replay would insert.
+    let residue_before =
+        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+    // Block the writer and replace the proven key's body in place.
     let permit = manager.outbound_peers[&observer]
         .clone()
         .try_reserve_owned()
         .unwrap();
     inject_aggregate(&mut manager, first, 0, true);
     assert!(apply_wire(&mut rx, &mut wire).is_empty());
-    let residue_before =
-        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
     drop(permit);
     manager.distribute_resync_request();
     apply_wire(&mut rx, &mut wire);

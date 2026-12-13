@@ -4340,26 +4340,24 @@ impl RibManager {
         }
         // A source-flip member-scoped withdraw (this member is the delta's
         // new source) keeps the key IN the table, invisible to tombstones.
-        // A held grouped receiver whose proof was refused has no body
-        // proof: an in-place replacement at the same key looks unchanged to
-        // provenance. Retain the output key of a local row this writer has
-        // already proven, so the refused-proof retry replays it once. Keys
-        // still projected keep the candidate (the resync's retention guard
-        // never turns it into a withdrawal); a later success consumes it.
         let mut candidates: Vec<(Prefix, u32)> = stage
             .member_scoped_withdraws(peer, &|| self.replacement_checkpoint(false))
             .collect();
-        // Record a missed local replacement only for a refused writer. A
-        // reconnect can miss it before the retry sets selection_partial_pending.
+        // The proof can be refused on the retry, after this delta is gone.
+        // Provenance then proves presence, not the body. Keep just the missed
+        // output key until this writer admits it. A projected key is never
+        // withdrawn by the resync's retention guard.
         if self.selection_deferred_any()
-            && self.admission_proof_refused(peer)
-            && self.selection_receiver_held_families(peer)[..2].contains(&true)
             && let Some(rib) = self
                 .adj_ribs_out
                 .get(&peer)
                 .filter(|rib| rib.has_local_export_sources())
         {
-            let proven = |key: &(Prefix, u32)| rib.local_export_source(&key.0, key.1).is_some();
+            let held = self.selection_receiver_held_families(peer);
+            let proven = |key: &(Prefix, u32)| {
+                held[usize::from(matches!(key.0, Prefix::V6(_)))]
+                    && rib.local_export_source(&key.0, key.1).is_some()
+            };
             candidates.extend(
                 stage
                     .deltas

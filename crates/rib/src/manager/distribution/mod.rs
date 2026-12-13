@@ -7429,10 +7429,9 @@ impl RibManager {
                 held_admission_partial || !announce.is_empty() || !vpn_announce.is_empty(),
             );
         }
-        if held_admission_partial {
-            // This proofless envelope admitted these rows: their retained
-            // change candidates are satisfied on this writer's wire. Keys the
-            // envelope did not admit keep their candidate for the next retry.
+        if held_admission_partial || held_proof_reserved {
+            // A held writer can catch up with or without its original proof.
+            // Retire only the changes this envelope actually admitted.
             if let Some(mut extras) = self.pending_extra_withdraws.remove(&peer) {
                 let mut changed = false;
                 for route in announce.iter() {

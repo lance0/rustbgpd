@@ -32,6 +32,27 @@ fn inject_path(prefix: usize, path: usize) -> Op {
     }
 }
 
+#[test]
+fn replay_missed_host_replacement_before_the_refusal() {
+    let hold = [
+        inject_path(1, 1),
+        Op::Backpressure(true),
+        injected(2, true),
+        inject_path(1, 1),
+        Op::RefuseProof {
+            required: true,
+            cause: RefusalCause::Allocation,
+        },
+        Op::Drain,
+    ];
+    for per_client_best in [false, true] {
+        assert_eq!(
+            failure(refusal_config(per_client_best, false), &[], &hold),
+            None
+        );
+    }
+}
+
 /// The generated case: a limit refusal, a local host sent on the successor
 /// session and then deleted, a Slow move to the private path, and a new
 /// local host at the same prefix. The deletion must leave the receipt
