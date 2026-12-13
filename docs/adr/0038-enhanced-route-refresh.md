@@ -165,3 +165,16 @@ The retry text refers to a legacy `pending_eor`. That field no longer exists.
 Owed End-of-RIB markers are tracked per peer and family in `EorObligations`
 (`crates/rib/src/manager/eor_hold.rs`), and the functions in that module are the
 only ones that send a pending marker.
+
+### 2026-12-13 — IMMEDIATE ORF refreshes use the family-scoped refresh response
+
+A registered peer's `IMMEDIATE` Address-Prefix ORF update (RFC 5291 §4) is a
+normal route refresh request under RFC 7313 §3.2 and now routes through the
+family-scoped refresh response path (`send_route_refresh_response_inner` with
+`suppress_eor: true`) rather than a peer-wide forced resync. After the family's
+initial End-of-RIB has been sent, ERR peers receive `BoRR -> withdrawals /
+announcements -> EoRR` for that family only; non-ERR peers keep the routes-only
+response without a trailing End-of-RIB; and other families of the peer are not
+re-sent. While the family's initial End-of-RIB is still owed (for example held
+behind an ORF table or selection deferral), `BoRR` and `EoRR` remain omitted
+until that initial End-of-RIB has been emitted.

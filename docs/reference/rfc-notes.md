@@ -1692,7 +1692,12 @@ separate from control-plane-only families advertising F=1.
 - The initial advertisement for an ORF-negotiated family is gated until the
   peer's first plain ROUTE-REFRESH or `IMMEDIATE` ORF for that family. `DEFER`
   installs state without lifting the gate and waits for a later immediate or
-  plain refresh to sweep advertisements and withdrawals.
+  plain refresh to sweep advertisements and withdrawals. For a registered peer,
+  an `IMMEDIATE` ORF update answers only the requested family through the shared
+  refresh path (without re-sending other families), emitting `BoRR` and `EoRR`
+  for Enhanced Route Refresh peers once the family's initial End-of-RIB has been
+  sent and keeping the routes-only response without a trailing End-of-RIB for
+  peers without Enhanced Route Refresh.
 - A non-GR peer gets an empty End-of-RIB for a gated family at once, and a
   withheld family's empty End-of-RIB is never held for the peer's refresh. A
   marker held by GR or selection deferral, or by replay grace when a family
@@ -1741,8 +1746,10 @@ separate from control-plane-only families advertising F=1.
   --rejected` and BMP types 22 and 7/18/19 drop them with the accepted stale
   routes. Until then they stay listed and counted, like the stale accepted
   routes still in the Adj-RIB-In.
-- Outbound: Enhanced peers get BoRR → routes → EoRR; legacy peers get
-  routes → EoR.
+- Outbound: Enhanced peers get BoRR → routes → EoRR for both plain refreshes
+  and `IMMEDIATE` ORF refreshes once the family's initial End-of-RIB has been
+  sent; legacy peers get routes → EoR on plain refreshes and routes without a
+  trailing EoR on `IMMEDIATE` ORF refreshes.
 - A GR restarter's initial flood remains unmarked until its first EoR,
   including ORF-deferred and backpressured initial dumps. Later refreshes
   use the normal BoRR/EoRR brackets. If an ordinary refresh arrives while

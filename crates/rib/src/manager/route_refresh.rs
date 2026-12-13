@@ -1154,6 +1154,9 @@ impl RibManager {
                         .entry(family)
                         .or_default()
                         .insert(peer);
+                    if suppress_eor {
+                        self.pending_refresh_suppress_eor.insert((peer, family));
+                    }
                     debug!(%peer, ?afi, ?safi, "route-refresh response deferred behind RFC 4724 convergence gate");
                     return FamilyReplayOutcome::Deferred;
                 }
@@ -1477,20 +1480,32 @@ impl RibManager {
                 .map(|r| r.prefix)
                 .filter(|p| prefix_family(p) == family)
                 .collect();
-            for rib in self.ribs.values() {
-                super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                all_prefixes.extend(
-                    rib.iter_slots()
-                        .inspect(|_| {
-                            super::replacement_readiness_checkpoint(
-                                &self.replacement_readiness,
-                                false,
-                            );
-                        })
-                        .flatten()
-                        .map(|r| r.prefix)
-                        .filter(|p| prefix_family(p) == family),
-                );
+            let family_add_path_send_max = if peer_add_path_send_families.contains(&family) {
+                peer_add_path_send_limits
+                    .get(&family)
+                    .copied()
+                    .unwrap_or(peer_add_path_send_max)
+            } else {
+                0
+            };
+            if family_add_path_send_max > 0 || per_client_best || orr_ctx.is_some() {
+                for rib in self.ribs.values() {
+                    super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
+                    all_prefixes.extend(
+                        rib.iter_slots()
+                            .inspect(|_| {
+                                #[cfg(test)]
+                                super::grouped_move_work::count("refresh adj-rib-in slots", 1);
+                                super::replacement_readiness_checkpoint(
+                                    &self.replacement_readiness,
+                                    false,
+                                );
+                            })
+                            .flatten()
+                            .map(|r| r.prefix)
+                            .filter(|p| prefix_family(p) == family),
+                    );
+                }
             }
             all_prefixes
         };
