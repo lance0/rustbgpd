@@ -1695,7 +1695,7 @@ running daemon, not the file on disk.
    The coordinated stop writes the GR restart marker and closes sessions with
    Cease / Administrative Shutdown; see
    [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit)
-   for which neighbors keep our routes. With GR enabled, the new process can
+   for which neighbors keep rustbgpd's routes. With GR enabled, the new process can
    advertise `R=1` while sessions rebuild. Families with configured
    kernel installers (FIB, blackhole discard, EVPN) still advertise
    `forwarding_preserved = false`, while control-plane-only families advertise
