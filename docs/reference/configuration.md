@@ -4003,6 +4003,12 @@ remote ASN, and/or peer-group name. A policy statement references one with
 `match_neighbor_set = "..."`. Neighbor sets are also manageable at runtime via
 the gRPC `PolicyService`.
 
+`addresses` cannot contain IPv6 link-local addresses. Two peers can both use
+`fe80::1` on different interfaces, and an address match cannot tell them apart.
+This restriction applies even with one configured peer: unnumbered neighbors can
+appear later. Use `peer_groups` to select the intended peers, or `remote_asns`
+if the policy applies to every peer in those ASes.
+
 ```toml
 [policy.neighbor_sets.ixp-clients]
 addresses = ["10.0.0.2", "10.0.0.3"]

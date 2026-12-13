@@ -4,7 +4,7 @@ use super::{
     NextHopAction, PeerGroupConfig, Policy, PolicyAction, PolicyChain, PolicyStatement,
     PolicyStatementConfig, Prefix, RouteModifications, Safi, parse_community_match,
 };
-use rustbgpd_policy::sets::check_length_bounds;
+use rustbgpd_policy::sets::{check_length_bounds, check_neighbor_address};
 use rustbgpd_policy::{
     NeighborSetMatch, RouteExtendedCommunityAdmin, RouteExtendedCommunityKind, RouteType,
     encode_route_extended_community,
@@ -526,11 +526,14 @@ pub(super) fn parse_neighbor_set(
         .addresses
         .iter()
         .map(|value| {
-            value
+            let invalid = |why: &str| ConfigError::InvalidNeighborSet {
+                reason: format!("neighbor_set {name:?}: invalid address {value:?}: {why}"),
+            };
+            let addr = value
                 .parse::<IpAddr>()
-                .map_err(|e| ConfigError::InvalidNeighborSet {
-                    reason: format!("neighbor_set {name:?}: invalid address {value:?}: {e}"),
-                })
+                .map_err(|e| invalid(&e.to_string()))?;
+            check_neighbor_address(addr).map_err(invalid)?;
+            Ok::<_, ConfigError>(addr)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
