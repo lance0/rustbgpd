@@ -289,16 +289,18 @@ async fn honor_change_withdraws_on_a_drop_while_it_waits_for_another_neighbor() 
     for blackhole in [false, true] {
         let (mut fixture, source) = established_rows().await;
         let mgr = &mut fixture.mgr;
-        // The walk follows the table's order. Add neighbors until it ends on
-        // one that isn't the source, and hold that one.
-        let held = (20..)
-            .map(|host| IpAddr::V4(Ipv4Addr::new(127, 0, 0, host)))
-            .find_map(|address| {
-                let _ = install_import_recording_peer_at(mgr, &key(address), true, 0, None);
-                let last = mgr.peers.keys().last().unwrap().clone();
-                (last != key(SOURCE)).then_some(last)
-            })
-            .unwrap();
+        let _ = install_import_recording_peer_at(mgr, &key(MEMBER), true, 0, None);
+        // The walk follows the table's order, which is random per table: move
+        // both neighbors to a new one until the source comes first.
+        while mgr.peers.keys().next() != Some(&key(SOURCE)) {
+            let neighbors = mgr.peers.drain();
+            mgr.peers = PeerTable::new(&mgr.current_config);
+            for (neighbor, managed) in neighbors {
+                mgr.peers.insert(neighbor, managed);
+            }
+        }
+        assert_eq!(mgr.peers.len(), 2);
+        let held = key(MEMBER);
         mgr.peers.get_mut(&held).unwrap().pending_export_apply = true;
         let held = mgr.rib_peer_of(&held);
 
