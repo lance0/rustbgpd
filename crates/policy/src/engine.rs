@@ -1200,7 +1200,7 @@ impl AsPathRegex {
         let regex = if is_asn_token(pattern) {
             None
         } else {
-            let expanded = pattern.replace('_', "(?:^| |$|[{}])");
+            let expanded = Self::expand(pattern);
             Some(
                 Regex::new(&expanded)
                     .map_err(|e| format!("invalid AS_PATH regex {pattern:?}: {e}"))?,
@@ -1210,6 +1210,10 @@ impl AsPathRegex {
             regex,
             pattern: pattern.to_string(),
         })
+    }
+
+    pub(crate) fn expand(pattern: &str) -> String {
+        pattern.replace('_', "(?:^| |$|[{}])")
     }
 
     /// Check whether an `AS_PATH` string matches this regex.
@@ -2000,6 +2004,15 @@ impl PolicyChain {
                 writeln!(canonical, "asn-set[{index}].ranges={:?}", set.ranges())
                     .expect("writing canonical policy identity to String cannot fail");
             }
+        }
+        for (index, set) in compiled.as_path_sets.iter().enumerate() {
+            writeln!(
+                canonical,
+                "as-path-set[{index}]={:?}:{:?}",
+                compiled.as_path_set_names.get(index),
+                set.patterns()
+            )
+            .expect("writing canonical policy identity to String cannot fail");
         }
         for (index, regex) in compiled.as_path_regexes.iter().enumerate() {
             writeln!(canonical, "as-path-regex[{index}]={:?}", regex.pattern())

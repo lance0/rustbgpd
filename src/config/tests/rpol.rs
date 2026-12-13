@@ -1096,6 +1096,36 @@ fn rpol_term_diff_keeps_coarse_reasons_for_ambiguous_changes() {
 }
 
 #[test]
+fn rpol_as_path_set_reload_compares_canonical_members_and_explains_id_shifts() {
+    let source = r#"as-path-set unused { "^65002_" }
+        as-path-set selected { "^65001_", "65002$" }
+        policy members-in { term t { if route.as-path in selected { reject } } }"#;
+    let dir = rpol_config_dir(source, r#""members-in""#);
+    let old = load_dir(&dir).unwrap();
+    let diff = |edited: String| {
+        fs::write(dir.path().join("policies/core.rpol"), edited).unwrap();
+        diff_config(&old, &load_dir(&dir).unwrap())
+    };
+    let reordered = source.replace(r#""^65001_", "65002$""#, r#""65002$", "^65001_", "65002$""#);
+    assert!(diff(reordered).effective_neighbor_impact.is_empty());
+    assert!(
+        diff(source.replace("65002$", "65003$")).effective_neighbor_impact[0]
+            .kind
+            .is_policy_chain()
+    );
+
+    // Dropping an unrelated set renumbers the guard's id. Don't blame the term.
+    let shifted = diff(source.split_once('\n').unwrap().1.to_owned());
+    assert_eq!(
+        shifted.effective_neighbor_impact[0].reasons,
+        [
+            "import policy resolved differently",
+            "rpol policy file changed"
+        ]
+    );
+}
+
+#[test]
 fn rpol_term_diff_preserves_generated_names_and_requires_the_same_expansion() {
     let source = "policy shape {
         term edits { set med 10; if route.local-pref >= 500 { add community 65000:1 } }
