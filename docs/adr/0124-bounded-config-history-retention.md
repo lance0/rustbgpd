@@ -397,6 +397,15 @@ a chronology whose newest members the older binary cannot interpret. The
 fence covers downgrades to a build that contains it; binaries older than the
 fence still need the move-aside rule for the v3 boundary.
 
+## Amendment (2026-12-13): transaction principal
+
+v4 adds `principal` to the v2 payload and v5 adds it to v3 metadata.
+An empty string means a local or automatic acceptance; earlier rows carry
+no attribution. Separate versions let the downgrade fence protect these
+rows from an older writer. The field does not change the config or source
+hashes, deduplication, retention limits or rollback eligibility. An identical
+newest snapshot keeps its original attribution.
+
 ## References
 
 - [ADR-0076](0076-config-transaction-model.md), config transactions and

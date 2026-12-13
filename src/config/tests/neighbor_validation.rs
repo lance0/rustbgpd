@@ -1968,7 +1968,7 @@ fn tcp_ao_pin_keeps_same_address_neighbors_apart() {
     assert_eq!(identities(&live), owned(&[("eth0", true)]));
     let mut runtime = parse(&same_address_pair("", "")).unwrap();
     assert_eq!(
-        super::pin_tcp_ao_startup_only_runtime(&mut runtime, &live),
+        super::pin_tcp_ao_startup_only_runtime(&mut runtime, &live).neighbors,
         1
     );
     assert_eq!(
@@ -1981,7 +1981,7 @@ fn tcp_ao_pin_keeps_same_address_neighbors_apart() {
     let live = parse(&same_address_pair("", "")).unwrap();
     let mut runtime = single(ao);
     assert_eq!(
-        super::pin_tcp_ao_startup_only_runtime(&mut runtime, &live),
+        super::pin_tcp_ao_startup_only_runtime(&mut runtime, &live).neighbors,
         1
     );
     assert_eq!(identities(&runtime), owned(&[("eth0", false)]));

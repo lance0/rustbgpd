@@ -18,7 +18,7 @@ use tonic::{Request, Response, Status};
 
 use crate::actor_read::peer_manager_operator_read;
 use crate::audit::{gnmi_set_summary, set_request_summary};
-use crate::authz::AuthTier;
+use crate::authz::{AuthTier, ResolvedPrincipal};
 use crate::gnmi;
 use crate::gnmi_ext;
 use crate::health_probe::DaemonGate;
@@ -2953,6 +2953,7 @@ impl gnmi::g_nmi_server::GNmi for GnmiService {
         let Some(set_handler) = &self.set_handler else {
             return Err(Status::unimplemented("gNMI Set is not supported"));
         };
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let transaction = normalize_set_request(request.into_inner())?;
         // The bridge applies the whole request as one candidate config through
         // the transaction controller, so Set is all-or-nothing (as the gNMI
@@ -2961,7 +2962,8 @@ impl gnmi::g_nmi_server::GNmi for GnmiService {
         // therefore only ever sent when every operation was applied — partial
         // apply is unrepresentable by construction, not misreported.
         let mut response = set_response_from_operations(&transaction.operations);
-        let (context, _attachment) = OwnedRuntimeConfigRequestContext::unary();
+        let (context, _attachment) =
+            OwnedRuntimeConfigRequestContext::unary_with_principal(principal);
         let outcome = set_handler(transaction, context)
             .await
             .map_err(crate::server::GnmiSetError::into_status)?;
@@ -3277,26 +3279,34 @@ mod tests {
                     .response_attached()
                     .load(std::sync::atomic::Ordering::Acquire)
             );
+            assert_eq!(
+                context.principal().map(|principal| &**principal),
+                Some("gnmi-operator")
+            );
             hook_captured.lock().unwrap().push(transaction);
             Box::pin(async { Ok(crate::server::GnmiSetOutcome::default()) })
         });
         let prefix = mounted_path(&[]);
+        let mut request = Request::new(gnmi::SetRequest {
+            prefix: Some(prefix.clone()),
+            delete: vec![relative_path(&["neighbors"])],
+            replace: vec![set_update(
+                relative_path(&["neighbors", "neighbor", "config", "description"]),
+                br#""ixp client""#,
+            )],
+            update: vec![set_update(
+                relative_path(&["neighbors", "neighbor", "config", "peer-group"]),
+                br#""rs-clients""#,
+            )],
+            extension: Vec::new(),
+            union_replace: Vec::new(),
+        });
+        request
+            .extensions_mut()
+            .insert(crate::authz::ResolvedPrincipal::new("gnmi-operator"));
         let response = test_service(Vec::new())
             .with_set_handler(Some(hook))
-            .set(Request::new(gnmi::SetRequest {
-                prefix: Some(prefix.clone()),
-                delete: vec![relative_path(&["neighbors"])],
-                replace: vec![set_update(
-                    relative_path(&["neighbors", "neighbor", "config", "description"]),
-                    br#""ixp client""#,
-                )],
-                update: vec![set_update(
-                    relative_path(&["neighbors", "neighbor", "config", "peer-group"]),
-                    br#""rs-clients""#,
-                )],
-                extension: Vec::new(),
-                union_replace: Vec::new(),
-            }))
+            .set(request)
             .await
             .unwrap()
             .into_inner();

@@ -922,9 +922,7 @@ fn history_entries(json: &str) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// Retained history entry files, oldest first. ADR-0121 v2 entries are JSON
-/// envelopes named `v2-<sequence>-<timestamp>-<digest>.json` with a
-/// zero-padded monotonic sequence, so lexical order is age order.
+/// Payload rows share one sequence across versions, not filename order.
 fn history_files(lab: &Lab) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = lab
         .state_dir
@@ -936,14 +934,20 @@ fn history_files(lab: &Lab) -> Result<Vec<PathBuf>, String> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("v2-") && name.ends_with(".json"))
+                .is_some_and(|name| {
+                    (name.starts_with("v2-") || name.starts_with("v4-")) && name.ends_with(".json")
+                })
         })
         .collect();
-    files.sort();
+    // Both prefixes are three bytes and the sequence is zero-padded.
+    files.sort_by(|a, b| {
+        a.file_name().unwrap().as_encoded_bytes()[3..]
+            .cmp(&b.file_name().unwrap().as_encoded_bytes()[3..])
+    });
     Ok(files)
 }
 
-/// The config TOML embedded in one retained v2 history envelope.
+/// The config TOML embedded in one retained payload envelope.
 fn history_document(path: &Path) -> Result<String, String> {
     let envelope = std::fs::read_to_string(path).map_err(|e| format!("read history entry: {e}"))?;
     let value: serde_json::Value =

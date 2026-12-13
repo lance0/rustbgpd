@@ -79,6 +79,7 @@ pub(crate) async fn stream_apply_config_transaction(
 ) -> Result<Response<proto::ConfigTransactionApplyResponse>, Status> {
     let mut audit = ApplyAudit::new(request.extensions().get::<GrpcAuditHandle>().cloned());
     let role = principal_role(&request)?;
+    let principal = crate::authz::ResolvedPrincipal::from_extensions(request.extensions());
     if !authenticated_transport {
         audit.outcome = "unauthenticated_transport";
         return Err(Status::unauthenticated(
@@ -131,8 +132,11 @@ pub(crate) async fn stream_apply_config_transaction(
     audit.outcome = "handed_off";
     audit.publish();
     let (response_tx, response_rx) = oneshot::channel();
-    let (context, attachment) =
-        ConfigTransactionApplyContext::streamed(admission.permit, Arc::clone(&state.admission));
+    let (context, attachment) = ConfigTransactionApplyContext::streamed(
+        admission.permit,
+        Arc::clone(&state.admission),
+        principal,
+    );
     tokio::spawn(run_detached_apply(
         transaction_apply,
         apply_request,

@@ -555,6 +555,11 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
     // the independently persisted commit-confirm prior, not the raw input.
     assert_metadata_matches(&boot_history[0], &std::fs::read(&lab.raw_path).unwrap());
     let candidate_history = metadata_history(&lab, 2);
+    assert_eq!(
+        candidate_history[0]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
+    assert_eq!(candidate_history[1]["principal"], "");
     assert_metadata_matches(
         &candidate_history[0],
         &std::fs::read(&lab.config_path).unwrap(),
@@ -570,6 +575,10 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
     assert_eq!(abort["confirmation"]["status"], "aborted", "{abort}");
     let persisted = std::fs::read_to_string(&lab.config_path).unwrap();
     let restored_history = metadata_history(&lab, 3);
+    assert_eq!(
+        restored_history[0]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
     assert_metadata_matches(&restored_history[0], persisted.as_bytes());
     for field in ["sha256", "source_sha256", "normalized_toml_bytes"] {
         assert_eq!(restored_history[0][field], boot_history[0][field]);
@@ -667,6 +676,24 @@ fn sigkill_in_confirm_window_boots_previous_config_and_saves_candidate_aside() {
         "saved-aside file must hold the unconfirmed candidate:\n{saved_aside}"
     );
     lab.assert_no_v3_authority("boot revert must consume v3 authority");
+    // Boot records asynchronously after binding the RPC listener.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
+        if history["entries"].as_array().unwrap().len() == 3 {
+            assert_eq!(history["entries"][0]["principal"], "");
+            assert_eq!(
+                history["entries"][1]["principal"],
+                "rustbgpd://operator/commit-confirm-test"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "boot revert not recorded: {history}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
     lab.assert_no_v3_residue_eventually("boot revert must clean v3 residue");
     let stderr = daemon.stderr();
     assert!(
@@ -757,6 +784,12 @@ fn in_process_timeout_auto_revert_consumes_journal() {
     }
 
     lab.assert_no_v3_authority("timeout auto-revert must consume v3 authority");
+    let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
+    assert_eq!(history["entries"][0]["principal"], "");
+    assert_eq!(
+        history["entries"][1]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
     lab.assert_no_v3_residue_eventually("timeout auto-revert must clean v3 residue");
     let on_disk = std::fs::read_to_string(&lab.config_path).unwrap();
     assert!(
@@ -784,7 +817,7 @@ fn real_binary_refuses_v2_authority_untouched_before_candidate_load() {
     let latest = std::fs::read_dir(&history_dir)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("v2-"))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("v4-"))
         .max_by_key(|entry| entry.file_name())
         .unwrap();
     let envelope: serde_json::Value =
@@ -927,6 +960,11 @@ fn v2_history_survives_restart_and_restores_after_source_verification() {
     let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
     let entries = history["entries"].as_array().expect("entries array");
     assert_eq!(entries.len(), 2, "boot + apply must be recorded: {history}");
+    assert_eq!(
+        entries[0]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
+    assert_eq!(entries[1]["principal"], "");
     assert!(entries.iter().all(|entry| {
         entry["provenance_status"] == "recorded"
             && entry["source_sha256"]
@@ -1013,10 +1051,13 @@ fn v2_history_survives_restart_and_restores_after_source_verification() {
             .contains("metric = 201"),
         "verified v2 rollback must persist metric 200"
     );
+    let restored = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
     assert_eq!(
-        rbgp_json(&lab.grpc_addr, &["--json", "config", "history"])["entries"]
-            .as_array()
-            .map(Vec::len),
+        restored["entries"][0]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
+    assert_eq!(
+        restored["entries"].as_array().map(Vec::len),
         Some(3),
         "restoring a non-newest generation must append an accepted receipt"
     );

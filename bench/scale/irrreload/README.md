@@ -404,14 +404,18 @@ rollback completion has a separate 600-second ceiling measured from that
 deadline. A final streamed Plan of A must be tokenless `NOOP`.
 
 Current schema-3 transaction evidence binds the API's metadata-only,
-rollback-ineligible history entries to canonical owner-only v3 history rows.
-Each row is at most 64 KiB and records the accepted normalized TOML size and
-hash, inline source hash, and redacted summary without retaining a config
-payload. The verifier requires one boot row, one new row for each measured
-apply, no additional row on confirmation, and one row for each abort/timeout
-apply and restore: nine rows total. Apply and restore rows must match the
-accepted config on disk. The boot row must match that independently persisted
-normalized A identity, since boot does not rewrite the operator file. No obsolete
+rollback-ineligible history entries to canonical owner-only v3 or v5 history
+rows. A row is v3 when it records no principal and v5 when it carries one; the
+verifier requires the `principal` field exactly on v5 rows (a string, empty for
+a local or automatic write, at most 4096 bytes) and accepts its absence or JSON
+null only on v3 rows. Each row is at most 64 KiB and records the accepted
+normalized TOML size and hash, inline source hash, and redacted summary without
+retaining a config payload. The verifier requires one boot row, one new row for
+each measured apply, no additional row on confirmation, and one row for each
+abort/timeout apply and restore: nine rows total. Apply and restore rows must
+match the accepted config on disk. The boot row must match that independently
+persisted normalized A identity, since boot does not rewrite the operator file.
+No obsolete
 oversize-history warnings may occur.
 Historical schema-2 receipts remain verifiable with their original empty-history
 and nine `SkippedOversize` warning contract; historical measurements are unchanged.

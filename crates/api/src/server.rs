@@ -644,7 +644,17 @@ pub struct ConfigTransactionApplyContext {
 impl ConfigTransactionApplyContext {
     #[must_use]
     pub fn unary() -> (Self, OwnedRuntimeConfigResponseAttachment) {
-        let (request, attachment) = OwnedRuntimeConfigRequestContext::unary();
+        Self::unary_with_principal(None)
+    }
+
+    /// Create a unary apply context carrying the authorizing principal the
+    /// authorization layer resolved for this call.
+    #[must_use]
+    pub fn unary_with_principal(
+        principal: Option<Arc<str>>,
+    ) -> (Self, OwnedRuntimeConfigResponseAttachment) {
+        let (request, attachment) =
+            OwnedRuntimeConfigRequestContext::unary_with_principal(principal);
         (
             Self {
                 request,
@@ -658,10 +668,17 @@ impl ConfigTransactionApplyContext {
     pub(crate) fn streamed(
         permit: OwnedSemaphorePermit,
         admission: Arc<Semaphore>,
+        principal: Option<Arc<str>>,
     ) -> (Self, OwnedRuntimeConfigResponseAttachment) {
-        let (mut context, attachment) = Self::unary();
-        context.stream = Some(StreamApplyOwnership { permit, admission });
-        (context, attachment)
+        let (request, attachment) =
+            OwnedRuntimeConfigRequestContext::unary_with_principal(principal);
+        (
+            Self {
+                request,
+                stream: Some(StreamApplyOwnership { permit, admission }),
+            },
+            attachment,
+        )
     }
 
     #[must_use]

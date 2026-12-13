@@ -939,7 +939,7 @@ This coverage does not widen the [stable surface](../../docs/reference/stability
 or the EVPN and Linux dataplane support boundaries.
 
 For a versioned document, select `rbgp -j --json-version 1 neighbor` (or another
-supported command). The result is `{"format":"rbgp-json","format_version":"1.5","data":...}`.
+supported command). The result is `{"format":"rbgp-json","format_version":"1.6","data":...}`.
 `data` contains the existing command result unchanged, including an empty `[]`,
 optional fields and bounded-list metadata. Ordinary `-j` keeps its current shape.
 The version describes the CLI JSON representation, not the daemon version.
@@ -953,6 +953,13 @@ rows and detail; it is omitted when unknown.
 Version 1.5 adds `record.pending_restart_required_fields` to `reload` and
 `config last-reload`. It lists the fields the recorded SIGHUP found pending a
 daemon restart.
+Version 1.6 adds the attribution and retention fields introduced since 1.5:
+`principal` to `config history` entries (`null` for a row that predates
+principal recording, `""` for a local or automatic change, otherwise the
+resolved name); `stale` and `llgr_stale` to EVPN and FlowSpec route rows
+(FlowSpec `received` nests them under `route`), omitted when fresh; and
+`trace_superseded_by_dataset` to `policy explain --direction import` match
+rows when a dataset change superseded the trace.
 
 Consumers should check the format and major version and ignore unknown fields.
 Additive fields increment the minor version; removing or renaming fields, changing

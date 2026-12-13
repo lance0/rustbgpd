@@ -632,12 +632,19 @@ fn runtime_config_coordinator_inventory_is_complete_and_closed() {
         config_service
             .matches("OwnedRuntimeConfigRequestContext::unary()")
             .count(),
-        3,
-        "Confirm, Abort, and Rollback must carry unary attachment contexts"
+        1,
+        "Confirm must carry a unary attachment context"
+    );
+    assert_eq!(
+        config_service
+            .matches("OwnedRuntimeConfigRequestContext::unary_with_principal(")
+            .count(),
+        2,
+        "Abort and Rollback must carry unary attachment contexts with attribution"
     );
     assert_eq!(
         gnmi_service
-            .matches("OwnedRuntimeConfigRequestContext::unary()")
+            .matches("OwnedRuntimeConfigRequestContext::unary_with_principal(")
             .count(),
         1,
         "gNMI Set must carry one unary attachment context"
@@ -3399,6 +3406,7 @@ remote_asn = 65010
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("[[dynamic_neighbors]]"));
@@ -5454,6 +5462,7 @@ remote_asn = 65010
 
 /// The abort rollback must plan the prior snapshot as a restore: the derived
 /// RR-mode guard and restart entry do not apply to a restored state.
+/// The abort row belongs to the caller restoring it, not the original applier.
 #[tokio::test]
 async fn confirmed_abort_plans_the_prior_snapshot_as_a_restore() {
     let previous_toml = base_toml("");
@@ -5479,8 +5488,21 @@ remote_asn = 65010
         snapshot_toml.clone(),
         peers,
     ));
-    let (config_tx, config_rx) = mpsc::channel(8);
-    let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    let ack_task = tokio::spawn(async move {
+        for expected in ["deployer", "on-call"] {
+            let Some(ConfigEvent::ConfigTransactionCommitted {
+                principal,
+                ack: Some(ack),
+                ..
+            }) = config_rx.recv().await
+            else {
+                panic!("missing transaction for {expected}")
+            };
+            assert!(ack.accept().await, "expected a published snapshot");
+            assert_eq!(principal.as_deref(), Some(expected));
+        }
+    });
     let control = TypedTransactionFakeControl::default();
     let restores = Arc::clone(&control.accepted_plan_restores);
     let controller = with_test_preloaded_plan_controlled(
@@ -5496,18 +5518,28 @@ remote_asn = 65010
         control,
     );
 
+    let (apply, _apply_response) =
+        ConfigTransactionApplyContext::unary_with_principal(Some(Arc::from("deployer")));
     controller
         .clone()
-        .apply(confirmed_dynamic_request(candidate_toml, "deploy-1", 1))
+        .apply_with_context(
+            confirmed_dynamic_request(candidate_toml, "deploy-1", 60),
+            apply,
+        )
         .await
         .expect("confirmed apply must succeed");
+    let (abort, _abort_response) =
+        OwnedRuntimeConfigRequestContext::unary_with_principal(Some(Arc::from("on-call")));
     controller
-        .clone()
-        .abort(proto::AbortConfigTransactionRequest {
-            confirm_id: "deploy-1".to_string(),
-        })
+        .abort_with_context(
+            proto::AbortConfigTransactionRequest {
+                confirm_id: "deploy-1".to_string(),
+            },
+            abort,
+        )
         .await
         .expect("abort must roll back");
+    ack_task.await.unwrap();
 
     assert_eq!(
         *restores.lock().await,
@@ -5515,7 +5547,6 @@ remote_asn = 65010
         "the abort rollback must plan the prior snapshot as a restore"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
-    ack_task.abort();
 }
 
 #[tokio::test]
@@ -7008,6 +7039,7 @@ default_action = "permit"
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("[policy.definitions.prep-only]"));
@@ -7686,6 +7718,7 @@ async fn apply_commits_peer_session_reshape_after_persist_ack() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("hold_time = 45"));
@@ -7761,6 +7794,7 @@ async fn apply_commits_static_peer_group_reassignment_after_persist_ack() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("peer_group = \"core\""));
@@ -7820,6 +7854,7 @@ async fn apply_commits_dynamic_range_peer_group_reshape_after_persist_ack() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("hold_time = 45"));
@@ -7889,6 +7924,7 @@ async fn dynamic_discard_transaction_marks_the_range_for_purge_reset() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("discard_path_attributes = [4]"));
@@ -8012,6 +8048,7 @@ async fn apply_required_family_reshape_bounces_dynamic_range_after_persist_ack()
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("required_families = [\"ipv6_unicast\"]"));
@@ -8069,6 +8106,7 @@ async fn apply_commits_mixed_static_and_dynamic_peer_group_reshape_after_persist
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("hold_time = 45"));
@@ -9319,6 +9357,7 @@ remote_asn = 65003
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("10.0.0.3"));
@@ -9373,6 +9412,7 @@ async fn gnmi_set_hook_commits_static_neighbor_add_through_transactions() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             *persisted_task.lock().await = candidate_toml;
@@ -9427,6 +9467,7 @@ async fn gnmi_set_hook_commits_peer_group_catalog_through_transactions() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             *persisted_task.lock().await = candidate_toml;
@@ -9482,6 +9523,7 @@ async fn gnmi_set_hook_commits_dynamic_neighbors_through_transactions() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             *persisted_task.lock().await = candidate_toml;
@@ -9955,6 +9997,7 @@ async fn apply_commits_static_neighbor_modify_after_persist_ack() {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("hold_time = 45"));
@@ -10351,6 +10394,7 @@ async fn apply_commits_fib_full_set_after_persist_ack() {
         if let Some(rustbgpd_api::peer_types::ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         }) = config_rx.recv().await
         {
             assert!(candidate_toml.contains("config_epoch = 1"));
@@ -10951,6 +10995,7 @@ async fn config_transaction_plan_matches_real_post_apply_update_groups() {
         let ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
             ack: Some(ack),
+            ..
         } = event
         else {
             panic!("expected persisted config transaction event");
@@ -11956,7 +12001,7 @@ async fn history_lists_entries_newest_first_with_summaries() {
     assert!(
         response
             .human_text
-            .contains("Recorded v2 rows can be restored with `rbgp config rollback N`"),
+            .contains("Recorded rows can be restored with `rbgp config rollback N`"),
         "{}",
         response.human_text
     );
@@ -12142,6 +12187,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let metadata = crate::config_history::v3::Envelope {
         version: 3, sequence: 1, timestamp_unix_seconds: 9,
+        principal: None,
         normalized_toml_bytes: 10 * 1024 * 1024 + 1,
         sha256: [0x11; 32], source_sha256: [0x22; 32],
         summary: "asn 65001, router-id 192.0.2.1, 0 neighbor(s), 0 dynamic range(s), 0 fib table(s), 0 policy definition(s)".into(),
@@ -12989,6 +13035,7 @@ async fn enumerated_transaction_persister(
     let Some(ConfigEvent::ConfigTransactionCommitted {
         candidate_toml,
         ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ..
     }) = rx.recv().await
     else {
         return;
