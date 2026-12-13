@@ -1517,6 +1517,14 @@ impl Config {
                         ),
                     }
                 })?;
+                if address.port() == 0 {
+                    return Err(ConfigError::InvalidRpkiConfig {
+                        reason: format!(
+                            "cache_servers[{i}]: invalid address {:?}: port must be > 0",
+                            server.address
+                        ),
+                    });
+                }
                 if let Some(previous) = cache_addresses.insert(address, i) {
                     return Err(ConfigError::InvalidRpkiConfig {
                         reason: format!(
@@ -1606,7 +1614,7 @@ impl Config {
         // Validate BMP collector addresses
         if let Some(ref bmp) = self.bmp {
             for (i, collector) in bmp.collectors.iter().enumerate() {
-                collector.address.parse::<SocketAddr>().map_err(|e| {
+                let address = collector.address.parse::<SocketAddr>().map_err(|e| {
                     ConfigError::InvalidBmpCollector {
                         reason: format!(
                             "collectors[{i}]: invalid address {:?}: {e}",
@@ -1614,6 +1622,14 @@ impl Config {
                         ),
                     }
                 })?;
+                if address.port() == 0 {
+                    return Err(ConfigError::InvalidBmpCollector {
+                        reason: format!(
+                            "collectors[{i}]: invalid address {:?}: port must be > 0",
+                            collector.address
+                        ),
+                    });
+                }
                 if collector.reconnect_interval == 0 {
                     return Err(ConfigError::InvalidBmpCollector {
                         reason: format!("collectors[{i}]: reconnect_interval must be > 0"),

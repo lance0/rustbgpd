@@ -3631,11 +3631,16 @@ per aggregated source address bounds how fast a
 `[[dynamic_neighbors]]`-matched source can cycle the passive accept
 path — a churny or abusive member inside a permitted range is bounded
 to `burst` immediate accepts and `rate_per_minute` sustained accepts,
-dropped immediately after TCP accept once over rate. Statically
-configured neighbor addresses are exempt: a flapping legitimate peer
-must never lock itself out of re-establishment. (Separately from this
-limiter, a configured neighbor waiting out an escalated NOTIFICATION
-reconnect wait has its inbound connections held until the wait ends; see
+dropped immediately after TCP accept once over rate. The exemption follows the admission path
+([ADR-0120](../adr/0120-inbound-connection-admission.md)): connections routed
+through the configured-peer path — static neighbors and already-live dynamic
+peers — bypass the token bucket, so a flapping established peer cannot lock
+itself out of re-establishment (live dynamic peers remain bounded by one active
+session plus RFC 4271 collision handling). A retained dynamic-peer identity
+whose session has dropped re-enters through the dynamic-admission path and
+does spend tokens. (Separately from this limiter, a configured neighbor waiting
+out an escalated NOTIFICATION reconnect wait has its inbound connections held
+until the wait ends; see
 [operations.md](operations.md#debugging-a-session-that-wont-establish).)
 Sources matching no
 configuration at all are dropped by the existing unconfigured-source
@@ -5462,6 +5467,9 @@ rejected status list is sampled for very large over-cap tables so the cap
 does not produce an unbounded API payload.
 `allowed_neighbors` entries are not required to appear in `[[neighbors]]`;
 this keeps the knob usable for dynamic-neighbor ranges and staged peers.
+`allowed_neighbors` matches bare IP addresses (without an interface scope), so
+a link-local address shared across multiple interfaces admits neighbors on
+every interface; use `allowed_peer_groups` when you need a per-neighbor limit.
 
 `RTPROT_BGP` is not treated as ownership proof by itself. A route that
 already exists in a configured table before this daemon instance owns it
@@ -5501,7 +5509,7 @@ kernel row.
 | `metric` | u32 | yes | -- | Kernel route metric / priority. Part of the daemon-owned route identity |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
-| `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as IPv4 or IPv6 addresses |
+| `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
 | `max_routes` | u32 | no | unset | Optional hard cap. `0` is rejected; exceeding the cap freezes existing owned rows and suppresses growth for that table |
 | `maximum_paths` | u32 | no | `1` | Unicast multipath/ECMP: install up to N equal-cost next-hops per prefix as a kernel `RTA_MULTIPATH` route (ADR-0066). `1` (or unset) = single next-hop, today's behavior. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ebgp` | u32 | no | unset | Per-class ECMP cap for **eBGP** groups (FRR's `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |

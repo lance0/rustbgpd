@@ -195,16 +195,38 @@ impl IpVrf {
         if !is_valid_router_mac(router_mac) {
             return Err(IpVrfError::InvalidRouterMac { name });
         }
-        if vrf_device.trim().is_empty() {
+        if vrf_device
+            .bytes()
+            .all(crate::managed_netdev::is_linux_ifname_space)
+        {
             return Err(IpVrfError::EmptyDeviceName {
                 name,
                 which: "vrf_device",
             });
         }
-        if l3vxlan_device.trim().is_empty() {
+        if let Err(reason) = crate::validate_kernel_ifname(&vrf_device) {
+            return Err(IpVrfError::InvalidDeviceName {
+                name,
+                which: "vrf_device",
+                value: vrf_device,
+                reason,
+            });
+        }
+        if l3vxlan_device
+            .bytes()
+            .all(crate::managed_netdev::is_linux_ifname_space)
+        {
             return Err(IpVrfError::EmptyDeviceName {
                 name,
                 which: "l3vxlan_device",
+            });
+        }
+        if let Err(reason) = crate::validate_kernel_ifname(&l3vxlan_device) {
+            return Err(IpVrfError::InvalidDeviceName {
+                name,
+                which: "l3vxlan_device",
+                value: l3vxlan_device,
+                reason,
             });
         }
         if table_id == 0 {
@@ -272,6 +294,13 @@ pub enum IpVrfError {
     InvalidRouterMac { name: String },
     #[error("evpn_ip_vrfs[{name}]: {which} must not be empty")]
     EmptyDeviceName { name: String, which: &'static str },
+    #[error("evpn_ip_vrfs[{name}]: invalid {which} {value:?}: {reason}")]
+    InvalidDeviceName {
+        name: String,
+        which: &'static str,
+        value: String,
+        reason: &'static str,
+    },
     #[error("evpn_ip_vrfs[{name}]: table_id must be > 0")]
     InvalidTableId { name: String },
 }
@@ -608,6 +637,111 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, IpVrfError::EmptyDeviceName { which, .. } if which == "vrf_device"));
+    }
+
+    #[test]
+    fn rejects_invalid_kernel_device_names() {
+        for bad in [
+            "0123456789abcdef",
+            "vrf/1",
+            "vrf:1",
+            "vrf 1",
+            "vrf1 ",
+            "vrf\t1",
+            ".",
+            "..",
+            "vrf\0a",
+        ] {
+            let err_vrf = IpVrf::new(
+                "blue".to_string(),
+                IpVrfId::new(5000).unwrap(),
+                rd(),
+                vec![rt()],
+                vtep(),
+                router_mac(),
+                bad.to_string(),
+                "vni5000".to_string(),
+                5000,
+            );
+            assert!(
+                err_vrf.is_err(),
+                "expected vrf_device {bad:?} to be rejected"
+            );
+
+            let err_l3 = IpVrf::new(
+                "blue".to_string(),
+                IpVrfId::new(5000).unwrap(),
+                rd(),
+                vec![rt()],
+                vtep(),
+                router_mac(),
+                "vrf-blue".to_string(),
+                bad.to_string(),
+                5000,
+            );
+            assert!(
+                err_l3.is_err(),
+                "expected l3vxlan_device {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_non_managed_charset_kernel_device_names() {
+        let vrf = IpVrf::new(
+            "blue".to_string(),
+            IpVrfId::new(5000).unwrap(),
+            rd(),
+            vec![rt()],
+            vtep(),
+            router_mac(),
+            "vrf+blue@1".to_string(),
+            "0123456789abcde".to_string(),
+            5000,
+        )
+        .unwrap();
+        assert_eq!(vrf.vrf_device, "vrf+blue@1");
+        assert_eq!(vrf.l3vxlan_device, "0123456789abcde");
+    }
+
+    #[test]
+    fn kernel_device_name_matches_linux_byte_isspace() {
+        // UTF-8 `à` is `0xc3 0xa0`; Linux `isspace` includes `0xa0`.
+        let err = IpVrf::new(
+            "blue".to_string(),
+            IpVrfId::new(5000).unwrap(),
+            rd(),
+            vec![rt()],
+            vtep(),
+            router_mac(),
+            "brà1".to_string(),
+            "vni5000".to_string(),
+            5000,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IpVrfError::InvalidDeviceName {
+                which: "vrf_device",
+                ..
+            }
+        ));
+
+        // U+2003 (EM SPACE) encodes as `0xe2 0x80 0x83`; Linux allows it.
+        let vrf = IpVrf::new(
+            "blue".to_string(),
+            IpVrfId::new(5000).unwrap(),
+            rd(),
+            vec![rt()],
+            vtep(),
+            router_mac(),
+            "br\u{2003}1".to_string(),
+            "\u{2003}".to_string(),
+            5000,
+        )
+        .unwrap();
+        assert_eq!(vrf.vrf_device, "br\u{2003}1");
+        assert_eq!(vrf.l3vxlan_device, "\u{2003}");
     }
 
     #[test]
