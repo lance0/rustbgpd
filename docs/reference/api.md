@@ -1888,6 +1888,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 ### Create a named neighbor set
 
+`SetNeighborSet` returns `INVALID_ARGUMENT` for an IPv6 link-local address in
+`addresses`. Use `peer_groups` or `remote_asns` instead. The rejected request
+leaves the existing set unchanged.
+
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{

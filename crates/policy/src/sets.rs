@@ -63,6 +63,20 @@ fn matches_v6(entry: Ipv6Prefix, ge: Option<u8>, le: Option<u8>, candidate: Ipv6
     candidate.len >= min_len && candidate.len <= max_len
 }
 
+/// Check an address-only peer selector at policy load time.
+///
+/// # Errors
+///
+/// IPv6 link-local addresses identify a peer only together with its interface.
+pub fn check_neighbor_address(addr: std::net::IpAddr) -> Result<(), &'static str> {
+    if matches!(addr, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+        return Err(
+            "an IPv6 link-local address needs an interface; use peer_groups or remote_asns instead",
+        );
+    }
+    Ok(())
+}
+
 /// Reject a `(prefix_len, ge, le)` triple whose derived range (see
 /// [`prefix_entry_matches`]) can never contain a candidate length:
 /// every present bound must satisfy `prefix_len <= ge <= le <= max_bits`.

@@ -732,6 +732,11 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `peer.group == "leaf"` | evaluation-peer group name |
 | `apply(other-policy)` / `apply(p(42))` | policy-as-predicate (below) |
 
+`peer.address` comparisons (`==` and `!=`) reject IPv6 link-local addresses,
+including values passed through `ip` parameters. The same address can identify
+different peers on different interfaces. Match `peer.group` or `peer.asn`
+instead. This restriction does not apply to `route.next-hop == peer.address`.
+
 **Implicit defaults** (identical to the TOML engine and RFC 4271):
 comparisons against `route.local-pref` see **100** when the attribute
 is absent, `route.med` sees **0**. Prefix predicates never match a

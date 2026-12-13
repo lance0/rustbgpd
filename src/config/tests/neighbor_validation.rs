@@ -129,6 +129,40 @@ fn link_local_neighbors_may_share_an_address_across_interfaces() {
     );
 }
 
+#[test]
+fn neighbor_set_rejects_bare_shared_link_local_address() {
+    let result = parse(&same_address_pair(
+        "",
+        r#"
+[policy.neighbor_sets.uplink]
+addresses = ["fe80::1"]
+"#,
+    ));
+    let Err(ConfigError::InvalidNeighborSet { reason }) = result else {
+        panic!("a bare address must not match both eth0 and eth1");
+    };
+    assert!(
+        reason.contains("peer_groups") && reason.contains("remote_asns"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn neighbor_set_allows_global_addresses_with_shared_link_local_peers() {
+    let config = parse(&same_address_pair(
+        "",
+        r#"
+[policy.neighbor_sets.uplink]
+addresses = ["192.0.2.1", "2001:db8::1"]
+"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        config.policy.neighbor_sets["uplink"].addresses,
+        ["192.0.2.1", "2001:db8::1"]
+    );
+}
+
 /// Expect a refusal on `field` that names both neighbors.
 fn assert_pair_refused(toml: &str, field: &str, needle: &str) {
     match parse(toml).unwrap_err() {

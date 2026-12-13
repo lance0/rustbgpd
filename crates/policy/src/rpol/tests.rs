@@ -2414,6 +2414,39 @@ test untagged-route-passes {
     assert!(report.all_passed(), "{:?}", report.failures);
 }
 
+#[test]
+fn link_local_peer_address_literals_are_not_unscoped_selectors() {
+    for op in ["==", "!="] {
+        let (_, rendered) = diagnostics_of(&format!(
+            "policy p {{ term t {{ if peer.address {op} febf::1 {{ accept }} }} }}"
+        ));
+        for text in ["febf::1", "peer_groups", "remote_asns"] {
+            assert!(rendered.contains(text), "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn link_local_peer_address_arguments_inherit_the_comparison_constraint() {
+    let source = "
+        policy checkPeer(addr: ip) { term t { if peer.address == addr { accept } } }
+        policy forward(addr: ip) { term t { apply checkPeer(addr); accept } }
+        policy edge { term t { apply forward(fe80::1); accept } }
+    ";
+    let (_, rendered) = diagnostics_of(source);
+    assert!(
+        rendered.contains("peer_groups") && rendered.contains("remote_asns"),
+        "{rendered}"
+    );
+
+    // The very same parameter is legal when it is only a next hop.
+    compile_rpol(
+        &source.replace("peer.address", "route.next-hop"),
+        &mut SetStore::new(),
+    )
+    .unwrap();
+}
+
 // ── strict next-hop (`route.next-hop == peer.address`) ────────────
 
 #[test]
