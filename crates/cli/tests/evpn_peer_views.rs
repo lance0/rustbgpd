@@ -251,3 +251,70 @@ async fn srv6_prefix_sid_survives_vpn_and_evpn_rpc_output() {
         assert!(text.contains("reconstructed-sid=fc00:0:1:0:1::"), "{text}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_advertised_keeps_source_peer_bare_while_received_restores_scope() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.list_peer_evpn_response.lock().await = proto::ListPeerEvpnRoutesResponse {
+        routes: vec![proto::EvpnRouteEntry {
+            route_type: 3,
+            rd: "65000:100".into(),
+            next_hop: "fe80::1".into(),
+            peer_address: "fe80::1".into(),
+            ..Default::default()
+        }],
+        total_count: 1,
+        ..Default::default()
+    };
+
+    // Advertised view: header/JSON neighbor shows the queried destination peer
+    // with its interface, while the route's source peer_address stays bare.
+    let adv_json = run(
+        &server.addr,
+        &["--json", "evpn", "advertised", "fe80::1%eth0"],
+    );
+    assert!(adv_json.status.success(), "{adv_json:?}");
+    let adv_value: serde_json::Value = serde_json::from_slice(&adv_json.stdout).unwrap();
+    assert_eq!(adv_value["view"], "advertised");
+    assert_eq!(adv_value["neighbor"], "fe80::1%eth0");
+    assert_eq!(adv_value["routes"][0]["peer_address"], "fe80::1");
+
+    let adv_human = run(&server.addr, &["evpn", "advertised", "fe80::1%eth0"]);
+    assert!(adv_human.status.success(), "{adv_human:?}");
+    let adv_text = String::from_utf8(adv_human.stdout).unwrap();
+    assert!(
+        adv_text.contains("Committed EVPN routes advertised to fe80::1%eth0"),
+        "{adv_text}"
+    );
+    let adv_row = adv_text
+        .lines()
+        .find(|line| line.contains("65000:100"))
+        .unwrap_or_else(|| panic!("{adv_text}"));
+    assert!(
+        adv_row.contains("fe80::1") && !adv_row.contains("fe80::1%eth0"),
+        "advertised row stamped destination scope onto source peer: {adv_row}"
+    );
+
+    // Control: received view restores the queried peer's interface onto rows.
+    let recv_json = run(
+        &server.addr,
+        &["--json", "evpn", "received", "fe80::1%eth0"],
+    );
+    assert!(recv_json.status.success(), "{recv_json:?}");
+    let recv_value: serde_json::Value = serde_json::from_slice(&recv_json.stdout).unwrap();
+    assert_eq!(recv_value["view"], "received");
+    assert_eq!(recv_value["neighbor"], "fe80::1%eth0");
+    assert_eq!(recv_value["routes"][0]["peer_address"], "fe80::1%eth0");
+
+    let recv_human = run(&server.addr, &["evpn", "received", "fe80::1%eth0"]);
+    assert!(recv_human.status.success(), "{recv_human:?}");
+    let recv_text = String::from_utf8(recv_human.stdout).unwrap();
+    let recv_row = recv_text
+        .lines()
+        .find(|line| line.contains("65000:100"))
+        .unwrap_or_else(|| panic!("{recv_text}"));
+    assert!(
+        recv_row.contains("fe80::1%eth0"),
+        "received control should keep scoped address: {recv_row}"
+    );
+}
