@@ -119,6 +119,37 @@ class MembershipTests(unittest.TestCase):
                 cell.snapshot(Path("/unused"), "rbgp", 1790, 1)
 
 
+class HarnessMarkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_runner_can_publish_after_long_control_and_quiesce(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            # The runner publishes only when released and stays alive until EOF.
+            with subprocess.Popen(["sh", "-c", 'read -r line && touch "$1" && cat', "sh", str(ready)],
+                                  stdin=subprocess.PIPE) as runner:
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                pending = asyncio.create_task(cell.wait_for_harness(ready.exists, runner.pid, "final evidence"))
+                try:
+                    await asyncio.sleep(0)  # enter the wait before advancing the clock
+                    # Both the old 600s stage and 120s ready waits would expire.
+                    with patch.object(loop, "time", lambda: clock() + 601):
+                        await asyncio.sleep(0)
+                        runner.stdin.write(b"publish\n")
+                        runner.stdin.flush()
+                        await asyncio.wait_for(pending, 2)
+                        self.assertTrue(ready.exists())
+                finally:
+                    runner.stdin.close()
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+
+    async def test_runner_exit_before_marker_is_an_immediate_failure(self):
+        runner = await asyncio.create_subprocess_exec("false")
+        self.assertNotEqual(await runner.wait(), 0)
+        with self.assertRaisesRegex(RuntimeError, "harness exited before next stage"):
+            await asyncio.wait_for(cell.wait_for_harness(lambda: False, runner.pid, "next stage"), 1)
+
+
 class ReceiverLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.cease_seen = asyncio.Event()

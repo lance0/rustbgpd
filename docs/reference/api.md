@@ -658,6 +658,13 @@ hold time is zero. Both fields and the enclosing negotiated state are absent
 for down or stale responses; older daemons may send the enclosing state while
 omitting these two additive fields. Neither field is a live countdown.
 
+`notification_graceful_restart` is the RFC 8538 result: both sides advertised
+notification support. It is independent of the families the neighbor itself
+can preserve, so a helper-only neighbor that advertises the N bit without GR
+families reports true while `graceful_restart` is absent. A current daemon
+always sends it while the negotiated session exists; absence means an older
+daemon.
+
 `NeighborState.rfc8212_import_policy` and `rfc8212_export_policy` report
 the RFC 8212 explicit-policy status of each direction (ADR-0112); a
 one-sided configuration is never collapsed into a single "policy present"

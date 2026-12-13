@@ -384,7 +384,20 @@ async def wait_until(predicate, timeout, detail):
         raise TimeoutError(f"{detail} exceeded {timeout}s") from error
 
 
-async def watch(run, binary, port):
+async def wait_for_harness(predicate, runner_pid, detail):
+    # run-matrix bounds this process's lifetime with one whole-leg timeout.
+    # Control and quiesce can each outlast a fixed per-marker wait.
+    while True:
+        try:
+            os.kill(runner_pid, 0)
+        except ProcessLookupError as error:
+            raise RuntimeError(f"harness exited before {detail}") from error
+        if predicate():
+            return
+        await asyncio.sleep(0.05)
+
+
+async def watch(run, binary, port, runner_pid):
     manifest = json.loads((run / "membership.json").read_text())
     peers, total, reloads = manifest["peers"], manifest["total"] // 2, manifest["reloads"]
     receivers = []
@@ -392,9 +405,10 @@ async def watch(run, binary, port):
         for generation in range(reloads + 1):
             staged = None
             if generation:
-                await wait_until(lambda generation=generation: (run / "membership-request.json").exists() and
-                                 json.loads((run / "membership-request.json").read_text())["generation"] == generation,
-                                 600, "next stage")
+                await wait_for_harness(
+                    lambda generation=generation: (run / "membership-request.json").exists() and
+                    json.loads((run / "membership-request.json").read_text())["generation"] == generation,
+                    runner_pid, "next stage")
                 for receiver in receivers:
                     receiver.removing = True
                 (run / f"membership-armed-{generation}").touch()
@@ -440,7 +454,7 @@ async def watch(run, binary, port):
             write_json(run / f"membership-{generation}.json", receipt)
             (run / f"metrics-{generation}.txt").write_text(metrics)
         finish = run / "membership-finish"
-        await wait_until(lambda: (finish / "ready").exists(), 120, "harness final evidence")
+        await wait_for_harness((finish / "ready").exists, runner_pid, "final evidence")
         (finish / "ack").write_text("membership gates passed\n")
         await wait_until(lambda: (run / "membership-stop").exists(), 120, "driver cleanup")
         await finish_receivers(receivers, reader_tasks)
@@ -455,7 +469,7 @@ def main():
         stage(run, args[0], int(args[1]))
     elif command == "watch":
         try:
-            asyncio.run(watch(run, args[0], int(args[1])))
+            asyncio.run(watch(run, args[0], int(args[1]), int(args[2])))
         except BaseException as error:
             (run / "membership-error.txt").write_text(repr(error) + "\n")
             raise

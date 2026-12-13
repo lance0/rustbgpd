@@ -1105,6 +1105,10 @@ message NegotiatedSessionState {
   // present). For a neighbor configured with REMOTE_ASN_MODE_EXTERNAL this is
   // the only place the session's actual ASN appears.
   optional uint32 remote_asn = 12;
+  // Both sides advertised RFC 8538 notification support, independent of the
+  // families the neighbor itself can preserve. Only present while the enclosing
+  // negotiated session exists (an Established session).
+  optional bool notification_graceful_restart = 13;
 }
 
 message NegotiatedGracefulRestartState {

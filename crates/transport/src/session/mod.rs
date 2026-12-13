@@ -602,6 +602,12 @@ pub(crate) struct PeerSession {
     /// (`docs/reference/known-issues.md`): operators re-issue `rbgp gshut` after
     /// daemon restart if the maintenance window is still active.
     advertise_graceful_shutdown: bool,
+    /// Shared desired RFC 8326 state written by `PeerManager` before sending
+    /// [`PeerCommand::UpdateGracefulShutdown`]. Loaded only when entering
+    /// `Established` so a reconnect (TCP flap or disable/enable) within this
+    /// task picks up a timed-out toggle without mutating an already-Established
+    /// session between connections.
+    pub(crate) desired_graceful_shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Channel to notify `PeerManager` of lossless collision-coordination events.
     /// Unbounded so notifications are never dropped and never block (avoids
     /// deadlock with `QueryState`).
@@ -2846,6 +2852,9 @@ impl PeerSession {
             export_policy,
             export_encoder,
             advertise_graceful_shutdown,
+            desired_graceful_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(
+                advertise_graceful_shutdown,
+            )),
             session_notify_tx,
             session_lifecycle_tx,
             session_event_tx,

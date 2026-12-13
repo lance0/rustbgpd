@@ -10702,8 +10702,9 @@ mod tests {
     async fn rpki_cache_connectivity_gauge_tracks_the_session_not_readiness() {
         use rustbgpd_rpki::rtr_codec::RtrPdu;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let refuser = crate::test_support::reserve_loopback_port();
+        let addr = refuser.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         let cache = addr.to_string();
         let metrics = BgpMetrics::new();
         let (table_tx, _table_rx) = mpsc::channel(16);

@@ -128,6 +128,7 @@
     "peer_enhanced_route_refresh": false,
     "peer_extended_message": true,
     "outbound_max_message_bytes": 109,
+    "notification_graceful_restart": true,
     "local_address": "fe80::1",
     "keepalive_interval_seconds": 0
   },

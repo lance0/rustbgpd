@@ -3750,11 +3750,15 @@ impl PeerManager {
         // unconditional start here would establish BGP with BFD down.)
         let withhold = self.bfd_should_withhold(&address);
         let stopped = self.unnumbered_stopped(&peer);
-        let Some((handle, managed)) = self.peers.get_mut_with_handle(&peer) else {
+        let Some(managed) = self.peers.get(&peer) else {
             return Err(PeerLifecycleError::NotFound(peer));
         };
         if !withhold {
-            match handle.start_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT).await {
+            let commands = managed.handle().commands_sender();
+            match self
+                .await_session_sweep(send_session_command(commands, PeerCommand::Start, "start"))
+                .await
+            {
                 Ok(()) => {}
                 // An interface-only neighbor's stopped peer has no task to
                 // start: the session that replaces it, at a new binding or
@@ -3770,7 +3774,10 @@ impl PeerManager {
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
-        managed.enabled = true;
+        self.peers
+            .get_mut(&peer)
+            .expect("enable owns the peer")
+            .enabled = true;
         self.publish_peer_admin_enabled_metric(&peer, true);
         if acknowledge {
             self.remove_max_prefix_latch(&peer);
@@ -3827,9 +3834,13 @@ impl PeerManager {
             .peers
             .get(&peer)
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
-        match managed
-            .handle()
-            .stop_timeout(reason, PEER_LIFECYCLE_COMMAND_TIMEOUT)
+        let commands = managed.handle().commands_sender();
+        match self
+            .await_session_sweep(send_session_command(
+                commands,
+                PeerCommand::Stop { reason },
+                "stop",
+            ))
             .await
         {
             Ok(()) => {}
@@ -3892,11 +3903,14 @@ impl PeerManager {
             .peers
             .get(&peer)
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
-        managed
-            .handle()
-            .administrative_reset_timeout(reason, PEER_LIFECYCLE_COMMAND_TIMEOUT)
-            .await
-            .map_err(|e| PeerLifecycleError::Internal(format!("failed to reset peer: {e}")))?;
+        let commands = managed.handle().commands_sender();
+        self.await_session_sweep(send_session_command(
+            commands,
+            PeerCommand::AdministrativeReset { reason },
+            "administrative reset",
+        ))
+        .await
+        .map_err(|e| PeerLifecycleError::Internal(format!("failed to reset peer: {e}")))?;
         info!(peer = %address, "peer reset");
         Ok(())
     }
@@ -3913,12 +3927,17 @@ impl PeerManager {
     ///    toggle.
     /// 2. **Send the live-session command** — flips the per-session
     ///    bool; the next outbound advertise carries (or stops carrying)
-    ///    the community. Every session is told at once, so sessions that
-    ///    stopped draining commands share one deadline.
+    ///    the community. Every session is told at once under one shared
+    ///    deadline. A command that times out before the session claims it is
+    ///    withdrawn (`CommandTicket`), so the session keeps its old setting
+    ///    until a retry or its next session; one the session already claimed
+    ///    settles synchronously so it lands in step 3.
     /// 3. **Queue `RibUpdate::RefreshPeerOutbound`** for every peer whose
     ///    session acknowledged — forces re-emission of routes already in
     ///    `AdjRibOut` so the wire form updates without waiting for an
-    ///    unrelated RIB event. The outbound refresher sends them one at a
+    ///    unrelated RIB event. Because timed-out commands are withdrawn, a
+    ///    live session never activates the new setting without entering this
+    ///    step. The outbound refresher sends them one at a
     ///    time, each after the RIB answered the previous one, so a session's
     ///    route updates queue between the replays rather than behind all of
     ///    them. The reply does not wait for them: refresh failures are
@@ -3965,12 +3984,18 @@ impl PeerManager {
             None => self.peers.keys().cloned().collect(),
         };
 
-        // (1) Update authoritative state on ManagedPeer so it survives
-        // session restart.
+        // (1) Update authoritative state on ManagedPeer and the handle's
+        // shared atomic before sending the command, so a reconnect within the
+        // same session task (TCP flap or disable/enable) picks it up on
+        // Established, while a live Established session changes only if it
+        // claims the command below. Storing before sending guarantees
+        // Established never overwrites an applied command with an older value.
         let mut toggles = Vec::with_capacity(targets.len());
         for peer in &targets {
             // Targets were read from the table with no await since.
-            let commands = self.peers[peer].handle().commands_sender();
+            let handle = self.peers[peer].handle();
+            handle.set_desired_graceful_shutdown(enabled);
+            let commands = handle.commands_sender();
             if let Some(managed) = self.peers.get_mut(peer) {
                 managed.advertise_graceful_shutdown = enabled;
             }
@@ -4039,7 +4064,7 @@ impl PeerManager {
     /// [`Self::soft_reset_in_reporting_delivery`] without the delivery detail.
     #[cfg(test)]
     pub(super) async fn soft_reset_in(
-        &self,
+        &mut self,
         peer: PeerKey,
         families: Vec<(Afi, Safi)>,
     ) -> Result<(), PeerLifecycleError> {
@@ -4260,11 +4285,12 @@ impl PeerManager {
     /// nothing was asked for. Policy rollback and the `SoftResetIn` status need
     /// to know the difference.
     pub(super) async fn soft_reset_in_reporting_delivery(
-        &self,
+        &mut self,
         peer: PeerKey,
         families: Vec<(Afi, Safi)>,
     ) -> Result<(), SoftResetFailure> {
-        self.soft_reset_target(&peer)?.send(families, None).await
+        let target = self.soft_reset_target(&peer)?;
+        self.await_session_sweep(target.send(families, None)).await
     }
 
     /// What an inbound soft reset of `peer` needs, owned, so many peers'

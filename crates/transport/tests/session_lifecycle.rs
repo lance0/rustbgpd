@@ -12,7 +12,7 @@ use rustbgpd_policy::{
 use rustbgpd_rib::RibUpdate;
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::{
-    MaxPrefixAction, PeerHandle, SessionIdentity, SessionLifecycleNotification,
+    MaxPrefixAction, PeerCommand, PeerHandle, SessionIdentity, SessionLifecycleNotification,
     SessionNotification, SessionNotificationDirection, TransportConfig,
     session_notification_channel,
 };
@@ -443,7 +443,13 @@ async fn administrative_reset_sends_cease_and_reconnects() {
 
     let reason = rustbgpd_wire::notification::encode_shutdown_communication("maintenance window");
     handle
-        .administrative_reset_timeout(Some(reason), Duration::from_secs(1))
+        .commands_sender()
+        .send_timeout(
+            PeerCommand::AdministrativeReset {
+                reason: Some(reason),
+            },
+            Duration::from_secs(1),
+        )
         .await
         .unwrap();
 

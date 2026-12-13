@@ -700,10 +700,14 @@ impl PeerManager {
         };
         self.dead_lettered_pending_order
             .retain(|candidate| *candidate != peer_addr);
-        let Some(managed) = self
-            .unique_peer_key_for_address(peer_addr)
-            .and_then(|key| self.peers.get_mut(&key))
-        else {
+        let Some(peer_key) = self.unique_peer_key_for_address(peer_addr) else {
+            return;
+        };
+        if let Some(peer) = self.peers.get(&peer_key) {
+            peer.handle()
+                .set_desired_graceful_shutdown(prev.graceful_shutdown);
+        }
+        let Some(managed) = self.peers.get_mut(&peer_key) else {
             return;
         };
         managed.pending_refresh = prev.refresh;
