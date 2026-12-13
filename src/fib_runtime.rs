@@ -9358,6 +9358,48 @@ metric = 200
         ));
     }
 
+    #[test]
+    fn drift_link_up_wakes_only_for_matching_scoped_link_local_route() {
+        let mut scoped = fib_route(v4(24), ip("fe80::2"));
+        scoped.target = FibRouteTarget::from_set_with_best_hop(
+            FibNextHop::scoped(ip("fe80::2"), 7),
+            [FibNextHop::scoped(ip("fe80::2"), 7)],
+        );
+        let mut owned_scoped = FibOwnedState::default();
+        owned_scoped.routes.insert(scoped.key, scoped);
+
+        let link_up = |oif| KernelRouteEvent {
+            kind: KernelRouteEventKind::LinkUp,
+            table_id: 0,
+            metric: 0,
+            prefix: None,
+            oif,
+            protocol_is_bgp: false,
+            route_type: KernelRouteType::Other,
+        };
+
+        assert!(kernel_route_drift_wakes(
+            &link_up(Some(7)),
+            &config().tables,
+            &owned_scoped,
+        ));
+        assert!(!kernel_route_drift_wakes(
+            &link_up(Some(8)),
+            &config().tables,
+            &owned_scoped,
+        ));
+        assert!(!kernel_route_drift_wakes(
+            &link_up(None),
+            &config().tables,
+            &owned_scoped,
+        ));
+        assert!(!kernel_route_drift_wakes(
+            &link_up(Some(7)),
+            &config().tables,
+            &owned_with(v4(24)),
+        ));
+    }
+
     #[tokio::test]
     async fn kernel_drift_event_wakes_actor_before_periodic_interval() {
         let (rib_tx, query_count, _events_tx, _candidates_tx) =
@@ -11967,6 +12009,141 @@ metric = 200
         shutdown.cancel();
         handle.shutdown().await;
         assert_eq!(route_show_v6(1000, v6_text).trim(), "");
+        assert_eq!(route_show(1000, v4_text).trim(), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "netns test covers initial install, silent link-down deletion, and link-up recovery under both default and addrgenmode none"
+    )]
+    async fn netns_general_unicast_fib_ipv4_link_local_recovers_after_silent_link_down_up() {
+        async fn wait_installed_in_kernel(
+            query_count: &AtomicUsize,
+            min_passes: usize,
+            prefix_text: &str,
+        ) {
+            tokio::time::timeout(EVENT_WAKE_BUDGET, async {
+                loop {
+                    if query_count.load(Ordering::SeqCst) > min_passes {
+                        let shown = route_show(1000, prefix_text);
+                        if shown.contains("via inet6 fe80::2") && shown.contains("dev fib0") {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for IPv4-via-link-local route {prefix_text} to recover \
+                     (passes={}, route_show={:?})",
+                    query_count.load(Ordering::SeqCst),
+                    route_show(1000, prefix_text),
+                )
+            });
+        }
+
+        if !netns_gate() {
+            eprintln!(
+                "skipping: set EVPN_LINUX_NETNS=1 to run privileged IPv4-only link-local link-up FIB test"
+            );
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("ll-v4-linkup");
+            setup_link_local_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_ipv4_link_local_recovers_after_silent_link_down_up",
+            );
+            return;
+        }
+
+        let v4_prefix = v4(24);
+        let v4_text = "203.0.113.0/24";
+        let scope_ifindex = ifindex("fib0");
+        let mut v4_route = scoped_route(v4_prefix, ip("fe80::2"), scope_ifindex);
+        v4_route.origin_type = RouteOrigin::Ibgp;
+
+        // Only the IPv4-via-IPv6-link-local route is present (no IPv6 route).
+        // On link-down Linux deletes it silently without emitting RTM_DELROUTE,
+        // so no pass runs and the route stays in `owned.routes` (never held as
+        // Unresolved). Recovery on link-up depends solely on the LinkUp drift
+        // wake in `kernel_route_drift_wakes`.
+        let (rib_tx, query_count, _events_tx, _candidates_tx) = rib_with_events(vec![v4_route]);
+        let metrics = metrics();
+        let fib = LinuxUnicastFib::connect(metrics.clone()).expect("LinuxUnicastFib::connect");
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let shutdown = CancellationToken::new();
+        let handle = spawn_with_fib(
+            config(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics,
+            status_tx,
+            event_tx,
+            shutdown.clone(),
+            None,
+        );
+
+        // 1. Initial install.
+        tokio::time::timeout(EVENT_WAKE_BUDGET, async {
+            loop {
+                if status_rx
+                    .borrow()
+                    .iter()
+                    .any(|row| row.prefix == v4_prefix && row.state == FibRuntimeState::Installed)
+                {
+                    return;
+                }
+                status_rx.changed().await.expect("status watch closed");
+            }
+        })
+        .await
+        .expect("initial IPv4-via-link-local install timed out");
+        assert!(route_show(1000, v4_text).contains("via inet6 fe80::2"));
+
+        // 2. Default addrgenmode: link-down deletes the route silently without
+        // waking a reconcile pass; link-up wakes via RTNLGRP_LINK and reinstalls
+        // within EVENT_WAKE_BUDGET.
+        for addrgenmode_none in [false, true] {
+            if addrgenmode_none {
+                let passes_before_mode = query_count.load(Ordering::SeqCst);
+                run("ip", &["link", "set", "fib0", "addrgenmode", "none"]);
+                // Changing addrgenmode on an UP link emits RTM_NEWLINK(IFF_UP);
+                // wait for that debounced pass to complete before sampling
+                // `passes_before_down` so the link-down check starts idle.
+                wait_installed_in_kernel(&query_count, passes_before_mode, v4_text).await;
+            }
+            let passes_before_down = query_count.load(Ordering::SeqCst);
+            run("ip", &["link", "set", "fib0", "down"]);
+            assert_eq!(
+                route_show(1000, v4_text).trim(),
+                "",
+                "kernel should silently delete IPv4-via-link-local route on link-down \
+                 (addrgenmode_none={addrgenmode_none})"
+            );
+            // Wait past the drift debounce window to prove link-down caused no
+            // reconcile pass (so the route was never placed into unresolved holds).
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(
+                query_count.load(Ordering::SeqCst),
+                passes_before_down,
+                "no pass should run on silent IPv4-via-link-local link-down \
+                 (addrgenmode_none={addrgenmode_none})"
+            );
+
+            run("ip", &["link", "set", "fib0", "up"]);
+            wait_installed_in_kernel(&query_count, passes_before_down, v4_text).await;
+        }
+
+        shutdown.cancel();
+        handle.shutdown().await;
         assert_eq!(route_show(1000, v4_text).trim(), "");
     }
 
