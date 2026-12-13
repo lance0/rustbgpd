@@ -5109,7 +5109,9 @@ async fn disabled_dynamic_respawn_names_the_retired_session_when_enabled() {
     let replacement = mgr.peers[&peer].session_id();
     assert_ne!(replacement, retired);
     assert!(!mgr.peers[&peer].enabled);
-    mgr.enable_peer(peer.clone()).await.unwrap();
+    // Enable removes an idle dynamic peer; start the respawn itself to see
+    // which session its `PeerUp` names.
+    mgr.peers[&peer].handle().start().await.unwrap();
     let (mut client, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
@@ -5227,11 +5229,13 @@ async fn dynamic_idle_retirement_reads_registration_after_the_old_task_ends() {
         "the round is joining the session behind the full mailbox"
     );
     assert_eq!(residual_peer_up(&mut rib_rx, retired).await, None);
-    let mut mgr = retiring.await.unwrap();
+    let mgr = retiring.await.unwrap();
     let replacement = mgr.peers[&peer].session_id();
     assert_ne!(replacement, retired);
     assert!(!mgr.peers[&peer].enabled);
-    mgr.enable_peer(peer.clone()).await.unwrap();
+    // Enable removes an idle dynamic peer; start the respawn itself to see
+    // which session its `PeerUp` names.
+    mgr.peers[&peer].handle().start().await.unwrap();
     let (mut client, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()

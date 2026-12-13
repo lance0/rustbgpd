@@ -569,6 +569,30 @@ async fn unvalidated_reconnect_leaves_the_retention_unchanged() {
     rib_task.abort();
 }
 
+/// Enable removes a disabled reconnect of a retained member as its own close
+/// would: the retention it waited on stands, with its slot. Red proof:
+/// starting the session instead leaves the reconnect in the inventory.
+#[tokio::test]
+async fn enabling_a_disabled_reconnect_leaves_the_retention_unchanged() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, OURS).await;
+    let ours_until = mgr.retained_dynamic[&key(MEMBER)].ours_until;
+    let _probe = accept(&mut mgr).await;
+    mgr.disable_peer(key(MEMBER), None).await.unwrap();
+    mgr.drain_ready_session_notifications(None).await;
+    assert!(mgr.peers.contains_key(&key(MEMBER)));
+
+    mgr.enable_peer(key(MEMBER)).await.unwrap();
+    mgr.drain_ready_session_notifications(None).await;
+    assert!(mgr.peers.is_empty(), "the reconnect leaves the inventory");
+    let after = &mgr.retained_dynamic[&key(MEMBER)];
+    assert_eq!(after.ours_until, ours_until, "the deadline is unchanged");
+    assert!(after.check_at.is_some(), "the retention is checked again");
+    assert_eq!(mgr.rib_peer_of(&key(MEMBER)), peer);
+    assert_eq!(mgr.dynamic_peer_count, 1, "one slot, held by the retention");
+    rib_task.abort();
+}
+
 /// A reconnect from another AS at the address, as on an accept-any range,
 /// is another speaker: its session takes a new handle, and what was
 /// retained for the last one is purged and its identity released. Red
@@ -850,7 +874,7 @@ async fn establish_from(mgr: &mut PeerManager, client: &mut TcpStream, asn: u32)
     establish_at(mgr, MEMBER, client, asn).await;
 }
 
-async fn exchange_open(client: &mut TcpStream, asn: u32) {
+pub(super) async fn exchange_open(client: &mut TcpStream, asn: u32) {
     use super::collision::{read_bgp_message, send_bgp_message};
     let mut buf = BytesMut::new();
     assert!(matches!(

@@ -2168,6 +2168,7 @@ mod config_transaction;
 mod configured_owners;
 mod dampening_control;
 mod dynamic_bfd;
+mod dynamic_enable;
 mod dynamic_ranges;
 mod dynamic_retention;
 mod events;

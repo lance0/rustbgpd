@@ -1084,7 +1084,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line, one `max_prefix_warning` session event, and one `bgp_max_prefix_warning_total` increment; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
 | `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
 | `max_prefixes_out_ipv6_unicast` | non-zero u32 | no | -- | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast` (ADR-0113) |
-| `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Omit to retain the indefinite fail-closed latch until explicit enable; failure to deliver the timed session `Start` command consumes the attempt and stays latched off |
+| `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Omit to retain the indefinite fail-closed latch until explicit enable; failure to deliver the timed session `Start` command consumes the attempt and stays latched off. A dynamic peer is removed instead of started (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
 | `md5_password`         | string   | no       | --      | TCP MD5 authentication password (RFC 2385, Linux only; 1..=80 bytes, the kernel `TCP_MD5SIG` key limit). Also accepted on a peer group with the same bound |
 | `tcp_ao`               | table or array | no | -- | Ordered TCP-AO keyring for static neighbors (RFC 5925; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation) |
 | `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882; `multihop = true` selects RFC 5883; static neighbors only; attachment changes apply on SIGHUP, profile definitions require restart) |
@@ -1162,7 +1162,9 @@ exposes the same distinction through `max_prefix_action` and
 session `Start` command reports `shutdown`, no remaining countdown, and an
 actionable `last_error`. Successful delivery clears the latch and returns the
 session to ordinary TCP/OPEN retry; it does not assert that establishment
-already succeeded.
+already succeeded. A dynamic peer gets no `Start`: the attempt removes it, and
+its next connection creates it again. The attempt fails in the same way when
+its session does not answer.
 
 The unicast bounds follow the `max_prefixes[_received|_out]_<family>` naming
 used by every other family bound. The earlier spellings `max_prefixes_ipv4`,
@@ -2391,6 +2393,11 @@ Dynamic peers:
 - never initiate outbound TCP connections. If the connection closes before
   the peer sends its OPEN, the member releases its slot unless it was already
   retained for graceful restart. A failed reconnect does not extend that deadline.
+- stay listed, with their slot, while disabled or latched, and refuse
+  connections. `rbgp neighbor <addr> enable`, or the timed restart from
+  `max_prefix_restart_seconds`, then removes the peer as a normal close does;
+  its next connection creates it again. `enable` on a peer with a live session
+  leaves that session up.
 - the ephemeral peer entry is not written back to `[[neighbors]]` (the *range*,
   however, is persisted to `[[dynamic_neighbors]]` when added at runtime — see
   "Runtime management" below)

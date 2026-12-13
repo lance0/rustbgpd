@@ -1350,7 +1350,7 @@ async fn a_rolled_back_transaction_keeps_a_dynamic_neighbors_restart_countdown()
     let mut candidate = mgr.current_config.clone();
     candidate.dynamic_neighbors.clear();
     let task = tokio::spawn(mgr.run());
-    let remaining = || async {
+    let listed = || async {
         let (reply, response) = oneshot::channel();
         tx.send(PeerManagerCommand::ListPeers { reply })
             .await
@@ -1360,6 +1360,10 @@ async fn a_rolled_back_transaction_keeps_a_dynamic_neighbors_restart_countdown()
             .unwrap()
             .into_iter()
             .find(|peer| peer.address == addr)
+    };
+    let remaining = || async {
+        listed()
+            .await
             .expect("latched dynamic neighbor kept")
             .max_prefix_restart_remaining_millis
     };
@@ -1390,7 +1394,8 @@ async fn a_rolled_back_transaction_keeps_a_dynamic_neighbors_restart_countdown()
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(counters.start.load(Ordering::SeqCst), 1, "one restart");
+    assert!(listed().await.is_none(), "the restart removes it");
+    assert_eq!(counters.start.load(Ordering::SeqCst), 0, "never dialed");
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     task.await.unwrap();
     rib.abort();
@@ -1499,7 +1504,8 @@ async fn a_committed_transaction_changes_a_dynamic_neighbors_restart_countdown()
 
 /// A countdown that ends while a transaction is staged waits for the result:
 /// a rollback restarts the neighbor at once, and a commit applies the new
-/// duration or, with the range gone, releases the neighbor.
+/// duration or, with the range gone, releases the neighbor unrestarted. A
+/// restart enables the neighbor and removes it.
 #[tokio::test(start_paused = true)]
 async fn a_dynamic_countdown_ending_while_staged_waits_for_the_transaction() {
     for (commit, remove_range) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1532,6 +1538,7 @@ async fn a_dynamic_countdown_ending_while_staged_waits_for_the_transaction() {
         }
         let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5));
         mgr.test_insert_latched_dynamic_peer(&key(addr), "ix-members", 30);
+        let mut events = mgr.session_events_tx.subscribe();
         let task = tokio::spawn(mgr.run());
         let peer = || async {
             let (reply, response) = oneshot::channel();
@@ -1582,9 +1589,18 @@ async fn a_dynamic_countdown_ending_while_staged_waits_for_the_transaction() {
             restored.await.unwrap();
             pass(0).await;
         }
+        assert!(peer().await.is_none());
+        let mut restarts = 0;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Lifecycle(event) = event.as_ref()
+                && event.event_type == SessionLifecycleEventType::PeerEnabled
+            {
+                restarts += 1;
+            }
+        }
         assert_eq!(
-            peer().await.map(|p| p.enabled),
-            (!(commit && remove_range)).then_some(true),
+            restarts,
+            u32::from(!(commit && remove_range)),
             "commit: {commit}, remove_range: {remove_range}"
         );
         tx.send(PeerManagerCommand::Shutdown).await.unwrap();

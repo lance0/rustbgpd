@@ -2053,7 +2053,9 @@ Setting the inheritable, non-zero `max_prefix_restart_seconds` opts that peer
 into exactly one restart attempt after the hold-down. A second breach creates a
 new hold-down. Failure to deliver the timed session `Start` command consumes
 that attempt and remains latched off until explicit enable; successful delivery
-removes the latch and returns the session to ordinary TCP/OPEN retry.
+removes the latch and returns the session to ordinary TCP/OPEN retry. A dynamic
+peer is never dialed: its attempt, like an explicit enable, removes it until it
+connects again.
 Peers whose hold-downs expire together share one 500 ms command-delivery window,
 so a stalled session cannot multiply the restart delay across the due set.
 `Start` delivery failure replaces `last_error` with the cause and the exact
