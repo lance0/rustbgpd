@@ -5709,15 +5709,6 @@ impl RibManager {
         });
     }
 
-    pub(super) fn handle_query_update_group_comparison(
-        &self,
-        primary: PeerId,
-        comparison: PeerId,
-        reply: tokio::sync::oneshot::Sender<UpdateGroupPeerComparison>,
-    ) {
-        let _ = reply.send(self.update_group_comparison(primary, comparison));
-    }
-
     /// Compare both peers using the current membership and group-key maps.
     pub(super) fn update_group_comparison(
         &self,

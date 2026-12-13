@@ -4753,7 +4753,6 @@ impl RibManager {
             | RibUpdate::QueryPeerRetentions { .. }
             | RibUpdate::QueryPeerUpdateGroup { .. }
             | RibUpdate::QueryUpdateGroupSnapshot { .. }
-            | RibUpdate::QueryUpdateGroupComparison { .. }
             | RibUpdate::QueryLeasedKeys { .. }
             | RibUpdate::SubscribeEvpnRouteEvents { .. }
             | RibUpdate::QueryEvpnRouteEventHistory { .. }
@@ -6775,9 +6774,6 @@ impl RibManager {
                         .collect(),
                 );
             }
-            RibUpdate::QueryNeighborPolicyStats { peer, reply } => {
-                self.handle_query_neighbor_policy_stats(peer, reply);
-            }
             RibUpdate::QueryPeerUpdateGroup { peer, reply } => {
                 self.handle_query_peer_update_group(peer, reply);
             }
@@ -6802,13 +6798,6 @@ impl RibManager {
             }
             RibUpdate::QueryUpdateGroupSnapshot { reply } => {
                 self.handle_query_update_group_snapshot(reply);
-            }
-            RibUpdate::QueryUpdateGroupComparison {
-                primary,
-                comparison,
-                reply,
-            } => {
-                self.handle_query_update_group_comparison(primary, comparison, reply);
             }
             #[cfg(test)]
             RibUpdate::TestQueryVpnAdvertised { peer, reply } => {

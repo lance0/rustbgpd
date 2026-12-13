@@ -24,12 +24,12 @@ use crate::update::{
     ExactFibInstallCandidates, ExplainAdvertisedRoute, ExplainAdvertisedRouteError,
     ExplainBestPath, ExportDestination, FibInstallCandidatesPage, ImportRollbackTeardown,
     LocalRouteExports, MrtPeerEntry, MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData,
-    MrtSnapshotPeer, MrtSnapshotPhase, NeighborPolicyStats, NeighborRibSnapshot,
-    NeighborRibSnapshotResponse, PeerRouteExport, RibRowFilter, RouteExportCursor,
-    RouteExportDisposition, RouteExportPage, RouteExportPageError, RouteExportVersion, RoutePage,
-    RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey, RouteQueryScope,
-    UpdateGroupPeerComparison, VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView,
-    ordered_route_query, prefix_route_query, route_query_key,
+    MrtSnapshotPeer, MrtSnapshotPhase, NeighborRibSnapshot, NeighborRibSnapshotResponse,
+    PeerRouteExport, RibRowFilter, RouteExportCursor, RouteExportDisposition, RouteExportPage,
+    RouteExportPageError, RouteExportVersion, RoutePage, RoutePageError, RoutePageVersion,
+    RouteQueryFilter, RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison,
+    VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query,
+    prefix_route_query, route_query_key,
 };
 
 #[cfg(test)]
@@ -4217,7 +4217,8 @@ impl RibManager {
             all_candidates.retain(|route| {
                 route.peer != peer_addr
                     && !should_suppress_ibgp_inner(
-                        route,
+                        route.peer,
+                        route.origin_type,
                         target_is_ebgp,
                         target_is_rr_client,
                         self.cluster_id,
@@ -4367,7 +4368,8 @@ impl RibManager {
                             return false; // split horizon
                         }
                         if should_suppress_ibgp_inner(
-                            route,
+                            route.peer,
+                            route.origin_type,
                             target_is_ebgp,
                             target_is_rr_client,
                             cluster_id,
@@ -4958,18 +4960,7 @@ impl RibManager {
             rpki_adj_rib_in_post,
         });
     }
-    pub(super) fn handle_query_neighbor_policy_stats(
-        &mut self,
-        peer: PeerId,
-        reply: tokio::sync::oneshot::Sender<NeighborPolicyStats>,
-    ) {
-        let stats = self
-            .export_policy_counters
-            .get(&peer)
-            .map(crate::update::ExportPolicyCounters::snapshot)
-            .unwrap_or_default();
-        let _ = reply.send(stats);
-    }
+
     /// Answer `NeighborService`'s aggregate read in one actor turn.  Keep this
     /// adjacent to the individual count/counter handlers so their semantics
     /// cannot drift: the aggregate is deliberately their one-turn projection,
@@ -5910,7 +5901,7 @@ mod cancellation_tests {
                     NeighborRibSnapshot {
                         peer,
                         advertised_count: 0,
-                        policy_stats: NeighborPolicyStats::default(),
+                        policy_stats: crate::update::NeighborPolicyStats::default(),
                         outbound: crate::update::PeerOutboundState {
                             update_group: String::new(),
                             effective_distribution_mode:
@@ -5950,7 +5941,7 @@ mod cancellation_tests {
                 NeighborRibSnapshot {
                     peer,
                     advertised_count: 0,
-                    policy_stats: NeighborPolicyStats::default(),
+                    policy_stats: crate::update::NeighborPolicyStats::default(),
                     outbound: crate::update::PeerOutboundState {
                         update_group: String::new(),
                         effective_distribution_mode:

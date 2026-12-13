@@ -200,12 +200,6 @@ impl AttrSet {
             .filter(|attr| !matches!(attr, PathAttribute::NextHop(_)))
     }
 
-    /// The attribute list, without copying when this is the last reference.
-    #[must_use]
-    pub fn into_vec(this: Arc<Self>) -> Vec<PathAttribute> {
-        Arc::try_unwrap(this).map_or_else(|shared| shared.attrs.clone(), |set| set.attrs)
-    }
-
     /// Extended communities carried by this attribute set, if any.
     #[must_use]
     pub fn extended_communities(&self) -> &[rustbgpd_wire::ExtendedCommunity] {

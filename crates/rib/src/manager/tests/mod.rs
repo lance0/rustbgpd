@@ -1195,13 +1195,15 @@ async fn query_neighbor_policy_stats(
     peer: PeerId,
 ) -> crate::update::NeighborPolicyStats {
     let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(RibUpdate::QueryNeighborPolicyStats {
-        peer,
+    tx.send(RibUpdate::QueryNeighborRibSnapshots {
+        peers: vec![peer],
+        comparison: None,
+        include_retained: false,
         reply: reply_tx,
     })
     .await
     .unwrap();
-    reply_rx.await.unwrap()
+    reply_rx.await.unwrap().snapshots.remove(0).policy_stats
 }
 
 fn policy_metric_value(

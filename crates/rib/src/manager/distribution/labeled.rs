@@ -8,31 +8,6 @@ use crate::loc_rib::labeled_tiebreak_orr;
 use crate::route::{LabeledRibRoute, LabeledRibRouteKey};
 use rustbgpd_wire::Prefix;
 
-/// A unicast-shaped probe of a labeled route for the shared RFC 4456
-/// suppression helper: `should_suppress_ibgp_inner` only reads
-/// peer/origin identity, so the prefix stands in and the attributes
-/// stay empty (same shape as the VPN sibling).
-fn labeled_suppression_probe(route: &crate::route::LabeledRibRoute) -> crate::route::Route {
-    crate::route::Route {
-        prefix: route.nlri.prefix,
-        next_hop: route.next_hop,
-        link_local_next_hop: None,
-        next_hop_scope: None,
-        peer: route.peer,
-        attributes: AttrSet::new(vec![]),
-        received_at: crate::route::ReceivedAt::from_instant(route.received_at),
-        origin_type: route.origin_type,
-        peer_router_id: route.peer_router_id,
-        is_stale: false,
-        is_llgr_stale: false,
-        path_id: 0,
-        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-        received_as_path: None,
-        aspa_context: crate::route::AspaContextId::DEFAULT,
-    }
-}
-
 /// The wire AFI/SAFI pair for a labeled prefix identity.
 fn labeled_afi_safi(key: &Prefix) -> (Afi, Safi) {
     let afi = match key {
@@ -201,7 +176,8 @@ impl RibManager {
                         checkpoint.borrow_mut()();
                         split_horizon_peer != Some(candidate.peer)
                             && !should_suppress_ibgp_inner(
-                                &labeled_suppression_probe(candidate),
+                                candidate.peer,
+                                candidate.origin_type,
                                 target_is_ebgp,
                                 target_is_rr_client,
                                 cluster_id,
@@ -373,7 +349,8 @@ impl RibManager {
                         checkpoint.borrow_mut()();
                         split_horizon_peer != Some(candidate.peer)
                             && !should_suppress_ibgp_inner(
-                                &labeled_suppression_probe(candidate),
+                                candidate.peer,
+                                candidate.origin_type,
                                 target_is_ebgp,
                                 target_is_rr_client,
                                 cluster_id,
@@ -503,7 +480,8 @@ impl RibManager {
             );
 
             if should_suppress_ibgp_inner(
-                &labeled_suppression_probe(best),
+                best.peer,
+                best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
@@ -511,7 +489,8 @@ impl RibManager {
             ) {
                 if let Some(trace) = target.trace() {
                     let (code, detail) = super::rr_suppression_reason(
-                        &labeled_suppression_probe(best),
+                        best.peer,
+                        best.origin_type,
                         target_is_ebgp,
                         target_is_rr_client,
                         cluster_id,
