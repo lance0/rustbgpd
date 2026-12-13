@@ -1778,20 +1778,22 @@ define_neighbor_and_peer_group_configs! {
             neighbor {
                 /// Local upper bound on the peer-advertised GR Restart Time used while
                 /// retaining stale routes after a disconnect (seconds, 1..=4095).
-                /// Default: 4095 (the full RFC 4724 wire range).
+                /// Requires `graceful_restart`. Default: 4095 (the full RFC 4724 wire range).
             }
             peer_group {
                 /// Maximum peer-advertised GR Restart Time used for disconnected stale
-                /// retention. See the neighbor-level `gr_peer_restart_time_max`.
+                /// retention. Requires `graceful_restart`. See the neighbor-level
+                /// `gr_peer_restart_time_max`.
             }
         }
         gr_stale_routes_time: Option<u64> {
             neighbor {
-                /// Time to retain stale routes after peer restart (seconds). Default: 360.
+                /// Time to retain stale routes after peer restart (seconds).
+                /// Requires `graceful_restart`. Default: 360.
             }
             peer_group {
-                /// GR stale-routes time (seconds). See the neighbor-level
-                /// `gr_stale_routes_time`.
+                /// GR stale-routes time (seconds). Requires `graceful_restart`. See
+                /// the neighbor-level `gr_stale_routes_time`.
             }
         }
         gr_eor_grace_time: Option<u16> {
@@ -1817,13 +1819,13 @@ define_neighbor_and_peer_group_configs! {
         llgr_stale_time: Option<u32> {
             neighbor {
                 /// Long-lived stale routes time (RFC 9494, seconds). Default: 0 (disabled).
-                /// When > 0, LLGR capability is advertised and routes enter a long-lived
-                /// stale phase instead of being purged when the GR timer expires.
-                /// Max: `16_777_215` (24-bit, ≈ 194 days).
+                /// Requires `graceful_restart`. When > 0, LLGR capability is advertised
+                /// and routes enter a long-lived stale phase instead of being purged when
+                /// the GR timer expires. Max: `16_777_215` (24-bit, ≈ 194 days).
             }
             peer_group {
-                /// LLGR stale time (RFC 9494, seconds). See the neighbor-level
-                /// `llgr_stale_time`.
+                /// LLGR stale time (RFC 9494, seconds). Requires `graceful_restart`.
+                /// See the neighbor-level `llgr_stale_time`.
             }
         }
         local_ipv6_nexthop: Option<String> {

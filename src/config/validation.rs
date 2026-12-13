@@ -819,6 +819,22 @@ impl Config {
                 reason: "must not be empty".to_string(),
             });
         }
+        let runtime_state_path = Path::new(&self.global.runtime_state_dir);
+        if !runtime_state_path.is_absolute() {
+            return Err(ConfigError::InvalidRuntimeStateDir {
+                value: self.global.runtime_state_dir.clone(),
+                reason: "must be absolute".to_string(),
+            });
+        }
+        if runtime_state_path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(ConfigError::InvalidRuntimeStateDir {
+                value: self.global.runtime_state_dir.clone(),
+                reason: "must not contain '..' components".to_string(),
+            });
+        }
 
         validate_reserved_policy_names(self)?;
         for (field, value) in [
@@ -951,12 +967,23 @@ impl Config {
         }
 
         if let Some(cfg) = uds {
-            if let Some(path) = cfg.path.as_deref().map(Path::new)
-                && !path.is_absolute()
-            {
-                return Err(ConfigError::InvalidGrpcConfig {
-                    reason: format!("grpc_uds.path {:?} must be absolute", path.display()),
-                });
+            if let Some(path) = cfg.path.as_deref().map(Path::new) {
+                if !path.is_absolute() {
+                    return Err(ConfigError::InvalidGrpcConfig {
+                        reason: format!("grpc_uds.path {:?} must be absolute", path.display()),
+                    });
+                }
+                if path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return Err(ConfigError::InvalidGrpcConfig {
+                        reason: format!(
+                            "grpc_uds.path {:?} must not contain '..' components",
+                            path.display()
+                        ),
+                    });
+                }
             }
             if cfg.mode > 0o777 {
                 return Err(ConfigError::InvalidGrpcConfig {
@@ -2321,7 +2348,86 @@ impl Config {
             });
         }
 
+        self.push_inert_gr_timer_advisories(&mut advisories);
+
         advisories
+    }
+
+    /// Append one advisory per peer group or static neighbor whose effective
+    /// `graceful_restart` is `false` while it sets `gr_peer_restart_time_max`,
+    /// `gr_stale_routes_time`, or a non-zero `llgr_stale_time`.
+    fn push_inert_gr_timer_advisories(&self, advisories: &mut Vec<ConfigAdvisory>) {
+        fn set_keys(
+            peer_restart_time_max: Option<u16>,
+            stale_routes_time: Option<u64>,
+            llgr_stale_time: Option<u32>,
+        ) -> Vec<&'static str> {
+            let mut keys = Vec::new();
+            if peer_restart_time_max.is_some() {
+                keys.push("gr_peer_restart_time_max");
+            }
+            if stale_routes_time.is_some() {
+                keys.push("gr_stale_routes_time");
+            }
+            if llgr_stale_time.is_some_and(|t| t > 0) {
+                keys.push("llgr_stale_time");
+            }
+            keys
+        }
+
+        let mut push_one = |target: String, keys: Vec<&'static str>| {
+            if keys.is_empty() {
+                return;
+            }
+            let keys = keys.join(", ");
+            advisories.push(ConfigAdvisory {
+                headline: "Graceful Restart timer keys have no effect while graceful_restart is false.",
+                detail: format!(
+                    "{target} sets {keys}, but its effective graceful_restart is false.\n\
+                     Long-Lived Graceful Restart is advertised only when Graceful Restart is\n\
+                     enabled, and the helper stale-route timers apply only when local Graceful\n\
+                     Restart is enabled. Enable graceful_restart (or override it on inheriting\n\
+                     neighbors) or remove these keys."
+                )
+                .into(),
+            });
+        };
+
+        let mut group_names: Vec<&str> = self.peer_groups.keys().map(String::as_str).collect();
+        group_names.sort_unstable();
+        for name in group_names {
+            let group = &self.peer_groups[name];
+            if group.graceful_restart == Some(false) {
+                push_one(
+                    format!("Peer group {name:?}"),
+                    set_keys(
+                        group.gr_peer_restart_time_max,
+                        group.gr_stale_routes_time,
+                        group.llgr_stale_time,
+                    ),
+                );
+            }
+        }
+        for neighbor in self.neighbors.all() {
+            let group = neighbor
+                .peer_group
+                .as_deref()
+                .and_then(|name| self.peer_groups.get(name));
+            let effective_gr = neighbor
+                .graceful_restart
+                .or_else(|| group.and_then(|g| g.graceful_restart))
+                .unwrap_or(true);
+            if !effective_gr {
+                push_one(
+                    format!("Neighbor {}", neighbor.label()),
+                    set_keys(
+                        neighbor.gr_peer_restart_time_max,
+                        neighbor.gr_stale_routes_time,
+                        neighbor.llgr_stale_time,
+                    ),
+                );
+            }
+        }
     }
 
     /// Static neighbors whose effective `gr_eor_grace_time` exceeds
