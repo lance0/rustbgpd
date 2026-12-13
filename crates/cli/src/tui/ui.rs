@@ -421,14 +421,14 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         |session| negotiated_families_label(&session.families),
     );
     let configured_hold = cfg.map_or_else(
-        || "unknown".to_string(),
+        || absent_posture_label(neighbor).to_string(),
         |config| match config.hold_time {
             0 => "default (no override)".to_string(),
             seconds => format!("{seconds}s"),
         },
     );
     let configured_families = cfg.map_or_else(
-        || "unknown".to_string(),
+        || absent_posture_label(neighbor).to_string(),
         |config| {
             if config.families.is_empty() {
                 "ipv4_unicast (default)".to_string()
