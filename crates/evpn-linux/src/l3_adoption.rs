@@ -36,6 +36,11 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, IpVrfId, MacAddress};
 /// is the only authority on its identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptedL3Route {
+    /// Kernel route metric. Our IPv4 writes use 0; IPv6 uses the kernel
+    /// default 1024. A different value is another route at the same key.
+    pub metric: u32,
+    /// IPv4 TOS. Our writes use 0.
+    pub tos: u8,
     /// Kernel route table the row lives in (the configured IP-VRF
     /// `table_id` that matched at dump time).
     pub table_id: u32,
