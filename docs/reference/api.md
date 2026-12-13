@@ -5306,10 +5306,11 @@ continues with the rest of the reload and tries again at the next SIGHUP. If
 the repair starts and then fails, SIGHUP fences it for recovery like any other
 EVPN change.
 
-If a failed step couldn't be undone, the running state is unknown. A reload
-with unchanged EVPN tables doesn't touch it and logs that a restart is needed;
-see [`mutation_state=Failed`](#applyevpnruntime-failure-status) for how that
-state clears.
+If a failed step couldn't be undone, the running state is unknown. If the
+model already matches the file, a reload doesn't touch it. In any case it logs
+that a restart is needed; see
+[`mutation_state=Failed`](#applyevpnruntime-failure-status) for how that state
+clears.
 
 ### ApplyEvpnRuntime failure status
 

@@ -824,8 +824,17 @@ impl EvpnRuntimeReloadApply {
             let _apply_guard = this.apply_lock.lock().await;
             let baseline = this.committed_config_locked();
             let changed_now = changed(&config, &baseline);
+            let repair = this.repair_need();
+            if repair == EvpnRuntimeRepairNeed::Restart {
+                // The live EVPN state may not match the model. Warn even
+                // when this reload changes the EVPN tables: applying the
+                // file clears the visible failed state, but effects of the
+                // failed step may still be there. Says restart, never a
+                // reload that would not repair it.
+                tracing::warn!("{EVPN_REPAIR_NEEDS_RESTART}");
+            }
             if !changed_now {
-                match this.repair_need() {
+                match repair {
                     EvpnRuntimeRepairNeed::None => {
                         // The EVPN model holds, but the on-disk config may
                         // still have moved its policy directories or
@@ -837,12 +846,7 @@ impl EvpnRuntimeReloadApply {
                         };
                     }
                     EvpnRuntimeRepairNeed::Restart => {
-                        // The live EVPN state may not match the model; a
-                        // reload of the file cannot establish a known state,
-                        // so keep the failure visible. Says restart, never a
-                        // reload that would not repair it.
                         this.set_source_limits(&config);
-                        tracing::warn!("{EVPN_REPAIR_NEEDS_RESTART}");
                         return EvpnRuntimeReloadAttempt {
                             baseline,
                             terminal: EvpnRuntimeReloadTerminal::Unchanged,

@@ -3955,6 +3955,67 @@ async fn first_step_divergence_warns_for_a_restart() {
     );
 }
 
+fn baseline_plus_vni_200_toml() -> String {
+    format!(
+        "{}\n[[evpn_instances]]\nvni = 200\nrd = \"65000:200\"\n\
+         route_targets = [\"65000:200\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+        decomposer_baseline_toml()
+    )
+}
+
+/// The failed state is visible even though the model matches no file: a
+/// reload that changes the EVPN tables still warns for a restart, because
+/// applying the file may not remove the failed step's effects.
+#[tokio::test]
+async fn restart_warning_survives_a_reload_that_changes_the_model() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(ShapeCheckingConverger::failing_on(2)),
+        baseline.clone(),
+    );
+    let added = load_runtime_test_config(&baseline_plus_vni_200_toml(), "added");
+    apply.apply_config(&added).await.expect("the add commits");
+    let redefined = load_runtime_test_config(
+        &baseline_plus_vni_200_toml().replace("65000:200", "65000:201"),
+        "redefined",
+    );
+    apply
+        .apply_config(&redefined)
+        .await
+        .expect_err("the redefine is not restored");
+    assert_eq!(
+        coordinator.lock().unwrap().model().mutation_state(),
+        rustbgpd_evpn::EvpnRuntimeMutationState::Failed
+    );
+    assert_eq!(apply.repair_need(), EvpnRuntimeRepairNeed::Restart);
+
+    let log = CapturedLog::default();
+    let _guard = log.capture();
+    let attempt = apply
+        .apply_config_if_changed(&baseline, evpn_runtime_changed_for_test, false, || {})
+        .await;
+    assert!(
+        matches!(attempt.terminal, EvpnRuntimeReloadTerminal::Applied(_)),
+        "the reload applies the model it describes: {:?}",
+        attempt.terminal
+    );
+    assert_eq!(
+        coordinator.lock().unwrap().model().mutation_state(),
+        rustbgpd_evpn::EvpnRuntimeMutationState::Idle
+    );
+    assert!(!apply.needs_repair());
+    let text = log.text();
+    assert_eq!(
+        text.matches("Restart rustbgpd to return to a known model")
+            .count(),
+        1,
+        "one restart warning even when the reload changes the model: {text}"
+    );
+}
+
 /// A dry run whose plan has row changes keeps the shape message instead of
 /// replacing it with the binding sentence.
 #[tokio::test]
