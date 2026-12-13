@@ -10059,6 +10059,7 @@ impl RibManager {
         // it was suppressed toward.
         let rs_control = self.rs_control_context(peer);
         let source_group = self.group_ribs.get(&source);
+        let refused = self.peer_unexportable.get(&peer);
         let mut supplement_withdraw: Vec<(Prefix, u32)> = shared_withdraw
             .iter()
             .inspect(|_| self.replacement_checkpoint(false))
@@ -10068,9 +10069,18 @@ impl RibManager {
                         proof.contains(&ExactExportKey::Unicast(*prefix, *path_id))
                     }) && !self.frozen_unicast_withdraw(peer, prefix, *path_id)
                 } else {
-                    source_group.is_none_or(|group| {
+                    // A key the member's encoder refused was never sent, so
+                    // withdrawing it would retract a route the wire never
+                    // carried (ADR-0099 §F). Read the record here, before the
+                    // batch's reserved-announcement sweep retires a refusal a
+                    // later send supersedes.
+                    let retains = source_group.is_none_or(|group| {
                         group.member_retains(peer, prefix, *path_id, rs_control)
-                    })
+                    });
+                    retains
+                        && !refused.is_some_and(|keys| {
+                            keys.contains(&ExactExportKey::Unicast(*prefix, *path_id))
+                        })
                 }
             })
             .copied()
