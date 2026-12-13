@@ -8,11 +8,9 @@ use rustbgpd_api::peer_types::{
     PresenceAwareNeighborCreate, RestoreDeletedIncidents, RestoreMaxPrefixCountdown,
     SessionLifecycleEventType, SetGshutError,
 };
-use rustbgpd_fsm::SessionState;
 use rustbgpd_rib::{RibCommandError, RibUpdate};
-use rustbgpd_transport::{PeerCommand, PeerCommandError, StateQueryOutcome};
+use rustbgpd_transport::{PeerCommand, PeerCommandError};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
-use rustbgpd_transport::{SessionNotification, SessionRole};
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
@@ -55,33 +53,10 @@ pub(super) enum PeerReshapeSnapshotOutcome {
     CompensationAmbiguous(PeerLifecycleError),
 }
 
-/// Whether a disabled dynamic neighbor's session is idle, so enabling the
-/// neighbor removes it. The answer follows any `Stop` still queued; a session
-/// that is not idle reports its own end later.
-async fn dynamic_session_idle(
-    commands: tokio::sync::mpsc::Sender<PeerCommand>,
-    deadline: tokio::time::Instant,
-) -> Result<bool, PeerCommandError> {
-    match PeerHandle::query_state_outcome_until(commands, deadline).await {
-        StateQueryOutcome::State(state) => Ok(state.fsm_state == SessionState::Idle),
-        StateQueryOutcome::SessionGone => Err(PeerCommandError::SessionExited),
-        StateQueryOutcome::TimedOut => Err(PeerCommandError::TimedOut {
-            operation: "state query",
-            deadline: PEER_LIFECYCLE_COMMAND_TIMEOUT,
-        }),
-    }
-}
-
-/// Send a configured neighbor's session its timed restart. A dynamic neighbor
-/// is never dialed: returns whether its session is idle instead.
 async fn send_max_prefix_start_before(
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
-    dynamic: bool,
     deadline: tokio::time::Instant,
-) -> Result<bool, PeerCommandError> {
-    if dynamic {
-        return dynamic_session_idle(commands, deadline).await;
-    }
+) -> Result<(), PeerCommandError> {
     tokio::select! {
         biased;
         () = tokio::time::sleep_until(deadline) => Err(PeerCommandError::TimedOut {
@@ -89,7 +64,7 @@ async fn send_max_prefix_start_before(
             deadline: PEER_LIFECYCLE_COMMAND_TIMEOUT,
         }),
         result = commands.send(PeerCommand::Start) => {
-            result.map(|()| false).map_err(|_| PeerCommandError::SessionExited)
+            result.map_err(|_| PeerCommandError::SessionExited)
         }
     }
 }
@@ -841,15 +816,19 @@ impl PeerManager {
                 info!(peer = %address, "max-prefix hold-down expired; strict BFD still withholds BGP until BFD Up");
                 continue;
             }
-            let managed = self.peers.get(&peer).expect("validated above");
-            let start = (managed.handle().commands_sender(), managed.is_dynamic);
-            starts.push((peer, start));
+            let commands = self
+                .peers
+                .get(&peer)
+                .expect("validated above")
+                .handle()
+                .commands_sender();
+            starts.push((peer, commands));
         }
         self.recompute_next_max_prefix_restart_deadline();
 
-        let attempts = starts.iter().map(|(_, (commands, dynamic))| {
-            send_max_prefix_start_before(commands.clone(), *dynamic, attempt_deadline)
-        });
+        let attempts = starts
+            .iter()
+            .map(|(_, commands)| send_max_prefix_start_before(commands.clone(), attempt_deadline));
         let results = self
             .await_with_readiness(
                 futures::future::join_all(attempts),
@@ -859,10 +838,10 @@ impl PeerManager {
             )
             .await;
 
-        for ((peer, _start), result) in starts.into_iter().zip(results) {
+        for ((peer, _commands), result) in starts.into_iter().zip(results) {
             let address = peer.address;
             match result {
-                Ok(idle_dynamic) => {
+                Ok(()) => {
                     if let Some(managed) = self.peers.get_mut(&peer) {
                         managed.enabled = true;
                     }
@@ -878,9 +857,6 @@ impl PeerManager {
                         ),
                     );
                     info!(peer = %address, "peer automatically restarted after max-prefix hold-down");
-                    if idle_dynamic {
-                        self.retire_enabled_dynamic(&peer);
-                    }
                 }
                 Err(error) => {
                     if let Some(latch) = self.max_prefix_latches.get_mut(&peer) {
@@ -3735,23 +3711,6 @@ impl PeerManager {
         Some(hold)
     }
 
-    /// Remove a dynamic neighbor just enabled while its session is idle: its
-    /// next connection creates it again, and its slot is free until then. Its
-    /// session's own `BackToIdle` was ignored while it was disabled, so this
-    /// repeats it. Inbound accepts handle queued notices first, so the
-    /// neighbor cannot reconnect ahead of its removal.
-    fn retire_enabled_dynamic(&self, peer: &PeerKey) {
-        if let Some(managed) = self.peers.get(peer) {
-            let _ = self
-                .session_notify_tx
-                .send(SessionNotification::BackToIdle {
-                    session_id: managed.session_id(),
-                    role: SessionRole::Primary,
-                    peer_addr: peer.address,
-                });
-        }
-    }
-
     /// An explicit operator enable: it also ends a max-prefix latch and
     /// forgets the peer's session-task crashes.
     pub(super) async fn enable_peer(&mut self, peer: PeerKey) -> Result<(), PeerLifecycleError> {
@@ -3797,21 +3756,7 @@ impl PeerManager {
         let Some(managed) = self.peers.get(&peer) else {
             return Err(PeerLifecycleError::NotFound(peer));
         };
-        let mut idle_dynamic = false;
-        if managed.is_dynamic {
-            // Never dialed. One already enabled has a live session, or a
-            // session whose end is already queued.
-            if !managed.enabled {
-                let commands = managed.handle().commands_sender();
-                let deadline = tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT;
-                idle_dynamic = self
-                    .await_session_sweep(dynamic_session_idle(commands, deadline))
-                    .await
-                    .map_err(|error| {
-                        PeerLifecycleError::Internal(format!("failed to enable peer: {error}"))
-                    })?;
-            }
-        } else if !withhold {
+        if !withhold {
             let commands = managed.handle().commands_sender();
             match self
                 .await_session_sweep(send_session_command(commands, PeerCommand::Start, "start"))
@@ -3830,9 +3775,8 @@ impl PeerManager {
             }
         }
         // Enable is the sole recovery operation for a max-prefix shutdown.
-        // Clear the manager-owned error only after the session accepted Start
-        // (or a dynamic neighbor's session answered), so a failed command
-        // cannot accidentally reopen passive acceptance.
+        // Clear the manager-owned error only after the session accepted Start,
+        // so a failed command cannot accidentally reopen passive acceptance.
         self.peers
             .get_mut(&peer)
             .expect("enable owns the peer")
@@ -3856,9 +3800,6 @@ impl PeerManager {
             info!(peer = %address, "strict BFD — withholding BGP until BFD Up (re-enable)");
         }
         info!(peer = %address, "peer enabled");
-        if idle_dynamic {
-            self.retire_enabled_dynamic(&peer);
-        }
         Ok(())
     }
 

@@ -14148,19 +14148,19 @@ async fn refused_protected_range_removal_keeps_the_dynamic_restart_countdown() {
             .await
             .unwrap();
         let peers = response.await.unwrap();
-        peers.into_iter().find(|p| p.address == key.address)
+        peers
+            .into_iter()
+            .find(|p| p.address == key.address)
+            .unwrap()
     };
-    let refused = peer().await.unwrap();
+    let refused = peer().await;
     assert!(!refused.enabled);
     assert_eq!(refused.max_prefix_restart_remaining_millis, Some(30_000));
     tokio::time::advance(Duration::from_secs(31)).await;
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    assert!(
-        peer().await.is_none(),
-        "the restart removes it at the original time"
-    );
+    assert!(peer().await.enabled, "restarts at the original time");
 
     peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     peer_task.await.unwrap();

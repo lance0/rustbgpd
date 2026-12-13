@@ -1221,6 +1221,13 @@ impl PeerSession {
                     if self.read_half.is_some() {
                         debug!(peer = %self.peer_label, "already connected (inbound)");
                         follow_up.push(Event::TcpConnectionConfirmed);
+                    } else if self.config.accepted_dynamic_range.is_some() {
+                        // A neighbor accepted from a range is never dialed.
+                        // Return to Idle in this turn: that cancels
+                        // ConnectRetry and publishes the BackToIdle on which
+                        // PeerManager removes the neighbor.
+                        self.stop_requested = true;
+                        follow_up.push(Event::ManualStop { reason: None });
                     } else {
                         self.start_connect_attempt();
                     }
@@ -1428,7 +1435,12 @@ impl PeerSession {
                     // a connection failure (not operator-initiated), start
                     // a deferred reconnect timer. This avoids a hot loop
                     // when the peer persistently fails (e.g., ASN mismatch).
-                    if new == SessionState::Idle && !self.stop_requested {
+                    // A neighbor accepted from a range is never dialed, so it
+                    // has no reconnect to wait for.
+                    if new == SessionState::Idle
+                        && !self.stop_requested
+                        && self.config.accepted_dynamic_range.is_none()
+                    {
                         let delay = self.idle_reconnect_delay_secs();
                         debug!(
                             peer = %self.peer_label,

@@ -78,6 +78,12 @@ impl Lab {
         let listener = TcpListener::bind((PEER, 0)).await.unwrap();
         let mut transport = mgr.build_transport_config(&make_config(PEER, MEMBER_ASN));
         transport.remote_addr = listener.local_addr().unwrap();
+        // As an accept records it on the session it spawns.
+        transport.accepted_dynamic_range = dynamic.then(|| AcceptedDynamicRange {
+            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            prefix_len: 8,
+            peer_group: "ix-members".to_string(),
+        });
         let session_id = mgr.allocate_session_id();
         let handle = PeerHandle::spawn_with_identity(
             transport,
@@ -364,20 +370,24 @@ fn disabled_member(handle: PeerHandle) -> PeerManager {
     mgr
 }
 
-/// A real session that was never started.
-fn idle_session() -> PeerHandle {
-    let mgr = dynamic_test_manager();
-    PeerHandle::spawn(
-        mgr.build_transport_config(&make_config(PEER, MEMBER_ASN)),
+/// [`disabled_member`] with a real session that was never started.
+fn idle_member() -> PeerManager {
+    let mut mgr = disabled_member(closed_peer_handle());
+    let handle = PeerHandle::spawn_with_identity(
+        mgr.peers[&key(PEER)].transport_config.clone(),
         BgpMetrics::new(),
         mgr.rib_tx.clone(),
         None,
         None,
+        Some(mgr.session_notify_tx.clone()),
         None,
         None,
         None,
         false,
-    )
+        SessionIdentity::primary(1),
+    );
+    mgr.peers.replace_handle(&key(PEER), handle, 1);
+    mgr
 }
 
 /// A disable whose `Stop` the session never took leaves a disabled member
@@ -402,15 +412,17 @@ async fn enabling_a_disabled_member_with_a_live_session_keeps_it() {
 /// removes the member once.
 #[tokio::test]
 async fn a_disable_right_behind_enable_keeps_the_member_disabled() {
-    let mut mgr = disabled_member(idle_session());
+    let mut mgr = idle_member();
     mgr.enable_peer(key(PEER)).await.unwrap();
     mgr.disable_peer(key(PEER), None).await.unwrap();
+    session_in(&mgr, SessionState::Idle).await;
     mgr.drain_ready_session_notifications(None).await;
     assert!(!mgr.peers[&key(PEER)].enabled);
     assert_eq!(mgr.dynamic_peer_count, 1);
 
     mgr.enable_peer(key(PEER)).await.unwrap();
     mgr.enable_peer(key(PEER)).await.unwrap();
+    session_in(&mgr, SessionState::Idle).await;
     mgr.drain_ready_session_notifications(None).await;
     assert!(mgr.peers.is_empty());
     assert_eq!(mgr.dynamic_peer_count, 0);
@@ -420,8 +432,9 @@ async fn a_disable_right_behind_enable_keeps_the_member_disabled() {
 /// it ends: it captured the peer table.
 #[tokio::test]
 async fn the_removal_waits_for_the_walk_that_owns_the_actor() {
-    let mut mgr = disabled_member(idle_session());
+    let mut mgr = idle_member();
     mgr.enable_peer(key(PEER)).await.unwrap();
+    session_in(&mgr, SessionState::Idle).await;
     assert!(mgr.begin_owned_walk());
     mgr.serve_owned_walk_events().await;
     assert!(mgr.peers.contains_key(&key(PEER)), "held for the walk");
@@ -431,13 +444,14 @@ async fn the_removal_waits_for_the_walk_that_owns_the_actor() {
     assert_eq!(mgr.dynamic_peer_count, 0);
 }
 
-/// A session that does not answer fails the release: the member stays
-/// latched with its one timed attempt spent, and an enable fails without
-/// clearing the latch.
+/// A session that cannot take its `Start` fails the release: the member
+/// stays latched with its one timed attempt spent, and an enable fails
+/// without clearing the latch.
 #[tokio::test(start_paused = true)]
 async fn a_failed_release_keeps_the_latch() {
-    let silent = || {
-        let (commands, receiver) = mpsc::channel(8);
+    let full = || {
+        let (commands, receiver) = mpsc::channel(1);
+        commands.try_send(PeerCommand::Start).unwrap();
         let task = tokio::spawn(async move {
             let _held = receiver;
             std::future::pending().await
@@ -446,7 +460,7 @@ async fn a_failed_release_keeps_the_latch() {
     };
     for (handle, cause) in [
         (closed_peer_handle(), "session task exited"),
-        (silent(), "timed out"),
+        (full(), "timed out"),
     ] {
         let mut mgr = disabled_member(handle);
         mgr.current_config
@@ -474,5 +488,134 @@ async fn a_failed_release_keeps_the_latch() {
         assert!(!mgr.peers[&key(PEER)].enabled);
         assert!(mgr.max_prefix_latches.contains_key(&key(PEER)));
         assert_eq!(mgr.dynamic_peer_count, 1);
+    }
+}
+
+/// An Established session at [`PEER`] with a BFD session, on a real RIB. It
+/// was accepted from a range; a configured neighbor's is the same session
+/// without the range. Whatever it dials reaches the returned listener.
+async fn established(dynamic: bool) -> (super::dynamic_bfd::Lab, TcpListener, TcpStream) {
+    let mut lab = super::dynamic_bfd::lab(super::dynamic_bfd::range_bfd_config());
+    lab.accept(PEER).await;
+    let mgr = &mut lab.mgr;
+    let listener = TcpListener::bind((PEER, 0)).await.unwrap();
+    let managed = mgr.peers.get_mut(&key(PEER)).unwrap();
+    managed.transport_config.remote_addr = listener.local_addr().unwrap();
+    managed.transport_config.peer.connect_retry_secs = 1;
+    if !dynamic {
+        managed.is_dynamic = false;
+        managed.accepted_dynamic_range = None;
+        managed.transport_config.accepted_dynamic_range = None;
+    }
+    let transport = managed.transport_config.clone();
+    // The accepted session would dial the BGP port: replace it by one that
+    // dials the listener.
+    let (stream, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+    let session_id = mgr.allocate_session_id();
+    let handle = PeerHandle::spawn_inbound_with_identity(
+        transport,
+        mgr.metrics.clone(),
+        mgr.rib_tx.clone(),
+        None,
+        None,
+        stream,
+        Some(mgr.session_notify_tx.clone()),
+        None,
+        None,
+        None,
+        false,
+        SessionIdentity::primary(session_id),
+    );
+    handle.start_inbound_timeout(0, BOUND).await.unwrap();
+    let (accepted, _) = mgr
+        .peers
+        .replace_handle(&key(PEER), handle, session_id)
+        .unwrap();
+    mgr.register_session(session_id, &key(PEER));
+    accepted.shutdown().await.unwrap().unwrap();
+    tokio::time::timeout(BOUND, exchange_open(&mut client, MEMBER_ASN))
+        .await
+        .unwrap();
+    session_in(mgr, SessionState::Established).await;
+    mgr.drain_ready_session_notifications(None).await;
+    (lab, listener, client)
+}
+
+/// Wait until the session at [`PEER`] took every earlier command and is in
+/// `state`, without handling its notifications.
+async fn session_in(mgr: &PeerManager, state: SessionState) {
+    tokio::time::timeout(BOUND, async {
+        while mgr.peers[&key(PEER)]
+            .handle()
+            .query_state()
+            .await
+            .unwrap()
+            .fsm_state
+            != state
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the session reaches {state:?}"));
+}
+
+/// Whether the daemon dials within two reconnect intervals.
+async fn dials(listener: &TcpListener) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .is_ok()
+}
+
+/// BFD comes Up after its Down closed the session, before the manager handled
+/// that close. A configured neighbor is started again; a dynamic one is
+/// removed once. Red on the parent: both are dialed.
+#[tokio::test]
+async fn bfd_up_ahead_of_the_close_never_dials_a_member() {
+    for dynamic in [true, false] {
+        let (mut lab, listener, _client) = established(dynamic).await;
+        let revision = lab.member(PEER).unwrap().revision;
+        lab.mgr
+            .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+                revision,
+                ..down(PEER)
+            })
+            .await;
+        session_in(&lab.mgr, SessionState::Idle).await;
+        lab.mgr
+            .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+                revision,
+                ..up(PEER)
+            })
+            .await;
+        assert_eq!(dials(&listener).await, !dynamic, "dynamic: {dynamic}");
+        lab.mgr.drain_ready_session_notifications(None).await;
+        assert_eq!(lab.mgr.peers.contains_key(&key(PEER)), !dynamic);
+        assert_eq!(lab.mgr.dynamic_peer_count, usize::from(!dynamic));
+    }
+}
+
+/// The neighbor closes the connection while a policy walk owns the manager,
+/// so the walk holds the close. A configured neighbor is dialed again; a
+/// dynamic one waits for the walk and is removed, retained for its Graceful
+/// Restart as after any lost connection. Red on the parent: its session dials
+/// when the reconnect wait ends.
+#[tokio::test]
+async fn a_walk_that_holds_the_close_never_lets_a_member_dial() {
+    for dynamic in [true, false] {
+        let (mut lab, listener, client) = established(dynamic).await;
+        assert!(lab.mgr.begin_owned_walk());
+        drop(client);
+        session_in(&lab.mgr, SessionState::Idle).await;
+        lab.mgr.serve_owned_walk_events().await;
+        assert!(lab.mgr.peers.contains_key(&key(PEER)), "held for the walk");
+        assert_eq!(dials(&listener).await, !dynamic, "dynamic: {dynamic}");
+        lab.mgr.serve_owned_walk_events().await;
+        lab.mgr.end_owned_walk();
+        lab.mgr.drain_ready_session_notifications(None).await;
+        assert_eq!(lab.mgr.peers.contains_key(&key(PEER)), !dynamic);
+        let retained = lab.mgr.retained_dynamic.contains_key(&key(PEER));
+        assert_eq!(retained, dynamic);
+        assert_eq!(lab.mgr.dynamic_peer_count, 1, "one slot, held once");
     }
 }

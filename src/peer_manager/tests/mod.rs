@@ -1492,7 +1492,13 @@ fn insert_test_dynamic_managed_peer(
     range_peer_group: &str,
 ) {
     let peer_config = make_config(addr, 65030);
-    let transport = mgr.build_transport_config(&peer_config);
+    let mut transport = mgr.build_transport_config(&peer_config);
+    let accepted = AcceptedDynamicRange {
+        addr: range_addr,
+        prefix_len: range_prefix_len,
+        peer_group: range_peer_group.to_string(),
+    };
+    transport.accepted_dynamic_range = Some(accepted.clone());
     let hold = transport.peer.hold_time;
     let peer_key = key(addr);
     mgr.peers.insert(
@@ -1519,11 +1525,7 @@ fn insert_test_dynamic_managed_peer(
                 is_dynamic: true,
                 rfc8212_external: false,
                 tcp_ao_protected: false,
-                accepted_dynamic_range: Some(AcceptedDynamicRange {
-                    addr: range_addr,
-                    prefix_len: range_prefix_len,
-                    peer_group: range_peer_group.to_string(),
-                }),
+                accepted_dynamic_range: Some(accepted),
                 pending_refresh: false,
                 pending_export_apply: false,
                 tcp_ao_rotation: TcpAoRotationStatus::default(),

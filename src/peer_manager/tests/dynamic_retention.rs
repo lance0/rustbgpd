@@ -583,6 +583,8 @@ async fn enabling_a_disabled_reconnect_leaves_the_retention_unchanged() {
     assert!(mgr.peers.contains_key(&key(MEMBER)));
 
     mgr.enable_peer(key(MEMBER)).await.unwrap();
+    // The session has answered its `Start` once it answers this.
+    let _ = mgr.peers[&key(MEMBER)].handle().query_state().await;
     mgr.drain_ready_session_notifications(None).await;
     assert!(mgr.peers.is_empty(), "the reconnect leaves the inventory");
     let after = &mgr.retained_dynamic[&key(MEMBER)];
