@@ -749,3 +749,64 @@ async fn retained_session_end_does_not_seal_the_queue_behind_a_retiring_source()
         "the primary queue was sealed behind the retiring source"
     );
 }
+
+/// The actor normally holds a policy command behind the retiring source (see
+/// `policy_command_behind_the_commit_runs_after_the_source_retires`). This
+/// checks the second layer directly: with the retirement active, Prepare must
+/// answer `Err("a first-member destination already owns the build slot")` and
+/// stage nothing. Once the retirement drains, the same Prepare stages.
+#[test]
+fn prepare_is_refused_while_the_old_table_retires() {
+    let (mut manager, peers, _receivers) = rs_fixture(2, 128);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    assert!(manager.transition_source_retiring().is_some());
+
+    let batch = std::num::NonZeroU64::new(7).unwrap();
+    let third = one_prefix_chain(0xFDE8_2103);
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(batch),
+        peer: peers[0],
+        export_policy: Some(third.clone()),
+        reply,
+    });
+    let Err(error) = response.try_recv().expect("the refused reply") else {
+        panic!("an active retirement must refuse the Prepare");
+    };
+    assert!(
+        error.contains("already owns the build slot"),
+        "unexpected refusal: {error}"
+    );
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert!(manager.transition_source_retiring().is_some());
+
+    // Control: without the retirement the same Prepare stages.
+    drain_retirement(&mut manager);
+    assert!(manager.transition_source_retiring().is_none());
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(batch),
+        peer: peers[0],
+        export_policy: Some(third),
+        reply,
+    });
+    let mut staged = None;
+    for _ in 0..1_000 {
+        if let Ok(result) = response.try_recv() {
+            staged = Some(result);
+            break;
+        }
+        if manager.pending_destination_prestage.is_some() {
+            manager.advance_destination_prestage();
+        }
+    }
+    assert_eq!(
+        staged.expect("the staged reply"),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
+    assert_eq!(manager.prepared_clean_batch, Some(batch));
+    assert!(manager.prepared_destination.is_some());
+}
