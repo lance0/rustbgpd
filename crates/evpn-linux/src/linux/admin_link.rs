@@ -79,13 +79,17 @@ impl AdminLinks {
     pub fn open() -> Result<Self, DataplaneError> {
         let (mut connection, handle, _messages) =
             rtnetlink::new_connection().map_err(DataplaneError::Io)?;
-        // `read_links` waits for the end of a dump.
+        // `read_links` waits for the end of a dump, and a write needs its
+        // positive ACK to be forwarded or success looks like an ended
+        // stream.
         connection.set_forward_done(true);
+        connection.set_forward_ack(true);
         tokio::spawn(connection);
         Ok(Self { handle })
     }
 
-    /// Use the connection behind `handle`, which must forward `NLMSG_DONE`.
+    /// Use the connection behind `handle`, which must forward both
+    /// `NLMSG_DONE` and positive ACKs.
     #[must_use]
     pub fn from_handle(handle: Handle) -> Self {
         Self { handle }
@@ -107,8 +111,10 @@ impl AdminLinks {
             .socket_mut()
             .add_membership(RTNLGRP_LINK)
             .map_err(DataplaneError::Io)?;
-        // `read_links` waits for the end of a dump.
+        // `read_links` waits for the end of a dump, and a write needs its
+        // positive ACK forwarded.
         connection.set_forward_done(true);
+        connection.set_forward_ack(true);
         tokio::spawn(connection);
         let (tx, rx) = watch::channel(0_u64);
         tokio::spawn(async move {
