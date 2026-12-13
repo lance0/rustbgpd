@@ -863,7 +863,7 @@ impl WireTrace {
 
 fn trace(frames: &[Vec<u8>]) -> WireTrace {
     let mut trace = WireTrace::default();
-    decode_updates(&mut trace, frames, |_, _| {});
+    decode_updates(&mut trace, frames, |_, _, _| {});
     trace
 }
 
@@ -879,7 +879,7 @@ enum WireStep {
 fn decode_updates(
     trace: &mut WireTrace,
     frames: &[Vec<u8>],
-    mut record: impl FnMut(Family, WireStep),
+    mut record: impl FnMut(Family, WireStep, &[u8]),
 ) {
     for frame in frames {
         let withdrawn_len = be16(&frame[19..]);
@@ -890,7 +890,7 @@ fn decode_updates(
         let body_nlri = &frame[attrs_at + 2 + attrs_len..];
         if withdrawn.is_empty() && attrs.is_empty() && body_nlri.is_empty() {
             trace.end_of_rib((1, 1));
-            record((1, 1), WireStep::Eor);
+            record((1, 1), WireStep::Eor, &[]);
             continue;
         }
         let mut plain = Vec::new();
@@ -912,18 +912,18 @@ fn decode_updates(
         }
         for nlri in split_nlri(withdrawn) {
             trace.withdraw((1, 1), nlri);
-            record((1, 1), WireStep::Withdraw);
+            record((1, 1), WireStep::Withdraw, nlri);
         }
         if let Some(value) = unreach {
             let family = (u16::from_be_bytes([value[0], value[1]]), value[2]);
             if value.len() == 3 && reach.is_none() && plain.is_empty() && withdrawn.is_empty() {
                 trace.end_of_rib(family);
-                record(family, WireStep::Eor);
+                record(family, WireStep::Eor, &[]);
                 continue;
             }
             for nlri in family_nlri(family, &value[3..]) {
                 trace.withdraw(family, nlri);
-                record(family, WireStep::Withdraw);
+                record(family, WireStep::Withdraw, nlri);
             }
         }
         if let Some(value) = reach {
@@ -932,13 +932,13 @@ fn decode_updates(
             let attrs = (plain.clone(), value[4..4 + next_hop_len].to_vec());
             for nlri in family_nlri(family, &value[5 + next_hop_len..]) {
                 trace.announce(family, nlri, &attrs);
-                record(family, WireStep::Announce);
+                record(family, WireStep::Announce, nlri);
             }
         }
         let attrs = (plain, Vec::new());
         for nlri in split_nlri(body_nlri) {
             trace.announce((1, 1), nlri, &attrs);
-            record((1, 1), WireStep::Announce);
+            record((1, 1), WireStep::Announce, nlri);
         }
     }
 }

@@ -123,48 +123,103 @@ async fn settle(run: &mut Run, m: &mut RibManager) {
     panic!("RIB still has export work after 1024 turns");
 }
 
+type Segment = (WireStep, std::ops::Range<usize>);
+const EOR: Segment = (Eor, 0..0);
+const BORR: Segment = (Begin, 0..0);
+const EORR: Segment = (End, 0..0);
+
 #[derive(Default)]
 struct Capture {
     trace: WireTrace,
-    order: BTreeMap<Family, Vec<(WireStep, usize)>>,
+    order: BTreeMap<Family, Vec<(WireStep, Option<usize>)>>,
 }
 
 impl Capture {
     async fn read(r: &mut Receiver) -> Self {
         let mut wire = Self::default();
-        let mut record = |family, step| {
-            let order = wire.order.entry(family).or_default();
-            match order.last_mut() {
-                Some((last, count)) if *last == step => *count += 1,
-                _ => order.push((step, 1)),
-            }
-        };
         for frame in r.collect_frames(true).await {
-            if frame[18] == 5 {
-                let Message::RouteRefresh(rr) = rustbgpd_wire::decode_message(
-                    &mut Bytes::from(frame),
-                    rustbgpd_wire::MAX_MESSAGE_LEN,
-                )
-                .unwrap() else {
-                    unreachable!()
-                };
-                let step = match rr.subtype() {
-                    RouteRefreshSubtype::BoRR => Begin,
-                    RouteRefreshSubtype::EoRR => End,
-                    other => panic!("unexpected marker {other:?}"),
-                };
-                record((rr.afi_raw, rr.safi_raw), step);
-            } else {
-                decode_updates(&mut wire.trace, std::slice::from_ref(&frame), &mut record);
-            }
+            wire.record_frame(frame);
         }
         wire
     }
 
-    fn check(&self, afi: Afi, expected: &[(WireStep, usize)]) {
-        let family = (if afi == Afi::Ipv4 { 1 } else { 2 }, 1);
-        assert_eq!(self.order[&family], expected, "{afi:?}");
+    fn record_frame(&mut self, frame: Vec<u8>) {
+        if frame[18] == 5 {
+            let Message::RouteRefresh(rr) = rustbgpd_wire::decode_message(
+                &mut Bytes::from(frame),
+                rustbgpd_wire::MAX_MESSAGE_LEN,
+            )
+            .unwrap() else {
+                unreachable!()
+            };
+            let step = match rr.subtype() {
+                RouteRefreshSubtype::BoRR => Begin,
+                RouteRefreshSubtype::EoRR => End,
+                other => panic!("unexpected marker {other:?}"),
+            };
+            self.order
+                .entry((rr.afi_raw, rr.safi_raw))
+                .or_default()
+                .push((step, None));
+        } else {
+            decode_updates(&mut self.trace, &[frame], |family, step, nlri| {
+                // Inverse of key(): check the whole NLRI, not just its suffix.
+                let index = match (family, nlri) {
+                    (_, []) => None,
+                    ((1, 1), [32, 10, 64, hi, lo])
+                    | ((2, 1), [64, 0x20, 1, 0x0d, 0xb8, 0, 0, hi, lo]) => {
+                        Some(usize::from(u16::from_be_bytes([*hi, *lo])))
+                    }
+                    _ => panic!("unexpected {family:?} NLRI {nlri:?}"),
+                };
+                self.order.entry(family).or_default().push((step, index));
+            });
+        }
     }
+
+    fn check(&self, afi: Afi, expected: &[Segment]) {
+        let family = (if afi == Afi::Ipv4 { 1 } else { 2 }, 1);
+        let mut actual = self.order[&family].iter();
+        for (step, keys) in expected {
+            if keys.is_empty() {
+                assert_eq!(actual.next(), Some(&(*step, None)), "{afi:?}");
+                continue;
+            }
+            let mut seen = vec![false; keys.len()];
+            for _ in keys.clone() {
+                let &(got, index) = actual.next().expect("short wire segment");
+                assert_eq!(got, *step, "{afi:?} {keys:?}");
+                let index = index.unwrap();
+                assert!(keys.contains(&index), "{afi:?} {index} outside {keys:?}");
+                let hit = &mut seen[index - keys.start];
+                assert!(!*hit, "duplicate NLRI {index} in {afi:?} {step:?} {keys:?}");
+                *hit = true;
+            }
+        }
+        assert_eq!(actual.next(), None, "extra {afi:?} output");
+    }
+}
+
+#[test]
+#[should_panic(expected = "duplicate NLRI")]
+fn misplaced_routes_cannot_balance_across_markers() {
+    let mut wire = Capture::default();
+    wire.order.insert(
+        (1, 1),
+        vec![
+            (Announce, Some(0)),
+            (Announce, Some(0)),
+            (Eor, None),
+            (Begin, None),
+            (Announce, Some(1)),
+            (Announce, Some(1)),
+            (End, None),
+        ],
+    );
+    wire.check(
+        Afi::Ipv4,
+        &[(Announce, 0..2), EOR, BORR, (Announce, 0..2), EORR],
+    );
 }
 
 async fn first_page(run: &mut Run, m: &mut RibManager) {
@@ -347,36 +402,33 @@ async fn during(job: &str, afi: Afi, enhanced: bool, rows: usize) {
 }
 
 async fn check_answer(wire: Capture, job: &str, afi: Afi, enhanced: bool, rows: usize) {
-    let mut expected = vec![(Announce, rows + usize::from(job == "departure")), (Eor, 1)];
+    let mut expected = vec![(Announce, 0..rows + usize::from(job == "departure")), EOR];
     let (src, range, tag) = match job {
         "departure" => {
-            expected.push((Withdraw, rows));
+            expected.push((Withdraw, 0..rows));
             (OTHER, rows..rows + 1, OLD)
         }
         "resync" => {
             // Reconcile first replays the current table, then sweeps the
             // admitted keys. The answer must wait for both.
-            expected.extend([(Announce, rows - 1), (Withdraw, 1)]);
+            expected.extend([(Announce, 1..rows), (Withdraw, 0..1)]);
             (C, 1..rows, OLD)
         }
         "reload" | "clean" => {
-            expected.push((Announce, rows));
+            expected.push((Announce, 0..rows));
             (C, 0..rows, NEW)
         }
         _ => (C, 0..rows, OLD),
     };
     if enhanced {
-        expected.push((Begin, 1));
+        expected.push(BORR);
     }
-    if expected.last().unwrap().0 == Announce {
-        expected.last_mut().unwrap().1 += range.len();
-    } else {
-        expected.push((Announce, range.len()));
-    }
+    // Even without BoRR, a policy change and its basic refresh are two passes.
+    expected.push((Announce, range.clone()));
     // A basic request held through selection release shares the initial
     // End-of-RIB. A separate retry must not add a second marker.
     if enhanced || job != "release" {
-        expected.push((if enhanced { End } else { Eor }, 1));
+        expected.push(if enhanced { EORR } else { EOR });
     }
     wire.check(afi, &expected);
     let control = Box::pin(reference(afi, range, src, tag)).await;
@@ -400,6 +452,7 @@ async fn normal_refresh_across_paced_jobs() {
         ("founder", Afi::Ipv4, true, LARGE),
         ("replay", Afi::Ipv6, false, LARGE),
         ("reload", Afi::Ipv4, true, LARGE),
+        ("reload", Afi::Ipv4, false, LARGE),
         ("clean", Afi::Ipv6, true, 64),
         ("release", Afi::Ipv4, false, 2048),
         ("departure", Afi::Ipv6, false, 2048),
@@ -416,6 +469,7 @@ async fn normal_refresh_across_paced_jobs() {
 
 #[tokio::test]
 async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
+    const BORR_BYTES: u64 = 19 + 4;
     for started in [false, true] {
         let (mut run, mut m) = Run::unstarted(true);
         let peer = PeerId::from_ipv4(A);
@@ -425,6 +479,9 @@ async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
         m.bench_drain_primary_updates();
         settle(&mut run, &mut m).await;
         let mut old = run.receivers.pop().unwrap();
+        Capture::read(&mut old)
+            .await
+            .check(afi, &[(Announce, 0..LARGE), EOR]);
         let sender = old.session.outbound_tx.clone();
         let held = (!started).then(|| sender.try_reserve_many(sender.max_capacity()).unwrap());
         request(&mut old, afi).await;
@@ -435,8 +492,7 @@ async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
             let before = s.writer_bulk_admitted;
             s.handle_outbound_route_update(answer).await;
             for turn in 0..32 {
-                // BoRR plus at least one data frame, not just a queued cursor.
-                if s.writer_bulk_admitted >= before + 2 {
+                if s.writer_bulk_admitted - before > BORR_BYTES {
                     break;
                 }
                 assert!(turn < 31, "no first data slice after 32 turns");
@@ -445,10 +501,39 @@ async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
                 s.advance_pending_outbound();
             }
             assert!(!s.pending_outbound.as_ref().unwrap().retiring());
+            // Read exactly the admitted frames without advancing the cursor
+            // (the usual sentinel would drive it through the unsent tail).
+            let mut bytes = s.writer_bulk_admitted - before;
+            let mut partial = Capture::default();
+            while bytes > 0 {
+                let frame = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_single_raw_bgp_message(&mut old.wire),
+                )
+                .await
+                .expect("old session did not write its first slice");
+                bytes -= frame.len() as u64;
+                partial.record_frame(frame);
+            }
+            let (first, data) = partial.order[&(1, 1)].split_first().unwrap();
+            assert_eq!(*first, (Begin, None));
+            assert!((1..LARGE).contains(&data.len()));
+            let mut seen = vec![false; LARGE];
+            for &(step, index) in data {
+                assert_eq!(step, Announce);
+                let hit = &mut seen[index.unwrap()];
+                assert!(!*hit, "duplicate partial answer NLRI {index:?}");
+                *hit = true;
+            }
         } else {
             assert!(m.bench_refresh_owed(peer, afi));
         }
         old.session.close_tcp();
+        let read = tokio::time::timeout(Duration::from_secs(5), old.wire.read(&mut [0]))
+            .await
+            .expect("old writer did not close")
+            .unwrap();
+        assert_eq!(read, 0, "old session sent a tail or EoRR after close");
         assert!(
             old.session
                 .pending_outbound
@@ -468,7 +553,7 @@ async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
         m = Box::pin(m.bench_finish_refresh_fence()).await;
         settle(&mut run, &mut m).await;
         let fresh = Capture::read(&mut run.receivers[0]).await;
-        fresh.check(afi, &[(Announce, LARGE), (Eor, 1)]);
+        fresh.check(afi, &[(Announce, 0..LARGE), EOR]);
         assert_eq!(
             fresh.trace.state,
             Box::pin(reference(afi, 0..LARGE, C, NEW)).await.state
@@ -498,15 +583,15 @@ async fn full_channel_withdrawal_is_not_repeated_after_the_refresh() {
     wire.check(
         afi,
         &[
-            (Announce, 3),
-            (Eor, 1),
-            (Begin, 1),
-            (Withdraw, 1),
-            (Announce, 2),
-            (End, 1),
+            (Announce, 0..3),
+            EOR,
+            BORR,
+            (Withdraw, 0..1),
+            (Announce, 1..3),
+            EORR,
             // The independent dirty resync re-advertises the survivors,
             // not the withdrawal that the refresh already delivered.
-            (Announce, 2),
+            (Announce, 1..3),
         ],
     );
     assert_eq!(
@@ -574,13 +659,13 @@ async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_requ
     Capture::read(&mut run.receivers[0]).await.check(
         afi,
         &[
-            (Announce, LARGE),
-            (Eor, 1),
-            (Announce, LARGE),
-            (Eor, 1),
-            (Begin, 1),
-            (Announce, LARGE),
-            (End, 1),
+            (Announce, 0..LARGE),
+            EOR,
+            (Announce, 0..LARGE),
+            EOR,
+            BORR,
+            (Announce, 0..LARGE),
+            EORR,
         ],
     );
 }
@@ -616,7 +701,7 @@ async fn duplicate_requests_coalesce_per_session_and_family_without_blocking_ano
         m.bench_step_refresh_work();
     }
     let healthy = Capture::read(&mut run.receivers[1]).await;
-    let expected = [(Announce, 3), (Eor, 1), (Begin, 1), (Announce, 3), (End, 1)];
+    let expected = [(Announce, 0..3), EOR, BORR, (Announce, 0..3), EORR];
     for afi in AFIS {
         healthy.check(afi, &expected);
         assert!(m.bench_refresh_owed(PeerId::from_ipv4(A), afi));
