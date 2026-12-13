@@ -5562,7 +5562,9 @@ log_format = "json"
             // +1: the unchanged-maxima generation loads its prior.
             // +2: the partial-repair reload tests load their initial file.
             // +1: the refused-repair reload test loads its initial file.
-            (concat!("load_tier", "_test_config("), 45),
+            // +1: the first-step divergence generation test loads its initial
+            // file.
+            (concat!("load_tier", "_test_config("), 46),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
             // +2: the two TCP-AO pin tests for new and inherited chains.
