@@ -3354,6 +3354,7 @@ enum PairPreparation {
     #[default]
     Refused,
     LoseCommitReply,
+    LoseResumeReply,
     HandBack,
 }
 
@@ -3417,6 +3418,7 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
     };
     let refused = layout.fail_batch_from.map(|member| pair[member]);
     let first = pair[0];
+    let resume = matches!(layout.preparation, PairPreparation::LoseResumeReply).then_some(pair[1]);
     let pair_counters = Arc::new(FakePeerCounters::default());
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
     let rib_task = tokio::spawn({
@@ -3428,7 +3430,7 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
             while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 match update {
                     RibUpdate::PrepareExportPolicyDestination { peer, reply, .. } => {
-                        if peer.addr() == first
+                        if (peer.addr() == first || Some(peer.addr()) == resume)
                             && !matches!(layout.preparation, PairPreparation::Refused)
                         {
                             reply
@@ -3445,6 +3447,11 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
                     } => {
                         use rustbgpd_rib::ExportPolicyCohortOutcome;
                         let members = replacement_addrs(&replacements);
+                        if Some(members[0]) == resume {
+                            seen.push(("resume", members));
+                            late = Some(reply);
+                            continue;
+                        }
                         if members[0] != first {
                             reply
                                 .send(Ok(ExportPolicyCohortOutcome::Committed))
@@ -3455,6 +3462,15 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
                         match layout.preparation {
                             PairPreparation::Refused => panic!("promoted without preparation"),
                             PairPreparation::LoseCommitReply => late = Some(reply),
+                            PairPreparation::LoseResumeReply => {
+                                let first = replacements[1].peer;
+                                reply
+                                    .send(Ok(ExportPolicyCohortOutcome::Yielded {
+                                        first,
+                                        exemplar: first,
+                                    }))
+                                    .unwrap();
+                            }
                             PairPreparation::HandBack => reply
                                 .send(Ok(
                                     ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
@@ -3607,6 +3623,22 @@ async fn promoted_pair_timeout_restores_every_switched_session_once() {
             ("restore", run.cohort[..51].to_vec()),
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn promoted_resume_keeps_the_walk_deadline() {
+    let run = tokio::time::timeout(
+        RIB_BATCH_REPLY_TIMEOUT + Duration::from_secs(1),
+        run_large_remainder_pair(LargePairLayout {
+            preparation: PairPreparation::LoseResumeReply,
+            ..LargePairLayout::default()
+        }),
+    )
+    .await
+    .expect("Resume waited past the promoted pair's stall deadline");
+    assert!(run.result.unwrap_err().contains("stall timeout"));
+    assert_eq!(run.commands[1], ("resume", run.pair[1..].to_vec()));
+    assert_eq!(run.third_batch_installs, 100, "suffix restored once");
 }
 
 #[tokio::test]

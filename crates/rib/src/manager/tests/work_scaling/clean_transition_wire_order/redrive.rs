@@ -92,10 +92,15 @@ enum Event {
     Full,
     Refused,
     Lost,
+    Discarded,
+    CountQuery,
 }
 impl Event {
     fn rolls_back(self) -> bool {
-        matches!(self, Self::Full | Self::Refused | Self::Lost)
+        matches!(
+            self,
+            Self::Full | Self::Refused | Self::Lost | Self::Discarded
+        )
     }
 }
 fn down(peer: PeerId, session_id: u64) -> RibUpdate {
@@ -136,7 +141,12 @@ fn events(event: Event, size: usize) -> Vec<RibUpdate> {
         Event::Owed => vec![input(backup(), 0, [5]), down(external(), 0)],
         Event::Member(i) => vec![down(member(i), 1)],
         Event::Last => vec![down(member(size - 1), 1)],
-        Event::Down | Event::Second | Event::Full | Event::Lost | Event::Refused => {
+        Event::Down
+        | Event::Second
+        | Event::Full
+        | Event::Lost
+        | Event::Refused
+        | Event::Discarded => {
             vec![down(external(), 0)]
         }
         Event::Flap => vec![
@@ -157,7 +167,7 @@ fn events(event: Event, size: usize) -> Vec<RibUpdate> {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
         }],
-        Event::Idle => Vec::new(),
+        Event::Idle | Event::CountQuery => Vec::new(),
     }
 }
 
@@ -246,7 +256,7 @@ async fn scenario(size: usize, event: Event) -> Count {
         installs() - before - 1
     };
     let mut total = size;
-    if matches!(event, Event::Idle | Event::Last) {
+    if matches!(event, Event::Idle | Event::Last | Event::CountQuery) {
         assert_eq!(result, ExportPolicyCohortOutcome::Committed);
     } else {
         let start = 1 + usize::from(event == Event::Owed);
@@ -293,12 +303,22 @@ async fn scenario(size: usize, event: Event) -> Count {
                 });
             });
         }
-        if event == Event::Full {
-            let permits = target
-                .try_reserve_many(target.capacity())
-                .unwrap()
-                .collect::<Vec<_>>();
-            assert!(!permits.is_empty());
+        if matches!(event, Event::Full | Event::Discarded) {
+            let permits = if event == Event::Full {
+                assert!(target.capacity() > 0);
+                Some(target.try_reserve_many(target.capacity()).unwrap())
+            } else {
+                // Resume must hand off, not reconstruct the missing inventory
+                // while mutations are fenced (see fenced_inventory_rows below).
+                tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+                    peer: exemplar,
+                    export_policy: Some(community_chain(NEW)),
+                    prepared_batch: Some(id),
+                })
+                .await
+                .unwrap();
+                None
+            };
             assert_eq!(
                 apply(&tx, start..size, CohortPreparation::Resume(id)).await,
                 ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
@@ -475,6 +495,150 @@ async fn only_the_initial_cohort_requires_two_members_and_can_yield() {
     );
     drop(tx);
     assert_eq!(actor.await.unwrap().policy_transition_stats.plan_builds, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_without_a_prepared_inventory_hands_off_without_a_fenced_scan() {
+    scenario(SMALL, Event::Discarded).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_count_query_does_not_split_the_commit() {
+    scenario(SMALL, Event::CountQuery).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_member_must_be_reported_not_lost_at_a_cut() {
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let _feeds = members(&mut m, SMALL, true, Some(&community_chain(OLD)));
+    register_test_peer(&mut m, backup(), 0);
+    for update in [input(backup(), 0, [1, 3]), input(external(), 0, [0, 1])] {
+        m.handle_update(update);
+        drain_route_chunks(&mut m);
+    }
+    // The limited peer belongs to neither group. Queue the departure
+    // once the commit has passed the deferred entry, with a suffix left.
+    super::limit_outbound(&mut m, backup());
+    let mut cohort = replacements(0..SMALL, NEW);
+    cohort.insert(
+        2,
+        PeerExportPolicyReplacement {
+            peer: backup(),
+            export_policy: Some(community_chain(NEW)),
+            original_registration: None,
+        },
+    );
+    m.actor_turn_check = Some(inject);
+    ARRIVAL.with_borrow_mut(|slot| {
+        *slot = Some(Trigger {
+            at: installs() + 3,
+            tx: tx.clone(),
+            events: vec![down(external(), 0)],
+        });
+    });
+    let actor = tokio::spawn(m.run_actor());
+    prepare(&tx, member(0), NonZeroU64::MIN).await;
+    let (reply, rx) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(NonZeroU64::MIN)),
+        replacements: cohort,
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rx.await.unwrap().unwrap(),
+        ExportPolicyCohortOutcome::CommittedExcept {
+            peers: vec![backup()],
+            prepared_batch: None,
+        }
+    );
+    assert!(ARRIVAL.with_borrow(Option::is_none));
+    drop(tx);
+    actor.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cut_invalidates_advertised_cursor_before_resume() {
+    use crate::update::{RoutePageError, RouteQueryScope, route_query_key};
+
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let _feeds = members(&mut m, SMALL, true, Some(&community_chain(OLD)));
+    m.handle_update(input(external(), 0, 0..8));
+    drain_route_chunks(&mut m);
+    let id = NonZeroU64::MIN;
+    let (reply, staged) = oneshot::channel();
+    m.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(id),
+        peer: member(0),
+        export_policy: Some(community_chain(NEW)),
+        reply,
+    });
+    while m.pending_destination_prestage.is_some() {
+        m.advance_destination_prestage();
+    }
+    assert_eq!(staged.await.unwrap(), Ok(DestinationPreparation::Staged));
+    let (reply, result) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(id)),
+        replacements: replacements(0..SMALL, NEW),
+        reply,
+    });
+    // Acceptance already invalidated older cursors. Start a real walk in
+    // the open query lane now, before the first member changes groups.
+    let (queries, rx) = mpsc::channel(1);
+    m.query_rx = rx;
+    let page = |after, expected_version, reply| RibUpdate::QueryRoutesPage {
+        scope: RouteQueryScope::Advertised { peer: member(0) },
+        filter: None,
+        accept_releasing: false,
+        live: false,
+        after,
+        expected_version,
+        page_size: 1,
+        reply,
+    };
+    let (reply, mut first) = oneshot::channel();
+    queries.try_send(page(None, None, reply)).unwrap();
+    m.drain_general_queries_between_transition_polls();
+    let first = first.try_recv().unwrap().unwrap();
+    assert!(first.has_more);
+    // A late refresh for a superseded session still stops the seam but
+    // cannot itself invalidate the cursor when the actor discards it.
+    let mut refresh = events(Event::Refresh, SMALL);
+    let RibUpdate::RouteRefreshRequest { session_id, .. } = &mut refresh[0] else {
+        unreachable!()
+    };
+    *session_id = 9;
+    ARRIVAL.with_borrow_mut(|slot| {
+        *slot = Some(Trigger {
+            at: installs() + 1,
+            tx: tx.clone(),
+            events: refresh,
+        });
+    });
+    m.actor_turn_check = Some(inject);
+    let actor = tokio::spawn(m.run_actor());
+    assert!(matches!(
+        result.await.unwrap().unwrap(),
+        ExportPolicyCohortOutcome::Yielded { .. }
+    ));
+    let (reply, next) = oneshot::channel();
+    queries
+        .try_send(page(
+            first.routes.last().map(route_query_key),
+            Some(first.version),
+            reply,
+        ))
+        .unwrap();
+    assert_eq!(
+        next.await.unwrap().unwrap_err(),
+        RoutePageError::Invalidated
+    );
+    drop((tx, queries));
+    actor.await.unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
