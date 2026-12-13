@@ -167,6 +167,7 @@ jobs:
           #   share/completions/rbgp.{bash,zsh,fish}  shell completions
           #   share/systemd/rustbgpd{,@}.service      hardened systemd units
           #   share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
+          #   share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
           #   share/monitoring/rustbgpd-{overview,evpn}.json Grafana dashboards
           #   share/monitoring/rustbgpd-alerts.yml    Prometheus alert rules
           #   share/monitoring/rustbgpd-alerts_test.yml promtool rule tests
@@ -189,7 +190,8 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE LICENSES.md staging/
           cp docs/reference/rustbgpd.schema.json staging/
           cp examples/systemd/rustbgpd.service examples/systemd/rustbgpd@.service \
-            examples/systemd/rustbgpd-dataplane.conf staging/share/systemd/
+            examples/systemd/rustbgpd-dataplane.conf \
+            examples/systemd/rustbgpd-unnumbered.conf staging/share/systemd/
           cp docs/grafana/rustbgpd-overview.json \
             docs/grafana/rustbgpd-evpn.json staging/share/monitoring/
           cp examples/prometheus/rustbgpd-alerts.yml \
@@ -236,6 +238,7 @@ jobs:
                    share/systemd/rustbgpd.service \
                    share/systemd/rustbgpd@.service \
                    share/systemd/rustbgpd-dataplane.conf \
+                   share/systemd/rustbgpd-unnumbered.conf \
                    share/monitoring/rustbgpd-overview.json \
                    share/monitoring/rustbgpd-evpn.json \
                    share/monitoring/rustbgpd-alerts.yml \
