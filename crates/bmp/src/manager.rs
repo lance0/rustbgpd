@@ -692,13 +692,8 @@ impl BmpManager {
                 }
             })
             .collect();
-        let accepted = replay.is_valid()
-            && !active
-            && self
-                .peer_up_cache
-                .get(&peer)
-                .is_some_and(|up| !up.epoch.abandoned())
-            && !collectors.is_empty();
+        let accepted =
+            replay.is_valid() && !active && self.has_live_peer(peer) && !collectors.is_empty();
         if accepted {
             self.outbound_replays
                 .insert(peer, (Arc::clone(replay), collectors));
@@ -816,6 +811,12 @@ impl BmpManager {
         }
     }
 
+    fn has_live_peer(&self, peer: u64) -> bool {
+        self.peer_up_cache
+            .get(&peer)
+            .is_some_and(|up| !up.epoch.abandoned())
+    }
+
     fn evict_abandoned(&mut self) {
         self.peer_up_cache.retain(|peer, up| {
             if !up.epoch.abandoned() {
@@ -845,6 +846,12 @@ impl BmpManager {
                     replay.cancel();
                 }
 
+                epoch.register(&self.abandoned);
+                if epoch.abandoned() {
+                    self.peer_up_cache.remove(&peer_info.neighbor);
+                    return;
+                }
+
                 // Encode both versions eagerly: the cache must be able
                 // to replay to any collector version on reconnect.
                 let encoded = [
@@ -852,19 +859,14 @@ impl BmpManager {
                     Self::encode_event(event, BmpVersion::V4),
                 ];
                 self.fan_out(|version| encoded[version.idx()].clone()).await;
-                epoch.register(&self.abandoned);
-                if epoch.abandoned() {
-                    self.peer_up_cache.remove(&peer_info.neighbor);
-                } else {
-                    self.peer_up_cache.insert(
-                        peer_info.neighbor,
-                        CachedPeerUp {
-                            addr: peer_info.peer_addr,
-                            encoded,
-                            epoch: Arc::clone(epoch),
-                        },
-                    );
-                }
+                self.peer_up_cache.insert(
+                    peer_info.neighbor,
+                    CachedPeerUp {
+                        addr: peer_info.peer_addr,
+                        encoded,
+                        epoch: Arc::clone(epoch),
+                    },
+                );
             }
             BmpEvent::PeerDown { peer_info, .. } => {
                 if let Some((replay, _)) = self.outbound_replays.remove(&peer_info.neighbor) {
@@ -875,6 +877,12 @@ impl BmpManager {
                 self.fan_out(|version| Self::encode_event(event, version))
                     .await;
             }
+            // Events already queued behind an abandoned Peer Up can beat
+            // the eviction wake or outlive the cache entry. The successor
+            // queues its own Peer Up before emitting routes.
+            BmpEvent::RouteMonitoring { peer_info, .. }
+            | BmpEvent::StatsReport { peer_info, .. }
+                if !self.has_live_peer(peer_info.neighbor) => {}
             // Route monitoring is the only per-collector-filtered
             // message: rib-in RM only to `rib_in_pre` collectors,
             // rib-out RM only to `rib_out_post` collectors.
@@ -1755,6 +1763,7 @@ mod tests {
         );
         let handle = tokio::spawn(mgr.run());
 
+        establish_peer(&event_tx, &mut [&mut c1_rx, &mut c2_rx]).await;
         // Send a RouteMonitoring event
         let info = sample_peer_info();
         let update = Bytes::from_static(&[0xAA; 23]);
@@ -1923,6 +1932,7 @@ mod tests {
         );
         let handle = tokio::spawn(mgr.run());
 
+        establish_peer(&event_tx, &mut [&mut a_rx, &mut b_rx]).await;
         // Rib-out RM: only collector B.
         let mut rib_out_info = sample_peer_info();
         rib_out_info.is_rib_out = true;
@@ -2100,6 +2110,7 @@ mod tests {
         );
         let handle = tokio::spawn(mgr.run());
 
+        establish_peer(&event_tx, &mut [&mut c_rx]).await;
         event_tx
             .send(BmpEvent::StatsReport {
                 peer_info: sample_peer_info(),
@@ -2683,10 +2694,8 @@ mod tests {
         let (_event_tx, event_rx) = mpsc::channel(16);
         let (_control_tx, control_rx) = mpsc::channel(16);
         let (full_tx, mut full_rx) = mpsc::channel::<Bytes>(1);
-        full_tx.try_send(Bytes::from_static(b"prefill")).unwrap();
         let full_dump_tx = full_tx.clone();
         let (closed_tx, closed_rx) = mpsc::channel::<Bytes>(1);
-        drop(closed_rx);
         let (v3_tx, mut v3_rx) = mpsc::channel::<Bytes>(1);
         let healthy_probe_tx = v3_tx.clone();
         let (v4_tx, mut v4_rx) = mpsc::channel::<Bytes>(1);
@@ -2725,6 +2734,16 @@ mod tests {
             ],
             metrics.clone(),
         );
+        manager
+            .handle_event(&peer_up_event(sample_peer_info()))
+            .await;
+        for rx in [&mut full_rx, &mut v3_rx, &mut v4_rx] {
+            assert_eq!(rx.try_recv().unwrap()[5], 3);
+        }
+        full_dump_tx
+            .try_send(Bytes::from_static(b"prefill"))
+            .unwrap();
+        drop(closed_rx);
         let full_generation = manager.collectors[0].phase.generation().unwrap();
         let later_old_generation = manager.collectors[1].phase.generation().unwrap();
         let later_generation = Arc::clone(&manager.collectors[1].generation);
@@ -3126,6 +3145,7 @@ mod tests {
                 next: None,
             })
             .unwrap();
+        establish_peer(&event_tx, &mut [&mut second_rx]).await;
         event_tx
             .send(BmpEvent::StatsReport {
                 peer_info: sample_peer_info(),
@@ -3284,6 +3304,7 @@ mod tests {
         .with_loc_rib(loc_rib_config(), dump_tx);
         let handle = tokio::spawn(mgr.run());
 
+        establish_peer(&event_tx, &mut [&mut rib_in_rx, &mut loc_rib_rx]).await;
         event_tx
             .send(BmpEvent::LocRibRouteMonitoring {
                 update_pdu: Bytes::from_static(&[0xCC; 23]),
@@ -3852,6 +3873,7 @@ mod tests {
             })
             .await
             .unwrap();
+        establish_peer(&event_tx, &mut [&mut c_rx1]).await;
         event_tx
             .send(BmpEvent::StatsReport {
                 peer_info: sample_peer_info(),
@@ -3927,6 +3949,7 @@ mod tests {
         let (bootstrap, mut c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 16).await;
         assert_eq!(bootstrap.messages[0][5], 3);
         complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        establish_peer(&event_tx, &mut [&mut c_rx]).await;
         event_tx
             .send(BmpEvent::StatsReport {
                 peer_info: sample_peer_info(),
@@ -4414,24 +4437,35 @@ mod tests {
         drop(event_tx);
     }
 
+    async fn establish_peer(
+        event_tx: &mpsc::Sender<BmpEvent>,
+        receivers: &mut [&mut mpsc::Receiver<Bytes>],
+    ) {
+        send_peer_up(event_tx, sample_peer_info()).await;
+        for rx in receivers {
+            assert_eq!(rx.recv().await.unwrap()[5], 3);
+        }
+    }
+
     async fn send_peer_up(event_tx: &mpsc::Sender<BmpEvent>, peer_info: BmpPeerInfo) {
+        event_tx.send(peer_up_event(peer_info)).await.unwrap();
+    }
+
+    pub(super) fn peer_up_event(peer_info: BmpPeerInfo) -> BmpEvent {
         let local_addr = if peer_info.is_ipv6 {
             "2001:db8::1".parse().unwrap()
         } else {
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
         };
-        event_tx
-            .send(BmpEvent::PeerUp {
-                epoch: Arc::default(),
-                peer_info,
-                local_open: Bytes::from_static(&[0xFF; 29]),
-                remote_open: Bytes::from_static(&[0xFE; 29]),
-                local_addr,
-                local_port: 179,
-                remote_port: 54321,
-            })
-            .await
-            .unwrap();
+        BmpEvent::PeerUp {
+            epoch: Arc::default(),
+            peer_info,
+            local_open: Bytes::from_static(&[0xFF; 29]),
+            remote_open: Bytes::from_static(&[0xFE; 29]),
+            local_addr,
+            local_port: 179,
+            remote_port: 54321,
+        }
     }
 
     /// Compatibility pin: the Peer Up bootstrap and live stream for ordinary
