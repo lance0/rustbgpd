@@ -172,6 +172,7 @@ including a full destination queue, rather than a similar helper path.
 | API policy publication-failure compensation | served; restoration order alone does not make live observations invalid |
 | SIGHUP policy/dataset compensation | served while earlier restoration steps succeeded; fenced after an earlier ambiguous restoration |
 | SIGHUP honor-only `set_honor_graceful_shutdown` and `set_honor_blackhole` fan-outs | served after each import acknowledgement and matching bookkeeping, and one read after each failed neighbor once its retry intent is recorded; desired configuration and ordinary commands retain their existing ordering |
+| Retained-route purges after a committed import change | each purge is fenced; one read is served after it, when the edit's session settings and bookkeeping are final |
 | Outbound refresh and graceful-shutdown refresh | served; a hot-knob caller retains its fence until manager metadata is updated |
 | Outbound replay scheduling | served during the exact-session wait; preserve session identity, cancellation, and the existing five-second scheduling bound |
 

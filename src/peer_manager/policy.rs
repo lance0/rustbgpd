@@ -2288,14 +2288,39 @@ impl PeerManager {
         self.commit_import_retention().await
     }
 
-    /// A per-peer honor fan-out treats each edit as its own commit. It owns no
-    /// import-retention scope, so it must not drain one it happens to run
-    /// inside; a config transaction likewise owns the next boundary.
-    async fn commit_standalone_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
+    /// Settle one neighbor's retained-route purge in an honor fan-out, where
+    /// each neighbor is its own commit: nothing after it can restore the prior
+    /// chain, so rows that chain accepted must not outlive this step.
+    ///
+    /// The fan-out owns no import-retention scope, so it must not drain one it
+    /// happens to run inside; a config transaction likewise owns the next
+    /// boundary.
+    async fn settle_honor_import_retention(
+        &mut self,
+        knob: &'static str,
+        peer_key: &PeerKey,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) {
         if self.import_retention_scope.is_some() || self.config_snapshot_staged {
-            return Ok(());
+            return;
         }
-        self.commit_import_retention().await
+        self.pending_import_retention.remove(peer_key);
+        let Err(error) = self.settle_import_retention_claim(peer_key).await else {
+            return;
+        };
+        warn!(
+            peer = %peer_key.address,
+            knob,
+            %error,
+            "honor knob: policy committed but its retained-route purge was not admitted"
+        );
+        match failures.iter_mut().find(|(failed, _)| failed == peer_key) {
+            Some((_, reason)) => {
+                reason.push_str("; purge: ");
+                reason.push_str(&error.to_string());
+            }
+            None => failures.push((peer_key.clone(), format!("purge: {error}"))),
+        }
     }
 
     /// Settle the import changes at this commit and retry earlier unconfirmed
@@ -2303,27 +2328,23 @@ impl PeerManager {
     /// outstanding replay debt to the live connection. The session orders
     /// the end after its earlier RIB messages in either case.
     ///
-    /// Every claim is attempted. A session that cannot confirm its ordered
-    /// end leaves runtime state unknown: the policy edit committed, but
+    /// Every claim is attempted once. A session that cannot confirm its
+    /// ordered end leaves runtime state unknown: the policy edit committed, but
     /// rows it denied may still be advertised. The claim stays outstanding
     /// and the caller reports a typed ambiguity, never a clean success.
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
-        claims.extend(std::mem::take(&mut self.outstanding_import_retention));
-        let mut unconfirmed = BTreeMap::new();
+        claims.extend(self.outstanding_import_retention.iter().cloned());
+        let mut unconfirmed = Vec::new();
         for peer_key in claims {
-            if let Err(error) = self.end_import_changed_retention_claim(&peer_key).await {
-                unconfirmed.insert(peer_key, error);
+            if let Err(error) = self.settle_import_retention_claim(&peer_key).await {
+                unconfirmed.push(format!("{peer_key}: {error}"));
             }
         }
         if unconfirmed.is_empty() {
             return Ok(());
         }
-        let message = unconfirmed
-            .iter()
-            .map(|(peer_key, error)| format!("{peer_key}: {error}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let message = unconfirmed.join("; ");
         // The typed reply carries only the closed code; keep the peers and
         // the actor's error in the daemon log.
         warn!(
@@ -2331,12 +2352,25 @@ impl PeerManager {
             detail = %message,
             "policy committed but retained-route purges were not admitted"
         );
-        self.outstanding_import_retention
-            .extend(unconfirmed.into_keys());
         Err(PolicySnapshotFailure::ambiguous_code(
             RuntimeConfigPolicyFailureCode::SessionApplyRejected,
             format!("policy committed but retained-route purges were not admitted: {message}"),
         ))
+    }
+
+    /// Attempt one committed claim. It stays outstanding, for a later commit
+    /// to retry, until its end is confirmed.
+    async fn settle_import_retention_claim(
+        &mut self,
+        peer_key: &PeerKey,
+    ) -> Result<(), rustbgpd_transport::PeerCommandError> {
+        let settled = self.end_import_changed_retention_claim(peer_key).await;
+        if settled.is_ok() {
+            self.outstanding_import_retention.remove(peer_key);
+        } else {
+            self.outstanding_import_retention.insert(peer_key.clone());
+        }
+        settled
     }
 
     /// Drop claims collected by a config transaction that is being restored:
@@ -2372,7 +2406,7 @@ impl PeerManager {
                 .await
                 .map_err(|_| rustbgpd_transport::PeerCommandError::ReplyDropped)?
         };
-        match self
+        let result = match self
             .hot_apply_session_policy(round_trip, "purge_import_retention")
             .await
         {
@@ -2384,7 +2418,12 @@ impl PeerManager {
                     .is_none_or(|managed| !managed.handle().capture_import_retention_purge());
                 if settled { Ok(()) } else { Err(error) }
             }
-        }
+        };
+        // The caller's edit is past its commit point and a purge changes no
+        // session setting, so a read between two purges sees settled state.
+        self.drain_operator_queries(OperatorReadAdmission::Served)
+            .await;
+        result
     }
 
     /// Record a forward import change's retention claim on the current outer
@@ -7957,6 +7996,9 @@ impl PeerManager {
         let targeted = targets.len();
 
         let mut failures: Vec<(PeerKey, String)> = Vec::new();
+        // Purges an earlier commit left unconfirmed. Each is attempted once: at
+        // its neighbor's step, or after the walk if that step is not reached.
+        let mut open_purges = self.outstanding_import_retention.clone();
         // One shared RIB budget for the whole fan-out: session waits are
         // excluded via `exclude_since`, so only RIB wait time counts against
         // the two-minute limit.
@@ -8029,6 +8071,7 @@ impl PeerManager {
                     None,
                 )
                 .await;
+            let apply_failed = apply_res.is_err();
             if let Err(e) = apply_res {
                 warn!(
                     peer = %address,
@@ -8036,35 +8079,30 @@ impl PeerManager {
                     "honor_graceful_shutdown: failed to hot-apply on peer — desired snapshot \
                      advances anyway; the next SIGHUP retargets it"
                 );
-                failures.push((peer_key, format!("hot-apply: {e}")));
+                failures.push((peer_key.clone(), format!("hot-apply: {e}")));
+            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
+                warn!(
+                    peer = %address,
+                    owed,
+                    "honor_graceful_shutdown: peer took the new chain but still owes follow-up work"
+                );
+                failures.push((peer_key.clone(), owed.to_string()));
+            }
+            // A failed neighbor settles too: its session may have taken the new
+            // import chain before a later step failed, and the next re-drive
+            // then sees no import change to record a claim for. Neither the
+            // purge nor the reads served here spend the shared RIB budget.
+            let settle_started = tokio::time::Instant::now();
+            open_purges.remove(&peer_key);
+            self.settle_honor_import_retention("honor_graceful_shutdown", &peer_key, &mut failures)
+                .await;
+            if apply_failed {
                 // The failed peer's retry intent is settled; serve queued
-                // operator reads before moving to the next neighbor, and keep
-                // read servicing out of the shared RIB budget.
-                let reads_started = tokio::time::Instant::now();
+                // operator reads before moving to the next neighbor.
                 self.drain_operator_queries(OperatorReadAdmission::Served)
                     .await;
-                rib_budget.exclude_since(reads_started);
-            } else {
-                let retention_started = tokio::time::Instant::now();
-                let retention = self.commit_standalone_import_retention().await;
-                rib_budget.exclude_since(retention_started);
-                if let Err(failure) = retention {
-                    warn!(
-                        peer = %address,
-                        error = %failure.message,
-                        "honor_graceful_shutdown: policy committed but its retained-route purge \
-                         was not admitted"
-                    );
-                    failures.push((peer_key, format!("purge: {}", failure.message)));
-                } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
-                    warn!(
-                        peer = %address,
-                        owed,
-                        "honor_graceful_shutdown: peer took the new chain but still owes follow-up work"
-                    );
-                    failures.push((peer_key, owed.to_string()));
-                }
             }
+            rib_budget.exclude_since(settle_started);
         }
 
         // Snapshot advances regardless of per-peer outcomes — the
@@ -8075,6 +8113,11 @@ impl PeerManager {
         if !redrive {
             self.replace_current_config(next_config);
             self.reconcile_stale_dynamic_max_prefix_restarts();
+        }
+
+        for peer_key in open_purges {
+            self.settle_honor_import_retention("honor_graceful_shutdown", &peer_key, &mut failures)
+                .await;
         }
 
         if failures.is_empty() {
@@ -8118,6 +8161,9 @@ impl PeerManager {
         let targeted = targets.len();
 
         let mut failures: Vec<(PeerKey, String)> = Vec::new();
+        // Purges an earlier commit left unconfirmed. Each is attempted once: at
+        // its neighbor's step, or after the walk if that step is not reached.
+        let mut open_purges = self.outstanding_import_retention.clone();
         // One shared RIB budget for the whole fan-out: session waits are
         // excluded via `exclude_since`, so only RIB wait time counts against
         // the two-minute limit.
@@ -8190,6 +8236,7 @@ impl PeerManager {
                     None,
                 )
                 .await;
+            let apply_failed = apply_res.is_err();
             if let Err(e) = apply_res {
                 warn!(
                     peer = %address,
@@ -8197,40 +8244,40 @@ impl PeerManager {
                     "honor_blackhole: failed to hot-apply on peer — desired snapshot \
                      advances anyway; the next SIGHUP retargets it"
                 );
-                failures.push((peer_key, format!("hot-apply: {e}")));
+                failures.push((peer_key.clone(), format!("hot-apply: {e}")));
+            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
+                warn!(
+                    peer = %address,
+                    owed,
+                    "honor_blackhole: peer took the new chain but still owes follow-up work"
+                );
+                failures.push((peer_key.clone(), owed.to_string()));
+            }
+            // A failed neighbor settles too: its session may have taken the new
+            // import chain before a later step failed, and the next re-drive
+            // then sees no import change to record a claim for. Neither the
+            // purge nor the reads served here spend the shared RIB budget.
+            let settle_started = tokio::time::Instant::now();
+            open_purges.remove(&peer_key);
+            self.settle_honor_import_retention("honor_blackhole", &peer_key, &mut failures)
+                .await;
+            if apply_failed {
                 // The failed peer's retry intent is settled; serve queued
-                // operator reads before moving to the next neighbor, and keep
-                // read servicing out of the shared RIB budget.
-                let reads_started = tokio::time::Instant::now();
+                // operator reads before moving to the next neighbor.
                 self.drain_operator_queries(OperatorReadAdmission::Served)
                     .await;
-                rib_budget.exclude_since(reads_started);
-            } else {
-                let retention_started = tokio::time::Instant::now();
-                let retention = self.commit_standalone_import_retention().await;
-                rib_budget.exclude_since(retention_started);
-                if let Err(failure) = retention {
-                    warn!(
-                        peer = %address,
-                        error = %failure.message,
-                        "honor_blackhole: policy committed but its retained-route purge \
-                         was not admitted"
-                    );
-                    failures.push((peer_key, format!("purge: {}", failure.message)));
-                } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
-                    warn!(
-                        peer = %address,
-                        owed,
-                        "honor_blackhole: peer took the new chain but still owes follow-up work"
-                    );
-                    failures.push((peer_key, owed.to_string()));
-                }
             }
+            rib_budget.exclude_since(settle_started);
         }
 
         if !redrive {
             self.replace_current_config(next_config);
             self.reconcile_stale_dynamic_max_prefix_restarts();
+        }
+
+        for peer_key in open_purges {
+            self.settle_honor_import_retention("honor_blackhole", &peer_key, &mut failures)
+                .await;
         }
 
         if failures.is_empty() {
