@@ -754,28 +754,56 @@ async fn read_fenced_by_the_authoritative_walk_is_timed_when_drained_after_relea
     rib.await.unwrap();
 }
 
-/// Session stub that answers commands with optional simulated delay, and can
-/// switch to silent (parking every command except `Shutdown`) or slow mode on
-/// demand.
-fn spawn_controlled_session(
-    addr: IpAddr,
+// Reads answered between finished neighbors. Every walk below takes several
+// seconds over `WALK_PEERS` slow or silent sessions; a read queued early in it
+// is answered within one neighbor's step when reads are served, and only after
+// the walk when they are fenced.
+
+const WALK_PEERS: usize = 20;
+/// One slow session command, below the 500 ms session deadline.
+const SLOW_STEP: Duration = Duration::from_millis(400);
+
+fn walk_addr(index: usize) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 42, 0, u8::try_from(index).unwrap()))
+}
+
+fn walk_addrs() -> Vec<IpAddr> {
+    (1..=WALK_PEERS).map(walk_addr).collect()
+}
+
+/// How the [`spawn_controlled_session`] stubs of one walk answer: each command
+/// after `delay_ms`, or not at all once `silent`.
+#[derive(Clone, Default)]
+struct SessionPace {
     silent: Arc<std::sync::atomic::AtomicBool>,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
-) -> PeerHandle {
+}
+
+impl SessionPace {
+    fn slow_down(&self) {
+        self.delay_ms.store(
+            u64::try_from(SLOW_STEP.as_millis()).unwrap(),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+fn spawn_controlled_session(addr: IpAddr, pace: &SessionPace) -> PeerHandle {
     let (commands, mut receiver) = mpsc::channel::<PeerCommand>(32);
+    let pace = pace.clone();
     let task = tokio::spawn(async move {
         let mut parked = Vec::new();
         while let Some(command) = receiver.recv().await {
             if matches!(command, PeerCommand::Shutdown) {
                 break;
             }
-            if silent.load(Ordering::SeqCst) {
+            if pace.silent.load(Ordering::SeqCst) {
                 parked.push(command);
                 continue;
             }
-            let ms = delay_ms.load(Ordering::SeqCst);
-            if ms > 0 {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+            let delay = Duration::from_millis(pace.delay_ms.load(Ordering::SeqCst));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             super::wait_sites::answer_session(command, addr, true, false);
         }
@@ -785,9 +813,8 @@ fn spawn_controlled_session(
     PeerHandle::from_parts(commands, task)
 }
 
-/// Session stub that ignores `Stop` and `Shutdown` so `delete_peer` /
-/// `reconfigure_peer` hits `PEER_LIFECYCLE_COMMAND_TIMEOUT` (500 ms) and
-/// counts the timed-out delete as success.
+/// Session stub that ignores `Stop` and `Shutdown`, so its delete costs the
+/// whole 500 ms lifecycle window and then counts as done.
 fn spawn_silent_shutdown_session() -> PeerHandle {
     let (commands, mut receiver) = mpsc::channel::<PeerCommand>(8);
     let task = tokio::spawn(async move {
@@ -801,338 +828,465 @@ fn spawn_silent_shutdown_session() -> PeerHandle {
     PeerHandle::from_parts(commands, task)
 }
 
-fn spawn_ok_rib() -> (mpsc::Sender<RibUpdate>, tokio::task::JoinHandle<()>) {
-    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+/// Session stub that ends on its first stop, as a healthy session does when it
+/// is replaced, and runs `on_stop` then.
+fn spawn_replaceable_session(on_stop: impl FnOnce() + Send + 'static) -> PeerHandle {
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(8);
     let task = tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } => break,
+                PeerCommand::ShutdownForReplacement { purged, .. } => {
+                    let _ = purged.send(());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        on_stop();
+        Ok(())
+    });
+    PeerHandle::from_parts(commands, task)
+}
+
+/// Session stub that gives its runtime-config updates `answers` in turn,
+/// dropping the reply for `None`. The first one slows `pace` and resolves the
+/// returned receiver: the walk's undo starts next.
+fn spawn_knob_session(
+    pace: &SessionPace,
+    answers: impl IntoIterator<
+        Item = Option<Result<bool, rustbgpd_transport::PeerCommandError>>,
+        IntoIter: Send + 'static,
+    >,
+) -> (PeerHandle, oneshot::Receiver<()>) {
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(16);
+    let (first_update, undo_next) = oneshot::channel();
+    let mut first_update = Some(first_update);
+    let mut answers = answers.into_iter();
+    let pace = pace.clone();
+    let task = tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                PeerCommand::Shutdown => break,
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    if let Some(first_update) = first_update.take() {
+                        pace.slow_down();
+                        let _ = first_update.send(());
+                    }
+                    if let Some(answer) = answers.next().flatten() {
+                        let _ = reply.send(answer);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    (PeerHandle::from_parts(commands, task), undo_next)
+}
+
+/// Answer what the hot walks ask of the RIB.
+fn spawn_ok_rib() -> mpsc::Sender<RibUpdate> {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+    tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
             if let RibUpdate::PublishDampeningOwners { reply, .. } = update {
                 let _ = reply.send(Ok(()));
             }
         }
     });
-    (rib_tx, task)
+    rib_tx
 }
 
-async fn time_operator_has_peer(
-    operator_tx: &mpsc::Sender<EnqueuedOperatorQuery>,
-    address: IpAddr,
-) -> Duration {
-    let started = tokio::time::Instant::now();
-    let (reply, response) = oneshot::channel();
-    operator_tx
-        .send(PeerManagerOperatorQuery::HasPeerAddress { address, reply }.into())
-        .await
-        .unwrap();
-    let _ = response.await.unwrap();
-    started.elapsed()
+/// A manager running `config`, and the lanes that keep it alive.
+struct WalkManager {
+    manager: PeerManager,
+    reads: ReadLane,
 }
 
-fn build_group_toml(octet: u8, start: usize, count: usize, extra: &str) -> String {
+struct ReadLane {
+    operator: mpsc::Sender<EnqueuedOperatorQuery>,
+    command: mpsc::Sender<PeerManagerCommand>,
+    _internal: Option<mpsc::Sender<InternalCommand>>,
+}
+
+impl WalkManager {
+    fn new(config: Option<Config>, rib_tx: mpsc::Sender<RibUpdate>) -> Self {
+        let (command_tx, command_rx) = mpsc::channel(4);
+        let (operator_tx, operator_rx) = mpsc::channel(4);
+        let (manager, internal_tx) = match config {
+            None => (
+                manager_with_operator_lane(command_rx, operator_rx, rib_tx).0,
+                None,
+            ),
+            Some(config) => {
+                let (internal_tx, internal_rx) = mpsc::channel(1);
+                let manager = PeerManager::new_with_config(
+                    command_rx,
+                    internal_rx,
+                    65001,
+                    Ipv4Addr::new(10, 0, 0, 1),
+                    None,
+                    None,
+                    BgpMetrics::new(),
+                    rib_tx,
+                    None,
+                    None,
+                    config,
+                )
+                .with_operator_queries(operator_rx);
+                (manager, Some(internal_tx))
+            }
+        };
+        Self {
+            manager,
+            reads: ReadLane {
+                operator: operator_tx,
+                command: command_tx,
+                _internal: internal_tx,
+            },
+        }
+    }
+
+    /// Insert `handle` as the session of group member `addr`.
+    fn insert_member(&mut self, addr: IpAddr, handle: PeerHandle) {
+        insert_test_managed_peer(&mut self.manager, addr, handle, false);
+        self.manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+    }
+}
+
+impl ReadLane {
+    /// Queue a read once the running step is `into_step` old and return how
+    /// long it waits. Then close the lanes and wait for `actor` to exit.
+    async fn time_read(self, into_step: Duration, actor: tokio::task::JoinHandle<()>) -> Duration {
+        tokio::time::sleep(into_step).await;
+        let started = tokio::time::Instant::now();
+        let (reply, response) = oneshot::channel();
+        self.operator
+            .send(
+                PeerManagerOperatorQuery::HasPeerAddress {
+                    address: walk_addr(1),
+                    reply,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+        assert!(response.await.unwrap(), "the first neighbor stays managed");
+        let wait = started.elapsed();
+        drop((self.operator, self.command));
+        actor.await.unwrap();
+        wait
+    }
+}
+
+const EARLY: Duration = Duration::from_millis(50);
+
+/// `members` neighbors of group `edge`, each with `extra` TOML lines.
+fn group_toml(members: usize, extra: &str) -> String {
     use std::fmt::Write as _;
     let mut toml = String::from(
         "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
          [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n\
          [peer_groups.edge]\nhold_time = 90\n",
     );
-    for i in start..start + count {
+    for index in 1..=members {
         let _ = writeln!(
             toml,
-            "[[neighbors]]\naddress = \"10.42.{octet}.{i}\"\nremote_asn = 65002\npeer_group = \"edge\"\n{extra}"
+            "[[neighbors]]\naddress = \"{}\"\nremote_asn = 65002\npeer_group = \"edge\"\n{extra}",
+            walk_addr(index)
         );
     }
     toml
 }
 
-fn make_peer_group_max_prefix_event(max_prefixes: u32) -> rustbgpd_api::peer_types::ConfigEvent {
-    let def = rustbgpd_api::peer_types::PeerGroupDefinition {
-        hold_time: Some(90),
-        min_hold_time: None,
-        send_hold_time: None,
-        max_prefixes: Some(max_prefixes),
-        max_prefix_restart_seconds: None,
-        md5_password: None,
-        ttl_security: None,
-        ttl_security_hops: None,
-        families: Vec::new(),
-        required_families: Vec::new(),
-        graceful_restart: None,
-        gr_restart_time: None,
-        gr_peer_restart_time_max: None,
-        gr_stale_routes_time: None,
-        llgr_stale_time: None,
-        local_ipv6_nexthop: None,
-        route_reflector_client: None,
-        orr_vantage: None,
-        route_server_client: None,
-        per_client_best: None,
-        remove_private_as: None,
-        discard_path_attributes: Vec::new(),
-        add_path: None,
-        import_policy: Vec::new(),
-        export_policy: Vec::new(),
-        import_policy_chain: Vec::new(),
-        export_policy_chain: Vec::new(),
-    };
-    rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
-        name: "edge".to_string(),
-        definition: def,
-        ack: None,
-    }
+fn load(toml: &str) -> Config {
+    Config::load_toml_with_diagnostics(toml, "operator-read-walk").unwrap()
 }
 
-fn manager_with_config_and_operator_lane(
-    cfg: Config,
-    cmd_rx: mpsc::Receiver<PeerManagerCommand>,
-    op_rx: mpsc::Receiver<EnqueuedOperatorQuery>,
-    rib_tx: mpsc::Sender<RibUpdate>,
-) -> (PeerManager, mpsc::Sender<InternalCommand>) {
-    let (internal_tx, internal_rx) = mpsc::channel(1);
-    let manager = PeerManager::new_with_config(
-        cmd_rx,
-        internal_rx,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
-        None,
-        None,
-        BgpMetrics::new(),
-        rib_tx,
-        None,
-        None,
-        cfg,
-    )
-    .with_operator_queries(op_rx);
-    (manager, internal_tx)
+/// Run a hot edit of group `edge` as the peer manager's command does.
+fn spawn_group_edit(mut manager: PeerManager) -> tokio::task::JoinHandle<()> {
+    let mut members: Vec<PeerKey> = manager.peers.keys().cloned().collect();
+    members.sort();
+    tokio::spawn(async move {
+        let event = rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+            name: "edge".to_string(),
+            definition: rustbgpd_api::peer_types::PeerGroupDefinition {
+                hold_time: Some(90),
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: Some(5000),
+                max_prefix_restart_seconds: None,
+                md5_password: None,
+                ttl_security: None,
+                ttl_security_hops: None,
+                families: Vec::new(),
+                required_families: Vec::new(),
+                graceful_restart: None,
+                gr_restart_time: None,
+                gr_peer_restart_time_max: None,
+                gr_stale_routes_time: None,
+                llgr_stale_time: None,
+                local_ipv6_nexthop: None,
+                route_reflector_client: None,
+                orr_vantage: None,
+                route_server_client: None,
+                per_client_best: None,
+                remove_private_as: None,
+                discard_path_attributes: Vec::new(),
+                add_path: None,
+                import_policy: Vec::new(),
+                export_policy: Vec::new(),
+                import_policy_chain: Vec::new(),
+                export_policy_chain: Vec::new(),
+            },
+            ack: None,
+        };
+        let _ = manager.apply_peer_group_change_owned(event, members).await;
+        Box::pin(manager.run()).await;
+    })
 }
 
-/// Loop 1: forward session replacement (`apply_peer_reshape_snapshot_unbatched`)
-/// answers a waiting operator read within one neighbor's shutdown step even when
-/// every neighbor's session ignores shutdown.
+fn spawn_reload(
+    mut manager: PeerManager,
+    prior: Config,
+    candidate: Config,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
+        let _ = manager
+            .apply_reload_generation(
+                candidate,
+                actions,
+                crate::config::PreparedDatasetGeneration::default(),
+            )
+            .await;
+        Box::pin(manager.run()).await;
+    })
+}
+
 #[tokio::test(start_paused = true)]
-async fn loop1_reshape_forward_serves_read_within_one_neighbor_step() {
-    const PEERS: usize = 20;
-    let addrs: Vec<IpAddr> = (1..=PEERS)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 11, u8::try_from(i).unwrap())))
-        .collect();
+async fn session_replacement_serves_reads_between_neighbors() {
     let (rib_tx, _rib_rx) = mpsc::channel(64);
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
+    let WalkManager { mut manager, reads } = WalkManager::new(None, rib_tx);
     let mut targets = Vec::new();
-    for &addr in &addrs {
+    for addr in walk_addrs() {
         insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
-        let mut cfg = make_config(addr, 65002);
-        cfg.hold_time = Some(45);
-        targets.push(cfg);
+        let mut target = make_config(addr, 65002);
+        target.hold_time = Some(45);
+        targets.push(target);
     }
     let actor = tokio::spawn(async move {
-        let mut ds = None;
         let _ = manager
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut ds, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
             .await;
         Box::pin(manager.run()).await;
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-    assert!(
-        wait <= Duration::from_millis(750),
-        "waiting read during forward session replacement must be answered within one neighbor step, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx));
-    actor.await.unwrap();
+    let wait = reads.time_read(EARLY, actor).await;
+    assert!(wait <= Duration::from_millis(750), "got {wait:?}");
 }
 
-/// Loop 2 (positive): clean session-replacement undo (`restore_peer_reshape_priors`)
-/// answers a waiting operator read within one neighbor's shutdown step.
-#[tokio::test(start_paused = true)]
-async fn loop2_reshape_undo_clean_serves_read_within_one_neighbor_step() {
-    const PEERS: usize = 20;
-    let addrs: Vec<IpAddr> = (1..=PEERS)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 12, u8::try_from(i).unwrap())))
-        .collect();
+/// How long a read waits in a session-replacement undo over silent sessions.
+/// With `first_fails`, the first neighbor it restores fails.
+async fn replacement_undo_read_wait(
+    operator_reads: OperatorReadAdmission,
+    first_fails: bool,
+) -> Duration {
     let (rib_tx, _rib_rx) = mpsc::channel(64);
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
+    let WalkManager { mut manager, reads } = WalkManager::new(None, rib_tx);
     let mut priors = Vec::new();
-    for &addr in &addrs {
+    for addr in walk_addrs() {
         insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
         let mut prior = make_config(addr, 65002);
         prior.restore_admin_enabled = Some(false);
         priors.push(prior);
     }
+    if first_fails {
+        // The undo runs in reverse order.
+        manager
+            .inject_reconfigure_failures
+            .insert(key(walk_addr(WALK_PEERS)), 0);
+    }
     let actor = tokio::spawn(async move {
-        let _ = manager
-            .restore_peer_reshape_priors(priors, None, OperatorReadAdmission::Served)
+        let restored = manager
+            .restore_peer_reshape_priors(priors, None, operator_reads)
             .await;
+        assert_eq!(restored.is_err(), first_fails);
         Box::pin(manager.run()).await;
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-    assert!(
-        wait <= Duration::from_millis(750),
-        "waiting read during clean reshape undo must be answered within one neighbor step, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx));
-    actor.await.unwrap();
+    reads.time_read(EARLY, actor).await
 }
 
-/// Loop 3: forward peer-group hot change (`apply_peer_group_hot_change`) answers
-/// a waiting operator read within one slow neighbor's step.
 #[tokio::test(start_paused = true)]
-async fn loop3_peer_group_forward_serves_read_within_one_neighbor_step() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+async fn session_replacement_undo_serves_reads_until_a_restore_fails() {
+    let wait = replacement_undo_read_wait(OperatorReadAdmission::Served, false).await;
+    assert!(wait <= Duration::from_millis(750), "served: got {wait:?}");
 
-    const PEERS: usize = 20;
-    let cfg =
-        Config::load_toml_with_diagnostics(&build_group_toml(13, 1, PEERS, ""), "pg3").unwrap();
-    let (rib_tx, rib) = spawn_ok_rib();
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, internal_tx) =
-        manager_with_config_and_operator_lane(cfg, cmd_rx, op_rx, rib_tx);
-    let addrs: Vec<IpAddr> = (1..=PEERS)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 13, u8::try_from(i).unwrap())))
-        .collect();
-    let silent = Arc::new(AtomicBool::new(false));
-    let delay_ms = Arc::new(AtomicU64::new(400));
-    for &addr in &addrs {
-        insert_test_managed_peer(
-            &mut manager,
-            addr,
-            spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms)),
-            false,
-        );
-        manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+    let wait = replacement_undo_read_wait(OperatorReadAdmission::Served, true).await;
+    assert!(
+        wait >= Duration::from_secs(9),
+        "failed restore: got {wait:?}"
+    );
+
+    let fenced = OperatorReadAdmission::Fenced {
+        reason: "test: the caller fenced the undo",
+    };
+    let wait = replacement_undo_read_wait(fenced, false).await;
+    assert!(wait >= Duration::from_secs(9), "fenced: got {wait:?}");
+}
+
+/// The hold time a read queued when the failing neighbor `trigger` stops sees
+/// on the first of five neighbors replaced before it: 45 in the middle of the
+/// undo, 90 after it.
+async fn hold_time_read_during_replacement_undo(
+    trigger: IpAddr,
+) -> (
+    Option<u16>,
+    crate::peer_manager::lifecycle::PeerReshapeSnapshotOutcome,
+) {
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let WalkManager { mut manager, reads } = WalkManager::new(None, rib_tx);
+    let replacement = |addr| {
+        let mut target = make_config(addr, 65002);
+        target.hold_time = Some(45);
+        target
+    };
+    let mut targets = Vec::new();
+    for addr in (1..=5).map(walk_addr) {
+        insert_test_managed_peer(&mut manager, addr, spawn_replaceable_session(|| {}), false);
+        // Disabled, so that only `trigger` starts a session.
+        manager.peers.get_mut(&key(addr)).unwrap().enabled = false;
+        targets.push(replacement(addr));
     }
-    let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
+    // Queued by the session itself: the test task could run only after the undo.
+    let (reply, response) = oneshot::channel();
+    let operator_tx = reads.operator.clone();
+    let handle = spawn_replaceable_session(move || {
+        let read = PeerManagerOperatorQuery::GetPeerState {
+            peer: key(walk_addr(1)),
+            reply,
+        };
+        assert!(operator_tx.try_send(read.into()).is_ok());
+    });
+    insert_test_managed_peer(&mut manager, trigger, handle, false);
+    targets.push(replacement(trigger));
+    manager.fail_next_peer_start = true;
+
+    let (outcome_tx, outcome) = oneshot::channel();
     let actor = tokio::spawn(async move {
-        let _ = manager
-            .apply_peer_group_change_owned(make_peer_group_max_prefix_event(5000), members)
-            .await;
+        let _ = outcome_tx.send(
+            manager
+                .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+                .await,
+        );
         Box::pin(manager.run()).await;
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-    assert!(
-        wait <= Duration::from_millis(600),
-        "waiting read during peer-group forward hot change must be answered within one neighbor step, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx, internal_tx));
-    actor.await.unwrap();
-    rib.await.unwrap();
-}
-
-/// Loop 4 (positive): peer-group hot-change undo answers a waiting operator read
-/// within one neighbor step when the triggering neighbor refused its first step
-/// without effect and prior restores succeed.
-#[tokio::test(start_paused = true)]
-async fn loop4_peer_group_undo_clean_serves_read_within_one_neighbor_step() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    const PEERS: usize = 20;
-    let cfg =
-        Config::load_toml_with_diagnostics(&build_group_toml(14, 1, PEERS + 1, ""), "pg4").unwrap();
-    let (rib_tx, rib) = spawn_ok_rib();
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, internal_tx) =
-        manager_with_config_and_operator_lane(cfg, cmd_rx, op_rx, rib_tx);
-    let addrs: Vec<IpAddr> = (1..=PEERS + 1)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 14, u8::try_from(i).unwrap())))
-        .collect();
-    let silent = Arc::new(AtomicBool::new(false));
-    let delay_ms = Arc::new(AtomicU64::new(0));
-    for &addr in &addrs[..PEERS] {
-        insert_test_managed_peer(
-            &mut manager,
-            addr,
-            spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms)),
-            false,
-        );
-        manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
-    }
-    // Peer 21 refuses its first step cleanly (PendingRibAdmission -> Precondition)
-    // and switches prior peers to 400 ms per undo step.
-    let (p21_tx, mut p21_rx) = mpsc::channel::<PeerCommand>(8);
-    let delay_flip = Arc::clone(&delay_ms);
-    let (undo_tx, undo_rx) = oneshot::channel();
-    let p21_task = tokio::spawn(async move {
-        let mut notify = Some(undo_tx);
-        while let Some(cmd) = p21_rx.recv().await {
-            if matches!(cmd, PeerCommand::Shutdown) {
-                break;
-            }
-            if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
-                delay_flip.store(400, Ordering::SeqCst);
-                if let Some(t) = notify.take() {
-                    let _ = t.send(());
-                }
-                let _ = reply.send(Err(
-                    rustbgpd_transport::PeerCommandError::PendingRibAdmission,
-                ));
-            }
-        }
-        Ok(())
-    });
-    insert_test_managed_peer(
-        &mut manager,
-        addrs[PEERS],
-        PeerHandle::from_parts(p21_tx, p21_task),
-        false,
-    );
-    manager
-        .peers
-        .get_mut(&key(addrs[PEERS]))
+    let hold_time = response
+        .await
         .unwrap()
-        .peer_group = Some("edge".to_string());
-
-    let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
-    let actor = tokio::spawn(async move {
-        let _ = manager
-            .apply_peer_group_change_owned(make_peer_group_max_prefix_event(5000), members)
-            .await;
-        Box::pin(manager.run()).await;
-    });
-    undo_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-    assert!(
-        wait <= Duration::from_millis(600),
-        "waiting read during clean peer-group undo must be answered within one neighbor step, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx, internal_tx));
+        .expect("the neighbor stays managed")
+        .hold_time;
+    let outcome = outcome.await.unwrap();
+    drop(reads);
     actor.await.unwrap();
-    rib.await.unwrap();
+    (hold_time, outcome)
 }
 
-/// Loop 5: undoing an import+export policy change (`restore_resolved_policies`)
-/// over silent sessions answers a waiting operator read once the current
-/// neighbor's retry intent is recorded instead of waiting through all neighbors.
 #[tokio::test(start_paused = true)]
-async fn loop5_import_export_rollback_serves_read_after_neighbor_retry_recorded() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+async fn session_replacement_undo_fences_reads_after_an_ambiguous_trigger() {
+    use crate::peer_manager::lifecycle::PeerReshapeSnapshotOutcome;
 
-    const PEERS: usize = 20;
-    let addrs: Vec<IpAddr> = (1..=PEERS)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 15, u8::try_from(i).unwrap())))
-        .collect();
-    let silent = Arc::new(AtomicBool::new(false));
-    let silent_on_reject = Arc::clone(&silent);
-    let delay_ms = Arc::new(AtomicU64::new(0));
-    let (rollback_entered_tx, rollback_entered_rx) = oneshot::channel();
+    // Its replacement fails to start once, and its old session comes back.
+    let (hold_time, outcome) = hold_time_read_during_replacement_undo(walk_addr(6)).await;
+    assert!(matches!(
+        outcome,
+        PeerReshapeSnapshotOutcome::FullyCompensated(_)
+    ));
+    assert_eq!(hold_time, Some(45), "a clean trigger serves the undo");
 
+    // A link-local neighbor without an interface can be neither added nor
+    // restored.
+    let (hold_time, outcome) =
+        hold_time_read_during_replacement_undo("fe80::22".parse().unwrap()).await;
+    assert!(matches!(
+        outcome,
+        PeerReshapeSnapshotOutcome::CompensationAmbiguous(_)
+    ));
+    assert_eq!(hold_time, Some(90), "an ambiguous trigger fences the undo");
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_group_hot_change_serves_reads_between_neighbors() {
+    let mut walk = WalkManager::new(Some(load(&group_toml(WALK_PEERS, ""))), spawn_ok_rib());
+    let pace = SessionPace::default();
+    pace.slow_down();
+    for addr in walk_addrs() {
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+    }
+    let actor = spawn_group_edit(walk.manager);
+    let wait = walk.reads.time_read(EARLY, actor).await;
+    assert!(wait <= Duration::from_millis(600), "got {wait:?}");
+}
+
+/// How long a read waits in the undo of a peer-group hot change whose last
+/// member gives `answer`. With `first_fails`, the first restore fails.
+async fn peer_group_undo_read_wait(
+    answer: Option<Result<bool, rustbgpd_transport::PeerCommandError>>,
+    first_fails: bool,
+) -> Duration {
+    let mut walk = WalkManager::new(Some(load(&group_toml(WALK_PEERS + 1, ""))), spawn_ok_rib());
+    let pace = SessionPace::default();
+    for addr in walk_addrs() {
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+    }
+    let (trigger, undo_next) = spawn_knob_session(&pace, [answer]);
+    walk.insert_member(walk_addr(WALK_PEERS + 1), trigger);
+    if first_fails {
+        // Its second update is its restore, the first in reverse order.
+        walk.manager
+            .inject_hot_update_failures
+            .insert(key(walk_addr(WALK_PEERS)), 1);
+    }
+    let actor = spawn_group_edit(walk.manager);
+    undo_next.await.unwrap();
+    walk.reads.time_read(EARLY, actor).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_group_undo_serves_reads_only_after_a_clean_refusal() {
+    use rustbgpd_transport::PeerCommandError::PendingRibAdmission;
+
+    let wait = peer_group_undo_read_wait(Some(Err(PendingRibAdmission)), false).await;
+    assert!(wait <= Duration::from_millis(600), "refusal: got {wait:?}");
+
+    let wait = peer_group_undo_read_wait(None, false).await;
+    assert!(wait >= Duration::from_secs(7), "lost reply: got {wait:?}");
+
+    let wait = peer_group_undo_read_wait(Some(Err(PendingRibAdmission)), true).await;
+    assert!(
+        wait >= Duration::from_secs(7),
+        "failed restore: got {wait:?}"
+    );
+}
+
+/// How long a read waits in the rollback of an import and export policy change
+/// whose sessions all stop answering when the RIB rejects the export step.
+async fn policy_rollback_read_wait(operator_reads: OperatorReadAdmission) -> Duration {
+    let pace = SessionPace::default();
+    let silent = Arc::clone(&pace.silent);
+    let (rejected_tx, rejected) = oneshot::channel();
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
-    let rib = tokio::spawn(async move {
-        let mut entered = Some(rollback_entered_tx);
+    tokio::spawn(async move {
+        let mut rejected_tx = Some(rejected_tx);
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
-                    silent_on_reject.store(true, Ordering::SeqCst);
-                    if let Some(tx) = entered.take() {
-                        let _ = tx.send(());
+                    silent.store(true, Ordering::SeqCst);
+                    if let Some(rejected_tx) = rejected_tx.take() {
+                        let _ = rejected_tx.send(());
                     }
                     let _ = reply.send(Err("injected cohort rejection".to_string()));
                 }
@@ -1152,817 +1306,132 @@ async fn loop5_import_export_rollback_serves_read_after_neighbor_retry_recorded(
             }
         }
     });
-
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
-    for &addr in &addrs {
-        let handle = spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms));
-        insert_test_managed_peer(&mut manager, addr, handle, false);
-    }
-
-    let targets: Vec<ResolvedPeerPolicy> = addrs
-        .iter()
-        .map(|&address| ResolvedPeerPolicy {
+    let WalkManager { mut manager, reads } = WalkManager::new(None, rib_tx);
+    let mut targets = Vec::new();
+    for address in walk_addrs() {
+        let handle = spawn_controlled_session(address, &pace);
+        insert_test_managed_peer(&mut manager, address, handle, false);
+        targets.push(ResolvedPeerPolicy {
             address,
             interface: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: Some(deny_policy_chain()),
-        })
-        .collect();
+        });
+    }
     let actor = tokio::spawn(async move {
         let _ = manager
-            .apply_resolved_policy_snapshot_with_prestage_reads(
-                targets,
-                true,
-                OperatorReadAdmission::Served,
-            )
+            .apply_resolved_policy_snapshot_with_prestage_reads(targets, true, operator_reads)
             .await;
         manager.finish_operator_seam();
         Box::pin(manager.run()).await;
     });
+    rejected.await.unwrap();
+    // The first silent neighbor also spends the rollback's one retry window
+    // and takes 3.1 s; every later one takes 1.1 s.
+    reads.time_read(Duration::from_millis(3200), actor).await
+}
 
-    rollback_entered_rx.await.unwrap();
-    // Wait past the first silent neighbor's one-time 2 s clean-state retry window
-    // (3.1 s), then queue a read during neighbor 19's 1.1 s step.
-    tokio::time::sleep(Duration::from_millis(3200)).await;
-    let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
+#[tokio::test(start_paused = true)]
+async fn import_export_rollback_serves_reads_as_its_caller_admits() {
+    let wait = policy_rollback_read_wait(OperatorReadAdmission::Served).await;
+    assert!(wait <= Duration::from_millis(1300), "served: got {wait:?}");
+
+    let fenced = OperatorReadAdmission::Fenced {
+        reason: "test: the caller fenced the rollback",
+    };
+    let wait = policy_rollback_read_wait(fenced).await;
+    assert!(wait >= Duration::from_secs(20), "fenced: got {wait:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_hot_updates_serve_reads_between_neighbors() {
+    let prior = load(&group_toml(WALK_PEERS, ""));
+    let candidate = load(&group_toml(WALK_PEERS, "max_prefixes = 5000\n"));
+    let mut walk = WalkManager::new(Some(prior.clone()), spawn_ok_rib());
+    let pace = SessionPace::default();
+    pace.slow_down();
+    for addr in walk_addrs() {
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+    }
+    let actor = spawn_reload(walk.manager, prior, candidate);
+    let wait = walk.reads.time_read(EARLY, actor).await;
+    assert!(wait <= Duration::from_millis(600), "got {wait:?}");
+}
+
+/// A neighbor the candidate adds, whose session fails to start: the reload
+/// fails without ambiguity after all its hot updates.
+const FAILING_ADDITION: &str = "[[neighbors]]\naddress = \"10.42.0.200\"\nremote_asn = 65099\n";
+
+/// How long a read waits in the undo of a reload's hot updates. `last_restore`
+/// answers the last neighbor's restore, the first in reverse order.
+async fn reload_hot_undo_read_wait(last_restore: Option<bool>) -> Duration {
+    let prior = load(&group_toml(WALK_PEERS, ""));
+    let candidate = load(&format!(
+        "{}{FAILING_ADDITION}",
+        group_toml(WALK_PEERS, "max_prefixes = 5000\n")
+    ));
+    let mut walk = WalkManager::new(Some(prior.clone()), spawn_ok_rib());
+    let pace = SessionPace::default();
+    for addr in (1..WALK_PEERS).map(walk_addr) {
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+    }
+    let (last, undo_next) =
+        spawn_knob_session(&pace, [Some(false), last_restore].map(|a| a.map(Ok)));
+    walk.insert_member(walk_addr(WALK_PEERS), last);
+    walk.manager.fail_next_peer_start = true;
+    let actor = spawn_reload(walk.manager, prior, candidate);
+    undo_next.await.unwrap();
+    walk.reads.time_read(EARLY, actor).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_hot_undo_serves_reads_until_a_restore_fails() {
+    let wait = reload_hot_undo_read_wait(Some(false)).await;
+    assert!(wait <= Duration::from_millis(600), "served: got {wait:?}");
+
+    let wait = reload_hot_undo_read_wait(None).await;
     assert!(
-        wait <= Duration::from_millis(1300),
-        "waiting read during import+export rollback must be answered within one neighbor's 1.1 s step, got {wait:?}"
+        wait >= Duration::from_secs(7),
+        "failed restore: got {wait:?}"
     );
-    drop((cmd_tx, op_tx));
-    actor.await.unwrap();
-    rib.await.unwrap();
 }
 
-/// Loop 6: reload generation step 3 (forward hot updates) answers a waiting
-/// operator read within one slow neighbor's step.
 #[tokio::test(start_paused = true)]
-async fn loop6_reload_forward_hot_updates_serve_read_within_one_neighbor_step() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    const PEERS: usize = 20;
-    let prior =
-        Config::load_toml_with_diagnostics(&build_group_toml(16, 1, PEERS, ""), "r6p").unwrap();
-    let candidate = Config::load_toml_with_diagnostics(
-        &build_group_toml(16, 1, PEERS, "max_prefixes = 5000\n"),
-        "r6c",
-    )
-    .unwrap();
-    let (rib_tx, rib) = spawn_ok_rib();
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, internal_tx) =
-        manager_with_config_and_operator_lane(prior.clone(), cmd_rx, op_rx, rib_tx);
-    let silent = Arc::new(AtomicBool::new(false));
-    let delay_ms = Arc::new(AtomicU64::new(400));
-    for i in 1..=PEERS {
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 42, 16, u8::try_from(i).unwrap()));
-        insert_test_managed_peer(
-            &mut manager,
-            addr,
-            spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms)),
-            false,
-        );
-        manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
+async fn reload_hot_undo_fences_reads_after_a_failed_replacement_undo() {
+    let replaced = |hold_time: u16| {
+        format!(
+            "[[neighbors]]\naddress = \"10.42.0.100\"\nremote_asn = 65002\n\
+             hold_time = {hold_time}\nadmin_down = true\n"
+        )
+    };
+    let prior = load(&format!("{}{}", group_toml(WALK_PEERS, ""), replaced(90)));
+    let candidate = load(&format!(
+        "{}{}{FAILING_ADDITION}",
+        group_toml(WALK_PEERS, "max_prefixes = 5000\n"),
+        replaced(45)
+    ));
+    let mut walk = WalkManager::new(Some(prior.clone()), spawn_ok_rib());
+    let pace = SessionPace::default();
+    for addr in walk_addrs() {
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
     }
-    let actor = tokio::spawn(async move {
-        let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
-        let _ = manager
-            .apply_reload_generation(
-                candidate,
-                actions,
-                crate::config::PreparedDatasetGeneration::default(),
-            )
-            .await;
-        Box::pin(manager.run()).await;
+    // Its replacement succeeds and its restore, which runs before the hot
+    // updates' undo, fails. It is down, so the injected start failure is left
+    // for the added neighbor.
+    let replaced = walk_addr(100);
+    let (stopped_tx, stopped) = oneshot::channel();
+    let undo_pace = pace.clone();
+    let handle = spawn_replaceable_session(move || {
+        undo_pace.slow_down();
+        let _ = stopped_tx.send(());
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let wait = time_operator_has_peer(&op_tx, IpAddr::V4(Ipv4Addr::new(10, 42, 16, 1))).await;
-    assert!(
-        wait <= Duration::from_millis(600),
-        "waiting read during reload forward hot updates must be answered within one neighbor step, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx, internal_tx));
-    actor.await.unwrap();
-    rib.await.unwrap();
-}
-
-/// Loop 7 (positive): reload generation hot-update undo (`unwind_reload_generation`)
-/// answers a waiting operator read within one neighbor step when the reload
-/// failed cleanly and every prior restore succeeds.
-#[tokio::test(start_paused = true)]
-async fn loop7_reload_hot_undo_clean_serves_read_within_one_neighbor_step() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    const PEERS: usize = 20;
-    let prior =
-        Config::load_toml_with_diagnostics(&build_group_toml(17, 1, PEERS, ""), "r7p").unwrap();
-    let candidate_toml = format!(
-        "{}[[neighbors]]\naddress = \"10.42.17.200\"\nremote_asn = 65099\n",
-        build_group_toml(17, 1, PEERS, "max_prefixes = 5000\n")
-    );
-    let candidate = Config::load_toml_with_diagnostics(&candidate_toml, "r7c").unwrap();
-    let (rib_tx, rib) = spawn_ok_rib();
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, internal_tx) =
-        manager_with_config_and_operator_lane(prior.clone(), cmd_rx, op_rx, rib_tx);
-    let silent = Arc::new(AtomicBool::new(false));
-    let delay_ms = Arc::new(AtomicU64::new(0));
-    let delay_flip = Arc::clone(&delay_ms);
-    let (undo_tx, undo_rx) = oneshot::channel();
-    let mut undo_tx = Some(undo_tx);
-    for i in 1..=PEERS {
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 42, 17, u8::try_from(i).unwrap()));
-        let handle = if i == PEERS {
-            let (tx, mut rx) = mpsc::channel::<PeerCommand>(16);
-            let flip = Arc::clone(&delay_flip);
-            let mut notify = undo_tx.take();
-            let task = tokio::spawn(async move {
-                while let Some(cmd) = rx.recv().await {
-                    if matches!(cmd, PeerCommand::Shutdown) {
-                        break;
-                    }
-                    let ms = flip.load(Ordering::SeqCst);
-                    if ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                    }
-                    if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
-                        let _ = reply.send(Ok(false));
-                        if let Some(n) = notify.take() {
-                            flip.store(400, Ordering::SeqCst);
-                            let _ = n.send(());
-                        }
-                    }
-                }
-                Ok(())
-            });
-            PeerHandle::from_parts(tx, task)
-        } else {
-            spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms))
-        };
-        insert_test_managed_peer(&mut manager, addr, handle, false);
-        manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
-    }
-    manager.fail_next_peer_start = true;
-    let actor = tokio::spawn(async move {
-        let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
-        let _ = manager
-            .apply_reload_generation(
-                candidate,
-                actions,
-                crate::config::PreparedDatasetGeneration::default(),
-            )
-            .await;
-        Box::pin(manager.run()).await;
-    });
-    undo_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let wait = time_operator_has_peer(&op_tx, IpAddr::V4(Ipv4Addr::new(10, 42, 17, 1))).await;
-    assert!(
-        wait <= Duration::from_millis(600),
-        "waiting read during clean reload hot-update undo must be answered within one neighbor step, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx, internal_tx));
-    actor.await.unwrap();
-    rib.await.unwrap();
-}
-
-/// Loop 2 (negative / ADR-0132): session-replacement undo keeps reads fenced
-/// when (a) the triggering neighbor left an ambiguous state
-/// (`CompensationAmbiguous`), (b) the caller passed `Fenced`, or (c) an
-/// earlier prior restore fails.
-#[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers ambiguous trigger, fenced caller, and failed-undo fence for reshape undo"
-)]
-async fn loop2_reshape_undo_keeps_reads_fenced_when_trigger_ambiguous_or_undo_fails() {
-    const PEERS: usize = 20;
-    let addrs: Vec<IpAddr> = (1..=PEERS)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 22, u8::try_from(i).unwrap())))
-        .collect();
-
-    // (a) Triggering neighbor fails with `CompensationAmbiguous` (link-local
-    // interface absent so both add and inner restore fail). A read queued when
-    // the triggering neighbor is deleted must wait until undo completes and
-    // observe peer 1 back at its original hold_time (90), never mid-undo (45).
-    {
-        let (rib_tx, _rib_rx) = mpsc::channel(64);
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
-        let mut targets = Vec::new();
-        for &addr in &addrs[..5] {
-            let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
-            let task = tokio::spawn(async move {
-                while let Some(cmd) = rx.recv().await {
-                    match cmd {
-                        PeerCommand::Shutdown | PeerCommand::Stop { .. } => break,
-                        PeerCommand::ShutdownForReplacement { purged, .. } => {
-                            let _ = purged.send(());
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(())
-            });
-            insert_test_managed_peer(&mut manager, addr, PeerHandle::from_parts(tx, task), false);
-            let mut cfg = make_config(addr, 65002);
-            cfg.hold_time = Some(45);
-            targets.push(cfg);
-        }
-        // Triggering peer: link-local IPv6 with `interface: None` so delete
-        // succeeds, add fails, and inner restore also fails -> CompensationAmbiguous.
-        let bad_addr = IpAddr::V6("fe80::22".parse().unwrap());
-        let bad_key = key(bad_addr);
-        let (bad_deleted_tx, bad_deleted_rx) = oneshot::channel();
-        let (bad_tx, mut bad_rx) = mpsc::channel::<PeerCommand>(8);
-        let bad_task = tokio::spawn(async move {
-            let mut notify = Some(bad_deleted_tx);
-            while let Some(cmd) = bad_rx.recv().await {
-                match cmd {
-                    PeerCommand::Shutdown | PeerCommand::Stop { .. } => {
-                        if let Some(t) = notify.take() {
-                            let _ = t.send(());
-                        }
-                        break;
-                    }
-                    PeerCommand::ShutdownForReplacement { purged, .. } => {
-                        let _ = purged.send(());
-                        if let Some(t) = notify.take() {
-                            let _ = t.send(());
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
-        let mut bad_target = make_config(bad_addr, 65002);
-        bad_target.hold_time = Some(45);
-        insert_test_managed_peer_for_key(
-            &mut manager,
-            &bad_key,
-            65002,
-            PeerHandle::from_parts(bad_tx, bad_task),
-            false,
-        );
-        targets.push(bad_target);
-
-        let (outcome_tx, outcome_rx) = oneshot::channel();
-        let actor = tokio::spawn(async move {
-            let mut ds = None;
-            let outcome = manager
-                .apply_peer_reshape_snapshot_classified(targets, None, &mut ds, false)
-                .await;
-            let _ = outcome_tx.send(outcome);
-            Box::pin(manager.run()).await;
-        });
-
-        bad_deleted_rx.await.unwrap();
-        let (reply, response) = oneshot::channel();
-        op_tx
-            .send(
-                PeerManagerOperatorQuery::GetPeerState {
-                    peer: key(addrs[0]),
-                    reply,
-                }
-                .into(),
-            )
-            .await
-            .unwrap();
-        let info = response
-            .await
-            .unwrap()
-            .expect("peer 1 must exist after undo");
-        assert_eq!(
-            info.hold_time,
-            Some(90),
-            "ambiguous reshape trigger must fence reads until peer 1 is restored to 90"
-        );
-        let outcome = outcome_rx.await.unwrap();
-        assert!(
-            matches!(
-                outcome,
-                crate::peer_manager::lifecycle::PeerReshapeSnapshotOutcome::CompensationAmbiguous(
-                    _
-                )
-            ),
-            "expected CompensationAmbiguous"
-        );
-        drop((cmd_tx, op_tx));
-        actor.await.unwrap();
-    }
-
-    // (b) Explicit `Fenced` admission keeps reads waiting across all 20 silent priors.
-    {
-        let (rib_tx, _rib_rx) = mpsc::channel(64);
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
-        let mut priors = Vec::new();
-        for &addr in &addrs {
-            insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
-            let mut prior = make_config(addr, 65002);
-            prior.restore_admin_enabled = Some(false);
-            priors.push(prior);
-        }
-        let actor = tokio::spawn(async move {
-            let _ = manager
-                .restore_peer_reshape_priors(
-                    priors,
-                    None,
-                    OperatorReadAdmission::Fenced {
-                        reason: "test fenced reshape undo",
-                    },
-                )
-                .await;
-            Box::pin(manager.run()).await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-        assert!(
-            wait >= Duration::from_secs(9),
-            "fenced reshape undo must hold reads across all 20 silent priors, got {wait:?}"
-        );
-        drop((cmd_tx, op_tx));
-        actor.await.unwrap();
-    }
-
-    // (c) `Served` admission, but the first prior in reverse order fails undo:
-    // reads must stay fenced across all 19 remaining silent priors (~9.5 s).
-    {
-        let (rib_tx, _rib_rx) = mpsc::channel(64);
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
-        let mut priors = Vec::new();
-        for &addr in &addrs {
-            insert_test_managed_peer(&mut manager, addr, spawn_silent_shutdown_session(), false);
-            let mut prior = make_config(addr, 65002);
-            prior.restore_admin_enabled = Some(false);
-            priors.push(prior);
-        }
-        // Reverse order visits `addrs[PEERS - 1]` first; failing it must fence the rest.
-        manager
-            .inject_reconfigure_failures
-            .insert(key(addrs[PEERS - 1]), 0);
-        let actor = tokio::spawn(async move {
-            let res = manager
-                .restore_peer_reshape_priors(priors, None, OperatorReadAdmission::Served)
-                .await;
-            assert!(res.is_err());
-            Box::pin(manager.run()).await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-        assert!(
-            wait >= Duration::from_secs(9),
-            "reshape undo must stay fenced after an undo failure, got {wait:?}"
-        );
-        drop((cmd_tx, op_tx));
-        actor.await.unwrap();
-    }
-}
-
-/// Loop 4 (negative / ADR-0132): peer-group hot-change undo keeps reads fenced
-/// when (a) the triggering neighbor failed with a non-`Precondition` error, or
-/// (b) an earlier prior restore fails.
-#[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers non-Precondition trigger and failed-undo fence for peer-group undo"
-)]
-async fn loop4_peer_group_undo_keeps_reads_fenced_when_trigger_not_precondition_or_undo_fails() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    const PEERS: usize = 20;
-
-    // (a) Triggering peer 21 times out (`Internal`, not `Precondition`), then
-    // 20 prior peers restore slowly (400 ms each): reads stay fenced (~8 s).
-    {
-        let cfg =
-            Config::load_toml_with_diagnostics(&build_group_toml(24, 1, PEERS + 1, ""), "pg4a")
-                .unwrap();
-        let (rib_tx, rib) = spawn_ok_rib();
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, internal_tx) =
-            manager_with_config_and_operator_lane(cfg, cmd_rx, op_rx, rib_tx);
-        let addrs: Vec<IpAddr> = (1..=PEERS + 1)
-            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 24, u8::try_from(i).unwrap())))
-            .collect();
-        let silent = Arc::new(AtomicBool::new(false));
-        let delay_ms = Arc::new(AtomicU64::new(0));
-        for &addr in &addrs[..PEERS] {
-            insert_test_managed_peer(
-                &mut manager,
-                addr,
-                spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms)),
-                false,
-            );
-            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
-        }
-        // Peer 21 drops reply -> PeerLifecycleError::Internal (not Precondition).
-        let (p21_tx, mut p21_rx) = mpsc::channel::<PeerCommand>(8);
-        let delay_flip = Arc::clone(&delay_ms);
-        let (undo_tx, undo_rx) = oneshot::channel();
-        let p21_task = tokio::spawn(async move {
-            let mut notify = Some(undo_tx);
-            while let Some(cmd) = p21_rx.recv().await {
-                if matches!(cmd, PeerCommand::Shutdown) {
-                    break;
-                }
-                if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
-                    delay_flip.store(400, Ordering::SeqCst);
-                    if let Some(t) = notify.take() {
-                        let _ = t.send(());
-                    }
-                    drop(reply);
-                }
-            }
-            Ok(())
-        });
-        insert_test_managed_peer(
-            &mut manager,
-            addrs[PEERS],
-            PeerHandle::from_parts(p21_tx, p21_task),
-            false,
-        );
-        manager
-            .peers
-            .get_mut(&key(addrs[PEERS]))
-            .unwrap()
-            .peer_group = Some("edge".to_string());
-
-        let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
-        let actor = tokio::spawn(async move {
-            let _ = manager
-                .apply_peer_group_change_owned(make_peer_group_max_prefix_event(5000), members)
-                .await;
-            Box::pin(manager.run()).await;
-        });
-        undo_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-        assert!(
-            wait >= Duration::from_secs(7),
-            "non-Precondition peer-group trigger must keep reads fenced through undo, got {wait:?}"
-        );
-        drop((cmd_tx, op_tx, internal_tx));
-        actor.await.unwrap();
-        rib.await.unwrap();
-    }
-
-    // (b) Triggering peer 21 refuses cleanly (`Precondition`), but the first
-    // undo peer (`addrs[PEERS - 1]`) fails undo; remaining 19 slow priors (~7.6 s)
-    // must keep reads fenced.
-    {
-        let cfg =
-            Config::load_toml_with_diagnostics(&build_group_toml(25, 1, PEERS + 1, ""), "pg4b")
-                .unwrap();
-        let (rib_tx, rib) = spawn_ok_rib();
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, internal_tx) =
-            manager_with_config_and_operator_lane(cfg, cmd_rx, op_rx, rib_tx);
-        let addrs: Vec<IpAddr> = (1..=PEERS + 1)
-            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 25, u8::try_from(i).unwrap())))
-            .collect();
-        let silent = Arc::new(AtomicBool::new(false));
-        let delay_ms = Arc::new(AtomicU64::new(0));
-        for &addr in &addrs[..PEERS] {
-            insert_test_managed_peer(
-                &mut manager,
-                addr,
-                spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms)),
-                false,
-            );
-            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
-        }
-        // Fail `addrs[PEERS - 1]` on its second call (its undo step, first in reverse).
-        manager
-            .inject_hot_update_failures
-            .insert(key(addrs[PEERS - 1]), 1);
-        let (p21_tx, mut p21_rx) = mpsc::channel::<PeerCommand>(8);
-        let delay_flip = Arc::clone(&delay_ms);
-        let (undo_tx, undo_rx) = oneshot::channel();
-        let p21_task = tokio::spawn(async move {
-            let mut notify = Some(undo_tx);
-            while let Some(cmd) = p21_rx.recv().await {
-                if matches!(cmd, PeerCommand::Shutdown) {
-                    break;
-                }
-                if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
-                    delay_flip.store(400, Ordering::SeqCst);
-                    if let Some(t) = notify.take() {
-                        let _ = t.send(());
-                    }
-                    let _ = reply.send(Err(
-                        rustbgpd_transport::PeerCommandError::PendingRibAdmission,
-                    ));
-                }
-            }
-            Ok(())
-        });
-        insert_test_managed_peer(
-            &mut manager,
-            addrs[PEERS],
-            PeerHandle::from_parts(p21_tx, p21_task),
-            false,
-        );
-        manager
-            .peers
-            .get_mut(&key(addrs[PEERS]))
-            .unwrap()
-            .peer_group = Some("edge".to_string());
-
-        let members: Vec<PeerKey> = addrs.iter().copied().map(key).collect();
-        let actor = tokio::spawn(async move {
-            let _ = manager
-                .apply_peer_group_change_owned(make_peer_group_max_prefix_event(5000), members)
-                .await;
-            Box::pin(manager.run()).await;
-        });
-        undo_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-        assert!(
-            wait >= Duration::from_secs(7),
-            "peer-group undo must stay fenced after an undo failure, got {wait:?}"
-        );
-        drop((cmd_tx, op_tx, internal_tx));
-        actor.await.unwrap();
-        rib.await.unwrap();
-    }
-}
-
-/// Loop 5 (negative / ADR-0132): `restore_resolved_policies` respects the
-/// rollback's own `Fenced` admission setting and keeps reads waiting through
-/// all silent neighbors when the caller fenced the rollback.
-#[tokio::test(start_paused = true)]
-async fn loop5_import_export_rollback_keeps_reads_fenced_when_admission_is_fenced() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    const PEERS: usize = 20;
-    let addrs: Vec<IpAddr> = (1..=PEERS)
-        .map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 26, u8::try_from(i).unwrap())))
-        .collect();
-    let silent = Arc::new(AtomicBool::new(false));
-    let silent_on_reject = Arc::clone(&silent);
-    let delay_ms = Arc::new(AtomicU64::new(0));
-    let (rollback_entered_tx, rollback_entered_rx) = oneshot::channel();
-
-    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
-    let rib = tokio::spawn(async move {
-        let mut entered = Some(rollback_entered_tx);
-        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
-            match update {
-                RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
-                }
-                RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
-                    silent_on_reject.store(true, Ordering::SeqCst);
-                    if let Some(tx) = entered.take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = reply.send(Err("injected cohort rejection".to_string()));
-                }
-                _ => {}
-            }
-        }
-    });
-
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
-    let (op_tx, op_rx) = mpsc::channel(4);
-    let (mut manager, _metrics) = manager_with_operator_lane(cmd_rx, op_rx, rib_tx);
-    for &addr in &addrs {
-        let handle = spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms));
-        insert_test_managed_peer(&mut manager, addr, handle, false);
-    }
-
-    let targets: Vec<ResolvedPeerPolicy> = addrs
-        .iter()
-        .map(|&address| ResolvedPeerPolicy {
-            address,
-            interface: None,
-            import_policy: Some(deny_policy_chain()),
-            export_policy: Some(deny_policy_chain()),
-        })
-        .collect();
-    let actor = tokio::spawn(async move {
-        let _ = manager
-            .apply_resolved_policy_snapshot_with_prestage_reads(
-                targets,
-                true,
-                OperatorReadAdmission::Fenced {
-                    reason: "test fenced rollback admission",
-                },
-            )
-            .await;
-        manager.finish_operator_seam();
-        Box::pin(manager.run()).await;
-    });
-
-    rollback_entered_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(3200)).await;
-    let wait = time_operator_has_peer(&op_tx, addrs[0]).await;
-    assert!(
-        wait >= Duration::from_secs(20),
-        "fenced import+export rollback must keep reads waiting across all remaining silent peers, got {wait:?}"
-    );
-    drop((cmd_tx, op_tx));
-    actor.await.unwrap();
-    rib.await.unwrap();
-}
-
-/// Loop 7 (negative / ADR-0132): reload generation hot-update undo keeps reads
-/// fenced once a prior restore fails (or when an earlier unwind step failed).
-#[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers failed hot-prior restore and failed earlier unwind step fences"
-)]
-async fn loop7_reload_hot_undo_keeps_reads_fenced_when_earlier_step_or_undo_fails() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-
-    const PEERS: usize = 20;
-
-    // (a) First hot-prior restore fails; remaining 19 slow priors (~7.6 s) stay fenced.
-    {
-        let prior =
-            Config::load_toml_with_diagnostics(&build_group_toml(27, 1, PEERS, ""), "r7a-p")
-                .unwrap();
-        let candidate_toml = format!(
-            "{}[[neighbors]]\naddress = \"10.42.27.200\"\nremote_asn = 65099\n",
-            build_group_toml(27, 1, PEERS, "max_prefixes = 5000\n")
-        );
-        let candidate = Config::load_toml_with_diagnostics(&candidate_toml, "r7a-c").unwrap();
-        let (rib_tx, rib) = spawn_ok_rib();
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, internal_tx) =
-            manager_with_config_and_operator_lane(prior.clone(), cmd_rx, op_rx, rib_tx);
-        let silent = Arc::new(AtomicBool::new(false));
-        let delay_ms = Arc::new(AtomicU64::new(0));
-        let delay_flip = Arc::clone(&delay_ms);
-        let (undo_tx, undo_rx) = oneshot::channel();
-        let mut undo_tx = Some(undo_tx);
-        for i in 1..=PEERS {
-            let addr = IpAddr::V4(Ipv4Addr::new(10, 42, 27, u8::try_from(i).unwrap()));
-            let handle = if i == PEERS {
-                let (tx, mut rx) = mpsc::channel::<PeerCommand>(16);
-                let flip = Arc::clone(&delay_flip);
-                let mut notify = undo_tx.take();
-                let task = tokio::spawn(async move {
-                    while let Some(cmd) = rx.recv().await {
-                        if matches!(cmd, PeerCommand::Shutdown) {
-                            break;
-                        }
-                        if let PeerCommand::UpdateRuntimeConfig { reply, .. } = cmd {
-                            if let Some(n) = notify.take() {
-                                let _ = reply.send(Ok(false));
-                                flip.store(400, Ordering::SeqCst);
-                                let _ = n.send(());
-                            } else {
-                                // Fail the first hot-prior undo (reverse visits peer 20 first).
-                                drop(reply);
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-                PeerHandle::from_parts(tx, task)
-            } else {
-                spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms))
-            };
-            insert_test_managed_peer(&mut manager, addr, handle, false);
-            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
-        }
-        manager.fail_next_peer_start = true;
-        let actor = tokio::spawn(async move {
-            let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
-            let _ = manager
-                .apply_reload_generation(
-                    candidate,
-                    actions,
-                    crate::config::PreparedDatasetGeneration::default(),
-                )
-                .await;
-            Box::pin(manager.run()).await;
-        });
-        undo_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let wait = time_operator_has_peer(&op_tx, IpAddr::V4(Ipv4Addr::new(10, 42, 27, 1))).await;
-        assert!(
-            wait >= Duration::from_secs(7),
-            "reload hot-update undo must stay fenced after a hot-prior restore fails, got {wait:?}"
-        );
-        drop((cmd_tx, op_tx, internal_tx));
-        actor.await.unwrap();
-        rib.await.unwrap();
-    }
-
-    // (b) An earlier unwind step fails (`applied.reshape_priors` undo fails),
-    // so all 20 subsequent slow hot-prior restores (~8 s) stay fenced.
-    {
-        let prior_toml = format!(
-            "{}[[neighbors]]\naddress = \"10.42.28.100\"\nremote_asn = 65002\nhold_time = 90\nadmin_down = true\n",
-            build_group_toml(28, 1, PEERS, "")
-        );
-        let candidate_toml = format!(
-            "{}[[neighbors]]\naddress = \"10.42.28.100\"\nremote_asn = 65002\nhold_time = 45\nadmin_down = true\n\
-             [[neighbors]]\naddress = \"10.42.28.200\"\nremote_asn = 65099\n",
-            build_group_toml(28, 1, PEERS, "max_prefixes = 5000\n")
-        );
-        let prior = Config::load_toml_with_diagnostics(&prior_toml, "r7b-p").unwrap();
-        let candidate = Config::load_toml_with_diagnostics(&candidate_toml, "r7b-c").unwrap();
-        let (rib_tx, rib) = spawn_ok_rib();
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (op_tx, op_rx) = mpsc::channel(4);
-        let (mut manager, internal_tx) =
-            manager_with_config_and_operator_lane(prior.clone(), cmd_rx, op_rx, rib_tx);
-        let silent = Arc::new(AtomicBool::new(false));
-        let delay_ms = Arc::new(AtomicU64::new(0));
-        for i in 1..=PEERS {
-            let addr = IpAddr::V4(Ipv4Addr::new(10, 42, 28, u8::try_from(i).unwrap()));
-            insert_test_managed_peer(
-                &mut manager,
-                addr,
-                spawn_controlled_session(addr, Arc::clone(&silent), Arc::clone(&delay_ms)),
-                false,
-            );
-            manager.peers.get_mut(&key(addr)).unwrap().peer_group = Some("edge".to_string());
-        }
-        // Peer 100 reshapes forward (step 5), then fails undo (pushing to `failures`
-        // before step 3's 20 hot_priors restore).
-        let reshaped = IpAddr::V4(Ipv4Addr::new(10, 42, 28, 100));
-        let delay_flip = Arc::clone(&delay_ms);
-        let (undo_tx, undo_rx) = oneshot::channel();
-        let (r_tx, mut r_rx) = mpsc::channel::<PeerCommand>(8);
-        let r_task = tokio::spawn(async move {
-            let mut notify = Some(undo_tx);
-            while let Some(cmd) = r_rx.recv().await {
-                match cmd {
-                    PeerCommand::Shutdown | PeerCommand::Stop { .. } => {
-                        delay_flip.store(400, Ordering::SeqCst);
-                        if let Some(n) = notify.take() {
-                            let _ = n.send(());
-                        }
-                        break;
-                    }
-                    PeerCommand::ShutdownForReplacement { purged, .. } => {
-                        let _ = purged.send(());
-                        delay_flip.store(400, Ordering::SeqCst);
-                        if let Some(n) = notify.take() {
-                            let _ = n.send(());
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
-        insert_test_managed_peer(
-            &mut manager,
-            reshaped,
-            PeerHandle::from_parts(r_tx, r_task),
-            false,
-        );
-        // Step 5 reshapes `reshaped` (`admin_down = true`, so `should_start = false`
-        // and `fail_next_peer_start` stays armed, while `inject_reconfigure_failures`
-        // decrements 1 -> 0); step 6 then tries to start `10.42.28.200` and fails
-        // cleanly; unwind then fails restoring `reshaped` (0 -> Err), pushing to
-        // `failures` before the 20 slow hot_priors restore.
-        manager.inject_reconfigure_failures.insert(key(reshaped), 1);
-        manager.fail_next_peer_start = true;
-
-        let actor = tokio::spawn(async move {
-            let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
-            let _ = manager
-                .apply_reload_generation(
-                    candidate,
-                    actions,
-                    crate::config::PreparedDatasetGeneration::default(),
-                )
-                .await;
-            Box::pin(manager.run()).await;
-        });
-        undo_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let wait = time_operator_has_peer(&op_tx, IpAddr::V4(Ipv4Addr::new(10, 42, 28, 1))).await;
-        assert!(
-            wait >= Duration::from_secs(7),
-            "reload hot-update undo must stay fenced after an earlier reshape unwind failed, got {wait:?}"
-        );
-        drop((cmd_tx, op_tx, internal_tx));
-        actor.await.unwrap();
-        rib.await.unwrap();
-    }
+    insert_test_managed_peer(&mut walk.manager, replaced, handle, false);
+    walk.manager
+        .inject_reconfigure_failures
+        .insert(key(replaced), 1);
+    walk.manager.fail_next_peer_start = true;
+    let actor = spawn_reload(walk.manager, prior, candidate);
+    stopped.await.unwrap();
+    let wait = walk.reads.time_read(EARLY, actor).await;
+    assert!(wait >= Duration::from_secs(7), "got {wait:?}");
 }
