@@ -1395,6 +1395,9 @@ pub struct NegotiatedGracefulRestartState {
     reason = "query DTO mirrors independent peer capability results"
 )]
 pub struct NegotiatedSessionState {
+    /// The periodic BMP sampler must not report this connection before Peer Up.
+    #[doc(hidden)]
+    pub bmp_peer_up_pending: bool,
     /// Cached local IP address for the current connection. Absent when
     /// the established export profile could not read it.
     pub local_address: Option<IpAddr>,

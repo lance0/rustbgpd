@@ -1896,7 +1896,7 @@ impl BgpMetrics {
         let bmp_stream_diverged = PeerGaugeVec::new(
             Opts::new(
                 "bmp_stream_diverged",
-                "1 while a peer's BMP RouteMonitoring stream is known to have diverged and is awaiting a peer-state reset.",
+                "1 while BMP Peer Up is pending or a dropped Route Monitoring event requires a peer-state reset.",
             ),
             &["peer"],
         )

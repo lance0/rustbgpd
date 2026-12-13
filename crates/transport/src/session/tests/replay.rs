@@ -1583,11 +1583,7 @@ async fn replay_parked_copies_precede_the_peer_down() {
         if dropped {
             drop(session);
         } else {
-            let down = BmpEvent::PeerDown {
-                peer_info: session.build_bmp_peer_info(),
-                reason: rustbgpd_bmp::PeerDownReason::LocalNoNotification(0),
-            };
-            session.emit_bmp_event_reliable(down).await;
+            session.end_bmp_stream(rustbgpd_bmp::PeerDownReason::LocalNoNotification(0));
         }
         assert_eq!(collector.message_types().await, [0, 0, 2], "{dropped}");
     }

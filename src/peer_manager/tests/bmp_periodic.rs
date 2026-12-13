@@ -439,8 +439,25 @@ async fn periodic_reports_preserve_order_selection_and_output_drop_counters() {
     }
 }
 
-/// A neighbor left out of BMP for an identity conflict never sent a Peer
-/// Up, so it gets no periodic statistics report either.
+fn fixed_state_peer(state: PeerSessionState) -> PeerHandle {
+    let (tx, mut rx) = mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                PeerCommand::QueryState { reply } => {
+                    let _ = reply.send(state.clone());
+                }
+                PeerCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(tx, task)
+}
+
+/// Neither an excluded peer nor a peer waiting for Peer Up may emit stats.
+/// Loc-RIB reporting is independent of both.
 #[tokio::test(start_paused = true)]
 async fn periodic_reports_skip_a_neighbor_excluded_from_bmp() {
     let peer: IpAddr = "192.0.2.1".parse().unwrap();
@@ -462,6 +479,12 @@ async fn periodic_reports_skip_a_neighbor_excluded_from_bmp() {
         false,
     );
     manager.bmp_excluded.insert(key(peer));
+    let pending: IpAddr = "192.0.2.33".parse().unwrap();
+    let mut state = policy_test_peer_state(pending, SessionState::Established);
+    let mut negotiated = test_negotiated_session(true);
+    negotiated.bmp_peer_up_pending = true;
+    state.negotiated_session = Some(negotiated);
+    insert_test_managed_peer(&mut manager, pending, fixed_state_peer(state), false);
     let rib = tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
             match update {
@@ -485,10 +508,13 @@ async fn periodic_reports_skip_a_neighbor_excluded_from_bmp() {
         bmp_rx.try_recv(),
         Ok(BmpEvent::LocRibStats { .. })
     ));
-    assert!(
-        bmp_rx.try_recv().is_err(),
-        "no report for the excluded neighbor"
+    assert!(bmp_rx.try_recv().is_err(), "no report before Peer Up");
+    let skipped = bmp_drop_count(
+        &manager.metrics,
+        "bmp_source_drops_total",
+        &[("peer", "192.0.2.33"), ("reason", "channel_full")],
     );
+    assert!((skipped - 1.0).abs() < f64::EPSILON);
     drop(manager);
     rib.await.unwrap();
 }
@@ -501,23 +527,6 @@ async fn periodic_reports_skip_a_neighbor_excluded_from_bmp() {
 /// still has session-side unicast counts still emits its report.
 #[tokio::test(start_paused = true)]
 async fn evpn_only_and_add_path_peers_omit_zero_count_stats_reports() {
-    fn fixed_state_peer(state: PeerSessionState) -> PeerHandle {
-        let (tx, mut rx) = mpsc::channel(4);
-        let task = tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    PeerCommand::QueryState { reply } => {
-                        let _ = reply.send(state.clone());
-                    }
-                    PeerCommand::Shutdown => break,
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
-        PeerHandle::from_parts(tx, task)
-    }
-
     let make_state = |ip, families, add_path_rx| {
         let mut state = policy_test_peer_state(ip, SessionState::Established);
         let mut neg = test_negotiated_session(true);
