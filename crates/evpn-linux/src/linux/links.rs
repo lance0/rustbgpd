@@ -164,8 +164,8 @@ pub(crate) struct LinkCache {
     /// attribute for rows on these ports.
     pub svd_vxlan_ifindexes: HashSet<u32>,
     /// **Non-VXLAN** bridge port ifindex -> VNI of the bridge it is
-    /// enslaved to. Populated by walking every link's Controller
-    /// attribute against the known bridge inventory. Used by the
+    /// enslaved to, without the ports of a bridge other than the one
+    /// configured for that VNI. Used by the
     /// `RTNLGRP_NEIGH` subscriber to classify a local-MAC observation
     /// (bridge fdb on a real port) into the right `EvpnInstanceId`.
     /// VXLAN ports are intentionally excluded — those carry remote
@@ -176,14 +176,10 @@ pub(crate) struct LinkCache {
     /// link dump. `None` means the config attempted an ambiguous duplicate
     /// binding and must fail closed for observation purposes.
     pub local_mac_vlan_bindings: HashMap<(String, u16), Option<u32>>,
-    /// Bridge whose own neighbor entries hold the IPs of a configured VNI.
-    /// `None` for a VLAN-aware one, where a VLAN interface does. A VNI
-    /// without a configured bridge has no entry, and any bridge counts.
-    pub(crate) ip_bridges: HashMap<u32, Option<String>>,
-    /// Bridge configured for a VNI, kept for local-MAC attribution even when
-    /// the instance is VLAN-aware. A VNI without a configured bridge has no
-    /// entry, and any bridge counts.
-    pub(crate) configured_mac_bridges: HashMap<u32, String>,
+    /// Bridge configured for a VNI, and whether the instance names a VLAN on
+    /// it. A VNI without a configured bridge has no entry, and any bridge
+    /// counts.
+    pub(crate) configured_bridges: HashMap<u32, (String, bool)>,
     /// VLAN-aware non-VXLAN bridge-port attribution:
     /// `(port_ifindex, bridge_vlan) -> VNI`. Populated only from
     /// configured `bridge_vlan` instances whose observed topology has
@@ -572,15 +568,11 @@ impl LinkCache {
             .as_ref()
             .filter(|_| !bridge.vlan_filtering)?
             .vni;
-        self.configured_bridge_owns(vni, name).then_some(vni)
-    }
-
-    /// Whether the configured instance for `vni` admits `bridge_name`.
-    /// `None` in the map means no bridge was configured, so any bridge counts.
-    fn configured_bridge_owns(&self, vni: u32, bridge_name: &str) -> bool {
-        self.ip_bridges
+        // With a configured VLAN, a VLAN interface holds the IPs instead.
+        self.configured_bridges
             .get(&vni)
-            .is_none_or(|configured| configured.as_deref() == Some(bridge_name))
+            .is_none_or(|(own, has_vlan)| own == name && !has_vlan)
+            .then_some(vni)
     }
 
     /// Resolve a non-VXLAN bridge port to its EVPN VNI, honoring the
@@ -640,7 +632,6 @@ impl LinkCache {
             && self.vxlan_ports_requiring_vlan_attribution
                 == other.vxlan_ports_requiring_vlan_attribution
             && self.ip_neighbour_vlan_upper_to_vni == other.ip_neighbour_vlan_upper_to_vni
-            && self.configured_mac_bridges == other.configured_mac_bridges
             && self.ip_neighbour_bridges() == other.ip_neighbour_bridges()
     }
 
@@ -651,15 +642,13 @@ impl LinkCache {
     /// an observation map entry.
     pub(crate) fn bind_local_mac_vlan_attribution(&mut self, instances: &EvpnInstanceTable) {
         self.local_mac_vlan_bindings.clear();
-        self.ip_bridges.clear();
-        self.configured_mac_bridges.clear();
+        self.configured_bridges.clear();
         for inst in instances.iter() {
             if let Some(bridge) = &inst.bridge {
-                let own = bridge.clone();
-                self.ip_bridges
-                    .insert(inst.id.as_u32(), inst.bridge_vlan.is_none().then_some(own));
-                self.configured_mac_bridges
-                    .insert(inst.id.as_u32(), bridge.clone());
+                self.configured_bridges.insert(
+                    inst.id.as_u32(),
+                    (bridge.clone(), inst.bridge_vlan.is_some()),
+                );
             }
             let (Some(bridge), Some(bridge_vlan)) = (&inst.bridge, inst.bridge_vlan) else {
                 continue;
@@ -731,9 +720,8 @@ impl LinkCache {
     pub(crate) fn inherit_local_mac_vlan_attribution_from(&mut self, previous: &Self) {
         self.local_mac_vlan_bindings
             .clone_from(&previous.local_mac_vlan_bindings);
-        self.ip_bridges.clone_from(&previous.ip_bridges);
-        self.configured_mac_bridges
-            .clone_from(&previous.configured_mac_bridges);
+        self.configured_bridges
+            .clone_from(&previous.configured_bridges);
         self.rebuild_local_mac_vlan_attribution();
     }
 
@@ -743,23 +731,23 @@ impl LinkCache {
         let mut ip_neighbour_vlan_upper_to_vni = HashMap::new();
         let mut bridge_ports_requiring_vlan_attribution = HashSet::new();
         let mut vxlan_ports_requiring_vlan_attribution = HashSet::new();
-        let mut configured_ports = HashMap::new();
+        let mut bridge_port_to_vni = HashMap::new();
         for (name, bridge) in &self.bridges {
             let Some(vxlan) = &bridge.vxlan else {
                 continue;
             };
             if self
-                .configured_mac_bridges
+                .configured_bridges
                 .get(&vxlan.vni)
-                .is_some_and(|configured| configured != name)
+                .is_some_and(|(own, _)| own != name)
             {
                 continue;
             }
             for port in &bridge.ce_port_ifindexes {
-                configured_ports.insert(*port, vxlan.vni);
+                bridge_port_to_vni.insert(*port, vxlan.vni);
             }
         }
-        self.bridge_port_to_vni = configured_ports;
+        self.bridge_port_to_vni = bridge_port_to_vni;
         for ((bridge_name, vlan), vni) in &self.local_mac_vlan_bindings {
             let Some(bridge) = self.bridges.get(bridge_name) else {
                 continue;
@@ -1262,20 +1250,19 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         &bridge_ifindex_to_name,
         local_uppers,
     );
-    let (bridge_port_to_vni, bridge_ports_by_name) =
+    let bridge_ports_by_name =
         index_bridge_ports(&all_enslaved, &bridge_ifindex_to_name, &mut bridges);
 
-    LinkCache {
+    let mut cache = LinkCache {
         all_link_names: all_link_names.into(),
         bridges,
         vxlan_links,
         vrfs,
         vxlan_ifindex_to_vni,
         svd_vxlan_ifindexes,
-        bridge_port_to_vni,
+        bridge_port_to_vni: HashMap::new(),
         local_mac_vlan_bindings: HashMap::new(),
-        ip_bridges: HashMap::new(),
-        configured_mac_bridges: HashMap::new(),
+        configured_bridges: HashMap::new(),
         bridge_port_vlan_to_vni: HashMap::new(),
         bridge_ports_requiring_vlan_attribution: HashSet::new(),
         vlan_upper_links,
@@ -1287,7 +1274,9 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         master_slaves_by_name: master_slaves_by_name.into(),
         vlan_inventory_error,
         older_vlan_rows: HashSet::new(),
-    }
+    };
+    cache.rebuild_local_mac_vlan_attribution();
+    cache
 }
 
 fn record_link_message(
@@ -1556,10 +1545,10 @@ struct EnslavedLink {
     vlan_tunnels: Vec<KernelBridgeVlanTunnelInfo>,
 }
 
-/// Build `bridge_port_to_vni` + `bridge_ports_by_name` from the
-/// enslaved-links list, and fill each bridge's `ce_port_ifindexes`.
+/// Build `bridge_ports_by_name` from the enslaved-links list, and fill
+/// each bridge's `ce_port_ifindexes`.
 ///
-/// `bridge_port_to_vni` only includes non-VXLAN slaves whose master
+/// `ce_port_ifindexes` only includes non-VXLAN slaves whose master
 /// bridge has a resolved VNI (exactly one VXLAN port attached) —
 /// bridges without a VNI are EVPN-managed-but-unready and we should
 /// not mis-classify their MAC observations. `bridge_ports_by_name`
@@ -1569,11 +1558,7 @@ fn index_bridge_ports(
     all_enslaved: &[EnslavedLink],
     bridge_ifindex_to_name: &HashMap<u32, String>,
     bridges: &mut HashMap<String, BridgeLink>,
-) -> (
-    HashMap<u32, u32>,
-    HashMap<String, crate::snapshot::KernelBridgePortInfo>,
-) {
-    let mut bridge_port_to_vni: HashMap<u32, u32> = HashMap::new();
+) -> HashMap<String, crate::snapshot::KernelBridgePortInfo> {
     let mut bridge_ports_by_name: HashMap<String, crate::snapshot::KernelBridgePortInfo> =
         HashMap::new();
     for port in all_enslaved {
@@ -1603,14 +1588,9 @@ fn index_bridge_ports(
                 },
             );
         }
-        let Some(bridge) = bridges.get(bridge_name) else {
-            continue;
-        };
-        let Some(vxlan) = &bridge.vxlan else {
-            continue;
-        };
-        bridge_port_to_vni.insert(port.ifindex, vxlan.vni);
-        if let Some(bridge) = bridges.get_mut(bridge_name) {
+        if let Some(bridge) = bridges.get_mut(bridge_name)
+            && bridge.vxlan.is_some()
+        {
             bridge.ce_port_ifindexes.push(port.ifindex);
         }
     }
@@ -1621,7 +1601,7 @@ fn index_bridge_ports(
             .port_vlan_inventory
             .sort_by(|a, b| (a.ifindex, &a.name).cmp(&(b.ifindex, &b.name)));
     }
-    (bridge_port_to_vni, bridge_ports_by_name)
+    bridge_ports_by_name
 }
 
 fn index_master_slaves(
@@ -2424,7 +2404,7 @@ mod tests {
         let mut bridge_ifindex_to_name = HashMap::new();
         bridge_ifindex_to_name.insert(10, "br100".to_string());
 
-        let (bridge_port_to_vni, bridge_ports_by_name) = index_bridge_ports(
+        let bridge_ports_by_name = index_bridge_ports(
             &[
                 EnslavedLink {
                     ifindex: 20,
@@ -2466,8 +2446,7 @@ mod tests {
             &mut bridges,
         );
 
-        assert_eq!(bridge_port_to_vni.get(&30), Some(&100));
-        assert!(!bridge_port_to_vni.contains_key(&20));
+        assert_eq!(bridges["br100"].ce_port_ifindexes, [30]);
         assert!(bridge_ports_by_name.contains_key("swp1"));
         assert!(!bridge_ports_by_name.contains_key("vxlan100"));
         let inventory = &bridges["br100"].port_vlan_inventory;

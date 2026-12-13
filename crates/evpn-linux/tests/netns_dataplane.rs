@@ -29,6 +29,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
@@ -3213,8 +3214,8 @@ async fn keeps_live_ports_inner() {
     assert!(probes > 0 && snapshots > 0, "every pass was held");
 }
 
-/// A local MAC on another bridge with the same VNI must not be learned as a
-/// host of the configured bridge.
+/// Two bridges carry the same VNI. Only hosts on the configured one count,
+/// also after a reload names the other.
 #[tokio::test]
 async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni() {
     if !netns_gate() {
@@ -3292,47 +3293,59 @@ async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner() 
         run("ip", &["link", "set", host, "addrgenmode", "none"]);
         run("ip", &["link", "set", host, "up"]);
     }
-    send_ethernet_frame("host0", "02:aa:00:00:00:02");
-    send_ethernet_frame("host3", "02:cc:00:00:00:02");
+    for (host, own) in [
+        ("host0", "02:aa:00:00:00:02"),
+        ("host3", "02:cc:00:00:00:02"),
+    ] {
+        send_ethernet_frame(host, own);
+        send_ethernet_frame(host, "02:dd:00:00:00:02");
+    }
+    let host = |first| MacAddress::new([0x02, first, 0x00, 0x00, 0x00, 0x02]);
+    let (ours, foreign, both) = (host(0xaa), host(0xcc), host(0xdd));
 
     let mut dp = LinuxDataplane::connect()
         .await
         .expect("LinuxDataplane::connect");
     let reader = dp.take_local_host_reader().expect("local host reader");
-    let mut table = EvpnInstanceTable::new();
     let id = EvpnInstanceId::new(100).unwrap();
-    table
-        .insert(
-            EvpnInstance::new(
-                id,
-                rd_for(id),
-                vec![RouteTarget::TwoOctetAs {
-                    asn: 65001,
-                    value: 100,
-                }],
-                local_ip.parse::<IpAddr>().unwrap(),
-                Some("br100".to_string()),
-                false,
-            )
-            .expect("EvpnInstance"),
-        )
-        .unwrap();
-    let table = Arc::new(table);
-    let probes = dp.probe(&table).await.expect("probe binds the config");
-    assert!(probes.get(id).is_some(), "configured instance probes");
+    let on_bridge = |bridge: &str| {
+        let route_target = RouteTarget::TwoOctetAs {
+            asn: 65001,
+            value: 100,
+        };
+        let instance = EvpnInstance::new(
+            id,
+            rd_for(id),
+            vec![route_target],
+            local_ip.parse::<IpAddr>().unwrap(),
+            Some(bridge.to_string()),
+            false,
+        );
+        let mut table = EvpnInstanceTable::new();
+        table.insert(instance.expect("EvpnInstance")).unwrap();
+        Arc::new(table)
+    };
     let mut held = HeldHosts::default();
-    let changes = held.compare(&reader, &table).await;
-    assert_eq!(
-        changes,
-        vec![LocalMacObservation::Learned {
-            vni: id,
-            mac: MacAddress::new([0x02, 0xaa, 0x00, 0x00, 0x00, 0x02]),
-            ifindex: std::fs::read_to_string("/sys/class/net/veth0/ifindex")
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap(),
-        }],
-        "only the configured bridge's host counts"
-    );
+    // Nothing has bound the config yet, so the VNI alone counts.
+    held.compare(&reader, &on_bridge("br100")).await;
+    let macs: Vec<_> = held.0[&id].keys().copied().collect();
+    assert_eq!(macs, [ours, foreign, both]);
+
+    for (bridge, port, own) in [
+        ("br100", "veth0", ours),
+        ("br100b", "veth3", foreign),
+        ("br100", "veth0", ours),
+    ] {
+        let table = on_bridge(bridge);
+        let probes = dp.probe(&table).await.expect("probe binds the config");
+        assert!(probes.get(id).is_some(), "configured instance probes");
+        held.compare(&reader, &table).await;
+        let port = std::fs::read_to_string(format!("/sys/class/net/{port}/ifindex")).unwrap();
+        let port: u32 = port.trim().parse().unwrap();
+        assert_eq!(
+            held.0[&id],
+            BTreeMap::from([(own, port), (both, port)]),
+            "only hosts on {bridge} count"
+        );
+    }
 }

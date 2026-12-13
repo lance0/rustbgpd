@@ -31,6 +31,7 @@ class ReceiptTest(unittest.TestCase):
                 "macip_vlan_attribution",
                 "port_permanent_mac_filter",
                 "local_hosts_startup",
+                "foreign_bridge_local_hosts",
                 "local_hosts_overflow",
                 "local_hosts_ips_startup",
                 "svd_fdb_vni",

@@ -94,6 +94,8 @@
 #       (VLAN-scoped local MAC observation attribution proof)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_startup
 #       (hosts learned before startup found on VLAN-aware and unaware bridges)
+#   bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_bridge_local_hosts
+#       (only the configured one of two bridges with the same VNI has hosts)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_overflow
 #       (hosts whose removal events were lost in a burst are recovered)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_ips_startup
