@@ -3395,6 +3395,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         restore_l3_row(&mut self.dataplane, op, vrf_id, row, &mut neighbor_lookups)
                             .await
                     }
+                    DataplaneOp::AddRemoteIpRoute { .. }
+                    | DataplaneOp::AddRemoteIpRouteEcmp { .. } => {
+                        match apply_first_l3_route(
+                            &mut self.dataplane,
+                            &self.state.l3_owned,
+                            op,
+                            l3_live.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(Some(outcome)) => Ok(outcome),
+                            Ok(None) => self
+                                .dataplane
+                                .apply(op)
+                                .await
+                                .map(|()| L3NhgApplyOutcome::Applied),
+                            Err(error) => Err(error),
+                        }
+                    }
                     DataplaneOp::AddL3VxlanFdb {
                         vrf_id,
                         l3vxlan_ifindex,
@@ -11277,6 +11296,64 @@ where
 /// ADR-0090 L3 all-active coordinator. Mirrors the L2 FDB-NHG
 /// ordering, but uses the L3 NHID tag ranges and a direct L3VXLAN
 /// FDB row keyed by ifindex rather than VNI/link-cache lookup.
+/// Apply a first Type 5 route install without replace semantics. An
+/// existing route is looked up once and either claimed (ours), withheld
+/// (another writer's), or retried if it disappeared before the read.
+async fn apply_first_l3_route<D: Dataplane>(
+    dataplane: &mut D,
+    owned: &crate::l3_diff::L3OwnedState,
+    op: &DataplaneOp,
+    live: Option<&crate::l3_adoption::L3AdoptionDump>,
+) -> Result<Option<L3NhgApplyOutcome>, crate::error::DataplaneError> {
+    let (table_id, prefix) = match op {
+        DataplaneOp::AddRemoteIpRoute {
+            table_id, prefix, ..
+        }
+        | DataplaneOp::AddRemoteIpRouteEcmp {
+            table_id, prefix, ..
+        } => (*table_id, *prefix),
+        _ => return Ok(None),
+    };
+    if owned
+        .installs
+        .get(&(table_id, prefix))
+        .is_some_and(|install| install.route_installed)
+    {
+        return Ok(None);
+    }
+    for _ in 0..2 {
+        if dataplane.add_missing_ip_route(op).await? {
+            return Ok(Some(L3NhgApplyOutcome::Applied));
+        }
+        let Some(live) = live else {
+            return Err(crate::error::DataplaneError::Other(
+                "L3 route exists but the ownership census is unavailable".to_owned(),
+            ));
+        };
+        let mut found = crate::l3_adoption::L3AdoptionDump::default();
+        found.vrf_ifindexes.clone_from(&live.vrf_ifindexes);
+        let row = crate::l3_adoption::L3RowKey::Route((table_id, prefix));
+        let vrf_id = match op {
+            DataplaneOp::AddRemoteIpRoute { vrf_id, .. }
+            | DataplaneOp::AddRemoteIpRouteEcmp { vrf_id, .. } => *vrf_id,
+            _ => unreachable!(),
+        };
+        let _ = dataplane.lookup_l3_row(vrf_id, row, &mut found).await?;
+        if found.routes.contains_key(&(vrf_id, prefix)) {
+            dataplane.apply(op).await?;
+            return Ok(Some(L3NhgApplyOutcome::Applied));
+        }
+        if found.foreign_in_lookup.contains(&row) {
+            return Ok(Some(L3NhgApplyOutcome::ForeignBlocked));
+        }
+        // Gone or unproven: a second exclusive try either installs it or
+        // hands the next pass the same bounded decision.
+    }
+    Err(crate::error::DataplaneError::Other(
+        "L3 route appeared and disappeared during an exclusive install".to_owned(),
+    ))
+}
+
 async fn apply_l3_nhg_op<D>(
     dataplane: &mut D,
     state: &mut ActorState,
@@ -14990,6 +15067,109 @@ mod l3_delete_bookkeeping_tests {
             "a static copy next to a lone bridge row must stay"
         );
         assert!(snapshot.vlan_copies.contains(&(vni, mac, 1)));
+    }
+
+    fn first_route_op(prefix: EvpnIpPrefixValue) -> DataplaneOp {
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id: vrf(),
+            prefix,
+            table_id: TABLE_ID,
+            l3vxlan_ifindex: IFINDEX,
+            next_hop: "10.0.0.2".parse().unwrap(),
+            router_mac: router_mac(),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_install_preserves_a_hidden_foreign_route() {
+        let mut f = fixture();
+        let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        f.handle.pre_load_l3_route(
+            TABLE_ID,
+            prefix,
+            IFINDEX,
+            "10.0.0.9".parse().unwrap(),
+            false,
+        );
+        let mut live = crate::l3_adoption::L3AdoptionDump::default();
+        live.vrf_ifindexes.insert(TABLE_ID, 1);
+        let outcome = apply_first_l3_route(
+            &mut f.actor.dataplane,
+            &f.actor.state.l3_owned,
+            &first_route_op(prefix),
+            Some(&live),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, Some(L3NhgApplyOutcome::ForeignBlocked)));
+        assert_eq!(
+            f.handle
+                .l3_routes()
+                .get(&(TABLE_ID, prefix))
+                .map(|row| row.next_hop),
+            Some("10.0.0.9".parse().unwrap()),
+            "foreign route was replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_install_takes_over_our_own_route() {
+        let mut f = fixture();
+        let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        f.handle
+            .pre_load_l3_route(TABLE_ID, prefix, IFINDEX, "10.0.0.3".parse().unwrap(), true);
+        let mut live = crate::l3_adoption::L3AdoptionDump::default();
+        live.vrf_ifindexes.insert(TABLE_ID, 1);
+        let outcome = apply_first_l3_route(
+            &mut f.actor.dataplane,
+            &f.actor.state.l3_owned,
+            &first_route_op(prefix),
+            Some(&live),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, Some(L3NhgApplyOutcome::Applied)));
+        assert_eq!(
+            f.handle
+                .l3_routes()
+                .get(&(TABLE_ID, prefix))
+                .map(|row| row.next_hop),
+            Some("10.0.0.2".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn first_installs_do_not_add_lookups_when_nothing_exists() {
+        for count in [3u8, 30] {
+            let mut f = fixture();
+            let mut live = crate::l3_adoption::L3AdoptionDump::default();
+            live.vrf_ifindexes.insert(TABLE_ID, 1);
+            for i in 0..count {
+                let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+                    std::net::Ipv4Addr::new(198, 51, 100, i),
+                    32,
+                ));
+                let outcome = apply_first_l3_route(
+                    &mut f.actor.dataplane,
+                    &f.actor.state.l3_owned,
+                    &first_route_op(prefix),
+                    Some(&live),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(outcome, Some(L3NhgApplyOutcome::Applied)));
+            }
+            assert!(
+                f.handle.l3_row_lookups().is_empty(),
+                "a successful exclusive create needs no lookup"
+            );
+        }
     }
 
     fn vrf() -> IpVrfId {
