@@ -6697,6 +6697,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 mac,
                                 vlan,
                                 dst,
+                                nh_id: None,
                             }));
                     }
                     return true;
@@ -8017,6 +8018,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 mac,
                 vlan,
                 dst: Some(dst),
+                nh_id: None,
             },
             OwnedEntryKind::FdbNhg { group_key } => DataplaneOp::RemoveFdbNhg {
                 vni,

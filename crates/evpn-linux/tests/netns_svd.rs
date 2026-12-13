@@ -1501,6 +1501,86 @@ async fn flushed_group_mac(table: &EvpnInstanceTable, vlan: &str) {
     actor.stop().await;
 }
 
+/// Another controller's nexthop group on the same MAC survives our
+/// withdrawal; the expected group is not guessed from a destination.
+#[tokio::test]
+async fn another_controllers_nexthop_group_is_preserved_on_withdrawal() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "another_controllers_nexthop_group_is_preserved_on_withdrawal";
+    let (table, shared) = match std::env::var("RUSTBGPD_NETNS_INNER").as_deref() {
+        Ok("fixed") => (fixed_vni_table(), false),
+        Ok("shared") => (table_with_svd_instances(), true),
+        _ => {
+            for (case, setup) in [
+                ("fixed", setup_fixed_vni_topology as fn(&NetnsFixture)),
+                ("shared", setup_svd_topology),
+            ] {
+                let ns = NetnsFixture::create(case);
+                setup(&ns);
+                let status = Command::new("ip")
+                    .args(["netns", "exec", &ns.name])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture", test_name])
+                    .env("RUSTBGPD_NETNS_INNER", case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        }
+    };
+    let src_vni = if shared { "src_vni 100" } else { "" };
+    let mut actor = Actor::start(&table).await;
+    let plain = mac(0x93);
+    let source = mac(0x94);
+    let single = |dst| RemoteMacEntry {
+        alias_vtep_ips: vec![],
+        alias_group_key: None,
+        ..alias_entry(dst, dst, 1)
+    };
+    actor
+        .want_entries([
+            (plain, single("127.0.0.40")),
+            (source, alias_entry("127.0.0.41", "127.0.0.42", 9)),
+        ])
+        .await;
+    let row = self_row(source).expect("source group row");
+    let group = row
+        .split("nhid ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("group id");
+    let show = run("ip", &["nexthop", "show", "id", group]);
+    let show = String::from_utf8(show.stdout).unwrap();
+    let members = show
+        .split("group ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("group members");
+    let other = "424242";
+    run(
+        "ip",
+        &["nexthop", "add", "id", other, "fdb", "group", members],
+    );
+    bridge(&format!(
+        "fdb del {plain} dev vxlan0 self dst 127.0.0.40 {src_vni}"
+    ));
+    bridge(&format!(
+        "fdb add {plain} dev vxlan0 self nhid {other} {src_vni} extern_learn permanent"
+    ));
+    let before = rows_of(plain);
+    assert!(before.iter().any(|row| row.contains(other)), "{before:?}");
+    actor
+        .want_entries([(source, alias_entry("127.0.0.41", "127.0.0.42", 9))])
+        .await;
+    assert_eq!(rows_of(plain), before, "replacement group was deleted");
+    actor.stop().await;
+    let _ = run("ip", &["nexthop", "del", "id", other]);
+}
+
 /// A single-destination MAC withdrawn while its VXLAN device is detached
 /// loses its VXLAN row once the device is back; a wanted MAC is complete.
 #[tokio::test]
