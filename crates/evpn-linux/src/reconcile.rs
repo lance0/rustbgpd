@@ -14911,6 +14911,19 @@ mod l3_delete_bookkeeping_tests {
         ));
         let mut snapshot = KernelSnapshot::new();
         snapshot.vlan_copies.insert((vni, mac, 2));
+        let dynamic_copy = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: Some(2),
+            dst: None,
+            nh_id: None,
+            protocol: None,
+            flags: crate::snapshot::KernelFdbFlags {
+                extern_learn: true,
+                master: true,
+                ..Default::default()
+            },
+        };
+        snapshot.insert_fdb(vni, dynamic_copy);
         f.actor
             .confirm_pending_fdb_attempt(&mut snapshot)
             .await
@@ -14918,6 +14931,10 @@ mod l3_delete_bookkeeping_tests {
         assert!(
             !snapshot.vlan_copies.contains(&(vni, mac, 2)),
             "the keyed answer must retire dynamic per-VLAN copies"
+        );
+        assert!(
+            snapshot.find_fdb_in_vlan(vni, mac, Some(2)).is_none(),
+            "the dynamic copy row must be removed"
         );
     }
 
