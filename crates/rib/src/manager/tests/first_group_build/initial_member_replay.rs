@@ -622,3 +622,125 @@ async fn queued_changes_to_admitted_keys_hide_the_group_view_until_sent() {
     let explained = explain(&mut manager, peer, replaced).expect("explain resumes");
     assert_eq!(explained.route_peer, Some(peer_v4(OTHER)));
 }
+
+/// Close the actor while a paced member replay is ready, rewinding, or being
+/// resynced. The replay still finishes its table and sends one End-of-RIB.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_paced_member_replay() {
+    use crate::manager::tests::{ShutdownSignal, nonzero_work, run_shutdown};
+    for rows in [2_048, 4_096] {
+        for (label, rewind, capacity) in [
+            ("ready", false, 64),
+            ("rewinding", true, 64),
+            ("grouped_resync", false, 64),
+            ("paused_full_writer", false, 1),
+        ] {
+            for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
+                let (mut manager, _tx, mut expected) = fixture(rows);
+                manager.initial_member_replays.min_routes = Some(1);
+                expected.retain(|key, _| matches!(key, Prefix::V4(_)));
+                let peer = receiver(1);
+                let mut rx = member(&mut manager, peer, capacity, false, false);
+                for _ in 0..1_000 {
+                    if manager.is_initial_member_replay(peer) {
+                        break;
+                    }
+                    manager.advance_pending_initial_registration();
+                }
+                assert!(manager.is_initial_member_replay(peer));
+                if rewind {
+                    let (reply, _pending) = oneshot::channel();
+                    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+                }
+                if label == "grouped_resync" {
+                    // Finish the first table, then hand the member to a
+                    // grouped resync and shut down while that resend runs.
+                    while manager.is_initial_member_replay(peer) {
+                        manager.wake_initial_member_replay();
+                        manager.service_initial_member_replay();
+                        while rx.try_recv().is_ok() {}
+                    }
+                    manager.mark_outbound_dirty(peer);
+                    manager.resync_dirty_peers(false);
+                    assert!(
+                        manager.is_initial_member_replay(peer)
+                            || manager.dirty_peers.contains(&peer)
+                    );
+                }
+                if label == "paused_full_writer" {
+                    // Fill the one-slot writer and never read it: the actor must
+                    // still finish shutdown with the client's queue full.
+                    while rx.try_recv().is_ok() {}
+                    for _ in 0..8 {
+                        manager.advance_pending_initial_registration();
+                    }
+                    manager.wake_initial_member_replay();
+                    manager.service_initial_member_replay();
+                    assert!(
+                        manager.outbound_channel_full(peer) || manager.dirty_peers.contains(&peer)
+                    );
+                }
+                let end = run_shutdown(manager, signal, vec![]);
+                let mut actual = Inventory::default();
+                let mut markers = 0;
+                while let Ok(page) = rx.try_recv() {
+                    for row in page.announce.iter() {
+                        actual.insert(row.prefix, (row.peer, row.local_pref()));
+                    }
+                    markers += page.end_of_rib.len();
+                }
+                let complete = actual == expected;
+                assert!(
+                    complete || markers == 0,
+                    "rows={rows} {label} {signal:?}: an incomplete table must not carry End-of-RIB"
+                );
+                assert_eq!(
+                    markers,
+                    usize::from(complete),
+                    "rows={rows} {label} {signal:?}"
+                );
+                eprintln!(
+                    "rows={rows} {label} {signal:?} complete={complete} rows_sent={} polls={} work={:?}",
+                    actual.len(),
+                    end.polls,
+                    nonzero_work(&end.work)
+                );
+            }
+        }
+    }
+}
+
+/// The runtime can cancel the actor instead of closing its input. Cancellation
+/// drops the future without the EOF tail; it must not emit an End-of-RIB for a
+/// table the actor did not finish.
+#[tokio::test(start_paused = true)]
+async fn runtime_cancellation_of_a_replay_leaves_no_marker() {
+    let (mut manager, _tx, mut expected) = fixture(2_048);
+    manager.initial_member_replays.min_routes = Some(1);
+    expected.retain(|key, _| matches!(key, Prefix::V4(_)));
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    for _ in 0..1_000 {
+        if manager.is_initial_member_replay(peer) {
+            break;
+        }
+        manager.advance_pending_initial_registration();
+    }
+    assert!(manager.is_initial_member_replay(peer));
+    let actor = tokio::spawn(manager.run_actor());
+    tokio::task::yield_now().await;
+    actor.abort();
+    let _ = actor.await;
+    let mut actual = Inventory::default();
+    let mut markers = 0;
+    while let Ok(page) = rx.try_recv() {
+        for row in page.announce.iter() {
+            actual.insert(row.prefix, (row.peer, row.local_pref()));
+        }
+        markers += page.end_of_rib.len();
+    }
+    assert!(
+        markers == 0 || actual == expected,
+        "cancellation reported completion early"
+    );
+}
