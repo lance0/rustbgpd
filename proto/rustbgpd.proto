@@ -1114,6 +1114,10 @@ message NegotiatedGracefulRestartState {
   // Initial disconnected retention after the live local cap. Absent when the
   // local GR helper is disabled.
   optional uint32 effective_retention_time_seconds = 3;
+  // Whether RFC 8538 notification graceful restart is negotiated for this
+  // session, meaning both speakers advertised the N bit. Only present while
+  // the enclosing negotiated session exists (an Established session).
+  optional bool notification_graceful_restart = 4;
 }
 
 message UpdateGroupComparison {

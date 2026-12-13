@@ -1383,6 +1383,9 @@ pub struct NegotiatedGracefulRestartState {
     /// Initial disconnected retention after applying the live local cap.
     /// Absent when the local GR helper is disabled.
     pub effective_retention_time: Option<u16>,
+    /// Whether RFC 8538 notification graceful restart is negotiated for this
+    /// session: both speakers advertised the N bit.
+    pub notification_graceful_restart: bool,
 }
 
 /// Authoritative negotiation values for the current Established session.

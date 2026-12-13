@@ -656,6 +656,8 @@ pub struct JsonNegotiatedGracefulRestart {
     pub peer_restart_time_seconds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_retention_time_seconds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_graceful_restart: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -2303,6 +2305,7 @@ mod tests {
                     peer_families: vec!["ipv4_unicast".to_string()],
                     peer_restart_time_seconds: Some(0),
                     effective_retention_time_seconds: None,
+                    notification_graceful_restart: Some(false),
                 }),
             }),
             peer_group: "rs-clients".to_string(),
@@ -2532,6 +2535,10 @@ mod tests {
             value["negotiated_session"]["graceful_restart"]
                 .get("effective_retention_time_seconds")
                 .is_none()
+        );
+        assert_eq!(
+            value["negotiated_session"]["graceful_restart"]["notification_graceful_restart"],
+            false
         );
         let negotiated = detail.negotiated_session.as_mut().unwrap();
         negotiated.peer_route_refresh = Some(true);

@@ -443,6 +443,7 @@ async fn query_state_projects_established_negotiation_and_capped_gr_runtime() {
             peer_families: vec![(Afi::Ipv4, Safi::Unicast)],
             peer_restart_time: 777,
             effective_retention_time: Some(300),
+            notification_graceful_restart: false,
         })
     );
 }
@@ -506,8 +507,106 @@ async fn query_state_with_local_gr_helper_disabled_omits_effective_retention() {
             peer_families: vec![(Afi::Ipv4, Safi::Unicast)],
             peer_restart_time: 0,
             effective_retention_time: None,
+            notification_graceful_restart: false,
         })
     );
+}
+
+/// Load-bearing proof: this asserts the value the API reads from a real OPEN
+/// exchange, not the peer's offer alone. Both OPENs advertise the RFC 8538 N
+/// bit, so the Established session reports notification GR as negotiated.
+#[tokio::test]
+async fn query_state_reports_notification_gr_when_both_open_bits_are_set() {
+    let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    peer_config.graceful_restart = true;
+    peer_config.gr_restart_time = 120;
+    let mut session = make_test_session_with_peer_config(peer_config);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(192, 0, 2, 7),
+            capabilities: vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::GracefulRestart {
+                    restart_state: false,
+                    notification: true,
+                    restart_time: 120,
+                    families: vec![rustbgpd_wire::GracefulRestartFamily {
+                        afi: Afi::Ipv4,
+                        safi: Safi::Unicast,
+                        forwarding_preserved: false,
+                    }],
+                },
+            ],
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+
+    let (reply, state) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::QueryState { reply })
+        .await;
+    let negotiated = state.await.unwrap().negotiated_session.unwrap();
+    let graceful_restart = negotiated.graceful_restart.unwrap();
+    assert!(graceful_restart.notification_graceful_restart);
+}
+
+/// Load-bearing proof: taking the value from the peer's N bit instead of the
+/// negotiated result reports true here and fails this assertion. The peer
+/// offers notification GR, but the local helper is disabled, so no direction
+/// negotiated it.
+#[tokio::test]
+async fn query_state_does_not_report_notification_gr_when_local_helper_is_disabled() {
+    let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    peer_config.graceful_restart = false;
+    let mut session = make_test_session_with_peer_config(peer_config);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 0,
+            bgp_identifier: Ipv4Addr::new(192, 0, 2, 8),
+            capabilities: vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::GracefulRestart {
+                    restart_state: false,
+                    notification: true,
+                    restart_time: 0,
+                    families: vec![rustbgpd_wire::GracefulRestartFamily {
+                        afi: Afi::Ipv4,
+                        safi: Safi::Unicast,
+                        forwarding_preserved: false,
+                    }],
+                },
+            ],
+        }))
+        .await;
+    session.read_half = None;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+
+    let (reply, state) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::QueryState { reply })
+        .await;
+    let negotiated = state.await.unwrap().negotiated_session.unwrap();
+    let graceful_restart = negotiated.graceful_restart.unwrap();
+    assert!(!graceful_restart.notification_graceful_restart);
 }
 
 #[test]

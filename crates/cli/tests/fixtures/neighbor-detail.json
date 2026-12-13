@@ -122,7 +122,8 @@
         "peer_families-value"
       ],
       "peer_restart_time_seconds": 0,
-      "effective_retention_time_seconds": 103
+      "effective_retention_time_seconds": 103,
+      "notification_graceful_restart": true
     },
     "peer_route_refresh": true,
     "peer_enhanced_route_refresh": false,

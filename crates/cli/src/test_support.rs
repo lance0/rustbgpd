@@ -1490,6 +1490,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
                     peer_families: vec!["ipv4_unicast".to_string()],
                     peer_restart_time_seconds: Some(777),
                     effective_retention_time_seconds: Some(300),
+                    notification_graceful_restart: Some(true),
                 }),
             }),
             outbound_prefix_limits: vec![

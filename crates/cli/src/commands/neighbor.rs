@@ -849,6 +849,11 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
                     |seconds| format!("{seconds}s"),
                 ),
             );
+            rows.field(
+                2,
+                "Notification GR",
+                optional_bool_label(gr.notification_graceful_restart),
+            );
         }
     }
     if retained {
@@ -1234,6 +1239,7 @@ fn negotiated_session_json(
                     peer_families: gr.peer_families.clone(),
                     peer_restart_time_seconds: gr.peer_restart_time_seconds,
                     effective_retention_time_seconds: gr.effective_retention_time_seconds,
+                    notification_graceful_restart: gr.notification_graceful_restart,
                 }
             }),
         });
@@ -2399,6 +2405,7 @@ mod tests {
                     peer_families: vec!["peer_families-value".to_string()],
                     peer_restart_time_seconds: Some(0),
                     effective_retention_time_seconds: Some(103),
+                    notification_graceful_restart: Some(true),
                 }),
                 peer_route_refresh: Some(true),
                 peer_enhanced_route_refresh: Some(false),
@@ -3037,6 +3044,7 @@ Negotiation:              negotiated
     Peer Families:        peer_families-value
     Peer Restart Time:    0s
     Effective Retention:  103s
+    Notification GR:      true
 Peer Group:               peer_group-value
 RR Client:                true
 Route Server Client:      false
@@ -3360,6 +3368,7 @@ Last Error:               last_error-value
                 peer_families: vec!["ipv4_unicast".to_string()],
                 peer_restart_time_seconds: Some(0),
                 effective_retention_time_seconds: None,
+                notification_graceful_restart: Some(false),
             });
         let gr = state
             .negotiated_session
@@ -3375,6 +3384,9 @@ Last Error:               last_error-value
         let json_gr = json.graceful_restart.unwrap();
         assert_eq!(json_gr.peer_restart_time_seconds, Some(0));
         assert_eq!(json_gr.effective_retention_time_seconds, None);
+        assert_eq!(json_gr.notification_graceful_restart, Some(false));
+        let human = collapse_value_padding(render_neighbor_detail_human(&state).as_bytes());
+        assert!(human.contains("Notification GR: false\n"), "{human}");
 
         state
             .negotiated_session
@@ -3384,6 +3396,14 @@ Last Error:               last_error-value
             .as_mut()
             .unwrap()
             .effective_retention_time_seconds = Some(300);
+        state
+            .negotiated_session
+            .as_mut()
+            .unwrap()
+            .graceful_restart
+            .as_mut()
+            .unwrap()
+            .notification_graceful_restart = Some(true);
         let gr = state
             .negotiated_session
             .as_ref()
@@ -3402,6 +3422,15 @@ Last Error:               last_error-value
                 .unwrap()
                 .effective_retention_time_seconds,
             Some(300)
+        );
+        assert_eq!(
+            negotiated_session_json(&state)
+                .1
+                .unwrap()
+                .graceful_restart
+                .unwrap()
+                .notification_graceful_restart,
+            Some(true)
         );
     }
 

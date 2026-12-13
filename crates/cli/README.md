@@ -959,7 +959,9 @@ principal recording, `""` for a local or automatic change, otherwise the
 resolved name); `stale` and `llgr_stale` to EVPN and FlowSpec route rows
 (FlowSpec `received` nests them under `route`), omitted when fresh; and
 `trace_superseded_by_dataset` to `policy explain --direction import` match
-rows when a dataset change superseded the trace.
+rows when a dataset change superseded the trace; and
+`notification_graceful_restart` to `neighbor`'s negotiated graceful-restart
+object, reporting whether both sides advertised the RFC 8538 N bit.
 
 Consumers should check the format and major version and ignore unknown fields.
 Additive fields increment the minor version; removing or renaming fields, changing

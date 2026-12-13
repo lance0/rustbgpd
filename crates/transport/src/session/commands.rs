@@ -1463,6 +1463,7 @@ impl PeerSession {
                                 .peer_restart_time
                                 .min(self.config.gr_peer_restart_time_max)
                         }),
+                        notification_graceful_restart: negotiated.peer_notification_gr,
                     }
                 });
                 Some(crate::NegotiatedSessionState {

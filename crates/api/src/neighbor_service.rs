@@ -1182,6 +1182,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
                         effective_retention_time_seconds: gr
                             .effective_retention_time
                             .map(u32::from),
+                        notification_graceful_restart: Some(gr.notification_graceful_restart),
                     }
                 }),
                 peer_route_refresh: Some(negotiated.peer_route_refresh),
@@ -6109,6 +6110,7 @@ mod tests {
                 peer_families: vec![(Afi::Ipv6, Safi::Unicast)],
                 peer_restart_time: 0,
                 effective_retention_time: Some(300),
+                notification_graceful_restart: true,
             }),
         });
 
@@ -6129,17 +6131,29 @@ mod tests {
         assert_eq!(gr.peer_families, vec!["ipv6_unicast"]);
         assert_eq!(gr.peer_restart_time_seconds, Some(0));
         assert_eq!(gr.effective_retention_time_seconds, Some(300));
+        assert_eq!(gr.notification_graceful_restart, Some(true));
 
         let live = info.negotiated_session.as_mut().unwrap();
         live.peer_route_refresh = true;
         live.peer_enhanced_route_refresh = true;
         live.peer_extended_message = true;
         live.outbound_max_message_bytes = rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN;
+        live.graceful_restart
+            .as_mut()
+            .unwrap()
+            .notification_graceful_restart = false;
         let negotiated = peer_info_to_proto(&info).negotiated_session.unwrap();
         assert_eq!(negotiated.peer_route_refresh, Some(true));
         assert_eq!(negotiated.peer_enhanced_route_refresh, Some(true));
         assert_eq!(negotiated.peer_extended_message, Some(true));
         assert_eq!(negotiated.outbound_max_message_bytes, Some(65_535));
+        assert_eq!(
+            negotiated
+                .graceful_restart
+                .unwrap()
+                .notification_graceful_restart,
+            Some(false)
+        );
 
         info.negotiated_session = None;
         let unavailable = peer_info_to_proto(&info);
