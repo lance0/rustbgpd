@@ -2566,6 +2566,8 @@ struct PeerSelectionDeferralContext {
     /// The OPEN carried a Graceful Restart capability, even one listing no
     /// family (helper-only, RFC 4724 §3): the peer retains our routes.
     peer_gr_helper: bool,
+    /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
+    peer_restart_time: u16,
     peer_gr_families: Vec<(Afi, Safi)>,
     /// Peer negotiated both basic and enhanced route refresh (RFC 7313). Collision
     /// failback only arms a `BoRR`/`EoRR` convergence wait when the
@@ -6080,6 +6082,25 @@ impl RibManager {
         }
     }
 
+    fn dispatch_peer_down(&mut self, peer: PeerId, session_id: u64) {
+        let page_versions = self.route_page_versions_snapshot();
+        match self.handle_peer_down(peer, session_id) {
+            SessionTeardownDisposition::DiscardStale => return,
+            SessionTeardownDisposition::FailOver => {}
+            SessionTeardownDisposition::NoRegistration
+            | SessionTeardownDisposition::TeardownActive => {
+                if self
+                    .source_departure
+                    .as_ref()
+                    .is_none_or(|job| job.private_only)
+                {
+                    self.prune_exact_export_rejections();
+                }
+            }
+        }
+        self.ensure_all_route_pages_advanced(peer, page_versions);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "dispatcher needs one arm per RibUpdate variant"
@@ -6224,26 +6245,7 @@ impl RibManager {
                     self.retire_exact_export_rejections(retired);
                 }
             }
-            RibUpdate::PeerDown { peer, session_id } => {
-                let page_versions = self.route_page_versions_snapshot();
-                match self.handle_peer_down(peer, session_id) {
-                    SessionTeardownDisposition::DiscardStale => {}
-                    SessionTeardownDisposition::FailOver => {
-                        self.ensure_all_route_pages_advanced(peer, page_versions);
-                    }
-                    SessionTeardownDisposition::NoRegistration
-                    | SessionTeardownDisposition::TeardownActive => {
-                        if self
-                            .source_departure
-                            .as_ref()
-                            .is_none_or(|job| job.private_only)
-                        {
-                            self.prune_exact_export_rejections();
-                        }
-                        self.ensure_all_route_pages_advanced(peer, page_versions);
-                    }
-                }
-            }
+            RibUpdate::PeerDown { peer, session_id } => self.dispatch_peer_down(peer, session_id),
             RibUpdate::LateSessionEnd(end) => {
                 let stale = match *end {
                     RibUpdate::PeerDown { peer, session_id } => {
@@ -6471,6 +6473,7 @@ impl RibManager {
                 session_id,
                 peer_restart_state,
                 peer_gr_helper,
+                peer_restart_time,
                 peer_gr_families,
                 peer_enhanced_refresh,
                 peer_llgr_families,
@@ -6481,6 +6484,7 @@ impl RibManager {
                     PeerSelectionDeferralContext {
                         peer_restart_state,
                         peer_gr_helper,
+                        peer_restart_time,
                         peer_gr_families,
                         peer_enhanced_refresh,
                         peer_llgr_families,
@@ -7117,6 +7121,21 @@ impl RibManager {
                 peer_llgr_families,
                 llgr_stale_time,
             } => {
+                // Transport sends `PeerDown` for an end that retains nothing.
+                // A direct sender's zero timer would let an already queued
+                // `PeerUp` extend GR.
+                if restart_time == 0 {
+                    let local = if peer_llgr_capable {
+                        llgr_stale_time
+                    } else {
+                        0
+                    };
+                    let (_, llgr_only) =
+                        crate::update::retention_phases(0, vec![], &peer_llgr_families, local);
+                    if llgr_only.is_empty() {
+                        return self.dispatch_peer_down(peer, session_id);
+                    }
+                }
                 let page_versions = self.route_page_versions_snapshot();
                 if self.handle_peer_graceful_restart(
                     peer,
