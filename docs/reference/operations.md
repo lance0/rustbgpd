@@ -615,6 +615,9 @@ unavailable: an older daemon or row, an unreadable row, a non-transaction
 write, or a label over 4 KiB. The daemon warns and omits oversized labels
 rather than truncating them. Use the `grpc_authz` log for individual calls,
 including requests that did not produce a new snapshot.
+A boot row records what the daemon loaded, not who wrote the file. If a
+transaction published the config but its history write failed, a new row
+at the next boot shows `none (local or automatic)`.
 
 At boot, history directory ownership and private permissions are checked before
 gRPC starts serving. Recording then runs on the blocking pool, so a slow history

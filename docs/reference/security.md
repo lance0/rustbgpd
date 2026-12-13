@@ -509,7 +509,7 @@ Exact binding consumption is role-agnostic.
 
 ## Recorded config history confidentiality
 
-V2 JSON history, ignored retained TOML, the commit-confirm v3 raw prior, and
+Both v2 and v4 JSON history payloads, ignored retained TOML, the commit-confirm v3 raw prior, and
 retired v1/v2 `commit-confirm-journal.json` contain normalized TOML with
 credentials/keys. Config-adjacent `<config>.unconfirmed-*` boot-revert backups
 use the resolved config target's name, including for a terminal launch symlink,

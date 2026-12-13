@@ -241,6 +241,7 @@ message ConfigHistoryEntry {
   string metadata_only_reason = 8;
   // Resolved transaction caller. Present but empty for a local or automatic
   // change; absent if not recorded (including older rows) or unreadable.
+  // A boot row records what the daemon loaded, not who wrote the file.
   optional string principal = 9;
 }
 

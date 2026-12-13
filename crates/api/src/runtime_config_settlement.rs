@@ -1690,8 +1690,8 @@ impl OwnedRuntimeConfigRequestContext {
 
     /// Create a daemon-owned request with no response transport attached.
     ///
-    /// Automatic rollback, SIGHUP reload, and startup have no authenticated
-    /// caller, so they record the principal as unknown.
+    /// Automatic rollback, SIGHUP and startup have no authenticated caller.
+    /// Their history writers record an explicit empty principal.
     #[must_use]
     pub fn detached() -> Self {
         Self {

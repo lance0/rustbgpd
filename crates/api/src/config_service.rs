@@ -839,8 +839,8 @@ mod tests {
         let decoded_current =
             proto::ConfigHistoryEntry::decode(current.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded_current.principal.as_deref(), Some("ops.example"));
-        // The implicit local-operator call has an authenticated principal
-        // whose label is empty: distinct from an unknown (absent) principal.
+        // Boot and automatic rollback have no caller. An owner-only socket
+        // RPC, in contrast, has the named principal `local-operator`.
         let local = proto::ConfigHistoryEntry {
             principal: Some(String::new()),
             ..Default::default()

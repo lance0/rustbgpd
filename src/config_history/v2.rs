@@ -1621,6 +1621,30 @@ mod tests {
         path
     }
 
+    #[test]
+    fn payload_principal_presence_must_match_the_envelope_version() {
+        let dir = tempfile::tempdir().unwrap();
+        for (version, principal) in [(2, Some("operator".to_owned())), (4, None)] {
+            let envelope = Envelope {
+                version,
+                principal,
+                sequence: u64::from(version),
+                ..sample()
+            };
+            let name = v2_name(&envelope).replacen("v2-", &format!("v{version}-"), 1);
+            // Bypass the encoder's validation, keeping canonical order and LF.
+            let mut bytes = serde_json::to_vec(&envelope).unwrap();
+            bytes.push(b'\n');
+            write_private(&dir.path().join(name), &bytes);
+        }
+        let rows = scan_mixed(dir.path()).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.status, StoredStatus::Unreadable);
+            assert!(row.principal.is_none());
+        }
+    }
+
     /// LOAD-BEARING BREAK: broad suffix/prefix matching lists temporary or
     /// near-miss files and lets an incomplete publication enter history.
     #[test]

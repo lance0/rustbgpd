@@ -5462,6 +5462,7 @@ remote_asn = 65010
 
 /// The abort rollback must plan the prior snapshot as a restore: the derived
 /// RR-mode guard and restart entry do not apply to a restored state.
+/// The abort row belongs to the caller restoring it, not the original applier.
 #[tokio::test]
 async fn confirmed_abort_plans_the_prior_snapshot_as_a_restore() {
     let previous_toml = base_toml("");
@@ -5487,8 +5488,21 @@ remote_asn = 65010
         snapshot_toml.clone(),
         peers,
     ));
-    let (config_tx, config_rx) = mpsc::channel(8);
-    let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    let ack_task = tokio::spawn(async move {
+        for expected in ["deployer", "on-call"] {
+            let Some(ConfigEvent::ConfigTransactionCommitted {
+                principal,
+                ack: Some(ack),
+                ..
+            }) = config_rx.recv().await
+            else {
+                panic!("missing transaction for {expected}")
+            };
+            assert!(ack.accept().await, "expected a published snapshot");
+            assert_eq!(principal.as_deref(), Some(expected));
+        }
+    });
     let control = TypedTransactionFakeControl::default();
     let restores = Arc::clone(&control.accepted_plan_restores);
     let controller = with_test_preloaded_plan_controlled(
@@ -5504,18 +5518,28 @@ remote_asn = 65010
         control,
     );
 
+    let (apply, _apply_response) =
+        ConfigTransactionApplyContext::unary_with_principal(Some(Arc::from("deployer")));
     controller
         .clone()
-        .apply(confirmed_dynamic_request(candidate_toml, "deploy-1", 1))
+        .apply_with_context(
+            confirmed_dynamic_request(candidate_toml, "deploy-1", 60),
+            apply,
+        )
         .await
         .expect("confirmed apply must succeed");
+    let (abort, _abort_response) =
+        OwnedRuntimeConfigRequestContext::unary_with_principal(Some(Arc::from("on-call")));
     controller
-        .clone()
-        .abort(proto::AbortConfigTransactionRequest {
-            confirm_id: "deploy-1".to_string(),
-        })
+        .abort_with_context(
+            proto::AbortConfigTransactionRequest {
+                confirm_id: "deploy-1".to_string(),
+            },
+            abort,
+        )
         .await
         .expect("abort must roll back");
+    ack_task.await.unwrap();
 
     assert_eq!(
         *restores.lock().await,
@@ -5523,7 +5547,6 @@ remote_asn = 65010
         "the abort rollback must plan the prior snapshot as a restore"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
-    ack_task.abort();
 }
 
 #[tokio::test]

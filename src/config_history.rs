@@ -387,6 +387,20 @@ path = "customers.txt"
     }
 
     #[test]
+    fn duplicate_snapshot_keeps_the_first_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot =
+            AcceptedConfigSnapshot::load(&external_source_fixture(dir.path()), None).unwrap();
+        let history = history_dir(dir.path());
+        for caller in ["deployer", "on-call"] {
+            record_accepted_at(&history, None, &snapshot, Some(caller)).unwrap();
+        }
+        let rows = list_mixed(&history).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].principal.as_deref(), Some("deployer"));
+    }
+
+    #[test]
     fn oversized_label_keeps_the_snapshot_without_inventing_a_shorter_name() {
         let dir = tempfile::tempdir().unwrap();
         let snapshot =
