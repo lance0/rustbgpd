@@ -1477,6 +1477,7 @@ impl PeerSession {
                     peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
                     peer_extended_message: negotiated.peer_extended_message,
                     outbound_max_message_bytes: self.outbound_max_message_len(),
+                    notification_graceful_restart: negotiated.peer_notification_gr,
                     graceful_restart,
                 })
             })
