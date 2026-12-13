@@ -188,10 +188,6 @@ pub(super) fn observe_local(
         }
         LocalMacObservation::Aged { .. } | LocalMacObservation::ObservedOnVxlanPort { .. } => {
             for &ip in aged_ips {
-                #[cfg(test)]
-                state
-                    .host_lookup_entries_visited
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracking.remove_local(DuplicateIpKey { vni, ip }, mac, until);
             }
         }

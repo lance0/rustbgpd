@@ -636,8 +636,6 @@ struct OriginatorState {
     /// backoff. In-memory only — a restart rebuilds intent from kernel
     /// observation instead of replaying pending operations.
     pending_rib_ops: PendingRibOps,
-    #[cfg(test)]
-    host_lookup_entries_visited: std::sync::atomic::AtomicUsize,
 }
 
 impl OriginatorState {
@@ -674,8 +672,6 @@ impl OriginatorState {
             active_duplicate_mac_quarantines: BTreeSet::new(),
             duplicate_mac_quarantine_tx,
             pending_rib_ops: PendingRibOps::new(),
-            #[cfg(test)]
-            host_lookup_entries_visited: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -808,23 +804,11 @@ impl OriginatorState {
         actions
     }
 
-    #[cfg(test)]
-    pub(super) fn count_host_lookup_visit(&self) {
-        self.host_lookup_entries_visited
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Whether this MAC currently has any MAC+IP route advertising.
     fn is_mac_ip_advertising(&self, vni: EvpnInstanceId, mac: MacAddress) -> bool {
-        self.mac_ip_originators.get(&vni).is_some_and(|orig| {
-            orig.outstanding_keys_for_mac(mac)
-                .inspect(|_| {
-                    #[cfg(test)]
-                    self.count_host_lookup_visit();
-                })
-                .next()
-                .is_some()
-        })
+        self.mac_ip_originators
+            .get(&vni)
+            .is_some_and(|orig| orig.outstanding_keys_for_mac(mac).next().is_some())
     }
 
     /// Whether the kernel still reports any live `(MAC, IP)` binding
