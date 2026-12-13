@@ -1713,6 +1713,8 @@ A capture result observed at or after the shared absolute deadline returns
 `DEADLINE_EXCEEDED`, including an otherwise successful final dataset read. See
 [ADR-0133](../adr/0133-installed-import-counter-reads.md).
 
+The partial marker requires both `rbgp` and the daemon on 0.86 or later.
+
 For fleet reads during peer churn, set `allow_partial=true` with an empty
 `peer_address` and `direction=import` or `both` (CLI:
 `rbgp policy stats --direction both --allow-partial`). Only a selected import

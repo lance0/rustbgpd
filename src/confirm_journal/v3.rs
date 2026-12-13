@@ -130,7 +130,7 @@ impl LaunchIdentity {
                 return collision.to_string();
             }
             format!(
-                "v3 commit-confirm boot authority is invalid or unavailable ({:?}); inspect the config-adjacent locator and fixed owner-only pending files",
+                "v3 commit-confirm boot authority is invalid or unavailable ({:?}); inspect the config-adjacent locator and fixed owner-only pending files: {message}",
                 error.kind()
             )
         })
@@ -188,7 +188,11 @@ impl LaunchIdentity {
         )?;
         let accepted =
             AcceptedConfigSnapshot::load_restored(raw_toml, &recorded_target, source_target)
-                .map_err(|_| invalid("journaled prior sources are unavailable or changed"))?;
+                .map_err(|error| {
+                    invalid(format!(
+                        "journaled prior sources are unavailable or changed: {error}"
+                    ))
+                })?;
         verify_snapshot(&accepted, raw_toml, &metadata_wire)?;
 
         super::refuse_retired_journal(&super::journal_path(
@@ -2280,6 +2284,30 @@ log_format = "json"
             assert_eq!(fs::read(&fixture.config).unwrap(), candidate, "{mutation}");
             assert_eq!(unconfirmed_backups(&fixture.config), Vec::<PathBuf>::new());
         }
+    }
+
+    #[test]
+    fn boot_revert_error_names_the_cause() {
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-1", 9, &fixture.prior)
+            .unwrap();
+        let candidate = b"unconfirmed candidate";
+        fs::write(&fixture.config, candidate).unwrap();
+        fs::write(&fixture.metadata, b"{bad").unwrap();
+        let Err(error) = fixture.launch.boot_revert_check() else {
+            panic!("corrupt metadata must fail boot revert");
+        };
+        let text = error.clone();
+        assert!(
+            text.contains(
+                "inspect the config-adjacent locator and fixed owner-only pending files:"
+            ),
+            "{text}"
+        );
+        assert!(!text.ends_with("files:"), "the cause is missing: {text}");
+        assert_eq!(fs::read(&fixture.config).unwrap(), candidate);
     }
 
     #[test]
