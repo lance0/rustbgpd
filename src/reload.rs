@@ -3294,10 +3294,17 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             if let Some(apply) = evpn_runtime_apply {
                 match apply.repair_need() {
                     EvpnRuntimeRepairNeed::None => {}
+                    // A reload cannot repair while the SVD binding change in
+                    // the file requires a restart, so do not advise one.
+                    EvpnRuntimeRepairNeed::Repair if svd_pinned => warn!(
+                        "EVPN runtime still holds part of an earlier failed change; this \
+                         reload's generation path does not touch it, and the SVD binding \
+                         change in the file requires a restart before a reload can repair it."
+                    ),
                     EvpnRuntimeRepairNeed::Repair => warn!(
                         "EVPN runtime still holds part of an earlier failed change; this \
-                         reload's generation path does not touch it. Reload the EVPN runtime \
-                         config without other changes to repair it."
+                         reload's generation path does not touch it. Send SIGHUP again \
+                         without neighbor, peer-group, policy or dataset changes to repair it."
                     ),
                     EvpnRuntimeRepairNeed::Restart => warn!("{EVPN_REPAIR_NEEDS_RESTART}"),
                 }
@@ -7310,8 +7317,6 @@ route_targets = ["65000:200"]
 local_vtep_ip = "10.0.0.1"
 "#;
 
-    /// A fully compensated second-step failure: the committed model stays
-    /// authoritative, so the coordinator remains idle and repairable.
     #[derive(Clone, Default)]
     struct CapturedLog(Arc<Mutex<Vec<u8>>>);
 
@@ -7341,10 +7346,21 @@ local_vtep_ip = "10.0.0.1"
         }
     }
 
+    /// A fully compensated second-step failure: the committed model stays
+    /// authoritative, so the coordinator remains idle and repairable.
     fn decomposed_second_step_failure()
     -> crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError {
         crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::Failed(
             rustbgpd_evpn::EvpnRuntimeConvergeError::new("second decomposed step failed"),
+        )
+    }
+
+    /// An unrestored step failure: the live state is unknown and only a
+    /// restart returns a known model.
+    fn decomposed_unrestored_failure()
+    -> crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError {
+        crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::KnownDivergence(
+            rustbgpd_evpn::EvpnRuntimeConvergeError::new("decomposed step not restored"),
         )
     }
 
@@ -7461,6 +7477,69 @@ local_vtep_ip = "10.0.0.1"
         assert!(
             text.contains("EVPN runtime still holds part of an earlier failed change"),
             "the reload must warn about the pending repair; captured: {text}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn generation_reload_warns_about_an_unrepaired_first_step() {
+        let path = unique_temp_path("reload-evpn-first-step-generation-warn");
+        std::fs::write(&path, EVPN_ONE_ES_TOML).unwrap();
+        let initial = load_tier_test_config(&path);
+        let live_grpc_tcp = initial.global.telemetry.grpc_tcp.clone();
+        let live_grpc_uds = initial.global.telemetry.grpc_uds.clone();
+        let (apply, _coordinator) =
+            evpn_reload_apply_sequence(&initial, vec![Err(decomposed_unrestored_failure())]);
+        let mixed = load_config_from_toml("reload-evpn-first-step", EVPN_MIXED_DECOMPOSED_TOML);
+        apply
+            .apply_config(&mixed)
+            .await
+            .expect_err("step 1 diverges");
+        assert!(apply.needs_repair());
+
+        // A neighbor add takes the generation route with the EVPN tables
+        // unchanged.
+        std::fs::write(
+            &path,
+            format!(
+                "{EVPN_ONE_ES_TOML}\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n"
+            ),
+        )
+        .unwrap();
+        let log = CapturedLog::default();
+        let _guard = log.capture();
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let (internal_tx, internal_handle) =
+            spawn_generation_mock(vec![GenerationReply::Applied], None);
+        let outcome = reload_config_recorded_with_internal(
+            path.to_str().unwrap(),
+            &initial,
+            live_grpc_tcp.as_ref(),
+            live_grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            Some(&internal_tx),
+            None,
+            Some(&apply),
+            None,
+            None,
+        )
+        .await;
+        drop(internal_tx);
+        let _calls = internal_handle.await.unwrap();
+
+        assert!(
+            outcome.is_some(),
+            "an unknown EVPN state must not reject the neighbor reload: {outcome:?}"
+        );
+        assert!(apply.needs_repair());
+        let text = log.text();
+        assert!(
+            text.contains("Restart rustbgpd to return to a known model"),
+            "the generation route must warn for a restart; captured: {text}"
+        );
+        assert!(
+            !text.contains("Send SIGHUP again"),
+            "the generation route must not advise a repair it does not run: {text}"
         );
         std::fs::remove_file(&path).ok();
     }

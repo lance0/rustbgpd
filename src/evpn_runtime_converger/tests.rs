@@ -3904,6 +3904,54 @@ async fn unrestored_evpn_failure_needs_a_restart_not_a_repair() {
     );
 }
 
+/// A first step that fails without being undone commits nothing, so the
+/// generations still match; the failed state alone means the live state is
+/// unknown and a reload must warn for a restart.
+#[tokio::test]
+async fn first_step_divergence_warns_for_a_restart() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(ShapeCheckingConverger::failing_on(1)),
+        baseline.clone(),
+    );
+    apply
+        .apply_request(&mixed_candidate_request(), None)
+        .await
+        .expect_err("step 1 diverges");
+    let generation = coordinator.lock().unwrap().model().generation();
+    assert_eq!(
+        coordinator.lock().unwrap().model().mutation_state(),
+        rustbgpd_evpn::EvpnRuntimeMutationState::Failed
+    );
+    assert_eq!(apply.repair_need(), EvpnRuntimeRepairNeed::Restart);
+    assert!(apply.needs_repair());
+
+    let log = CapturedLog::default();
+    let _guard = log.capture();
+    let attempt = apply
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(matches!(
+        attempt.terminal,
+        EvpnRuntimeReloadTerminal::Unchanged
+    ));
+    assert_eq!(
+        coordinator.lock().unwrap().model().generation(),
+        generation,
+        "nothing may converge while the live state is unknown"
+    );
+    let text = log.text();
+    assert_eq!(
+        text.matches("Restart rustbgpd to return to a known model")
+            .count(),
+        1,
+        "one restart warning even with matching generations: {text}"
+    );
+}
+
 /// A dry run whose plan has row changes keeps the shape message instead of
 /// replacing it with the binding sentence.
 #[tokio::test]

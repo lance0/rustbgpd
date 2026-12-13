@@ -499,17 +499,19 @@ impl EvpnRuntimeReloadApply {
             let model = coordinator.model();
             (model.generation().as_u64(), model.mutation_state())
         };
-        if generation
+        if mutation_state == rustbgpd_evpn::EvpnRuntimeMutationState::Failed {
+            // The failed step was not restored or acknowledged: nobody knows
+            // what is live. This holds even when the failure came before any
+            // step committed and the generations still match, so check the
+            // state first; converging the model would clear `Failed` without
+            // fixing the running state.
+            EvpnRuntimeRepairNeed::Restart
+        } else if generation
             == self
                 .last_complete_generation
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             EvpnRuntimeRepairNeed::None
-        } else if mutation_state == rustbgpd_evpn::EvpnRuntimeMutationState::Failed {
-            // The failed step was not restored or acknowledged: nobody knows
-            // what is live, so converging the model would clear `Failed`
-            // without fixing the running state.
-            EvpnRuntimeRepairNeed::Restart
         } else {
             EvpnRuntimeRepairNeed::Repair
         }
