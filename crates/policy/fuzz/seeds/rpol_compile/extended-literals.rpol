@@ -1,0 +1,12 @@
+community-set COLOR { RT:64500:*, LB:65000:16777217, 0x030b000000000064 }
+policy EXT {
+    term LB {
+        if route.ext-communities in COLOR {
+            remove ext-community in COLOR
+            add ext-community COLOR:200
+            add ext-community LB:23456:125000000
+            accept
+        }
+    }
+    term rest { reject }
+}

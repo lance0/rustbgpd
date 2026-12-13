@@ -2175,8 +2175,6 @@ impl Lowerer<'_> {
                     let value = ext_community_value(route_target, global, local, ipv4_admin);
                     stage(mods, |step| push_ext(*add, value, step));
                 }
-                // Well-known extended communities (RFC 8097 OV_* states):
-                // add/remove by exact raw wire value.
                 CommunityLit::ExtRaw(raw) => {
                     let value = ExtendedCommunity::new(raw);
                     stage(mods, |step| push_ext(*add, value, step));

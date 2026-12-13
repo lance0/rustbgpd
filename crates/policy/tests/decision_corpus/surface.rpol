@@ -273,6 +273,35 @@ test ext-literals-untagged {
     expect ext-literals == reject
 }
 
+community-set COLOR { LB:65000:1048576, COLOR:100, 0x8899aabbccddeeff }
+community-set LB { COLOR:100, RT:64500:* }
+
+policy EXT {
+    term LB-edge {
+        if route.ext-communities in COLOR && route.ext-communities in LB {
+            remove ext-community in COLOR
+            add ext-community LB:65000:125000000
+            add ext-community COLOR:200
+            add ext-community 0x030c000000000008
+            accept
+        }
+    }
+    term rest { reject }
+}
+
+test typed-and-raw {
+    route { ext-communities [0x4004fde849800000, 0x030b000000000064, 0x8899AABBCCDDEEFF] }
+    expect EXT == accept with only removes ext-community LB:65000:1048576,
+        removes ext-community COLOR:100, removes ext-community 0x8899aabbccddeeff,
+        ext-community 0x4004fde84cee6b28, ext-community 0x030b0000000000c8,
+        ext-community 0x030c000000000008
+}
+
+test different-wire-types {
+    route { ext-communities [0x0004fde849800000, 0x030b000100000064, RT:64500:1] }
+    expect EXT == reject
+}
+
 policy avoid(asn: u32) {
     term through { if route.as-path contains asn { reject } }
     term rest { accept }

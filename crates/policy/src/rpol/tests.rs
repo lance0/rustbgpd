@@ -2332,6 +2332,118 @@ fn reasonable_apply_composition_stays_clean_and_evaluates_flat() {
         .expect("bounded compile + flat evaluation must not overflow");
 }
 
+#[test]
+fn extended_literals_round_trip_on_wire_and_match_the_same_octets() {
+    use rustbgpd_wire::attribute::{decode_path_attributes, encode_path_attributes};
+
+    for (literal, raw) in [
+        ("LB:65000:125000000", 0x4004_fde8_4cee_6b28_u64),
+        ("LB:0:0", 0x4004_0000_0000_0000),
+        // Halfway between consecutive binary32 values: round to even in both directions.
+        ("LB:1:16777217", 0x4004_0001_4b80_0000),
+        ("LB:1:16777219", 0x4004_0001_4b80_0002),
+        ("LB:65535:18446744073709551615", 0x4004_ffff_5f80_0000),
+        ("COLOR:100", 0x030b_0000_0000_0064),
+        ("COLOR:4294967295", 0x030b_0000_ffff_ffff),
+        ("0x8899AAbbCCddEEff", 0x8899_aabb_ccdd_eeff),
+    ] {
+        let source = format!(
+            "policy p {{ term hit {{ if route.ext-communities has {literal} {{ remove ext-community {literal}; accept }} }} term miss {{ add ext-community {literal}; accept }} }}"
+        );
+        let chain = compile_ok(&source);
+        let mut attrs = vec![];
+        crate::engine::apply_modifications(
+            &mut attrs,
+            &chain.evaluate(&absent_ctx()).modifications,
+        );
+        let mut bytes = vec![];
+        encode_path_attributes(&attrs, &mut bytes, true, false).unwrap();
+        assert_eq!(&bytes[3..], &raw.to_be_bytes(), "{literal}");
+        let mut decoded = decode_path_attributes(&bytes, true, &[]).unwrap();
+        assert_eq!(decoded, attrs);
+        let hit = chain.evaluate(&RouteContext {
+            extended_communities: decoded[0].extended_communities().unwrap(),
+            ..absent_ctx()
+        });
+        crate::engine::apply_modifications(&mut decoded, &hit.modifications);
+        assert!(decoded.is_empty(), "{literal}");
+    }
+}
+
+#[test]
+fn extended_literals_reject_overflow_wrong_lengths_and_patterns() {
+    for (text, reason) in [
+        ("LB:65536:1", "AS_TRANS (23456)"),
+        ("LB:1:18446744073709551616", "u64"),
+        ("COLOR:4294967296", "u32"),
+        ("0x0123456789abcde", "16 hex digits"),
+        ("0x0123456789abcdef0", "16 hex digits"),
+    ] {
+        let (_, message) = diagnostics_of(&format!("community-set s {{ {text} }}"));
+        assert!(message.contains(reason), "{message}");
+    }
+    for text in [
+        "LB:1:*",
+        "LB:1:-1",
+        "LB:1:1.5",
+        "COLOR:*",
+        "0x0123456789abcdefz",
+        "EXT:0123456789abcdef",
+    ] {
+        diagnostics_of(&format!("community-set s {{ {text} }}"));
+    }
+}
+
+#[test]
+fn extended_literals_fmt_and_explain_keep_exact_guards() {
+    let source = "community-set tags{COLOR:100,LB:65000:16777217}\n\
+        policy p{term t{if route.ext-communities in tags && route.ext-communities has COLOR:100 && route.ext-communities has 0x02020000fde80001 {accept}}term rest{reject}}";
+    let formatted = super::format_rpol(source).unwrap();
+    assert_eq!(super::format_rpol(&formatted).unwrap(), formatted);
+    let hex = formatted
+        .replace("COLOR:100", "0x030b000000000064")
+        .replace("LB:65000:16777217", "0x4004fde84b800000");
+    let compiled = compile_ok(source);
+    assert_eq!(compiled, compile_ok(&formatted));
+    assert_eq!(compiled, compile_ok(&super::format_rpol(&hex).unwrap()));
+    let chain = crate::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+        "p".into(),
+        Arc::new(compiled),
+    )]);
+    let values =
+        [0x030b_0000_0000_0064, 0x0202_0000_fde8_0001].map(rustbgpd_wire::ExtendedCommunity::new);
+    let trace = crate::explain_chain_statements(
+        Some(&chain),
+        &RouteContext {
+            extended_communities: &values,
+            ..absent_ctx()
+        },
+    );
+    assert_eq!(trace.action, PolicyAction::Permit);
+    let terms = trace.steps[0].term_traces.join("\n");
+    for guard in ["has 0x030b000000000064", "has 0x02020000fde80001"] {
+        assert!(terms.contains(guard), "{terms}");
+    }
+}
+
+#[test]
+fn extended_literals_scrub_only_selected_values() {
+    let source = r"
+community-set remove-tags { RT:65000:*, LB:1:0, COLOR:100 }
+community-set allow { 0x0002fde800000001 }
+policy scrub { term t { remove ext-community in remove-tags; remove community *; accept } }
+policy keep { term t { remove ext-community not in allow; accept } }
+test exact {
+    route { ext-communities [LB:1:0, 0x0004000100000000, COLOR:100, 0x030b000100000064, RT:65000:1, RT:65001:1] }
+    expect scrub == accept with only removes ext-community LB:1:0, removes ext-community COLOR:100,
+        removes ext-community RT:65000:1, not removed ext-community 0x0004000100000000,
+        not removed ext-community 0x030b000100000064
+    expect keep == accept with only removes ext-community RT:65001:1
+}";
+    let report = run_rpol_tests(source).expect("compiles");
+    assert!(report.all_passed(), "{:?}", report.failures);
+}
+
 // ── RFC 8097 origin-validation-state well-known names (OV_*) ──────
 
 #[test]
