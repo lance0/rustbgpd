@@ -1928,17 +1928,7 @@ async fn act_stops_the_whole_pass_after_one_unanswered_read() {
 
     silent.store(false, std::sync::atomic::Ordering::Relaxed);
     let updated = state.lock().unwrap().clone();
-    for (interface, binding) in &controller.snapshot.clone().bindings {
-        let ok = controller.hold_pass(interface, binding, &updated).await;
-        assert!(ok);
-    }
-    let m2 = controller
-        .receipt
-        .iter()
-        .find(|entry| entry.link.name == "m2")
-        .cloned()
-        .expect("release entry");
-    assert!(controller.release_entry(&m2, &updated).await);
+    controller.act(&updated).await;
     let routes = state.lock().unwrap();
     assert!(!routes.iter().find(|l| l.ifindex == 7).unwrap().admin_up);
     assert!(!routes.iter().find(|l| l.ifindex == 8).unwrap().admin_up);
