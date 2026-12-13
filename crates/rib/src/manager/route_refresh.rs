@@ -918,7 +918,7 @@ impl RibManager {
             ));
         }
         if families.is_empty()
-            || self.is_initial_member_replay(peer)
+            || self.family_replay_waits_for_member(peer)
             || !replay.is_valid()
             || families.iter().any(|&(afi, safi)| {
                 !matches!((afi, safi), (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
@@ -1086,6 +1086,19 @@ impl RibManager {
         })
     }
 
+    /// A failed page hands the replay's admission proof to the dirty resync.
+    /// It can be the only record of withdrawals in the *other* family after
+    /// a policy move. A single-family send may free the entire proof on a
+    /// reservation refusal, so wait for the full resync to consume it first.
+    fn family_replay_waits_for_member(&self, peer: PeerId) -> bool {
+        self.is_initial_member_replay(peer)
+            || (self.dirty_peers.contains(&peer)
+                && self
+                    .pending_group_admitted
+                    .initial_replay_sparse_len(peer)
+                    .is_some())
+    }
+
     /// A proofless resync draws its withdrawals from these candidates: the
     /// grouped arms in `assemble_group_resync` and `assemble_group_vpn_resync`,
     /// and the per-peer arm from the extras a dirty leaver carried out of its
@@ -1168,7 +1181,7 @@ impl RibManager {
                 // RFC 5291 §6: a peer ROUTE-REFRESH lifts the initial-
                 // advertisement gate. Internal recovery may only observe it.
                 self.lift_orf_gate(peer, family);
-                if self.is_initial_member_replay(peer) {
+                if self.family_replay_waits_for_member(peer) {
                     self.defer_refresh_answer(peer, family, suppress_eor);
                     return FamilyReplayOutcome::Deferred;
                 }
@@ -1188,8 +1201,10 @@ impl RibManager {
             FamilyReplayKind::PrefixLimitRecovery
             | FamilyReplayKind::OperatorReplay
             | FamilyReplayKind::SelectionRelease => {
-                if self.is_initial_member_replay(peer) {
-                    if matches!(replay_kind, FamilyReplayKind::SelectionRelease) {
+                if self.family_replay_waits_for_member(peer) {
+                    if matches!(replay_kind, FamilyReplayKind::SelectionRelease)
+                        && self.is_initial_member_replay(peer)
+                    {
                         self.recover_initial_member_replay(
                             peer,
                             PacedFallbackCause::SelectionRelease,

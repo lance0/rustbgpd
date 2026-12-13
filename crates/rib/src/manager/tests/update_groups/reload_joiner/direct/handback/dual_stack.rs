@@ -48,6 +48,204 @@ fn receivers_with_v6(k: usize, mixed: bool) -> (RibManager, Vec<Feed>, Wire) {
     (m, feeds, want)
 }
 
+/// One slow receiver moves groups after missing a withdrawal. Only its
+/// admission proof still names the withdrawn route. Refuse growth in the
+/// other family on the first catch-up page, before the next resync tick.
+fn refused_page(afi: Afi) -> (RibManager, Vec<Feed>, Wire, Prefix) {
+    let target = community_chain(NEW);
+    let (mut m, mut feeds, mut want) = receivers_with_v6(2, false);
+    let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+    let reply = submit(&mut m, &peers, &target, false);
+    m.advance_first_group_build();
+    miss_during_build(&mut m, &mut feeds, 1, Miss::Full);
+    assert_eq!(finish(&mut m, reply), peers[..1]);
+    let peer = peers[0];
+    let old = if afi == Afi::Ipv4 {
+        v6(5)
+    } else {
+        Prefix::V4(row(5))
+    };
+    churn_fixture_source(&mut m, vec![], vec![old]);
+    want.remove(&old);
+    feeds.iter_mut().for_each(Feed::read);
+    retry(&mut m, peer, &target, false);
+    assert!(m.is_initial_member_replay(peer));
+    let group = m.grouped_member_of(peer).unwrap();
+    assert!(m.group_ribs[&group].dirty_members.contains(&peer));
+    let fresh = (N..N + 600)
+        .map(|i| {
+            let prefix = if afi == Afi::Ipv4 {
+                Prefix::V4(row(i))
+            } else {
+                v6(i)
+            };
+            let r = route(prefix, 100);
+            want.insert(prefix, (r.peer, 0, r.next_hop, 100, vec![NEW]));
+            r
+        })
+        .collect();
+    churn_fixture_source(&mut m, fresh, vec![]);
+    feeds.iter_mut().for_each(Feed::read);
+    m.pending_group_admitted.set_test_daemon_limit(0);
+    feeds[0].full = false;
+    feeds[0].read();
+    finish_replay(&mut m, &mut feeds, peer);
+    assert!(m.dirty_peers.contains(&peer));
+    assert!(m.group_recovery_fallback(peer).is_some());
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    assert!(feeds[0].wire.contains_key(&old));
+    (m, feeds, want, old)
+}
+
+/// Exercise both refusals: no writer capacity, then a previous whole-table
+/// operation still in flight. Neither retry can spend the admission proof.
+fn block_resync(m: &mut RibManager, peer: PeerId) {
+    let writer = m.outbound_peers[&peer].clone();
+    let slots = writer.try_reserve_many(writer.max_capacity()).unwrap();
+    for _ in 0..2 {
+        m.resync_dirty_peers_bounded();
+        assert!(m.dirty_peers.contains(&peer));
+    }
+    drop(slots);
+    let operation = m.begin_outbound_operation(peer, 1).unwrap();
+    m.resync_dirty_peers_bounded();
+    assert!(m.dirty_peers.contains(&peer));
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    drop(operation);
+}
+
+fn refresh_after_refused_page(afi: Afi) {
+    let (mut m, mut feeds, want, old) = refused_page(afi);
+    let peer = feeds[0].peer;
+    m.handle_update(RibUpdate::RouteRefreshRequest {
+        peer,
+        session_id: 0,
+        afi,
+        safi: Safi::Unicast,
+        queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    block_resync(&mut m, peer);
+    assert!(m.pending_refresh[&peer].contains(&(afi, Safi::Unicast)));
+    m.resync_dirty_peers_bounded();
+    let resync = delivered(feeds[0].rx.try_recv().unwrap());
+    feeds[0].fold(&resync);
+    assert!(!feeds[0].wire.contains_key(&old), "stale {old:?}");
+    assert_eq!(resync.end_of_rib, [] as [(Afi, Safi); 0]);
+    feeds[0].sent = [0; 3];
+    feeds[0].read();
+    m.resync_dirty_peers_bounded();
+    feeds[0].read();
+    assert_eq!(feeds[0].at_marker, want);
+    assert_eq!(feeds[0].sent, [(N + 600) as usize, 0, 1]);
+    assert!(!m.pending_refresh.contains_key(&peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv4_refresh_after_refused_page_preserves_ipv6_withdrawal() {
+    refresh_after_refused_page(Afi::Ipv4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_refresh_after_refused_page_preserves_ipv4_withdrawal() {
+    refresh_after_refused_page(Afi::Ipv6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_release_after_refused_page_keeps_the_marker_behind_resync() {
+    use crate::manager::route_refresh::{FamilyReplayKind, FamilyReplayOutcome};
+    let (mut m, mut feeds, want, old) = refused_page(Afi::Ipv4);
+    let peer = feeds[0].peer;
+    let family = (Afi::Ipv4, Safi::Unicast);
+    m.owe_eor(peer, family);
+    // Even without the release owner's dirty check, a single-family
+    // replay cannot consume the resync's proof.
+    assert_eq!(
+        m.send_route_refresh_response_inner(
+            peer,
+            family.0,
+            family.1,
+            FamilyReplayKind::SelectionRelease
+        ),
+        FamilyReplayOutcome::Deferred
+    );
+    m.finish_selection_marker_peer(family, peer, false, true);
+    assert!(feeds[0].rx.is_empty());
+    assert!(m.eor.owes(peer, family));
+    block_resync(&mut m, peer);
+    settle(&mut m, &mut feeds);
+    assert!(!feeds[0].wire.contains_key(&old));
+    assert_eq!(feeds[0].at_marker, want);
+    assert_eq!(feeds[0].sent[2], 1);
+    assert!(!m.eor.owes(peer, family));
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_dirty_member_answers_refresh_before_resync() {
+    let (mut m, mut feeds, _) = receivers_with_v6(2, false);
+    let peer = feeds[0].peer;
+    miss_during_build(&mut m, &mut feeds, 1, Miss::Behind);
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    assert!(m.group_recovery_fallback(peer).is_none());
+    m.send_route_refresh_response(peer, Afi::Ipv4, Safi::Unicast);
+    feeds[0].read();
+    assert!(m.dirty_peers.contains(&peer));
+    assert_eq!(feeds[0].sent[2], 1);
+    assert!(!m.pending_refresh.contains_key(&peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_replay_after_refused_page_preserves_ipv6_withdrawal() {
+    let (mut m, mut feeds, want, old) = refused_page(Afi::Ipv4);
+    let peer = feeds[0].peer;
+    let (token, _done) = rustbgpd_bmp::BmpReplay::new(Duration::from_secs(5));
+    let (reply, mut accepted) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplayPeerOutbound {
+        peer,
+        session_id: 0,
+        families: vec![(Afi::Ipv4, Safi::Unicast)],
+        replay: token,
+        reply,
+    });
+    let outcome = accepted.try_recv().unwrap();
+    feeds[0].read();
+    settle(&mut m, &mut feeds);
+    assert!(
+        !feeds[0].wire.contains_key(&old),
+        "stale {old:?}: {outcome:?}"
+    );
+    assert_eq!(feeds[0].wire, want);
+    assert!(
+        matches!(outcome, Err(crate::RibCommandError::Internal(message))
+        if message.contains("outbound replay unavailable"))
+    );
+    assert_eq!(feeds[0].sent[2], 0, "no replay terminal after refusal");
+}
+
+#[tokio::test(start_paused = true)]
+async fn limit_recovery_after_refused_page_preserves_ipv6_withdrawal() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    let (mut m, mut feeds, want, old) = refused_page(Afi::Ipv4);
+    let peer = feeds[0].peer;
+    for (txn, cap) in [(1, Some(5000)), (2, None)] {
+        prepare(&mut m, txn, limit_config(&[(peer, cap, None)], &[])).unwrap();
+        apply(&mut m, txn, true).unwrap();
+    }
+    assert!(m.peer_has_outbound_limit_recovery(peer));
+    assert!(!m.drain_outbound_limit_recovery());
+    block_resync(&mut m, peer);
+    settle(&mut m, &mut feeds);
+    assert!(!feeds[0].wire.contains_key(&old));
+    assert!(m.peer_has_outbound_limit_recovery(peer));
+    feeds[0].sent = [0; 3];
+    m.resync_dirty_peers_bounded();
+    feeds[0].read();
+    m.resync_dirty_peers_bounded();
+    feeds[0].read();
+    assert_eq!(feeds[0].sent, [(N + 600) as usize, 0, 0]);
+    assert!(!m.peer_has_outbound_limit_recovery(peer));
+    assert_eq!(feeds[0].wire, want);
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_build_repairs_both_families_without_synchronous_rows() {
     let target = community_chain(NEW);
