@@ -64,7 +64,6 @@ mod ac_gate;
 pub mod admin_link;
 pub mod bond_lacp;
 mod bum_filter;
-pub(crate) use fdb::remove_matches_row;
 mod fdb;
 mod fdb_nhg;
 mod ip_vrf;
