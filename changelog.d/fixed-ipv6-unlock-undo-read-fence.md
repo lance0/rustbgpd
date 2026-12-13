@@ -1,3 +1,3 @@
 ### Fixed
 
-- Undoing an IPv6 next-hop removal after an ambiguous failure or a failed restore now keeps operator reads blocked while waiting on the RIB between neighbors, while continuing to answer health checks.
+- After an unclear failure or a failed restore of a peer-group or reload edit, operator reads now wait until the whole undo is over, including while it waits for the RIB between neighbors that get their IPv6 next hop back and while it restores interface-only neighbors' policies.

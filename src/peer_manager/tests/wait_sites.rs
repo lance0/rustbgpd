@@ -1362,7 +1362,10 @@ pub(super) fn answer_session(command: PeerCommand, addr: IpAddr, established: bo
         }
         PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
             // A newly configured IPv6 next hop unlocks the withheld family,
-            // which the session itself re-emits.
+            // which the session itself re-emits. In production that happens
+            // only when the session came up while the next hop was absent,
+            // so IPv6 unicast was withheld; this stub answers it for any
+            // session whose update carries a next hop.
             let _ = reply.send(if fail {
                 Err(rustbgpd_transport::PeerCommandError::CommandFailed(
                     "test: injected failure".to_string(),
