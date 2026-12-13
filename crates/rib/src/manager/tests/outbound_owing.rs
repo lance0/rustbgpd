@@ -1197,17 +1197,17 @@ fn flowspec_sent(updates: &[OutboundRouteUpdate]) -> (Vec<FlowSpecKey>, Vec<Flow
     )
 }
 
-/// The source never reads, so it owes the family too and stands before the
-/// receiver in the drain's ring. A tick whose poll budget ends at the source
-/// leaves the receiver to the next one, so recovery is driven to idle.
+/// A second receiver never reads. A tick whose poll budget ends at that
+/// spent receiver leaves the refunded peer to the next tick.
 #[test]
 fn flowspec_credit_owes_at_the_rule_weight_and_resumes_on_partial_refund() {
     for safi in [Safi::FlowSpec, Safi::FlowSpecVpn] {
         for (terms, admitted) in [(32, 2), (0, 12), (256, 1), (1024, 1)] {
             let family = (Afi::Ipv4, safi);
             let mut manager = manager(12);
-            let source = peer_v4(SOURCE);
-            let source_rx = up(&mut manager, source, vec![family]);
+            register_test_peer(&mut manager, peer_v4(SOURCE), 0);
+            let stopped = peer_v4(Ipv4Addr::new(10, 0, 12, 1));
+            let stopped_rx = up(&mut manager, stopped, vec![family]);
             let peer = peer_v4(Ipv4Addr::new(10, 0, 12, 2));
             let mut rx = up(&mut manager, peer, vec![family]);
             send_all(&mut rx);
@@ -1235,7 +1235,11 @@ fn flowspec_credit_owes_at_the_rule_weight_and_resumes_on_partial_refund() {
                 manager.resync_dirty_peers_bounded();
                 assert!(rx.is_empty(), "no recovery while the charge is held");
                 drop(queued.remove(0));
-                let source_queued = source_rx.len();
+                let stopped_queued = stopped_rx.len();
+                if !withdraw {
+                    assert_eq!(manager.owing_cursor, None);
+                    assert_eq!(manager.owing_peers.first(), Some(&stopped));
+                }
                 drain_resync_ticks(&mut manager);
                 let once = if withdraw {
                     (vec![], vec![key])
@@ -1245,12 +1249,8 @@ fn flowspec_credit_owes_at_the_rule_weight_and_resumes_on_partial_refund() {
                 assert_eq!(flowspec_sent(&send_all(&mut rx)), once);
                 assert!(!manager.owes(peer, family));
                 assert!(manager.dirty_peers.is_empty());
-                assert!(manager.owes(source, family));
-                assert_eq!(
-                    source_rx.len(),
-                    source_queued,
-                    "the source's credit is spent"
-                );
+                assert!(manager.owes(stopped, family));
+                assert_eq!(stopped_rx.len(), stopped_queued, "spent credit must hold");
                 drop(queued);
                 let credit = manager.outbound_credit_handle(peer);
                 assert_eq!((credit.rows(), credit.units()), (0, 0));
@@ -1300,14 +1300,8 @@ fn flowspec_credit_follows_each_envelope_through_consumption_and_cancellation() 
     }
 }
 
-/// Announce `rule` from the source and read the source's own reflected copy.
-fn receive_credit_rule(
-    manager: &mut RibManager,
-    source: &mut mpsc::Receiver<OutboundRouteUpdate>,
-    index: u8,
-) {
+fn receive_credit_rule(manager: &mut RibManager, index: u8) {
     receive_discard_rule(manager, &credit_rule(Safi::FlowSpec, index, 32), false);
-    send_all(source);
 }
 
 /// A dirty receiver takes the preflight and the commit check instead of the
@@ -1317,16 +1311,16 @@ fn receive_credit_rule(
 fn a_dirty_receiver_stays_at_its_weighted_flowspec_credit() {
     let family = (Afi::Ipv4, Safi::FlowSpec);
     let mut manager = manager(12);
-    let mut source = up(&mut manager, peer_v4(SOURCE), vec![family]);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
     let peer = peer_v4(Ipv4Addr::new(10, 0, 12, 4));
     let mut rx = up(&mut manager, peer, vec![family]);
     send_all(&mut rx);
     for index in 0..2 {
-        receive_credit_rule(&mut manager, &mut source, index);
+        receive_credit_rule(&mut manager, index);
     }
     manager.dirty_peers.insert(peer);
     for index in 2..6 {
-        receive_credit_rule(&mut manager, &mut source, index);
+        receive_credit_rule(&mut manager, index);
     }
     assert_eq!(manager.outbound_credit_handle(peer).units(), 12);
 }
@@ -1339,14 +1333,14 @@ fn a_dirty_receiver_stays_at_its_weighted_flowspec_credit() {
 fn a_tick_for_one_receiver_sends_nothing_to_another_with_spent_weight() {
     let family = (Afi::Ipv4, Safi::FlowSpec);
     let mut manager = manager(12);
-    let mut source = up(&mut manager, peer_v4(SOURCE), vec![family]);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
     let [stopped, reading] = [5, 6].map(|host| peer_v4(Ipv4Addr::new(10, 0, 12, host)));
     let mut stopped_rx = up(&mut manager, stopped, vec![family]);
     let mut reading_rx = up(&mut manager, reading, vec![family]);
     send_all(&mut stopped_rx);
     send_all(&mut reading_rx);
     for index in 0..3 {
-        receive_credit_rule(&mut manager, &mut source, index);
+        receive_credit_rule(&mut manager, index);
     }
     let queued = held(&mut stopped_rx);
     assert!(manager.owes(stopped, family) && manager.owes(reading, family));
@@ -1402,7 +1396,7 @@ async fn a_paused_flowspec_drain_resumes_on_the_actor_timer_alone() {
         )
     };
     let [stopped, reading] = [5, 6].map(|host| peer_v4(Ipv4Addr::new(10, 0, 12, host)));
-    let mut source_rx = up(&mut manager, peer_v4(SOURCE), vec![family]);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
     let mut stopped_rx = up(&mut manager, stopped, vec![family]);
     let mut reading_rx = up(&mut manager, reading, vec![family]);
     send_all(&mut stopped_rx);
@@ -1419,7 +1413,6 @@ async fn a_paused_flowspec_drain_resumes_on_the_actor_timer_alone() {
                 .await
                 .unwrap();
             actor_barrier(&tx).await;
-            send_all(&mut source_rx);
         }
         // Two rules spend the credit; the third is owed.
         spent.extend(held(&mut stopped_rx));
@@ -1455,7 +1448,7 @@ async fn a_paused_flowspec_drain_resumes_on_the_actor_timer_alone() {
     assert_eq!((announced, withdrawn), (vec![], keys[..2].to_vec()));
     // The timer disarms only with no owed family and no dirty peer.
     assert!((cleared() - 1.0).abs() < f64::EPSILON);
-    assert!(reading_rx.is_empty() && source_rx.is_empty());
+    assert!(reading_rx.is_empty());
     for credit in credits {
         assert_eq!((credit.rows(), credit.units()), (0, 0));
     }

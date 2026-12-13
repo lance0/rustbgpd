@@ -2070,6 +2070,19 @@ pub struct SessionEndRetention {
     pub ours_for: Option<Duration>,
 }
 
+/// A session's [`SessionEndRetention`] publication, readable after the actor
+/// has been joined through shutdown.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SessionEndRetentionState(Arc<Mutex<SessionEndRetention>>);
+
+impl SessionEndRetentionState {
+    #[must_use]
+    pub fn get(&self) -> SessionEndRetention {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Whether one session actor's FSM is Established, published by the actor so
 /// the peer manager can count Established peers without a `QueryState` round
 /// trip to every session. The actor publishes after every FSM event and
@@ -2079,7 +2092,7 @@ pub struct SessionEndRetention {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EstablishedPublication {
     established: Arc<AtomicBool>,
-    end_retention: Arc<Mutex<SessionEndRetention>>,
+    end_retention: SessionEndRetentionState,
     registration: RibRegistrationState,
 }
 
@@ -2293,10 +2306,7 @@ impl EstablishedPublication {
     }
 
     fn end_retention(&self) -> SessionEndRetention {
-        *self
-            .end_retention
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.end_retention.get()
     }
 
     fn rib_registration_owner(&self, session_id: u64) -> Option<u64> {
@@ -2306,6 +2316,7 @@ impl EstablishedPublication {
     fn set_end_retention(&self, retention: SessionEndRetention) {
         *self
             .end_retention
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = retention;
     }
@@ -4375,6 +4386,14 @@ impl PeerHandle {
     #[must_use]
     pub fn is_established(&self) -> bool {
         self.established.get()
+    }
+
+    /// Handle to this session's [`SessionEndRetention`] publication, kept
+    /// across joining the actor through shutdown.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_end_retention_state(&self) -> SessionEndRetentionState {
+        self.established.end_retention.clone()
     }
 
     /// What Graceful Restart may still hold after this session's last

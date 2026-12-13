@@ -1075,14 +1075,23 @@ impl SessionExportProfile {
         if afi == Afi::Ipv6 && route.next_hop.is_ipv4() {
             return Err(ExportProbeError::MissingIpv6NextHop);
         }
+        let link_local_next_hop = self.link_local_companion_on_its_link(
+            route.link_local_next_hop,
+            route.next_hop_scope.as_deref(),
+        );
+        // RFC 4659 §3.2.1.1: :: means there is no global address to
+        // advertise off-link. The label stays bound to the original hop.
+        if afi == Afi::Ipv6
+            && route.next_hop.is_unspecified()
+            && (!self.scoped_link_local_peer || link_local_next_hop.is_none())
+        {
+            return Err(ExportProbeError::LinkLocalNextHopScope);
+        }
         Ok(PreparedMpCandidate {
             afi,
             safi,
             next_hop: route.next_hop,
-            link_local_next_hop: self.link_local_companion_on_its_link(
-                route.link_local_next_hop,
-                route.next_hop_scope.as_deref(),
-            ),
+            link_local_next_hop,
             attrs: attrs(),
             nlri: rustbgpd_wire::VpnNlriEntry {
                 path_id: route.path_id,

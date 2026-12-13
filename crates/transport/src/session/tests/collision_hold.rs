@@ -442,3 +442,43 @@ async fn candidate_claimed_before_open_is_released_without_activation() {
     ));
     candidate.shutdown().await;
 }
+
+/// Promotion committed and activation lost, as above, but the peer closes in
+/// `OpenConfirm` and again before its next OPEN. The winner is the neighbor's
+/// only session, so it keeps retrying and can still establish.
+#[tokio::test]
+async fn committed_candidate_keeps_retrying_after_losing_its_connection() {
+    let (mut candidate, mut rib_rx, _remote) = candidate_waiting_for_verdict().await;
+    assert!(claim(&mut candidate).await);
+    candidate
+        .established
+        .registration()
+        .commit_collision_promotion();
+    candidate.handle_tcp_read_result(Ok(0)).await;
+    assert_eq!(candidate.fsm.state(), SessionState::Idle);
+    assert!(candidate.reconnect_timer.is_some());
+
+    let (local, _remote) = connected_stream_pair().await;
+    candidate.test_install_stream(local);
+    candidate.drive_fsm(Event::ManualStart).await;
+    assert_eq!(candidate.fsm.state(), SessionState::OpenSent);
+    candidate.handle_tcp_read_result(Ok(0)).await;
+    assert_eq!(candidate.fsm.state(), SessionState::Active);
+    assert!(candidate.timers.connect_retry.is_some());
+
+    let (local, _remote) = connected_stream_pair().await;
+    candidate.test_install_stream(local);
+    candidate.drive_fsm(Event::TcpConnectionConfirmed).await;
+    candidate
+        .read_buf
+        .buf
+        .extend_from_slice(&encoded_peer_open_and_keepalive());
+    candidate.process_read_buffer().await;
+    assert_eq!(candidate.fsm.state(), SessionState::OpenConfirm);
+    candidate.expire_collision_verdict_wait().await;
+    assert_eq!(candidate.fsm.state(), SessionState::Established);
+    assert!(matches!(
+        recv_peer_up_after_export_context(&mut rib_rx).await,
+        RibUpdate::PeerUp { session_id: 2, .. }
+    ));
+}

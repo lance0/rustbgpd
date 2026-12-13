@@ -13631,6 +13631,71 @@ async fn l3_nhg_row_invalid_argument_backs_off_and_recovers() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_update_with_skipped_bridge_half_updates_same_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let instances = skipped_row_instances();
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, instances.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    h.handle.inject_lost_reply(
+        DataplaneOp::UpdateRemoteFdb {
+            vni: vni(100),
+            mac: mac(1),
+            vlan: None,
+            dst: ipa("10.0.0.3"),
+        },
+        true,
+    );
+    let mut moved = RemoteMacTable::builder();
+    moved
+        .insert(vni(100), mac(1), entry("10.0.0.3", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(2, instances.clone(), moved.build()))
+        .unwrap();
+    let lost = wait_for_generation(&mut h, 2).await;
+    assert_eq!(lost.failed.len(), 1, "the update reply must be lost");
+
+    // A real dump: no native row, one VLAN copy row, and the copy key.
+    h.handle.edit_next_dump(|snapshot| {
+        snapshot.remove_fdb_in_vlan(vni(100), mac(1), None);
+        let mut copy = master_only_row(mac(1));
+        copy.vlan = Some(1);
+        snapshot.insert_fdb(vni(100), copy);
+        snapshot.vlan_copies.insert((vni(100), mac(1), 1));
+    });
+    let dumps_before = h.handle.snapshot_dump_calls();
+    let mut next = RemoteMacTable::builder();
+    next.insert(vni(100), mac(1), entry("10.0.0.4", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(3, instances, next.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+    assert_eq!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(vni(100), mac(1))
+            .and_then(|row| row.dst),
+        Some(ipa("10.0.0.4")),
+        "MAC update must not wait a pass for the leftover VLAN copy"
+    );
+    assert_eq!(
+        h.handle.snapshot_dump_calls(),
+        dumps_before + 1,
+        "the update must land in the first pass of generation 3"
+    );
+    h.shutdown().await;
+}
+
 #[path = "reconcile_actor/census_work_count.rs"]
 mod census_work_count;
 

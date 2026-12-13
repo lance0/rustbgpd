@@ -2705,6 +2705,10 @@ unacknowledged response. This gRPC mode belongs to the
 [scoped controller contract](v1-stable-contract.md#flowspec-controller-boundary)
 and retains the `sensitive_read` authorization tier.
 
+The daemon does not advertise a selected FlowSpec rule back to the peer
+that supplied it. If the source changes, the daemon withdraws any previous
+advertisement of that rule from the new source.
+
 "Committed" means admitted to the destination's outbound channel. When that
 channel is full, the peer becomes outbound-dirty and this view retains the
 previous committed rows until resynchronization succeeds, including a prior

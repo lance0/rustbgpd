@@ -2252,6 +2252,11 @@ deferral, not the resync that follows. The
 the fallback and an active selection deferral in a unicast family the peer
 negotiated coincide.
 
+If a peer reconnects outside an update group during deferral and then joins
+one, the RIB keeps the counts from that session's advertised routes when
+they describe the whole session. It can use them even if the proof runs out
+of space after the join.
+
 The RIB can also have no counts for such a member. It discards them when it
 sends the member a change it cannot count, such as a VPN route or a route it
 cannot prove is new to the peer, because an outdated count could make a route
