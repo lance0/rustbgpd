@@ -1545,7 +1545,48 @@ impl RibManager {
         })
     }
 
+    /// The startup timer can synchronize a family before its LLST expires.
+    /// A release for an older session or an excluded peer is not proof.
+    pub(super) fn selection_timer_synchronized(
+        &self,
+        peer: PeerId,
+        session_id: u64,
+        family: (Afi, Safi),
+    ) -> bool {
+        let Some(selection) = &self.selection_deferral else {
+            return false;
+        };
+        // A paged release keeps its gate until the last page. Only the timer
+        // finishes a gate that still has a waiter.
+        let waiters = match selection.released.get(&family) {
+            Some(released) => (released.reason == SelectionDeferralReleaseReason::TimerExpired)
+                .then_some(&released.waiters),
+            None => selection
+                .active
+                .get(&family)
+                .filter(|gate| gate.finishing)
+                .map(|gate| &gate.waiters),
+        };
+        waiters.is_some_and(|waiters| {
+            waiters.get(&peer) == Some(&WaiterState::AwaitingEor { session_id })
+        })
+    }
+
     pub(super) fn expire_selection_deferral(&mut self) {
+        if let Some(selection) = &self.selection_deferral {
+            self.llgr_expired_before_sync.retain(|peer, expired| {
+                expired.retain(|family| {
+                    !selection.active.get(family).is_some_and(|gate| {
+                        !gate.finishing
+                            && matches!(
+                                gate.waiters.get(peer),
+                                Some(WaiterState::AwaitingEor { .. })
+                            )
+                    })
+                });
+                !expired.is_empty()
+            });
+        }
         let families = self
             .selection_deferral
             .as_ref()
