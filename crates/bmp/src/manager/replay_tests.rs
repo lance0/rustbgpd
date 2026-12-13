@@ -278,6 +278,32 @@ async fn explicit_replay_reconnect_suppresses_only_replaced_collector_generation
 }
 
 #[tokio::test]
+async fn explicit_replay_does_not_reset_a_collector_that_reconnected_after_enrollment() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    manager.handle_event(&peer_up()).await;
+    receivers[0].try_recv().unwrap();
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    let (replacement_tx, mut replacement_rx) = mpsc::channel(16);
+    let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
+    manager.handle_collector_connected(0, collector_addr(0), replacement_tx, bootstrap_tx);
+    let bootstrap = bootstrap_rx.await.unwrap();
+    manager.handle_bootstrap_complete(0, bootstrap.generation);
+
+    assert!(!reset(&mut manager, &replay).await);
+    complete(&mut manager, &replay).await;
+    assert!(
+        replacement_rx.try_recv().is_err(),
+        "the new connection was never enrolled"
+    );
+    assert!(
+        !replay.cancel_and_check_view_reset(),
+        "no view was cleared, so none is reported"
+    );
+}
+
+#[tokio::test]
 async fn explicit_replay_expiry_after_enrollment_suppresses_terminal() {
     let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
     manager.handle_event(&peer_up()).await;

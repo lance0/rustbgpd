@@ -3084,12 +3084,14 @@ impl PeerSession {
             match tx.clone().try_reserve_owned() {
                 Ok(permit) => {
                     pending.mirrors.push((permit, event));
-                    if tx.capacity() == 0 {
-                        // No slot left for Reset. Stop scheduling and release
-                        // every live UPDATE, including the last, in FIFO order.
+                    if tx.capacity() <= tx.max_capacity() / 2 {
+                        // Every neighbor shares this queue, and a burst that
+                        // overflows it forces a reset of that neighbor's view.
+                        // Leave them half. Stop scheduling and release every
+                        // live UPDATE, including the last, in FIFO order.
                         self.finish_outbound_replay(replay::ReplayProgress::Scheduled(Err(
                             crate::PeerCommandError::ReplayUnavailable(
-                                "BMP replay queue full; retry".into(),
+                                "BMP event queue is busy; retry".into(),
                             ),
                         )));
                     }

@@ -1428,7 +1428,8 @@ async fn replay_parking_preserves_live_wire_order_without_blocking_bgp() {
         };
         let mut sent = Vec::new();
         let capacity = collector.events.max_capacity();
-        let count = if exit == ParkExit::Full { capacity } else { 3 };
+        let limit = capacity / 2;
+        let count = if exit == ParkExit::Full { limit } else { 3 };
         for i in 0..count {
             let mut row = make_route(100);
             row.prefix = Prefix::V4(Ipv4Prefix::new(
@@ -1448,7 +1449,7 @@ async fn replay_parking_preserves_live_wire_order_without_blocking_bgp() {
             .expect("wire must advance with the RIB answer held");
             assert_eq!(frame[18], 2);
             sent.push(frame);
-            if i + 1 < capacity {
+            if i + 1 < limit {
                 assert_eq!(collector.events.capacity(), capacity - i - 1);
                 assert!(collector.messages.try_recv().is_err());
             }
@@ -1497,6 +1498,85 @@ async fn replay_parking_preserves_live_wire_order_without_blocking_bgp() {
         run.abort();
         let _ = run.await;
     }
+}
+
+type RibAnswer = Result<(), rustbgpd_rib::RibCommandError>;
+
+/// Put `session` in the wait for the RIB's answer, which the returned ends
+/// keep open.
+fn await_rib_answer(
+    session: &mut PeerSession,
+) -> (
+    oneshot::Sender<RibAnswer>,
+    oneshot::Receiver<Result<(), PeerCommandError>>,
+) {
+    let (token, _enrolled) = BmpReplay::new(Duration::from_secs(5));
+    let (admit, admitted) = oneshot::channel();
+    let (reply, response) = oneshot::channel();
+    let mut operation = pending(session, token);
+    operation.scheduling = Some(Scheduling::Rib(admitted));
+    operation.reply = Some(reply);
+    session.pending_replay = Some(operation);
+    (admit, response)
+}
+
+fn mirror_outbound(session: &mut PeerSession) {
+    let mut peer_info = session.build_bmp_peer_info();
+    peer_info.is_rib_out = true;
+    session.emit_bmp_event(BmpEvent::RouteMonitoring {
+        peer_info,
+        update_pdu: bytes::Bytes::from_static(&[0xff; 23]),
+    });
+}
+
+/// However the session ends, its Peer Down follows the copies of what it sent.
+#[tokio::test(start_paused = true)]
+async fn replay_parked_copies_precede_the_peer_down() {
+    for dropped in [false, true] {
+        let (mut session, _wire) = established_rib_out_session().await;
+        let mut collector = ReplayCollector::attach(&mut session, 64).await;
+        let _waiting = await_rib_answer(&mut session);
+        mirror_outbound(&mut session);
+        mirror_outbound(&mut session);
+        if dropped {
+            drop(session);
+        } else {
+            let down = BmpEvent::PeerDown {
+                peer_info: session.build_bmp_peer_info(),
+                reason: rustbgpd_bmp::PeerDownReason::LocalNoNotification(0),
+            };
+            session.emit_bmp_event_reliable(down).await;
+        }
+        assert_eq!(collector.message_types().await, [0, 0, 2], "{dropped}");
+    }
+}
+
+/// Every neighbor shares one BMP queue, so copies waiting for the RIB must not
+/// make another neighbor's burst overflow it and force a reset of its view.
+#[tokio::test(start_paused = true)]
+async fn replay_parking_leaves_queue_room_for_other_neighbors() {
+    let (mut session, _wire) = established_rib_out_session().await;
+    let mut collector = ReplayCollector::attach(&mut session, 64).await;
+    let capacity = collector.events.max_capacity();
+    let _waiting = await_rib_answer(&mut session);
+    for _ in 1..capacity {
+        mirror_outbound(&mut session);
+    }
+    // The manager handles everything that is not waiting for the RIB.
+    collector.message_types().await;
+
+    let (mut other, _rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65003);
+    other.bmp_tx = Some(collector.events.clone());
+    for _ in 0..capacity / 2 {
+        other.emit_bmp_event(BmpEvent::RouteMonitoring {
+            peer_info: other.build_bmp_peer_info(),
+            update_pdu: bytes::Bytes::from_static(&[0xff; 23]),
+        });
+    }
+    assert!(
+        !other.bmp_stream_diverged,
+        "one neighbor's waiting copies overflowed another's monitoring"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

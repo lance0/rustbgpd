@@ -1647,8 +1647,9 @@ alone does not prove a complete view.
 Only the BMP copies wait for the RIB's answer. BGP sends continue, even if
 the answer is lost. On refusal or timeout before reset, the collector still
 sees those UPDATEs in order as live traffic, without a terminal replay EoR.
-If those copies fill the BMP event queue, the session cancels the replay and
-releases them rather than waiting for space.
+If half of the BMP event queue, which all neighbors share, is in use while a
+copy waits, the session cancels the replay and releases its copies so that
+other neighbors keep room.
 
 Later writer, peer, or collector generation failures suppress terminal BMP
 completion for affected streams. Absence of terminal BMP EoRs is incomplete

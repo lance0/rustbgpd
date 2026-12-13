@@ -862,13 +862,41 @@ impl RibManager {
     }
 
     /// Schedule a complete explicit unicast replay without changing protocol gates.
+    ///
+    /// The answer goes out before the first replayed table: the session holds
+    /// its BMP copies until then, and building a later family can take longer
+    /// than sending an earlier one.
     pub(super) fn handle_replay_peer_outbound(
         &mut self,
         peer: PeerId,
         session_id: u64,
         families: Vec<(Afi, Safi)>,
         replay: &std::sync::Arc<rustbgpd_bmp::BmpReplay>,
-    ) -> Result<(), crate::RibCommandError> {
+        answer: tokio::sync::oneshot::Sender<Result<(), crate::RibCommandError>>,
+    ) {
+        match self.admit_peer_replay(peer, session_id, &families, replay) {
+            Ok(operation) => {
+                if answer.send(Ok(())).is_err() {
+                    replay.cancel();
+                }
+                if !self.publish_peer_replay(peer, families, replay, operation) {
+                    replay.cancel();
+                }
+            }
+            Err(error) => {
+                replay.cancel();
+                let _ = answer.send(Err(error));
+            }
+        }
+    }
+
+    fn admit_peer_replay(
+        &mut self,
+        peer: PeerId,
+        session_id: u64,
+        families: &[(Afi, Safi)],
+        replay: &rustbgpd_bmp::BmpReplay,
+    ) -> Result<OutboundOperation, crate::RibCommandError> {
         use crate::RibCommandError;
         if self.outbound_session_ids.get(&peer) != Some(&session_id) {
             return Err(RibCommandError::not_found(
@@ -909,7 +937,7 @@ impl RibManager {
         // One envelope per family, one per family whose owed keys are
         // absorbed ahead of it (`outbound_owing`), one for the End-of-RIB
         // the session still owes for a replayed family, and the terminal.
-        let absorbed = self.owed_absorptions(peer, &families);
+        let absorbed = self.owed_absorptions(peer, families);
         let owed_marker = families.iter().any(|&family| self.eor.owes(peer, family));
         let envelopes = families.len() + absorbed + usize::from(owed_marker) + 1;
         let mut operation =
@@ -933,7 +961,7 @@ impl RibManager {
         // Owed keys of the replayed families go first, so the terminal
         // follows every route the operation covers. Copied, not popped, and
         // only after acceptance, so a refusal above left them as they were.
-        for &family in &families {
+        for &family in families {
             if self
                 .absorb_owed_family(peer, family, &mut operation)
                 .is_err()
@@ -943,6 +971,17 @@ impl RibManager {
                 ));
             }
         }
+        Ok(operation)
+    }
+
+    /// Publish an accepted replay. `false` means its terminal was not sent.
+    fn publish_peer_replay(
+        &mut self,
+        peer: PeerId,
+        families: Vec<(Afi, Safi)>,
+        replay: &std::sync::Arc<rustbgpd_bmp::BmpReplay>,
+        mut operation: OutboundOperation,
+    ) -> bool {
         for &(afi, safi) in &families {
             if self.send_route_refresh_response_in(
                 peer,
@@ -952,9 +991,7 @@ impl RibManager {
                 Some(&mut operation),
             ) != FamilyReplayOutcome::Committed
             {
-                return Err(RibCommandError::internal(
-                    "outbound replay could not admit a complete family",
-                ));
+                return false;
             }
         }
         // The replayed tables, owed keys included, are what an End-of-RIB
@@ -964,15 +1001,15 @@ impl RibManager {
         // cannot stand in for it. A family the replay did not cover keeps
         // its marker.
         self.settle_eor_of(peer, &families, EorTrigger::Table(&mut operation));
-        let slot = operation.slot().ok_or_else(|| {
-            RibCommandError::internal("outbound replay terminal envelope could not be admitted")
-        })?;
+        let Some(slot) = operation.slot() else {
+            return false;
+        };
         slot.send(OutboundRouteUpdate {
             end_of_rib: families,
             replay: Some(std::sync::Arc::clone(replay)),
             ..OutboundRouteUpdate::default()
         });
-        Ok(())
+        true
     }
 
     /// Re-advertise the Loc-RIB for a given family to a peer, followed by `EoR`.

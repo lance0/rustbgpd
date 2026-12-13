@@ -275,3 +275,45 @@ fn explicit_replay_without_room_for_its_terminal_sends_nothing() {
     assert!(!manager.pending_refresh.contains_key(&peer));
     assert!(!manager.dirty_peers.contains(&peer));
 }
+
+/// The session holds its BMP copies until this answer, so a replay whose
+/// first family outruns the build of its second must already be answered.
+#[test]
+fn explicit_replay_is_answered_before_its_first_table() {
+    struct Queued(std::sync::Mutex<(mpsc::Receiver<OutboundRouteUpdate>, Option<usize>)>);
+    impl std::task::Wake for Queued {
+        fn wake(self: Arc<Self>) {
+            let mut state = self.0.lock().unwrap();
+            state.1 = Some(state.0.len());
+        }
+    }
+
+    let mut manager = manager();
+    let peer = PeerId::from_addr("10.0.0.1".parse().unwrap());
+    let mut outbound = register_peer(&mut manager, peer, dual_stack_sendable(), false, 16);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    receive_routes(
+        &mut manager,
+        vec![make_route(prefix, Ipv4Addr::new(192, 0, 2, 1))],
+    );
+    drain(&mut outbound);
+    let queued = Arc::new(Queued(std::sync::Mutex::new((outbound, None))));
+    let waker = Arc::clone(&queued).into();
+    let mut context = std::task::Context::from_waker(&waker);
+    let (replay, _enrolled) = BmpReplay::new(Duration::from_secs(5));
+    let (ack, response) = oneshot::channel();
+    let mut response = std::pin::pin!(response);
+    assert!(response.as_mut().poll(&mut context).is_pending());
+    manager.handle_update(RibUpdate::ReplayPeerOutbound {
+        peer,
+        session_id: 7,
+        families: dual_stack_sendable(),
+        replay,
+        reply: ack,
+    });
+    let (outbound, at_answer) = &mut *queued.0.lock().unwrap();
+    assert_eq!(*at_answer, Some(0), "envelopes queued before the answer");
+    let updates = drain(outbound);
+    assert_eq!(updates.first().unwrap().announce.len(), 1);
+    assert_eq!(updates.last().unwrap().end_of_rib, dual_stack_sendable());
+}
