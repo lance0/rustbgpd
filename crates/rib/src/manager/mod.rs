@@ -7886,10 +7886,6 @@ impl RibManager {
                         .pending_extra_withdraws
                         .get(&peer)
                         .is_some_and(|e| e.unicast.contains(&k))
-                    || self
-                        .pending_regroup_baseline
-                        .get(&peer)
-                        .is_some_and(|b| b.unicast.contains_key(&k))
             }
             ExactExportKey::Vpn(vpn_key) => {
                 let k = vpn_key.nlri_key;
@@ -7902,10 +7898,6 @@ impl RibManager {
                         .pending_extra_withdraws
                         .get(&peer)
                         .is_some_and(|e| e.vpn.contains(&k))
-                    || self
-                        .pending_regroup_baseline
-                        .get(&peer)
-                        .is_some_and(|b| b.vpn.contains_key(&k))
             }
             _ => false,
         }

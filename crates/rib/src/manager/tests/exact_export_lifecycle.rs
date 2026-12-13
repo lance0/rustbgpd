@@ -496,11 +496,7 @@ async fn finish_source_refresh(m: &mut RibManager, source: PeerId, fam: (Afi, Sa
 
 #[tokio::test(start_paused = true)]
 async fn eorr_retires_exact_export_rejections_across_endings_and_families() {
-    let (v4, vpn_fam, fs_fam) = (
-        (Afi::Ipv4, Safi::Unicast),
-        (Afi::Ipv4, Safi::MplsVpn),
-        (Afi::Ipv4, Safi::FlowSpec),
-    );
+    let v4 = (Afi::Ipv4, Safi::Unicast);
     let (src_ip, backup_ip) = (
         Ipv4Addr::new(198, 51, 100, 1),
         Ipv4Addr::new(198, 51, 100, 2),
@@ -551,45 +547,129 @@ async fn eorr_retires_exact_export_rejections_across_endings_and_families() {
     finish_source_refresh(&mut m, src, v4, 0).await;
     assert!(m.peer_unexportable[&target].contains(&key_r));
 
-    let (vpn, fs) = (
+    eorr_retires_all_typed_families(src_ip, src, target, p_r, &key_r);
+}
+
+fn eorr_sweep(m: &mut RibManager, peer: PeerId, fam: (Afi, Safi)) {
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+    m.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+}
+
+fn typed_family_cases(
+    src_ip: Ipv4Addr,
+    src: PeerId,
+) -> [((Afi, Safi), ExactExportKey, RibUpdate); 6] {
+    let (vpn, fs, labeled, evpn, bgpls, rtc) = (
         make_vpn_rib_route(src_ip, 41, 1041, 100),
         make_flowspec_route(src_ip),
+        make_labeled_rib_route(src_ip, 42, 1042, 100),
+        make_evpn_imet(src_ip, 101),
+        make_bgpls_route(src_ip, 0x41, 100),
+        make_rtc_rib_route(src_ip, 43, 100),
     );
-    let (vpn_key, fs_key) = (
-        ExactExportKey::Vpn(vpn.key()),
-        ExactExportKey::FlowSpec(fs.selection_key()),
-    );
-    let (mut m, _rx, _enc) = eorr_fixture(
-        true,
-        vec![v4, vpn_fam, fs_fam],
-        vec![vpn_key.clone(), fs_key.clone()],
-        None,
-    );
-    m.handle_update(RibUpdate::VpnRoutesReceived {
-        peer: src,
-        session_id: 1,
-        announced: vec![vpn],
-        withdrawn: vec![],
-    });
-    m.handle_update(RibUpdate::RoutesReceived {
+    let batch = |flowspec_announced, evpn_announced| RibUpdate::RoutesReceived {
         peer: src,
         session_id: 1,
         announced: vec![],
         withdrawn: vec![],
-        flowspec_announced: vec![fs],
+        flowspec_announced,
         flowspec_withdrawn: vec![],
-        evpn_announced: vec![],
+        evpn_announced,
         evpn_withdrawn: vec![],
         validated_with: None,
-    });
-    drain_route_chunks(&mut m);
-    finish_source_refresh(&mut m, src, vpn_fam, 0).await;
-    assert!(
-        !m.peer_unexportable[&target].contains(&vpn_key)
-            && m.peer_unexportable[&target].contains(&fs_key)
-    );
-    finish_source_refresh(&mut m, src, fs_fam, 0).await;
-    assert!(!m.peer_unexportable.contains_key(&target));
+    };
+    [
+        (
+            (Afi::Ipv4, Safi::MplsVpn),
+            ExactExportKey::Vpn(vpn.key()),
+            RibUpdate::VpnRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![vpn],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            (Afi::Ipv4, Safi::FlowSpec),
+            ExactExportKey::FlowSpec(fs.selection_key()),
+            batch(vec![fs], vec![]),
+        ),
+        (
+            (Afi::Ipv4, Safi::LabeledUnicast),
+            ExactExportKey::Labeled(labeled.key()),
+            RibUpdate::LabeledRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![labeled],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            (Afi::L2Vpn, Safi::Evpn),
+            ExactExportKey::Evpn(evpn.key()),
+            batch(vec![], vec![evpn]),
+        ),
+        (
+            (Afi::BgpLs, Safi::BgpLs),
+            ExactExportKey::BgpLs(bgpls.key()),
+            RibUpdate::BgpLsRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![bgpls],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            (Afi::Ipv4, Safi::RtConstrain),
+            ExactExportKey::Rtc(rtc.key()),
+            RibUpdate::RtcRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![rtc],
+                withdrawn: vec![],
+            },
+        ),
+    ]
+}
+
+fn eorr_retires_all_typed_families(
+    src_ip: Ipv4Addr,
+    src: PeerId,
+    target: PeerId,
+    p_r: Ipv4Prefix,
+    key_r: &ExactExportKey,
+) {
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    for (fam, key, update) in typed_family_cases(src_ip, src) {
+        let (mut m, _rx, _enc) =
+            eorr_fixture(true, vec![v4, fam], vec![key_r.clone(), key.clone()], None);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        m.handle_update(update);
+        drain_route_chunks(&mut m);
+        assert!(
+            m.peer_unexportable
+                .get(&target)
+                .is_some_and(|s| s.contains(&key) && s.contains(key_r)),
+            "family {fam:?} and unicast rejections must both be recorded before EoRR"
+        );
+        eorr_sweep(&mut m, src, fam);
+        assert!(
+            m.peer_unexportable
+                .get(&target)
+                .is_some_and(|s| !s.contains(&key) && s.contains(key_r)),
+            "family {fam:?} EoRR must retire only its own rejection"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -685,6 +765,85 @@ async fn proofless_dirty_grouped_guard_prevents_spurious_withdrawals_and_clears(
             assert!(!m.peer_unexportable.contains_key(&target));
         }
     }
+
+    proofless_dirty_grouped_vpn_guard(src_ip, src, target);
+}
+
+fn proofless_dirty_grouped_vpn_guard(src_ip: Ipv4Addr, src: PeerId, target: PeerId) {
+    let vpn_fam = (Afi::Ipv4, Safi::MplsVpn);
+    let vpn_r = make_vpn_rib_route(src_ip, 41, 1041, 100);
+    let vpn_q = make_vpn_rib_route(src_ip, 42, 1042, 100);
+    let vpn_r_key = ExactExportKey::Vpn(vpn_r.key());
+    let vpn_r_nlri = vpn_r.key().nlri_key;
+    let (mut m, mut rx, _enc) = eorr_fixture(false, vec![vpn_fam], vec![vpn_r_key.clone()], None);
+    let out_tx = m.outbound_peers[&target].clone();
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![vpn_r],
+        withdrawn: vec![],
+    });
+    assert!(m.vpn_grouped_member_of(target).is_some());
+    assert!(m.peer_unexportable[&target].contains(&vpn_r_key));
+    while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    m.pending_group_admitted.fail_next_allocation_for_test();
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![vpn_q],
+        withdrawn: vec![],
+    });
+    assert!(!m.pending_group_admitted.contains_key(&target) && m.dirty_peers.contains(&target));
+    eorr_sweep(&mut m, src, vpn_fam);
+    assert!(m.peer_unexportable[&target].contains(&vpn_r_key));
+    while rx.try_recv().is_ok() {}
+    m.resync_dirty_peers_bounded();
+    let envs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+    assert!(
+        !envs
+            .iter()
+            .any(|u| u.vpn_withdraw.iter().any(|k| k.nlri_key == vpn_r_nlri))
+    );
+    assert!(!m.peer_unexportable.contains_key(&target));
+}
+
+#[test]
+fn eorr_rejection_retirement_answers_readiness_under_selection_owner() {
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let src = peer_v4(src_ip);
+    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
+    stable_overlay(&mut m);
+    peer_up(&mut m, src, 1);
+    send_unicast(
+        &mut m,
+        src,
+        (1..=32_u8)
+            .map(|i| make_route(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, i), 32), src_ip))
+            .collect(),
+        vec![],
+    );
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer: src,
+        session_id: 1,
+        afi: v4.0,
+        safi: v4.1,
+    });
+    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
+        m.handle_update(RibUpdate::EndRouteRefresh {
+            peer: src,
+            session_id: 1,
+            afi: v4.0,
+            safi: v4.1,
+        });
+    });
+    assert!(
+        counts
+            .get("exact_rejection_retirement")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "EoRR rejection retirement must answer readiness under the selection owner: {counts:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -2957,12 +2957,9 @@ impl RibManager {
                 "enhanced route refresh timed out — sweeping unreplaced routes"
             );
         }
-        let retired = self.with_selection_readiness(|manager| {
-            manager.finish_route_refresh_with_readiness(peer, (afi, safi))
+        self.with_selection_readiness(|manager| {
+            manager.finish_route_refresh_with_readiness(peer, (afi, safi));
         });
-        if !retired.is_empty() {
-            self.retire_exact_export_rejections(retired);
-        }
         self.metrics
             .observe_rib_route_refresh_finish_actor_duration(timed_out, started_at.elapsed());
     }
@@ -2976,11 +2973,7 @@ impl RibManager {
         clippy::too_many_lines,
         reason = "refresh finisher sweeps the unreplaced routes of all seven route tables and clears per-family tracking state"
     )]
-    fn finish_route_refresh_with_readiness(
-        &mut self,
-        peer: PeerId,
-        family: (Afi, Safi),
-    ) -> Vec<crate::update::ExactExportKey> {
+    fn finish_route_refresh_with_readiness(&mut self, peer: PeerId, family: (Afi, Safi)) {
         let (afi, safi) = family;
         let readiness = self.replacement_readiness.clone();
         let mut inventory =
@@ -3206,6 +3199,8 @@ impl RibManager {
         super::retire_hash_set(&mut vpn_affected, &mut inventory);
         super::retire_hash_set(&mut labeled_affected, &mut inventory);
         super::retire_hash_set(&mut rtc_affected, &mut inventory);
-        retired
+        if !retired.is_empty() {
+            self.retire_exact_export_rejections(retired);
+        }
     }
 }
