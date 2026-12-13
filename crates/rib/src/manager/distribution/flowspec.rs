@@ -1,11 +1,10 @@
 use super::{
     AdjRibIn, AdjRibOut, Afi, BgpMetrics, HashMap, HashSet, Ipv4Addr, LOCAL_PEER, LocRib,
-    NeighborPolicyStats, OutboundCommitBatch, PolicyChain, Prefix, RibCommandError, RibManager,
+    NeighborPolicyStats, OutboundCommitBatch, PolicyChain, RibCommandError, RibManager,
     RouteContext, RouteFamily, Safi, debug, record_export_policy_eval, route_type,
     should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
-use crate::attr_set::AttrSet;
 use crate::injection_lease::{GuardedFence, InjectedKey, LeaseGeneration};
 use crate::manager::lease_expiry::GuardedAdmission;
 use crate::route::{FlowSpecKey, FlowSpecRouteKey};
@@ -589,24 +588,8 @@ impl RibManager {
         // Reuse the existing iBGP split-horizon / RR check. Only
         // origin_type/peer/peer_router_id are relevant here.
         should_suppress_ibgp_inner(
-            &crate::route::Route {
-                prefix: Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
-                next_hop: best.peer.addr(),
-                link_local_next_hop: None,
-                next_hop_scope: None,
-                peer: best.peer,
-                attributes: AttrSet::new(vec![]),
-                received_at: crate::route::ReceivedAt::from_instant(best.received_at),
-                origin_type: best.origin_type,
-                peer_router_id: best.peer_router_id,
-                is_stale: false,
-                is_llgr_stale: false,
-                path_id: 0,
-                validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-                aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-                received_as_path: None,
-                aspa_context: crate::route::AspaContextId::DEFAULT,
-            },
+            best.peer,
+            best.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,

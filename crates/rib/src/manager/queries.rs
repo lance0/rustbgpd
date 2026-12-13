@@ -24,12 +24,12 @@ use crate::update::{
     ExactFibInstallCandidates, ExplainAdvertisedRoute, ExplainAdvertisedRouteError,
     ExplainBestPath, ExportDestination, FibInstallCandidatesPage, ImportRollbackTeardown,
     LocalRouteExports, MrtPeerEntry, MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData,
-    MrtSnapshotPeer, MrtSnapshotPhase, NeighborPolicyStats, NeighborRibSnapshot,
-    NeighborRibSnapshotResponse, PeerRouteExport, RibRowFilter, RouteExportCursor,
-    RouteExportDisposition, RouteExportPage, RouteExportPageError, RouteExportVersion, RoutePage,
-    RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey, RouteQueryScope,
-    UpdateGroupPeerComparison, VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView,
-    ordered_route_query, prefix_route_query, route_query_key,
+    MrtSnapshotPeer, MrtSnapshotPhase, NeighborRibSnapshot, NeighborRibSnapshotResponse,
+    PeerRouteExport, RibRowFilter, RouteExportCursor, RouteExportDisposition, RouteExportPage,
+    RouteExportPageError, RouteExportVersion, RoutePage, RoutePageError, RoutePageVersion,
+    RouteQueryFilter, RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison,
+    VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query,
+    prefix_route_query, route_query_key,
 };
 
 #[cfg(test)]
@@ -4217,7 +4217,8 @@ impl RibManager {
             all_candidates.retain(|route| {
                 route.peer != peer_addr
                     && !should_suppress_ibgp_inner(
-                        route,
+                        route.peer,
+                        route.origin_type,
                         target_is_ebgp,
                         target_is_rr_client,
                         self.cluster_id,
@@ -4367,7 +4368,8 @@ impl RibManager {
                             return false; // split horizon
                         }
                         if should_suppress_ibgp_inner(
-                            route,
+                            route.peer,
+                            route.origin_type,
                             target_is_ebgp,
                             target_is_rr_client,
                             cluster_id,
@@ -5898,7 +5900,7 @@ mod cancellation_tests {
                     NeighborRibSnapshot {
                         peer,
                         advertised_count: 0,
-                        policy_stats: NeighborPolicyStats::default(),
+                        policy_stats: crate::update::NeighborPolicyStats::default(),
                         outbound: crate::update::PeerOutboundState {
                             update_group: String::new(),
                             effective_distribution_mode:
@@ -5938,7 +5940,7 @@ mod cancellation_tests {
                 NeighborRibSnapshot {
                     peer,
                     advertised_count: 0,
-                    policy_stats: NeighborPolicyStats::default(),
+                    policy_stats: crate::update::NeighborPolicyStats::default(),
                     outbound: crate::update::PeerOutboundState {
                         update_group: String::new(),
                         effective_distribution_mode:
