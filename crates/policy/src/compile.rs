@@ -91,7 +91,9 @@ impl ChainNodeBudget {
                 })
                 || match &term.action {
                     TermAction::Bind { expr, .. } => expr.any_node(&|_| self.exhausted(1)),
-                    TermAction::Permit(mods) | TermAction::Continue(mods) => mods
+                    TermAction::Permit(mods)
+                    | TermAction::Done(mods)
+                    | TermAction::Continue(mods) => mods
                         .set_local_pref_computed
                         .iter()
                         .chain(mods.set_med_computed.iter())

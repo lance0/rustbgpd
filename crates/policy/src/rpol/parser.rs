@@ -1621,6 +1621,10 @@ impl Parser<'_> {
             // identifier, so consuming `let` here is purely additive —
             // sets, policies, and parameters named `let` keep working.
             Tok::Ident if self.text(token) == "let" => self.let_stmt(),
+            Tok::Ident if self.text(token) == "done" => {
+                self.bump();
+                Ok(ActionStmt::Done(token.span))
+            }
             // Contextual loop control (LAN-303) — same additive rule;
             // the typechecker rejects them outside loop bodies.
             Tok::Ident if self.text(token) == "break" => {
@@ -1632,7 +1636,7 @@ impl Parser<'_> {
                 Ok(ActionStmt::Continue(token.span))
             }
             _ => Err(self.error_expected(
-                "an action (`accept`, `reject`, `set`, `add`, `remove`, `prepend`), `let`, \
+                "an action (`accept`, `done`, `reject`, `set`, `add`, `remove`, `prepend`), `let`, \
                  `break`, or `continue`",
             )),
         }

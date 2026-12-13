@@ -523,6 +523,34 @@ fn honor_blackhole_scopes_a_policy_added_blackhole() {
 }
 
 #[test]
+fn rpol_done_keeps_both_honor_tails_after_the_caller() {
+    let dir = rpol_config_dir(
+        "policy mark { term t { add community BLACKHOLE; add community GRACEFUL_SHUTDOWN; done } }
+         policy caller { term t { set local-pref 300; apply mark; reject } }",
+        r#""caller""#,
+    );
+    let path = dir.path().join("config.toml");
+    let toml = fs::read_to_string(&path).unwrap().replacen(
+        "listen_port = 179\n",
+        "listen_port = 179\nhonor_blackhole = true\nhonor_graceful_shutdown = true\n",
+        1,
+    );
+    fs::write(&path, toml).unwrap();
+    let config = load_dir(&dir).unwrap();
+    let (import, _) = config
+        .effective_policy_chains_for_neighbor(&config.neighbors[0])
+        .unwrap();
+    let result = evaluate_honor_chain(&import.unwrap(), &[]);
+    assert_eq!(result.modifications.set_local_pref, Some(0));
+    assert!(
+        result
+            .modifications
+            .communities_add
+            .contains(&rustbgpd_wire::COMMUNITY_NO_ADVERTISE)
+    );
+}
+
+#[test]
 fn honor_blackhole_scopes_an_rpol_added_blackhole() {
     let dir = rpol_config_dir(
         "policy add-blackhole { default-action accept term rtbh { add community BLACKHOLE } }",

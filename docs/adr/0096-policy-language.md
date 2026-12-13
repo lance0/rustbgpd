@@ -578,3 +578,17 @@ parameters, and no file-backed as-path dataset. The set shares the flat
 set namespace and lint behavior with the other set kinds, and inline
 `matches` is unchanged. Prefer an `asn-set` for a list of origins or
 first ASNs: those probes do not need a rendered path or regex engine.
+
+## Amendment (2026-12-13): `done` ends one chain member
+
+`done` accepts the member with the writes staged so far. It leaves every
+enclosing loop and statement call. Unlike `accept`, it survives call
+inlining without a return flag. Both execute as the same member permit.
+The next configured policy and any built-in honor policies still run:
+a helper cannot bypass a separate filter. Any rejection still wins.
+
+`done` is contextual and cannot occur in a predicate target. A boolean
+test has no caller control flow to end. Explain preserves the spelling;
+loop decisions still belong to the enclosing loop term. There is no
+`pass` vote: use fallthrough or a final guarded `accept` after the
+remaining checks.

@@ -349,3 +349,22 @@ impl RibManager {
         self.initial_member_replays.ready.push_back(peer);
     }
 }
+
+#[cfg(test)]
+impl ReplayChanges {
+    /// The body bytes `push` will charge for this route.
+    pub(super) fn announcement_body_charge(route: &Route) -> Option<usize> {
+        retained_route_bytes(route, size_of::<Announcement>())
+    }
+
+    /// Leave exactly `room` bytes of the body budget, so a change of that
+    /// charge lands on the inclusive boundary.
+    pub(super) fn set_body_room(&mut self, room: usize) {
+        debug_assert!(room <= MAX_BODY_BYTES);
+        self.body_bytes = MAX_BODY_BYTES - room;
+    }
+
+    pub(super) fn has_ordered_change(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}

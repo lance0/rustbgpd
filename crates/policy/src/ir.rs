@@ -874,6 +874,9 @@ impl MatchExpr {
 pub enum TermAction {
     /// Accept the route, contributing these attribute modifications.
     Permit(RouteModifications),
+    /// `done` survives call inlining, where `accept` becomes a local
+    /// return. Both execute as a permit of this member, not the chain.
+    Done(RouteModifications),
     /// Reject the route (terminates chain evaluation; contributes no
     /// modifications).
     Deny,
@@ -1090,10 +1093,9 @@ impl From<CommunityAttribute> for CommunityAttributes {
     }
 }
 
-/// Borrowed, one-to-one view of [`TermAction`] used by the three policy
-/// execution walks.
-///
-/// Keeping every variant and payload in this crate-private view makes a new
+/// Borrowed execution view of [`TermAction`] for the three policy walks.
+/// The source distinction between `done` and `accept` matters only during
+/// inlining and for display. Exhaustive projection makes a new
 /// action a compile-time obligation for live evaluation, coverage evaluation,
 /// and statement tracing without adding allocation or dynamic dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1132,7 +1134,7 @@ impl TermAction {
     #[must_use]
     pub(crate) fn view(&self) -> TermActionView<'_> {
         match self {
-            Self::Permit(mods) => TermActionView::Permit(mods),
+            Self::Permit(mods) | Self::Done(mods) => TermActionView::Permit(mods),
             Self::Deny => TermActionView::Deny,
             Self::Continue(mods) => TermActionView::Continue(mods),
             Self::Bind { slot, name, expr } => TermActionView::Bind {
@@ -1504,7 +1506,7 @@ impl CompiledChain {
     fn any_action_value(&self, reads: &impl Fn(&ValueExpr) -> bool) -> bool {
         self.any_term_node(&|term| match &term.action {
             TermAction::Bind { expr, .. } => reads(expr),
-            TermAction::Permit(mods) | TermAction::Continue(mods) => {
+            TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
                 [&mods.set_local_pref_computed, &mods.set_med_computed]
                     .into_iter()
                     .flatten()
@@ -1564,7 +1566,9 @@ impl CompiledChain {
     pub fn peer_prepend_action(&self) -> Option<(Option<&str>, Option<&str>)> {
         use crate::engine::PrependAs;
         let carries_peer_prepend = |term: &Term| {
-            let (TermAction::Permit(mods) | TermAction::Continue(mods)) = &term.action else {
+            let (TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods)) =
+                &term.action
+            else {
                 return false;
             };
             mods.as_path_prepend.iter().any(|prepend| {
@@ -1622,7 +1626,7 @@ impl CompiledChain {
                 return false;
             }
             match &term.action {
-                TermAction::Permit(mods) | TermAction::Continue(mods) => {
+                TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
                     mods.set_next_hop.as_ref().is_some_and(matches_action)
                 }
                 TermAction::ForEach(node) => node
@@ -1659,7 +1663,9 @@ impl CompiledChain {
     /// all policies satisfy `pred`?
     fn any_action_mods(&self, pred: &impl Fn(&RouteModifications) -> bool) -> bool {
         self.any_term_node(&|term| match &term.action {
-            TermAction::Permit(mods) | TermAction::Continue(mods) => pred(mods),
+            TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
+                pred(mods)
+            }
             _ => false,
         })
     }
@@ -1841,7 +1847,9 @@ fn policy_outcomes(
             if consume_visit(visits, limit) {
                 match &term.action {
                     TermAction::Deny => outcomes |= OUTCOME_DENY,
-                    TermAction::Permit(mods) if clean_modifications(mods) => {
+                    TermAction::Permit(mods) | TermAction::Done(mods)
+                        if clean_modifications(mods) =>
+                    {
                         outcomes |= OUTCOME_PERMIT;
                     }
                     TermAction::Continue(mods) if clean_modifications(mods) => {}

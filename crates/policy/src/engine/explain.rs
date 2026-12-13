@@ -664,14 +664,19 @@ fn trace_rpol_policy(
                                 "completed after {} iteration(s), no verdict",
                                 outcome.iterations
                             ),
-                            (crate::eval::LoopFlow::Permit(_), Some(at)) => {
-                                format!("accept at iteration {} of {}", at + 1, outcome.iterations)
+                            (crate::eval::LoopFlow::Permit(_, done), Some(at)) => {
+                                let verdict = if *done { "done" } else { "accept" };
+                                format!(
+                                    "{verdict} at iteration {} of {}",
+                                    at + 1,
+                                    outcome.iterations
+                                )
                             }
                             (crate::eval::LoopFlow::Deny, Some(at)) => {
                                 format!("reject at iteration {} of {}", at + 1, outcome.iterations)
                             }
                             (
-                                crate::eval::LoopFlow::Permit(_) | crate::eval::LoopFlow::Deny,
+                                crate::eval::LoopFlow::Permit(..) | crate::eval::LoopFlow::Deny,
                                 None,
                             ) => {
                                 format!("{} iteration(s)", outcome.iterations)
@@ -683,7 +688,7 @@ fn trace_rpol_policy(
                         ));
                         match outcome.flow {
                             crate::eval::LoopFlow::Completed => {}
-                            crate::eval::LoopFlow::Permit(mods) => {
+                            crate::eval::LoopFlow::Permit(mods, _) => {
                                 let mut merged = continued.take().unwrap_or_default();
                                 if let Err(kind) =
                                     crate::eval::charge_merge(fuel, Some(&merged), &mods)
@@ -1174,6 +1179,7 @@ pub(super) fn presence_delta<T: Copy + Eq + std::hash::Hash>(
 fn render_term_action(action: &TermAction, tables: &CompiledChain) -> String {
     let (mods, verdict) = match action {
         TermAction::Permit(mods) => (Some(mods), "accept"),
+        TermAction::Done(mods) => (Some(mods), "done"),
         TermAction::Deny => (None, "reject"),
         TermAction::Continue(mods) => (Some(mods), "continue"),
         // LAN-302: a lowered `let` renders in its source form.

@@ -2066,7 +2066,7 @@ impl PolicyChain {
     #[must_use]
     pub fn modifies_source_control_communities(&self) -> bool {
         let modifies = |term: &crate::ir::Term| match &term.action {
-            TermAction::Permit(mods) | TermAction::Continue(mods) => {
+            TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
                 !mods.communities_add.is_empty()
                     || !mods.communities_remove.is_empty()
                     || !mods.large_communities_add.is_empty()
@@ -2100,7 +2100,7 @@ impl PolicyChain {
     #[must_use]
     pub fn modifies_extended_communities(&self) -> bool {
         let modifies = |term: &crate::ir::Term| match &term.action {
-            TermAction::Permit(mods) | TermAction::Continue(mods) => {
+            TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
                 !mods.extended_communities_add.is_empty()
                     || !mods.extended_communities_remove.is_empty()
             }
