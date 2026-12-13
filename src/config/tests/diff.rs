@@ -718,6 +718,69 @@ fn diff_config_reports_hot_neighbor_fields_with_a_pinned_tcp_ao_edit() {
 }
 
 #[test]
+fn tcp_ao_pin_reports_only_held_fields_and_retained_definitions() {
+    let live = parse(&format!(
+        "{}\n{}",
+        valid_toml(),
+        r#"
+peer_group = "secure"
+tcp_ao = { key = "prior-key", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+
+[peer_groups.secure]
+import_policy_chain = ["keep"]
+
+[[policy.definitions.keep.statements]]
+action = "permit"
+match_neighbor_set = "ixp"
+
+[policy.neighbor_sets.ixp]
+peer_groups = ["members"]
+
+[peer_groups.members]
+hold_time = 60
+"#
+    ))
+    .unwrap();
+    let candidate = parse(&format!(
+        "{}\n{}",
+        valid_toml(),
+        r#"
+peer_group = "other"
+md5_password = "other-password"
+
+[peer_groups.other]
+hold_time = 60
+"#
+    ))
+    .unwrap();
+    let diff = super::diff_config(&live, &candidate);
+    assert!(diff.reload_validation_error.is_none());
+    let text = super::format_config_diff_with_style(&diff, &super::ConfigDiffTextStyle::default());
+    let json = super::config_diff_json_value(&diff);
+    let held = [
+        "[[neighbors]].md5_password",
+        "[[neighbors]].peer_group",
+        "[[neighbors]].tcp_ao",
+        "[peer_groups.members]",
+        "[peer_groups.secure]",
+        "[policy.definitions.keep]",
+        "[policy.neighbor_sets.ixp]",
+    ];
+    assert!(
+        text.contains(&format!("Held until restart: {}", held.join(", "))),
+        "{text}"
+    );
+    assert_eq!(
+        json["restart_required"]["neighbor_tcp_ao_held"],
+        serde_json::json!(held)
+    );
+    assert_eq!(diff.peer_groups.added, ["other"]);
+    for secret in ["prior-key", "other-password"] {
+        assert!(!text.contains(secret) && !json.to_string().contains(secret));
+    }
+}
+
+#[test]
 fn diff_config_pins_tcp_ao_neighbor_dependencies() {
     let old_toml = r#"
 [global]
@@ -825,7 +888,7 @@ log_format = "json"
     let old = parse(old_toml).unwrap();
     let mut runtime = parse(new_toml).unwrap();
 
-    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old).neighbors;
 
     assert_eq!(pinned, 1);
     assert!(runtime.validate().is_ok());
@@ -887,7 +950,7 @@ log_format = "json"
     let old = parse(old_toml).unwrap();
     let mut runtime = parse(new_toml).unwrap();
 
-    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old).neighbors;
 
     assert_eq!(pinned, 1);
     assert_eq!(runtime.policy.import_chain, vec!["import-keep"]);
@@ -933,7 +996,7 @@ log_format = "json"
 
     // The reload pins startup-owned globals in their own step first.
     super::pin_unreconciled_daemon_runtime_fields(&mut runtime, &old);
-    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old).neighbors;
 
     assert_eq!(pinned, 1);
     assert_eq!(runtime.global.asn, 65001);
@@ -983,7 +1046,7 @@ tcp_ao = { key = "new-secret", send_id = 2, recv_id = 2, algorithm = "hmac(sha25
 
     // The reload pins startup-owned globals in their own step first.
     super::pin_unreconciled_daemon_runtime_fields(&mut runtime, &old);
-    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old).neighbors;
 
     assert_eq!(pinned, 1);
     assert_eq!(runtime.global.asn, 65001);
@@ -1276,7 +1339,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         log_level: None,
     });
 
-    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut new, &old);
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut new, &old).neighbors;
 
     assert_eq!(pinned, 1);
     assert!(new.validate().is_ok());
@@ -1307,7 +1370,7 @@ fn tcp_ao_neighbor_pin_keeps_hot_coedited_fields() {
             ),
     )
     .unwrap();
-    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live);
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live).neighbors;
     assert_eq!(pinned, 1);
     let neighbor = &candidate.neighbors[0];
     // The authentication boundary is pinned...
@@ -2901,7 +2964,7 @@ fn tcp_ao_pin_keeps_peer_group_for_group_md5_migration() {
     ))
     .unwrap();
     assert_eq!(
-        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live).neighbors,
         1
     );
     let neighbor = &candidate.neighbors[0];
@@ -2924,7 +2987,7 @@ fn tcp_ao_pin_keeps_md5_absent_for_direct_md5_migration() {
     .unwrap();
     let mut candidate = parse(&secure_toml("md5_password = \"direct-md5\"", "")).unwrap();
     assert_eq!(
-        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live).neighbors,
         1
     );
     assert!(candidate.neighbors[0].md5_password.is_none());
@@ -2943,7 +3006,7 @@ fn tcp_ao_pin_keeps_direct_md5_for_md5_to_ao_migration() {
     ))
     .unwrap();
     assert_eq!(
-        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live).neighbors,
         1
     );
     let neighbor = &candidate.neighbors[0];
@@ -2962,7 +3025,7 @@ fn tcp_ao_pin_keeps_md5_group_for_group_md5_to_ao_migration() {
     ))
     .unwrap();
     assert_eq!(
-        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live).neighbors,
         1
     );
     let neighbor = &candidate.neighbors[0];
@@ -3290,7 +3353,10 @@ tcp_ao = { key = "candidate", send_id = 1, recv_id = 1, algorithm = "hmac(sha256
     let mut new = parse(new_toml).unwrap();
     // SIGHUP pins MSS first, then the AO boundary; both passes run here.
     super::pin_reload_tcp_mss(&mut new, &old);
-    assert_eq!(super::pin_tcp_ao_startup_only_runtime(&mut new, &old), 1);
+    assert_eq!(
+        super::pin_tcp_ao_startup_only_runtime(&mut new, &old).neighbors,
+        1
+    );
 
     let neighbor = &new.neighbors[0];
     assert_eq!(neighbor.peer_group.as_deref(), Some("a"));

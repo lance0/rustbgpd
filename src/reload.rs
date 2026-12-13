@@ -2678,23 +2678,22 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // add a plaintext static peer inside it; restoring the live range must
     // not then hot-add that peer without AO. Reject before EVPN or any other
     // runtime actor can mutate so a rejected reload leaves no partial state.
-    let tcp_ao_pinned_neighbors = if tcp_ao_rotation_candidate {
-        0
+    let tcp_ao_pins = if tcp_ao_rotation_candidate {
+        config::TcpAoPins::default()
     } else {
         config::pin_tcp_ao_startup_only_runtime(&mut new_config, current)
     };
-    if tcp_ao_pinned_neighbors > 0 {
-        progress.pending_restart("[[neighbors]].tcp_ao");
+    if tcp_ao_pins.neighbors > 0 {
+        for field in &tcp_ao_pins.held {
+            progress.pending_restart(field);
+        }
         error!(
-            neighbors = tcp_ao_pinned_neighbors,
+            neighbors = tcp_ao_pins.neighbors,
             "[[neighbors]].tcp_ao is outside the live ordered rotation shapes: \
              restart rustbgpd to add/remove owners or edit/reorder keys. Only deprecated, \
              unselected keys can be deleted live, and add/select/delete cannot be combined. \
-             Kept at the live startup value: the neighbor's tcp_ao and its \
-             md5_password/peer_group authentication boundary, and the peer-group and \
-             policy dependencies it references. Every other co-edited neighbor field \
-             (admin state, description, prefix limits, GTSM, ...) still applies on this \
-             reload, and restart-required [global] fields keep their own reports."
+             {}",
+            config::tcp_ao_pin_message(&tcp_ao_pins.held)
         );
     }
 
@@ -15733,6 +15732,29 @@ remote_asn = 65002
                 assert_eq!(candidate.dynamic_neighbors[0].prefix, "192.0.2.1/24");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_ao_pin_releases_a_policy_dropped_by_the_retained_neighbor() {
+        let live = baseline_toml().replace(
+            "hold_time = 90",
+            r#"hold_time = 90
+tcp_ao = { key = "prior-key", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+import_policy_chain = ["former"]
+
+[policy.definitions.former]
+default_action = "permit""#,
+        );
+        let changed = live
+            .replace("prior-key", "edited-key")
+            .replace("former", "replacement");
+        let (outcome, _) = drive_reload(&live, &changed).await;
+        let runtime = outcome.expect("co-edited import chain applies").runtime;
+        let neighbor = &runtime.neighbors[0];
+        assert_eq!(neighbor.tcp_ao.as_ref().unwrap().0[0].key, "prior-key");
+        assert_eq!(neighbor.import_policy_chain, ["replacement"]);
+        assert!(!runtime.policy.definitions.contains_key("former"));
+        assert!(runtime.validate().is_ok());
     }
 
     #[tokio::test]

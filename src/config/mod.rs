@@ -3207,6 +3207,8 @@ pub struct ConfigDiff {
     /// unpinned change is a live rotation. Set by `diff_config` from the same
     /// pin SIGHUP applies.
     pub neighbor_tcp_ao_pinned: bool,
+    /// Changed fields and definitions held by the static pin, never their values.
+    pub neighbor_tcp_ao_held: Vec<String>,
     /// As [`Self::neighbor_tcp_ao_pinned`], for protected dynamic ranges.
     pub dynamic_tcp_ao_pinned: bool,
     /// The post-pin candidate SIGHUP would validate failed; the reload refuses
@@ -5131,7 +5133,11 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .restart_required_sections
             .push("BLACKHOLE FIB discard".to_string());
     }
-    if diff.neighbor_tcp_ao_changed {
+    if diff.neighbor_tcp_ao_pinned {
+        class
+            .restart_required_sections
+            .extend_from_slice(&diff.neighbor_tcp_ao_held);
+    } else if diff.neighbor_tcp_ao_changed {
         class
             .restart_required_sections
             .push("[[neighbors]].tcp_ao".to_string());
@@ -5439,6 +5445,10 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
 }
 
 fn add_restart_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
+    if diff.neighbor_tcp_ao_pinned {
+        document["restart_required"]["neighbor_tcp_ao_held"] =
+            serde_json::json!(&diff.neighbor_tcp_ao_held);
+    }
     if !diff.managed_svd_binding_changes.is_empty() {
         document["restart_required"]["managed_svd_binding_changes"] =
             serde_json::json!(&diff.managed_svd_binding_changes);
@@ -5811,6 +5821,13 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         }
         for section in &restart_sections {
             let _ = writeln!(out, "  {} {section} changed", style.restart_marker);
+            if *section == "[[neighbors]].tcp_ao" && diff.neighbor_tcp_ao_pinned {
+                let _ = writeln!(
+                    out,
+                    "      {}",
+                    tcp_ao_pin_message(&diff.neighbor_tcp_ao_held)
+                );
+            }
             if *section == "[[evpn_instances]]" {
                 for change in &diff.managed_svd_binding_changes {
                     let _ = writeln!(out, "      {change}");
@@ -5988,10 +6005,10 @@ pub fn diff_config_with(
     // and the reset summary follow execution; `tcp_mss_changed` keeps the raw
     // difference.
     pin_reload_tcp_mss(&mut reload_new, old);
-    let neighbor_tcp_ao_pinned = if tcp_ao_live_rotation {
-        false
+    let neighbor_tcp_ao_held = if tcp_ao_live_rotation {
+        Vec::new()
     } else {
-        pin_tcp_ao_startup_only_runtime(&mut reload_new, old) > 0
+        pin_tcp_ao_startup_only_runtime(&mut reload_new, old).held
     };
     // The dynamic pass also applies to the validated candidate: SIGHUP pins it
     // before validation, so a removed protected range cannot make a new
@@ -6122,7 +6139,8 @@ pub fn diff_config_with(
             && !blackhole_fib_discard_changed,
         global_changed: !global_changes.is_empty(),
         global_changes,
-        neighbor_tcp_ao_pinned,
+        neighbor_tcp_ao_pinned: !neighbor_tcp_ao_held.is_empty(),
+        neighbor_tcp_ao_held,
         dynamic_tcp_ao_pinned,
         reload_validation_error,
         config_epoch_changed: config_epoch.is_some(),
@@ -6809,6 +6827,16 @@ pub(crate) fn dynamic_prefixes_intersect(left: (IpAddr, u8), right: (IpAddr, u8)
     effective_prefix(left.0, min_len).0 == effective_prefix(right.0, min_len).0
 }
 
+#[derive(Default)]
+pub(crate) struct TcpAoPins {
+    pub(crate) neighbors: usize,
+    pub(crate) held: Vec<String>,
+}
+
+pub(crate) fn tcp_ao_pin_message(held: &[String]) -> String {
+    format!("Held until restart: {}", held.join(", "))
+}
+
 /// Pin TCP-AO runtime state to the live startup snapshot.
 ///
 /// A reload that keeps a live TCP-AO neighbor but hot-applies its inherited
@@ -6818,114 +6846,99 @@ pub(crate) fn dynamic_prefixes_intersect(left: (IpAddr, u8), right: (IpAddr, u8)
 /// neighbor's authentication boundary and the peer-group/policy dependency
 /// graph with it. Restart-required `[global]` fields are pinned by the reload's
 /// own earlier and later steps; hot-applied fields keep the candidate value.
-pub(crate) fn pin_tcp_ao_startup_only_runtime(new_config: &mut Config, current: &Config) -> usize {
-    let result = pin_tcp_ao_startup_only_neighbors(&mut new_config.neighbors, &current.neighbors);
-    if result.pinned > 0 {
-        pin_tcp_ao_dependency_graph(
-            new_config,
-            current,
-            result
-                .pinned_current_neighbors
-                .iter()
-                .map(|(address, interface)| (address.as_str(), interface.as_deref())),
-        );
-    }
-    result.pinned
-}
-
-// The TCP-AO dependency pin pins neighbor records and their dependency graph
-// only. `pin_unreconciled_daemon_runtime_fields`, the blackhole-limit pin and
-// the RFC 8212 posture pin already keep every restart-required `[global]`
-// field at its live value before or after it, so this pin leaves `[global]`
-// alone and an unrelated hot-applied field (for example
-// `dynamic_neighbor_limit`) still applies on the same SIGHUP. The `[global]`
-// census in the config tests fails when a field is added without classifying
-// it as hot-applied or pinned elsewhere.
-struct TcpAoPinResult {
-    pinned: usize,
-    /// `(address, interface)` of each live neighbor kept by the pin.
-    pinned_current_neighbors: Vec<(String, Option<String>)>,
-}
-
-fn pin_tcp_ao_startup_only_neighbors(
-    new_neighbors: &mut Vec<Neighbor>,
-    current_neighbors: &[Neighbor],
-) -> TcpAoPinResult {
-    let owned_key = |neighbor: &Neighbor| (neighbor.address.clone(), neighbor.interface.clone());
-    let current_by_key: HashMap<(String, Option<String>), &Neighbor> = current_neighbors
-        .iter()
-        .map(|neighbor| (owned_key(neighbor), neighbor))
-        .collect();
-
-    let mut pinned = 0usize;
-    let mut pinned_current_neighbors = Vec::new();
-    for neighbor in new_neighbors.iter_mut() {
-        match current_by_key.get(&owned_key(neighbor)) {
-            Some(current_neighbor) if current_neighbor.tcp_ao != neighbor.tcp_ao => {
-                // Pin only the startup-owned authentication boundary. Every
-                // other co-edited field (admin state, description, prefix
-                // limits, GTSM, ...) keeps the candidate value and applies
-                // through its own reload path.
-                neighbor.tcp_ao.clone_from(&current_neighbor.tcp_ao);
-                neighbor
-                    .md5_password
-                    .clone_from(&current_neighbor.md5_password);
-                neighbor.peer_group.clone_from(&current_neighbor.peer_group);
-                // The restored group changes the inherited clamp; keep the live
-                // explicit tcp_mss too, so the effective MSS cannot rise with
-                // the group (SIGHUP pins MSS before this pass).
-                neighbor.tcp_mss = current_neighbor.tcp_mss;
-                pinned += 1;
-                pinned_current_neighbors.push(owned_key(current_neighbor));
-            }
-            _ => {}
-        }
-    }
-
-    let before_len = new_neighbors.len();
-    new_neighbors.retain(|neighbor| {
-        current_by_key.contains_key(&owned_key(neighbor)) || neighbor.tcp_ao.is_none()
-    });
-    pinned += before_len - new_neighbors.len();
-
-    let new_keys: HashSet<(String, Option<String>)> = new_neighbors.iter().map(owned_key).collect();
-    for current_neighbor in current_neighbors {
-        if current_neighbor.tcp_ao.is_some() && !new_keys.contains(&owned_key(current_neighbor)) {
-            new_neighbors.push(current_neighbor.clone());
-            pinned += 1;
-            pinned_current_neighbors.push(owned_key(current_neighbor));
-        }
-    }
-
-    TcpAoPinResult {
-        pinned,
-        pinned_current_neighbors,
-    }
-}
-
-fn pin_tcp_ao_dependency_graph<'a>(
+pub(crate) fn pin_tcp_ao_startup_only_runtime(
     new_config: &mut Config,
     current: &Config,
-    pinned_current_neighbors: impl Iterator<Item = (&'a str, Option<&'a str>)>,
-) {
-    let current_by_key: HashMap<(&str, Option<&str>), &Neighbor> = current
+) -> TcpAoPins {
+    let current_by_key: HashMap<_, _> = current
         .neighbors
         .iter()
         .map(|neighbor| (neighbor_key(neighbor), neighbor))
         .collect();
+    let new_neighbors = &mut new_config.neighbors;
+    let before_len = new_neighbors.len();
+    new_neighbors.retain(|neighbor| {
+        neighbor.tcp_ao.is_none() || current_by_key.contains_key(&neighbor_key(neighbor))
+    });
+    let mut pinned = before_len - new_neighbors.len();
+    let mut retained = Vec::new();
+    let mut fields = BTreeSet::new();
+    for (index, neighbor) in new_neighbors.iter_mut().enumerate() {
+        if let Some(&current_neighbor) = current_by_key.get(&neighbor_key(neighbor))
+            && current_neighbor.tcp_ao != neighbor.tcp_ao
+        {
+            if neighbor.md5_password != current_neighbor.md5_password {
+                fields.insert("[[neighbors]].md5_password");
+            }
+            if neighbor.peer_group != current_neighbor.peer_group {
+                fields.insert("[[neighbors]].peer_group");
+            }
+            if neighbor.tcp_mss != current_neighbor.tcp_mss {
+                fields.insert("[[neighbors]].tcp_mss");
+            }
+            // Pin only the startup-owned authentication boundary. Every
+            // other co-edited field (admin state, description, prefix
+            // limits, GTSM, ...) keeps the candidate value and applies
+            // through its own reload path.
+            neighbor.tcp_ao.clone_from(&current_neighbor.tcp_ao);
+            neighbor
+                .md5_password
+                .clone_from(&current_neighbor.md5_password);
+            neighbor.peer_group.clone_from(&current_neighbor.peer_group);
+            // The restored group changes the inherited clamp; keep the live
+            // explicit tcp_mss too, so the effective MSS cannot rise with
+            // the group (SIGHUP pins MSS before this pass).
+            neighbor.tcp_mss = current_neighbor.tcp_mss;
+            pinned += 1;
+            retained.push(index);
+        }
+    }
 
+    let new_keys: HashSet<_> = new_neighbors.iter().map(neighbor_key).collect();
+    let removed: Vec<_> = current
+        .neighbors
+        .iter()
+        .filter(|neighbor| neighbor.tcp_ao.is_some() && !new_keys.contains(&neighbor_key(neighbor)))
+        .collect();
+    if pinned + removed.len() == 0 {
+        return TcpAoPins::default();
+    }
+    if before_len != new_neighbors.len() || !removed.is_empty() {
+        fields.insert("[[neighbors]]");
+    }
+    for neighbor in removed {
+        retained.push(new_neighbors.len());
+        new_neighbors.push(neighbor.clone());
+        pinned += 1;
+    }
+    fields.insert("[[neighbors]].tcp_ao");
+    let mut held = fields.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    pin_tcp_ao_dependency_graph(new_config, current, &retained, &mut held);
+    held.sort_unstable();
+    TcpAoPins {
+        neighbors: pinned,
+        held,
+    }
+}
+
+fn pin_tcp_ao_dependency_graph(
+    new_config: &mut Config,
+    current: &Config,
+    retained: &[usize],
+    held: &mut Vec<String>,
+) {
     let mut policy_names = HashSet::new();
     let mut neighbor_set_names = HashSet::new();
     let mut peer_group_names = HashSet::new();
     let mut pin_global_import_chain = false;
     let mut pin_global_export_chain = false;
 
-    for key in pinned_current_neighbors {
-        let Some(neighbor) = current_by_key.get(&key) else {
-            continue;
-        };
+    // Direct policies come from the record that will run, not the old one.
+    // Removed neighbors were restored in full. Restored groups and inherited
+    // global chains still need their live definitions, including indirect refs.
+    for &index in retained {
         let pinned_global = collect_tcp_ao_neighbor_dependency_refs(
-            neighbor,
+            &new_config.neighbors[index],
             current,
             &mut policy_names,
             &mut neighbor_set_names,
@@ -6935,13 +6948,15 @@ fn pin_tcp_ao_dependency_graph<'a>(
         pin_global_export_chain |= pinned_global.export;
     }
 
-    if pin_global_import_chain {
+    if pin_global_import_chain && new_config.policy.import_chain != current.policy.import_chain {
+        held.push("[policy].import_chain".to_owned());
         new_config
             .policy
             .import_chain
             .clone_from(&current.policy.import_chain);
     }
-    if pin_global_export_chain {
+    if pin_global_export_chain && new_config.policy.export_chain != current.policy.export_chain {
+        held.push("[policy].export_chain".to_owned());
         new_config
             .policy
             .export_chain
@@ -6962,7 +6977,10 @@ fn pin_tcp_ao_dependency_graph<'a>(
             processed_peer_groups.insert(name.clone());
             progressed = true;
             if let Some(group) = current.peer_groups.get(&name) {
-                new_config.peer_groups.insert(name, group.clone());
+                if new_config.peer_groups.get(&name) != Some(group) {
+                    held.push(format!("[peer_groups.{name}]"));
+                    new_config.peer_groups.insert(name, group.clone());
+                }
                 collect_policy_refs_from_peer_group(
                     group,
                     &mut policy_names,
@@ -6980,7 +6998,10 @@ fn pin_tcp_ao_dependency_graph<'a>(
             progressed = true;
             if let Some(policy) = current.policy.definitions.get(&name) {
                 collect_neighbor_set_refs_from_policy(policy, &mut neighbor_set_names);
-                new_config.policy.definitions.insert(name, policy.clone());
+                if new_config.policy.definitions.get(&name) != Some(policy) {
+                    held.push(format!("[policy.definitions.{name}]"));
+                    new_config.policy.definitions.insert(name, policy.clone());
+                }
             }
         }
 
@@ -6993,7 +7014,10 @@ fn pin_tcp_ao_dependency_graph<'a>(
             progressed = true;
             if let Some(set) = current.policy.neighbor_sets.get(&name) {
                 peer_group_names.extend(set.peer_groups.iter().cloned());
-                new_config.policy.neighbor_sets.insert(name, set.clone());
+                if new_config.policy.neighbor_sets.get(&name) != Some(set) {
+                    held.push(format!("[policy.neighbor_sets.{name}]"));
+                    new_config.policy.neighbor_sets.insert(name, set.clone());
+                }
             }
         }
 
