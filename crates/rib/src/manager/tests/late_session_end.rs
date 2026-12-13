@@ -1321,6 +1321,32 @@ async fn original_llst_while_down_preserves_another_familys_gr_timer() {
     );
 }
 
+/// Session 3 is back when the original LLST fires, registered or still
+/// waiting for its outbound registration. Its replay decides route 1,
+/// which session 2 refreshed; only the LLGR-stale route 2 goes.
+#[tokio::test(start_paused = true)]
+async fn original_llst_after_another_reconnect_leaves_gr_stale_routes_to_its_replay() {
+    for deferred in [false, true] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        replay_before_expiry(&mut m, true).await;
+        m.handle_update(llgr_restart_end(2));
+        if deferred {
+            register_deferred_test_peer(&mut m, &tx, peer(), 3);
+        } else {
+            peer_up(&mut m, 3);
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+        assert_eq!(held(&m, 1), Some((true, false, true)), "{deferred}");
+        assert_eq!(held(&m, 2), None, "{deferred}");
+        assert!(m.next_gr_deadline().is_some(), "{deferred}");
+        end_of_rib(&mut m, 3);
+        assert_eq!(held(&m, 1), None, "{deferred}");
+        assert!(!m.gr_peers[&peer()].contains(&DUAL_STACK[0]));
+    }
+}
+
 async fn expired_during_replay() -> RibManager {
     let mut m = test_manager();
     replay_before_expiry(&mut m, true).await;
@@ -1384,7 +1410,14 @@ async fn expired_llst_before_eor_also_excludes_waiters_without_staged_open() {
 
 #[tokio::test(start_paused = true)]
 async fn expired_llst_before_eor_selection_timer_synchronizes_only_its_waiter() {
-    for (excluded, timer_first) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (excluded, timer_first, reset_first) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let replay = if timer_first {
             let mut m = test_manager();
             replay_before_expiry(&mut m, true).await;
@@ -1410,12 +1443,19 @@ async fn expired_llst_before_eor_selection_timer_synchronizes_only_its_waiter() 
         tokio::time::advance(Duration::from_secs(5)).await;
         m.expire_selection_deferral();
         drain_unicast_release(&mut m);
+        if reset_first {
+            restart(&mut m, 2);
+        }
         if timer_first {
             tokio::time::advance(Duration::from_secs(15)).await;
             m.sweep_expired_llgr_stale(tokio::time::Instant::now());
         }
-        restart(&mut m, 2);
+        if !reset_first {
+            restart(&mut m, 2);
+        }
         assert_eq!(held(&m, 1), (!excluded).then_some((true, false, true)));
+        assert_eq!(held(&m, 2), None, "not refreshed by session 2");
+        assert_eq!(m.gr_peers.contains_key(&peer()), !excluded);
     }
 }
 

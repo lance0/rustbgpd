@@ -1692,11 +1692,22 @@ impl RibManager {
         // A second reset before End-of-RIB marked the refreshed paths
         // GR-stale. With no session left to finish replay, the original
         // LLST ends that family's GR wait too. Otherwise the next GR
-        // timeout could promote those paths for another full LLST.
-        if self.current_session_id(peer).is_none()
+        // timeout could promote those paths for another full LLST. A family
+        // that the selection timer synchronized first keeps its GR wait.
+        let ended: Vec<_> = families
+            .iter()
+            .copied()
+            .filter(|&family| {
+                self.current_session_id(peer).is_none()
+                    && !self.retention_owner.get(&peer).is_some_and(|&retired| {
+                        self.selection_timer_synchronized(peer, retired, family)
+                    })
+            })
+            .collect();
+        if !ended.is_empty()
             && let Some(awaiting) = self.gr_peers.get_mut(&peer)
         {
-            awaiting.retain(|family| !families.contains(family));
+            awaiting.retain(|family| !ended.contains(family));
             if awaiting.is_empty() {
                 self.gr_peers.remove(&peer);
                 self.gr_stale_deadlines.remove(&peer);
@@ -1718,7 +1729,7 @@ impl RibManager {
         }
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
-            manager.sweep_llgr_stale_with_readiness(peer, families);
+            manager.sweep_llgr_stale_with_readiness(peer, families, &ended);
         });
 
         self.prune_exact_export_rejections();
@@ -1726,12 +1737,18 @@ impl RibManager {
     }
 
     /// Purge, recompute, distribute and clean up after LLGR expiry under
-    /// the changing-count readiness owner the caller holds.
+    /// the changing-count readiness owner the caller holds. Families in
+    /// `ended` lose their GR-stale paths too.
     #[expect(
         clippy::too_many_lines,
         reason = "family-scoped sweeps and recomputes across all seven route tables"
     )]
-    fn sweep_llgr_stale_with_readiness(&mut self, peer: PeerId, families: &[(Afi, Safi)]) {
+    fn sweep_llgr_stale_with_readiness(
+        &mut self,
+        peer: PeerId,
+        families: &[(Afi, Safi)],
+        ended: &[(Afi, Safi)],
+    ) {
         let peer_label = Self::owned_label(peer);
         let readiness = self.replacement_readiness.clone();
         let mut inventory = || {
@@ -1769,10 +1786,12 @@ impl RibManager {
                 awaiting.remove(&(afi, safi));
             }
         }
-        // A live session still owns its refreshed paths. A down peer
-        // loses both kinds of stale path, only in the expired families.
+        // A live or synchronized session keeps its refreshed paths. An
+        // interrupted replay loses both kinds of stale path, only in the
+        // expired families.
         let sweeps = families.iter().flat_map(|&family| {
-            std::iter::once((family, true)).chain(session.is_none().then_some((family, false)))
+            std::iter::once((family, true))
+                .chain(ended.contains(&family).then_some((family, false)))
         });
         let capacities = self.ribs.get(&peer).map_or([0; 7], |rib| {
             let mut capacities = [0; 7];
