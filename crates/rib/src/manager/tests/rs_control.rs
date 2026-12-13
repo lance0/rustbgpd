@@ -497,6 +497,143 @@ async fn prepend_toward_target_asn_only() {
     handle.await.unwrap();
 }
 
+async fn explain_filtered_best(
+    community: u32,
+    sibling: Option<Vec<u32>>,
+    swap_sources: bool,
+) -> crate::update::ExplainAdvertisedRoute {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 201));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    tx.send(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 0,
+        rs_control_asn: Some(RS_AS),
+    })
+    .await
+    .unwrap();
+    let (out, mut updates) = mpsc::channel(32);
+    let mut up = registration_with_sender(peer, 0, out);
+    if let RibUpdate::PeerUp {
+        per_client_best,
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    {
+        *per_client_best = true;
+        *sendable_families = ipv4_sendable();
+        *export_policy = Some(deny_prefixes_chain(&[Prefix::V4(prefix)]));
+    }
+    tx.send(up).await.unwrap();
+    drain_eor(&mut updates).await;
+    let a = Ipv4Addr::new(198, 51, 100, 1);
+    let b = Ipv4Addr::new(198, 51, 100, 2);
+    let (best, other) = if swap_sources { (b, a) } else { (a, b) };
+    let route = tagged(
+        make_multipath_route(prefix, best, vec![65010], 200),
+        vec![community],
+        vec![],
+    );
+    tx.send(registering_peer_up(route.peer, 0)).await.unwrap();
+    announce_unicast(&tx, route.peer, vec![route]).await;
+    if let Some(tags) = sibling {
+        tx.send(registering_peer_up(peer_v4(other), 0))
+            .await
+            .unwrap();
+        announce_unicast(
+            &tx,
+            peer_v4(other),
+            vec![tagged(
+                make_multipath_route(prefix, other, vec![65020], 100),
+                tags,
+                vec![],
+            )],
+        )
+        .await;
+    }
+    let explain = query_explain_advertised_route(&tx, peer, Prefix::V4(prefix)).await;
+    assert!(collect_advertised_routes(&tx, peer).await.is_empty());
+    drop(tx);
+    handle.await.unwrap();
+    explain
+}
+
+#[tokio::test]
+async fn pcb_explain_stops_at_source_gate_before_policy() {
+    for (tag, gate, code) in [
+        (std_c(0, 65001), "rs_control", "rs_control_suppressed"),
+        (
+            rustbgpd_wire::COMMUNITY_NO_EXPORT,
+            "no_export",
+            "no_export_suppressed",
+        ),
+    ] {
+        let explain = explain_filtered_best(tag, None, false).await;
+        let stop = explain
+            .gates
+            .iter()
+            .find(|s| s.verdict == crate::update::ExportGateVerdict::Stop)
+            .unwrap();
+        assert_eq!((stop.gate, stop.code), (gate, code));
+        assert_eq!(explain.decision, crate::update::ExplainDecision::Deny);
+        assert!(
+            explain
+                .reasons
+                .iter()
+                .any(|r| r.code == code && r.message.contains("198.51.100.1"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn pcb_explain_uses_the_best_suppressed_cause() {
+    for swap in [false, true] {
+        let explain = explain_filtered_best(
+            std_c(0, 65001),
+            Some(vec![rustbgpd_wire::COMMUNITY_NO_EXPORT]),
+            swap,
+        )
+        .await;
+        let stop = explain
+            .gates
+            .iter()
+            .find(|s| s.verdict == crate::update::ExportGateVerdict::Stop)
+            .unwrap();
+        assert_eq!(stop.code, "rs_control_suppressed");
+    }
+}
+
+#[tokio::test]
+async fn pcb_explain_separates_control_suppression_from_ranked_denial() {
+    let explain = explain_filtered_best(std_c(0, 65001), Some(vec![]), false).await;
+    let stop = explain
+        .gates
+        .iter()
+        .find(|s| s.verdict == crate::update::ExportGateVerdict::Stop)
+        .unwrap();
+    assert!(
+        stop.detail.contains("1 suppressed before ranking"),
+        "{}",
+        stop.detail
+    );
+    assert!(stop.detail.contains("1 denied by export policy"));
+    assert_ne!(stop.code, "per_client_all_denied");
+    for (code, source) in [
+        ("rs_control_suppressed", "198.51.100.1"),
+        ("per_client_candidate_denied", "198.51.100.2"),
+    ] {
+        assert!(
+            explain
+                .reasons
+                .iter()
+                .any(|r| r.code == code && r.message.contains(source))
+        );
+    }
+}
+
 /// One-statement permit-everything export chain applying `mods` to
 /// every route.
 pub(super) fn modifying_export_chain(

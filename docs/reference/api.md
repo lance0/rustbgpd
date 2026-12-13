@@ -4019,7 +4019,7 @@ a route for the prefix.
 | `export_policy` | Withheld | Export policy, or the RFC 8212 default deny, rejects the route; for a per-client-best peer, the policy denies every candidate. |
 | `outbound_prefix_limit` | Withheld | The peer's outbound prefix limit is reached. |
 | `exact_export_rejected:<reason>` | Withheld | The session's encoder refuses the route's exact wire form, for example `exact_export_rejected:missing_ipv6_next_hop`. A bare `exact_export_rejected` means a fresh probe no longer reproduces the refusal. |
-| `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, LLGR, an ORF filter, OTC or conditional advertisement. |
+| `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, `NO_EXPORT`, route-server control communities, LLGR, an ORF filter, OTC or conditional advertisement. For per-client best, `per_client_none_exportable` means some paths were suppressed before ranking and none of the ranked paths passed. |
 | `selection_deferred` | Pending | Graceful Restart selection deferral holds injected unicast other than local `/32`, `/128` or BLACKHOLE `65535:666` routes. An exact match to the peer's retained admitted row reports `COMMITTED`. |
 | `outbound_resync` | Pending | Outbound delivery to the peer is resynchronizing. |
 | `orf_pending` | Pending | The peer negotiated ORF and has not sent its first ROUTE-REFRESH. |

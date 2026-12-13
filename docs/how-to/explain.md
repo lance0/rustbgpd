@@ -152,6 +152,13 @@ evaluated: `no_advertise`, `no_export`, and `rs_control` run after `llgr`
 `conditional_advertisement`; `no_advertise` runs again after `export_policy`
 for a policy-added NO_ADVERTISE. The Add-Path `add_path_send_max` limit runs
 after `export_policy`, on the policy-compacted rank walk, and before `otc`.
+
+For per-client best, each candidate suppressed before ranking has its own
+reason. If none survive, the ladder stops at the gate that suppressed the
+best of those paths, such as `rs_control` or `no_export`. If policy denies
+the remaining paths, `per_client_none_exportable` distinguishes those denials
+from the paths policy never saw.
+
 For per-client best, a higher-ranked candidate can pass export policy and
 still be skipped because it carries OTC. The explanation identifies the
 rejected candidate and the eligible alternate selected for that member.

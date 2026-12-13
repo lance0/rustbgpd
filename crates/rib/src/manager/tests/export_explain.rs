@@ -2364,10 +2364,13 @@ fn per_client_best_explain_skips_an_llgr_stale_sibling_like_live_staging() {
     assert_eq!(explanation.decision, crate::update::ExplainDecision::Deny);
     assert_eq!(
         stopped_gate(&explanation).map(|step| (step.gate, step.code)),
-        Some(("best_route", "per_client_all_denied")),
+        Some(("best_route", "per_client_none_exportable")),
         "{:?}",
         explanation.gates
     );
+    let detail = &stopped_gate(&explanation).unwrap().detail;
+    assert!(detail.contains("1 suppressed before ranking"));
+    assert!(detail.contains("1 denied by export policy"));
 }
 
 /// Peer-scoped `ExplainBestPath` applies the RFC 9234 OTC egress gate live

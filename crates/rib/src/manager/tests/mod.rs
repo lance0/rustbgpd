@@ -1429,6 +1429,15 @@ async fn orr_client_peer_up(
     peer: PeerId,
     vantage: Option<IpAddr>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    orr_client_peer_up_with_policy(tx, peer, vantage, None).await
+}
+
+async fn orr_client_peer_up_with_policy(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    vantage: Option<IpAddr>,
+    export_policy: Option<rustbgpd_policy::PolicyChain>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (out_tx, mut out_rx) = mpsc::channel(64);
     tx.send(RibUpdate::PeerUp {
         supersedes: None,
@@ -1439,7 +1448,7 @@ async fn orr_client_peer_up(
         peer_asn: 65000,
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         outbound_tx: out_tx,
-        export_policy: None,
+        export_policy,
         sendable_families: ipv4_sendable(),
         is_ebgp: false,
         route_reflector_client: true,
