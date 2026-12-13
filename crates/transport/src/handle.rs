@@ -3188,42 +3188,6 @@ impl PeerHandle {
         self.commands.send(PeerCommand::Stop { reason }).await
     }
 
-    /// Send a Stop command with a bounded deadline.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session task has exited or the command is not
-    /// accepted before `deadline`.
-    pub async fn stop_timeout(
-        &self,
-        reason: Option<Bytes>,
-        deadline: Duration,
-    ) -> Result<(), PeerCommandError> {
-        self.send_simple_command_timeout(PeerCommand::Stop { reason }, "stop", deadline)
-            .await
-    }
-
-    /// Request an operator session reset with a bounded command-channel
-    /// deadline. The session sends Cease/Administrative Reset, closes TCP,
-    /// and returns to its normal reconnect path if its owner retains it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session task has exited or the command is not
-    /// accepted before `deadline`.
-    pub async fn administrative_reset_timeout(
-        &self,
-        reason: Option<Bytes>,
-        deadline: Duration,
-    ) -> Result<(), PeerCommandError> {
-        self.send_simple_command_timeout(
-            PeerCommand::AdministrativeReset { reason },
-            "administrative reset",
-            deadline,
-        )
-        .await
-    }
-
     /// Send a typed BFD-down command with a bounded deadline.
     ///
     /// # Errors
@@ -5468,21 +5432,6 @@ mod tests {
         assert_eq!(
             elapsed, deadline,
             "start_timeout must return exactly at its deadline"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stop_with_bounds_when_command_channel_is_full() {
-        let (handle, _rx) = handle_with_full_command_channel();
-        fill_command_channel(&handle).await;
-
-        let deadline = Duration::from_millis(50);
-        let (result, elapsed) = run_bounded(handle.stop_timeout(None, deadline)).await;
-
-        assert_timed_out(&result, "stop");
-        assert_eq!(
-            elapsed, deadline,
-            "stop_timeout must return exactly at its deadline"
         );
     }
 

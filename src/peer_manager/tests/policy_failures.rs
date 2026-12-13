@@ -439,7 +439,7 @@ async fn honor_graceful_shutdown_hot_apply_targets_ebgp_only() {
 }
 
 /// Regression for a high-severity gap in the prior code: when
-/// `update_import_policy_timeout` failed against an Established
+/// an import policy install failed against an Established
 /// peer, the warn-and-continue path then fired `soft_reset_in`
 /// regardless. The session task still held the *old* import
 /// policy, so Route Refresh would re-evaluate `AdjRibIn` against
@@ -840,7 +840,7 @@ async fn import_apply_failure_on_idle_peer_bails_and_sets_pending_refresh() {
 }
 
 /// Symmetric counterpart for the export side: the prior code
-/// swallowed `update_export_policy_timeout` failures, logging a
+/// swallowed export policy install failures, logging a
 /// warning and returning Ok. That left the peer announcing
 /// under the old export policy even though the daemon's
 /// bookkeeping had no record that the edit didn't land.

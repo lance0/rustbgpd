@@ -971,6 +971,8 @@ impl PeerManager {
         }
         // Only a positive RFC 4271 collision verdict can skip the query.
         // A negotiated GR reconnect still needs the RFC 4724 takeover path.
+        // Publication can lag a close by one scheduling turn, so a simultaneous
+        // newcomer may have to retry: RFC 4271 §6.8 favors the Established session.
         if managed.handle().established_without_graceful_restart() {
             info!(peer = %peer_addr, "inbound connection for established peer, dropping");
             return;

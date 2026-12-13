@@ -286,8 +286,18 @@ async fn non_graceful_restart_session_drops_a_reconnect_before_its_open() {
 /// published non-GR Established state without even trying a state query.
 #[tokio::test]
 async fn wedged_established_peer_refuses_reconnects_without_a_query() {
-    let (mut fixture, _old) =
-        established_source(make_config(SOURCE, SOURCE_ASN), plain_open()).await;
+    assert_immediate_refusal(make_config(SOURCE, SOURCE_ASN), plain_open()).await;
+}
+
+#[tokio::test]
+async fn local_gr_disabled_refuses_a_gr_peers_reconnect_without_a_query() {
+    let mut config = make_config(SOURCE, SOURCE_ASN);
+    config.graceful_restart = false;
+    assert_immediate_refusal(config, graceful_open(SOURCE_ASN)).await;
+}
+
+async fn assert_immediate_refusal(config: PeerManagerNeighborConfig, open: OpenMessage) {
+    let (mut fixture, _old) = established_source(config, open).await;
     let mgr = &mut fixture.mgr;
     let primary = mgr.peers[&key(SOURCE)].handle();
     assert!(primary.is_established());

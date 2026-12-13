@@ -2845,7 +2845,7 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "inbound.rs::handle_inbound",
         1,
-        "direct 100 ms primary state query to decide whether to accept or contest an inbound",
+        "direct 100 ms primary state query unless published Established without negotiated GR",
     ),
     (
         "inbound.rs::resolve_by_primary_state",
