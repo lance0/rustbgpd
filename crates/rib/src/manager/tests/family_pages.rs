@@ -1613,12 +1613,11 @@ fn advertised_stale_clears_on_unchanged_refresh_for_a_peer_joining_during_gr() {
     let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
     let scope = RouteQueryScope::Advertised { peer: destination };
     let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::L2Vpn, Safi::Evpn)];
-    let announce = |manager: &mut RibManager, session_id| {
-        manager.handle_update(registering_peer_up(source, session_id));
+    let announce = |manager: &mut RibManager, session_id, announced| {
         manager.handle_update(RibUpdate::RoutesReceived {
             peer: source,
             session_id,
-            announced: vec![make_indexed_route(1, addr)],
+            announced,
             withdrawn: vec![],
             flowspec_announced: vec![],
             flowspec_withdrawn: vec![],
@@ -1640,10 +1639,14 @@ fn advertised_stale_clears_on_unchanged_refresh_for_a_peer_joining_during_gr() {
             reply,
         });
         let evpn = rx.try_recv().unwrap().unwrap();
-        (unicast.routes[0].is_stale, evpn.routes[0].is_stale)
+        (
+            (unicast.routes[0].is_stale, evpn.routes[0].is_stale),
+            evpn.version,
+        )
     };
 
-    announce(&mut manager, 1);
+    manager.handle_update(registering_peer_up(source, 1));
+    announce(&mut manager, 1, vec![make_indexed_route(1, addr)]);
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         peer: source,
         session_id: 1,
@@ -1656,7 +1659,7 @@ fn advertised_stale_clears_on_unchanged_refresh_for_a_peer_joining_during_gr() {
         llgr_stale_time: 0,
     });
     let mut out = register_destination(&mut manager, destination.addr(), families);
-    assert_eq!(flags(&mut manager), (true, true));
+    assert_eq!(flags(&mut manager).0, (true, true));
     let mut sent = (0, 0);
     while let Ok(update) = out.try_recv() {
         sent.0 += update.announce.len();
@@ -1664,9 +1667,18 @@ fn advertised_stale_clears_on_unchanged_refresh_for_a_peer_joining_during_gr() {
     }
     assert_eq!(sent, (1, 1));
 
-    announce(&mut manager, 2);
+    manager.handle_update(registering_peer_up(source, 2));
+    // PeerUp and unicast ingest both advance the advertised version.
+    // Isolate the EVPN refresh: only its live source status changes.
+    let (initial, version) = flags(&mut manager);
+    assert_eq!(initial, (true, true));
+    announce(&mut manager, 2, vec![]);
+    assert!(out.is_empty(), "EVPN-only refresh sent an UPDATE");
+    assert_eq!(flags(&mut manager), ((true, false), version));
+
+    announce(&mut manager, 2, vec![make_indexed_route(1, addr)]);
     assert!(out.is_empty(), "unchanged refresh sent an UPDATE");
-    assert_eq!(flags(&mut manager), (false, false));
+    assert_eq!(flags(&mut manager).0, (false, false));
 }
 
 #[test]

@@ -2019,9 +2019,11 @@ removed mid-walk stops appearing, and a row added mid-walk appears only if it
 sorts after the cursor. An advertised walk whose destination session drops
 ends with an empty final page. Because rows added ahead of the cursor are
 returned, a walk can take more pages than its first `total_count` implies
-while routes keep arriving. Every page reports `page_version`; the same value on every page means the
-walked view did not change during the walk. Unicast route pages keep their
-version fence by default and walk live only with `live_paging`
+while routes keep arriving. Every page reports `page_version`. The same
+value on every page means the rows and their route data did not change,
+except for the live restart flags in advertised views described below.
+Unicast route pages keep their version fence by default and walk live
+only with `live_paging`
 ([Pagination](#pagination)); `ListFlowSpecRoutes` keeps its fence and returns
 `ABORTED` instead.
 
@@ -2237,6 +2239,11 @@ and its exported attributes still describe what the daemon last committed
 to the destination. An unchanged refresh can clear `stale` without another
 UPDATE. A source route carrying `LLGR_STALE` (65535:6) counts as
 `llgr_stale` even when export policy removes that community.
+
+The same `page_version` on every page means the set of advertised rows and
+their route data did not change. It does not cover `stale` or `llgr_stale`:
+the daemon reads these flags when it builds each page. A change to either
+flag alone does not end a fenced `ListAdvertisedRoutes` walk with `ABORTED`.
 
 The lookup follows the advertised source peer and NLRI, even if another
 peer now wins. An outbound Add-Path ID is not a received path ID. If that
@@ -2985,8 +2992,9 @@ as it is now (a live walk, not a snapshot). An empty page for an address that na
 no known peer returns `NOT_FOUND`
 ([unknown peers](#unknown-peers-in-peer-scoped-views)). Tokens expire on daemon restart.
 `page_version` is conservative across peers and families in the same table
-class: the same value on every page means the walk saw no change, while a
-different one can come from an unrelated mutation. Types 3/4, attribute
+class: the same value on every page means the walk saw no change to route
+data, but does not cover live advertised restart flags. A different value
+can come from an unrelated mutation. Types 3/4, attribute
 changes, retained-route lifecycle changes, and peer teardown participate.
 
 Each page scans the selected table: O(table size × log page size) work and
