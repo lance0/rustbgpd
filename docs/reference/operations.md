@@ -4358,7 +4358,7 @@ in the doctor output changes outside the mode.
 rustbgpd-doctor-<ts>/
 ├── manifest.json            # versions, redaction note, per-section collected/partial/unavailable status, check results
 ├── config/effective.toml    # GetEffectiveConfig dump (resolved defaults, selected empty lists omitted, secrets <redacted>; 384 MiB max)
-├── peers/bfd.json           # BFD state/diagnostic/strict plus remote-AdminDown bool or null when unknown
+├── peers/bfd.json           # BFD state/diagnostic/strict, peer interface and multihop mode, plus remote-AdminDown bool or null when unknown
 ├── peers/dynamic-neighbors.json # configured acceptance ranges; descriptions scrubbed client-side
 ├── peers/neighbors.json     # per-peer state, counters, flap/slow-peer status
 ├── peers/events.json        # recent session + policy events (free text scrubbed)
