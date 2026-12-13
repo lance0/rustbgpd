@@ -1477,20 +1477,32 @@ impl RibManager {
                 .map(|r| r.prefix)
                 .filter(|p| prefix_family(p) == family)
                 .collect();
-            for rib in self.ribs.values() {
-                super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                all_prefixes.extend(
-                    rib.iter_slots()
-                        .inspect(|_| {
-                            super::replacement_readiness_checkpoint(
-                                &self.replacement_readiness,
-                                false,
-                            );
-                        })
-                        .flatten()
-                        .map(|r| r.prefix)
-                        .filter(|p| prefix_family(p) == family),
-                );
+            let family_add_path_send_max = if peer_add_path_send_families.contains(&family) {
+                peer_add_path_send_limits
+                    .get(&family)
+                    .copied()
+                    .unwrap_or(peer_add_path_send_max)
+            } else {
+                0
+            };
+            if family_add_path_send_max > 0 || per_client_best || orr_ctx.is_some() {
+                for rib in self.ribs.values() {
+                    super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
+                    all_prefixes.extend(
+                        rib.iter_slots()
+                            .inspect(|_| {
+                                #[cfg(test)]
+                                super::grouped_move_work::count("refresh adj-rib-in slots", 1);
+                                super::replacement_readiness_checkpoint(
+                                    &self.replacement_readiness,
+                                    false,
+                                );
+                            })
+                            .flatten()
+                            .map(|r| r.prefix)
+                            .filter(|p| prefix_family(p) == family),
+                    );
+                }
             }
             all_prefixes
         };
@@ -2772,16 +2784,22 @@ impl RibManager {
     }
 
     /// Owe `peer` the answer to its ROUTE-REFRESH for `family`, keeping
-    /// whether it must carry no End-of-RIB of its own.
+    /// whether it must carry no End-of-RIB of its own. Merging a plain refresh
+    /// (`!suppress_eor`) after the initial End-of-RIB is out restores the
+    /// trailing End-of-RIB for non-ERR peers.
     pub(super) fn defer_refresh_answer(
         &mut self,
         peer: PeerId,
         family: (Afi, Safi),
         suppress_eor: bool,
     ) {
-        self.pending_refresh.entry(peer).or_default().insert(family);
-        if suppress_eor {
-            self.pending_refresh_suppress_eor.insert((peer, family));
+        let newly_queued = self.pending_refresh.entry(peer).or_default().insert(family);
+        if newly_queued {
+            if suppress_eor {
+                self.pending_refresh_suppress_eor.insert((peer, family));
+            }
+        } else if !suppress_eor && !self.eor.owes(peer, family) {
+            self.pending_refresh_suppress_eor.remove(&(peer, family));
         }
     }
 

@@ -859,7 +859,9 @@ struct ManagedPeerState {
     /// convergence debt, so it owes no Route Refresh to the transaction that
     /// armed them. The classification is written by the per-peer apply state
     /// query and retained across cohort captures so rollback compensation
-    /// does not treat a positively down member as convergence debt.
+    /// does not treat a positively down member as convergence debt. A
+    /// reconnect keeps this value; every reader must run after the apply's
+    /// own state query has written it.
     policy_known_down: bool,
     /// RFC 8326 graceful-shutdown initiator toggle — operator-driven
     /// desired state. When true, every outbound update gets

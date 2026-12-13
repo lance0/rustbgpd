@@ -7820,6 +7820,53 @@ async fn honor_redrive_settles_owed_export_on_real_rib_ok_after_a_missed_probe()
     recorder.abort();
 }
 
+/// A stale `policy_known_down` (recorded before a reconnect) must not make a
+/// live peer look down to the next policy apply: the apply re-derives the
+/// classification from its own state query and still delivers the follow-up.
+#[tokio::test]
+async fn stale_policy_known_down_does_not_suppress_live_peer_follow_up() {
+    let prior = export_knob_group_config(2);
+    let (mut harness, _clients) = registered_generation(&prior).await;
+    let (commands, recorder) = record_generation_policy_commands(&mut harness);
+    let owed: IpAddr = "10.0.1.1".parse().unwrap();
+    {
+        let managed = harness.mgr.peers.get_mut(&key(owed)).unwrap();
+        // Stale: recorded while the peer was down, never reset by the
+        // reconnect. The test session is Established.
+        managed.policy_known_down = true;
+        managed.pending_export_apply = true;
+        managed.pending_refresh = true;
+    }
+    let refreshes = harness.counters[&owed]
+        .route_refreshes
+        .load(Ordering::SeqCst);
+
+    let enabled = harness.mgr.current_config.global.honor_blackhole;
+    harness
+        .mgr
+        .set_honor_blackhole(enabled, None)
+        .await
+        .expect("a stale known-down value must not hide the owed work");
+
+    assert_eq!(*commands.lock().unwrap(), vec![("replace", vec![owed])]);
+    let managed = &harness.mgr.peers[&key(owed)];
+    assert!(!managed.pending_export_apply);
+    assert!(!managed.pending_refresh);
+    assert!(
+        !managed.policy_known_down,
+        "the apply's own state query re-derives the classification"
+    );
+    assert!(
+        harness.counters[&owed]
+            .route_refreshes
+            .load(Ordering::SeqCst)
+            > refreshes,
+        "the owed Route Refresh is delivered"
+    );
+    harness.shutdown().await;
+    recorder.abort();
+}
+
 /// A generation keeps a member's installed RPOL chains when only unused
 /// source sets moved. An owed re-drive normalizes the same way, so it leaves
 /// those members untouched instead of reinstalling and refreshing them.
