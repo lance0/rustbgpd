@@ -506,6 +506,12 @@ impl RibManager {
         } else if self.prestaging_destination(held) {
             // The walk reads the table this command displaces.
             self.discard_prepared_export_destination();
+        } else if self.prepared_destination != Some(held) && self.keep_for_waiting_founder(held) {
+            // Another cohort finished replay between reservation and publication.
+            // As for other_destination_waits, leave the table with its founder
+            // and replay the original command first. With the slot released and
+            // no new build before replay, it cannot wait on this table again.
+            self.paced_policy_destination = None;
         } else if !self.retire_prepared_first_group(held) {
             return false;
         }
