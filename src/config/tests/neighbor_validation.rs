@@ -129,6 +129,40 @@ fn link_local_neighbors_may_share_an_address_across_interfaces() {
     );
 }
 
+#[test]
+fn neighbor_set_rejects_bare_shared_link_local_address() {
+    let result = parse(&same_address_pair(
+        "",
+        r#"
+[policy.neighbor_sets.uplink]
+addresses = ["fe80::1"]
+"#,
+    ));
+    let Err(ConfigError::InvalidNeighborSet { reason }) = result else {
+        panic!("a bare address must not match both eth0 and eth1");
+    };
+    assert!(
+        reason.contains("peer_groups") && reason.contains("remote_asns"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn neighbor_set_allows_global_addresses_with_shared_link_local_peers() {
+    let config = parse(&same_address_pair(
+        "",
+        r#"
+[policy.neighbor_sets.uplink]
+addresses = ["192.0.2.1", "2001:db8::1"]
+"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        config.policy.neighbor_sets["uplink"].addresses,
+        ["192.0.2.1", "2001:db8::1"]
+    );
+}
+
 /// Expect a refusal on `field` that names both neighbors.
 fn assert_pair_refused(toml: &str, field: &str, needle: &str) {
     match parse(toml).unwrap_err() {
@@ -813,6 +847,38 @@ fn runtime_state_dir_override_is_used() {
     assert_eq!(
         config.warm_bundle_dir(),
         PathBuf::from("/tmp/rustbgpd-test/warm-bundle-v1")
+    );
+}
+
+#[test]
+fn runtime_state_dir_rejects_relative_and_parent_dir_paths() {
+    for bad in [
+        "var/lib/rustbgpd",
+        "./state",
+        "state",
+        "/var/lib/../tmp/rustbgpd",
+        "/var/lib/rustbgpd/..",
+    ] {
+        let toml_str = valid_toml().replace(
+            "listen_port = 179",
+            &format!("listen_port = 179\nruntime_state_dir = {bad:?}"),
+        );
+        let err = parse(&toml_str).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidRuntimeStateDir { .. }),
+            "expected InvalidRuntimeStateDir for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Negative case: a clean absolute path is accepted.
+    let ok = valid_toml().replace(
+        "listen_port = 179",
+        "listen_port = 179\nruntime_state_dir = \"/var/lib/rustbgpd-clean\"",
+    );
+    let config = parse(&ok).unwrap();
+    assert_eq!(
+        config.runtime_state_dir(),
+        PathBuf::from("/var/lib/rustbgpd-clean")
     );
 }
 

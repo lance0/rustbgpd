@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustbgpd_evpn_linux::{AdminLinkState, AdminLinks};
+use rustbgpd_evpn_linux::{AdminLinkState, AdminLinks, DataplaneError};
 use rustbgpd_rib::{EvpnEsSnapshot, EvpnSessionsSync, RibUpdate, route::EvpnRibRoute};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::EvpnRoute;
@@ -422,6 +422,9 @@ struct BindingRuntime {
     /// that is enslaved again comes back admin-up from the kernel, not
     /// from another writer, so it is taken down again.
     left_bond: BTreeSet<(u32, String)>,
+    /// Take-down writes whose result was never confirmed. The member is
+    /// taken down again on the next poll that sees it up.
+    unconfirmed: BTreeSet<(u32, String)>,
     action_failed: bool,
     ambiguous: bool,
     ambiguous_logged: bool,
@@ -506,8 +509,9 @@ impl Controller {
                     }
                 } => {
                     if changed.is_err() {
-                        warn!("core-isolation link subscription closed; rediscovering on the 1 s poll");
+                        warn!("core-isolation link subscription closed; reopening the link connection");
                         self.link_events = None;
+                        self.links = None;
                     }
                     false
                 }
@@ -549,6 +553,7 @@ impl Controller {
                 if let Some(runtime) = self.runtime.get_mut(interface) {
                     runtime.overridden.clear();
                     runtime.left_bond.clear();
+                    runtime.unconfirmed.clear();
                 }
             }
         }
@@ -885,14 +890,19 @@ impl Controller {
         for runtime in self.runtime.values_mut() {
             runtime.action_failed = false;
         }
+        let mut pass_stopped = false;
         if enabled {
             for (interface, binding) in &bindings {
                 if held.contains(interface) {
-                    self.hold_pass(interface, binding, links).await;
+                    if !self.hold_pass(interface, binding, links).await {
+                        pass_stopped = true;
+                        break;
+                    }
                 } else {
                     let runtime = self.runtime.entry(interface.clone()).or_default();
                     runtime.overridden.clear();
                     runtime.left_bond.clear();
+                    runtime.unconfirmed.clear();
                 }
             }
         }
@@ -904,8 +914,12 @@ impl Controller {
             .filter(|e| !self.entry_is_current(e) || !held.contains(&e.binding))
             .cloned()
             .collect();
-        for entry in release {
-            self.release_entry(&entry, links).await;
+        if !pass_stopped {
+            for entry in release {
+                if !self.release_entry(&entry, links).await {
+                    break;
+                }
+            }
         }
         // Ambiguity is a property of the receipt against current links.
         let Some(host) = self.host.clone() else {
@@ -954,9 +968,9 @@ impl Controller {
         interface: &str,
         binding: &CoreIsolationBinding,
         links: &[AdminLinkState],
-    ) {
+    ) -> bool {
         let Some(host) = self.host.clone() else {
-            return;
+            return true;
         };
         if let Some(bound) = links.iter().find(|l| l.name == interface && l.is_bond) {
             let runtime = self.runtime.entry(interface.to_string()).or_default();
@@ -970,10 +984,37 @@ impl Controller {
                 }
             }
         }
-        let (overridden, left_bond) = self
+        let bound = links
+            .iter()
+            .find(|link| link.name == interface && link.is_bond);
+        if let Some(runtime) = self.runtime.get_mut(interface) {
+            for entry in self.receipt.iter().filter(|e| e.binding == interface) {
+                let Some(link) = links.iter().find(|link| {
+                    link.ifindex == entry.link.ifindex && link.name == entry.link.name
+                }) else {
+                    continue;
+                };
+                let back_in_bond = match bound {
+                    Some(bound) => link.master == Some(bound.ifindex),
+                    None => true,
+                };
+                if !link.admin_up && back_in_bond {
+                    let key = (entry.link.ifindex, entry.link.name.clone());
+                    runtime.unconfirmed.remove(&key);
+                    runtime.left_bond.remove(&key);
+                }
+            }
+        }
+        let (overridden, left_bond, unconfirmed) = self
             .runtime
             .get(interface)
-            .map(|r| (r.overridden.clone(), r.left_bond.clone()))
+            .map(|r| {
+                (
+                    r.overridden.clone(),
+                    r.left_bond.clone(),
+                    r.unconfirmed.clone(),
+                )
+            })
             .unwrap_or_default();
         for action in discover(
             interface,
@@ -982,11 +1023,14 @@ impl Controller {
             &self.receipt,
             &overridden,
             &left_bond,
+            &unconfirmed,
             &host,
         ) {
             match action {
                 MemberAction::Redown { entry, key } => {
-                    self.redown(interface, &entry, key).await;
+                    if !self.redown(interface, &entry, key).await {
+                        return false;
+                    }
                 }
                 MemberAction::Overridden { entry, key } => {
                     // Another writer raised a held member: report it, stop
@@ -1006,24 +1050,44 @@ impl Controller {
                         .overridden
                         .insert(key);
                 }
-                MemberAction::TakeDown(entry) => self.take_down(entry).await,
+                MemberAction::TakeDown(entry) => {
+                    if !self.take_down(entry).await {
+                        return false;
+                    }
+                }
             }
         }
+        true
     }
 
     /// Take an owned member that was re-enslaved during the hold down
     /// again. Its receipt entry already exists and matches.
-    async fn redown(&mut self, interface: &str, entry: &OwnedLink, key: (u32, String)) {
-        let result = match self.fresh(&entry.link).await {
-            Ok(Some((identity, true))) if identity == entry.link => self
-                .links
-                .as_ref()
-                .expect("kernel handles are open")
-                .set_admin_up(entry.link.ifindex, false)
-                .await
-                .map_err(|e| e.to_string()),
-            Ok(_) => Err("link changed before the write".to_string()),
-            Err(error) => Err(error),
+    async fn redown(&mut self, interface: &str, entry: &OwnedLink, key: (u32, String)) -> bool {
+        let (result, ambiguous, stop) = match self.fresh(&entry.link).await {
+            Ok(Some((identity, false))) if identity == entry.link => {
+                // The dump saw it up, but it is already down now. No write is
+                // needed, and the success path ends both retry reasons.
+                (Ok(()), false, false)
+            }
+            Ok(Some((identity, true))) if identity == entry.link => {
+                let write = self
+                    .links
+                    .as_ref()
+                    .expect("kernel handles are open")
+                    .set_admin_up(entry.link.ifindex, false)
+                    .await;
+                let ambiguous = matches!(&write, Err(DataplaneError::Unconfirmed(_)));
+                (write.map_err(|e| e.to_string()), ambiguous, ambiguous)
+            }
+            Ok(_) => (
+                Err("link changed before the write".to_string()),
+                false,
+                false,
+            ),
+            Err(error) => {
+                let stop = matches!(error, DataplaneError::Unconfirmed(_));
+                (Err(error.to_string()), false, stop)
+            }
         };
         match result {
             Ok(()) => {
@@ -1035,14 +1099,26 @@ impl Controller {
                 );
                 if let Some(runtime) = self.runtime.get_mut(interface) {
                     runtime.left_bond.remove(&key);
+                    runtime.unconfirmed.remove(&key);
                 }
+                true
             }
-            Err(error) => self.fail(interface, &entry.link.name, &error),
+            Err(error) => {
+                if ambiguous {
+                    self.runtime
+                        .entry(interface.to_string())
+                        .or_default()
+                        .unconfirmed
+                        .insert(key);
+                }
+                self.fail(interface, &entry.link.name, &error);
+                !stop
+            }
         }
     }
 
     /// Publish the entry, re-read the link, then clear `IFF_UP`.
-    async fn take_down(&mut self, entry: OwnedLink) {
+    async fn take_down(&mut self, entry: OwnedLink) -> bool {
         self.receipt.push(entry.clone());
         if !self.persist() {
             self.receipt.pop();
@@ -1051,61 +1127,95 @@ impl Controller {
                 &entry.link.name,
                 "receipt publication failed",
             );
-            return;
+            return true;
         }
         let fresh = self.fresh(&entry.link).await;
-        let result = match fresh {
-            Ok(Some((identity, true))) if identity == entry.link => self
-                .links
-                .as_ref()
-                .expect("kernel handles are open")
-                .set_admin_up(entry.link.ifindex, false)
-                .await
-                .map_err(|e| e.to_string()),
-            Ok(_) => Err("link changed before the write".to_string()),
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(()) => info!(
-                reason = "held",
-                interface = %entry.binding,
-                member = %entry.link.name,
-                "core-isolation hold took a CE-facing member administratively down"
+        let (result, ambiguous, stop) = match fresh {
+            Ok(Some((identity, true))) if identity == entry.link => {
+                let write = self
+                    .links
+                    .as_ref()
+                    .expect("kernel handles are open")
+                    .set_admin_up(entry.link.ifindex, false)
+                    .await;
+                let ambiguous = matches!(&write, Err(DataplaneError::Unconfirmed(_)));
+                (write.map_err(|e| e.to_string()), ambiguous, ambiguous)
+            }
+            Ok(_) => (
+                Err("link changed before the write".to_string()),
+                false,
+                false,
             ),
             Err(error) => {
-                self.receipt.retain(|e| *e != entry);
-                self.persist();
+                let stop = matches!(error, DataplaneError::Unconfirmed(_));
+                (Err(error.to_string()), false, stop)
+            }
+        };
+        match result {
+            Ok(()) => {
+                if let Some(runtime) = self.runtime.get_mut(&entry.binding) {
+                    runtime
+                        .unconfirmed
+                        .remove(&(entry.link.ifindex, entry.link.name.clone()));
+                }
+                info!(
+                    reason = "held",
+                    interface = %entry.binding,
+                    member = %entry.link.name,
+                    "core-isolation hold took a CE-facing member administratively down"
+                );
+                true
+            }
+            Err(error) => {
+                if ambiguous {
+                    self.runtime
+                        .entry(entry.binding.clone())
+                        .or_default()
+                        .unconfirmed
+                        .insert((entry.link.ifindex, entry.link.name.clone()));
+                } else {
+                    self.receipt.retain(|e| *e != entry);
+                    self.persist();
+                }
                 self.fail(&entry.binding, &entry.link.name, &error);
+                !stop
             }
         }
     }
 
     /// Raise one entry through the safe rule and the fresh check; drop it
     /// once raised or found already up; keep it when ambiguous.
-    async fn release_entry(&mut self, entry: &OwnedLink, links: &[AdminLinkState]) {
+    async fn release_entry(&mut self, entry: &OwnedLink, links: &[AdminLinkState]) -> bool {
         let Some(host) = self.host.clone() else {
-            return;
+            return true;
         };
         match classify_entry(entry, &host, links) {
             Guard::ForeignBoot | Guard::Matched { admin_up: true, .. } => {
                 self.receipt.retain(|e| e != entry);
                 self.persist();
+                true
             }
             Guard::Matched {
                 admin_up: false,
                 ifindex,
             } => {
-                let raised = match self.fresh(&entry.link).await {
-                    Ok(Some((identity, false))) if identity == entry.link => self
-                        .links
-                        .as_ref()
-                        .expect("kernel handles are open")
-                        .set_admin_up(ifindex, true)
-                        .await
-                        .map_err(|e| e.to_string()),
-                    Ok(Some((identity, true))) if identity == entry.link => Ok(()),
-                    Ok(_) => Err("link changed before the write".to_string()),
-                    Err(error) => Err(error),
+                let (raised, stop) = match self.fresh(&entry.link).await {
+                    Ok(Some((identity, false))) if identity == entry.link => {
+                        let raised = self
+                            .links
+                            .as_ref()
+                            .expect("kernel handles are open")
+                            .set_admin_up(ifindex, true)
+                            .await;
+                        let stop = matches!(&raised, Err(DataplaneError::Unconfirmed(_)));
+                        (raised.map_err(|e| e.to_string()), stop)
+                    }
+                    Ok(Some((identity, true))) if identity == entry.link => (Ok(()), false),
+                    Ok(_) => (Err("link changed before the write".to_string()), false),
+                    Err(error) => {
+                        let stop = matches!(error, DataplaneError::Unconfirmed(_));
+                        (Err(error.to_string()), stop)
+                    }
                 };
                 match raised {
                     Ok(()) => {
@@ -1117,23 +1227,33 @@ impl Controller {
                         );
                         self.receipt.retain(|e| e != entry);
                         self.persist();
+                        true
                     }
-                    Err(error) => self.fail(&entry.binding, &entry.link.name, &error),
+                    Err(error) => {
+                        self.fail(&entry.binding, &entry.link.name, &error);
+                        !stop
+                    }
                 }
             }
             // Kept; `act` reports it.
-            Guard::Ambiguous(_) => {}
+            Guard::Ambiguous(_) => true,
         }
     }
 
     /// Re-read `link` (and its master) immediately before a write.
-    async fn fresh(&self, link: &LinkIdentity) -> Result<Option<(LinkIdentity, bool)>, String> {
-        let handle = self.links.as_ref().ok_or("netlink unavailable")?;
-        let Some(state) = handle.get(link.ifindex).await.map_err(|e| e.to_string())? else {
+    async fn fresh(
+        &self,
+        link: &LinkIdentity,
+    ) -> Result<Option<(LinkIdentity, bool)>, DataplaneError> {
+        let handle = self
+            .links
+            .as_ref()
+            .ok_or_else(|| DataplaneError::Other("netlink unavailable".to_string()))?;
+        let Some(state) = handle.get(link.ifindex).await? else {
             return Ok(None);
         };
         let master = match state.master {
-            Some(index) => handle.get(index).await.map_err(|e| e.to_string())?,
+            Some(index) => handle.get(index).await?,
             None => None,
         };
         Ok(Some((
@@ -1246,6 +1366,12 @@ impl Controller {
         if self.store.is_none() || !self.receipt_loaded || self.receipt.is_empty() {
             return;
         }
+        if !self.ensure_kernel() {
+            warn!(
+                "core-isolation shutdown release could not reopen the link connection; the stop hook or next start releases them"
+            );
+            return;
+        }
         let Some(links) = self.dump().await else {
             warn!(
                 "core-isolation shutdown release could not scan links; the stop hook or next start releases them"
@@ -1292,6 +1418,10 @@ pub(crate) enum MemberAction {
 /// was seen outside the bond during this hold, when re-enslaving raised it
 /// and it is taken down again. Not owned and up, not overridden this hold:
 /// take down. Not owned and down: left alone and not recorded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per independent piece of discovery state"
+)]
 pub(crate) fn discover(
     interface: &str,
     binding: &CoreIsolationBinding,
@@ -1299,6 +1429,7 @@ pub(crate) fn discover(
     receipt: &[OwnedLink],
     overridden: &BTreeSet<(u32, String)>,
     left_bond: &BTreeSet<(u32, String)>,
+    unconfirmed: &BTreeSet<(u32, String)>,
     host: &HostIdentity,
 ) -> Vec<MemberAction> {
     let members: Vec<&AdminLinkState> = match links.iter().find(|l| l.name == interface) {
@@ -1322,10 +1453,12 @@ pub(crate) fn discover(
                     && e.link == identity
             });
             match owned {
-                Some(entry) if left_bond.contains(&key) => Some(MemberAction::Redown {
-                    entry: entry.clone(),
-                    key,
-                }),
+                Some(entry) if left_bond.contains(&key) || unconfirmed.contains(&key) => {
+                    Some(MemberAction::Redown {
+                        entry: entry.clone(),
+                        key,
+                    })
+                }
                 Some(entry) => Some(MemberAction::Overridden {
                     entry: entry.clone(),
                     key,

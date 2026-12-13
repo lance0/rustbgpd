@@ -1184,3 +1184,93 @@ async fn vpn_and_labeled_json_extended_communities_round_trip() {
         "{row}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn family_advertised_pages_keep_source_peer_bare_while_received_and_best_restore_scope() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.vpn_table.lock().await = vec![proto::VpnRouteEntry {
+        afi_safi: "l3vpn_ipv4_unicast".into(),
+        route_distinguisher_str: "65000:1".into(),
+        prefix: "10.1.0.0/24".into(),
+        next_hop: "fe80::1".into(),
+        peer_address: "fe80::1".into(),
+        ..Default::default()
+    }];
+    *server.state.labeled_table.lock().await = vec![proto::LabeledRouteEntry {
+        afi_safi: "ipv4_labeled_unicast".into(),
+        prefix: "10.2.0.0/24".into(),
+        next_hop: "fe80::1".into(),
+        peer_address: "fe80::1".into(),
+        ..Default::default()
+    }];
+    *server.state.rtc_table.lock().await = vec![proto::RtcRouteEntry {
+        origin_as: 65001,
+        route_target: "65000:100".into(),
+        next_hop: "fe80::1".into(),
+        peer_address: "fe80::1".into(),
+        ..Default::default()
+    }];
+
+    for (family, marker) in [
+        ("vpn", "10.1.0.0/24"),
+        ("labeled", "10.2.0.0/24"),
+        ("rtc", "65000:100"),
+    ] {
+        // Advertised page: JSON neighbor header keeps the queried destination
+        // scope, while each route row's source peer_address stays bare.
+        let adv_json = run(
+            &server.addr,
+            &["--json", "rib", family, "advertised", "fe80::1%eth0"],
+        );
+        assert!(adv_json.status.success(), "{family}: {adv_json:?}");
+        let value: serde_json::Value = serde_json::from_slice(&adv_json.stdout).unwrap();
+        assert_eq!(value["view"], "advertised");
+        assert_eq!(value["neighbor"], "fe80::1%eth0");
+        assert_eq!(value["routes"][0]["peer_address"], "fe80::1", "{family}");
+
+        let adv_human = run(&server.addr, &["rib", family, "advertised", "fe80::1%eth0"]);
+        assert!(adv_human.status.success(), "{family}: {adv_human:?}");
+        let text = String::from_utf8(adv_human.stdout).unwrap();
+        let row = text
+            .lines()
+            .find(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("{family}: {text}"));
+        assert!(
+            row.contains("fe80::1") && !row.contains("fe80::1%eth0"),
+            "{family} advertised row stamped destination scope: {row}"
+        );
+
+        // Controls: received page and source-filtered best (paged + plain)
+        // restore the queried peer's scope onto rows.
+        for args in [
+            vec!["rib", family, "received", "fe80::1%eth0"],
+            vec!["rib", family, "--neighbor", "fe80::1%eth0", "--limit", "10"],
+            vec!["rib", family, "--neighbor", "fe80::1%eth0"],
+        ] {
+            let json_out = run(&server.addr, &[&["--json"], &args[..]].concat());
+            assert!(json_out.status.success(), "{family} {args:?}: {json_out:?}");
+            let value: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+            let row_val = if value.is_array() {
+                &value[0]
+            } else {
+                &value["routes"][0]
+            };
+            assert_eq!(row_val["peer_address"], "fe80::1%eth0", "{family} {args:?}");
+
+            let human_out = run(&server.addr, &args);
+            assert!(
+                human_out.status.success(),
+                "{family} {args:?}: {human_out:?}"
+            );
+            let text = String::from_utf8(human_out.stdout).unwrap();
+            let row = text
+                .lines()
+                .find(|line| line.contains(marker))
+                .unwrap_or_else(|| panic!("{family} {args:?}: {text}"));
+            assert!(
+                row.contains("fe80::1%eth0"),
+                "{family} {args:?} control should keep scoped address: {row}"
+            );
+        }
+    }
+}

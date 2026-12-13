@@ -122,6 +122,59 @@ table_id = 5000
 }
 
 #[test]
+fn evpn_ip_vrf_rejects_invalid_kernel_device_names() {
+    for bad in [
+        "0123456789abcdef",
+        "vrf/1",
+        "vrf:1",
+        "vrf 1",
+        "vrf1 ",
+        ".",
+        "..",
+    ] {
+        let bad_vrf = evpn_toml_with(&format!(
+            r#"
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = {bad:?}
+l3vxlan_device = "vni5000"
+table_id = 5000
+"#
+        ));
+        let err = parse(&bad_vrf).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidEvpnIpVrf { .. }),
+            "expected InvalidEvpnIpVrf for vrf_device {bad:?}, got {err:?}"
+        );
+
+        let bad_l3 = evpn_toml_with(&format!(
+            r#"
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = {bad:?}
+table_id = 5000
+"#
+        ));
+        let err = parse(&bad_l3).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidEvpnIpVrf { .. }),
+            "expected InvalidEvpnIpVrf for l3vxlan_device {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
 fn evpn_ip_vrf_gateway_ip_mode_requires_linked_l2vni() {
     // gateway_ip on an IP-VRF with no [[evpn_instances]].ip_vrf link
     // is rejected at load (ADR-0087 decision 3).

@@ -1147,6 +1147,109 @@ fn eor_grace_time_above_the_ceiling_is_an_advisory_not_an_error() {
     assert!(text.contains("gr_stale_routes_time"), "{text}");
 }
 
+#[test]
+fn inert_gr_timers_with_graceful_restart_off_are_advisories() {
+    // 1. Direct neighbor setting all three keys with graceful_restart = false.
+    let direct = parse(&gr_toml(
+        "graceful_restart = false\nllgr_stale_time = 300\ngr_peer_restart_time_max = 600\ngr_stale_routes_time = 180",
+    ))
+    .unwrap();
+    let direct_advisories: Vec<String> = direct
+        .advisories()
+        .into_iter()
+        .filter(|a| a.headline.contains("graceful_restart is false"))
+        .map(|a| a.one_line())
+        .collect();
+    assert_eq!(direct_advisories.len(), 1, "{direct_advisories:?}");
+    assert!(
+        direct_advisories[0].contains("10.0.0.2")
+            && direct_advisories[0].contains("llgr_stale_time")
+            && direct_advisories[0].contains("gr_peer_restart_time_max")
+            && direct_advisories[0].contains("gr_stale_routes_time"),
+        "{}",
+        direct_advisories[0]
+    );
+
+    // 2. Peer group with graceful_restart = false + timer, plus a neighbor
+    // inheriting graceful_restart = false while setting its own timer, plus
+    // a neighbor overriding graceful_restart = true (no advisory for it).
+    let grouped = parse(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.no_gr]
+graceful_restart = false
+gr_stale_routes_time = 180
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "no_gr"
+llgr_stale_time = 300
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "no_gr"
+graceful_restart = true
+llgr_stale_time = 300
+"#,
+    )
+    .unwrap();
+    let grouped_advisories: Vec<String> = grouped
+        .advisories()
+        .into_iter()
+        .filter(|a| a.headline.contains("graceful_restart is false"))
+        .map(|a| a.one_line())
+        .collect();
+    assert_eq!(grouped_advisories.len(), 2, "{grouped_advisories:?}");
+    assert!(
+        grouped_advisories
+            .iter()
+            .any(|t| t.contains("no_gr") && t.contains("gr_stale_routes_time")),
+        "{grouped_advisories:?}"
+    );
+    assert!(
+        grouped_advisories
+            .iter()
+            .any(|t| t.contains("10.0.0.2") && t.contains("llgr_stale_time")),
+        "{grouped_advisories:?}"
+    );
+    assert!(
+        grouped_advisories.iter().all(|t| !t.contains("10.0.0.3")),
+        "neighbor overriding graceful_restart = true must not trigger an advisory: {grouped_advisories:?}"
+    );
+
+    // 3. Negative cases: GR enabled (default), or GR disabled with llgr_stale_time = 0.
+    let enabled = parse(&gr_toml(
+        "llgr_stale_time = 300\ngr_peer_restart_time_max = 600\ngr_stale_routes_time = 180",
+    ))
+    .unwrap();
+    assert!(
+        enabled
+            .advisories()
+            .iter()
+            .all(|a| !a.headline.contains("graceful_restart is false")),
+        "{:?}",
+        enabled.advisories()
+    );
+    let llgr_zero = parse(&gr_toml("graceful_restart = false\nllgr_stale_time = 0")).unwrap();
+    assert!(
+        llgr_zero
+            .advisories()
+            .iter()
+            .all(|a| !a.headline.contains("graceful_restart is false")),
+        "{:?}",
+        llgr_zero.advisories()
+    );
+}
+
 fn render_family_error(source: &str, error: &ConfigError) -> String {
     crate::config::diagnostic::render_diagnostic(source, "config.toml", error)
         .expect("family errors name a source location")

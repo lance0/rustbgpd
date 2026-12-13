@@ -935,7 +935,7 @@ async fn vpn_pages_preserve_raw_rd_identity_across_continuation_and_filtering() 
 }
 
 #[tokio::test]
-async fn raw_page_filters_preserve_rd_and_rt_encoding_and_reject_non_targets() {
+async fn raw_page_filters_preserve_rd_and_rt_encoding_and_reject_malformed_hex() {
     let peer = "192.0.2.1".parse().unwrap();
     let (mut route, ..) = non_unicast_routes(peer);
     let raw = "0x00020000fde80064";
@@ -996,12 +996,19 @@ async fn raw_page_filters_preserve_rd_and_rt_encoding_and_reject_non_targets() {
         parse_family_route_target("RT:65000:100").unwrap(),
         parse_family_route_target("0x02020000fde80064").unwrap()
     );
-    for invalid in [
-        "0x00030000fde80064",
-        "0xffff0000fde80064",
-        "0xzz020000fde80064",
-        "0x0202",
+    // Any /96 membership the list prints can select itself, also when it is
+    // not a Route Target.
+    for (text, raw) in [
+        ("0x00030000fde80064", 0x0003_0000_fde8_0064),
+        ("0xffff0000fde80064", 0xffff_0000_fde8_0064),
     ] {
+        assert_eq!(
+            parse_family_route_target(text).unwrap(),
+            Some(raw),
+            "{text}"
+        );
+    }
+    for invalid in ["0xzz020000fde80064", "0x0202"] {
         assert!(parse_family_route_target(invalid).is_err(), "{invalid}");
     }
     assert!(parse_family_rd("0x00").is_err());

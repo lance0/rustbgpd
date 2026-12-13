@@ -2439,8 +2439,10 @@ pub async fn vpn_page(
     let mut response = read_rpc("ListVpnRibRoutes", client.list_vpn_rib_routes(request))
         .await?
         .into_inner();
-    for route in &mut response.routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+    if view != crate::proto::FamilyRouteView::Advertised as i32 {
+        for route in &mut response.routes {
+            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+        }
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2476,8 +2478,10 @@ pub async fn labeled_page(
     )
     .await?
     .into_inner();
-    for route in &mut response.routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+    if view != crate::proto::FamilyRouteView::Advertised as i32 {
+        for route in &mut response.routes {
+            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+        }
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2510,8 +2514,10 @@ pub async fn rtc_page(
     let mut response = read_rpc("ListRtcRibRoutes", client.list_rtc_rib_routes(request))
         .await?
         .into_inner();
-    for route in &mut response.routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+    if view != crate::proto::FamilyRouteView::Advertised as i32 {
+        for route in &mut response.routes {
+            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+        }
     }
     if json {
         output::print_json_pretty(&family_page_json(

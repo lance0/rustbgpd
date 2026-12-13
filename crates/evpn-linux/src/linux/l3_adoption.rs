@@ -131,12 +131,27 @@ pub(crate) fn classify_adoption_route(
         vrf_id,
         prefix,
         route: AdoptedL3Route {
+            metric: route_metric(msg),
+            tos: msg.header.tos,
             table_id,
             l3vxlan_ifindex,
             next_hop,
             next_hops,
         },
     }
+}
+
+fn route_metric(msg: &RouteMessage) -> u32 {
+    msg.attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::Priority(metric) => Some(*metric),
+            _ => None,
+        })
+        .unwrap_or(match msg.header.address_family {
+            AddressFamily::Inet6 => 1024,
+            _ => 0,
+        })
 }
 
 /// ADR-0079 route marker: `RTPROT_BGP` and `RTNH_F_ONLINK` together.
@@ -709,6 +724,8 @@ fn ingest_prior_route(
         PriorTableRoute::Foreign
     } else if let Some((next_hops, l3vxlan_ifindex)) = extract_route_targets(route_msg) {
         PriorTableRoute::Exact(AdoptedL3Route {
+            metric: 0,
+            tos: 0,
             table_id,
             l3vxlan_ifindex,
             next_hop: next_hops[0],
@@ -923,6 +940,8 @@ mod tests {
                 vrf_id: vrf_id(101),
                 prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
                 route: AdoptedL3Route {
+                    metric: 0,
+                    tos: 0,
                     table_id: 201,
                     l3vxlan_ifindex: 42,
                     next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
@@ -947,6 +966,8 @@ mod tests {
                 vrf_id: vrf_id(101),
                 prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
                 route: AdoptedL3Route {
+                    metric: 0,
+                    tos: 0,
                     table_id: 201,
                     l3vxlan_ifindex: 42,
                     next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
@@ -1715,6 +1736,8 @@ mod tests {
         assert_eq!(
             out.prior_table_routes.get(&(201, v4_prefix())),
             Some(&PriorTableRoute::Exact(AdoptedL3Route {
+                metric: 0,
+                tos: 0,
                 table_id: 201,
                 l3vxlan_ifindex: 42,
                 next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),

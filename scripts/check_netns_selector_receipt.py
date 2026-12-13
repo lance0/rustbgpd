@@ -26,6 +26,7 @@ VRF = (
     "l3_multipath", "managed_ip_vrf_ready", "l3_all_active_writer",
     "foreign_state_l3", "l3_route_event", "l3_single_path_cycle",
     "l3_foreign_route_cycle", "l3_router_mac_fdb_drift", "route_dump_skip_decision",
+    "first_install_exclusive",
 )
 
 

@@ -1623,7 +1623,7 @@ _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque continuation token; restart after a route table change]:family_page_token:_default' \
-'--route-target=[Exact full Route Target membership (text or 0x plus 16 raw hex digits)]:ROUTE_TARGET:_default' \
+'--route-target=[Exact full RT membership; any form ListRtcRibRoutes prints]:ROUTE_TARGET:_default' \
 '--origin-as=[Membership origin AS]:ORIGIN_AS:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -1660,7 +1660,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json)]:MAJOR:(1)' \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque continuation token; restart after a route table change]:family_page_token:_default' \
-'--route-target=[Exact full Route Target membership (text or 0x plus 16 raw hex digits)]:ROUTE_TARGET:_default' \
+'--route-target=[Exact full RT membership; any form ListRtcRibRoutes prints]:ROUTE_TARGET:_default' \
 '--origin-as=[Membership origin AS]:ORIGIN_AS:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
@@ -1682,7 +1682,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json)]:MAJOR:(1)' \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque continuation token; restart after a route table change]:family_page_token:_default' \
-'--route-target=[Exact full Route Target membership (text or 0x plus 16 raw hex digits)]:ROUTE_TARGET:_default' \
+'--route-target=[Exact full RT membership; any form ListRtcRibRoutes prints]:ROUTE_TARGET:_default' \
 '--origin-as=[Membership origin AS]:ORIGIN_AS:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \

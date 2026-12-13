@@ -871,12 +871,31 @@ impl VrpManager {
     /// panic while staging leaves every per-cache set and both published
     /// tables exactly as they were before the update.
     async fn handle_accepted_update(&mut self, update: VrpUpdate, accepted: Accepted) {
-        let staged = self.stage(canonical_update(update), Some(accepted));
-        let server = staged.server;
-        let ready = staged.vrps.is_some();
-        self.distribute(staged).await;
+        let server = if let VrpUpdate::IncrementalUpdate {
+            server,
+            announced,
+            withdrawn,
+            aspa_announced,
+            aspa_withdrawn,
+        } = &update
+            && announced.is_empty()
+            && withdrawn.is_empty()
+            && aspa_announced.is_empty()
+            && aspa_withdrawn.is_empty()
+            && let Some(table) = self.server_tables.get_mut(server)
+        {
+            // Only renew an existing contribution. Even an empty first
+            // table must still initialize both published snapshots.
+            Self::accept(table, self.cache_inventory.states.get_mut(server), accepted);
+            *server
+        } else {
+            let staged = self.stage(canonical_update(update), Some(accepted));
+            let server = staged.server;
+            self.distribute(staged).await;
+            server
+        };
         if let Some(observer) = &self.readiness_observer {
-            self.observe(|| observer(server, ready));
+            self.observe(|| observer(server, true));
         }
     }
 
@@ -1080,6 +1099,24 @@ impl VrpManager {
         }
     }
 
+    fn accept(
+        table: &mut ServerVrpTable,
+        state: Option<&mut InternalCacheState>,
+        mut accepted: Accepted,
+    ) {
+        // The delta's withdrawals are applied; only its announcements
+        // stay charged with the table.
+        accepted.charge.release_withdrawn();
+        match &mut table.charge {
+            Some(held) => held.absorb(accepted.charge),
+            held => *held = Some(accepted.charge),
+        }
+        table.expires_at = Some(accepted.expires_at);
+        if let Some(state) = state {
+            state.accepted = Some(accepted.metadata);
+        }
+    }
+
     /// Install a staged update. Only map inserts and removals: nothing here
     /// can panic part-way, so the per-cache sets and the published tables
     /// always describe one accepted state.
@@ -1114,23 +1151,12 @@ impl VrpManager {
                 }
                 // Every data update arrives with its acceptance; only a
                 // removal is staged without one.
-                if let Some(Accepted {
-                    mut charge,
-                    expires_at,
-                    metadata,
-                }) = accepted
-                {
-                    // The delta's withdrawals are applied; only its
-                    // announcements stay charged with the table.
-                    charge.release_withdrawn();
-                    match &mut table.charge {
-                        Some(held) => held.absorb(charge),
-                        held => *held = Some(charge),
-                    }
-                    table.expires_at = Some(expires_at);
-                    if let Some(state) = self.cache_inventory.states.get_mut(&server) {
-                        state.accepted = Some(metadata);
-                    }
+                if let Some(accepted) = accepted {
+                    Self::accept(
+                        &mut table,
+                        self.cache_inventory.states.get_mut(&server),
+                        accepted,
+                    );
                 }
                 self.server_tables.insert(server, table);
                 if !incremental && self.cache_inventory.resync_pending.remove(&server) {
@@ -1384,6 +1410,61 @@ mod tests {
             assert_error(&CacheQueryError),
             "RPKI cache inventory actor is unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_serial_advances_epoch_and_expiry_without_staging_tables() {
+        use std::sync::atomic::Ordering;
+
+        let (rib_tx, mut rib_rx) = mpsc::channel(4);
+        let (aspa_tx, mut aspa_rx) = mpsc::channel(4);
+        let mut mgr = manager(rib_tx)
+            .with_aspa_tx(aspa_tx)
+            .with_test_precommit_panic_on(10);
+        let server = server1();
+        mgr.apply(VrpUpdate::FullTable {
+            server,
+            entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_496)],
+            aspa_records: vec![AspaRecord {
+                customer_asn: 64_496,
+                provider_asns: vec![64_497],
+            }],
+        })
+        .await;
+        rib_rx.try_recv().unwrap();
+        aspa_rx.try_recv().unwrap();
+        // The existing precommit countdown decrements once per staged
+        // data update, before cloning either per-cache table.
+        let stages = |mgr: &VrpManager| {
+            10 - mgr
+                .test_precommit_panic_on
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed)
+        };
+        assert_eq!(stages(&mgr), 1);
+        let accepted_at = Instant::now();
+        let expires_at = TokioInstant::now() + Duration::from_secs(120);
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Incremental {
+            server,
+            announced: vec![],
+            withdrawn: vec![],
+            aspa_announced: vec![],
+            aspa_withdrawn: vec![],
+            charge: test_charge(),
+            version: 2,
+            session_id: 7,
+            serial: 2,
+            accepted_at,
+            expires_at,
+        })
+        .await;
+        let accepted = mgr.cache_list().rows[0].accepted.clone().unwrap();
+        assert_eq!(accepted.serial, Some(2));
+        assert_eq!((accepted.vrp_v4_count, accepted.aspa_count), (1, 1));
+        assert_eq!(mgr.server_tables[&server].expires_at, Some(expires_at));
+        assert!(rib_rx.is_empty() && aspa_rx.is_empty());
+        assert_eq!(stages(&mgr) - 1, 0, "empty delta staged a full table copy");
     }
 
     #[tokio::test]

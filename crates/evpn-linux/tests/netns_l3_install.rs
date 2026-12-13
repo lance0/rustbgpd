@@ -2568,6 +2568,171 @@ async fn route_dump_skip_decision() {
     assert_eq!(presence, Present, "route skipped by an IPv4 read");
 }
 
+/// A first install must use exclusive create, so a route that the full
+/// read hid but the kernel still has is not overwritten. Covers IPv4 and
+/// IPv6, one path and several paths.
+#[tokio::test]
+async fn linux_exclusive_create_keeps_hidden_routes() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("first-exclusive");
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]);
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, mac);
+        run_inner(&ns, "linux_exclusive_create_keeps_hidden_routes");
+        return;
+    }
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let vrf_ifindex: u32 = std::fs::read_to_string("/sys/class/net/vrf-test/ifindex")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let l3vxlan_ifindex = read_l3vxlan_ifindex();
+    let mut dp = LinuxDataplane::connect().await.expect("netlink connect");
+    ip("-6 addr add 2001:db8:a::1/64 dev l3vxlan-test");
+    let table = TABLE_ID.to_string();
+    let v6 = "2001:db8:20::/64";
+    let cases = [
+        (
+            "ipv4-one",
+            "198.51.100.0/24 dev l3vxlan-test proto bgp",
+            "198.51.100.0/24",
+            vec!["10.0.0.99".parse().unwrap()],
+            v4_prefix([198, 51, 100, 0], 24),
+            false,
+        ),
+        (
+            "ipv6-one",
+            "2001:db8:20::/64 dev l3vxlan-test proto bgp",
+            v6,
+            vec!["2001:db8:a::99".parse().unwrap()],
+            rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+                v6.split('/').next().unwrap().parse().unwrap(),
+                64,
+            )),
+            true,
+        ),
+        (
+            "ipv4-many",
+            "203.0.113.0/24 table 200 proto bgp nexthop dev l3vxlan-test nexthop dev l3vxlan-test",
+            "203.0.113.0/24",
+            vec!["10.0.0.98".parse().unwrap(), "10.0.0.99".parse().unwrap()],
+            v4_prefix([203, 0, 113, 0], 24),
+            false,
+        ),
+        (
+            "ipv6-many",
+            "2001:db8:21::/64 table 200 proto bgp nexthop via 2001:db8:a::98 dev l3vxlan-test nexthop via 2001:db8:a::99 dev l3vxlan-test",
+            "2001:db8:21::/64",
+            vec![
+                "2001:db8:a::98".parse().unwrap(),
+                "2001:db8:a::99".parse().unwrap(),
+            ],
+            rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+                "2001:db8:21::".parse().unwrap(),
+                64,
+            )),
+            true,
+        ),
+    ];
+    for (name, spec, route, hops, prefix, v6flag) in cases {
+        let family = if v6flag { "-6" } else { "-4" };
+        if spec.contains("table") {
+            ip(&format!("{family} route add {spec}"));
+        } else {
+            ip(&format!("{family} route add {spec} table {table}"));
+        }
+        let op = if hops.len() == 1 {
+            DataplaneOp::AddRemoteIpRoute {
+                vrf_id,
+                prefix,
+                table_id: TABLE_ID,
+                l3vxlan_ifindex,
+                next_hop: hops[0],
+                router_mac: MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]),
+            }
+        } else {
+            DataplaneOp::AddRemoteIpRouteEcmp {
+                vrf_id,
+                prefix,
+                table_id: TABLE_ID,
+                l3vxlan_ifindex,
+                next_hops: hops.clone(),
+                router_mac: MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]),
+            }
+        };
+        let created = dp.add_missing_ip_route(&op).await.unwrap();
+        assert!(!created, "{name}: exclusive create must see EEXIST");
+        let shown = shell_capture("ip", &[family, "route", "show", "table", &table]);
+        assert!(shown.contains(route), "{name}: route disappeared: {shown}");
+        assert!(
+            shown.contains("proto bgp"),
+            "{name}: route replaced: {shown}"
+        );
+        let mut live = rustbgpd_evpn_linux::l3_adoption::L3AdoptionDump::default();
+        live.vrf_ifindexes.insert(TABLE_ID, vrf_ifindex);
+        let row = rustbgpd_evpn_linux::l3_adoption::L3RowKey::Route((TABLE_ID, prefix));
+        let settled = dp.lookup_l3_row(vrf_id, row, &mut live).await.unwrap();
+        assert!(
+            settled || live.foreign_in_lookup.contains(&row),
+            "{name}: lookup unsettled"
+        );
+        assert!(
+            live.foreign_in_lookup.contains(&row),
+            "{name}: foreign route was not classified foreign"
+        );
+        if spec.contains("table") {
+            ip(&format!("{family} route del {spec}"));
+        } else {
+            ip(&format!("{family} route del {spec} table {table}"));
+        }
+    }
+
+    // A marked route at a better metric can hide another program's route at
+    // our metric. The lookup must carry the metric so the caller can tell.
+    let dual = "2001:db8:22::/64";
+    ip(&format!(
+        "-6 route add {dual} via 2001:db8:a::99 dev l3vxlan-test proto bgp onlink metric 100 table {table}"
+    ));
+    ip(&format!(
+        "-6 route add {dual} via 2001:db8:a::100 dev l3vxlan-test proto static metric 1024 table {table}"
+    ));
+    let dual_prefix = rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+        "2001:db8:22::".parse().unwrap(),
+        64,
+    ));
+    let op = DataplaneOp::AddRemoteIpRoute {
+        vrf_id,
+        prefix: dual_prefix,
+        table_id: TABLE_ID,
+        l3vxlan_ifindex,
+        next_hop: "2001:db8:a::99".parse().unwrap(),
+        router_mac: MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]),
+    };
+    assert!(!dp.add_missing_ip_route(&op).await.unwrap());
+    let mut live = rustbgpd_evpn_linux::l3_adoption::L3AdoptionDump::default();
+    live.vrf_ifindexes.insert(TABLE_ID, vrf_ifindex);
+    let row = rustbgpd_evpn_linux::l3_adoption::L3RowKey::Route((TABLE_ID, dual_prefix));
+    assert!(dp.lookup_l3_row(vrf_id, row, &mut live).await.unwrap());
+    assert_eq!(
+        live.routes
+            .get(&(vrf_id, dual_prefix))
+            .map(|route| route.metric),
+        Some(100),
+        "the lookup must carry the metric of the route it found"
+    );
+    assert!(live.foreign_in_lookup.is_empty());
+    ip(&format!(
+        "-6 route del {dual} dev l3vxlan-test proto static metric 1024 table {table}"
+    ));
+    ip(&format!(
+        "-6 route del {dual} dev l3vxlan-test proto bgp metric 100 table {table}"
+    ));
+}
+
 /// Whether `report` holds `prefix` as a local route of `vrf_id`. `None` if
 /// this pass has no route read.
 fn advertises(

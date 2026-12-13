@@ -55,6 +55,7 @@ bash crates/evpn-linux/tests/docker/run-netns-tests.sh vlan_local_mac_attributio
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh svd_fdb_vni # LAN-64 SVD explicit FDB VNI proof
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_multipath # LAN-70 L3VNI multipath/FDB-NHG proof
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_all_active_writer # LAN-76 all-active Type 5 L3 writer proof
+bash crates/evpn-linux/tests/docker/run-netns-tests.sh first_install_exclusive # first Type 5 install never replaces a hidden route
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_single_path_cycle # route/neighbor/FDB lifecycle (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_foreign_route_cycle # foreign route preservation (VRF)
 bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_router_mac_fdb_drift # L3 Router-MAC FDB drift repair (VRF)
@@ -100,6 +101,7 @@ caches across runs.
 | `svd_flood_list` | `linux_reconcile_programs_svd_flood_rows_per_vni` | The same flood rows on an SVD port, scoped per VNI with `src_vni` |
 | `l3_multipath` | `l3vxlan_all_active_multipath_kernel_shape` | LAN-70 L3VNI route multipath acceptance, same-MAC FDB collapse, and FDB-NHG lifecycle |
 | `l3_all_active_writer` | `linux_reconcile_actor_installs_and_withdraws_all_active_l3_writer` | LAN-76 production actor all-active Type 5 writer install + withdraw proof. The selector is a prefix, `linux_reconcile_actor_`, so it also runs the other actor tests of this file, for example the withdrawal of a local route behind a filtered route |
+| `first_install_exclusive` | `linux_exclusive_create_keeps_hidden_routes` | First Type 5 install uses exclusive create; hidden foreign routes on IPv4/IPv6 single and multipath stay; the keyed lookup classifies them foreign |
 | `l3_single_path_cycle` | `linux_dataplane_installs_and_withdraws_l3_triple` | Single-path route, neighbor, and FDB install/withdraw lifecycle |
 | `l3_foreign_route_cycle` | `linux_dataplane_foreign_route_survives_l3_cycle` | Foreign route preserved through an independent L3 lifecycle |
 | `l3_router_mac_fdb_drift` | `linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows` | Keyed lookup confirmation and drift repair of deleted or kind-mismatched single-destination and group-backed L3 Router-MAC FDB rows |

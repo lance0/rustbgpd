@@ -54,7 +54,9 @@ use std::sync::Arc;
 
 use rustbgpd_wire::attribute::{AsPath, MpReachNlri, MpUnreachNlri, PathAttribute};
 use rustbgpd_wire::capability::{AddPathMode, Afi, Capability, Safi};
-use rustbgpd_wire::constants::{EXTENDED_MAX_MESSAGE_LEN, HEADER_LEN, attr_flags, attr_type};
+use rustbgpd_wire::constants::{
+    EXTENDED_MAX_MESSAGE_LEN, HEADER_LEN, attr_flags, attr_type, capability_code,
+};
 use rustbgpd_wire::header::{BgpHeader, MessageType};
 use rustbgpd_wire::nlri::Prefix;
 use rustbgpd_wire::open::OpenMessage;
@@ -921,11 +923,11 @@ fn unicast_families(open: &OpenMessage) -> BTreeSet<Fam> {
     let mut families = BTreeSet::new();
     let mut saw_mp = false;
     for capability in &open.capabilities {
-        if let Capability::MultiProtocol { afi, safi } = capability {
-            saw_mp = true;
-            if let Some(fam) = Fam::from_afi_safi(*afi, *safi) {
-                families.insert(fam);
-            }
+        saw_mp |= capability.code() == capability_code::MULTI_PROTOCOL;
+        if let Capability::MultiProtocol { afi, safi } = capability
+            && let Some(fam) = Fam::from_afi_safi(*afi, *safi)
+        {
+            families.insert(fam);
         }
     }
     if !saw_mp {
@@ -2461,5 +2463,33 @@ mod tests {
         capture.extend(route_monitoring(&info, &eor_v4()));
         let file = write_capture(&capture);
         assert_eq!(from_bmp(&opts(file.path(), &[])), EXIT_OK);
+    }
+
+    #[test]
+    fn unmodeled_mp_capability_suppresses_implicit_ipv4_unicast() {
+        // SR Policy (AFI=1, SAFI=73) is not modeled in `Afi`/`Safi`, so wire
+        // decoding produces `Capability::Unknown { code: 1, data: [0, 1, 0, 73] }`.
+        let sr_policy_open = open_pdu(
+            65001,
+            vec![Capability::Unknown {
+                code: rustbgpd_wire::constants::capability_code::MULTI_PROTOCOL,
+                data: vec![0, 1, 0, 73].into(),
+            }],
+        );
+        let decoded = parse_open_pdu(&mut Cursor::new(&sr_policy_open)).unwrap();
+        assert_eq!(
+            unicast_families(&decoded),
+            BTreeSet::new(),
+            "an OPEN advertising only an unmodeled MP family must not imply IPv4 unicast"
+        );
+
+        // Control: an OPEN with no MP capability at all still implies IPv4 unicast (RFC 4760 §8).
+        let legacy_open = open_pdu(65001, vec![]);
+        let decoded_legacy = parse_open_pdu(&mut Cursor::new(&legacy_open)).unwrap();
+        assert_eq!(
+            unicast_families(&decoded_legacy),
+            BTreeSet::from([Fam::V4Unicast]),
+            "an OPEN without any MP capability must still imply IPv4 unicast"
+        );
     }
 }
