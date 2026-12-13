@@ -345,6 +345,99 @@ async fn departing_established_waiter_releases_after_plain_or_gr_teardown() {
     }
 }
 
+#[test]
+fn departing_waiter_releases_grouped_routes_while_flowspec_delivery_is_pending() {
+    use super::lifecycle::test_session_routes_received;
+    use crate::update::ExactExportKey;
+    use rustbgpd_wire::{FlowSpecComponent, FlowSpecPrefix};
+
+    // Same unicast selection with and without enough unrelated keys to
+    // page the departing waiter's fanout. Only client 2 supplied the rows.
+    for rules in [0, 20] {
+        let waiter = peer(1);
+        let (_, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(config(Duration::from_mins(1), &[waiter]));
+        manager.handle_update(gr_context(waiter, 1, false, vec![FAMILY]));
+        let (tx, _rx) = mpsc::channel(32);
+        let families = vec![FAMILY, (Afi::Ipv4, Safi::FlowSpec)];
+        manager.handle_update(peer_up_with_families(waiter, 1, tx, families));
+        let routes: Vec<_> = (1..=3)
+            .map(|i| make_indexed_route(i, Ipv4Addr::new(10, 0, 0, 2)))
+            .collect();
+        let refused = ExactExportKey::Unicast(routes[0].prefix, 0);
+        let allowed = [routes[1].prefix, routes[2].prefix];
+        let mut clients = Vec::new();
+        for client in (2..=17).map(peer) {
+            let encoder = super::exportability::MockExactExportEncoder::accepting(1);
+            encoder.set_profile(1, [refused.clone()]);
+            manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                peer: client,
+                session_id: 2,
+                encoder,
+            });
+            let (tx, rx) = mpsc::channel(8);
+            manager.handle_update(peer_up(client, 2, tx));
+            clients.push((client, rx));
+        }
+        manager.handle_update(test_session_routes_received(peer(2), 2, routes));
+        if rules != 0 {
+            let mut input = test_session_routes_received(waiter, 1, Vec::new());
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut input
+            else {
+                unreachable!()
+            };
+            for i in 0..rules {
+                let mut rule = make_flowspec_route(Ipv4Addr::new(10, 0, 0, 1));
+                let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, i), 32);
+                rule.rule.components = vec![FlowSpecComponent::DestinationPrefix(
+                    FlowSpecPrefix::V4(prefix),
+                )];
+                flowspec_announced.push(rule);
+            }
+            manager.handle_update(input);
+        }
+        drain_route_chunks(&mut manager);
+        assert!(manager.selection_convergence_held(FAMILY));
+        assert!(clients.iter().all(|(_, rx)| rx.is_empty()));
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: waiter,
+            session_id: 1,
+        });
+        assert_eq!(manager.source_departure.is_some(), rules != 0);
+        assert!(!manager.selection_convergence_held(FAMILY));
+        let gid = manager.grouped_member_of(peer(2)).unwrap();
+        for &mut (client, ref mut rx) in &mut clients {
+            assert_eq!(manager.grouped_member_of(client), Some(gid));
+            let mut seen = Vec::new();
+            let mut markers = Vec::new();
+            while let Ok(update) = rx.try_recv() {
+                assert!(markers.is_empty(), "output after End-of-RIB");
+                assert_eq!(update.withdraw, []);
+                for (i, route) in update.announce.iter().enumerate() {
+                    if update.announces(i) {
+                        seen.push(route.prefix);
+                    }
+                }
+                markers.extend(update.end_of_rib.iter().copied());
+            }
+            let expected: &[_] = if client == peer(2) { &[] } else { &allowed };
+            seen.sort_unstable();
+            assert_eq!(seen, expected);
+            assert_eq!(markers, [FAMILY]);
+            assert_eq!(
+                manager.grouped_advertised_count(client),
+                Some(expected.len())
+            );
+            assert!(!manager.dirty_peers.contains(&client));
+        }
+        super::drain_source_departure(&mut manager);
+        assert!(clients.iter().all(|(_, rx)| rx.is_empty()));
+    }
+}
+
 #[tokio::test]
 async fn dormant_observer_does_not_get_duplicate_eor_after_later_hold() {
     let a = peer(1);
@@ -478,7 +571,23 @@ async fn stage_gr_context_with(
     peer_restart_state: bool,
     peer_gr_families: Vec<(Afi, Safi)>,
 ) {
-    tx.send(RibUpdate::SetPeerGracefulRestartContext {
+    tx.send(gr_context(
+        peer,
+        session_id,
+        peer_restart_state,
+        peer_gr_families,
+    ))
+    .await
+    .unwrap();
+}
+
+fn gr_context(
+    peer: PeerId,
+    session_id: u64,
+    peer_restart_state: bool,
+    peer_gr_families: Vec<(Afi, Safi)>,
+) -> RibUpdate {
+    RibUpdate::SetPeerGracefulRestartContext {
         peer,
         session_id,
         peer_restart_state,
@@ -488,9 +597,7 @@ async fn stage_gr_context_with(
         peer_enhanced_refresh: true,
         peer_llgr_families: Vec::new(),
         local_llgr_stale_time: 0,
-    })
-    .await
-    .unwrap();
+    }
 }
 
 /// Stage a GR-capable OPEN context whose session negotiated only plain
