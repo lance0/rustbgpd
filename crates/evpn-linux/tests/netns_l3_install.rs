@@ -2096,6 +2096,143 @@ fn assert_adopted_triple(mac: MacAddress) {
 
 /// A stale startup definition can adopt rows by device name before the
 /// corrected VNI is Ready. Keep forwarding until that successor claims them.
+/// An external delete of an L3 nexthop group, or of all nexthops, must
+/// not leave a prefix permanently uninstalled: the retry backoff plus the
+/// periodic group repair installs it without another route change.
+#[tokio::test]
+async fn linux_reconcile_actor_repairs_l3_nhg_after_external_delete() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 test");
+        return;
+    }
+    let test_name = "linux_reconcile_actor_repairs_l3_nhg_after_external_delete";
+    if !is_inner() {
+        for case in ["withdraw", "flush"] {
+            let ns = NetnsFixture::create(&format!("l3-nhg-{case}"));
+            setup_topology(
+                &ns,
+                TABLE_ID,
+                L3VNI,
+                LOCAL_VTEP,
+                MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]),
+            );
+            let status = Command::new("ip")
+                .args(["netns", "exec", &ns.name])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", test_name])
+                .env("RUSTBGPD_NETNS_INNER", "1")
+                .env("EVPN_LINUX_NETNS", "1")
+                .env("REV_CASE", case)
+                .status()
+                .expect("spawn inner");
+            assert!(status.success(), "{case}");
+        }
+        return;
+    }
+
+    let case = std::env::var("REV_CASE").unwrap_or_default();
+    let local_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]);
+    let group_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe2]);
+    let new_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe3]);
+    let (nh_a, nh_b) = ("10.0.0.2", "10.0.0.3");
+    let dataplane = LinuxDataplane::connect()
+        .await
+        .expect("netlink connect inside netns");
+    let (intent_tx, intent_rx) = watch::channel(Arc::new(DataplaneIntent::empty()));
+    let (report_tx, mut report_rx) = mpsc::channel(16);
+    let shutdown = CancellationToken::new();
+    let cfg = ReconcileActorConfig {
+        periodic_dump: std::time::Duration::from_secs(3),
+        ..ReconcileActorConfig::for_tests()
+    };
+    let actor = ReconcileActor::new(cfg, dataplane, intent_rx, report_tx, shutdown.clone());
+    let actor_join = tokio::spawn(actor.run());
+
+    let ip_vrfs = actor_ip_vrfs(local_router_mac);
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let mk = |entries: &[(u8, MacAddress)]| {
+        let mut table = RemoteIpPrefixTable::new();
+        for (host, mac) in entries {
+            table.insert_resolved(
+                vrf_id,
+                RemoteIpPrefixEntry::all_active(
+                    v4_prefix([203, 0, *host, 0], 24),
+                    vec![nh_a.parse().unwrap(), nh_b.parse().unwrap()],
+                    L3VNI,
+                    *mac,
+                )
+                .unwrap(),
+            );
+        }
+        table
+    };
+    intent_tx
+        .send(actor_intent(
+            1,
+            ip_vrfs.clone(),
+            mk(&[(1, group_router_mac)]),
+        ))
+        .unwrap();
+    let _ = wait_for_report_generation(&mut report_rx, 1).await;
+
+    if case == "flush" {
+        assert!(run("ip", &["nexthop", "flush"]).status.success());
+        intent_tx
+            .send(actor_intent(
+                2,
+                ip_vrfs.clone(),
+                mk(&[(1, group_router_mac), (2, new_router_mac)]),
+            ))
+            .unwrap();
+    } else {
+        assert!(
+            run(
+                "ip",
+                &["nexthop", "del", "id", &L3_AA_GROUP_NHID.to_string()]
+            )
+            .status
+            .success()
+        );
+        intent_tx
+            .send(actor_intent(
+                2,
+                ip_vrfs.clone(),
+                mk(&[(1, group_router_mac), (2, group_router_mac)]),
+            ))
+            .unwrap();
+        let _ = wait_for_report_generation(&mut report_rx, 2).await;
+        intent_tx
+            .send(actor_intent(
+                3,
+                ip_vrfs.clone(),
+                mk(&[(2, group_router_mac)]),
+            ))
+            .unwrap();
+    }
+    let want = if case == "flush" { 2 } else { 1 };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut installed = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(report)) = tokio::time::timeout_at(deadline, report_rx.recv()).await {
+            if let Some(count) = report.ip_vrf_installed_routes.get(&vrf_id) {
+                installed = Some(*count);
+                if *count == want {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    assert_eq!(
+        installed,
+        Some(want),
+        "case {case}: prefix was not installed again after external nexthop delete"
+    );
+    shutdown.cancel();
+    let _ = actor_join.await;
+}
+
 #[tokio::test]
 async fn linux_reconcile_actor_rekeyed_successor_reap_waits_for_readiness() {
     if !netns_gate() {

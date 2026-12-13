@@ -5236,7 +5236,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     *l3_pass_had_failures = true;
                     continue;
                 }
-                L3FdbWriteGuard::LookupFailed(e) => {
+                L3FdbWriteGuard::LookupFailed(e) if lookup_cache.failed => {
                     *l3_pass_had_failures = true;
                     let _ = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     tracing::warn!(
@@ -5249,6 +5249,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                     break;
                 }
+                L3FdbWriteGuard::LookupFailed(e) => (None, false, Err(e)),
                 L3FdbWriteGuard::RemoveFailed(e) => (None, true, Err(e)),
                 L3FdbWriteGuard::Ready {
                     observed,
@@ -11081,8 +11082,8 @@ where
 }
 
 /// Per-pass cache of live keyed L3VXLAN FDB lookups: at most one lookup per
-/// `(l3vxlan_ifindex, router_mac)` per pass, and zero further lookups once any
-/// lookup fails in that pass.
+/// `(l3vxlan_ifindex, router_mac)` per pass, and zero further lookups once a
+/// lookup in that pass gets no kernel answer.
 #[derive(Default)]
 struct L3FdbLookupCache {
     by_key: BTreeMap<(u32, MacAddress), crate::dataplane::L3VxlanFdbLookup>,
@@ -11186,7 +11187,13 @@ where
                 lookup
             }
             Err(e) => {
-                cache.failed = true;
+                // An errno is the kernel's answer for this key only. A
+                // timeout or a lost reply says the socket is unhealthy, and
+                // each further lookup could cost another full timeout.
+                cache.failed = !matches!(
+                    &e,
+                    crate::error::DataplaneError::Io(io) if io.raw_os_error().is_some()
+                );
                 return L3FdbWriteGuard::LookupFailed(e);
             }
         }
@@ -11281,6 +11288,21 @@ where
     }
 }
 
+/// The kernel's EINVAL for an L3 nexthop member, group, or row can mean
+/// that a prerequisite object disappeared after the last read. Treat it as
+/// transient so the existing backoff retries it; a persistent EINVAL is
+/// bounded by the same schedule instead of a tight loop.
+fn retry_l3_nhg_kernel_error(error: crate::error::DataplaneError) -> crate::error::DataplaneError {
+    match error {
+        crate::error::DataplaneError::InvalidArgument(detail) => {
+            crate::error::DataplaneError::Other(format!(
+                "kernel rejected an L3 nexthop operation: {detail}"
+            ))
+        }
+        other => other,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -11332,7 +11354,7 @@ where
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
                 state.nh_id_alloc.release_l3(id);
                 rollback_l3_partial_install(state, &new_members, None);
-                return Err(e);
+                return Err(retry_l3_nhg_kernel_error(e));
             }
             state.l3_groups.record_member_install(*ip, id);
             new_members.push((*ip, id));
@@ -11359,7 +11381,7 @@ where
         if old_members != new_members_set {
             if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
                 rollback_l3_partial_install(state, &new_members, None);
-                return Err(e);
+                return Err(retry_l3_nhg_kernel_error(e));
             }
             let removed = state
                 .l3_groups
@@ -11387,7 +11409,7 @@ where
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
             state.nh_id_alloc.release_l3(id);
             rollback_l3_partial_install(state, &new_members, None);
-            return Err(e);
+            return Err(retry_l3_nhg_kernel_error(e));
         }
         state
             .l3_groups
@@ -11422,7 +11444,7 @@ where
         .await
     {
         rollback_l3_partial_install(state, &new_members, new_group);
-        return Err(e);
+        return Err(retry_l3_nhg_kernel_error(e));
     }
     lookup_cache.record_written(
         l3vxlan_ifindex,

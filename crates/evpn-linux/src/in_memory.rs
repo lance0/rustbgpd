@@ -187,7 +187,8 @@ struct State {
     snapshot_delay: std::time::Duration,
     l3_route_cover: Option<L3RouteCover>,
     l3_row_lookups: Vec<L3RowKey>,
-    l3_fdb_lookup_failing_mac: Option<MacAddress>,
+    l3_fdb_lookup_failing_mac: Option<(MacAddress, Option<i32>)>,
+    l3_fdb_nhg_row_invalid_argument: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
@@ -394,6 +395,7 @@ impl InMemoryDataplane {
                 l3_route_cover: None,
                 l3_row_lookups: Vec::new(),
                 l3_fdb_lookup_failing_mac: None,
+                l3_fdb_nhg_row_invalid_argument: None,
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
@@ -785,9 +787,12 @@ impl Dataplane for InMemoryDataplane {
     {
         let mut state = self.state.lock().expect("poisoned");
         state.l3_fdb_lookup_calls += 1;
-        let result = if state.l3_fdb_lookup_failing_mac == Some(router_mac) {
-            Err(DataplaneError::Io(std::io::Error::other(
-                "injected per-MAC L3VXLAN FDB keyed lookup failure",
+        let result = if let Some((mac, errno)) = state.l3_fdb_lookup_failing_mac
+            && mac == router_mac
+        {
+            Err(DataplaneError::Io(errno.map_or_else(
+                || std::io::Error::other("injected per-MAC L3VXLAN FDB keyed lookup failure"),
+                std::io::Error::from_raw_os_error,
             )))
         } else if state.l3_fdb_lookup_failures > 0 {
             state.l3_fdb_lookup_failures -= 1;
@@ -2291,6 +2296,11 @@ impl NexthopOps for InMemoryDataplane {
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.install_l3_fdb_nhg_row_calls += 1;
+        if state.l3_fdb_nhg_row_invalid_argument == Some(router_mac) {
+            return Err(DataplaneError::InvalidArgument(
+                "injected L3 FDB nexthop-group row rejection".to_owned(),
+            ));
+        }
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
@@ -3448,8 +3458,18 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_fdb_lookup_failures += 1;
     }
 
-    /// Force every keyed `lookup_l3_vxlan_fdb` for `mac` to fail until cleared.
-    pub fn set_l3_fdb_lookup_failing_mac(&self, mac: Option<MacAddress>) {
+    /// Force every keyed `lookup_l3_vxlan_fdb` for one MAC to fail until
+    /// cleared: with a kernel errno, or with no kernel answer (`None`).
+    /// Reject every `install_l3_fdb_nhg_row` for `mac` with EINVAL until
+    /// cleared, as a group that the kernel keeps deleting would.
+    pub fn set_l3_fdb_nhg_row_invalid_argument(&self, mac: Option<MacAddress>) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .l3_fdb_nhg_row_invalid_argument = mac;
+    }
+
+    pub fn set_l3_fdb_lookup_failing_mac(&self, mac: Option<(MacAddress, Option<i32>)>) {
         self.state
             .lock()
             .expect("poisoned")
