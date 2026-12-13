@@ -244,8 +244,12 @@ impl Session {
         let was_remote_admin_down = self.remote_admin_down;
         self.apply_fsm(pkt.state);
         if self.state != old {
-            // Coming Up changes our transmit rate (slow→fast); RFC 5880 §6.8.3
-            // effects that via a Poll Sequence.
+            // A Poll Sequence exists only while Up (RFC 5880 §6.8.7): leaving
+            // Up ends it, and coming Up starts a fresh one for the fast rate
+            // (RFC 5880 §6.8.3).
+            if old == SessionState::Up && self.state != SessionState::Up {
+                self.poll_in_progress = false;
+            }
             if self.state == SessionState::Up {
                 self.poll_in_progress = true;
             }
@@ -635,6 +639,39 @@ mod tests {
         let _ = s.handle(Event::PacketReceived(fin));
         let tx2 = s.handle(Event::TxTimerExpires);
         assert!(!sent(&tx2)[0].poll, "Poll cleared after Final");
+    }
+
+    fn poll_after_leaving_up(received: Option<SessionState>) -> bool {
+        let (mut s, _) = bring_up();
+        assert!(
+            sent(&s.handle(Event::TxTimerExpires))[0].poll,
+            "the sequence starts when the session comes Up"
+        );
+        let transition = match received {
+            Some(state) => s.handle(Event::PacketReceived(peer(state, 0x0000_00AA))),
+            None => s.handle(Event::DetectTimerExpires),
+        };
+        assert_eq!(s.state(), SessionState::Down);
+        assert_eq!(
+            state_changes(&transition),
+            vec![(SessionState::Up, SessionState::Down)]
+        );
+        sent(&s.handle(Event::TxTimerExpires))[0].poll
+    }
+
+    #[test]
+    fn peer_down_ends_the_poll_sequence() {
+        assert!(!poll_after_leaving_up(Some(SessionState::Down)));
+    }
+
+    #[test]
+    fn peer_admin_down_ends_the_poll_sequence() {
+        assert!(!poll_after_leaving_up(Some(SessionState::AdminDown)));
+    }
+
+    #[test]
+    fn detection_timeout_ends_the_poll_sequence() {
+        assert!(!poll_after_leaving_up(None));
     }
 
     #[test]
