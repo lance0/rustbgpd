@@ -49,9 +49,10 @@ and additions within a line.
 
 `Event`, `Action`, `TimerType`, `ReceivedRole`, `error::FsmError`,
 `PeerConfig` and `NegotiatedSession` are `#[non_exhaustive]`: match the enums
-with a wildcard arm, and build `PeerConfig` through `PeerConfig::new` or
-`Default`. `SessionState` remains exhaustively matchable: the six RFC 4271 §8
-states are fixed by the protocol.
+with a wildcard arm, and build `PeerConfig` through `PeerConfig::new` (which
+enables IPv4 unicast) or `Default` (which leaves `families` empty and requires
+setting `families` before opening a session). `SessionState` remains
+exhaustively matchable: the six RFC 4271 §8 states are fixed by the protocol.
 
 Each release's changes are in the [changelog](CHANGELOG.md). The FSM surfaces
 wire decode results to its callers, so also read the

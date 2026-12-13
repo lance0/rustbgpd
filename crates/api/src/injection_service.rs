@@ -2276,7 +2276,18 @@ fn validate_update_encoded_len(
         false,
         rustbgpd_wire::Ipv4UnicastMode::Body,
     )
-    .map_err(|e| Status::invalid_argument(format!("invalid path attributes: {e}")))?;
+    .map_err(|e| match e {
+        // One attribute over the 16-bit length field is already over the
+        // UPDATE limit, so name that limit rather than the encoder's field.
+        rustbgpd_wire::EncodeError::ValueOutOfRange {
+            field: "attribute length",
+            value,
+        } => Status::invalid_argument(format!(
+            "route needs a {value}-octet path attribute; one UPDATE carries at most {} octets",
+            rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN
+        )),
+        e => Status::invalid_argument(format!("invalid path attributes: {e}")),
+    })?;
     let len = update.encoded_len();
     if len > usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN) {
         return Err(Status::invalid_argument(format!(

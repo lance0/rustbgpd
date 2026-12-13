@@ -2604,6 +2604,73 @@ fn llgr_stale_export_suppressed(
         && (is_llgr_stale || communities.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE))
 }
 
+/// Describe why the RFC 9494 LLGR export gate permitted a route and what wire
+/// rewrite transport enforces when the route is LLGR-stale.
+pub(super) fn llgr_stale_pass_detail(
+    is_llgr_stale: bool,
+    communities: &[u32],
+    family: (Afi, Safi),
+    target_is_ebgp: bool,
+    llgr: Option<&Vec<(Afi, Safi)>>,
+) -> String {
+    let stale = is_llgr_stale || communities.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE);
+    if !stale {
+        return "route is not LLGR-stale".to_string();
+    }
+    let peer_accepts_llgr = llgr.is_some_and(|families| families.contains(&family));
+    if !target_is_ebgp && !peer_accepts_llgr {
+        "LLGR-stale route permitted toward non-LLGR iBGP peer; wire export keeps LLGR_STALE \
+         and attaches NO_EXPORT and LOCAL_PREF 0 (RFC 9494 §4.6)"
+            .to_string()
+    } else {
+        "LLGR-stale route permitted (peer advertised the LLGR capability); wire export keeps \
+         LLGR_STALE (RFC 9494 §4.3)"
+            .to_string()
+    }
+}
+
+/// Adjust `ExplainAdvertisedRoute` modifications to match the RFC 9494
+/// attributes transport enforces on the wire. Transport treats a route as
+/// LLGR-stale when it was stale before export policy or carries `LLGR_STALE`
+/// after it, so a policy that adds the community counts too. The `llgr` gate
+/// in `gates` ran before policy; its detail is replaced when only the policy
+/// makes the peer receive the §4.6 form.
+pub(super) fn effective_explain_modifications(
+    mut mods: rustbgpd_policy::RouteModifications,
+    gates: &mut [crate::update::ExportGateStep],
+    is_llgr_stale: bool,
+    communities: &[u32],
+    family: (Afi, Safi),
+    target_is_ebgp: bool,
+    llgr: Option<&Vec<(Afi, Safi)>>,
+) -> rustbgpd_policy::RouteModifications {
+    use rustbgpd_wire::{COMMUNITY_LLGR_STALE, COMMUNITY_NO_EXPORT};
+    let stale_before_policy = is_llgr_stale || communities.contains(&COMMUNITY_LLGR_STALE);
+    if !stale_before_policy && !mods.communities_add.contains(&COMMUNITY_LLGR_STALE) {
+        return mods;
+    }
+    let mut keep = |community: u32| {
+        mods.communities_remove.retain(|&c| c != community);
+        if !communities.contains(&community) && !mods.communities_add.contains(&community) {
+            mods.communities_add.push(community);
+        }
+    };
+    keep(COMMUNITY_LLGR_STALE);
+    let peer_accepts_llgr = llgr.is_some_and(|families| families.contains(&family));
+    if !target_is_ebgp && !peer_accepts_llgr {
+        keep(COMMUNITY_NO_EXPORT);
+        mods.set_local_pref = Some(0);
+        if !stale_before_policy
+            && let Some(step) = gates.iter_mut().find(|step| step.gate == "llgr")
+        {
+            step.detail = "export policy adds LLGR_STALE; wire export attaches NO_EXPORT and \
+                           LOCAL_PREF 0 toward this non-LLGR iBGP peer (RFC 9494 §4.6)"
+                .to_string();
+        }
+    }
+    mods
+}
+
 /// RFC 1997 well-known-community export restriction. `NO_ADVERTISE`
 /// means that a route "MUST NOT be advertised to any BGP peer", so the
 /// source route is ineligible before export policy can remove the community,

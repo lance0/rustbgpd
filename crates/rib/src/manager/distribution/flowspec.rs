@@ -1026,6 +1026,7 @@ pub(in crate::manager) fn flowspec_export_modified(
     checkpoint: &mut impl FnMut(),
 ) -> crate::route::FlowSpecRoute {
     let mut modified = best.clone();
+    modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
     if !result.modifications.is_empty() {
         let mut modifications = result.modifications.clone();
         // RFC 8955/8956 FlowSpec MP_REACH carries NH-Len 0. The shared

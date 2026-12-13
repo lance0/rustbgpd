@@ -107,6 +107,79 @@ fn query(
     response.try_recv().expect("actor replies synchronously")
 }
 
+fn change_deferred_mac_owner(
+    first: crate::update::LocalEvpnOrigin,
+    second: crate::update::LocalEvpnOrigin,
+) {
+    let peer = peer_v4(PEER);
+    let family = (Afi::L2Vpn, Safi::Evpn);
+    let mut manager = manager().with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer.into(),
+            families: vec![family],
+        }],
+    });
+    let mut route = super::evpn::make_evpn_macip(PEER, [2, 0, 0, 0, 0, 1], None, false);
+    route.peer = LOCAL_PEER;
+    route.origin_type = crate::route::RouteOrigin::Local;
+    let inject = |manager: &mut RibManager, origin| {
+        let (reply, mut answer) = oneshot::channel();
+        manager.handle_update(RibUpdate::InjectEvpn {
+            route: route.clone(),
+            origin,
+            reply,
+        });
+        answer.try_recv().unwrap().unwrap();
+    };
+    // The startup gate arms on session registration, not on creation.
+    inject(&mut manager, first);
+    let before = query(&mut manager, None);
+    assert_eq!(before.routes.unwrap().is_empty(), first.is_native());
+    manager.handle_update(registering_peer_up(peer, 1));
+    assert!(manager.selection_deferred(family));
+    assert!(manager.loc_rib.get_evpn(&route.key()).is_some());
+
+    let (reply, mut answer) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawEvpn {
+        key: route.key(),
+        origin: first,
+        reply,
+    });
+    answer.try_recv().unwrap().unwrap();
+    assert!(manager.loc_rib.get_evpn(&route.key()).is_some());
+    let gap = query(&mut manager, Some(before.generation));
+    assert!(
+        gap.routes
+            .expect("withdraw invalidates the token")
+            .is_empty()
+    );
+    inject(&mut manager, second);
+    let after = query(&mut manager, Some(gap.generation));
+    assert_eq!(
+        after
+            .routes
+            .expect("new owner invalidates the token")
+            .is_empty(),
+        second.is_native()
+    );
+    inject(&mut manager, second);
+    assert!(query(&mut manager, Some(after.generation)).routes.is_none());
+    assert!(manager.selection_deferred(family));
+}
+
+#[test]
+fn deferred_mac_native_to_api_invalidates_both_snapshots() {
+    use crate::update::LocalEvpnOrigin::{Api, Native};
+    change_deferred_mac_owner(Native, Api);
+}
+
+#[test]
+fn deferred_mac_api_to_native_invalidates_both_snapshots() {
+    use crate::update::LocalEvpnOrigin::{Api, NativeSvi};
+    change_deferred_mac_owner(Api, NativeSvi);
+}
+
 #[test]
 fn initial_snapshot_filters_exact_types_and_equal_token_does_zero_work() {
     let mut manager = manager();
