@@ -189,7 +189,8 @@ struct PolicySnapshotPhaseTimings {
     remainder_targets: usize,
     preflight_us: u64,
     cohort_selection_us: u64,
-    cohort_prestage_session_apply_us: u64,
+    cohort_prestage_us: u64,
+    cohort_session_apply_us: u64,
     cohort_rib_transition_us: u64,
     authoritative_remainder_apply_us: u64,
     deferred_refresh_dispatch_us: u64,
@@ -201,7 +202,8 @@ struct PolicySnapshotPhaseTimings {
 impl PolicySnapshotPhaseTimings {
     fn cohort_us(&self) -> u64 {
         self.cohort_selection_us
-            + self.cohort_prestage_session_apply_us
+            + self.cohort_prestage_us
+            + self.cohort_session_apply_us
             + self.cohort_rib_transition_us
             + self.deferred_refresh_dispatch_us
     }
@@ -2115,7 +2117,10 @@ impl PeerManager {
             authoritative_fallback = phases.authoritative_fallback,
             preflight_us = phases.preflight_us,
             cohort_selection_us = phases.cohort_selection_us,
-            cohort_prestage_session_apply_us = phases.cohort_prestage_session_apply_us,
+            cohort_prestage_session_apply_us =
+                phases.cohort_prestage_us + phases.cohort_session_apply_us,
+            cohort_prestage_us = phases.cohort_prestage_us,
+            cohort_session_apply_us = phases.cohort_session_apply_us,
             cohort_rib_transition_us = phases.cohort_rib_transition_us,
             authoritative_remainder_apply_us = phases.authoritative_remainder_apply_us,
             deferred_refresh_dispatch_us = phases.deferred_refresh_dispatch_us,
@@ -2661,7 +2666,7 @@ impl PeerManager {
     /// otherwise hold ([`Self::serve_owned_walk_events`]). Serving is not
     /// walk progress, so its time is taken out of `budget`, which is never
     /// renewed here.
-    async fn serve_walk_events(&mut self, budget: &mut LazyRibBudget) {
+    pub(super) async fn serve_walk_events(&mut self, budget: &mut LazyRibBudget) {
         let started = tokio::time::Instant::now();
         self.serve_owned_walk_events().await;
         budget.exclude_since(started);
@@ -3488,7 +3493,6 @@ impl PeerManager {
             return None;
         }
         let mut peer_keys = Vec::with_capacity(targets.len());
-        let mut import_deltas = Vec::with_capacity(targets.len());
         let mut seen = BTreeSet::new();
         for target in targets {
             let peer_key = PeerKey::new(target.address, target.interface.clone());
@@ -3504,7 +3508,6 @@ impl PeerManager {
             {
                 return None;
             }
-            import_deltas.push(managed.import_policy != target.import_policy);
             peer_keys.push(peer_key);
         }
 
@@ -3558,8 +3561,8 @@ impl PeerManager {
                 }
                 Some(answer) => answer.ok(),
             };
-            // Consume a queued task exit before capturing the first session
-            // handle. The preceding RIB wait served reads, not session events.
+            // The reply wins a tie with the event seam. Drain once more
+            // before capturing the first member's current session.
             self.serve_walk_events(&mut context.forward).await;
             if let Some(release) = release
                 && outcome == Some(rustbgpd_rib::update::DestinationPreparation::InventoryRejected)
@@ -3582,21 +3585,24 @@ impl PeerManager {
             elapsed_ms = u64::try_from(setup_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "cohort destination prestage round trip"
         );
+        phase_timings.cohort_prestage_us += elapsed_us(setup_started);
         if remainder && !prestaged {
             phase_timings.authoritative_fallback = true;
-            phase_timings.cohort_prestage_session_apply_us += elapsed_us(setup_started);
             return None;
         }
 
+        let session_started = Instant::now();
         let mut captured = Vec::with_capacity(targets.len());
-        for ((target, peer_key), &import_changed) in
-            targets.iter().zip(&peer_keys).zip(&import_deltas)
-        {
+        for (target, peer_key) in targets.iter().zip(&peer_keys) {
+            // A seam may replace or disable a session, never remove its peer.
+            // Even an idle replacement needs the chains for its next Start.
+            // The RIB rechecks live registrations before using the staged table.
             let prior = {
                 let managed = self
                     .peers
                     .get(peer_key)
                     .expect("cohort peer existed after establishment preflight");
+                let import_changed = managed.import_policy != target.import_policy;
                 CapturedResolvedPolicy {
                     policy: ResolvedPeerPolicy {
                         address: target.address,
@@ -3628,6 +3634,7 @@ impl PeerManager {
                     known_down: managed.policy_known_down,
                 }
             };
+            let import_changed = !prior.work.import.unchanged;
             // LAN-462: hot-apply a changed import chain through the same
             // session command the authoritative per-peer path uses
             // (`update_import_policy`), but do NOT fire `soft_reset_in` here —
@@ -3972,7 +3979,7 @@ impl PeerManager {
             }
             self.drain_readiness_queries().await;
         }
-        phase_timings.cohort_prestage_session_apply_us += elapsed_us(setup_started);
+        phase_timings.cohort_session_apply_us += elapsed_us(session_started);
 
         let rib_transition_started = Instant::now();
         let replacements: Vec<_> = targets
@@ -4140,12 +4147,11 @@ impl PeerManager {
         // interned-attr-equal replacements). Members whose import chain was
         // unchanged get no refresh at all, exactly as today.
         let deferred_refresh_started = Instant::now();
-        // The transition was one RIB wait with no seam: a dynamic member
-        // whose task ended during it is held here, before the first refresh
-        // probes its session.
+        // Catch any exit since the last seam before probing the first member.
         self.serve_walk_events(&mut context.forward).await;
         for (index, (target, peer_key)) in targets.iter().zip(&peer_keys).enumerate() {
-            if import_deltas[index]
+            let import_changed = !captured[index].work.import.unchanged;
+            if import_changed
                 && !self.adopt_policies_of_held_task_exit(
                     peer_key,
                     target.import_policy.as_ref(),
@@ -4190,7 +4196,7 @@ impl PeerManager {
                     ),
                 }));
             }
-            captured[index].adj_rib_in_may_have_moved = import_deltas[index];
+            captured[index].adj_rib_in_may_have_moved = import_changed;
             self.serve_walk_events(&mut context.forward).await;
         }
         phase_timings.deferred_refresh_dispatch_us += elapsed_us(deferred_refresh_started);
@@ -4432,7 +4438,12 @@ impl PeerManager {
         };
         self.operator_read_seam = super::OperatorReadSeam::Prestage;
         let prepared = self
-            .await_with_readiness_budget(round_trip, RIB_REPLY_TIMEOUT, context.operator_reads)
+            .await_with_readiness_budget_and_walk(
+                round_trip,
+                RIB_REPLY_TIMEOUT,
+                context.operator_reads,
+                Some(&mut context.forward),
+            )
             .await;
         // Only the caller sees a lost reply or the entire wait, including admission.
         if prepared.is_none() {

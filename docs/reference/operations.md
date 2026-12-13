@@ -1175,9 +1175,17 @@ These still wait until the walk or rollback has ended:
   of an interface-only neighbor, configuration changes and peer lifecycle
   commands.
 
-Each shared export transition runs without a unit boundary. Session events
-and BFD changes wait for that pair, not for all pairs together. Link-state
-changes, readiness and admitted reads continue. `cohort_rib_transition_us`
+While waiting for the RIB to prepare a shared export destination, the peer
+manager checks for session events and eligible BFD changes every 25 ms.
+Handlers can take longer. Their time does not count against the five-second
+preparation budget.
+The `reload generation phase timing` line breaks `cohort_prestage_session_apply_us`
+into `cohort_prestage_us` (initial preparation) and `cohort_session_apply_us`
+(installing the policies on sessions).
+
+The shared export commit itself has no session-event boundary. Session
+events and BFD changes can wait for that commit, not for all pairs together.
+Link-state changes, readiness and admitted reads continue. `cohort_rib_transition_us`
 sums these waits; `cohort_targets` counts only the initial, largest pair.
 If preparation already sees that a later pair permits different prefixes, or
 that only the next hop of a route changes, that pair stays in batches of at
