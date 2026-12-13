@@ -4707,16 +4707,16 @@ mod tests {
     /// `FIN_WAIT`/`TIME_WAIT` while the next generation binds. Without
     /// `SO_REUSEADDR` on both generations that bind fails `EADDRINUSE`.
     ///
-    /// Rebinding the released address is the behaviour under test, so the
-    /// port cannot be held across the gap the way the reserve-then-serve
-    /// tests elsewhere hold theirs (LAN-941); the exposure is the three
-    /// synchronous drops below, with no await or sleep between them.
+    /// A non-listening `SO_REUSEADDR` socket keeps the port out of the
+    /// ephemeral pool without keeping either listener alive.
     #[tokio::test]
     async fn bind_socket2_listener_rebinds_over_a_lingering_accepted_connection() {
         let options = ListenerSocketOptions::default();
-        let listener = bind_socket2_listener("127.0.0.1:0".parse().unwrap(), &options)
-            .expect("first generation binds");
-        let addr = listener.local_addr().expect("listener local addr");
+        let reservation = tokio::net::TcpSocket::new_v4().unwrap();
+        reservation.set_reuseaddr(true).unwrap();
+        reservation.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = reservation.local_addr().unwrap();
+        let listener = bind_socket2_listener(addr, &options).expect("first generation binds");
 
         let client = std::net::TcpStream::connect(addr).expect("inbound connection");
         let (accepted, _) = listener.accept().await.expect("accept the connection");

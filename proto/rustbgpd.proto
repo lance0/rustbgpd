@@ -1105,6 +1105,10 @@ message NegotiatedSessionState {
   // present). For a neighbor configured with REMOTE_ASN_MODE_EXTERNAL this is
   // the only place the session's actual ASN appears.
   optional uint32 remote_asn = 12;
+  // Both sides advertised RFC 8538 notification support, independent of the
+  // families the neighbor itself can preserve. Only present while the enclosing
+  // negotiated session exists (an Established session).
+  optional bool notification_graceful_restart = 13;
 }
 
 message NegotiatedGracefulRestartState {
@@ -5893,7 +5897,11 @@ service EvpnService {
   // link metadata for added/deleted VNIs. L3VNI/device/table identity
   // changes are restart-required, and ES/IP-VRF row mixed edits fail
   // closed without advancing generation. Use validate_only to inspect
-  // the plan without mutating.
+  // the plan without mutating. The call changes only the running EVPN
+  // model and is not written to the configuration file. The next SIGHUP
+  // without neighbor, peer-group, policy or dataset changes returns the
+  // model to the file, even if the file did not change. Put a lasting
+  // change in the configuration file too.
   rpc ApplyEvpnRuntime(ApplyEvpnRuntimeRequest) returns (ApplyEvpnRuntimeResponse);
 }
 

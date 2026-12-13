@@ -1343,8 +1343,8 @@ async fn full_bmp_channel_does_not_hold_the_teardown() {
     assert_eq!(rib.loc_rib_count().await, 1);
 
     let (bmp_tx, _bmp_rx) = mpsc::channel(1);
-    bmp_tx.try_send(s1.build_bmp_peer_up_event()).unwrap();
     s1.bmp_tx = Some(bmp_tx);
+    s1.start_bmp_stream();
     let handle = PeerHandle::from_parts(
         s1_commands,
         tokio::spawn(async move {
