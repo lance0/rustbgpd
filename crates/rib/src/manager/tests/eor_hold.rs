@@ -368,6 +368,43 @@ fn announce_v4_bulk(manager: &mut RibManager, source: PeerId, session_id: u64, c
     drain_route_chunks(manager);
 }
 
+const INITIAL_REPLAY_ROWS: u16 = 1200;
+
+fn drive(
+    m: &mut RibManager,
+    limit: usize,
+    label: &str,
+    mut done: impl FnMut(&RibManager) -> bool,
+    mut step: impl FnMut(&mut RibManager),
+) {
+    for _ in 0..limit {
+        if done(m) {
+            return;
+        }
+        step(m);
+    }
+    assert!(done(m), "{label}: did not settle within {limit} turns");
+}
+
+fn finish_source_departure(m: &mut RibManager) {
+    drive(
+        m,
+        512,
+        "source_departure",
+        |m| m.source_departure.is_none(),
+        RibManager::advance_source_departure,
+    );
+    drive(
+        m,
+        64,
+        "marker_release_backlog",
+        |m| !m.marker_release_pending(),
+        |m| {
+            m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+        },
+    );
+}
+
 fn check_source_departure_with_grace(grace_first: bool) {
     let deadline = tokio::time::Instant::now() + WINDOW;
     let mut m = v4_grace_manager(TARGET, deadline);
@@ -384,14 +421,6 @@ fn check_source_departure_with_grace(grace_first: bool) {
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
 
-    let finish_dep = |m: &mut RibManager| {
-        while m.source_departure.is_some() {
-            m.advance_source_departure();
-        }
-        while m.marker_release_pending() {
-            m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
-        }
-    };
     let mut withdrawals = 0usize;
     let mut drain_checking_order = |out: &mut mpsc::Receiver<OutboundRouteUpdate>,
                                     expect_eor: bool| {
@@ -411,10 +440,10 @@ fn check_source_departure_with_grace(grace_first: bool) {
         m.retry_eor_markers_bounded();
         drain_checking_order(&mut out, false);
         assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
-        finish_dep(&mut m);
+        finish_source_departure(&mut m);
         drain_checking_order(&mut out, true);
     } else {
-        finish_dep(&mut m);
+        finish_source_departure(&mut m);
         m.settle_eor_now(TARGET);
         m.retry_eor_markers_bounded();
         drain_checking_order(&mut out, false);
@@ -461,14 +490,26 @@ fn check_owed_keys_with_grace(grace_first: bool) {
         m.retry_eor_markers_bounded();
         drain(&mut out, false, &mut route_seen);
         assert!(m.eor_holds(TARGET, V4).contains(EorHold::OwedKeys));
-        while m.owes(TARGET, V4) {
-            m.resync_dirty_peers_bounded();
-        }
+        drive(
+            &mut m,
+            512,
+            "owed_keys_resync",
+            |m| !m.owes(TARGET, V4),
+            |m| {
+                m.resync_dirty_peers_bounded();
+            },
+        );
         drain(&mut out, true, &mut route_seen);
     } else {
-        while m.owes(TARGET, V4) {
-            m.resync_dirty_peers_bounded();
-        }
+        drive(
+            &mut m,
+            512,
+            "owed_keys_resync",
+            |m| !m.owes(TARGET, V4),
+            |m| {
+                m.resync_dirty_peers_bounded();
+            },
+        );
         m.settle_eor_now(TARGET);
         m.retry_eor_markers_bounded();
         drain(&mut out, false, &mut route_seen);
@@ -508,14 +549,6 @@ fn check_writer_with_source_departure(writer_first: bool) {
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::Writer));
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
 
-    let finish_dep = |m: &mut RibManager| {
-        while m.source_departure.is_some() {
-            m.advance_source_departure();
-        }
-        while m.marker_release_pending() {
-            m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
-        }
-    };
     let mut withdrawals = 0usize;
     let mut drain_with_order = |out: &mut mpsc::Receiver<OutboundRouteUpdate>| {
         let mut eors = 0;
@@ -532,22 +565,34 @@ fn check_writer_with_source_departure(writer_first: bool) {
         drop(permits);
         m.retry_eor_markers_bounded();
         assert_eq!(drain_with_order(&mut out), 0, "held by SourceDeparture");
-        finish_dep(&mut m);
+        finish_source_departure(&mut m);
         assert_eq!(drain_with_order(&mut out), 1);
     } else {
-        finish_dep(&mut m);
+        finish_source_departure(&mut m);
         assert!(m.eor_holds(TARGET, V4).contains(EorHold::Writer));
         assert_eq!(drain_with_order(&mut out), 0, "still full");
         drop(permits);
         let mut eors = 0;
-        while m.owes(TARGET, V4) || m.eor.owes(TARGET, V4) {
-            m.resync_dirty_peers_bounded();
-            m.retry_eor_markers_bounded();
-            while m.marker_release_pending() {
-                m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
-            }
-            eors += drain_with_order(&mut out);
-        }
+        drive(
+            &mut m,
+            512,
+            "writer_and_eor_settle",
+            |m| !m.owes(TARGET, V4) && !m.eor.owes(TARGET, V4),
+            |m| {
+                m.resync_dirty_peers_bounded();
+                m.retry_eor_markers_bounded();
+                drive(
+                    m,
+                    64,
+                    "marker_release_backlog",
+                    |m| !m.marker_release_pending(),
+                    |m| {
+                        m.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+                    },
+                );
+                eors += drain_with_order(&mut out);
+            },
+        );
         assert_eq!(eors, 1);
     }
     assert_eq!(withdrawals, 260, "writer_first={writer_first}");
@@ -558,30 +603,51 @@ fn check_writer_with_source_departure(writer_first: bool) {
 
 fn setup_initial_replay_with_grace(
     deadline: tokio::time::Instant,
-) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
-    const ROWS: u16 = 1200;
+) -> (
+    RibManager,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    HashSet<Prefix>,
+) {
     let mut m = v4_grace_manager(TARGET, deadline);
     m.initial_member_replays.min_routes = Some(1);
     std::mem::forget(connect(&mut m, SOURCE, 1, V4));
     let (_founder_tx, mut founder_rx) = connect_v4_with_cap(&mut m, OTHER, 1, 256, false, None);
-    announce_v4_bulk(&mut m, SOURCE, 1, ROWS);
+    announce_v4_bulk(&mut m, SOURCE, 1, INITIAL_REPLAY_ROWS);
     while founder_rx.try_recv().is_ok() {}
     let (_tx, mut out) = connect_v4_with_cap(&mut m, TARGET, 2, 256, false, None);
-    for _ in 0..8 {
-        if m.is_initial_member_replay(TARGET) && out.try_recv().is_ok() {
+    let mut announced = HashSet::new();
+    let drain_setup = |out: &mut mpsc::Receiver<OutboundRouteUpdate>,
+                       announced: &mut HashSet<Prefix>| {
+        while let Ok(u) = out.try_recv().map(delivered) {
+            assert!(
+                !u.end_of_rib.contains(&V4),
+                "unexpected EoR while starting initial replay"
+            );
+            for r in u.announce.iter() {
+                announced.insert(r.prefix);
+            }
+        }
+    };
+    drain_setup(&mut out, &mut announced);
+    for _ in 0..64 {
+        if m.is_initial_member_replay(TARGET) && !announced.is_empty() {
             break;
         }
         m.advance_pending_initial_registration();
+        drain_setup(&mut out, &mut announced);
     }
-    assert!(m.is_initial_member_replay(TARGET));
+    assert!(
+        m.is_initial_member_replay(TARGET) && !announced.is_empty(),
+        "start_initial_replay: did not settle within 64 turns"
+    );
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::InitialReplay));
-    (m, out)
+    (m, out, announced)
 }
 
 fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
     let deadline = tokio::time::Instant::now() + WINDOW;
-    let (mut m, mut out) = setup_initial_replay_with_grace(deadline);
+    let (mut m, mut out, setup_announced) = setup_initial_replay_with_grace(deadline);
     if rewind {
         let (reply, mut res) = oneshot::channel();
         m.handle_update(RibUpdate::RefreshPeerOutbound {
@@ -594,16 +660,22 @@ fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
     let drain_replay = |m: &mut RibManager, out: &mut mpsc::Receiver<OutboundRouteUpdate>| {
         let mut eors = 0;
         let mut announced = HashSet::new();
-        while m.is_initial_member_replay(TARGET) {
-            m.service_initial_member_replay();
-            while let Ok(u) = out.try_recv().map(delivered) {
-                for r in u.announce.iter() {
-                    assert_eq!(eors, 0, "route after EoR");
-                    announced.insert(r.prefix);
+        drive(
+            m,
+            512,
+            "initial_member_replay",
+            |m| !m.is_initial_member_replay(TARGET),
+            |m| {
+                m.service_initial_member_replay();
+                while let Ok(u) = out.try_recv().map(delivered) {
+                    for r in u.announce.iter() {
+                        assert_eq!(eors, 0, "route after EoR");
+                        announced.insert(r.prefix);
+                    }
+                    eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
                 }
-                eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
-            }
-        }
+            },
+        );
         while let Ok(u) = out.try_recv().map(delivered) {
             for r in u.announce.iter() {
                 assert_eq!(eors, 0, "route after EoR");
@@ -613,6 +685,11 @@ fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
         }
         (eors, announced)
     };
+    let expected_remaining = if rewind {
+        usize::from(INITIAL_REPLAY_ROWS)
+    } else {
+        usize::from(INITIAL_REPLAY_ROWS) - setup_announced.len()
+    };
     if grace_first {
         m.expire_eor_grace(deadline);
         m.settle_eor_now(TARGET);
@@ -620,11 +697,29 @@ fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
         assert_eq!(family_markers(&mut out, V4), 0, "held by InitialReplay");
         let (eors, announced) = drain_replay(&mut m, &mut out);
         assert_eq!(eors, 1, "grace_first rewind={rewind}");
-        assert!(!announced.is_empty());
+        assert_eq!(
+            announced.len(),
+            expected_remaining,
+            "grace_first rewind={rewind}"
+        );
+        assert_eq!(
+            setup_announced.union(&announced).count(),
+            usize::from(INITIAL_REPLAY_ROWS),
+            "grace_first rewind={rewind}"
+        );
     } else {
         let (eors, announced) = drain_replay(&mut m, &mut out);
         assert_eq!(eors, 0, "held by Grace rewind={rewind}");
-        assert!(!announced.is_empty());
+        assert_eq!(
+            announced.len(),
+            expected_remaining,
+            "!grace_first rewind={rewind}"
+        );
+        assert_eq!(
+            setup_announced.union(&announced).count(),
+            usize::from(INITIAL_REPLAY_ROWS),
+            "!grace_first rewind={rewind}"
+        );
         assert!(m.eor_holds(TARGET, V4).contains(EorHold::Grace));
         m.expire_eor_grace(deadline);
         assert_eq!(family_markers(&mut out, V4), 1, "rewind={rewind}");
@@ -636,25 +731,31 @@ fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
 
 fn check_initial_replay_replacement_session() {
     let deadline = tokio::time::Instant::now() + WINDOW;
-    let (mut m, mut old_out) = setup_initial_replay_with_grace(deadline);
+    let (mut m, mut old_out, _setup_announced) = setup_initial_replay_with_grace(deadline);
     // Replace the replaying session mid-flight: old gets 0 EoRs; new finishes with 1.
     let (_new_tx, mut new_out) = connect_v4_with_cap(&mut m, TARGET, 3, 256, false, Some(2));
     assert_eq!(family_markers(&mut old_out, V4), 0, "superseded session");
     let mut eors = 0;
     let mut announced = HashSet::new();
-    for _ in 0..64 {
-        if !m.is_initial_member_replay(TARGET) && !m.registration_runnable() {
-            break;
-        }
-        m.advance_pending_initial_registration();
-        while let Ok(u) = new_out.try_recv().map(delivered) {
-            for r in u.announce.iter() {
-                announced.insert(r.prefix);
+    drive(
+        &mut m,
+        512,
+        "initial_replay_replacement",
+        |m| !m.is_initial_member_replay(TARGET) && !m.registration_runnable(),
+        |m| {
+            m.advance_pending_initial_registration();
+            while let Ok(u) = new_out.try_recv().map(delivered) {
+                for r in u.announce.iter() {
+                    announced.insert(r.prefix);
+                }
+                eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
             }
-            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
-        }
-    }
-    assert_eq!((eors, announced.len()), (0, 1200));
+        },
+    );
+    assert_eq!(
+        (eors, announced.len()),
+        (0, usize::from(INITIAL_REPLAY_ROWS))
+    );
     m.expire_eor_grace(deadline);
     assert_eq!(family_markers(&mut new_out, V4), 1);
     assert_eq!(family_markers(&mut old_out, V4), 0);
