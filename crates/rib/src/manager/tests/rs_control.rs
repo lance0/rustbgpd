@@ -499,7 +499,8 @@ async fn prepend_toward_target_asn_only() {
 
 async fn explain_filtered_best(
     community: u32,
-    with_sibling: bool,
+    sibling: Option<Vec<u32>>,
+    swap_sources: bool,
 ) -> crate::update::ExplainAdvertisedRoute {
     let (tx, rx) = mpsc::channel(64);
     let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -528,8 +529,9 @@ async fn explain_filtered_best(
     }
     tx.send(up).await.unwrap();
     drain_eor(&mut updates).await;
-    let best = Ipv4Addr::new(198, 51, 100, 1);
-    let other = Ipv4Addr::new(198, 51, 100, 2);
+    let a = Ipv4Addr::new(198, 51, 100, 1);
+    let b = Ipv4Addr::new(198, 51, 100, 2);
+    let (best, other) = if swap_sources { (b, a) } else { (a, b) };
     let route = tagged(
         make_multipath_route(prefix, best, vec![65010], 200),
         vec![community],
@@ -537,14 +539,18 @@ async fn explain_filtered_best(
     );
     tx.send(registering_peer_up(route.peer, 0)).await.unwrap();
     announce_unicast(&tx, route.peer, vec![route]).await;
-    if with_sibling {
+    if let Some(tags) = sibling {
         tx.send(registering_peer_up(peer_v4(other), 0))
             .await
             .unwrap();
         announce_unicast(
             &tx,
             peer_v4(other),
-            vec![make_multipath_route(prefix, other, vec![65020], 100)],
+            vec![tagged(
+                make_multipath_route(prefix, other, vec![65020], 100),
+                tags,
+                vec![],
+            )],
         )
         .await;
     }
@@ -565,7 +571,7 @@ async fn pcb_explain_stops_at_source_gate_before_policy() {
             "no_export_suppressed",
         ),
     ] {
-        let explain = explain_filtered_best(tag, false).await;
+        let explain = explain_filtered_best(tag, None, false).await;
         let stop = explain
             .gates
             .iter()
@@ -583,8 +589,26 @@ async fn pcb_explain_stops_at_source_gate_before_policy() {
 }
 
 #[tokio::test]
+async fn pcb_explain_uses_the_best_suppressed_cause() {
+    for swap in [false, true] {
+        let explain = explain_filtered_best(
+            std_c(0, 65001),
+            Some(vec![rustbgpd_wire::COMMUNITY_NO_EXPORT]),
+            swap,
+        )
+        .await;
+        let stop = explain
+            .gates
+            .iter()
+            .find(|s| s.verdict == crate::update::ExportGateVerdict::Stop)
+            .unwrap();
+        assert_eq!(stop.code, "rs_control_suppressed");
+    }
+}
+
+#[tokio::test]
 async fn pcb_explain_separates_control_suppression_from_ranked_denial() {
-    let explain = explain_filtered_best(std_c(0, 65001), true).await;
+    let explain = explain_filtered_best(std_c(0, 65001), Some(vec![]), false).await;
     let stop = explain
         .gates
         .iter()

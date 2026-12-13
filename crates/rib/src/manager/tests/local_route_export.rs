@@ -449,6 +449,45 @@ fn per_client_best_policy_deny_is_export_policy() {
     assert_eq!(export.disposition, RouteExportDisposition::Withheld);
     assert_eq!(export.reason, "export_policy");
     assert_eq!(export.explain_code, "per_client_all_denied");
+
+    let Prefix::V4(p) = prefix else {
+        unreachable!()
+    };
+    let source = Ipv4Addr::new(198, 51, 100, 9);
+    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+    let suppress = |mut route: Route| {
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_NO_EXPORT,
+            ]));
+        });
+        route
+    };
+    let announce = |manager: &mut RibManager, sibling: Route| {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: sibling.peer,
+            announced: vec![sibling],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(manager);
+    };
+    let sibling = make_multipath_route(p, source, vec![65020], 100);
+    announce(&mut manager, suppress(sibling.clone()));
+    let page = query(&mut manager, prefix, 0, None, 10).unwrap();
+    assert_eq!(row(&page, target).reason, "export_policy");
+
+    // Conversely, when the injected route is the suppressed one, a
+    // policy denial on its sibling must not be attributed to it.
+    inject(&mut manager, suppress(local_route(prefix, 0)));
+    announce(&mut manager, sibling);
+    let page = query(&mut manager, prefix, 0, None, 10).unwrap();
+    assert_eq!(row(&page, target).reason, "export_rule");
 }
 
 /// A family the session did not negotiate stays withheld while that peer

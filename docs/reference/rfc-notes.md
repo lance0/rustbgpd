@@ -113,8 +113,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   `route_server_client`), evaluated pre-policy on the source route like the
   RFC 1997 gates (its own `rs_control` explain rung), and covers the unicast
   export shapes: single-best, Add-Path, and per-client-best (suppressed
-  candidates are removed before ranking). Non-unicast families are out of
-  scope — RFC 7947 is an IPv4/IPv6 unicast IXP profile.
+  candidates are removed before ranking). Single-best ORR applies the gate
+  to the vantage winner. Suppressing it does not promote the runner-up.
+  Non-unicast families are out of scope — RFC 7947 is an IPv4/IPv6 unicast
+  IXP profile.
 - Acted-on control communities are scrubbed from the wire-bound attribute set
   toward enabled sessions (standard admin `0`/`RS` outside the `0xFFFF____`
   well-known space; large `RS:{0,1,101,102,103}:*`); disabled sessions keep

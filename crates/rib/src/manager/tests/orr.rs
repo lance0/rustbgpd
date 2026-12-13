@@ -1350,8 +1350,14 @@ async fn orr_single_best_rs_control_on_join_change_and_refresh() {
     })
     .await
     .unwrap();
+    // Policy strips the prepend instruction; the source still controls it.
+    let policy = super::rs_control::modifying_export_chain(rustbgpd_policy::RouteModifications {
+        large_communities_remove: winner.large_communities().to_vec(),
+        ..Default::default()
+    });
     // Initial dump must consist only of EoR.
-    let mut rx = orr_client_peer_up(&tx, client, Some(vantage_at_node_b())).await;
+    let mut rx =
+        orr_client_peer_up_with_policy(&tx, client, Some(vantage_at_node_b()), Some(policy)).await;
     let explain = query_explain_advertised_route(&tx, client, Prefix::V4(orr_prefix())).await;
     assert_eq!(explain.orr_vantage, Some(vantage_at_node_b()));
     assert!(
@@ -1375,7 +1381,6 @@ async fn orr_single_best_rs_control_on_join_change_and_refresh() {
             .unwrap();
         }
         let explain = query_explain_advertised_route(&tx, client, Prefix::V4(orr_prefix())).await;
-        assert!(explain.already_advertised);
         let routes = drain_final_unicast(&mut rx);
         let route = &routes[&orr_prefix_key()];
         assert_eq!(route.large_communities(), []);
@@ -1383,6 +1388,7 @@ async fn orr_single_best_rs_control_on_join_change_and_refresh() {
             route.as_path().unwrap().to_aspath_string(),
             "65010 65010 65010"
         );
+        assert!(explain.already_advertised);
     }
     announce_unicast(&tx, ORR_SRC_Y, vec![blocked]).await;
     assert!(collect_advertised_routes(&tx, client).await.is_empty());
@@ -1394,6 +1400,43 @@ async fn orr_single_best_rs_control_on_join_change_and_refresh() {
             .collect::<Vec<_>>(),
         vec![orr_prefix_key()]
     );
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn orr_single_best_rs_control_compares_the_scrubbed_row() {
+    let (tx, handle) = orr_rr_manager().await;
+    let client = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    tx.send(RibUpdate::SetPeerRsControl {
+        peer: client,
+        session_id: 0,
+        rs_control_asn: Some(65000),
+    })
+    .await
+    .unwrap();
+    let mut rx = orr_client_peer_up(&tx, client, Some(vantage_at_node_b())).await;
+    for target in [65000, 65001] {
+        let mut route = ibgp_route(orr_prefix(), ORR_SRC_Y, orr_nh_y());
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::LargeCommunities(vec![
+                rustbgpd_wire::LargeCommunity::new(65000, 1, target),
+            ]));
+        });
+        announce_unicast(&tx, ORR_SRC_Y, vec![route]).await;
+        let _ = query_best_routes(&tx).await;
+        if target == 65000 {
+            assert_eq!(
+                drain_final_unicast(&mut rx)[&orr_prefix_key()].large_communities(),
+                []
+            );
+        } else {
+            assert!(
+                rx.try_recv().is_err(),
+                "a scrubbed control-only edit must not resend"
+            );
+        }
+    }
     drop(tx);
     handle.await.unwrap();
 }

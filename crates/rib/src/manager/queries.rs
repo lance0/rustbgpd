@@ -2920,7 +2920,20 @@ impl RibManager {
         let reason = match code {
             "orf_pending" => return (RouteExportDisposition::Pending, code.to_string()),
             "family_not_sendable" => "family_not_negotiated".to_string(),
-            // A per-client-best peer's export policy denied every candidate.
+            // The prefix-wide stop can include a suppressed sibling. Only
+            // attribute a policy denial to a local path that reached policy.
+            "per_client_none_exportable"
+                if !distribution::multipath_candidate_suppressed(
+                    route,
+                    self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
+                    self.peer_interpret_rfc1997.contains(&peer),
+                    self.rs_control_context(peer),
+                    prefix_family(&route.prefix),
+                    self.peer_advertised_llgr_families.get(&peer),
+                ) =>
+            {
+                "export_policy".to_string()
+            }
             "policy_denied" | "rfc8212_missing_export_policy" | "per_client_all_denied" => {
                 "export_policy".to_string()
             }
