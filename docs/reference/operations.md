@@ -4174,8 +4174,9 @@ by interface:
   the link. A bound neighbor's session is checked as
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
-  holding an unbound neighbor down, with `rbgp neighbor <if> enable` to clear
-  it. Like a latched peer, it is yellow and turns red once the last retained
+  holding an unbound neighbor down; it stays down until a peer address is
+  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
+  peer, it is yellow and turns red once the last retained
   event on the interface is more than two minutes old. A max-prefix restart
   countdown is a timed hold instead: yellow with the time remaining, however
   long, unless a session-crash latch also holds the neighbor. While either
