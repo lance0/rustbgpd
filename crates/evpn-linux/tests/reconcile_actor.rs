@@ -12034,13 +12034,9 @@ async fn first_install_actor_retries_unproven_conflicts() {
         .expect("one unanswered lookup must still finish the pass")
         .expect("report channel open");
     // The actor may run its scheduled retry before the test observes the
-    // report; the same route is retried, so count distinct route keys.
+    // report; count distinct route keys looked up before the budget closed.
     let looked_up: std::collections::BTreeSet<_> = h.handle.l3_row_lookups().into_iter().collect();
-    assert_eq!(
-        looked_up.len(),
-        1,
-        "one unanswered conflict route is looked up before the budget closes"
-    );
+    assert_eq!(looked_up.len(), 1, "one unanswered conflict route");
     assert_eq!(
         report.foreign_state_counters.replaces_blocked, 0,
         "an unproven conflict is not a foreign row"
