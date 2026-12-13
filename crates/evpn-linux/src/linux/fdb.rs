@@ -1561,7 +1561,7 @@ async fn remove_remote_fdb(
 ) -> Result<(), DataplaneError> {
     let dump = guard_foreign_fdb(fdb_request, cache, target, vni, mac, vlan).await?;
     let rows = remove_fdb_rows(&dump, vni, mac, vlan);
-    if !rows.iter().all(|row| remove_matches_row(row, dst, nh_id)) {
+    if !rows.iter().all(|row| row.matches_removal(dst, nh_id)) {
         tracing::warn!(
             ?vni,
             %mac,
@@ -1577,22 +1577,6 @@ async fn remove_remote_fdb(
     };
     let msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni, flags, dst);
     fdb_request.write_neighbour(FdbWrite::Delete, msg).await
-}
-
-/// Whether a live row is the one the caller expected to remove. A
-/// destination caller never owns a nexthop-group row, and a group caller
-/// never owns a destination row.
-pub(crate) fn remove_matches_row(
-    row: &KernelFdbEntry,
-    dst: Option<IpAddr>,
-    nh_id: Option<u32>,
-) -> bool {
-    match (dst, nh_id) {
-        (Some(want), None) => row.nh_id.is_none() && row.dst.is_none_or(|found| found == want),
-        (None, Some(want)) => row.dst.is_none() && row.nh_id.is_none_or(|found| found == want),
-        (None, None) => row.dst.is_none() && row.nh_id.is_none(),
-        (Some(_), Some(_)) => false,
-    }
 }
 
 /// Rows a withdrawal may touch. An unscoped delete visits the native
