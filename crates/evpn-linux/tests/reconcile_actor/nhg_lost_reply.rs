@@ -720,6 +720,7 @@ async fn shutdown_settles_a_lost_delete_before_the_nexthop_cleanup() {
         mac: mac(1),
         vlan: None,
         dst: Some("10.0.0.2".parse().unwrap()),
+        nh_id: None,
     };
     h.handle.inject_lost_reply(plain, true);
     let report = publish(&mut h, 2, grouped(&[2])).await;

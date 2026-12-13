@@ -9043,6 +9043,7 @@ async fn peer_sync_overlay_remove_failure_defers_add_and_retries() {
             mac: mac(1),
             vlan: None,
             dst: Some("10.0.0.2".parse().unwrap()),
+            nh_id: None,
         }));
     h.intent_tx.send(peer_sync_intent(1)).unwrap();
     let first = wait_for_generation(&mut h, 1).await;
@@ -9846,6 +9847,7 @@ mod fdb_request_recovery {
                 mac: mac(1),
                 vlan: None,
                 dst: Some("10.0.0.2".parse().unwrap()),
+                nh_id: None,
             },
             true,
         );
@@ -9996,6 +9998,35 @@ mod fdb_request_recovery {
         }
     }
 
+    /// A withdrawal expected at one VTEP spares a marked row another
+    /// controller replaced at a different VTEP.
+    #[tokio::test(start_paused = true)]
+    async fn withdrawal_spares_another_controllers_vtep() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        h.intent_tx
+            .send(intent(1, instances.clone(), desired(&[(1, "10.0.0.2")])))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+        assert_eq!(adopted_row_dst(&h.handle), Some(ipa("10.0.0.2")));
+
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        h.intent_tx
+            .send(intent(2, instances, RemoteMacTable::new()))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            adopted_row_dst(&h.handle),
+            Some(ipa("10.0.0.9")),
+            "another controller's VTEP was deleted"
+        );
+        h.shutdown().await;
+    }
+
     // Adoption with a lost reap reply: settlement must keep the row
     // tracked and the next pass must reap it.
     async fn adopted_reap_retry() {
@@ -10007,6 +10038,7 @@ mod fdb_request_recovery {
                 mac: mac(1),
                 vlan: None,
                 dst: Some("10.0.0.2".parse().unwrap()),
+                nh_id: None,
             },
             false,
         );
@@ -10046,6 +10078,7 @@ mod fdb_request_recovery {
                     mac: mac(1),
                     vlan: None,
                     dst: Some("10.0.0.2".parse().unwrap()),
+                    nh_id: None,
                 },
                 false,
             );

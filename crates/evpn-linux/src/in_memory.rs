@@ -588,6 +588,7 @@ impl Dataplane for InMemoryDataplane {
                 mac,
                 vlan,
                 dst,
+                nh_id: None,
             })
             .map(|()| crate::ReapOutcome::Removed)
         };
@@ -1102,8 +1103,20 @@ impl InMemoryDataplane {
                     },
                 );
             }
-            DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. } => {
-                state.kernel.remove_fdb_in_vlan(*vni, *mac, *vlan);
+            DataplaneOp::RemoveRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst,
+                nh_id,
+            } => {
+                if state
+                    .kernel
+                    .find_fdb_in_vlan(*vni, *mac, *vlan)
+                    .is_some_and(|row| crate::linux::remove_matches_row(row, *dst, *nh_id))
+                {
+                    state.kernel.remove_fdb_in_vlan(*vni, *mac, *vlan);
+                }
             }
             DataplaneOp::AddFloodFdb { vni, dst } => {
                 // Mirrors the VXLAN driver: an append onto an existing
@@ -3721,6 +3734,7 @@ mod tests {
             mac: mac(1),
             vlan: None,
             dst: Some("10.0.0.2".parse().unwrap()),
+            nh_id: None,
         };
         dp.apply(&op_rem).await.unwrap();
         assert!(!h.kernel_has_fdb(vni(100), mac(1)));
