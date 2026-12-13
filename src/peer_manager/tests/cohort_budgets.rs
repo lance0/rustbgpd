@@ -42,15 +42,26 @@ async fn cohort_prestage_wait_is_bounded_when_rib_dequeue_lags() {
     let second = IpAddr::V4(Ipv4Addr::new(10, 37, 0, 2));
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
     let rib = tokio::spawn(async move {
+        let mut pending = None;
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
-                RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                RibUpdate::PrepareExportPolicyDestination {
+                    preparation, reply, ..
+                } => {
+                    pending = Some(preparation.unwrap());
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_mins(10)).await;
                         let _ = reply.send(Err("test: prestage dequeued late".to_string()));
                     });
                 }
-                RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
+                RibUpdate::DiscardPreparedExportPolicyDestination { prepared_batch, .. } => {
+                    assert_eq!(prepared_batch.unwrap(), pending.take().unwrap());
+                }
+                RibUpdate::ReplacePeerExportPolicies {
+                    preparation, reply, ..
+                } => {
+                    assert!(pending.is_none(), "unsettled preparation ahead of cohort");
+                    assert!(preparation.is_none());
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
                 }
                 _ => {}
