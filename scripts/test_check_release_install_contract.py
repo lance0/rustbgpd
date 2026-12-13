@@ -617,8 +617,13 @@ class ReleaseInstallContractTest(unittest.TestCase):
         base = Path(root.name)
         etc = base / "etc/systemd/system"
         run = base / "run/systemd/system"
+        bin_dir = base / "bin"
         etc.mkdir(parents=True)
-        run.mkdir(parents=True)
+        bin_dir.mkdir()
+        marker = base / "systemctl-called"
+        fake = bin_dir / "systemctl"
+        fake.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+        fake.chmod(0o755)
         script = script.replace("/etc/systemd/system", str(etc))
         script = script.replace("/run/systemd/system", str(run))
         path = base / "postinstall.sh"
@@ -627,6 +632,7 @@ class ReleaseInstallContractTest(unittest.TestCase):
         def execute() -> str:
             return subprocess.run(
                 ["sh", str(path), "abort-upgrade"],
+                env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
                 text=True,
                 capture_output=True,
                 check=True,
@@ -665,6 +671,7 @@ class ReleaseInstallContractTest(unittest.TestCase):
                 child.unlink()
         (etc / "rustbgpd.service").symlink_to("/dev/null")
         self.assertNotIn("still starts", execute())
+        self.assertFalse(marker.exists(), "systemctl ran without a systemd system directory")
 
     def test_required_container_image_guard_is_empty_safe(self) -> None:
         unit = (ROOT / contract.SYSTEMD_CONTAINER_UNIT).read_text()
