@@ -351,6 +351,57 @@ async fn validation_move_of_the_only_match_never_withdraws_the_controlled_route(
     }
 }
 
+/// Both complete tables have exactly one match. The first page loses it
+/// before the last page finds the replacement, twice before the timer fires.
+#[tokio::test(start_paused = true)]
+async fn validation_moving_match_preserves_the_running_settle_interval() {
+    for restore in [false, true] {
+        let mut m = validation_gate(SETTLE);
+        m.handle_update(vrps(condition(), &[65001]));
+        let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
+        let mut rows = vec![mk(condition())];
+        rows.extend(
+            (0..1100_u32).map(|n| mk(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + n), 32))),
+        );
+        rows.extend([mk(other()), mk(controlled())]);
+        announce(&mut m, SOURCE, rows);
+        let start = tokio::time::Instant::now();
+        let due = start + SETTLE;
+        assert_eq!(m.next_conditional_advertisement_deadline(), Some(due));
+        for (index, target) in [other(), condition(), other()].into_iter().enumerate() {
+            advance(Duration::from_secs(1)).await;
+            m.handle_update(vrps(target, &[65001]));
+            assert!(m.validation_walk.is_some());
+            if restore {
+                let capture = m.handle_install_conditional_advertisements(
+                    ConditionalAdvertisementSet::default(),
+                    &[],
+                );
+                m.handle_restore_conditional_advertisements(capture);
+            }
+            if index == 2 {
+                advance(Duration::from_secs(2)).await;
+                assert_eq!(
+                    m.fire_conditional_advertisement_timers(due),
+                    Vec::<Arc<str>>::new()
+                );
+            }
+            while m.advance_validation_walk() {}
+            assert_eq!(
+                m.next_conditional_advertisement_deadline(),
+                Some(due),
+                "restore={restore}"
+            );
+            assert_eq!(
+                m.conditional_advertisement_status()[0].observed_for,
+                start.elapsed()
+            );
+        }
+        assert_eq!(m.fire_conditional_advertisement_timers(due).len(), 1);
+        assert_eq!(applied(&m), "advertise");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn validation_aspa_condition_waits_for_the_complete_sweep() {
     use rustbgpd_rpki::{AspaRecord, AspaTable};

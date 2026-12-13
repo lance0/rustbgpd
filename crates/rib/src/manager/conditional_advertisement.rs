@@ -582,7 +582,7 @@ impl RibManager {
         let mut transitions = Vec::new();
         for name in &names {
             self.replacement_checkpoint_at("conditional_restore_definition", false);
-            self.reobserve_definition(name, now, &mut transitions);
+            self.reobserve_definition(name, now, &mut transitions, self.validation_walk.is_some());
             let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
                 continue;
             };
@@ -668,12 +668,23 @@ impl RibManager {
                 continue;
             }
             let matches = Arc::make_mut(&mut state.matches);
+            let prior = self.validation_walk.as_ref().map(|_| matches.observation());
             for prefix in prefixes {
                 let verdict = self.observe_condition_prefix(&state.definition, &prefix);
                 matches.record(&state.definition, prefix, verdict);
             }
+            // An intermediate page can lose the only match before another
+            // page supplies it. Only a real change between pages can restart
+            // settling; don't mistake an unchanged partial result for one.
             let observed = matches.observation();
-            self.settle_observation(&mut state, observed, now, &mut transitions);
+            if prior != Some(observed)
+                && !self
+                    .validation_walk
+                    .as_ref()
+                    .is_some_and(|walk| walk.publishing_page)
+            {
+                self.settle_observation(&mut state, observed, now, &mut transitions);
+            }
             self.conditional_advertisements
                 .definitions
                 .insert(name, state);
@@ -809,7 +820,7 @@ impl RibManager {
                 if held || changed.contains(name) {
                     manager.evaluate_definition_now(name, now, &mut transitions);
                 } else {
-                    manager.reobserve_definition(name, now, &mut transitions);
+                    manager.reobserve_definition(name, now, &mut transitions, false);
                 }
             }
             manager.mark_conditional_advertisement_peers_dirty(&transitions);
@@ -881,7 +892,7 @@ impl RibManager {
             let now = Instant::now();
             let mut transitions = Vec::new();
             for name in &names {
-                manager.reobserve_definition(name, now, &mut transitions);
+                manager.reobserve_definition(name, now, &mut transitions, false);
             }
             manager.mark_conditional_advertisement_peers_dirty(&transitions);
             transitions
@@ -960,7 +971,13 @@ impl RibManager {
 
     /// Re-observe under the debounce. A held definition is skipped: its
     /// datasets still hold the prior contents until the publish.
-    fn reobserve_definition(&mut self, name: &Arc<str>, now: Instant, out: &mut Vec<Arc<str>>) {
+    fn reobserve_definition(
+        &mut self,
+        name: &Arc<str>,
+        now: Instant,
+        out: &mut Vec<Arc<str>>,
+        restoring_partial: bool,
+    ) {
         if self
             .conditional_advertisements
             .definitions
@@ -975,7 +992,11 @@ impl RibManager {
         let matches = self.scan_condition(&state.definition);
         let observed = matches.observation();
         state.matches = Arc::new(matches);
-        self.settle_observation(&mut state, observed, now, out);
+        // A rollback rescans the live rows, but a partial rescan must not
+        // erase the captured observation and its original deadline.
+        if !restoring_partial {
+            self.settle_observation(&mut state, observed, now, out);
+        }
         self.conditional_advertisements
             .definitions
             .insert(Arc::clone(name), state);
@@ -1010,6 +1031,9 @@ impl RibManager {
         let now = Instant::now();
         let mut transitions = Vec::new();
         for state in definitions.values_mut() {
+            if !state.held && !state.definition.retiring {
+                self.settle_observation(state, state.matches.observation(), now, &mut transitions);
+            }
             if !state.held
                 && state.deadline.is_none()
                 && Self::target(state).is_some_and(|target| target != state.applied)

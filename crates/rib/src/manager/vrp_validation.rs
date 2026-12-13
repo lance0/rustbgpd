@@ -86,6 +86,9 @@ impl AspaScan {
 
 #[derive(Default)]
 pub(super) struct ValidationWalk {
+    /// True only inside an intermediate page's synchronous distribution,
+    /// never for ordinary route changes admitted between pages.
+    pub(super) publishing_page: bool,
     vrp: Option<Publication>,
     aspa: Option<AspaScan>,
     ranges: Discovery,
@@ -463,9 +466,11 @@ impl RibManager {
         // Only intermediate pages need the hold. On the terminal page a
         // touched condition can apply before this same fanout as usual.
         if more {
+            job.publishing_page = changed.is_some();
             self.validation_walk = Some(job);
             if let Some(changed) = changed {
                 self.distribute_changes(&changed, &affected);
+                self.validation_walk.as_mut().unwrap().publishing_page = false;
             }
             return counts;
         }
