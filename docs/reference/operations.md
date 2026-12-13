@@ -5571,8 +5571,8 @@ again and removes the rest at End-of-RIB, or when its own stale-route timer
 ends. Every other neighbor removes them at once, even if it supports plain
 graceful restart (RFC 4724), and `R=1` on the next start can't bring them
 back. `rbgp neighbor <addr>` shows `Notification GR: true` for the neighbors
-that keep the routes. Move traffic away from those neighbors first, with
-[`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
+that keep the routes. Before the restart, move traffic away from the neighbors
+that show `Notification GR: false`, with [`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
 drained route-server pair.
 
 ### RFC 8326 graceful-shutdown community (planned maintenance)
