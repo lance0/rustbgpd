@@ -774,6 +774,44 @@ or installs remote prefixes.
    router_mac)` to different next-hops drop *both*) or `FamilyMismatch`
    (`L3Drop` in `crates/evpn-linux/src/l3_diff.rs`).
 
+## A repaired self leg survives and the MAC is treated as foreign
+
+A crash or interrupted drain can leave the VXLAN `self` leg behind. On the
+next start the MAC is another writer's row, so startup does not adopt it and
+the daemon does not remove it. With `bridge fdb show` the normal entry ends in
+`permanent`; the stale repaired leg ends in `static`:
+
+```text
+02:aa:bb:cc:dd:01 vlan 1 extern_learn master br100
+02:aa:bb:cc:dd:01 extern_learn master br100
+02:aa:bb:cc:dd:01 dst 10.0.0.2 self extern_learn permanent
+
+02:aa:bb:cc:dd:02 vlan 1 extern_learn master br100
+02:aa:bb:cc:dd:02 extern_learn master br100
+02:aa:bb:cc:dd:02 dst 10.0.0.2 self extern_learn static
+```
+
+If the MAC is still wanted, the daemon warns that the foreign row blocks it:
+`foreign kernel FDB row at this (vni, mac); operation withheld until the
+foreign row goes away (fail-closed)`, and
+`evpn_foreign_replaces_blocked_total` increases. If the MAC is no longer
+wanted, there is no warning and the row keeps forwarding to the old VTEP.
+
+Before deleting, confirm no other controller manages this VXLAN device and
+that the destination is no longer current or the daemon reports the MAC as
+blocked. Remove only the `self` line; the `master` rows belong to the bridge:
+
+```bash
+bridge fdb del <mac> dev <vxlan> self dst <vtep>
+# nexthop-group form:
+bridge fdb del <mac> dev <vxlan> self
+```
+
+Check with `bridge fdb show` afterward: a wrong `dst` still exits 0 and
+deletes nothing. If the MAC is still wanted, the next reconcile pass adds it
+again; no restart is needed. On a VLAN-filtering bridge the output is the same
+without the second `master` line.
+
 ## Crash-restart adoption across upgrades (ADR-0082)
 
 rustbgpd stamps every EVPN FDB/neighbor install with
