@@ -1939,6 +1939,30 @@ impl PolicyChain {
     pub fn warm_checkpoint_identity_v1(&self) -> Result<Vec<u8>, &'static str> {
         use std::fmt::Write as _;
 
+        // Omit compile-time budget fields derived from `terms` and `asn_sets`
+        // (`static_loop_iterations`) so the V1 warm-checkpoint identity stays
+        // byte-compatible for unchanged policies.
+        struct PolicyIdentity<'a>(&'a crate::ir::CompiledPolicy);
+        impl std::fmt::Debug for PolicyIdentity<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let crate::ir::CompiledPolicy {
+                    name,
+                    terms,
+                    default_action,
+                    source,
+                    prepend_bound,
+                    static_loop_iterations: _,
+                } = self.0;
+                f.debug_struct("CompiledPolicy")
+                    .field("name", name)
+                    .field("terms", terms)
+                    .field("default_action", default_action)
+                    .field("source", source)
+                    .field("prepend_bound", prepend_bound)
+                    .finish()
+            }
+        }
+
         let compiled = self.compiled();
         if compiled.requires_validation_state() {
             return Err("import policy depends on RPKI or ASPA validation state");
@@ -1948,7 +1972,8 @@ impl PolicyChain {
         }
 
         let mut canonical = String::from("rustbgpd/policy-chain/warm-checkpoint/v1\n");
-        writeln!(canonical, "policies={:?}", compiled.policies)
+        let policies: Vec<_> = compiled.policies.iter().map(PolicyIdentity).collect();
+        writeln!(canonical, "policies={policies:?}")
             .expect("writing canonical policy identity to String cannot fail");
         for (index, set) in compiled.prefix_sets.iter().enumerate() {
             writeln!(canonical, "prefix-set[{index}]={:?}", set.entries())

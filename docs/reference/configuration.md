@@ -3955,7 +3955,8 @@ Named policies are reusable policy blocks defined under `[policy.definitions]`.
 Each has a name, optional `default_action` (default: `"permit"`), and a list of
 statements. The same named definitions and chain attachments can also be
 managed at runtime through the gRPC `PolicyService`; successful mutations are
-persisted back to TOML.
+persisted back to TOML. Names must not contain `(` or `)`, which mark
+calls of parameterized `.rpol` policies.
 
 #### Choosing TOML or `.rpol`
 

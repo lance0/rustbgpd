@@ -1183,6 +1183,15 @@ pub struct CompiledPolicy {
     /// it across members against
     /// [`MAX_PREPEND_ASNS`](crate::engine::MAX_PREPEND_ASNS). Zero for hand-built IR.
     pub prepend_bound: u64,
+    /// Static loop-iteration fuel steps over named `asn-set`s along the
+    /// longest path through this policy, matching the runtime charge of one
+    /// step per entered iteration (nested named-set loops multiply as
+    /// `iters * (1 + inner)` and `apply` calls add per call site; loops over
+    /// route attributes are data-dependent and contribute zero). Chain
+    /// attachment sums it across members against
+    /// [`MAX_EVAL_COST`](crate::eval::MAX_EVAL_COST). Zero for TOML and
+    /// hand-built IR.
+    pub static_loop_iterations: u64,
 }
 
 /// A compiled policy chain plus the indexed match data its expression
@@ -1875,6 +1884,7 @@ mod validation_posture_tests {
             default_action,
             source: PolicySource::Toml,
             prepend_bound: 0,
+            static_loop_iterations: 0,
         }
     }
 
