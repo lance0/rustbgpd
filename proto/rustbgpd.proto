@@ -3274,7 +3274,8 @@ enum FibRouteState {
   FIB_ROUTE_STATE_FAILED = 3;
   // Linux returned the family-specific route-level unreachable errno for an
   // Add/Replace target made entirely of unscoped, same-family, non-link-local
-  // next hops.
+  // next hops, or ENETDOWN for a target containing a scoped IPv6 link-local
+  // next hop on a down interface.
   FIB_ROUTE_STATE_UNRESOLVED = 4;
 }
 

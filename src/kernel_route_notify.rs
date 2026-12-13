@@ -44,6 +44,13 @@ const KERNEL_ROUTE_EVENT_BUFFER: usize = 64;
 #[cfg(target_os = "linux")]
 pub(crate) use rustbgpd_evpn_linux::linux::netlink_request::RouteDumpCapability;
 
+/// Multicast group ID for link state changes — enum value `RTNLGRP_LINK`
+/// from `<linux/rtnetlink.h>` (value `1`). Subscribed for `general_fib` so
+/// scoped link-local holds wake on interface link-up even when no `fe80::/64`
+/// route notification arrives (for example with `addrgenmode none`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const RTNLGRP_LINK: u32 = 1;
+
 /// Multicast group ID for IPv4 route-table changes — enum value
 /// `RTNLGRP_IPV4_ROUTE` from `<linux/rtnetlink.h>` (value `7`).
 ///
@@ -61,13 +68,15 @@ pub(crate) const RTNLGRP_IPV4_ROUTE: u32 = 7;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const RTNLGRP_IPV6_ROUTE: u32 = 11;
 
-/// Kind of `RTM_*ROUTE` notification we received.
+/// Kind of `RTM_*ROUTE` / `RTM_NEWLINK` notification we received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KernelRouteEventKind {
     /// `RTM_NEWROUTE` — kernel added (or replaced) a route.
     New,
     /// `RTM_DELROUTE` — kernel removed a route.
     Del,
+    /// `RTM_NEWLINK` with `IFF_UP` — an interface is administratively up.
+    LinkUp,
 }
 
 /// Kernel route type, reduced to the variants the drift classifiers
@@ -99,8 +108,11 @@ pub(crate) struct KernelRouteEvent {
     pub metric: u32,
     /// Destination prefix. `None` when the message carries no
     /// reconstructible destination (non-default routes missing
-    /// `RTA_DST`).
+    /// `RTA_DST`, or `LinkUp` notifications).
     pub prefix: Option<Prefix>,
+    /// Output interface index (`RTA_OIF` on route notifications, or
+    /// `ifi_index` on `LinkUp` notifications).
+    pub oif: Option<u32>,
     /// `RTPROT_BGP` — our install protocol, half of each actor's
     /// ownership signature.
     pub protocol_is_bgp: bool,
@@ -182,10 +194,18 @@ fn open_route_notifications(
         .socket_mut()
         .bind(&SocketAddr::new(0, 0))
         .map_err(|e| format!("bind NETLINK_ROUTE: {e}"))?;
-    for (group, name, label) in [
-        (RTNLGRP_IPV4_ROUTE, "RTNLGRP_IPV4_ROUTE", "ipv4_route"),
-        (RTNLGRP_IPV6_ROUTE, "RTNLGRP_IPV6_ROUTE", "ipv6_route"),
-    ] {
+    let groups: &[(u32, &str, &str)] = match subscriber {
+        NetlinkSubscriber::GeneralFib => &[
+            (RTNLGRP_IPV4_ROUTE, "RTNLGRP_IPV4_ROUTE", "ipv4_route"),
+            (RTNLGRP_IPV6_ROUTE, "RTNLGRP_IPV6_ROUTE", "ipv6_route"),
+            (RTNLGRP_LINK, "RTNLGRP_LINK", "link"),
+        ],
+        _ => &[
+            (RTNLGRP_IPV4_ROUTE, "RTNLGRP_IPV4_ROUTE", "ipv4_route"),
+            (RTNLGRP_IPV6_ROUTE, "RTNLGRP_IPV6_ROUTE", "ipv6_route"),
+        ],
+    };
+    for &(group, name, label) in groups {
         if let Err(e) = connection.socket_mut().socket_mut().add_membership(group) {
             metrics.record_kernel_route_notify_subscription_failure(actor, label);
             tracing::warn!(
@@ -264,6 +284,14 @@ async fn forward_route_notifications(
             RouteNetlinkMessage::DelRoute(msg) => {
                 parse_kernel_route_event(KernelRouteEventKind::Del, &msg)
             }
+            RouteNetlinkMessage::NewLink(msg)
+                if msg
+                    .header
+                    .flags
+                    .contains(netlink_packet_route::link::LinkFlags::Up) =>
+            {
+                parse_kernel_link_up_event(&msg)
+            }
             _ => continue,
         };
         // Drop-on-full is the point: never `.await` the send. The
@@ -302,11 +330,13 @@ pub(crate) fn parse_kernel_route_event(
     let mut table_id = u32::from(msg.header.table);
     let mut metric = 0;
     let mut destination = None;
+    let mut oif = None;
     for attr in &msg.attributes {
         match attr {
             RouteAttribute::Table(id) => table_id = *id,
             RouteAttribute::Priority(value) => metric = *value,
             RouteAttribute::Destination(addr) => destination = Some(addr),
+            RouteAttribute::Oif(id) => oif = Some(*id),
             _ => {}
         }
     }
@@ -336,12 +366,30 @@ pub(crate) fn parse_kernel_route_event(
         table_id,
         metric,
         prefix,
+        oif,
         protocol_is_bgp: msg.header.protocol == RouteProtocol::Bgp,
         route_type: match msg.header.kind {
             RouteType::Unicast => KernelRouteType::Unicast,
             RouteType::BlackHole => KernelRouteType::BlackHole,
             _ => KernelRouteType::Other,
         },
+    }
+}
+
+/// Reduce one `RTM_NEWLINK` notification for an administratively-up link to a
+/// [`KernelRouteEventKind::LinkUp`] wake carrying its interface index.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_kernel_link_up_event(
+    msg: &netlink_packet_route::link::LinkMessage,
+) -> KernelRouteEvent {
+    KernelRouteEvent {
+        kind: KernelRouteEventKind::LinkUp,
+        table_id: 0,
+        metric: 0,
+        prefix: None,
+        oif: Some(msg.header.index),
+        protocol_is_bgp: false,
+        route_type: KernelRouteType::Other,
     }
 }
 
@@ -355,6 +403,7 @@ mod tests {
     /// group is exactly the failure mode that needs a tripwire.
     #[test]
     fn route_group_ids_are_rtnetlink_enum_values() {
+        assert_eq!(RTNLGRP_LINK, 1);
         assert_eq!(RTNLGRP_IPV4_ROUTE, 7);
         assert_eq!(RTNLGRP_IPV6_ROUTE, 11);
     }
@@ -533,6 +582,32 @@ mod tests {
                 parse_kernel_route_event(KernelRouteEventKind::Del, &missing).prefix,
                 None
             );
+        }
+
+        #[test]
+        fn parse_extracts_oif_and_link_up_ifindex() {
+            let with_oif = message(
+                254,
+                RouteProtocol::Kernel,
+                RouteType::Unicast,
+                vec![RouteAttribute::Oif(11)],
+            );
+            assert_eq!(
+                parse_kernel_route_event(KernelRouteEventKind::New, &with_oif).oif,
+                Some(11)
+            );
+            let bare = message(254, RouteProtocol::Kernel, RouteType::Unicast, Vec::new());
+            assert_eq!(
+                parse_kernel_route_event(KernelRouteEventKind::New, &bare).oif,
+                None
+            );
+
+            let mut link = netlink_packet_route::link::LinkMessage::default();
+            link.header.index = 17;
+            let event = parse_kernel_link_up_event(&link);
+            assert_eq!(event.kind, KernelRouteEventKind::LinkUp);
+            assert_eq!(event.oif, Some(17));
+            assert_eq!(event.prefix, None);
         }
     }
 }
