@@ -411,6 +411,53 @@ fn a_cold_group_founder_at_the_replay_cap_waits_for_a_slot() {
     assert!(peak <= REGISTRATION_PAGE_SIZE, "one turn sent {peak} rows");
 }
 
+#[test]
+fn a_refused_writers_table_waits_for_a_replay_slot_but_not_a_departed_founder() {
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published();
+    let mover = receiver(150);
+    let (out, rx) = mpsc::channel(32);
+    let mut up = test_peer_up(mover, 1, out);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = DUAL.to_vec();
+    *export_policy = Some(community_chain(REGROUP_TAG));
+    manager.handle_update(up);
+    let mut installed = [(150, rx)];
+    advance_until_complete(&mut manager, &mut installed, ROWS, 2);
+    let _parked = fill_replay_slots(&mut manager);
+    let peer = receiver(100);
+    let founder = client(&mut manager, 100, 32, None, &DUAL);
+    manager.advance_busy_first_group(&mut 0);
+    // Remove the fixture's empty queue filler before sealing the writer.
+    manager
+        .try_recv_primary()
+        .expect("defer-registration input");
+    refuse_policy_clear(&mut manager, mover);
+    let gid = manager.pending_replay_rows(peer).1.expect("published");
+    settle(&mut manager);
+    assert!(manager.first_group_slot_available());
+    assert_eq!(manager.group_ribs[&gid].table.len(), ROWS);
+    assert!(founder.is_empty());
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 1,
+    });
+    settle(&mut manager);
+    assert!(!manager.group_ribs.contains_key(&gid));
+    assert!(manager.optional_destination_retirement_active());
+}
+
 // A founder that leaves while it waits leaves no member and no waiter for
 // its published table, which retires rather than stays staged.
 #[test]

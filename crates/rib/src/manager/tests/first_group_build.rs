@@ -36,6 +36,13 @@ fn route(prefix: Prefix, source: Ipv4Addr, pref: u32) -> Route {
     route
 }
 
+fn initial_inventory(per_family: u16) -> Inventory {
+    (0..per_family)
+        .flat_map(prefixes)
+        .map(|prefix| (prefix, (peer_v4(SOURCE), 100)))
+        .collect()
+}
+
 fn fixture(per_family: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Inventory) {
     let (tx, rx) = mpsc::channel(32);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -48,10 +55,7 @@ fn fixture(per_family: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Inventory) 
     for source in [SOURCE, OTHER] {
         register_test_peer(&mut manager, peer_v4(source), 0);
     }
-    let expected: Inventory = (0..per_family)
-        .flat_map(prefixes)
-        .map(|prefix| (prefix, (peer_v4(SOURCE), 100)))
-        .collect();
+    let expected = initial_inventory(per_family);
     let initial = expected
         .keys()
         .map(|&prefix| route(prefix, SOURCE, 100))
@@ -1159,6 +1163,105 @@ fn cold_build_with_policy_members_on(
     staged_keys(&mut manager, &expected);
     assert!(manager.first_group_build.is_some());
     (manager, primary, receivers)
+}
+
+// The first mover consumes this command's large-move allowance. Only
+// the deferred second mover asked for the founder's destination.
+#[tokio::test]
+async fn a_deferred_policy_clear_does_not_rebuild_the_waiting_founders_table() {
+    use crate::manager::slice_timing::group_work;
+    use crate::update::PeerExportPolicyReplacement;
+
+    let units = |key| group_work().get(key).copied().unwrap_or(0);
+    for (size, restore) in [(2048, false), (4096, false), (2048, true)] {
+        let (mut manager, primary, mut outputs) = cold_build_with_policy_members(size, 2);
+        manager.initial_member_replays.min_routes = Some(1);
+        let replacements = vec![
+            PeerExportPolicyReplacement {
+                peer: receiver(1),
+                original_registration: None,
+                export_policy: Some(super::cursor_presize::deny_med_chain()),
+            },
+            PeerExportPolicyReplacement {
+                peer: receiver(2),
+                original_registration: None,
+                export_policy: None,
+            },
+        ];
+        let (reply, result) = oneshot::channel();
+        manager.handle_update(if restore {
+            RibUpdate::RestorePacedExportPolicies {
+                replacements,
+                cost: None,
+                reply,
+            }
+        } else {
+            RibUpdate::ApplyPacedExportPolicies {
+                replacements,
+                cost: None,
+                reply,
+            }
+        });
+        assert!(manager.first_group_pending_writer().is_some());
+        let mut founder = outputs.pop().unwrap();
+        let retired = units("first_group_retired_slots");
+        let before = units("first_group_discovery");
+        let actor = tokio::spawn(manager.run());
+        let receipt = result.await.unwrap().unwrap();
+        assert_eq!(receipt.applied, 1);
+        assert_eq!(receipt.pending, [receiver(2)]);
+        let published = units("first_group_discovery");
+        assert_initial(&mut founder, &initial_inventory(size), &DUAL).await;
+        drop(primary);
+        actor.await.unwrap();
+        assert!(founder.is_empty());
+        assert_eq!(units("first_group_retired_slots"), retired);
+        assert_eq!(units("first_group_discovery"), published, "second scan");
+        assert!(published > before, "the writer must wait for discovery");
+    }
+}
+
+fn refuse_policy_clear(manager: &mut RibManager, peer: PeerId) {
+    let (writer, _rx) = mpsc::channel(1);
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        peer,
+        expected_registration: Some(crate::update::ExportRegistration::new(peer, 1, &writer)),
+        export_policy: None,
+        reply,
+    });
+    assert!(manager.first_group_pending_writer().is_some());
+    commit_claimed_writer(manager);
+    assert!(result.try_recv().unwrap().is_err());
+    assert!(manager.paced_policy_destination.is_none());
+}
+
+#[test]
+fn refused_writer_rechecks_the_current_founder_before_keeping_a_table() {
+    let peer = receiver(100);
+    for (families, claim) in [(&DUAL[..], true), (&DUAL[..1], false)] {
+        let (mut manager, _tx, _outputs) = cold_build_with_policy_members(2048, 1);
+        let _replacement = join(&mut manager, peer, 2, families);
+        refuse_policy_clear(&mut manager, receiver(1));
+        assert_eq!(manager.optional_destination_retirement_active(), !claim);
+    }
+    for left in [true, false] {
+        let (mut manager, _tx, _outputs) = cold_build_with_policy_members(2048, 1);
+        manager.handle_update(if left {
+            RibUpdate::PeerDown {
+                peer,
+                session_id: 1,
+            }
+        } else {
+            RibUpdate::SetPeerSessionExportPolicy {
+                peer,
+                session_id: 1,
+                export_policy: Some(deny_default_prefix_chain()),
+            }
+        });
+        refuse_policy_clear(&mut manager, receiver(1));
+        assert!(manager.optional_destination_retirement_active());
+    }
 }
 
 fn clear_policy(
