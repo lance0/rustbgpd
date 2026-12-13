@@ -852,6 +852,20 @@ impl RibManager {
         }));
     }
 
+    /// A writer can defer its only mover. Give the complete table back to
+    /// the registration queue, which also cleans it up if the waiter leaves.
+    fn keep_for_waiting_founder(&mut self, gid: usize) -> bool {
+        let group = &self.group_ribs[&gid];
+        let claimed = self.pending_initial_registrations.iter().any(|&peer| {
+            self.replacement_checkpoint(false);
+            self.pending_registration_matches_group(peer, gid, group.export_chain.as_ref())
+        });
+        if claimed {
+            self.initial_member_replays.note_founder_group(gid);
+        }
+        claimed
+    }
+
     /// No other policy command can append: intake orders it behind this
     /// owner, and an occupied slot forbids a cold ensure even in a direct
     /// call. A speculative refusal in this command can already own the slot.
@@ -859,15 +873,7 @@ impl RibManager {
         let mut unused = unused.into_iter();
         while let Some(gid) = unused.next() {
             self.replacement_checkpoint(false);
-            let group = &self.group_ribs[&gid];
-            if !group.members.is_empty() {
-                continue;
-            }
-            if self.pending_initial_registrations.iter().any(|&peer| {
-                self.replacement_checkpoint(false);
-                self.pending_registration_matches_group(peer, gid, group.export_chain.as_ref())
-            }) {
-                self.initial_member_replays.note_founder_group(gid);
+            if !self.group_ribs[&gid].members.is_empty() || self.keep_for_waiting_founder(gid) {
                 continue;
             }
             // Newly ensured tables have no pre-stage inventory of their own.
@@ -1388,11 +1394,16 @@ impl RibManager {
         if let Some(writer) = job.writer.take() {
             self.paced_policy_destination = Some(gid);
             self.handle_update(*writer);
-            if self.pending_clean_policy_transition.is_none()
+            if self.paced_policy_destination == Some(gid)
+                && self.pending_clean_policy_transition.is_none()
                 && !self.prestaging_destination(gid)
                 && self.prepared_destination != Some(gid)
             {
-                self.retire_prepared_first_group(gid);
+                if self.keep_for_waiting_founder(gid) {
+                    self.paced_policy_destination = None;
+                } else {
+                    self.retire_prepared_first_group(gid);
+                }
             }
         } else {
             if job.other_destination_waits {
