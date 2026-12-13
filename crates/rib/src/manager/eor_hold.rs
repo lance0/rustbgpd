@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use rustbgpd_wire::{Afi, Safi};
 use tracing::{debug, warn};
@@ -218,6 +218,8 @@ pub(super) struct EorObligations {
     /// Markers whose peer was visited while departure owned its family.
     /// The terminal and subsequent marker ticks release a bounded page each.
     departure_waiters: BTreeMap<PeerId, smallvec::SmallVec<[(Afi, Safi); 2]>>,
+    /// Last peer served from [`Self::departure_waiters`], for cyclic rotation.
+    departure_waiters_cursor: Option<PeerId>,
     /// Complete receipts eligible for a retry, or parked behind EVPN selection.
     /// Arming the gate hides this entire ring; its one release takes the set.
     evpn_receipts: BTreeSet<PeerId>,
@@ -1173,11 +1175,55 @@ impl RibManager {
         if self.source_departure.is_some() {
             return 0;
         }
+        // Rotate past the last served peer so lower-sorting peers that re-enter
+        // across back-to-back departures cannot starve a higher-sorting waiter.
+        // Between two turns of the same waiter every other peer is served at
+        // most once, so a waiter waits at most ceil(connected_clients / 8)
+        // finished departures (`RESYNC_PEERS_PER_TICK` = 8).
+        let start = self.eor.departure_waiters_cursor;
+        let mut wrapped = false;
         let mut spent = 0;
         while spent < budget {
-            let Some((peer, families)) = self.eor.departure_waiters.pop_first() else {
+            let next = if wrapped {
+                let bound = start.expect("wrap requires a starting cursor");
+                match self.eor.departure_waiters_cursor {
+                    Some(last) if last < bound => self
+                        .eor
+                        .departure_waiters
+                        .range((Excluded(last), Included(bound)))
+                        .next()
+                        .map(|(&peer, _)| peer),
+                    _ => None,
+                }
+            } else {
+                let after = self
+                    .eor
+                    .departure_waiters_cursor
+                    .map_or(Unbounded, Excluded);
+                self.eor
+                    .departure_waiters
+                    .range((after, Unbounded))
+                    .next()
+                    .map(|(&peer, _)| peer)
+                    .or_else(|| {
+                        let bound = start?;
+                        wrapped = true;
+                        self.eor
+                            .departure_waiters
+                            .range((Unbounded, Included(bound)))
+                            .next()
+                            .map(|(&peer, _)| peer)
+                    })
+            };
+            let Some(peer) = next else {
                 break;
             };
+            let families = self
+                .eor
+                .departure_waiters
+                .remove(&peer)
+                .expect("selected waiter exists");
+            self.eor.departure_waiters_cursor = Some(peer);
             spent += 1;
             #[cfg(test)]
             self.observe_marker_candidate();
