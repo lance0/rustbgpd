@@ -3493,6 +3493,12 @@ fn encode_path_attributes_with_scratch<'a>(
             }
             PathAttribute::Communities(communities)
             | PathAttribute::CommunitiesPartial(communities) => {
+                if communities.is_empty() {
+                    return Err(EncodeError::ValueOutOfRange {
+                        field: "COMMUNITIES",
+                        value: "empty attribute is prohibited by RFC 7606 section 7.8".to_string(),
+                    });
+                }
                 flags = attr_flags::OPTIONAL
                     | attr_flags::TRANSITIVE
                     | if matches!(attr, PathAttribute::CommunitiesPartial(_)) {
@@ -3507,6 +3513,12 @@ fn encode_path_attributes_with_scratch<'a>(
             }
             PathAttribute::ExtendedCommunities(communities)
             | PathAttribute::ExtendedCommunitiesPartial(communities) => {
+                if communities.is_empty() {
+                    return Err(EncodeError::ValueOutOfRange {
+                        field: "EXTENDED_COMMUNITIES",
+                        value: "empty attribute is prohibited by RFC 7606 section 7.14".to_string(),
+                    });
+                }
                 flags = attr_flags::OPTIONAL
                     | attr_flags::TRANSITIVE
                     | if matches!(attr, PathAttribute::ExtendedCommunitiesPartial(_)) {
@@ -3541,6 +3553,12 @@ fn encode_path_attributes_with_scratch<'a>(
             }
             PathAttribute::LargeCommunities(communities)
             | PathAttribute::LargeCommunitiesPartial(communities) => {
+                if communities.is_empty() {
+                    return Err(EncodeError::ValueOutOfRange {
+                        field: "LARGE_COMMUNITIES",
+                        value: "empty attribute is prohibited by RFC 8092 section 3".to_string(),
+                    });
+                }
                 flags = attr_flags::OPTIONAL
                     | attr_flags::TRANSITIVE
                     | if matches!(attr, PathAttribute::LargeCommunitiesPartial(_)) {
@@ -3585,6 +3603,12 @@ fn encode_path_attributes_with_scratch<'a>(
                 value_scratch.extend_from_slice(&addr.octets());
             }
             PathAttribute::ClusterList(ids) => {
+                if ids.is_empty() {
+                    return Err(EncodeError::ValueOutOfRange {
+                        field: "CLUSTER_LIST",
+                        value: "empty attribute is prohibited by RFC 7606 section 7.10".to_string(),
+                    });
+                }
                 flags = attr_flags::OPTIONAL;
                 type_code = attr_type::CLUSTER_LIST;
                 for id in ids {
@@ -3652,38 +3676,43 @@ fn encode_path_attributes_with_scratch<'a>(
                 "duplicate path attribute type {code} in one encoded attribute list"
             );
         }
-        encode_attribute_triplet(flags, type_code, value_scratch, buf);
+        encode_attribute_triplet(flags, type_code, value_scratch, buf)?;
         if let Some((compat_flags, compat_type, compat_value)) = compatibility {
-            encode_attribute_triplet(compat_flags, compat_type, &compat_value, buf);
+            encode_attribute_triplet(compat_flags, compat_type, &compat_value, buf)?;
         }
     }
     Ok(())
 }
 
-fn encode_attribute_triplet(flags: u8, type_code: u8, value: &[u8], buf: &mut Vec<u8>) {
+fn encode_attribute_triplet(
+    flags: u8,
+    type_code: u8,
+    value: &[u8],
+    buf: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
     // Preserve an explicitly received Extended Length encoding on opaque
     // attributes even when the value would fit in one octet. Otherwise
     // Unknown reflection would retain the flag but emit a one-octet length,
     // corrupting the attribute boundary.
     if value.len() > 255 || (flags & attr_flags::EXTENDED_LENGTH) != 0 {
+        let len = u16::try_from(value.len()).map_err(|_| EncodeError::ValueOutOfRange {
+            field: "attribute length",
+            value: value.len().to_string(),
+        })?;
         buf.push(flags | attr_flags::EXTENDED_LENGTH);
         buf.push(type_code);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "codec bounds or masks the value before narrowing to the protocol field width"
-        )]
-        let len = value.len() as u16;
         buf.extend_from_slice(&len.to_be_bytes());
     } else {
         buf.push(flags);
         buf.push(type_code);
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "codec bounds or masks the value before narrowing to the protocol field width"
+            reason = "else branch guarantees value.len() <= 255, which fits in u8"
         )]
         buf.push(value.len() as u8);
     }
     buf.extend_from_slice(value);
+    Ok(())
 }
 /// Reject unsupported VPN `FlowSpec` AFIs before writing any bytes.
 fn check_vpn_flowspec_afi(afi: Afi) -> Result<(), EncodeError> {
@@ -3799,16 +3828,7 @@ fn encode_mp_reach_nlri(
     }
     encode_plain_mp_next_hop(mp, buf);
     buf.push(0); // Reserved
-    if add_path {
-        crate::nlri::encode_ipv6_nlri_addpath(&mp.announced, buf);
-    } else {
-        for entry in &mp.announced {
-            match entry.prefix {
-                Prefix::V4(p) => crate::nlri::encode_nlri(&[p], buf),
-                Prefix::V6(p) => crate::nlri::encode_ipv6_nlri(&[p], buf),
-            }
-        }
-    }
+    crate::nlri::try_encode_mp_nlri_entries(&mp.announced, add_path, buf)?;
     Ok(())
 }
 /// Encode the plain (non-RD) 4/16/32-byte MP next-hop shared by unicast
@@ -3933,16 +3953,7 @@ fn encode_mp_unreach_nlri(
         crate::rtc::encode_rtc_nlri(&mp.rtc_withdrawn, buf)?;
         return Ok(());
     }
-    if add_path {
-        crate::nlri::encode_ipv6_nlri_addpath(&mp.withdrawn, buf);
-    } else {
-        for entry in &mp.withdrawn {
-            match entry.prefix {
-                Prefix::V4(p) => crate::nlri::encode_nlri(&[p], buf),
-                Prefix::V6(p) => crate::nlri::encode_ipv6_nlri(&[p], buf),
-            }
-        }
-    }
+    crate::nlri::try_encode_mp_nlri_entries(&mp.withdrawn, add_path, buf)?;
     Ok(())
 }
 /// Encode `AS_PATH` segments into value bytes.
@@ -6870,8 +6881,7 @@ mod tests {
         let mut long = sixteen.clone();
         long.extend((16..24).map(c));
         long.push(sixteen[7]);
-        let cases: [&[LargeCommunity]; 6] = [
-            &[],
+        let cases: [&[LargeCommunity]; 5] = [
             one.as_slice(),
             sixteen.as_slice(),
             sixteen_with_repeat.as_slice(),

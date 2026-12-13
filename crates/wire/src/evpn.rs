@@ -1483,16 +1483,31 @@ fn encode_type5_body(r: &EvpnIpPrefixRoute, out: &mut Vec<u8>) -> Result<(), Enc
     // alone, so any fallback encoding (e.g. UNSPECIFIED in the prefix
     // family) would round-trip as a silently different route with no
     // way to detect the corruption — refuse to encode instead.
-    out.extend_from_slice(&r.rd.0);
-    out.extend_from_slice(&r.esi.0);
-    out.extend_from_slice(&r.ethernet_tag.0.to_be_bytes());
     match (r.prefix, r.gateway) {
         (EvpnIpPrefixValue::V4(p), IpAddr::V4(gw)) => {
+            if p.len > 32 {
+                return Err(EncodeError::ValueOutOfRange {
+                    field: "EVPN Type 5 IPv4 prefix length",
+                    value: p.len.to_string(),
+                });
+            }
+            out.extend_from_slice(&r.rd.0);
+            out.extend_from_slice(&r.esi.0);
+            out.extend_from_slice(&r.ethernet_tag.0.to_be_bytes());
             out.push(p.len);
             out.extend_from_slice(&p.addr.octets());
             out.extend_from_slice(&gw.octets());
         }
         (EvpnIpPrefixValue::V6(p), IpAddr::V6(gw)) => {
+            if p.len > 128 {
+                return Err(EncodeError::ValueOutOfRange {
+                    field: "EVPN Type 5 IPv6 prefix length",
+                    value: p.len.to_string(),
+                });
+            }
+            out.extend_from_slice(&r.rd.0);
+            out.extend_from_slice(&r.esi.0);
+            out.extend_from_slice(&r.ethernet_tag.0.to_be_bytes());
             out.push(p.len);
             out.extend_from_slice(&p.addr.octets());
             out.extend_from_slice(&gw.octets());

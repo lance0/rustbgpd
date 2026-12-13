@@ -402,7 +402,7 @@ pub fn encode_route_refresh_orf(
         match &group.entries {
             OrfEntries::AddressPrefix(entries) => {
                 for entry in entries {
-                    encode_address_prefix_entry(entry, &mut group_buf);
+                    encode_address_prefix_entry(entry, &mut group_buf)?;
                 }
             }
             OrfEntries::Raw(raw) | OrfEntries::Malformed(raw) => group_buf.put_slice(raw),
@@ -553,7 +553,10 @@ fn decode_orf_prefix(raw: &mut &[u8], family: Afi, prefix_len: u8) -> Result<Pre
     Ok(prefix)
 }
 
-fn encode_address_prefix_entry(entry: &AddressPrefixOrf, buf: &mut impl BufMut) {
+fn encode_address_prefix_entry(
+    entry: &AddressPrefixOrf,
+    buf: &mut impl BufMut,
+) -> Result<(), crate::error::EncodeError> {
     let action_bits = match entry.action {
         OrfAction::Add => orf::ACTION_ADD,
         OrfAction::Remove => orf::ACTION_REMOVE,
@@ -563,10 +566,26 @@ fn encode_address_prefix_entry(entry: &AddressPrefixOrf, buf: &mut impl BufMut) 
         OrfMatch::Permit => 0,
         OrfMatch::Deny => orf::MATCH_DENY,
     };
-    buf.put_u8(action_bits | match_bits);
     if entry.action == OrfAction::RemoveAll {
-        return;
+        buf.put_u8(action_bits | match_bits);
+        return Ok(());
     }
+    match entry.prefix {
+        Some(Prefix::V4(p)) if p.len > 32 => {
+            return Err(crate::error::EncodeError::ValueOutOfRange {
+                field: "ORF IPv4 prefix length",
+                value: p.len.to_string(),
+            });
+        }
+        Some(Prefix::V6(p)) if p.len > 128 => {
+            return Err(crate::error::EncodeError::ValueOutOfRange {
+                field: "ORF IPv6 prefix length",
+                value: p.len.to_string(),
+            });
+        }
+        _ => {}
+    }
+    buf.put_u8(action_bits | match_bits);
     buf.put_u32(entry.sequence);
     buf.put_u8(entry.min_len);
     buf.put_u8(entry.max_len);
@@ -583,6 +602,7 @@ fn encode_address_prefix_entry(entry: &AddressPrefixOrf, buf: &mut impl BufMut) 
         }
         None => buf.put_u8(0),
     }
+    Ok(())
 }
 
 #[cfg(test)]
