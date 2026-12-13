@@ -1468,6 +1468,15 @@ owner set, declaration order, key definitions, and selected MKT. Editing,
 reordering, or moving a key, deleting a non-deprecated or selected key, or
 changing a protected owner remains restart-required and pinned.
 
+For a static neighbor, `--diff` and the SIGHUP error list the same
+changes under `Held until restart` (`restart_required.neighbor_tcp_ao_held`
+in `--diff --json`). The list names fields and definitions, not passwords
+or keys. A change to `peer_group` or `md5_password` alongside a pinned
+key edit stays pending too. A newly selected policy or newly inherited
+global chain can change on the same reload. The pin holds dependencies
+the same neighbor uses both before and after the edit, including those
+needed by a restored peer group.
+
 If a live TCP-AO generation fails before listener mutation, after an exact
 prior-inventory restoration, or after the listener already reached the desired
 inventory, the same immutable desired generation is retryable with another
