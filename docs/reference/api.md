@@ -5292,6 +5292,33 @@ or unacknowledged effects, the coordinator pins `mutation_state=Failed` and
 leaves the prior committed model authoritative; it does not undo earlier
 primitive commits. SIGHUP still fences that partial sequence for recovery.
 
+`ApplyEvpnRuntime` changes only the running EVPN model. It isn't written to
+the configuration file. A reload on the [sequential route](configuration.md#sighup-reload)
+returns the model to the file, even if the file didn't change. A file without
+neighbor, peer-group, policy or dataset changes always takes that route; with
+such changes it usually takes the generation route, which leaves the running
+model in place. `rbgp config last-reload` shows the route that was used. To keep
+a change, put it in the configuration file too. Restart-required identity
+changes still need a restart, and configuration transactions don't manage the
+EVPN tables.
+
+`rbgp config effective`, `rbgp config diff` and transaction plans show the
+configuration, not a change made with this call. Use the EVPN service
+(`ListEvpnInstances`, ...) to see what is running.
+
+If a change fails partway, the steps that finished stay applied. To go back,
+send SIGHUP with the original file and no neighbor, peer-group, policy or
+dataset changes. If the daemon refuses that repair, it logs a warning,
+continues with the rest of the reload and tries again at the next SIGHUP. If
+the repair starts and then fails, SIGHUP fences it for recovery like any other
+EVPN change.
+
+If a failed step couldn't be undone, the running state is unknown. If the
+model already matches the file, a reload doesn't touch it. In any case it logs
+that a restart is needed; see
+[`mutation_state=Failed`](#applyevpnruntime-failure-status) for how that state
+clears.
+
 ### ApplyEvpnRuntime failure status
 
 A failed `ApplyEvpnRuntime` status states what the failure left behind:

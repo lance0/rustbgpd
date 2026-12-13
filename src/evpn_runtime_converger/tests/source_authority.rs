@@ -98,7 +98,7 @@ async fn evpn_source_authority_follows_generation_bridge_adoption() {
         );
         // A sequential EVPN hook cannot publish an unaccepted on-disk config.
         apply
-            .apply_config_if_changed(&desired.config(), |_, _| false, || {})
+            .apply_config_if_changed(&desired.config(), |_, _| false, false, || {})
             .await;
         assert_source_admission(&apply, &files[0], &files[1]).await;
         let (generation_tx, generation) = generation_reply(outcome);
