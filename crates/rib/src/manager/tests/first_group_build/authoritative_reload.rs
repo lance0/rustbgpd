@@ -841,24 +841,20 @@ async fn shutdown_during_an_accepted_reload_build() {
                 fold(rx, view);
             }
             let expected = expected_table(&end.manager, NEW);
-            let answered = reply.received();
-            if answered {
-                assert!(
-                    wire.iter().all(|view| view == &expected),
-                    "rows={rows} {signal:?}: an Ok reply without the new table"
-                );
-            } else {
-                assert!(
-                    wire.iter().any(|view| view != &expected),
-                    "rows={rows} {signal:?}: no reply for an incomplete table"
-                );
-            }
+            assert!(
+                reply.received(),
+                "rows={rows} {signal:?}: the accepted reload replies"
+            );
+            assert!(
+                wire.iter().all(|view| view == &expected),
+                "rows={rows} {signal:?}: the reply's members hold the new table"
+            );
         }
     }
 }
 
-/// The caller is gone before the step-by-step reload finishes. The build is
-/// retired; no member is told the new table is complete.
+/// The caller is gone before the step-by-step reload finishes. The accepted
+/// reload still commits for every member; only the reply is discarded.
 #[tokio::test(start_paused = true)]
 async fn shutdown_with_a_closed_reload_reply() {
     use crate::manager::tests::{ShutdownSignal, run_shutdown};
