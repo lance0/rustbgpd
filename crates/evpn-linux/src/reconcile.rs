@@ -555,12 +555,18 @@ const MAX_REMOTE_FDB_CONFIRM_DURATION_PER_PASS: Duration = Duration::from_secs(1
 struct LookupBudget {
     lookups: usize,
     spent: Duration,
+    unanswered: bool,
 }
 
 impl LookupBudget {
     fn exhausted(&self) -> bool {
-        self.lookups >= MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS
+        self.unanswered
+            || self.lookups >= MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS
             || self.spent >= MAX_REMOTE_FDB_CONFIRM_DURATION_PER_PASS
+    }
+
+    fn note_unanswered(&mut self) {
+        self.unanswered = true;
     }
 
     async fn spend<T>(&mut self, lookup: impl Future<Output = T>) -> T {
@@ -11359,9 +11365,20 @@ async fn apply_first_l3_route<D: Dataplane>(
         let mut found = crate::l3_adoption::L3AdoptionDump::default();
         found.vrf_ifindexes.clone_from(&live.vrf_ifindexes);
         let row = crate::l3_adoption::L3RowKey::Route((table_id, prefix));
-        lookups
+        if lookups
             .spend(dataplane.lookup_l3_row(vrf_id, row, &mut found))
-            .await?;
+            .await
+            .is_err()
+        {
+            lookups.note_unanswered();
+            return Err(crate::error::DataplaneError::Other(
+                "route conflict waits for a route lookup in a later pass".to_owned(),
+            ));
+        }
+        eprintln!(
+            "APPLY lookup done {row:?} found {:?}",
+            found.foreign_in_lookup
+        );
         if let Some(found) = found.routes.get(&(vrf_id, prefix)) {
             let own_metric = match prefix {
                 rustbgpd_evpn::EvpnIpPrefixValue::V6(_) => 1024,

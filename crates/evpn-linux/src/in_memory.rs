@@ -183,6 +183,7 @@ struct State {
     /// `Err` holds an errno.
     l3_row_lookup_answer: Option<Result<bool, i32>>,
     l3_row_lookup_hanging: Vec<L3RowKey>,
+    l3_row_lookup_hang_duration: std::time::Duration,
     /// Time each snapshot dump waits before it answers.
     snapshot_delay: std::time::Duration,
     l3_route_cover: Option<L3RouteCover>,
@@ -398,6 +399,7 @@ impl InMemoryDataplane {
                 l3_fdb_lookup_failures: 0,
                 l3_row_lookup_answer: None,
                 l3_row_lookup_hanging: Vec::new(),
+                l3_row_lookup_hang_duration: std::time::Duration::from_secs(1),
                 snapshot_delay: std::time::Duration::ZERO,
                 l3_route_cover: None,
                 l3_row_lookups: Vec::new(),
@@ -769,8 +771,12 @@ impl Dataplane for InMemoryDataplane {
         row: L3RowKey,
         live: &mut L3AdoptionDump,
     ) -> impl Future<Output = Result<bool, DataplaneError>> + Send {
-        let state = self.state.lock().expect("poisoned");
+        let mut state = self.state.lock().expect("poisoned");
         let hangs = state.l3_row_lookup_hanging.contains(&row);
+        let hang_duration = state.l3_row_lookup_hang_duration;
+        if hangs {
+            state.l3_row_lookups.push(row);
+        }
         drop(state);
         let result = if hangs {
             Err(DataplaneError::Other(
@@ -781,7 +787,7 @@ impl Dataplane for InMemoryDataplane {
         };
         async move {
             if hangs {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(hang_duration).await;
             }
             result
         }
@@ -3523,6 +3529,14 @@ impl InMemoryHandle {
     /// route: lookups show only that one.
     pub fn set_l3_hidden_by_foreign(&self) {
         self.state.lock().expect("poisoned").l3_route_cover = Some(L3RouteCover::Foreign);
+    }
+
+    /// Shorten the delay used by [`Self::set_l3_row_lookup_hanging`].
+    pub fn set_l3_row_lookup_hang_duration(&self, duration: std::time::Duration) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .l3_row_lookup_hang_duration = duration;
     }
 
     /// Let every `lookup_l3_row` for one of `rows` fail after one second.

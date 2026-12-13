@@ -11993,6 +11993,97 @@ async fn first_install_actor_keeps_hidden_foreign_route() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn first_install_actor_retries_unproven_conflicts() {
+    let p1 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 1),
+        32,
+    ));
+    let p2 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 2),
+        32,
+    ));
+    let p3 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 3),
+        32,
+    ));
+    let free = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 4),
+        32,
+    ));
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    for prefix in [p1, p2, p3] {
+        h.handle
+            .pre_load_l3_route(L3_TABLE_ID, prefix, L3_IFINDEX, ipa("10.0.0.9"), true);
+        h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, prefix);
+    }
+    h.handle
+        .set_l3_row_lookup_hanging([p1, p2, p3].map(|prefix| {
+            rustbgpd_evpn_linux::l3_adoption::L3RowKey::Route((L3_TABLE_ID, prefix))
+        }));
+    let table = first_install_table(&[
+        (p1, ipa("10.0.0.2")),
+        (p2, ipa("10.0.0.2")),
+        (p3, ipa("10.0.0.2")),
+        (free, ipa("10.0.0.2")),
+    ]);
+    h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), h.report_rx.recv())
+        .await
+        .expect("one unanswered lookup must still finish the pass")
+        .expect("report channel open");
+    // The actor may run its scheduled retry before the test observes the
+    // report; the same route is retried, so count distinct route keys.
+    let looked_up: std::collections::BTreeSet<_> = h.handle.l3_row_lookups().into_iter().collect();
+    assert_eq!(
+        looked_up.len(),
+        1,
+        "one unanswered conflict route is looked up before the budget closes"
+    );
+    assert_eq!(
+        report.foreign_state_counters.replaces_blocked, 0,
+        "an unproven conflict is not a foreign row"
+    );
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, free))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.2")),
+        "the conflict-free route must install in the same pass"
+    );
+    for prefix in [p1, p2, p3] {
+        assert_eq!(
+            h.handle
+                .l3_routes()
+                .get(&(L3_TABLE_ID, prefix))
+                .map(|row| row.next_hop),
+            Some(ipa("10.0.0.9")),
+            "an unproven conflict is left alone"
+        );
+    }
+
+    h.handle.set_l3_row_lookup_hanging(Vec::new());
+    let mut retried = false;
+    for _ in 0..4 {
+        let _ = next_periodic_report(&mut h).await;
+        let routes = h.handle.l3_routes();
+        if [p1, p2, p3].iter().all(|prefix| {
+            routes.get(&(L3_TABLE_ID, *prefix)).map(|row| row.next_hop) == Some(ipa("10.0.0.2"))
+        }) {
+            retried = true;
+            break;
+        }
+    }
+    assert!(
+        retried,
+        "the retry pass must install all three without a new intent"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_exclusive_create_reply_is_taken_over_next_pass() {
     let p1 = l3_prefix();
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
