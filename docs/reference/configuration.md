@@ -1472,9 +1472,10 @@ For a static neighbor, `--diff` and the SIGHUP error list the same
 changes under `Held until restart` (`restart_required.neighbor_tcp_ao_held`
 in `--diff --json`). The list names fields and definitions, not passwords
 or keys. A change to `peer_group` or `md5_password` alongside a pinned
-key edit stays pending too. Direct policy-chain edits can still apply.
-A policy dropped from that chain is free to change unless the retained
-configuration still needs it, for example through a restored peer group.
+key edit stays pending too. A newly selected policy or newly inherited
+global chain can change on the same reload. The pin holds dependencies
+the same neighbor uses both before and after the edit, including those
+needed by a restored peer group.
 
 If a live TCP-AO generation fails before listener mutation, after an exact
 prior-inventory restoration, or after the listener already reached the desired

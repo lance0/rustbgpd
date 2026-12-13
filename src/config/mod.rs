@@ -6890,7 +6890,7 @@ pub(crate) fn pin_tcp_ao_startup_only_runtime(
             // the group (SIGHUP pins MSS before this pass).
             neighbor.tcp_mss = current_neighbor.tcp_mss;
             pinned += 1;
-            retained.push(index);
+            retained.push((index, current_neighbor));
         }
     }
 
@@ -6907,7 +6907,7 @@ pub(crate) fn pin_tcp_ao_startup_only_runtime(
         fields.insert("[[neighbors]]");
     }
     for neighbor in removed {
-        retained.push(new_neighbors.len());
+        retained.push((new_neighbors.len(), neighbor));
         new_neighbors.push(neighbor.clone());
         pinned += 1;
     }
@@ -6924,7 +6924,7 @@ pub(crate) fn pin_tcp_ao_startup_only_runtime(
 fn pin_tcp_ao_dependency_graph(
     new_config: &mut Config,
     current: &Config,
-    retained: &[usize],
+    retained: &[(usize, &Neighbor)],
     held: &mut Vec<String>,
 ) {
     let mut policy_names = HashSet::new();
@@ -6933,11 +6933,12 @@ fn pin_tcp_ao_dependency_graph(
     let mut pin_global_import_chain = false;
     let mut pin_global_export_chain = false;
 
-    // Direct policies come from the record that will run, not the old one.
-    // Removed neighbors were restored in full. Restored groups and inherited
-    // global chains still need their live definitions, including indirect refs.
-    for &index in retained {
+    // Intersect before combining peers: moving a policy from one pinned
+    // neighbor to another must not freeze its new body. A removed neighbor
+    // was restored in full, so all its roots survive.
+    for &(index, live) in retained {
         let pinned_global = collect_tcp_ao_neighbor_dependency_refs(
+            live,
             &new_config.neighbors[index],
             current,
             &mut policy_names,
@@ -7033,24 +7034,37 @@ struct PinnedGlobalPolicyChains {
 }
 
 fn collect_tcp_ao_neighbor_dependency_refs(
+    live: &Neighbor,
     neighbor: &Neighbor,
     current: &Config,
     policy_names: &mut HashSet<String>,
     neighbor_set_names: &mut HashSet<String>,
     peer_group_names: &mut HashSet<String>,
 ) -> PinnedGlobalPolicyChains {
-    collect_policy_refs_from_neighbor(neighbor, policy_names, neighbor_set_names);
+    let live_policies: HashSet<_> = direct_policy_names(live).collect();
+    policy_names.extend(
+        direct_policy_names(neighbor)
+            .filter(|name| live_policies.contains(name))
+            .cloned(),
+    );
+    let live_sets: HashSet<_> = inline_neighbor_sets(live).collect();
+    neighbor_set_names.extend(
+        inline_neighbor_sets(neighbor)
+            .filter(|name| live_sets.contains(name))
+            .cloned(),
+    );
 
-    let group = neighbor
-        .peer_group
-        .as_deref()
-        .and_then(|group_name| current.peer_groups.get(group_name));
+    // The authentication pin restores peer_group before this walk. Follow
+    // the entire live group, even when the file no longer declares it.
+    debug_assert_eq!(live.peer_group, neighbor.peer_group);
+    let group = neighbor.peer_group.as_ref().and_then(|name| {
+        peer_group_names.insert(name.clone());
+        current.peer_groups.get(name)
+    });
 
-    if let Some(group_name) = neighbor.peer_group.as_deref() {
-        peer_group_names.insert(group_name.to_string());
-    }
-
-    let import = neighbor.import_policy_chain.is_empty()
+    let import = live.import_policy_chain.is_empty()
+        && live.import_policy.is_empty()
+        && neighbor.import_policy_chain.is_empty()
         && neighbor.import_policy.is_empty()
         && group.is_none_or(|group| {
             group.import_policy_chain.is_empty() && group.import_policy.is_empty()
@@ -7060,7 +7074,9 @@ fn collect_tcp_ao_neighbor_dependency_refs(
         policy_names.extend(current.policy.import_chain.iter().cloned());
     }
 
-    let export = neighbor.export_policy_chain.is_empty()
+    let export = live.export_policy_chain.is_empty()
+        && live.export_policy.is_empty()
+        && neighbor.export_policy_chain.is_empty()
         && neighbor.export_policy.is_empty()
         && group.is_none_or(|group| {
             group.export_policy_chain.is_empty() && group.export_policy.is_empty()
@@ -7073,15 +7089,19 @@ fn collect_tcp_ao_neighbor_dependency_refs(
     PinnedGlobalPolicyChains { import, export }
 }
 
-fn collect_policy_refs_from_neighbor(
-    neighbor: &Neighbor,
-    policy_names: &mut HashSet<String>,
-    neighbor_set_names: &mut HashSet<String>,
-) {
-    policy_names.extend(neighbor.import_policy_chain.iter().cloned());
-    policy_names.extend(neighbor.export_policy_chain.iter().cloned());
-    collect_neighbor_set_refs_from_statements(&neighbor.import_policy, neighbor_set_names);
-    collect_neighbor_set_refs_from_statements(&neighbor.export_policy, neighbor_set_names);
+fn direct_policy_names(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
+    neighbor
+        .import_policy_chain
+        .iter()
+        .chain(&neighbor.export_policy_chain)
+}
+
+fn inline_neighbor_sets(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
+    neighbor
+        .import_policy
+        .iter()
+        .chain(&neighbor.export_policy)
+        .filter_map(|statement| statement.match_neighbor_set.as_ref())
 }
 
 fn collect_policy_refs_from_peer_group(

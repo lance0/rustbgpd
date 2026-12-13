@@ -718,6 +718,43 @@ fn diff_config_reports_hot_neighbor_fields_with_a_pinned_tcp_ao_edit() {
 }
 
 #[test]
+fn tcp_ao_pin_intersects_inline_sets_per_neighbor_not_across_swapped_peers() {
+    let live = format!(
+        "{}\n{}",
+        valid_toml(),
+        r#"
+tcp_ao = { key = "prior-key", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+[[neighbors.import_policy]]
+action = "permit"
+match_neighbor_set = "left"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+tcp_ao = { key = "prior-key", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+[[neighbors.import_policy]]
+action = "permit"
+match_neighbor_set = "right"
+
+[policy.neighbor_sets.left]
+remote_asns = [65002]
+[policy.neighbor_sets.right]
+remote_asns = [65003]
+"#
+    );
+    let changed = live
+        .replace("prior-key", "edited-key")
+        .replace("\"left\"", "\"swap\"")
+        .replace("\"right\"", "\"left\"")
+        .replace("\"swap\"", "\"right\"")
+        .replace("[65002]", "[65004]")
+        .replace("[65003]", "[65005]");
+    let diff = super::diff_config(&parse(&live).unwrap(), &parse(&changed).unwrap());
+    assert_eq!(diff.neighbor_tcp_ao_held, ["[[neighbors]].tcp_ao"]);
+    assert_eq!(diff.policy.neighbor_sets_changed, ["left", "right"]);
+}
+
+#[test]
 fn tcp_ao_pin_reports_only_held_fields_and_retained_definitions() {
     let live = parse(&format!(
         "{}\n{}",

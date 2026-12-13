@@ -15735,6 +15735,76 @@ remote_asn = 65002
     }
 
     #[tokio::test]
+    async fn tcp_ao_pin_applies_new_chain_with_its_edited_definition() {
+        let live = baseline_toml().replace(
+            "hold_time = 90",
+            r#"tcp_ao = { key = "prior-key", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+import_policy_chain = ["former"]
+export_policy_chain = ["shared"]
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+import_policy_chain = ["X"]
+
+[policy.definitions.former]
+default_action = "permit"
+[policy.definitions.X]
+default_action = "deny"
+[policy.definitions.shared]
+default_action = "deny""#,
+        );
+        let changed = live
+            .replace("prior-key", "edited-key")
+            .replace("[\"former\"]", "[\"X\"]")
+            .replace("\"deny\"", "\"permit\"");
+        let (outcome, _) = drive_reload(&live, &changed).await;
+        let settled = outcome.expect("co-edited policy applies");
+        let runtime = &settled.runtime;
+        let neighbor = &runtime.neighbors[0];
+        assert_eq!(neighbor.tcp_ao.as_ref().unwrap().0[0].key, "prior-key");
+        assert_eq!(neighbor.import_policy_chain, ["X"]);
+        assert_eq!(runtime.policy.definitions["shared"].default_action, "deny");
+        assert_eq!(runtime.policy.definitions["X"].default_action, "permit");
+        let diff = config::diff_config(&load_tier_test_toml(&live, "live"), &settled.desired);
+        assert_eq!(
+            diff.neighbor_tcp_ao_held,
+            ["[[neighbors]].tcp_ao", "[policy.definitions.shared]"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_ao_pin_applies_newly_inherited_global_chains() {
+        let live = baseline_toml().replace(
+            "hold_time = 90",
+            r#"tcp_ao = { key = "prior-key", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+import_policy_chain = ["local"]
+export_policy_chain = ["local"]
+
+[policy]
+import_chain = ["former"]
+export_chain = ["former"]
+
+[policy.definitions.local]
+default_action = "permit"
+[policy.definitions.former]
+default_action = "deny"
+[policy.definitions.next]
+default_action = "permit""#,
+        );
+        let changed = live
+            .replace("prior-key", "edited-key")
+            .replace("[\"local\"]", "[]")
+            .replace("[\"former\"]", "[\"next\"]");
+        let (outcome, _) = drive_reload(&live, &changed).await;
+        let settled = outcome.expect("co-edited policy applies");
+        assert_eq!(settled.runtime.policy.import_chain, ["next"]);
+        assert_eq!(settled.runtime.policy.export_chain, ["next"]);
+        let diff = config::diff_config(&load_tier_test_toml(&live, "live"), &settled.desired);
+        assert_eq!(diff.neighbor_tcp_ao_held, ["[[neighbors]].tcp_ao"]);
+    }
+
+    #[tokio::test]
     async fn tcp_ao_pin_releases_a_policy_dropped_by_the_retained_neighbor() {
         let live = baseline_toml().replace(
             "hold_time = 90",
