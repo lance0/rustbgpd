@@ -2081,6 +2081,7 @@ async fn a_stalled_session_is_refreshed_within_the_shared_allowance() {
                     install,
                     false,
                     &mut CleanStateQueryWindow::default(),
+                    OperatorReadAdmission::Served,
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{stall:?} {install:?}: {error}"));
