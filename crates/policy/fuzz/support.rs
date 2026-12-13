@@ -213,7 +213,9 @@ fn all_ids_resolve(expr: &MatchExpr, compiled: &rustbgpd_policy::ir::CompiledCha
     let valid = std::cell::Cell::new(true);
     expr.any_node(&|node| {
         let resolved = match node {
-            MatchExpr::AddressInSet(_, id) | MatchExpr::PrefixInSet(id) => (id.0 as usize) < compiled.prefix_sets.len(),
+            MatchExpr::AddressInSet(_, id) | MatchExpr::PrefixInSet(id) => {
+                (id.0 as usize) < compiled.prefix_sets.len()
+            }
             MatchExpr::CommunityInSet(id)
             | MatchExpr::CommunityKindInSet(id, _)
             | MatchExpr::LocalInCommunitySet { set: id, .. } => {
