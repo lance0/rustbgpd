@@ -152,3 +152,12 @@ A plain ROUTE-REFRESH that follows an ORF is always a request of its own.
 Transport merges refreshes of one family that the RIB has not started, and
 could merge one into a request queued ahead of the ORF, which the RIB answers
 without the new filter.
+
+### 2026-12-13 — The initial End-of-RIB hold is `EorHold::OrfTable`
+
+The hold added on 2026-12-07 is stored per peer and family as
+`EorHold::OrfTable`, armed by `defer_orf_initial_eor` when
+`orf_initial_eor_follows_table` gates the family, and cleared when the gated
+table is admitted or the ORF cap releases the marker. The first End-of-RIB
+therefore follows the table for those peers; ordinary ORF-receive peers keep
+Decision 5's immediate marker.

@@ -2404,7 +2404,11 @@ impl Drop for EstablishedPublisher {
 
 /// Handle for controlling a spawned peer session.
 ///
-/// The session exits when its last command sender is dropped. Use
+/// Dropping this handle detaches the session task; it does not abort it.
+/// The run loop ends when the last clone of the command sender is dropped
+/// (its `commands.recv()` arm returns `None`) or when a shutdown/stop
+/// command runs; on the channel-close path it joins a closed writer and
+/// hands off any held RIB backlog before returning. Use
 /// [`shutdown`](Self::shutdown) to request shutdown and wait for the task.
 pub struct PeerHandle {
     commands: mpsc::Sender<PeerCommand>,

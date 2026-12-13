@@ -184,3 +184,19 @@ lift, `gr_eor_grace_time`, or selection deferral) and on resets without
 existing forced-resync path remains unchanged so paced initial release and
 pre-EoR filter updates behave as before and no `BoRR`/`EoRR` is emitted ahead
 of the initial End-of-RIB.
+
+### 2026-12-13 — Staged refresh unit and End-of-RIB today
+
+The refresh answer is still one staged outbound unit (`refresh_markers` plus
+`end_of_rib` committed together). Today:
+
+- A family that still owes its first End-of-RIB stages no BoRR, EoRR or
+  End-of-RIB; the markers are emitted only after that first marker.
+- For an Enhanced Route Refresh peer whose first End-of-RIB was already sent,
+  the refresh response carries BoRR and EoRR and no second End-of-RIB, also
+  when the refresh's convergence End-of-RIB is already queued.
+- EVPN may split the unit: a sealed complete feed removes the EVPN EoRR and
+  End-of-RIB from the shared unit, and `send_evpn_refresh_markers` sends them
+  after the flood.
+- Owed markers are held in `EorObligations`; the `pending_eor` visible in
+  distribution is a per-batch local list, not a retained field.

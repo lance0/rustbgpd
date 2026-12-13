@@ -233,8 +233,8 @@ pub(super) struct InitialMemberReplays {
     // The registration queue length when its every entry last waited for a
     // replay slot. A replay's end, or a queue change, makes it runnable.
     slot_wait: Option<usize>,
-    // Registrations waiting for a replay slot, each with its cause, logged
-    // once per wait.
+    // One entry per queued registration, refreshed and removed by the queue
+    // walk; read only by the budget lookahead and one debug line.
     waiters: HashMap<PeerId, SlotWait>,
     // Groups published for a founder that then waited for a slot. One no
     // queued registration claims is retired.
