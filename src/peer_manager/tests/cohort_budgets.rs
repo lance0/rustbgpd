@@ -1079,7 +1079,7 @@ fn rib_holding_cohort_reply(
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     if let Some(held) = held.take() {
@@ -1291,7 +1291,7 @@ fn rib_rejecting_cohort_and_holding_rollback_reply(
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Err("test: cohort transition rejected".to_string()));

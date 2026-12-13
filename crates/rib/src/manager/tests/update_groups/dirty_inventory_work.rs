@@ -288,7 +288,10 @@ async fn append_after_the_initial_slab_end_does_not_extend_the_walk() {
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     let fenced = fenced_inventory(&mut manager, source, dest, &[]).unwrap();
     let crate::manager::update_groups::PrestagedInventoryOutcome::Ready(prestaged, Some(probe)) =
         manager.take_prestaged_transition_inventory(source, dest, &[])
@@ -428,7 +431,10 @@ fn prepare_walk(manager: &mut RibManager, peer: PeerId, policy: &PolicyChain) {
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
 }
 
 /// Drive the parked transition to its commit, retire its inputs, and send the

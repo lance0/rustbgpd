@@ -388,7 +388,7 @@ impl Lab {
                 let (_tx, idle) = mpsc::channel(1);
                 let spare = RibManager::new(idle, dummy_query_rx(), None, None, BgpMetrics::new());
                 let actor = tokio::spawn(std::mem::replace(&mut self.manager, spare).run_actor());
-                assert_eq!(prepared.await.unwrap(), Ok(()), "FIXTURE: prepare");
+                prepared.await.unwrap().expect("FIXTURE: prepare");
                 let (reply, response) = oneshot::channel();
                 tx.try_send(RibUpdate::ReplacePeerExportPolicies {
                     preparation: None,

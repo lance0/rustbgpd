@@ -2162,7 +2162,7 @@ fn destination_prestage_churn(size: usize, prepare: bool) -> Work {
         // The one changed key already visited stays in the inventory. The
         // other changed keys are first evaluated at commit.
         assert_eq!(after - before, routes - (changed.len() - 1));
-        assert_eq!(response.try_recv().unwrap(), Ok(()));
+        response.try_recv().unwrap().expect("destination staged");
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
             preparation: None,
