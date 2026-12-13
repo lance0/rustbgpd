@@ -2925,4 +2925,93 @@ peer_group = "G"
         drop(event_tx);
         bridge.abort();
     }
+
+    #[test]
+    fn set_global_import_chain_refuses_chain_over_the_step_limit() {
+        use std::fmt::Write as _;
+
+        let mut source = String::from("asn-set deny_asns { 65501 }\nasn-set s { ");
+        for asn in 1..=4096u32 {
+            if asn > 1 {
+                source.push_str(", ");
+            }
+            write!(source, "{asn}").unwrap();
+        }
+        source.push_str(" }\npolicy p {\n");
+        for i in 0..81 {
+            writeln!(
+                source,
+                "  term t{i} {{ for a in s {{ if a in deny_asns {{ reject }} }} }}"
+            )
+            .unwrap();
+        }
+        source.push_str("}\n");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("policies")).expect("mkdir");
+        std::fs::write(dir.path().join("policies/core.rpol"), source).expect("write rpol");
+        let toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+rpol_files = ["policies/core.rpol"]
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+"#;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            tier_authorized_uds_test_config(toml),
+        )
+        .expect("write config");
+        let mut config =
+            Config::load_with_diagnostics(dir.path().join("config.toml").to_str().unwrap())
+                .unwrap();
+
+        // Four members: 4 * 81 * 4096 = 1,327,104 > MAX_EVAL_COST.
+        let err = apply_config_event(
+            &mut config,
+            &rustbgpd_api::peer_types::ConfigEvent::SetGlobalImportChain {
+                policy_names: vec!["p".to_string(); 4],
+                ack: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::PolicyChainTooLarge { .. }),
+            "expected PolicyChainTooLarge for SetGlobalImportChain, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("MAX_EVAL_COST"),
+            "SetGlobalImportChain: {err}"
+        );
+    }
+
+    #[test]
+    fn set_policy_refuses_names_that_look_like_calls() {
+        let mut config = minimal_config();
+        let err = apply_config_event(
+            &mut config,
+            &rustbgpd_api::peer_types::ConfigEvent::SetPolicy {
+                name: "customer-in(200)".to_string(),
+                definition: rustbgpd_api::peer_types::NamedPolicyDefinition {
+                    default_action: "permit".to_string(),
+                    statements: Vec::new(),
+                },
+                ack: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidPolicyEntry { .. }),
+            "expected InvalidPolicyEntry from SetPolicy, got {err:?}"
+        );
+    }
 }

@@ -1410,18 +1410,6 @@ fn chain_static_loop_fuel_rejects_four_members_and_permits_three() {
     group.export_policy_chain = vec!["p".to_string(); 4];
     group_cfg.peer_groups.insert("heavy".to_string(), group);
     assert_over_fuel(group_cfg.validate().unwrap_err(), "peer-group chain");
-
-    // Policy admin API mutation (`SetGlobalImportChain`) goes through the same budget.
-    let mut api_cfg = config;
-    let err = crate::policy_admin::apply_config_event(
-        &mut api_cfg,
-        &rustbgpd_api::peer_types::ConfigEvent::SetGlobalImportChain {
-            policy_names: vec!["p".to_string(); 4],
-            ack: None,
-        },
-    )
-    .unwrap_err();
-    assert_over_fuel(err, "SetGlobalImportChain");
 }
 
 #[test]
@@ -1469,23 +1457,4 @@ fn policy_definition_names_reject_parentheses_with_and_without_rpol() {
             "expected InvalidPolicyEntry for {bad_name:?}, got {err:?}"
         );
     }
-
-    // 3. API mutation (`SetPolicy`) goes through the same `parse_named_policy` check.
-    let mut api_cfg = parse(valid_toml()).unwrap();
-    let err = crate::policy_admin::apply_config_event(
-        &mut api_cfg,
-        &rustbgpd_api::peer_types::ConfigEvent::SetPolicy {
-            name: "customer-in(200)".to_string(),
-            definition: rustbgpd_api::peer_types::NamedPolicyDefinition {
-                default_action: "permit".to_string(),
-                statements: Vec::new(),
-            },
-            ack: None,
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, ConfigError::InvalidPolicyEntry { .. }),
-        "expected InvalidPolicyEntry from SetPolicy, got {err:?}"
-    );
 }
