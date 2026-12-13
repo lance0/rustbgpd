@@ -1,8 +1,8 @@
 ### Fixed
 
 - A reload now repairs an EVPN runtime model left partly applied by a failed
-  decomposed change. Reloading the file that describes the running state
-  converges the model back to it instead of reporting no change, and a reload
-  that only changes neighbors or policy warns that the repair is still pending.
-  **Operator-visible:** an `ApplyEvpnRuntime` change is runtime-only, so a
-  later reload of the unchanged file reverts it.
+  decomposed change: it converges the model back to the file that describes
+  the state before the change instead of reporting no change. A reload that
+  takes the generation route for unrelated changes does not repair it and
+  warns. **Operator-visible:** an `ApplyEvpnRuntime` change is runtime-only;
+  put a lasting change in the configuration file.

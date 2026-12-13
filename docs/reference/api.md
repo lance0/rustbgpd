@@ -5269,13 +5269,22 @@ leaves the prior committed model authoritative; it does not undo earlier
 primitive commits. SIGHUP still fences that partial sequence for recovery.
 
 `ApplyEvpnRuntime` is runtime-only: a successful call is not written to the
-configuration file, and the next reload returns the EVPN runtime model to the
-file. To make a change last, put it in the configuration file and reload;
-restart-required identity changes still need a restart. v1 config transactions
-do not manage the EVPN tables. If a change fails partway, the finished steps
-stay applied, and a reload of the file that describes the pre-change model
-converges the running model back to it. A reload that only changes neighbors
-or policy leaves the repair pending and logs a warning.
+configuration file, and a reload that does not change the EVPN tables leaves
+the running model in place. To make a change last, put it in the configuration
+file and reload; restart-required identity changes still need a restart. v1
+config transactions do not manage the EVPN tables.
+
+If a change fails partway, the steps that finished stay applied. A later
+reload that changes the EVPN tables, or that runs the ordered sequential path
+(for example a credential, MD5/GTSM, or TCP-AO edit), converges the running
+model back to the file that describes the state before the change. A reload
+that takes the generation route for unrelated neighbor, peer-group, or policy
+changes does not repair it and logs a warning; reload the EVPN tables without
+other changes to repair them. A refused repair leaves the pending repair in
+place and lets the rest of the reload continue. If the failed step was not
+restored or acknowledged, the live EVPN state may not match the model: the
+reload leaves it unchanged, logs that a restart is required, and a restart is
+the only way back to a known model.
 
 ### ApplyEvpnRuntime failure status
 

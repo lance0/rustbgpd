@@ -5894,8 +5894,9 @@ service EvpnService {
   // changes are restart-required, and ES/IP-VRF row mixed edits fail
   // closed without advancing generation. Use validate_only to inspect
   // the plan without mutating. The call is runtime-only: it does not
-  // write the configuration file, so the next reload returns the EVPN
-  // model to the file. Put a lasting change in the configuration file.
+  // write the configuration file, and a reload that does not change the
+  // EVPN tables leaves the running model in place. Put a lasting change
+  // in the configuration file.
   rpc ApplyEvpnRuntime(ApplyEvpnRuntimeRequest) returns (ApplyEvpnRuntimeResponse);
 }
 
