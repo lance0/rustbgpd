@@ -3000,6 +3000,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut restored: BTreeMap<IpVrfId, RestoredL3> = BTreeMap::new();
             let mut neighbor_lookups = LookupBudget::default();
             let mut neighbors_waiting = false;
+            // Routes skipped this pass because a prerequisite is missing or
+            // failed; the per-route skip logs are debug, this is the summary.
+            let mut waiting_routes = 0_usize;
+            let mut first_waiting_route = None;
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
@@ -3304,6 +3308,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.l3_neighbors_tried.insert(row, l3_now_ms);
                 }
                 if let crate::dataplane::DataplaneOp::AddRemoteIpRoute {
+                    prefix,
                     l3vxlan_ifindex,
                     next_hop,
                     router_mac,
@@ -3315,7 +3320,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let fdb_failed = failed_fdb_keys.contains(&(*l3vxlan_ifindex, *router_mac));
                     if neigh_failed || fdb_failed {
                         if restore.is_none() {
-                            tracing::warn!(
+                            waiting_routes += 1;
+                            first_waiting_route.get_or_insert_with(|| format!("{prefix:?}"));
+                            tracing::debug!(
                                 ?op,
                                 neigh_failed,
                                 fdb_failed,
@@ -3346,7 +3353,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let group_missing = self.state.l3_groups.route_group(&route) != Some(group_key);
                     if neigh_failed || group_failed || group_missing {
                         if restore.is_none() {
-                            tracing::warn!(
+                            waiting_routes += 1;
+                            first_waiting_route.get_or_insert_with(|| format!("{prefix:?}"));
+                            tracing::debug!(
                                 ?op,
                                 neigh_failed,
                                 group_failed,
@@ -3464,6 +3473,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     Ok(outcome) => {
                         crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
+                        let recovered = l3_key.as_ref().is_some_and(|key| {
+                            self.state.l3_retry.next_due_for(*key).is_some()
+                                || self.state.l3_permanent_failures.contains_key(key)
+                        });
+                        if recovered && restore.is_none() {
+                            tracing::info!(?op, "L3 op recovered after its retry");
+                        }
                         if let Some((row, vrf_id)) = restore {
                             let count = restored.entry(vrf_id).or_default();
                             match (outcome, row) {
@@ -3540,6 +3556,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         }
                         match class {
                             FailureClass::Transient | FailureClass::Conflict => {
+                                let repeated = l3_key.is_some_and(|key| {
+                                    self.state.l3_retry.next_due_for(key).is_some()
+                                });
                                 let retry_in_ms = l3_key.map(|key| {
                                     let next_due_ms =
                                         self.state.l3_retry.record_failure(key, l3_now_ms);
@@ -3547,13 +3566,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         .unwrap_or(u32::MAX)
                                 });
                                 if restore.is_none() {
-                                    tracing::warn!(
-                                        ?class,
-                                        ?retry_in_ms,
-                                        error = %e,
-                                        ?op,
-                                        "L3 op failed; preserving owned state, retrying on backoff"
-                                    );
+                                    if repeated {
+                                        tracing::debug!(
+                                            ?class,
+                                            ?retry_in_ms,
+                                            error = %e,
+                                            ?op,
+                                            "L3 op still failing; retrying on backoff"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            ?class,
+                                            ?retry_in_ms,
+                                            error = %e,
+                                            ?op,
+                                            "L3 op failed; preserving owned state, retrying on backoff"
+                                        );
+                                    }
                                 }
                             }
                             FailureClass::Permanent => {
@@ -3584,6 +3613,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
 
+            if let Some(example) = first_waiting_route {
+                tracing::warn!(
+                    routes = waiting_routes,
+                    example,
+                    "routes wait for a missing or failed L3 nexthop; retrying"
+                );
+            }
             if l3_plan.restores.is_empty() {
                 self.state.l3_repair_errors.clear();
             }
@@ -5236,7 +5272,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     *l3_pass_had_failures = true;
                     continue;
                 }
-                L3FdbWriteGuard::LookupFailed(e) => {
+                L3FdbWriteGuard::LookupFailed(e) if lookup_cache.failed => {
                     *l3_pass_had_failures = true;
                     let _ = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     tracing::warn!(
@@ -5249,6 +5285,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                     break;
                 }
+                L3FdbWriteGuard::LookupFailed(e) => (None, false, Err(e)),
                 L3FdbWriteGuard::RemoveFailed(e) => (None, true, Err(e)),
                 L3FdbWriteGuard::Ready {
                     observed,
@@ -11083,8 +11120,8 @@ where
 }
 
 /// Per-pass cache of live keyed L3VXLAN FDB lookups: at most one lookup per
-/// `(l3vxlan_ifindex, router_mac)` per pass, and zero further lookups once any
-/// lookup fails in that pass.
+/// `(l3vxlan_ifindex, router_mac)` per pass, and zero further lookups once a
+/// lookup in that pass gets no kernel answer.
 #[derive(Default)]
 struct L3FdbLookupCache {
     by_key: BTreeMap<(u32, MacAddress), crate::dataplane::L3VxlanFdbLookup>,
@@ -11188,7 +11225,13 @@ where
                 lookup
             }
             Err(e) => {
-                cache.failed = true;
+                // An errno is the kernel's answer for this key only. A
+                // timeout or a lost reply says the socket is unhealthy, and
+                // each further lookup could cost another full timeout.
+                cache.failed = !matches!(
+                    &e,
+                    crate::error::DataplaneError::Io(io) if io.raw_os_error().is_some()
+                );
                 return L3FdbWriteGuard::LookupFailed(e);
             }
         }
@@ -11283,6 +11326,21 @@ where
     }
 }
 
+/// The kernel's EINVAL for an L3 nexthop member, group, or row can mean
+/// that a prerequisite object disappeared after the last read. Treat it as
+/// transient so the existing backoff retries it; a persistent EINVAL is
+/// bounded by the same schedule instead of a tight loop.
+fn retry_l3_nhg_kernel_error(error: crate::error::DataplaneError) -> crate::error::DataplaneError {
+    match error {
+        crate::error::DataplaneError::InvalidArgument(detail) => {
+            crate::error::DataplaneError::Other(format!(
+                "kernel rejected an L3 nexthop operation: {detail}"
+            ))
+        }
+        other => other,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -11334,7 +11392,7 @@ where
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
                 state.nh_id_alloc.release_l3(id);
                 rollback_l3_partial_install(state, &new_members, None);
-                return Err(e);
+                return Err(retry_l3_nhg_kernel_error(e));
             }
             state.l3_groups.record_member_install(*ip, id);
             new_members.push((*ip, id));
@@ -11361,7 +11419,7 @@ where
         if old_members != new_members_set {
             if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
                 rollback_l3_partial_install(state, &new_members, None);
-                return Err(e);
+                return Err(retry_l3_nhg_kernel_error(e));
             }
             let removed = state
                 .l3_groups
@@ -11389,7 +11447,7 @@ where
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
             state.nh_id_alloc.release_l3(id);
             rollback_l3_partial_install(state, &new_members, None);
-            return Err(e);
+            return Err(retry_l3_nhg_kernel_error(e));
         }
         state
             .l3_groups
@@ -11424,7 +11482,7 @@ where
         .await
     {
         rollback_l3_partial_install(state, &new_members, new_group);
-        return Err(e);
+        return Err(retry_l3_nhg_kernel_error(e));
     }
     lookup_cache.record_written(
         l3vxlan_ifindex,
