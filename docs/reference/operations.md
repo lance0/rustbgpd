@@ -1878,6 +1878,21 @@ can rebuild an eligible collector's outbound inventory by reannouncing routes
 on the live BGP session. The CLI confirms scheduling; terminal BMP EoRs are
 required for a complete capture.
 
+If the shared BMP queue fills as a BGP session comes up, routing starts
+without waiting for Peer Up. The daemon retries Peer Up on the next mirror
+or after one second, behind any previous Peer Down. Until then it skips and
+counts that session's route mirrors and statistics, and refuses `replay-out`.
+Peer Up can stay pending as long as other sessions keep the queue full.
+Collectors see no reset for these missed updates. If the session ends first,
+they see neither Peer Up nor Peer Down. Loc-RIB monitoring remains independent.
+
+Once `bmp_stream_diverged` clears, check `bmp_source_drops_total` for losses.
+To rebuild Adj-RIB-In, discard the incomplete view at the collector and run
+`rbgp neighbor 10.0.0.2 refresh-in` for a peer that negotiated Route Refresh.
+This asks the peer to reannounce its routes. The collector sees the incoming
+UPDATEs; command success does not mean the replay finished. Watch for further
+drops during the refresh. `replay-out` rebuilds only the outbound view.
+
 During coordinated shutdown, the BMP manager first queues final Peer Down
 messages. Connected clients drain that queue, send BMP Termination, and flush.
 Disconnected clients stop their active connect or backoff wait, and every BMP
@@ -3231,7 +3246,7 @@ and the daemon logs are the durable record.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bmp_stream_diverged{peer}` | 1 while a dropped per-peer RouteMonitoring event has left collectors' live view incomplete and the session is awaiting its bounded synthetic PeerDown/PeerUp repair. It clears after a successful reset or genuine session teardown and is reaped when the peer is deleted |
+| `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
 | `bmp_loc_rib_source_drops_total{event,reason}` | RFC 9069 Loc-RIB events dropped before they reached the BMP manager, at the internal RIB/PeerManager→BmpManager channel. `event` is `route_monitoring` (a Loc-RIB route install/withdraw that will never reach any collector's Loc-RIB view) or `stats` (one periodic Loc-RIB statistics report skipped; the next tick reports current totals). `reason` is `channel_full` (the BMP manager is not draining as fast as RIB churn produces events) or `channel_closed` (BMP teardown). Both label sets are bounded; the series is process-global, not per-collector. A dropped `route_monitoring` event silently diverges every connected Loc-RIB collector until its next reconnect-triggered table dump, so alert on any sustained `channel_full` increase and correlate with the per-collector `bmp_collector_drops_total` and the `bmp_loc_rib_dump_live_buffer_*` gauges to find the slow consumer; each increment also emits a warn log line |
 | `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or Loc-RIB dump failure. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` identifies connected, bootstrap-complete, or disconnected; `reason` is the bounded channel failure. Any increase means manager state may not match the collector connection lifecycle |
@@ -5564,14 +5579,15 @@ exit. On a terminal, `rbgp shutdown` names the endpoint and asks `[y/N]`
 first; `-y`/`--yes` skips the prompt. Non-interactive runs never prompt.
 
 What a neighbor does with rustbgpd's routes during the restart depends on what
-it negotiated. With RFC 8538 notification graceful restart, it keeps them as stale. They go
-away if the session is not back within the advertised restart time. Once it is
-back, the neighbor replaces them as rustbgpd sends its routes again and removes
-the rest at End-of-RIB, or when its own stale-route timer ends. Every
-other neighbor removes them at once, even if it supports plain graceful
-restart (RFC 4724), and `R=1` on the next start can't bring them back. Move
-traffic away from those neighbors first, with
-[`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
+it negotiated. With RFC 8538 notification graceful restart, it keeps them as
+stale. They go away if the session is not back within the advertised restart
+time. Once it is back, the neighbor replaces them as rustbgpd sends its routes
+again and removes the rest at End-of-RIB, or when its own stale-route timer
+ends. Every other neighbor removes them at once, even if it supports plain
+graceful restart (RFC 4724), and `R=1` on the next start can't bring them
+back. `rbgp neighbor <addr>` shows `Notification GR: true` for the neighbors
+that keep the routes. Before the restart, move traffic away from the neighbors
+that show `Notification GR: false`, with [`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
 drained route-server pair.
 
 ### RFC 8326 graceful-shutdown community (planned maintenance)

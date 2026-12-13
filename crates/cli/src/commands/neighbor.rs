@@ -1229,6 +1229,7 @@ fn negotiated_session_json(
             peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
             peer_extended_message: negotiated.peer_extended_message,
             outbound_max_message_bytes: negotiated.outbound_max_message_bytes,
+            notification_graceful_restart: negotiated.notification_graceful_restart,
             graceful_restart: negotiated.graceful_restart.as_ref().map(|gr| {
                 JsonNegotiatedGracefulRestart {
                     peer_families: gr.peer_families.clone(),
@@ -1282,6 +1283,11 @@ fn push_negotiated_capability_details(
         negotiated
             .outbound_max_message_bytes
             .map_or_else(|| "unknown".to_string(), |bytes| format!("{bytes} bytes")),
+    );
+    rows.field(
+        1,
+        "Notification GR",
+        optional_bool_label(negotiated.notification_graceful_restart),
     );
 }
 
@@ -2404,6 +2410,7 @@ mod tests {
                 peer_enhanced_route_refresh: Some(false),
                 peer_extended_message: Some(true),
                 outbound_max_message_bytes: Some(109),
+                notification_graceful_restart: Some(true),
                 local_address: Some("fe80::1".to_string()),
                 keepalive_interval_seconds: Some(0),
             }),
@@ -3032,6 +3039,7 @@ Negotiation:              negotiated
   Peer Enhanced RR:       false
   Peer Extended Msgs:     true
   Outbound Max Message:   109 bytes
+  Notification GR:        true
   Negotiated Families:    families-value
   Graceful Restart:       peer capable; helper active
     Peer Families:        peer_families-value
@@ -3283,6 +3291,7 @@ Last Error:               last_error-value
             peer_enhanced_route_refresh: Some(false),
             peer_extended_message: Some(false),
             outbound_max_message_bytes: Some(4096),
+            notification_graceful_restart: None,
             graceful_restart: None,
             remote_asn: None,
         });
@@ -3314,6 +3323,7 @@ Last Error:               last_error-value
         assert_eq!(json.peer_enhanced_route_refresh, Some(false));
         assert_eq!(json.peer_extended_message, Some(false));
         assert_eq!(json.outbound_max_message_bytes, Some(4096));
+        assert!(json.notification_graceful_restart.is_none());
         assert!(json.graceful_restart.is_none());
         let rendered = render_negotiated_capability_details(negotiated);
         assert!(rendered.contains("Peer Route Refresh:   false\n"));
@@ -3361,6 +3371,11 @@ Last Error:               last_error-value
                 peer_restart_time_seconds: Some(0),
                 effective_retention_time_seconds: None,
             });
+        state
+            .negotiated_session
+            .as_mut()
+            .unwrap()
+            .notification_graceful_restart = Some(false);
         let gr = state
             .negotiated_session
             .as_ref()
@@ -3375,6 +3390,9 @@ Last Error:               last_error-value
         let json_gr = json.graceful_restart.unwrap();
         assert_eq!(json_gr.peer_restart_time_seconds, Some(0));
         assert_eq!(json_gr.effective_retention_time_seconds, None);
+        assert_eq!(json.notification_graceful_restart, Some(false));
+        let human = collapse_value_padding(render_neighbor_detail_human(&state).as_bytes());
+        assert!(human.contains("Notification GR: false\n"), "{human}");
 
         state
             .negotiated_session
@@ -3384,6 +3402,11 @@ Last Error:               last_error-value
             .as_mut()
             .unwrap()
             .effective_retention_time_seconds = Some(300);
+        state
+            .negotiated_session
+            .as_mut()
+            .unwrap()
+            .notification_graceful_restart = Some(true);
         let gr = state
             .negotiated_session
             .as_ref()
@@ -3402,6 +3425,13 @@ Last Error:               last_error-value
                 .unwrap()
                 .effective_retention_time_seconds,
             Some(300)
+        );
+        assert_eq!(
+            negotiated_session_json(&state)
+                .1
+                .unwrap()
+                .notification_graceful_restart,
+            Some(true)
         );
     }
 

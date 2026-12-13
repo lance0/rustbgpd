@@ -150,6 +150,19 @@ This ADR records the decisions of that arc as shipped.
    through a fresh dump. `bmp_collector_drops_total` records the reset trigger;
    healthy collectors continue independently.
 
+   *Amendment (2026-12-13): Peer Up no longer waits for room in the
+   queue.* The awaited send was not bounded in practice: while a burst
+   kept the shared queue full, a new session waited before it registered
+   with the RIB, and Stop and the hold timer waited with it. Peer Up is
+   now tried once and otherwise retried by the repair above, always
+   behind an earlier Peer Down. A loss before the first Peer Up is
+   therefore not visible to collectors: they see a normal Peer Up and
+   then an incomplete table, or nothing if the session ends first.
+   Operators see it in `bmp_source_drops_total` and
+   `bmp_stream_diverged`. A loss after Peer Up still forces the Peer
+   Down/Peer Up reset. A waiting Peer Down is handed to a task, so it
+   does not hold up the close of the session.
+
 4. **BMPv4 is a per-collector framing decision at fan-out, not an
    internal representation.** Internal `BmpEvent`s stay
    version-agnostic; the manager frames per collector at fan-out with a

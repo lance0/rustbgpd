@@ -1188,6 +1188,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
                 peer_enhanced_route_refresh: Some(negotiated.peer_enhanced_route_refresh),
                 peer_extended_message: Some(negotiated.peer_extended_message),
                 outbound_max_message_bytes: Some(u32::from(negotiated.outbound_max_message_bytes)),
+                notification_graceful_restart: Some(negotiated.notification_graceful_restart),
             });
 
     let tcp_ao_health = if info.authentication != "tcp_ao" {
@@ -3121,6 +3122,7 @@ mod tests {
         let mut info = peer_info("10.0.0.9".parse().unwrap());
         info.remote_asn = 65009; // learned from OPEN
         info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
+            bmp_peer_up_pending: false,
             local_address: None,
             hold_time: 90,
             keepalive_interval: 30,
@@ -3132,6 +3134,7 @@ mod tests {
             peer_enhanced_route_refresh: false,
             peer_extended_message: false,
             outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
+            notification_graceful_restart: false,
             graceful_restart: None,
         });
         info.negotiated_remote_asn = Some(65009);
@@ -6094,6 +6097,7 @@ mod tests {
     fn peer_info_to_proto_preserves_negotiated_session_presence_and_values() {
         let mut info = peer_info("10.0.0.2".parse().unwrap());
         info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
+            bmp_peer_up_pending: false,
             local_address: Some("127.0.0.1".parse().unwrap()),
             hold_time: 0,
             keepalive_interval: 0,
@@ -6105,6 +6109,7 @@ mod tests {
             peer_enhanced_route_refresh: false,
             peer_extended_message: false,
             outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
+            notification_graceful_restart: true,
             graceful_restart: Some(rustbgpd_transport::NegotiatedGracefulRestartState {
                 peer_families: vec![(Afi::Ipv6, Safi::Unicast)],
                 peer_restart_time: 0,
@@ -6125,6 +6130,7 @@ mod tests {
         assert_eq!(negotiated.peer_enhanced_route_refresh, Some(false));
         assert_eq!(negotiated.peer_extended_message, Some(false));
         assert_eq!(negotiated.outbound_max_message_bytes, Some(4096));
+        assert_eq!(negotiated.notification_graceful_restart, Some(true));
         let gr = negotiated.graceful_restart.unwrap();
         assert_eq!(gr.peer_families, vec!["ipv6_unicast"]);
         assert_eq!(gr.peer_restart_time_seconds, Some(0));
@@ -6135,11 +6141,13 @@ mod tests {
         live.peer_enhanced_route_refresh = true;
         live.peer_extended_message = true;
         live.outbound_max_message_bytes = rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN;
+        live.notification_graceful_restart = false;
         let negotiated = peer_info_to_proto(&info).negotiated_session.unwrap();
         assert_eq!(negotiated.peer_route_refresh, Some(true));
         assert_eq!(negotiated.peer_enhanced_route_refresh, Some(true));
         assert_eq!(negotiated.peer_extended_message, Some(true));
         assert_eq!(negotiated.outbound_max_message_bytes, Some(65_535));
+        assert_eq!(negotiated.notification_graceful_restart, Some(false));
 
         info.negotiated_session = None;
         let unavailable = peer_info_to_proto(&info);
