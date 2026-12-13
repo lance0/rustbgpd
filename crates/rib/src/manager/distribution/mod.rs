@@ -9192,16 +9192,24 @@ impl RibManager {
             }
             let member_started = std::time::Instant::now();
             let before = self.grouped_member_of(peer);
-            let mut evpn_feed = self.recompute_update_group_for_pass(peer);
-            let key_stable = before.is_some() && before == self.grouped_member_of(peer);
-            if !key_stable {
-                self.mark_outbound_dirty_with_evpn_feed(peer, &mut evpn_feed);
-            }
-            if let Some(feed) = evpn_feed {
-                evpn_feeds.insert(peer, feed);
+            let membership = self.compute_update_group_membership(peer);
+            let reconciling = large_table
+                && matches!(mode, ResidualMode::Paced { .. })
+                && membership
+                    .group_id()
+                    .is_some_and(|destination| self.move_blocked_policy_member(peer, destination));
+            if !reconciling {
+                let mut evpn_feed = self.recompute_update_group_inner(peer, true, membership);
+                let key_stable = before.is_some() && before == self.grouped_member_of(peer);
+                if !key_stable {
+                    self.mark_outbound_dirty_with_evpn_feed(peer, &mut evpn_feed);
+                }
+                if let Some(feed) = evpn_feed {
+                    evpn_feeds.insert(peer, feed);
+                }
+                retry_peers.push(peer);
             }
             applied += 1;
-            retry_peers.push(peer);
             let took = member_started.elapsed();
             #[cfg(test)]
             let took = self.paced_recompute_for_test.unwrap_or(took);

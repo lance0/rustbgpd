@@ -2505,9 +2505,11 @@ per client, even if every client is refused: `already_dirty` for missed
 updates or outstanding withdrawals, `writer_unavailable` for a full or
 closed writer, or `exact_export` for an export check that failed. Other
 eligible clients receive the shared update. The paced walk moves at most
-one client per retry command, including during rollback. One retry can
-still read the whole table. If the writer remains full, ordinary recovery
-takes over rather than holding up the policy change.
+one client per retry command, including during rollback. A lagging client
+can catch up in pages against an active destination group if the RIB still
+knows exactly which routes its writer accepted. This avoids copying the old
+table's withdrawal keys for that client. Other retries can still read the
+whole table. A full writer does not hold up the policy change.
 
 #### Upgrading policy-transition dashboards
 

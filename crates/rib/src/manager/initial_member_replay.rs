@@ -1057,8 +1057,49 @@ impl RibManager {
             }
         }
         let gid = self.resync_reconcile_refusal(peer, false)?;
-        let adopted = self.pending_group_admitted.begin_reconcile(peer);
-        debug_assert!(adopted, "a complete proof was checked");
+        if !self.pending_group_admitted.begin_reconcile(peer) {
+            return Err(Some(PacedFallbackCause::MissingProof));
+        }
+        self.enroll_grouped_reconcile(peer, gid);
+        Ok(())
+    }
+
+    /// Take over a dirty writer even if a slot opened since hand-back, or
+    /// redirect its ongoing resync. A join still owns its own scan and marker.
+    pub(super) fn move_blocked_policy_member(&mut self, peer: PeerId, destination: usize) -> bool {
+        let live = match self.initial_member_replays.members.get(&peer) {
+            Some(replay) if replay.resync => true,
+            None if self.dirty_peers.contains(&peer) => false,
+            _ => return false,
+        };
+        let Ok(source) = self.resync_reconcile_refusal(peer, live) else {
+            return false;
+        };
+        if source == destination
+            || self.outbound_channel_gone(peer)
+            || !self.shared_policy_transition_ready_but_replay(peer)
+            || !self.can_move_reconciling_member(peer, source, destination)
+        {
+            return false;
+        }
+
+        // Only the writer's actual admissions cover keys absent from BOTH
+        // tables. Adopt them before leaving OLD, including pages already sent
+        // by an earlier reconcile. From here to enrollment nothing can refuse.
+        if !self.pending_group_admitted.begin_reconcile(peer) {
+            return false;
+        }
+        if live {
+            self.abort_initial_member_replay(peer);
+        }
+        self.drop_peer_owing(peer);
+        self.set_selection_partial_caught_up(peer, false);
+        self.move_reconciling_member(peer, source, destination);
+        self.enroll_grouped_reconcile(peer, destination);
+        true
+    }
+
+    fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize) {
         let forced = self.force_outbound_peers.remove(&peer);
         self.dirty_peers.remove(&peer);
         self.initial_member_replays.one_turn.remove(&peer);
@@ -1108,7 +1149,6 @@ impl RibManager {
         self.observe_initial_replay(peer, BenchReplayEvent::ResyncReconcile);
         #[cfg(test)]
         super::slice_timing::record_work("grouped_resync_reconciles", 1);
-        Ok(())
     }
 
     /// The resync tick's one-turn unit for `peer` ran. When it built the

@@ -3,6 +3,7 @@ use super::*;
 use crate::manager::tests::grouped_move_work::measured;
 
 mod destinations;
+mod dirty_reconcile;
 mod dual_stack;
 
 const N: u32 = 1536;
@@ -317,19 +318,31 @@ async fn intervening_changes_reach_the_lagging_writer_once_under_the_new_policy(
         "a dirty member cannot take a partial delta"
     );
     retry(&mut m, peer, target, false);
+    assert!(
+        m.is_initial_member_replay(peer),
+        "writer drained before retry"
+    );
     let (mut announcements, mut withdrawals) = (0, 0);
-    while let Ok(update) = feeds[0].rx.try_recv().map(delivered) {
-        for r in update.announce.iter().filter(|r| r.prefix == changed) {
-            announcements += 1;
-            assert_eq!(r.communities(), &[NEW]);
-            assert_eq!(r.local_pref(), 150);
+    for _ in 0..64 {
+        m.wake_initial_member_replay();
+        m.service_initial_member_replay();
+        while let Ok(update) = feeds[0].rx.try_recv().map(delivered) {
+            for r in update.announce.iter().filter(|r| r.prefix == changed) {
+                announcements += 1;
+                assert_eq!(r.communities(), &[NEW]);
+                assert_eq!(r.local_pref(), 150);
+            }
+            withdrawals += update
+                .unicast_withdrawals()
+                .filter(|&&(prefix, _)| prefix == gone)
+                .count();
+            feeds[0].fold(&update);
         }
-        withdrawals += update
-            .unicast_withdrawals()
-            .filter(|&&(prefix, _)| prefix == gone)
-            .count();
-        feeds[0].fold(&update);
+        if !m.is_initial_member_replay(peer) {
+            break;
+        }
     }
+    assert!(!m.is_initial_member_replay(peer));
     assert_eq!((announcements, withdrawals), (1, 1));
     feeds[1].read();
     let mut expected = table.wire(NEW, None);

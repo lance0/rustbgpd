@@ -1620,6 +1620,67 @@ impl RibManager {
     ) {
         #[cfg(test)]
         crate::manager::slice_timing::record_work("shared_transition_member_commits", 1);
+        self.transfer_policy_member(
+            peer,
+            source,
+            destination,
+            page_source_retirement,
+            source_batch,
+        );
+    }
+
+    /// The resync checks the current group. Require the same published,
+    /// plain unicast shape at the destination, without building a table or
+    /// walking a member's exceptions during the hand-off.
+    pub(in crate::manager) fn can_move_reconciling_member(
+        &self,
+        peer: PeerId,
+        source: usize,
+        destination: usize,
+    ) -> bool {
+        let old = &self.group_ribs[&source];
+        let Some(new) = self.group_ribs.get(&destination) else {
+            return false;
+        };
+        old.retires_in_pages()
+            && new.retires_in_pages()
+            && new.evpn_table_stamp != 0
+            && !new.members.is_empty()
+            && !self.peer_unexportable.contains_key(&peer)
+            && self.rs_control_context(peer).is_none_or(|control| {
+                new.rs_member_visits(peer, control) <= crate::loc_rib::REGISTRATION_PAGE_SIZE
+                    && (old.rs_members.len() > 1 || old.members.len() == 1)
+            })
+            && (old.members.len() > 1
+                || (self.first_group_build.is_none()
+                    && !self.optional_destination_retirement_active()))
+    }
+
+    pub(in crate::manager) fn move_reconciling_member(
+        &mut self,
+        peer: PeerId,
+        source: usize,
+        destination: usize,
+    ) {
+        let last = self.group_ribs[&source].members.len() == 1;
+        self.transfer_policy_member(peer, source, destination, last, None);
+        self.group_ribs
+            .get_mut(&destination)
+            .expect("installed group")
+            .dirty_members
+            .insert(peer);
+        self.refresh_update_group_gauges();
+        self.refresh_group_residue_gauge();
+    }
+
+    fn transfer_policy_member(
+        &mut self,
+        peer: PeerId,
+        source: usize,
+        destination: usize,
+        page_source_retirement: bool,
+        source_batch: Option<u64>,
+    ) {
         // Every mover can leave the source control index for the retiring table.
         if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement
