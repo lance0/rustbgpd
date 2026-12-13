@@ -953,6 +953,7 @@ const CONSTRUCTS: &[&str] = &[
     "ast.test.with.without.prepend",
     "ir.guard.true",
     "ir.guard.prefix-in-set",
+    "ir.guard.address-in-set",
     "ir.guard.prefix-eq",
     "ir.guard.prefix-ne",
     "ir.guard.community-contains",
@@ -1773,6 +1774,7 @@ fn ir_guard(expr: &MatchExpr, seen: &mut std::collections::BTreeSet<&'static str
     let name = match expr {
         MatchExpr::True => "ir.guard.true",
         MatchExpr::PrefixInSet(_) => "ir.guard.prefix-in-set",
+        MatchExpr::AddressInSet(..) => "ir.guard.address-in-set",
         MatchExpr::PrefixEq { .. } => "ir.guard.prefix-eq",
         MatchExpr::PrefixNe { .. } => "ir.guard.prefix-ne",
         MatchExpr::CommunityContains(_) => "ir.guard.community-contains",

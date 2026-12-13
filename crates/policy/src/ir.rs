@@ -64,6 +64,26 @@ impl CommunitySetRef {
     }
 }
 
+/// Address operands of prefix-set membership. The NLRI is already a prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressField {
+    /// The same resolved address used for next-hop equality.
+    NextHop,
+    /// The evaluation peer, not the route's source peer on export.
+    Peer,
+}
+
+impl AddressField {
+    /// The `.rpol` source spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NextHop => "route.next-hop",
+            Self::Peer => "peer.address",
+        }
+    }
+}
+
 /// What a [`MatchExpr::InDataset`] guard probes against the pinned
 /// dataset snapshot — the dataset mirror of the per-kind `*InSet`
 /// nodes (LAN-305). Kind agreement (an ASN probe against an asn-set
@@ -73,6 +93,8 @@ impl CommunitySetRef {
 pub enum DatasetProbe {
     /// `route.prefix in <dataset>` (prefix-set kind).
     Prefix,
+    /// An address as a host prefix against a prefix-set dataset.
+    Address(AddressField),
     /// `route.origin-as in <dataset>` (asn-set kind). Never matches
     /// when the origin is absent, mirroring [`MatchExpr::OriginAsInSet`].
     OriginAs,
@@ -571,6 +593,8 @@ pub enum MatchExpr {
     True,
     /// The route's prefix is a member of an indexed prefix set.
     PrefixInSet(SetId),
+    /// An address as a host prefix in an indexed prefix set.
+    AddressInSet(AddressField, SetId),
     /// The route's prefix matches one inline `(prefix, ge, le)` triple
     /// (see [`crate::sets::prefix_entry_matches`]). Single-prefix
     /// matches stay inline rather than paying a set indirection.
@@ -786,6 +810,7 @@ impl MatchExpr {
             // cheap tier, like the comparisons it generalizes.
             | MatchExpr::ValueCmp(_) => 0,
             MatchExpr::PrefixInSet(_)
+            | MatchExpr::AddressInSet(..)
             | MatchExpr::PrefixEq { .. }
             | MatchExpr::PrefixNe { .. }
             // ASN-set membership is one hash probe against an indexed
@@ -1451,8 +1476,9 @@ impl CompiledChain {
             | MatchExpr::NextHopNePeer
             | MatchExpr::PeerAsInSet(_)
             | MatchExpr::Exists(OptionalField::PeerAsn)
+            | MatchExpr::AddressInSet(AddressField::Peer, _)
             | MatchExpr::InDataset {
-                probe: DatasetProbe::PeerAs,
+                probe: DatasetProbe::PeerAs | DatasetProbe::Address(AddressField::Peer),
                 ..
             } => true,
             MatchExpr::ValueCmp(node) => node.lhs.reads_peer() || node.rhs.reads_peer(),

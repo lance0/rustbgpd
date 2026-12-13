@@ -169,7 +169,7 @@ pub(super) fn retain_installed_policy(
                             && !term.guard.any_node(&|guard| match guard {
                                 MatchExpr::LocalInAsnSet { .. }
                                 | MatchExpr::LocalInCommunitySet { .. } => true,
-                                MatchExpr::PrefixInSet(id) => !retains_set_name(
+                                MatchExpr::AddressInSet(_, id) | MatchExpr::PrefixInSet(id) => !retains_set_name(
                                     *id,
                                     &rpol.prefix_sets,
                                     &rpol.prefix_set_names,

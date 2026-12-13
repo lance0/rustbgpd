@@ -195,3 +195,21 @@ test no-first-hop {
     route { as-path "{64500} 64501" }
     expect path-fields == reject
 }
+
+prefix-set hosts { 10.0.0.0/8 le 32, 2001:db8::/32 le 128 }
+policy address-membership {
+    term edge { if peer.address in hosts && route.next-hop in hosts { accept } }
+    term rest { reject }
+}
+
+test mixed-address-families {
+    route { next-hop 2001:db8::1 }
+    peer { address 10.0.0.2 }
+    expect address-membership == accept
+}
+
+test absent-next-hop {
+    route { }
+    peer { address 10.0.0.2 }
+    expect address-membership == reject
+}
