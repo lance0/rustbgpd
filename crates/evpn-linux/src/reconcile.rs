@@ -6413,14 +6413,37 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         Err(error) => match (error.class(), want.is_none()) {
                             (FailureClass::Transient, _) | (FailureClass::Conflict, true) => {
                                 let now = self.state.now_ms();
+                                let first = self.state.retry.next_due_for((vni, mac)).is_none();
                                 self.state.retry.record_failure((vni, mac), now);
-                                tracing::debug!(
-                                    error = %error,
-                                    ?vni,
-                                    %mac,
-                                    ?vlan,
-                                    "tracked VXLAN SELF leg write deferred for re-plan"
-                                );
+                                if matches!(error.class(), FailureClass::Conflict) {
+                                    if first {
+                                        tracing::warn!(
+                                            error = %error,
+                                            ?vni,
+                                            %mac,
+                                            ?vlan,
+                                            "tracked VXLAN SELF leg cannot be withdrawn because \
+                                             the kernel entry changed; it may still forward; \
+                                             retrying (see the EVPN troubleshooting guide)"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            error = %error,
+                                            ?vni,
+                                            %mac,
+                                            ?vlan,
+                                            "tracked VXLAN SELF withdrawal conflict persists"
+                                        );
+                                    }
+                                } else {
+                                    tracing::debug!(
+                                        error = %error,
+                                        ?vni,
+                                        %mac,
+                                        ?vlan,
+                                        "tracked VXLAN SELF leg write deferred for re-plan"
+                                    );
+                                }
                             }
                             (FailureClass::Conflict, false) => {
                                 // A replacement appeared between the
