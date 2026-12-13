@@ -4797,11 +4797,16 @@ Retention is per-session and self-maintaining: an identity that is
 later **accepted** or **explicitly withdrawn** drops out (the listing
 never claims a live route is filtered), and the store resets on session
 flap. It is bounded per peer (`[policy.reject_retention] capacity`, default
-1024, LRU on rejection recency). `evictions_since_reset = 0` proves the
-retained listing is complete for this session; a positive value makes the CLI
-warn that older rejects were lost. Absence means an older daemon cannot answer,
-not zero. Max-prefix violations don't appear here: exceeding the limit tears
-the session down (Cease/1), which is its own, louder signal.
+1024, LRU on rejection recency). `evictions_since_reset = 0` means no entries
+were lost to capacity, not that the list includes every denial. A positive
+value makes the CLI warn that older rejects were lost. Absence means an older
+daemon cannot answer, not zero.
+
+A full received-prefix limit in `block` mode keeps new rejections out of the
+list without counting an eviction. Check `rbgp neighbor <addr>` for
+`blocking=inbound_prefix_limit_reached`. Max-prefix violations aren't policy
+rejects: `shutdown` sends Cease/1, `block` withholds routes and `warning`
+keeps accepting them.
 
 `bgp_rejected_routes_retained{peer}` gauges the store per peer — a
 sustained high value on a member session is the "their filters are

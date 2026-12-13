@@ -458,6 +458,23 @@ async fn max_prefix_block_withheld_route_is_not_retained() {
     );
 }
 
+#[tokio::test]
+async fn received_block_keeps_a_denied_route_out_of_validation_replay() {
+    let mut f = fixture_with(
+        vrps(vec![vrp(INVALID, 65099)]),
+        deny_invalid(true),
+        |config| {
+            config.max_prefix_action = crate::config::MaxPrefixAction::Block;
+            config.max_prefixes_received_ipv4 = Some(1);
+        },
+    )
+    .await;
+    f.announce(VALID).await;
+    f.announce(INVALID).await;
+    assert_eq!(f.retained(VALID), Some(true));
+    assert_eq!(f.retained(INVALID), None);
+}
+
 /// Add-Path receive admission withholds a path beyond
 /// `paths_limit_receive_max`; the store is bounded by the same admission.
 #[tokio::test]
