@@ -1806,6 +1806,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                     rustbgpd_transport::ImportPolicyInstall::Change,
                     false,
                     &mut window,
+                    OperatorReadAdmission::Served,
                 )
                 .await
                 .map_err(|error| error.to_string())
