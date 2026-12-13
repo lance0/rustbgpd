@@ -3533,40 +3533,40 @@ async fn shutdown_during_the_first_group_build() {
                         "the waiting policy command is answered"
                     );
                 }
-                let mut tables = Vec::new();
-                let mut markers = 0;
-                for rx in &mut receivers {
+                let expected = initial_inventory(rows);
+                let mut complete = 0;
+                for (n, rx) in receivers.iter_mut().enumerate() {
                     let mut table = Inventory::default();
+                    let mut markers = 0;
                     while let Ok(page) = rx.try_recv() {
                         for row in page.announce.iter() {
                             table.insert(row.prefix, (row.peer, row.local_pref()));
                         }
                         markers += page.end_of_rib.len();
                     }
-                    tables.push(table);
-                }
-                let expected_markers = usize::from(case != "discarded_writer") * 2;
-                assert_eq!(
-                    markers, expected_markers,
-                    "rows={rows} {case} {signal:?}: marker count"
-                );
-                let expected = initial_inventory(rows);
-                let mut seen = Inventory::default();
-                for (n, table) in tables.iter().enumerate() {
-                    if !table.is_empty() {
+                    if table == expected {
+                        // The founder is dual-stack: one End-of-RIB per family.
                         assert_eq!(
-                            table, &expected,
-                            "rows={rows} {case} {signal:?}: member {n} table"
+                            markers, 2,
+                            "rows={rows} {case} {signal:?}: member {n} family markers"
                         );
-                        seen.extend(table.iter().map(|(key, value)| (*key, *value)));
+                        complete += 1;
+                    } else {
+                        assert!(
+                            table.is_empty(),
+                            "rows={rows} {case} {signal:?}: member {n} partial table"
+                        );
+                        assert_eq!(
+                            markers, 0,
+                            "rows={rows} {case} {signal:?}: member {n} marker without routes"
+                        );
                     }
                 }
-                if expected_markers > 0 {
-                    assert_eq!(
-                        seen, expected,
-                        "rows={rows} {case} {signal:?}: the received routes"
-                    );
-                }
+                assert_eq!(
+                    complete,
+                    usize::from(case != "discarded_writer"),
+                    "rows={rows} {case} {signal:?}: complete member tables"
+                );
             }
         }
     }
