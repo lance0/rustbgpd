@@ -7812,6 +7812,292 @@ async fn honor_redrive_settles_owed_export_on_real_rib_ok_after_a_missed_probe()
     recorder.abort();
 }
 
+/// A stale `policy_known_down` (recorded before a reconnect) must not make a
+/// live peer look down to the next policy apply: the apply re-derives the
+/// classification from its own state query and still delivers the follow-up.
+#[tokio::test]
+async fn stale_policy_known_down_does_not_suppress_live_peer_follow_up() {
+    let prior = export_knob_group_config(2);
+    let (mut harness, _clients) = registered_generation(&prior).await;
+    let (commands, recorder) = record_generation_policy_commands(&mut harness);
+    let owed: IpAddr = "10.0.1.1".parse().unwrap();
+    {
+        let managed = harness.mgr.peers.get_mut(&key(owed)).unwrap();
+        // Stale: recorded while the peer was down, never reset by the
+        // reconnect. The test session is Established.
+        managed.policy_known_down = true;
+        managed.pending_export_apply = true;
+        managed.pending_refresh = true;
+    }
+    let refreshes = harness.counters[&owed]
+        .route_refreshes
+        .load(Ordering::SeqCst);
+
+    let enabled = harness.mgr.current_config.global.honor_blackhole;
+    harness
+        .mgr
+        .set_honor_blackhole(enabled, None)
+        .await
+        .expect("a stale known-down value must not hide the owed work");
+
+    assert_eq!(*commands.lock().unwrap(), vec![("replace", vec![owed])]);
+    let managed = &harness.mgr.peers[&key(owed)];
+    assert!(!managed.pending_export_apply);
+    assert!(!managed.pending_refresh);
+    assert!(
+        !managed.policy_known_down,
+        "the apply's own state query re-derives the classification"
+    );
+    assert!(
+        harness.counters[&owed]
+            .route_refreshes
+            .load(Ordering::SeqCst)
+            > refreshes,
+        "the owed Route Refresh is delivered"
+    );
+    harness.shutdown().await;
+    recorder.abort();
+}
+
+/// Every observable a policy transaction leaves behind: the operator's
+/// result, the peer-manager view, the session's installed chains and
+/// counters, and the RIB commands (policy replacement / restore) the
+/// transaction issued.
+#[derive(Debug, PartialEq)]
+struct KnownDownObservation {
+    outcome: String,
+    p_flag: bool,
+    p_pending_refresh: bool,
+    p_pending_export_apply: bool,
+    p_manager_import: Option<PolicyChain>,
+    p_manager_export: Option<PolicyChain>,
+    p_session_import: Option<PolicyChain>,
+    p_session_export: Option<PolicyChain>,
+    p_installs: (u32, u32),
+    p_refreshes: u32,
+    q_flag: bool,
+    q_manager_export: Option<PolicyChain>,
+    q_session_export: Option<PolicyChain>,
+    rib: Vec<(&'static str, Vec<IpAddr>)>,
+}
+
+/// Swap in a fresh session for `addr`, keeping the managed state (the
+/// production reconnect path only replaces the handle and session id).
+async fn swap_generation_session(
+    harness: &mut GenerationHarness,
+    addr: IpAddr,
+    states: Vec<SessionState>,
+) -> Arc<GenerationSessionCounters> {
+    let (handle, counters) = generation_session(addr);
+    counters.states.lock().unwrap().extend(states);
+    let session_id = harness.mgr.next_session_id;
+    harness.mgr.next_session_id += 1;
+    let previous = harness
+        .mgr
+        .peers
+        .replace_handle(&key(addr), handle, session_id)
+        .expect("the peer stays managed");
+    harness.counters.insert(addr, Arc::clone(&counters));
+    let _ = previous.0.shutdown().await;
+    counters
+}
+
+/// One down -> policy change -> reconnect -> group-change sequence. `reset`
+/// clears the stale flag before the group change, which is the only
+/// difference between the two runs of a case.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one scenario runner states the fault shape explicitly"
+)]
+async fn observe_known_down_sequence(
+    down_first: bool,
+    reconnect: bool,
+    second_reconnect: bool,
+    reset_stale: bool,
+    change_states: Vec<SessionState>,
+    fail_group_change: bool,
+    drop_state_reply: bool,
+) -> KnownDownObservation {
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+    use rustbgpd_policy::Policy;
+
+    let prior = export_knob_group_config(2);
+    let mut harness = GenerationHarness::new(&prior);
+    let (commands, recorder) = record_generation_policy_commands(&mut harness);
+    let p: IpAddr = "10.0.1.1".parse().unwrap();
+    let q: IpAddr = "10.0.1.2".parse().unwrap();
+    let chain = |action| {
+        PolicyChain::new(vec![Policy {
+            entries: Vec::new(),
+            default_action: action,
+        }])
+    };
+    let first = chain(rustbgpd_policy::PolicyAction::Permit);
+    let group = chain(rustbgpd_policy::PolicyAction::Deny);
+    let target = |address: IpAddr, import: Option<PolicyChain>, export: Option<PolicyChain>| {
+        ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: import,
+            export_policy: export,
+        }
+    };
+
+    if down_first {
+        swap_generation_session(&mut harness, p, vec![SessionState::Idle]).await;
+        // Keep the first change off the export-only cohort: only the
+        // authoritative walk classifies and records the down state.
+        harness
+            .mgr
+            .peers
+            .get_mut(&key(p))
+            .unwrap()
+            .pending_export_apply = true;
+    }
+    harness
+        .mgr
+        .apply_resolved_policy_snapshot(vec![
+            target(p, None, Some(first.clone())),
+            target(q, None, Some(first)),
+        ])
+        .await
+        .expect("the down-peer policy change commits");
+    if down_first {
+        assert!(harness.mgr.peers[&key(p)].policy_known_down);
+    }
+    if reconnect {
+        swap_generation_session(&mut harness, p, Vec::new()).await;
+        assert!(
+            harness.mgr.peers[&key(p)].policy_known_down,
+            "a reconnect does not reset the recorded classification"
+        );
+        if second_reconnect {
+            swap_generation_session(&mut harness, p, Vec::new()).await;
+        }
+    }
+    if !change_states.is_empty() {
+        harness.counters[&p]
+            .states
+            .lock()
+            .unwrap()
+            .extend(change_states);
+    }
+    if drop_state_reply {
+        harness.counters[&p]
+            .drop_state_after
+            .store(1, Ordering::SeqCst);
+    }
+    if reset_stale {
+        harness
+            .mgr
+            .peers
+            .get_mut(&key(p))
+            .unwrap()
+            .policy_known_down = false;
+    }
+    if fail_group_change {
+        // The second member's export leg fails, failing the group change and
+        // driving the transaction's rollback over both members.
+        harness.counters[&q]
+            .reject_export_updates
+            .store(1, Ordering::SeqCst);
+    }
+    let outcome = harness
+        .mgr
+        .apply_resolved_policy_snapshot(vec![
+            target(p, Some(group.clone()), Some(group.clone())),
+            target(q, Some(group.clone()), Some(group)),
+        ])
+        .await
+        .map(|priors| format!("ok:{}", priors.len()))
+        .unwrap_or_else(|error| format!("err:{error}"));
+
+    let p_managed = &harness.mgr.peers[&key(p)];
+    let q_managed = &harness.mgr.peers[&key(q)];
+    let p_session = &harness.counters[&p];
+    let q_session = &harness.counters[&q];
+    let observation = KnownDownObservation {
+        outcome,
+        p_flag: p_managed.policy_known_down,
+        p_pending_refresh: p_managed.pending_refresh,
+        p_pending_export_apply: p_managed.pending_export_apply,
+        p_manager_import: p_managed.import_policy.clone(),
+        p_manager_export: p_managed.export_policy.clone(),
+        p_session_import: p_session.installed_import.lock().unwrap().clone(),
+        p_session_export: p_session.installed_export.lock().unwrap().clone(),
+        p_installs: (
+            p_session.import_installs.load(Ordering::SeqCst),
+            p_session.export_installs.load(Ordering::SeqCst),
+        ),
+        p_refreshes: p_session.route_refreshes.load(Ordering::SeqCst),
+        q_flag: q_managed.policy_known_down,
+        q_manager_export: q_managed.export_policy.clone(),
+        q_session_export: q_session.installed_export.lock().unwrap().clone(),
+        rib: commands.lock().unwrap().clone(),
+    };
+    recorder.abort();
+    harness.shutdown().await;
+    observation
+}
+
+/// The stale flag must not change any outcome of the documented sequence:
+/// with and without a forced reset, each fault shape observes identically.
+/// Cases: success, failing group change plus rollback, two reconnects, and a
+/// lost state reply. A reconnect during the change and the real-down and
+/// never-down controls are observed separately.
+#[tokio::test]
+async fn stale_policy_known_down_does_not_change_a_reload_or_its_rollback() {
+    for (label, twice, fail, lost) in [
+        ("success", false, false, false),
+        ("rollback", false, true, false),
+        ("two-reconnects", true, true, false),
+        ("lost-state-reply", false, true, true),
+    ] {
+        let stale =
+            observe_known_down_sequence(true, true, twice, false, Vec::new(), fail, lost).await;
+        let reset =
+            observe_known_down_sequence(true, true, twice, true, Vec::new(), fail, lost).await;
+        assert_eq!(
+            stale, reset,
+            "{label}: a stale policy_known_down changed an observable"
+        );
+    }
+
+    // Reconnect during the change: the apply's own state read sees the peer
+    // down again, so the recorded value matches that read and the change
+    // defers its refresh instead of failing.
+    let mid = observe_known_down_sequence(
+        true,
+        true,
+        false,
+        false,
+        vec![SessionState::Established, SessionState::Idle],
+        false,
+        false,
+    )
+    .await;
+    assert!(
+        mid.outcome.starts_with("ok:"),
+        "a peer down during the change leaves carried intent: {}",
+        mid.outcome
+    );
+    assert!(mid.p_pending_refresh);
+
+    // Control: never down. The flag is never recorded true and the group
+    // change succeeds.
+    let never =
+        observe_known_down_sequence(false, false, false, false, Vec::new(), false, false).await;
+    assert!(!never.p_flag);
+    assert!(never.outcome.starts_with("ok:"), "{}", never.outcome);
+
+    // Control: really down for the whole change. The rollback leaves the
+    // down member's carried intent, not convergence debt.
+    let down =
+        observe_known_down_sequence(true, false, false, false, Vec::new(), true, false).await;
+    assert!(down.p_flag);
+    assert!(down.outcome.starts_with("err:"), "{}", down.outcome);
+}
+
 /// A generation keeps a member's installed RPOL chains when only unused
 /// source sets moved. An owed re-drive normalizes the same way, so it leaves
 /// those members untouched instead of reinstalling and refreshing them.
