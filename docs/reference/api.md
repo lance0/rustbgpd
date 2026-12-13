@@ -5268,23 +5268,29 @@ or unacknowledged effects, the coordinator pins `mutation_state=Failed` and
 leaves the prior committed model authoritative; it does not undo earlier
 primitive commits. SIGHUP still fences that partial sequence for recovery.
 
-`ApplyEvpnRuntime` is runtime-only: a successful call is not written to the
-configuration file, and a reload that does not change the EVPN tables leaves
-the running model in place. To make a change last, put it in the configuration
-file and reload; restart-required identity changes still need a restart. v1
-config transactions do not manage the EVPN tables.
+`ApplyEvpnRuntime` changes only the running EVPN model. It isn't written to
+the configuration file. The next SIGHUP without neighbor, peer-group, policy
+or dataset changes returns the model to the file, even if the file didn't
+change; a SIGHUP with such changes leaves the running model in place. To keep
+a change, put it in the configuration file too. Restart-required identity
+changes still need a restart, and configuration transactions don't manage the
+EVPN tables.
 
-If a change fails partway, the steps that finished stay applied. A later
-reload that changes the EVPN tables, or that runs the ordered sequential path
-(for example a credential, MD5/GTSM, or TCP-AO edit), converges the running
-model back to the file that describes the state before the change. A reload
-that takes the generation route for unrelated neighbor, peer-group, or policy
-changes does not repair it and logs a warning; reload the EVPN tables without
-other changes to repair them. A refused repair leaves the pending repair in
-place and lets the rest of the reload continue. If the failed step was not
-restored or acknowledged, the live EVPN state may not match the model: the
-reload leaves it unchanged, logs that a restart is required, and a restart is
-the only way back to a known model.
+`rbgp config effective`, `rbgp config diff` and transaction plans show the
+configuration, not a change made with this call. Use the EVPN service
+(`ListEvpnInstances`, ...) to see what is running.
+
+If a change fails partway, the steps that finished stay applied. To go back,
+send SIGHUP with the original file and no neighbor, peer-group, policy or
+dataset changes. If the daemon refuses that repair, it logs a warning,
+continues with the rest of the reload and tries again at the next SIGHUP. If
+the repair starts and then fails, SIGHUP fences it for recovery like any other
+EVPN change.
+
+If a failed step couldn't be undone, the running state is unknown. A reload
+with unchanged EVPN tables doesn't touch it and logs that a restart is needed;
+see [`mutation_state=Failed`](#applyevpnruntime-failure-status) for how that
+state clears.
 
 ### ApplyEvpnRuntime failure status
 
