@@ -1594,7 +1594,7 @@ fn orf_installed_classifier_input(manager: &RibManager, peer: PeerId) -> bool {
 #[test]
 fn orf_pending_entry_drops_after_last_orf_message_lift() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
-    let (mut manager, _out_rx) = dual_stack_orf_manager(peer);
+    let (mut manager, mut out_rx) = dual_stack_orf_manager(peer);
     for (afi, when) in [
         (Afi::Ipv4, WhenToRefresh::Defer),
         (Afi::Ipv6, WhenToRefresh::Defer),
@@ -1615,6 +1615,8 @@ fn orf_pending_entry_drops_after_last_orf_message_lift() {
             .try_recv()
             .expect("synchronous ORF reply")
             .expect("ORF update accepted");
+        // The session drains each refresh answer before the next request.
+        while out_rx.try_recv().is_ok() {}
         if when == WhenToRefresh::Defer {
             assert!(
                 manager.peer_orf_pending[&peer].contains(&(afi, Safi::Unicast)),
@@ -1669,7 +1671,7 @@ fn orf_pending_entry_drops_after_last_orf_message_lift() {
 #[test]
 fn orf_filter_entry_tracks_installed_filters() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
-    let (mut manager, _out_rx) = dual_stack_orf_manager(peer);
+    let (mut manager, mut out_rx) = dual_stack_orf_manager(peer);
     let v4 = (Afi::Ipv4, Safi::Unicast);
     let v6 = (Afi::Ipv6, Safi::Unicast);
     let v6_permit = AddressPrefixOrf {
@@ -1691,7 +1693,7 @@ fn orf_filter_entry_tracks_installed_filters() {
         max_len: 0,
         prefix: None,
     };
-    let push = |manager: &mut RibManager, afi, entries| {
+    let mut push = |manager: &mut RibManager, afi, entries| {
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::PeerOrfUpdate {
             peer,
@@ -1706,6 +1708,7 @@ fn orf_filter_entry_tracks_installed_filters() {
             .try_recv()
             .expect("synchronous ORF reply")
             .expect("ORF update accepted");
+        while out_rx.try_recv().is_ok() {}
     };
 
     push(
@@ -2278,14 +2281,21 @@ fn orf_remove_all() -> AddressPrefixOrf {
 fn orf_filter_after_one_message(
     when: WhenToRefresh,
     groups: &[Vec<AddressPrefixOrf>],
-) -> (RibManager, Result<(), String>) {
+) -> (
+    RibManager,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    Result<(), String>,
+) {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
     let family = (Afi::Ipv4, Safi::Unicast);
-    let (mut folded, _out_rx) = dual_stack_orf_manager(peer);
+    let (mut folded, mut out_rx) = dual_stack_orf_manager(peer);
+    while out_rx.try_recv().is_ok() {}
     let result = push_orf_groups(&mut folded, peer, when, groups.to_vec());
-    let (mut split, _out_rx) = dual_stack_orf_manager(peer);
+    let (mut split, mut split_rx) = dual_stack_orf_manager(peer);
+    while split_rx.try_recv().is_ok() {}
     for group in groups {
         let _ = push_orf_groups(&mut split, peer, when, vec![group.clone()]);
+        while split_rx.try_recv().is_ok() {}
     }
     let filter = |manager: &RibManager| manager.peer_orf_filters.get(&peer)?.get(&family).cloned();
     assert_eq!(
@@ -2297,18 +2307,21 @@ fn orf_filter_after_one_message(
         folded.peer_orf_pending.get(&peer),
         split.peer_orf_pending.get(&peer)
     );
-    (folded, result)
+    (folded, out_rx, result)
 }
 
-/// One ROUTE-REFRESH is one forced resync, however many ORF groups the peer
-/// splits it into.
+/// One IMMEDIATE ORF ROUTE-REFRESH produces one family-scoped refresh response
+/// (not a peer-wide forced resync), however many ORF groups the peer splits it
+/// into.
 #[test]
-fn orf_groups_of_one_message_cost_one_forced_resync() {
+fn orf_groups_of_one_message_cost_one_refresh_response() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
+    let family = (Afi::Ipv4, Safi::Unicast);
     for groups in [1_u32, 8, 1357] {
         for empty in [true, false] {
-            let (mut manager, _out_rx) = dual_stack_orf_manager(peer);
+            let (mut manager, mut out_rx) = dual_stack_orf_manager(peer);
+            while out_rx.try_recv().is_ok() {}
             let before = manager.adj_rib_out_commit_stats.resync_builds;
             push_orf_groups(
                 &mut manager,
@@ -2327,11 +2340,26 @@ fn orf_groups_of_one_message_cost_one_forced_resync() {
             .unwrap();
             assert_eq!(
                 manager.adj_rib_out_commit_stats.resync_builds - before,
+                0,
+                "{groups} groups (empty: {empty}) must use the family-scoped refresh answer, not a peer-wide resync"
+            );
+            let updates: Vec<_> =
+                std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+            assert_eq!(
+                updates.len(),
                 1,
+                "{groups} groups (empty: {empty}) must emit exactly one refresh response"
+            );
+            assert_eq!(
+                updates[0].refresh_markers,
+                vec![
+                    (family.0, family.1, RouteRefreshSubtype::BoRR),
+                    (family.0, family.1, RouteRefreshSubtype::EoRR),
+                ],
                 "{groups} groups (empty: {empty})"
             );
             assert!(
-                !manager.peer_orf_pending[&peer].contains(&(Afi::Ipv4, Safi::Unicast)),
+                !manager.peer_orf_pending[&peer].contains(&family),
                 "IMMEDIATE lifts the gate"
             );
         }
@@ -2347,7 +2375,7 @@ fn orf_groups_apply_in_message_order() {
         prefix: None,
         ..orf_permit(3, 0, 0, ten)
     };
-    let (manager, result) = orf_filter_after_one_message(
+    let (manager, _out_rx, result) = orf_filter_after_one_message(
         WhenToRefresh::Immediate,
         &[
             vec![orf_permit(1, 0, 32, ten)],
@@ -2368,7 +2396,7 @@ fn orf_groups_apply_in_message_order() {
 fn orf_defer_groups_install_without_resync_or_gate_lift() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
-    let (manager, result) = orf_filter_after_one_message(
+    let (manager, _out_rx, result) = orf_filter_after_one_message(
         WhenToRefresh::Defer,
         &[
             vec![orf_permit(1, 0, 32, prefix)],
@@ -2392,7 +2420,7 @@ fn orf_malformed_group_resets_and_later_groups_still_apply() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
     let ten = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
     let private = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 0, 0), 16);
-    let (manager, result) = orf_filter_after_one_message(
+    let (manager, _out_rx, result) = orf_filter_after_one_message(
         WhenToRefresh::Defer,
         &[
             vec![orf_permit(1, 0, 32, ten)],
@@ -2414,14 +2442,15 @@ fn orf_malformed_group_resets_and_later_groups_still_apply() {
 }
 
 /// A group over the entry limit is refused whole; the groups around it
-/// install. Even with an Err reply, the RIB resyncs the accepted changes once.
+/// install. Even with an Err reply, the RIB answers the accepted changes once.
 #[test]
 fn orf_capacity_rejected_group_keeps_the_other_groups_of_the_message() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let family = (Afi::Ipv4, Safi::Unicast);
     let cap = u32::try_from(crate::orf::MAX_ORF_ENTRIES).unwrap();
     let ten = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
     let private = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 0, 0), 16);
-    let (manager, result) = orf_filter_after_one_message(
+    let (manager, mut out_rx, result) = orf_filter_after_one_message(
         WhenToRefresh::Immediate,
         &[
             vec![orf_permit(cap + 1, 0, 32, ten)],
@@ -2430,11 +2459,20 @@ fn orf_capacity_rejected_group_keeps_the_other_groups_of_the_message() {
         ],
     );
     assert!(result.unwrap_err().contains("installed filter retained"));
-    let filter = &manager.peer_orf_filters[&peer][&(Afi::Ipv4, Safi::Unicast)];
+    let filter = &manager.peer_orf_filters[&peer][&family];
     assert_eq!(filter.len(), 2);
     assert!(filter.permits(&Prefix::V4(ten)));
     assert!(filter.permits(&Prefix::V4(private)));
-    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, 1);
+    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, 0);
+    let updates: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(
+        updates[0].refresh_markers,
+        vec![
+            (family.0, family.1, RouteRefreshSubtype::BoRR),
+            (family.0, family.1, RouteRefreshSubtype::EoRR),
+        ]
+    );
     assert_eq!(
         counter_metric_value(
             &manager.metrics,
@@ -2792,4 +2830,1289 @@ async fn orf_rib_warnings_follow_the_session_schedule_across_reaps() {
         .map(|metric| metric.get_counter().get_value())
         .sum();
     assert_eq!(value, 3.0, "metrics count every capacity rejection");
+}
+
+/// Helper: register a dual-stack peer with IPv4 ORF negotiated, seeded with
+/// IPv4 and IPv6 routes, and drain its initial advertisements.
+fn seeded_multi_family_orf_manager(
+    peer: PeerId,
+    capacity: usize,
+) -> (
+    RibManager,
+    mpsc::Sender<OutboundRouteUpdate>,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    Ipv4Prefix,
+    Ipv4Prefix,
+    Ipv6Prefix,
+) {
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_ip);
+    let p1 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 1, 0), 24);
+    let p2 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 2, 0), 24);
+    let v6 = Ipv6Prefix::new("2001:db8:200::".parse().unwrap(), 48);
+    register_test_peer(&mut manager, source, 0);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![
+            make_route(p1, source_ip),
+            make_route(p2, source_ip),
+            make_v6_route(v6, "2001:db8::1".parse().unwrap()),
+        ],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    let (out_tx, mut out_rx) = mpsc::channel(capacity);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 7,
+        peer,
+        peer_asn: 65002,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx.clone(),
+        export_policy: None,
+        sendable_families: dual_stack_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_llgr_families: vec![],
+    });
+    while out_rx.try_recv().is_ok() {}
+    // Lift the IPv4 gate with permit-all so both p1 and p2 are advertised.
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_permit(
+            1,
+            0,
+            32,
+            Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
+        )]],
+    )
+    .unwrap();
+    while out_rx.try_recv().is_ok() {}
+    (manager, out_tx, out_rx, p1, p2, v6)
+}
+
+/// An IMMEDIATE ORF update for IPv4 must answer only IPv4 (BoRR/EoRR, IPv4
+/// withdrawals/announcements) and must never re-advertise IPv6.
+/// Red proof: routing IMMEDIATE through `distribute_scoped_resync` re-sends
+/// IPv6 on the wire and omits BoRR/EoRR.
+#[test]
+fn immediate_orf_refresh_does_not_resend_other_families() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let (mut manager, _out_tx, mut out_rx, p1, p2, v6) = seeded_multi_family_orf_manager(peer, 16);
+
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![
+            orf_remove_all(),
+            orf_permit(10, 0, 32, p1),
+            orf_deny(20, 0, 32, p2),
+        ]],
+    )
+    .unwrap();
+
+    let updates: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+    assert_eq!(updates.len(), 1, "exactly one family-scoped refresh answer");
+    let u = &updates[0];
+    let announced: Vec<Prefix> = u.announce.iter().map(|r| r.prefix).collect();
+    let withdrawn: Vec<Prefix> = u.unicast_withdrawals().map(|(p, _)| *p).collect();
+    assert!(
+        !announced.contains(&Prefix::V6(v6)),
+        "IPv6 must not be re-advertised by an IPv4 IMMEDIATE ORF; announced={announced:?}"
+    );
+    assert_eq!(announced, vec![Prefix::V4(p1)]);
+    assert_eq!(withdrawn, vec![Prefix::V4(p2)]);
+    assert_eq!(
+        u.refresh_markers,
+        vec![
+            (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+            (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+        ]
+    );
+    assert!(u.end_of_rib.is_empty(), "no trailing legacy EoR");
+}
+
+/// Deferred IMMEDIATE ORF answers across every deferral condition (full writer,
+/// live whole-table operation, dirty peer, outbound prefix limit, and active
+/// selection hold): the new filter takes effect immediately so newly denied
+/// routes are never announced in between, and the deferred answer arrives once
+/// later with the latest filter.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single test exercises all five deferral conditions for IMMEDIATE ORF"
+)]
+fn immediate_orf_deferred_answers_apply_filter_immediately_and_answer_once() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_ip);
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let p3 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 3, 0), 24);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+
+    // (a) Writer full: filter applies at once, a second IMMEDIATE replaces it
+    // while full, a newly denied route arriving in between is never announced,
+    // and draining produces one answer with the latest filter.
+    {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        // Second IMMEDIATE filter while still full: permits only p2, denies p1 and p3.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p2)]],
+        )
+        .unwrap();
+        // Drain filler envelopes, then ingest p3 (denied by latest filter).
+        while out_rx.try_recv().is_ok() {}
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: source,
+            announced: vec![make_route(p3, source_ip)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        assert!(
+            out_rx.try_recv().is_err(),
+            "route denied by already-installed filter must never be announced before deferred refresh"
+        );
+        manager.retry_deferred_refreshes(std::time::Instant::now());
+        let updates: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(updates.len(), 1, "deferred answer sent exactly once");
+        assert_eq!(updates[0].refresh_markers, v4_markers);
+        assert_eq!(updates[0].end_of_rib, [] as [(Afi, Safi); 0]);
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        manager.retry_deferred_refreshes(std::time::Instant::now());
+        assert!(out_rx.try_recv().is_err(), "no second deferred answer");
+    }
+
+    // (b) Whole-table work running (live OutboundOperation latch): IMMEDIATE
+    // ORF defers without double-stacking a second whole-table envelope, applies
+    // the filter immediately, and answers once once the latch drops.
+    {
+        let (mut manager, _out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 8);
+        // Trigger a first whole-table refresh and leave its envelope in out_rx
+        // so its latch stays live.
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            queued: Arc::default(),
+            peer,
+            session_id: 7,
+            afi: v4.0,
+            safi: v4.1,
+        });
+        assert!(manager.outbound_operation_live(peer));
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        // Live route denied by new filter must not be announced while latch is held.
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: source,
+            announced: vec![make_route(p3, source_ip)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        // Pop the first refresh envelope (releasing its latch); no p3 envelope exists.
+        let first = out_rx.try_recv().map(delivered).unwrap();
+        assert_eq!(first.refresh_markers, v4_markers);
+        assert!(out_rx.try_recv().is_err());
+        assert!(!manager.outbound_operation_live(peer));
+        manager.retry_deferred_refreshes(std::time::Instant::now());
+        let updates: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].refresh_markers, v4_markers);
+        assert_eq!(updates[0].end_of_rib, [] as [(Afi, Safi); 0]);
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        manager.retry_deferred_refreshes(std::time::Instant::now());
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    // (c) Dirty peer with full writer: resync respects the new filter (never
+    // announces newly denied p3), withdraws p2, and retries the deferred
+    // refresh once with BoRR/EoRR.
+    {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        manager.mark_outbound_dirty(peer);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        assert!(manager.dirty_peers.contains(&peer));
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: source,
+            announced: vec![make_route(p3, source_ip)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        while out_rx.try_recv().is_ok() {}
+
+        let mut marker_envelopes = 0usize;
+        let mut saw_denied_announce = false;
+        let mut saw_p2_withdraw = false;
+        let mut saw_p1_announce = false;
+        for _ in 0..4 {
+            manager.resync_dirty_peers_bounded();
+            while let Ok(u) = out_rx.try_recv().map(delivered) {
+                if u.announce
+                    .iter()
+                    .any(|r| r.prefix == Prefix::V4(p2) || r.prefix == Prefix::V4(p3))
+                {
+                    saw_denied_announce = true;
+                }
+                if u.unicast_withdrawals().any(|(p, _)| *p == Prefix::V4(p2)) {
+                    saw_p2_withdraw = true;
+                }
+                if u.announce.iter().any(|r| r.prefix == Prefix::V4(p1)) {
+                    saw_p1_announce = true;
+                }
+                if !u.refresh_markers.is_empty() {
+                    assert_eq!(u.refresh_markers, v4_markers);
+                    assert_eq!(u.end_of_rib, [] as [(Afi, Safi); 0]);
+                    marker_envelopes += 1;
+                }
+            }
+        }
+        assert!(!saw_denied_announce, "denied p2/p3 must never be announced");
+        assert!(saw_p2_withdraw, "denied p2 must be withdrawn");
+        assert!(saw_p1_announce, "permitted p1 must be announced");
+        assert_eq!(marker_envelopes, 1, "BoRR/EoRR pair emitted exactly once");
+        assert!(!manager.dirty_peers.contains(&peer));
+        assert!(!manager.pending_refresh.contains_key(&peer));
+    }
+
+    // (d) Peer blocked by an outbound prefix limit (limit=1, p1 advertised,
+    // p2 blocked): IMMEDIATE ORF denying p1 and permitting p2 withdraws p1 and
+    // admits p2 inside one BoRR/EoRR answer; denying p2 keeps p2 unannounced
+    // even when the limit is later raised.
+    {
+        let (mut manager, _out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 16);
+        // Narrow to p1 alone first so usage=1 fits limit=1, then install limit=1.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        while out_rx.try_recv().is_ok() {}
+        let cfg = super::outbound_prefix_limits::limit_config(&[(peer, Some(1), None)], &[]);
+        super::outbound_prefix_limits::prepare(&mut manager, 1, cfg).unwrap();
+        super::outbound_prefix_limits::apply(&mut manager, 1, true).unwrap();
+        // Permit both -> p2 is blocked by limit=1.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all()]],
+        )
+        .unwrap();
+        while out_rx.try_recv().is_ok() {}
+        assert!(manager.outbound_blocking(peer, Afi::Ipv4));
+
+        // Now deny p1 and permit p2 -> withdrawal frees quota inside the refresh answer.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p2)]],
+        )
+        .unwrap();
+        let updates: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].refresh_markers, v4_markers);
+        assert_eq!(updates[0].end_of_rib, [] as [(Afi, Safi); 0]);
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+    }
+
+    // (e) Selection still deferred: two back-to-back IMMEDIATE ORF updates
+    // during a selection hold collapse into one release answer using the latest
+    // filter, with no markers before initial EoR and no second EoR.
+    {
+        let (_tx, rx) = mpsc::channel(16);
+        let p1 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 1, 0), 24);
+        let p2 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 2, 0), 24);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_secs(60),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: source.into(),
+                    families: vec![v4],
+                }],
+            });
+        let (src_tx, _src_rx) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: source,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: vec![v4],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 1,
+            peer: source,
+            peer_asn: 65001,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx: src_tx,
+            export_policy: None,
+            sendable_families: ipv4_sendable(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 1,
+            peer: source,
+            announced: vec![make_route(p1, source_ip), make_route(p2, source_ip)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        assert!(manager.selection_convergence_held(v4));
+
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 7,
+            peer,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx: out_tx,
+            export_policy: None,
+            sendable_families: ipv4_sendable(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![v4],
+            negotiated_llgr_families: vec![],
+        });
+        assert!(out_rx.try_recv().is_err());
+
+        // First IMMEDIATE permits p1, second replaces with p2 while still held.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p2)]],
+        )
+        .unwrap();
+        assert!(
+            out_rx.try_recv().is_err(),
+            "nothing sent while selection held"
+        );
+
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: source,
+            session_id: 1,
+            afi: v4.0,
+            safi: v4.1,
+        });
+        drain_unicast_release(&mut manager);
+        drain_resync_ticks(&mut manager);
+        assert!(!manager.selection_convergence_held(v4));
+        let mut announced = Vec::new();
+        let mut eors = Vec::new();
+        while let Ok(u) = out_rx.try_recv().map(delivered) {
+            assert!(
+                u.refresh_markers.is_empty(),
+                "no BoRR/EoRR before initial EoR on selection release"
+            );
+            announced.extend(u.announce.iter().map(|r| r.prefix));
+            eors.extend(u.end_of_rib);
+        }
+        assert_eq!(
+            announced,
+            vec![Prefix::V4(p2)],
+            "only latest filter p2 sent, once"
+        );
+        assert_eq!(eors, vec![v4], "exactly one initial EoR");
+        assert!(!manager.pending_refresh.contains_key(&peer));
+    }
+}
+
+/// Sequences of IMMEDIATE ORF filters, plain ROUTE-REFRESH in both orders,
+/// REMOVE-ALL, and multi-group IMMEDIATE messages each emit clean `BoRR`/`EoRR`
+/// brackets with the expected routes and `EoR` suppression semantics.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single test exercises back-to-back IMMEDIATE, plain refresh in both orders, REMOVE-ALL, and multi-group ORF"
+)]
+fn immediate_orf_combinations_back_to_back_plain_remove_all_multi_group() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+    let (mut manager, _out_tx, mut out_rx, p1, p2, _v6) = seeded_multi_family_orf_manager(peer, 16);
+
+    // 1. Two IMMEDIATE filters back-to-back (drained between calls).
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+    )
+    .unwrap();
+    let u1 = out_rx.try_recv().map(delivered).unwrap();
+    assert_eq!(u1.refresh_markers, v4_markers);
+    assert_eq!(u1.end_of_rib, [] as [(Afi, Safi); 0]);
+    assert_eq!(
+        u1.announce.iter().map(|r| r.prefix).collect::<Vec<_>>(),
+        vec![Prefix::V4(p1)]
+    );
+    assert_eq!(
+        u1.unicast_withdrawals()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>(),
+        vec![Prefix::V4(p2)]
+    );
+
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p2)]],
+    )
+    .unwrap();
+    let u2 = out_rx.try_recv().map(delivered).unwrap();
+    assert_eq!(u2.refresh_markers, v4_markers);
+    assert_eq!(u2.end_of_rib, [] as [(Afi, Safi); 0]);
+    assert_eq!(
+        u2.announce.iter().map(|r| r.prefix).collect::<Vec<_>>(),
+        vec![Prefix::V4(p2)]
+    );
+    assert_eq!(
+        u2.unicast_withdrawals()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>(),
+        vec![Prefix::V4(p1)]
+    );
+
+    // 2. IMMEDIATE followed by plain ROUTE-REFRESH.
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+    )
+    .unwrap();
+    let u_imm = out_rx.try_recv().map(delivered).unwrap();
+    assert_eq!(u_imm.refresh_markers, v4_markers);
+    assert_eq!(u_imm.end_of_rib, [] as [(Afi, Safi); 0]);
+
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        queued: Arc::default(),
+        peer,
+        session_id: 7,
+        afi: v4.0,
+        safi: v4.1,
+    });
+    let u_plain = out_rx.try_recv().map(delivered).unwrap();
+    assert_eq!(u_plain.refresh_markers, v4_markers);
+    assert_eq!(u_plain.end_of_rib, vec![v4]);
+    assert_eq!(
+        u_plain
+            .announce
+            .iter()
+            .map(|r| r.prefix)
+            .collect::<Vec<_>>(),
+        vec![Prefix::V4(p1)]
+    );
+
+    // 3. Plain ROUTE-REFRESH followed by IMMEDIATE REMOVE-ALL.
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        queued: Arc::default(),
+        peer,
+        session_id: 7,
+        afi: v4.0,
+        safi: v4.1,
+    });
+    let _ = out_rx.try_recv().map(delivered).unwrap();
+
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_remove_all()]],
+    )
+    .unwrap();
+    let u_rem = out_rx.try_recv().map(delivered).unwrap();
+    assert_eq!(u_rem.refresh_markers, v4_markers);
+    assert_eq!(u_rem.end_of_rib, [] as [(Afi, Safi); 0]);
+    let mut rem_announced: Vec<Prefix> = u_rem.announce.iter().map(|r| r.prefix).collect();
+    rem_announced.sort();
+    let mut expected_both = vec![Prefix::V4(p1), Prefix::V4(p2)];
+    expected_both.sort();
+    assert_eq!(rem_announced, expected_both);
+
+    // 4. Several ORF groups in one IMMEDIATE message -> one BoRR/EoRR pair.
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![
+            vec![orf_permit(10, 0, 32, p1)],
+            vec![orf_deny(20, 0, 32, p2)],
+        ],
+    )
+    .unwrap();
+    let u_multi = out_rx.try_recv().map(delivered).unwrap();
+    assert!(out_rx.try_recv().is_err(), "one message yields one answer");
+    assert_eq!(u_multi.refresh_markers, v4_markers);
+    assert_eq!(u_multi.end_of_rib, [] as [(Afi, Safi); 0]);
+    assert_eq!(
+        u_multi
+            .announce
+            .iter()
+            .map(|r| r.prefix)
+            .collect::<Vec<_>>(),
+        vec![Prefix::V4(p1)]
+    );
+    assert_eq!(
+        u_multi
+            .unicast_withdrawals()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>(),
+        vec![Prefix::V4(p2)]
+    );
+}
+
+/// Work per RIB turn: a single-best IMMEDIATE ORF refresh walks only the
+/// requested family's Loc-RIB winners (never every source peer's Adj-RIB-In and
+/// never unrelated families), staying flat as source-peer count grows 8 -> 32.
+/// Red proof: removing the single-best guard around `self.ribs.values()` in
+/// `send_route_refresh_response_with_readiness` makes `refresh adj-rib-in slots`
+/// grow linearly with `K`.
+#[test]
+fn immediate_orf_single_best_work_stays_flat_across_source_peers() {
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 200));
+    let v4_prefixes: Vec<Ipv4Prefix> = (0_u8..4)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, i * 16), 28))
+        .collect();
+    let v6_prefixes: Vec<Ipv6Prefix> = (0_u16..4)
+        .map(|i| Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0x300 + i, 0, 0, 0, 0, 0), 48))
+        .collect();
+
+    let measure = |sources: usize| {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        for s in 0..sources {
+            let ip = Ipv4Addr::new(10, 20, 0, u8::try_from(s + 1).unwrap());
+            let peer = peer_v4(ip);
+            register_test_peer(&mut manager, peer, 0);
+            let mut announced: Vec<_> = v4_prefixes
+                .iter()
+                .map(|p| make_route(*p, ip))
+                .chain(
+                    v6_prefixes
+                        .iter()
+                        .map(|p| make_v6_route(*p, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+                )
+                .collect();
+            for route in &mut announced {
+                set_peer(route, peer);
+            }
+            manager.handle_update(RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer,
+                announced,
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            });
+            drain_route_chunks(&mut manager);
+        }
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 7,
+            peer: target,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx: out_tx,
+            export_policy: None,
+            sendable_families: vec![v4, v6, vpn],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![v4],
+            negotiated_llgr_families: vec![],
+        });
+        while out_rx.try_recv().is_ok() {}
+        push_orf_groups(
+            &mut manager,
+            target,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all()]],
+        )
+        .unwrap();
+        while out_rx.try_recv().is_ok() {}
+
+        let (res, work) = crate::manager::grouped_move_work::measured(|| {
+            push_orf_groups(
+                &mut manager,
+                target,
+                WhenToRefresh::Immediate,
+                vec![vec![
+                    orf_remove_all(),
+                    orf_permit(10, 0, 32, v4_prefixes[0]),
+                ]],
+            )
+        });
+        res.unwrap();
+        let u = out_rx.try_recv().map(delivered).unwrap();
+        assert_eq!(u.announce.len(), 1);
+        assert_eq!(u.unicast_withdrawals().count(), v4_prefixes.len() - 1);
+        (
+            work.total("refresh adj-rib-in slots"),
+            work.total("best route lookups"),
+            work.total("vpn route iter visits"),
+        )
+    };
+
+    let small = measure(8);
+    let large = measure(32);
+    assert_eq!(small, (0, v4_prefixes.len(), 0), "K=8: {small:?}");
+    assert_eq!(large, small, "K=32 must stay flat vs K=8: {large:?}");
+}
+
+/// Before the initial End-of-RIB, an IMMEDIATE ORF during a selection hold
+/// keeps the paced release path on a large table (> 2 * 1,024 routes): rows
+/// stream across multiple ticks with at most `2 * 1_024` rows per tick, no
+/// `BoRR`/`EoRR`, and one initial `EoR` at the end.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "seeds 5,000 routes under selection deferral and checks paced release for both ERR modes"
+)]
+fn immediate_orf_during_selection_hold_releases_paced() {
+    const ROUTES: u32 = 5_000;
+    const MAX_PER_TICK: usize = 2 * 1_024;
+
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_ip);
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    for enhanced in [true, false] {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_secs(60),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: source.into(),
+                    families: vec![v4],
+                }],
+            });
+        let (src_tx, _src_rx) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: source,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: vec![v4],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 1,
+            peer: source,
+            peer_asn: 65001,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx: src_tx,
+            export_policy: None,
+            sendable_families: vec![v4],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 1,
+            peer: source,
+            announced: (0..ROUTES)
+                .map(|n| {
+                    make_route(
+                        Ipv4Prefix::new(Ipv4Addr::from(0x1400_0000 + n * 256), 24),
+                        source_ip,
+                    )
+                })
+                .collect(),
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+
+        let (out_tx, mut out_rx) = mpsc::channel(2);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 7,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_restart_time: 0,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: enhanced,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 7,
+            peer,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx: out_tx,
+            export_policy: None,
+            sendable_families: vec![v4],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![v4],
+            negotiated_llgr_families: vec![],
+        });
+        assert!(out_rx.try_recv().is_err());
+
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_permit(
+                1,
+                0,
+                32,
+                Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
+            )]],
+        )
+        .unwrap();
+        assert!(out_rx.try_recv().is_err());
+
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: source,
+            session_id: 1,
+            afi: v4.0,
+            safi: v4.1,
+        });
+        drain_unicast_release(&mut manager);
+
+        let mut ticks_with_rows = 0usize;
+        let mut total_rows = 0usize;
+        let mut max_rows_in_tick = 0usize;
+        let mut eors = Vec::new();
+        let drain = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+                     ticks: &mut usize,
+                     total: &mut usize,
+                     max_tick: &mut usize,
+                     eors: &mut Vec<(Afi, Safi)>| {
+            let mut tick_rows = 0usize;
+            while let Ok(u) = rx.try_recv().map(delivered) {
+                assert_eq!(
+                    u.refresh_markers,
+                    [] as [(Afi, Safi, RouteRefreshSubtype); 0],
+                    "no BoRR/EoRR before initial EoR"
+                );
+                tick_rows += u.announce.len();
+                eors.extend(u.end_of_rib);
+            }
+            if tick_rows > 0 {
+                *ticks += 1;
+                *total += tick_rows;
+                *max_tick = (*max_tick).max(tick_rows);
+            }
+        };
+        drain(
+            &mut out_rx,
+            &mut ticks_with_rows,
+            &mut total_rows,
+            &mut max_rows_in_tick,
+            &mut eors,
+        );
+        for _ in 0..32 {
+            manager.resync_dirty_peers_bounded();
+            drain(
+                &mut out_rx,
+                &mut ticks_with_rows,
+                &mut total_rows,
+                &mut max_rows_in_tick,
+                &mut eors,
+            );
+        }
+        assert_eq!(
+            total_rows, ROUTES as usize,
+            "enhanced={enhanced}: all permitted routes delivered"
+        );
+        assert!(
+            max_rows_in_tick <= MAX_PER_TICK,
+            "enhanced={enhanced}: release must stay paced: max_rows_in_tick={max_rows_in_tick} > {MAX_PER_TICK}"
+        );
+        assert!(
+            ticks_with_rows >= 3,
+            "enhanced={enhanced}: 5,000 routes must span multiple paced ticks, got {ticks_with_rows}"
+        );
+        assert_eq!(
+            eors,
+            vec![v4],
+            "enhanced={enhanced}: exactly one initial EoR"
+        );
+    }
+}
+
+/// Merging a deferred plain ROUTE-REFRESH and a deferred IMMEDIATE ORF under a
+/// full writer preserves the trailing `EoR` for non-ERR peers regardless of
+/// arrival order, while keeping `BoRR`/`EoRR` for ERR peers and the latest ORF
+/// filter. Two merged IMMEDIATE ORFs without a plain refresh keep `end_of_rib`
+/// empty.
+#[test]
+fn immediate_orf_merged_with_plain_refresh_keeps_trailing_eor_in_both_orders() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+
+    for plain_first in [true, false] {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        let send_plain = |m: &mut RibManager| {
+            m.handle_update(RibUpdate::RouteRefreshRequest {
+                queued: Arc::default(),
+                peer,
+                session_id: 7,
+                afi: v4.0,
+                safi: v4.1,
+            });
+        };
+        if plain_first {
+            send_plain(&mut manager);
+        }
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        if !plain_first {
+            send_plain(&mut manager);
+        }
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        assert!(
+            !manager.pending_refresh_suppress_eor.contains(&(peer, v4)),
+            "plain_first={plain_first}: merged plain refresh must clear EoR suppression"
+        );
+        while out_rx.try_recv().is_ok() {}
+
+        manager.retry_deferred_refreshes(std::time::Instant::now());
+        let updates: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(updates.len(), 1, "plain_first={plain_first}");
+        assert_eq!(
+            updates[0].refresh_markers, v4_markers,
+            "plain_first={plain_first}"
+        );
+        assert_eq!(
+            updates[0].end_of_rib,
+            vec![v4],
+            "plain_first={plain_first}: merged answer carries trailing EoR for legacy peers"
+        );
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        assert!(!manager.pending_refresh.contains_key(&peer));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+    }
+}
+
+/// If a plain ROUTE-REFRESH was queued while the writer was full, the writer
+/// drains, and an IMMEDIATE ORF arrives before the resync tick (so the
+/// IMMEDIATE is answered directly and retires the queued entry), the answer
+/// keeps the queued plain refresh's trailing End-of-RIB for non-ERR peers and
+/// `BoRR`/`EoRR` for ERR peers. When only an IMMEDIATE was queued and another
+/// IMMEDIATE is answered directly, no End-of-RIB is emitted.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers queued plain refresh (ERR and non-ERR) and queued IMMEDIATE followed by direct IMMEDIATE"
+)]
+fn immediate_orf_answered_directly_after_queued_plain_refresh_keeps_eor() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+
+    // (1) Plain refresh queued while writer full -> writer drains -> IMMEDIATE
+    // answered directly before resync tick -> carries trailing EoR and BoRR/EoRR.
+    for enhanced in [true, false] {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 7,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_restart_time: 0,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: enhanced,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            queued: Arc::default(),
+            peer,
+            session_id: 7,
+            afi: v4.0,
+            safi: v4.1,
+        });
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+
+        // Writer drains BEFORE any resync tick runs.
+        while out_rx.try_recv().is_ok() {}
+
+        // IMMEDIATE ORF arrives and is answered directly, clearing the queued plain request.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        let mut updates = Vec::new();
+        for _ in 0..4 {
+            while let Ok(u) = out_rx.try_recv().map(delivered) {
+                updates.push(u);
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        assert_eq!(
+            updates.len(),
+            1,
+            "enhanced={enhanced}: single direct answer"
+        );
+        assert_eq!(
+            updates[0].refresh_markers, v4_markers,
+            "enhanced={enhanced}"
+        );
+        assert_eq!(
+            updates[0].end_of_rib,
+            vec![v4],
+            "enhanced={enhanced}: direct answer keeps queued plain refresh's EoR"
+        );
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        assert!(!manager.pending_refresh.contains_key(&peer));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+    }
+
+    // (2) Only an IMMEDIATE queued while writer full -> writer drains -> second
+    // IMMEDIATE answered directly before resync tick -> still no trailing EoR.
+    {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p2)]],
+        )
+        .unwrap();
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        assert!(manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+
+        while out_rx.try_recv().is_ok() {}
+
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        let mut updates = Vec::new();
+        for _ in 0..4 {
+            while let Ok(u) = out_rx.try_recv().map(delivered) {
+                updates.push(u);
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].refresh_markers, v4_markers);
+        assert_eq!(
+            updates[0].end_of_rib,
+            [] as [(Afi, Safi); 0],
+            "two IMMEDIATE ORFs with no plain refresh must emit no EoR"
+        );
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        assert!(!manager.pending_refresh.contains_key(&peer));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+    }
+}
+
+/// After the family's initial End-of-RIB, a malformed `IMMEDIATE` ORF update
+/// resets that family's filter and answers only that family with the complete
+/// unfiltered table (`BoRR`/`EoRR`, no trailing `EoR`), leaving other families
+/// untouched.
+#[test]
+fn malformed_immediate_orf_after_eor_resets_and_refreshes_single_family() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+    let (mut manager, _out_tx, mut out_rx, p1, p2, v6) = seeded_multi_family_orf_manager(peer, 16);
+
+    // Narrow filter to p1 only, drain the answer.
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+    )
+    .unwrap();
+    while out_rx.try_recv().is_ok() {}
+    assert!(manager.peer_orf_filters.contains_key(&peer));
+
+    // Send a malformed IMMEDIATE entry (max_len=40 > 32 for IPv4): resets
+    // IPv4's filter and re-advertises the complete IPv4 table with BoRR/EoRR,
+    // no trailing EoR, and without touching IPv6.
+    let malformed = AddressPrefixOrf {
+        action: OrfAction::Add,
+        match_: OrfMatch::Permit,
+        sequence: 9,
+        min_len: 0,
+        max_len: 40,
+        prefix: Some(Prefix::V4(p1)),
+    };
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![malformed]],
+    )
+    .unwrap();
+    assert!(!manager.peer_orf_filters.contains_key(&peer));
+
+    let updates: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].refresh_markers, v4_markers);
+    assert_eq!(updates[0].end_of_rib, [] as [(Afi, Safi); 0]);
+    let mut announced: Vec<_> = updates[0].announce.iter().map(|r| r.prefix).collect();
+    announced.sort();
+    assert_eq!(
+        announced,
+        vec![Prefix::V4(p1), Prefix::V4(p2)],
+        "malformed IMMEDIATE resets filter and refreshes full IPv4 table only"
+    );
+    assert!(
+        !announced.contains(&Prefix::V6(v6)),
+        "IPv6 must not be re-sent by an IPv4 malformed IMMEDIATE ORF"
+    );
+    assert_eq!(
+        updates[0].unicast_withdrawals().count(),
+        0,
+        "no withdrawals on unfiltered reset"
+    );
 }
