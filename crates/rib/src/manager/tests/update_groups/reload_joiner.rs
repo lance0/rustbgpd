@@ -1182,6 +1182,14 @@ async fn run(case: Case) -> Outcome {
     let exact = |feeds: &[Feed]| feeds.iter().all(|feed| feed.wire == wire);
     run.until("exact routes", |feeds| exact(feeds).then_some(()))
         .await;
+    // The last changed route can arrive before the reconcile's proof sweep
+    // and denial retirement finish. Keep the actor live through both.
+    if reconciling.is_some() || matches!(event, ReadyReconciles(_)) {
+        run.until("reconcile finished", |_| {
+            latest().replaying.is_empty().then_some(())
+        })
+        .await;
+    }
     if event == ReplayEnds {
         let (read, accepted, live) = run.summary(&summaries, joined[0]).await;
         check("live summary", !accepted && read == live);
@@ -1505,9 +1513,9 @@ async fn replacing_a_ready_member_or_repairing_a_burst_hands_the_joiner_back() {
 
 /// A ready member that enters a paced reconcile during the build, with or
 /// without a joiner, and whether or not it's the build's exemplar: continue.
-/// The batch hands it back, and its own command resyncs it
-/// (`grouped_resync/group_changed`). When it was the last ready member, no
-/// target can use the table: abort (`reload_build/source_changed`).
+/// Its own command redirects the reconcile to the published group. If it
+/// was the last ready member, the build aborts (`reload_build/source_changed`)
+/// and the member still needs the ordinary `group_changed` fallback.
 #[tokio::test(start_paused = true)]
 async fn a_ready_member_can_enter_a_reconcile_during_the_build() {
     let mut cases = Vec::new();
@@ -1527,7 +1535,14 @@ async fn a_ready_member_can_enter_a_reconcile_during_the_build() {
             rules.push(("paged", o.paged()));
             rules.push(("split", back && o.split(&o.deferred)));
         }
-        rules.push(("resync", o.counted("group_changed/grouped_resync")));
+        rules.push((
+            "resync",
+            if ready == 1 {
+                o.counted("group_changed/grouped_resync")
+            } else {
+                !o.metrics.contains_key("group_changed/grouped_resync")
+            },
+        ));
         cases.push((o, rules));
     }
     judge(&cases);
@@ -1556,7 +1571,10 @@ async fn a_member_already_in_a_reconcile_is_handed_back() {
                 ),
                 ("paged", o.paged()),
                 ("split", o.split(&back)),
-                ("resync", o.counted("group_changed/grouped_resync")),
+                (
+                    "no one-turn resync",
+                    !o.metrics.contains_key("group_changed/grouped_resync"),
+                ),
             ];
             cases.push((o, rules));
         }
