@@ -1293,7 +1293,14 @@ impl PeerSession {
                     }
                     self.session_telemetry_metric_lease.set_state(new);
                     if new != SessionState::OpenConfirm && self.collision_verdict_pending() {
-                        self.collision_hold = CollisionHold::Armed;
+                        // A claim outlives the connection: until activation,
+                        // the claimed session may be the neighbor's only one.
+                        self.collision_hold =
+                            if matches!(self.collision_hold, CollisionHold::Claimed(_)) {
+                                CollisionHold::Reserved
+                            } else {
+                                CollisionHold::Armed
+                            };
                         self.collision_verdict_timer = None;
                     }
                     // An unpromoted candidate's accepted connection is gone for
