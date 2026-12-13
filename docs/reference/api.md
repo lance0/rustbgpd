@@ -1608,11 +1608,15 @@ Once the RIB accepts the replay, each still-connected enrolled collector
 receives a monitoring-only Peer Down (reason 5) followed by the current Peer
 Up, clearing its previous peer inventory before replay rows. The BGP session
 stays established. Mixed inbound/outbound collectors are excluded because
-this operation cannot rebuild their inbound inventory. After submission to the RIB,
-ordinary initial-table and peer-refresh unicast EoRs are not mirrored for the
-rest of this BGP writer generation, including for collectors excluded from
-enrollment. The actual BGP EoRs are still sent. Further complete BMP boundaries require
-another explicit replay; a new BGP session restores ordinary EoR mirroring.
+this operation cannot rebuild their inbound inventory.
+
+While the RIB decides, BMP copies of ordinary initial-table and peer-refresh
+unicast EoRs wait with the routes. If the RIB refuses within the deadline,
+collectors receive those copies in wire order and ordinary mirroring continues.
+If the RIB accepts or the session loses the answer, BMP omits ordinary EoRs
+for the rest of this BGP session, even for collectors excluded from enrollment.
+A later refusal does not lift that restriction. Only another successful replay
+can mark completion until the peer reconnects. BGP EoRs still go to the peer.
 
 The response contains only `scheduled`. A true value confirms admission for
 scheduling; it does not confirm completion, collector receipt, or remote BGP

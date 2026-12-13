@@ -263,15 +263,7 @@ impl PeerSession {
             );
             return Err(TransportError::WriterClosed);
         }
-        let ordinary_eor = matches!(msg, Message::Update(update)
-            if update.withdrawn_routes.is_empty() && update.nlri.is_empty()
-                && (update.path_attributes.is_empty()
-                    || matches!(update.path_attributes.as_ref(), [0x80, 15, 3, 0, 1 | 2, 1])));
-        // Initial-table or peer-refresh EoRs queued before an explicit replay
-        // must not certify that operation before its own writer fence.
-        let mirror =
-            matches!(msg, Message::Update(_)) && !(self.replay_eor_suppressed && ordinary_eor);
-        self.enqueue_bulk_encoded(Bytes::from(encoded), mirror)
+        self.enqueue_bulk_encoded(Bytes::from(encoded), matches!(msg, Message::Update(_)))
     }
 
     /// Enqueue an already-encoded wire message on the writer's **bulk**
@@ -310,8 +302,11 @@ impl PeerSession {
         //   latches `bmp_stream_diverged` and forces a PeerDown/PeerUp
         //   peer-state reset once the channel drains, so collectors
         //   never keep a silently incomplete rib-out view.
-        let bmp_rib_out_pdu = (self.config.bmp_rib_out && self.bmp_tx.is_some() && is_update)
-            .then(|| encoded.clone());
+        let bmp_rib_out_pdu = (self.config.bmp_rib_out
+            && self.bmp_tx.is_some()
+            && is_update
+            && !(self.replay_eor_suppressed && super::replay::ordinary_eor(&encoded)))
+        .then(|| encoded.clone());
         let admitted = self
             .writer_bulk_admitted
             .checked_add(encoded.len() as u64)
