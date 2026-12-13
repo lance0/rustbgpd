@@ -115,6 +115,8 @@ share/monitoring/rustbgpd-alerts_test.yml promtool rule tests
 ```
 
 The Debian 11 release build sets the supported glibc baseline at 2.31.
+For the tarball, use a distribution that meets this minimum
+(Debian 11+, Ubuntu 22.04+, RHEL/Rocky/Alma 9+).
 The `.deb` and `.rpm` declare this minimum so package managers can flag
 older systems before you try to start the daemon.
 
