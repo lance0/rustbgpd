@@ -24,7 +24,7 @@ fn announce_192_0_2_two_octet() -> Vec<u8> {
     ]
 }
 
-fn plain_open() -> rustbgpd_wire::OpenMessage {
+pub(super) fn plain_open() -> rustbgpd_wire::OpenMessage {
     rustbgpd_wire::OpenMessage {
         version: 4,
         my_as: 65002,
@@ -41,7 +41,10 @@ fn plain_open() -> rustbgpd_wire::OpenMessage {
 }
 
 /// Drive a fresh connection to `OpenConfirm`; the returned peer end keeps it open.
-async fn to_open_confirm(session: &mut PeerSession, open: rustbgpd_wire::OpenMessage) -> TcpStream {
+pub(super) async fn to_open_confirm(
+    session: &mut PeerSession,
+    open: rustbgpd_wire::OpenMessage,
+) -> TcpStream {
     session.reconnect_timer = None;
     let (client, server) = connected_stream_pair().await;
     session.test_install_stream(client);

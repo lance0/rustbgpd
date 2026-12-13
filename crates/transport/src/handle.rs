@@ -1395,6 +1395,9 @@ pub struct NegotiatedGracefulRestartState {
     reason = "query DTO mirrors independent peer capability results"
 )]
 pub struct NegotiatedSessionState {
+    /// The periodic BMP sampler must not report this connection before Peer Up.
+    #[doc(hidden)]
+    pub bmp_peer_up_pending: bool,
     /// Cached local IP address for the current connection. Absent when
     /// the established export profile could not read it.
     pub local_address: Option<IpAddr>,
@@ -3413,7 +3416,17 @@ impl PeerHandle {
         &self,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        self.conditional_shutdown(
+        Self::collision_dump_unless_established_with(self.commands.clone(), deadline).await
+    }
+
+    /// Owned sender form of [`Self::collision_dump_unless_established_timeout`].
+    #[doc(hidden)]
+    pub async fn collision_dump_unless_established_with(
+        commands: mpsc::Sender<PeerCommand>,
+        deadline: Duration,
+    ) -> Result<bool, PeerCommandError> {
+        Self::conditional_shutdown(
+            commands,
             |reply, ticket| PeerCommand::CollisionDumpUnlessEstablished { reply, ticket },
             "collision_dump_unless_established",
             deadline,
@@ -3433,7 +3446,17 @@ impl PeerHandle {
         &self,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        self.conditional_shutdown(
+        Self::close_for_graceful_restart_with(self.commands.clone(), deadline).await
+    }
+
+    /// Owned sender form of [`Self::close_for_graceful_restart_timeout`].
+    #[doc(hidden)]
+    pub async fn close_for_graceful_restart_with(
+        commands: mpsc::Sender<PeerCommand>,
+        deadline: Duration,
+    ) -> Result<bool, PeerCommandError> {
+        Self::conditional_shutdown(
+            commands,
             |reply, ticket| PeerCommand::CloseForGracefulRestart { reply, ticket },
             "close_for_graceful_restart",
             deadline,
@@ -3493,7 +3516,8 @@ impl PeerHandle {
         &self,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        self.conditional_shutdown(
+        Self::conditional_shutdown(
+            self.commands.clone(),
             |reply, ticket| PeerCommand::ShutdownUnlessEstablished { reply, ticket },
             "shutdown_unless_established",
             deadline,
@@ -3513,7 +3537,8 @@ impl PeerHandle {
         &self,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        self.conditional_shutdown(
+        Self::conditional_shutdown(
+            self.commands.clone(),
             |reply, ticket| PeerCommand::ShutdownUnlessConnected { reply, ticket },
             "shutdown_unless_connected",
             deadline,
@@ -3526,7 +3551,7 @@ impl PeerHandle {
     /// acts; one the session already claimed has decided in that turn, and
     /// its reply is awaited.
     async fn conditional_shutdown(
-        &self,
+        commands: mpsc::Sender<PeerCommand>,
         command: impl FnOnce(
             oneshot::Sender<Result<bool, PeerCommandError>>,
             CommandTicket,
@@ -3535,7 +3560,7 @@ impl PeerHandle {
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
         Self::send_ticketed_command_until(
-            self.commands.clone(),
+            commands,
             command,
             operation,
             tokio::time::Instant::now() + deadline,
@@ -4032,7 +4057,28 @@ impl PeerHandle {
         path_id: Option<u32>,
         deadline: Duration,
     ) -> SessionQueryOutcome<Result<ImportExplainReply, AllPathMatchLimitExceeded>> {
-        Self::query_outcome(self.commands.clone(), deadline, |reply| {
+        Self::explain_import_policy_with(
+            self.commands.clone(),
+            afi,
+            safi,
+            prefix,
+            path_id,
+            deadline,
+        )
+        .await
+    }
+
+    /// Owned sender form of [`Self::explain_import_policy_timeout`].
+    #[doc(hidden)]
+    pub async fn explain_import_policy_with(
+        commands: mpsc::Sender<PeerCommand>,
+        afi: Afi,
+        safi: Safi,
+        prefix: Prefix,
+        path_id: Option<u32>,
+        deadline: Duration,
+    ) -> SessionQueryOutcome<Result<ImportExplainReply, AllPathMatchLimitExceeded>> {
+        Self::query_outcome(commands, deadline, |reply| {
             PeerCommand::ExplainImportPolicy {
                 afi,
                 safi,
@@ -4063,7 +4109,19 @@ impl PeerHandle {
         after: Option<ImportDecisionKey>,
         page_size: Option<usize>,
     ) -> SessionQueryOutcome<RejectedRoutesReply> {
-        Self::query_outcome(self.commands.clone(), deadline, |reply| {
+        Self::list_rejected_routes_page_with(self.commands.clone(), deadline, after, page_size)
+            .await
+    }
+
+    /// Owned sender form of [`Self::list_rejected_routes_page_timeout`].
+    #[doc(hidden)]
+    pub async fn list_rejected_routes_page_with(
+        commands: mpsc::Sender<PeerCommand>,
+        deadline: Duration,
+        after: Option<ImportDecisionKey>,
+        page_size: Option<usize>,
+    ) -> SessionQueryOutcome<RejectedRoutesReply> {
+        Self::query_outcome(commands, deadline, |reply| {
             PeerCommand::ListRejectedRoutes {
                 after,
                 page_size,
@@ -4226,25 +4284,41 @@ impl PeerHandle {
         refusable: bool,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        let commands = self.commands.clone();
+        Self::update_runtime_config_with(
+            self.commands.clone(),
+            PeerRuntimeConfigUpdate {
+                max_prefixes,
+                max_prefixes_ipv4,
+                max_prefixes_ipv6,
+                max_prefixes_received_ipv4,
+                max_prefixes_received_ipv6,
+                max_prefixes_family,
+                max_prefix_action,
+                max_prefix_warning_percent,
+                gr_stale_routes_time,
+                gr_peer_restart_time_max,
+                local_ipv6_nexthop,
+                remove_private_as,
+            },
+            refusable,
+            deadline,
+        )
+        .await
+    }
+
+    /// Owned sender form of [`Self::update_runtime_config_timeout`].
+    #[doc(hidden)]
+    pub async fn update_runtime_config_with(
+        commands: mpsc::Sender<PeerCommand>,
+        config: PeerRuntimeConfigUpdate,
+        refusable: bool,
+        deadline: Duration,
+    ) -> Result<bool, PeerCommandError> {
         match tokio::time::timeout(deadline, async move {
             let (reply_tx, reply_rx) = oneshot::channel();
             commands
                 .send(PeerCommand::UpdateRuntimeConfig {
-                    config: Box::new(PeerRuntimeConfigUpdate {
-                        max_prefixes,
-                        max_prefixes_ipv4,
-                        max_prefixes_ipv6,
-                        max_prefixes_received_ipv4,
-                        max_prefixes_received_ipv6,
-                        max_prefixes_family,
-                        max_prefix_action,
-                        max_prefix_warning_percent,
-                        gr_stale_routes_time,
-                        gr_peer_restart_time_max,
-                        local_ipv6_nexthop,
-                        remove_private_as,
-                    }),
+                    config: Box::new(config),
                     refusable,
                     reply: reply_tx,
                 })
