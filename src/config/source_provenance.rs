@@ -466,6 +466,8 @@ impl AcceptedConfigSnapshot {
     ) -> Result<Self, String> {
         // Check the same open file on both sides of the read. A valid TOML
         // prefix can omit neighbors while an in-place save is in progress.
+        // Leave ctime out: a rename over the path, a chmod or a
+        // hard link changes it too, while the open file stays complete.
         let (bytes, read_mtime, source_file_target) = super::open_config_file(path)
             .and_then(|(mut file, target)| {
                 let before = file.metadata()?;
@@ -481,16 +483,9 @@ impl AcceptedConfigSnapshot {
                 let changed = before.len() != after.len()
                     || after.len() != bytes.len() as u64
                     || modified != after.modified()?;
-                #[cfg(unix)]
-                let changed = {
-                    use std::os::unix::fs::MetadataExt as _;
-                    changed
-                        || before.ctime() != after.ctime()
-                        || before.ctime_nsec() != after.ctime_nsec()
-                };
                 if changed {
                     return Err(std::io::Error::other(
-                        "changed while reading; retry the reload",
+                        "changed while reading; retry after the save finishes",
                     ));
                 }
                 let mtime = modified.duration_since(std::time::UNIX_EPOCH).ok();
@@ -1511,22 +1506,58 @@ log_format = "json"
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path());
         let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
-        let result = AcceptedConfigSnapshot::load_captured(
-            &path,
-            Some(&prior),
-            Some(&prior.config.policy.dataset_bindings),
-            || {
-                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-                writeln!(file, "\n# rest of save").unwrap();
-            },
-            || {},
-        );
-        let error = result.err().expect("must not accept an incomplete save");
-        assert!(
-            error.contains("changed while reading; retry the reload"),
-            "{error}"
-        );
+        // The second case rewrites bytes in place, so only the mtime moves.
+        for append in [true, false] {
+            let error = AcceptedConfigSnapshot::load_captured(
+                &path,
+                Some(&prior),
+                Some(&prior.config.policy.dataset_bindings),
+                || {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .append(append)
+                        .open(&path)
+                        .unwrap();
+                    if append {
+                        writeln!(file, "\n# rest of save").unwrap();
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        file.write_all(&bytes).unwrap();
+                        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+                    }
+                },
+                || {},
+            )
+            .err()
+            .expect("must not accept an incomplete save");
+            assert!(
+                error.contains("changed while reading; retry after the save finishes"),
+                "append={append}: {error}"
+            );
+        }
         AcceptedConfigSnapshot::load(&path, Some(&prior)).expect("complete save loads");
+    }
+
+    #[test]
+    fn config_replaced_by_rename_during_read_keeps_the_complete_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let replacement = dir.path().join("replacement.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("\n# next generation\n");
+        fs::write(&replacement, text).unwrap();
+        let during = AcceptedConfigSnapshot::load_captured(
+            &path,
+            None,
+            None,
+            || fs::rename(&replacement, &path).unwrap(),
+            || {},
+        )
+        .expect("a rename leaves the open file complete");
+        assert_eq!(during.read_sha256, prior.read_sha256);
+        let next = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        assert_ne!(next.read_sha256, prior.read_sha256);
     }
 
     #[test]
