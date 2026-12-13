@@ -2928,8 +2928,8 @@ impl RibManager {
             || self.private_common_admission_incomplete(peer))
     }
 
-    /// The admitted receipt a private peer takes into a group if its capture
-    /// is refused during selection deferral. A session that registered
+    /// The admitted receipt a private peer takes into a group during
+    /// selection deferral. A session that registered
     /// private inside the hold has no receipt, and the join clears the
     /// bodies that could still supply one. `None` when the table is not the
     /// whole wire. The caller stores it without parking the member's resync:

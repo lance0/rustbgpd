@@ -2373,7 +2373,9 @@ group.
 Dynamic peers:
 
 - inherit transport and policy defaults from the referenced peer group
-- never initiate outbound TCP connections
+- never initiate outbound TCP connections. If the connection closes before
+  the peer sends its OPEN, the member releases its slot unless it was already
+  retained for graceful restart. A failed reconnect does not extend that deadline.
 - the ephemeral peer entry is not written back to `[[neighbors]]` (the *range*,
   however, is persisted to `[[dynamic_neighbors]]` when added at runtime — see
   "Runtime management" below)

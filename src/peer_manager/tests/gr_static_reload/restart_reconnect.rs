@@ -428,3 +428,17 @@ async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
     );
     rib_task.abort();
 }
+
+/// A `remote_asn = "external"` neighbor accepts any external AS on each
+/// connection, so a restart from another one still replaces the session.
+#[tokio::test]
+async fn graceful_restart_reconnect_of_an_external_neighbor_may_change_its_as() {
+    let mut config = make_config(SOURCE, 0);
+    config.remote_asn_external = true;
+    let (mut fixture, _old) = established_source(config, graceful_open(SOURCE_ASN)).await;
+
+    let (_new, candidate) = reconnect_with(&mut fixture.mgr, graceful_open(SOURCE_ASN + 1)).await;
+
+    assert_eq!(fixture.mgr.peers[&key(SOURCE)].session_id(), candidate);
+    fixture.rib_task.abort();
+}

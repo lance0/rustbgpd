@@ -46,6 +46,28 @@ fn cancel_and_explain(replay: &BmpReplay, error: PeerCommandError) -> PeerComman
     }
 }
 
+pub(super) enum Scheduling {
+    Rib(oneshot::Receiver<Result<(), rustbgpd_rib::RibCommandError>>),
+    Reset(tokio::sync::mpsc::Receiver<bool>),
+}
+
+impl Scheduling {
+    async fn answer(&mut self) -> Result<(), PeerCommandError> {
+        match self {
+            Self::Rib(admitted) => admitted
+                .await
+                .map_err(|_| PeerCommandError::ReplyDropped)?
+                .map_err(|error| PeerCommandError::ReplayUnavailable(error.to_string())),
+            Self::Reset(reset) => match reset.recv().await {
+                Some(true) => Ok(()),
+                _ => Err(PeerCommandError::ReplayUnavailable(
+                    "no eligible connected BMP collector survived the reset".into(),
+                )),
+            },
+        }
+    }
+}
+
 pub(super) struct PendingReplay {
     pub(super) replay: Arc<BmpReplay>,
     pub(super) target: Option<u64>,
@@ -53,8 +75,25 @@ pub(super) struct PendingReplay {
     pub(super) peer_info: BmpPeerInfo,
     pub(super) end_of_rib: Vec<Bytes>,
     pub(super) handed_off: bool,
-    pub(super) scheduling: Option<oneshot::Receiver<Result<(), rustbgpd_rib::RibCommandError>>>,
+    pub(super) scheduling: Option<Scheduling>,
+    pub(super) mirrors: Vec<(tokio::sync::mpsc::OwnedPermit<BmpEvent>, BmpEvent)>,
     pub(super) reply: Option<oneshot::Sender<Result<(), PeerCommandError>>>,
+}
+
+impl PendingReplay {
+    /// The terminal sets both fields together; only the writer reaching
+    /// the fence clears the target while we still own the terminal.
+    pub(super) fn terminal_written(&self) -> bool {
+        self.target.is_none() && !self.end_of_rib.is_empty()
+    }
+
+    // Permits reserve capacity, not FIFO positions. Pre-reset copies follow
+    // Reset; later live copies follow Complete. Cancellation releases either.
+    fn release_mirrors(&mut self) {
+        for (permit, event) in std::mem::take(&mut self.mirrors) {
+            permit.send(event);
+        }
+    }
 }
 
 impl Drop for PendingReplay {
@@ -68,6 +107,7 @@ impl Drop for PendingReplay {
         if !self.handed_off {
             self.replay.cancel();
         }
+        self.release_mirrors();
     }
 }
 
@@ -90,14 +130,29 @@ pub(super) async fn poll_completion(
             .reply
             .as_mut()
             .expect("scheduling owns caller reply");
-        let result = tokio::time::timeout_at(pending.deadline, async {
+        // The manager may still be resetting the view when the writer
+        // finishes. Wake the actor at the fence to resume BGP, not just
+        // when the reset answers. The RIB answers before publishing.
+        let reset = matches!(admitted, Scheduling::Reset(_));
+        let answer = async {
+            let result = tokio::time::timeout_at(pending.deadline, async {
+                tokio::select! {
+                    result = admitted.answer() => result,
+                    () = reply.closed() => Err(PeerCommandError::ReplayUnavailable("replay caller canceled before acknowledgement".into())),
+                }
+            }).await.unwrap_or(Err(timed_out()));
+            ReplayProgress::Scheduled(result)
+        };
+        if reset
+            && let Some(target) = pending.target
+            && let Some(written) = completed
+        {
             tokio::select! {
-                result = admitted => result.map_err(|_| PeerCommandError::ReplyDropped)?
-                    .map_err(|error| PeerCommandError::ReplayUnavailable(error.to_string())),
-                () = reply.closed() => Err(PeerCommandError::ReplayUnavailable("replay caller canceled before acknowledgement".into())),
+                result = answer => return result,
+                result = written.wait_for(|&n| n >= target) => return ReplayProgress::Completed(result.is_ok()),
             }
-        }).await.unwrap_or(Err(timed_out()));
-        return ReplayProgress::Scheduled(result);
+        }
+        return answer.await;
     }
     let Some(completed) = completed else {
         return ReplayProgress::Completed(false);
@@ -240,12 +295,12 @@ impl PeerSession {
             end_of_rib: Vec::new(),
             handed_off: false,
             scheduling: None,
+            mirrors: Vec::new(),
             reply: None,
         });
         let result = async {
-            // Take RIB capacity BEFORE the collector is touched. A replay that
-            // cannot be admitted must leave the collector's view unchanged;
-            // Begin resets that view and has no terminal EoR when this fails.
+            // Reserve the RIB slot first. Begin only pins eligible collector
+            // generations; the RIB can still refuse without clearing a view.
             let (rib_reply, admitted) = oneshot::channel();
             let rib_tx = self.rib_tx.clone();
             let permit = self
@@ -266,10 +321,6 @@ impl PeerSession {
             .map_err(|_| {
                 PeerCommandError::ReplayUnavailable("BMP manager is unavailable".into())
             })?;
-            // Begin may reset collector monitoring before its acknowledgement,
-            // even if enrollment later fails or the caller cancels. Ordinary
-            // BMP EoRs must not certify that abandoned capture.
-            self.replay_eor_suppressed = true;
             if !self
                 .await_replay_admission(enrolled, &mut response, deadline)
                 .await?
@@ -291,6 +342,8 @@ impl PeerSession {
                     "RIB manager is unavailable".into(),
                 ));
             }
+            // An owed ordinary EoR must never certify an abandoned operation.
+            self.replay_eor_suppressed = true;
             permit.send(RibUpdate::ReplayPeerOutbound {
                 peer: self.rib_peer(),
                 session_id: self.session_identity.id,
@@ -304,7 +357,7 @@ impl PeerSession {
         match result {
             Ok(admitted) => {
                 if let Some(pending) = &mut self.pending_replay {
-                    pending.scheduling = Some(admitted);
+                    pending.scheduling = Some(Scheduling::Rib(admitted));
                     pending.reply = Some(response);
                 }
             }
@@ -387,9 +440,41 @@ impl PeerSession {
                 if let Some(pending) = &mut self.pending_replay {
                     // The RIB cancels the token when it refuses, so keep an
                     // error that already names the cause.
-                    if result.is_ok() && !pending.replay.is_valid() {
+                    if tokio::time::Instant::now() >= pending.deadline {
+                        result = Err(timed_out());
+                    } else if result.is_ok() && !pending.replay.is_valid() {
                         result = Err(PeerCommandError::ReplayUnavailable(
                             "replay was canceled before acknowledgement".into(),
+                        ));
+                    }
+                    if result.is_ok() && matches!(pending.scheduling, Some(Scheduling::Rib(_))) {
+                        if pending
+                            .reply
+                            .as_ref()
+                            .is_none_or(oneshot::Sender::is_closed)
+                        {
+                            self.cancel_outbound_replay();
+                            return;
+                        }
+                        let (reply, reset) = tokio::sync::mpsc::channel(1);
+                        let event = BmpEvent::OutboundReplayReset {
+                            peer_info: pending.peer_info.clone(),
+                            replay: Arc::clone(&pending.replay),
+                            reply,
+                        };
+                        if self
+                            .bmp_tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.try_send(event).is_ok())
+                        {
+                            // The manager processes Reset before these copies
+                            // or any later mirrors from this session.
+                            pending.release_mirrors();
+                            pending.scheduling = Some(Scheduling::Reset(reset));
+                            return;
+                        }
+                        result = Err(PeerCommandError::ReplayUnavailable(
+                            "BMP manager unavailable for replay reset".into(),
                         ));
                     }
                     result = result.map_err(|error| cancel_and_explain(&pending.replay, error));
@@ -401,11 +486,30 @@ impl PeerSession {
                         .is_some_and(|reply| reply.send(result).is_ok());
                     if failed || !delivered {
                         self.cancel_outbound_replay();
+                        return;
                     }
                 }
-                return;
+                // If the writer won the race, certify now, before Drop
+                // releases the copies of later live UPDATEs.
+                if !self
+                    .pending_replay
+                    .as_ref()
+                    .is_some_and(PendingReplay::terminal_written)
+                {
+                    return;
+                }
+                true
             }
-            ReplayProgress::Completed(completed) => completed,
+            ReplayProgress::Completed(completed) => {
+                if completed
+                    && let Some(pending) = &mut self.pending_replay
+                    && matches!(pending.scheduling, Some(Scheduling::Reset(_)))
+                {
+                    pending.target = None;
+                    return;
+                }
+                completed
+            }
         };
         let Some(mut pending) = self.pending_replay.take() else {
             return;

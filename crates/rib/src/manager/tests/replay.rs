@@ -275,3 +275,68 @@ fn explicit_replay_without_room_for_its_terminal_sends_nothing() {
     assert!(!manager.pending_refresh.contains_key(&peer));
     assert!(!manager.dirty_peers.contains(&peer));
 }
+
+/// The session holds its BMP copies until this answer, so a replay whose
+/// first family outruns the build of its second must already be answered.
+#[test]
+fn explicit_replay_is_answered_before_its_first_table() {
+    struct Queued(std::sync::Mutex<(mpsc::Receiver<OutboundRouteUpdate>, Option<usize>)>);
+    impl std::task::Wake for Queued {
+        fn wake(self: Arc<Self>) {
+            let mut state = self.0.lock().unwrap();
+            state.1 = Some(state.0.len());
+        }
+    }
+
+    let mut manager = manager().with_outbound_row_credit(8);
+    manager.test_force_ungrouped = true;
+    let peer = PeerId::from_addr("10.0.0.1".parse().unwrap());
+    let mut outbound = register_peer(&mut manager, peer, dual_stack_sendable(), false, 16);
+    drain(&mut outbound);
+    let credit = manager.outbound_credit_handle(peer);
+    let charge = crate::outbound_credit::OutboundCharge::new(&credit, 8);
+    let v4 = make_route(
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        Ipv4Addr::new(192, 0, 2, 1),
+    );
+    let mut v6 = crate::test_support::make_v6_route(
+        rustbgpd_wire::Ipv6Prefix::new("2001:db8::".parse().unwrap(), 48),
+        "2001:db8::1".parse().unwrap(),
+    );
+    v6.peer = v4.peer;
+    let expected = [v4.prefix, v6.prefix];
+    receive_routes(&mut manager, vec![v4, v6]);
+    drop(charge);
+    assert_eq!(manager.owed_absorptions(peer, &dual_stack_sendable()), 2);
+    // The second family cannot yet be absorbed. Refusing it must not
+    // consume the first family's keys or send an envelope.
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    manager.set_owed_release_open(v6, true);
+    let (refused, _enrolled) = BmpReplay::new(Duration::from_secs(5));
+    assert!(request(&mut manager, peer, 7, dual_stack_sendable(), &refused).is_err());
+    assert!(outbound.is_empty());
+    assert_eq!(manager.owed_absorptions(peer, &dual_stack_sendable()), 2);
+    manager.set_owed_release_open(v6, false);
+    let queued = Arc::new(Queued(std::sync::Mutex::new((outbound, None))));
+    let waker = Arc::clone(&queued).into();
+    let mut context = std::task::Context::from_waker(&waker);
+    let (replay, _enrolled) = BmpReplay::new(Duration::from_secs(5));
+    let (ack, response) = oneshot::channel();
+    let mut response = std::pin::pin!(response);
+    assert!(response.as_mut().poll(&mut context).is_pending());
+    manager.handle_update(RibUpdate::ReplayPeerOutbound {
+        peer,
+        session_id: 7,
+        families: dual_stack_sendable(),
+        replay,
+        reply: ack,
+    });
+    let (outbound, at_answer) = &mut *queued.0.lock().unwrap();
+    assert_eq!(*at_answer, Some(0), "envelopes queued before the answer");
+    let updates = drain(outbound);
+    for (index, prefix) in expected.into_iter().enumerate() {
+        assert_eq!(updates[index].announce[0].prefix, prefix, "owed");
+        assert_eq!(updates[index + 2].announce[0].prefix, prefix, "table");
+    }
+    assert_eq!(updates.last().unwrap().end_of_rib, dual_stack_sendable());
+}
