@@ -569,12 +569,12 @@ tests:
               summary: "Peer 192.0.2.40 is latched off by max-prefix"
               description: >-
                 Peer 192.0.2.40 on interface "" at edge1:9179 is held down
-                after a max-prefix shutdown. It stays down until a peer
-                address is bound on the link and `rbgp neighbor <addr> enable`
-                clears it (for an interface-only neighbor, use its interface
-                name), or, when max_prefix_restart_seconds is set, until the
-                hold-down expires into a successful restart or, under strict
-                BFD, into the BFD withhold.
+                after a max-prefix shutdown. It stays down until `rbgp
+                neighbor <addr> enable` or, when max_prefix_restart_seconds
+                is set, until the hold-down expires into a successful restart
+                or, under strict BFD, into the BFD withhold. For an
+                interface-only neighbor use its interface name; enable is
+                refused until the neighbor has a bound address.
           - exp_labels:
               severity: critical
               peer: 192.0.2.42
@@ -583,12 +583,12 @@ tests:
               summary: "Peer 192.0.2.42 is latched off by max-prefix"
               description: >-
                 Peer 192.0.2.42 on interface "" at edge1:9179 is held down
-                after a max-prefix shutdown. It stays down until a peer
-                address is bound on the link and `rbgp neighbor <addr> enable`
-                clears it (for an interface-only neighbor, use its interface
-                name), or, when max_prefix_restart_seconds is set, until the
-                hold-down expires into a successful restart or, under strict
-                BFD, into the BFD withhold.
+                after a max-prefix shutdown. It stays down until `rbgp
+                neighbor <addr> enable` or, when max_prefix_restart_seconds
+                is set, until the hold-down expires into a successful restart
+                or, under strict BFD, into the BFD withhold. For an
+                interface-only neighbor use its interface name; enable is
+                refused until the neighbor has a bound address.
       - eval_time: 31m
         alertname: BgpMaxPrefixLimitExceeded
         exp_alerts: []
@@ -606,12 +606,12 @@ tests:
               summary: "Peer 192.0.2.40 is latched off by max-prefix"
               description: >-
                 Peer 192.0.2.40 on interface "" at edge1:9179 is held down
-                after a max-prefix shutdown. It stays down until a peer
-                address is bound on the link and `rbgp neighbor <addr> enable`
-                clears it (for an interface-only neighbor, use its interface
-                name), or, when max_prefix_restart_seconds is set, until the
-                hold-down expires into a successful restart or, under strict
-                BFD, into the BFD withhold.
+                after a max-prefix shutdown. It stays down until `rbgp
+                neighbor <addr> enable` or, when max_prefix_restart_seconds
+                is set, until the hold-down expires into a successful restart
+                or, under strict BFD, into the BFD withhold. For an
+                interface-only neighbor use its interface name; enable is
+                refused until the neighbor has a bound address.
 
   # ── BgpSessionCrashLatched ────────────────────────────────────
   # Load-bearing: 192.0.2.60 is latched and pages at 2m through the identity

@@ -284,12 +284,11 @@ groups:
           description: >-
             Peer {{ $labels.peer }} on interface "{{ $labels.interface }}" at
             {{ $labels.instance }} is held down after a max-prefix shutdown.
-            It stays down until a peer address is bound on the link and
-            `rbgp neighbor <addr> enable` clears it (for an interface-only
-            neighbor, use its interface name), or, when
+            It stays down until `rbgp neighbor <addr> enable` or, when
             max_prefix_restart_seconds is set, until the hold-down expires
             into a successful restart or, under strict BFD, into the BFD
-            withhold.
+            withhold. For an interface-only neighbor use its interface name;
+            enable is refused until the neighbor has a bound address.
 
       - alert: BgpSessionCrashLatched
         # Level alert for the session-task crash latch: 1 from the third crash
