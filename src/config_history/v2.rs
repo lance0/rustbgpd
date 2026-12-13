@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const VERSION: u32 = 2;
-/// Highest history format version this build decodes (v3 metadata rows).
-const NEWEST_VERSION: u32 = 3;
+// Label-bearing rows use distinct versions so a pre-attribution writer
+// refuses to evict them rather than treating their extra field as corruption.
+const ATTRIBUTED_VERSION: u32 = 4;
+const NEWEST_VERSION: u32 = super::v3::ATTRIBUTED_VERSION;
 pub(crate) const MAX_ENVELOPE: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_TOML: usize = 10 * 1024 * 1024;
 const MAX_MANIFEST: usize = 16 * 1024 * 1024;
@@ -84,7 +86,18 @@ pub(super) fn record_snapshot(
     dir: &Path,
     parent: Option<&File>,
     snapshot: &crate::config::AcceptedConfigSnapshot,
+    principal: Option<&str>,
 ) -> io::Result<(bool, usize)> {
+    // Keep the listing bounded even for an unusually long configured label.
+    // Never truncate a principal into a different identity.
+    let principal = principal.filter(|name| {
+        if name.len() > super::MAX_HISTORY_PRINCIPAL {
+            tracing::warn!("omitting oversized principal from config history");
+            false
+        } else {
+            true
+        }
+    });
     let pending = if snapshot.normalized_toml().len() > MAX_TOML {
         Pending::V3(super::v3::from_snapshot(snapshot)?)
     } else {
@@ -93,7 +106,7 @@ pub(super) fn record_snapshot(
             manifest: super::stored_manifest(snapshot),
         }
     };
-    record_with_parent(dir, parent, pending, |_| Ok(()))
+    record_with_parent(dir, parent, pending, principal, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -102,7 +115,7 @@ fn record_with(
     pending: Pending<'_>,
     step: impl FnMut(WriteStep) -> io::Result<()>,
 ) -> io::Result<(bool, usize)> {
-    record_with_parent(dir, None, pending, step)
+    record_with_parent(dir, None, pending, None, step)
 }
 
 #[expect(
@@ -113,6 +126,7 @@ fn record_with_parent(
     dir: &Path,
     parent: Option<&File>,
     pending: Pending<'_>,
+    principal: Option<&str>,
     mut step: impl FnMut(WriteStep) -> io::Result<()>,
 ) -> io::Result<(bool, usize)> {
     use nix::fcntl::{OFlag, RenameFlags, openat, renameat2};
@@ -213,7 +227,12 @@ fn record_with_parent(
         } => {
             let source_sha256 = manifest_source_sha256(&manifest);
             let envelope = Envelope {
-                version: VERSION,
+                version: if principal.is_some() {
+                    ATTRIBUTED_VERSION
+                } else {
+                    VERSION
+                },
+                principal: principal.map(str::to_owned),
                 sequence,
                 timestamp_unix_seconds: timestamp,
                 sha256: manifest.toml_sha256,
@@ -221,13 +240,17 @@ fn record_with_parent(
                 normalized_toml: normalized_toml.to_owned(),
                 manifest,
             };
-            (2, source_sha256, encode_envelope(&envelope)?)
+            (envelope.version, source_sha256, encode_envelope(&envelope)?)
         }
         Pending::V3(mut envelope) => {
+            if let Some(principal) = principal {
+                envelope.version = super::v3::ATTRIBUTED_VERSION;
+                envelope.principal = Some(principal.to_owned());
+            }
             envelope.sequence = sequence;
             envelope.timestamp_unix_seconds = timestamp;
             (
-                3,
+                envelope.version,
                 envelope.source_sha256,
                 super::v3::encode_envelope(&envelope)?,
             )
@@ -443,6 +466,7 @@ pub(crate) struct StoredRow {
     pub(super) redacted_summary: Option<String>,
     pub(super) normalized_toml_bytes: Option<u64>,
     pub(super) metadata_only_reason: Option<String>,
+    pub(super) principal: Option<String>,
     /// Written by a newer release under a format version this build does not
     /// know; listed as unreadable and never decoded, evicted, or reused.
     newer_version: bool,
@@ -531,6 +555,7 @@ fn collect_names(
             }),
             normalized_toml_bytes: None,
             metadata_only_reason: None,
+            principal: None,
             newer_version,
             identity: None,
         });
@@ -559,6 +584,7 @@ fn decode_rows(directory: &File, rows: &mut [StoredRow]) {
             match payload {
                 StoredPayload::V2(envelope) => {
                     row.status = StoredStatus::Recorded;
+                    row.principal = envelope.principal;
                     row.verified_sha256 = Some(envelope.sha256);
                     row.verified_source_sha256 = Some(envelope.source_sha256);
                     row.normalized_toml_bytes = Some(envelope.normalized_toml.len() as u64);
@@ -566,6 +592,7 @@ fn decode_rows(directory: &File, rows: &mut [StoredRow]) {
                 }
                 StoredPayload::V3(envelope) => {
                     row.status = StoredStatus::MetadataOnly;
+                    row.principal = envelope.principal;
                     row.verified_sha256 = Some(envelope.sha256);
                     row.verified_source_sha256 = Some(envelope.source_sha256);
                     row.normalized_toml_bytes = Some(envelope.normalized_toml_bytes);
@@ -689,13 +716,14 @@ fn open_and_decode(
     let parsed = parse_final_name(&row.filename)
         .filter(|parsed| parsed.version <= NEWEST_VERSION)
         .ok_or_else(|| invalid("config history filename changed"))?;
-    let cap = if parsed.version == 3 {
+    let metadata_only = matches!(parsed.version, 3 | super::v3::ATTRIBUTED_VERSION);
+    let cap = if metadata_only {
         super::v3::MAX_ENVELOPE
     } else {
         MAX_ENVELOPE
     };
     let bytes = read_bounded(file, checked, geteuid().as_raw(), cap as u64)?;
-    let (payload, sequence, timestamp, sha256, source_sha256) = if parsed.version == 3 {
+    let (version, payload, sequence, timestamp, sha256, source_sha256) = if metadata_only {
         let envelope = super::v3::decode_envelope(&bytes)?;
         let fields = (
             envelope.sequence,
@@ -704,6 +732,7 @@ fn open_and_decode(
             envelope.source_sha256,
         );
         (
+            envelope.version,
             StoredPayload::V3(envelope),
             fields.0,
             fields.1,
@@ -719,6 +748,7 @@ fn open_and_decode(
             envelope.source_sha256,
         );
         (
+            envelope.version,
             StoredPayload::V2(envelope),
             fields.0,
             fields.1,
@@ -726,7 +756,8 @@ fn open_and_decode(
             fields.3,
         )
     };
-    if sequence != parsed.sequence
+    if version != parsed.version
+        || sequence != parsed.sequence
         || timestamp != parsed.timestamp
         || source_sha256 != parsed.digest
         || require_digest
@@ -768,7 +799,7 @@ fn read_bounded(
 }
 
 /// Parse `v{version}-{sequence:020}-{timestamp}-{digest}.json`. Versions 2
-/// and 3 are the current codecs; any higher version is a newer release's row,
+/// through 5 are supported; any higher version is a newer release's row,
 /// which still claims its sequence and a roster slot. Lower versions are not
 /// part of this chronology.
 fn parse_final_name(name: &OsStr) -> Option<ParsedName> {
@@ -829,6 +860,8 @@ pub(crate) struct Envelope {
     pub(crate) source_sha256: [u8; 32],
     pub(crate) normalized_toml: String,
     pub(crate) manifest: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) principal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,7 +970,12 @@ pub(super) fn decode_envelope(bytes: &[u8]) -> io::Result<Envelope> {
 }
 
 fn validate(envelope: &Envelope) -> io::Result<()> {
-    if envelope.version != VERSION {
+    if !super::valid_principal(
+        envelope.version,
+        VERSION,
+        ATTRIBUTED_VERSION,
+        envelope.principal.as_deref(),
+    ) {
         return Err(invalid("unsupported config-history envelope version"));
     }
     if envelope.normalized_toml.len() > MAX_TOML {
@@ -1142,6 +1180,7 @@ mod tests {
         };
         Envelope {
             version: 2,
+            principal: None,
             sequence: 7,
             timestamp_unix_seconds: 9,
             sha256: toml_sha256,
@@ -1580,6 +1619,30 @@ mod tests {
         let path = dir.join(v2_name(envelope));
         write_private(&path, &encode_envelope(envelope).unwrap());
         path
+    }
+
+    #[test]
+    fn payload_principal_presence_must_match_the_envelope_version() {
+        let dir = tempfile::tempdir().unwrap();
+        for (version, principal) in [(2, Some("operator".to_owned())), (4, None)] {
+            let envelope = Envelope {
+                version,
+                principal,
+                sequence: u64::from(version),
+                ..sample()
+            };
+            let name = v2_name(&envelope).replacen("v2-", &format!("v{version}-"), 1);
+            // Bypass the encoder's validation, keeping canonical order and LF.
+            let mut bytes = serde_json::to_vec(&envelope).unwrap();
+            bytes.push(b'\n');
+            write_private(&dir.path().join(name), &bytes);
+        }
+        let rows = scan_mixed(dir.path()).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.status, StoredStatus::Unreadable);
+            assert!(row.principal.is_none());
+        }
     }
 
     /// LOAD-BEARING BREAK: broad suffix/prefix matching lists temporary or
@@ -2337,6 +2400,7 @@ mod tests {
         let manifest = manifest_for(toml);
         let envelope = Envelope {
             version: VERSION,
+            principal: None,
             sequence: 21,
             timestamp_unix_seconds: 1,
             sha256: manifest.toml_sha256,
@@ -2440,9 +2504,9 @@ mod tests {
             assert!(record_v2(&dir, toml, manifest_for(toml)).unwrap());
         }
         let digest = "4".repeat(64);
-        let newer = format!("v4-{:020}-5-{digest}.json", 7);
+        let newer = format!("v6-{:020}-5-{digest}.json", 7);
         write_private(&dir.join(&newer), b"future format");
-        let stage = format!(".v4-{:020}-6-{digest}.json.tmp", 8);
+        let stage = format!(".v6-{:020}-6-{digest}.json.tmp", 8);
         write_private(&dir.join(&stage), b"future stage");
         let contents = |dir: &Path| {
             let mut entries = fs::read_dir(dir)
@@ -2479,7 +2543,7 @@ mod tests {
         );
         assert_eq!(
             rows[0].redacted_summary.as_deref(),
-            Some("(history format v4 written by a newer rustbgpd)")
+            Some("(history format v6 written by a newer rustbgpd)")
         );
         assert_error(read_mixed(&dir, &rows[0]), "not readable");
 
@@ -2515,7 +2579,7 @@ mod tests {
         assert!(record_v2(&dir, "a = 2\n", manifest_for("a = 2\n")).unwrap());
         assert_eq!(recorded_rows(&dir)[0].sequence, 2);
 
-        let newer = dir.join(format!("v5-{:020}-5-{digest}.json", 30));
+        let newer = dir.join(format!("v7-{:020}-5-{digest}.json", 30));
         write_private(&newer, b"future format");
         assert_error(
             record_v2(&dir, "a = 3\n", manifest_for("a = 3\n")),
@@ -2584,6 +2648,7 @@ mod tests {
         let manifest = manifest_for(toml);
         let aligned = Envelope {
             version: VERSION,
+            principal: None,
             sequence: 2,
             timestamp_unix_seconds: parsed.timestamp,
             sha256: manifest.toml_sha256,
@@ -2681,7 +2746,7 @@ mod tests {
     }
     fn metadata(sequence: u64) -> super::super::v3::Envelope {
         super::super::v3::Envelope {
-            version: 3, sequence, timestamp_unix_seconds: 9,
+            version: 3, principal: None, sequence, timestamp_unix_seconds: 9,
             normalized_toml_bytes: MAX_TOML as u64 + 1,
             sha256: [0x11; 32], source_sha256: [0x22; 32],
             summary: "asn 65001, router-id 192.0.2.1, 0 neighbor(s), 0 dynamic range(s), 0 fib table(s), 0 policy definition(s)".into(),

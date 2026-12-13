@@ -243,27 +243,34 @@ impl From<GnmiSetError> for OwnedGnmiSetError {
 }
 
 #[derive(Clone, Default)]
-struct RuntimeConfigMutationProgress(Option<OwnedRuntimeConfigOperation>);
+struct RuntimeConfigMutationProgress {
+    operation: Option<OwnedRuntimeConfigOperation>,
+    principal: Option<Arc<str>>,
+}
 
 impl RuntimeConfigMutationProgress {
+    #[cfg(test)]
     fn owned(operation: &OwnedRuntimeConfigOperation) -> Self {
-        Self(Some(operation.clone()))
+        Self {
+            operation: Some(operation.clone()),
+            principal: None,
+        }
     }
 
     fn begin_mutation(&self) {
-        if let Some(operation) = &self.0 {
+        if let Some(operation) = &self.operation {
             operation.advance_phase(RuntimeConfigSettlementPhase::Mutating);
         }
     }
 
     fn begin_settling(&self) {
-        if let Some(operation) = &self.0 {
+        if let Some(operation) = &self.operation {
             operation.advance_phase(RuntimeConfigSettlementPhase::SettlingRollback);
         }
     }
 
     fn pre_effect_deadline(&self) -> Option<tokio::time::Instant> {
-        self.0
+        self.operation
             .as_ref()
             .map(OwnedRuntimeConfigOperation::pre_effect_deadline)
     }
@@ -282,7 +289,7 @@ impl ConfigTransactionController {
     where
         T: Send + 'static,
         E: OwnedOperationError,
-        F: FnOnce(Self, Option<OwnedRuntimeConfigOperation>) -> Fut + Send + 'static,
+        F: FnOnce(Self, RuntimeConfigMutationProgress) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
     {
         let watched = self.settlement.is_some();
@@ -306,8 +313,12 @@ impl ConfigTransactionController {
                         )
                     })??
             };
+            let mut progress = RuntimeConfigMutationProgress {
+                operation: None,
+                principal: context.principal().cloned(),
+            };
             let Some((watchdog, daemon_gate)) = self.settlement.clone() else {
-                return body(self, None).await;
+                return body(self, progress).await;
             };
             let (operation, executor_guard) = watchdog.register_owned(
                 kind,
@@ -329,7 +340,8 @@ impl ConfigTransactionController {
                 drop(executor_guard);
                 return Err(E::unavailable(shutdown_message));
             }
-            let result = body(self, Some(operation.clone())).await;
+            progress.operation = Some(operation.clone());
+            let result = body(self, progress).await;
             if let Err(error) = &result
                 && let Some(reason) = error.fence_reason()
             {
@@ -810,15 +822,12 @@ impl ConfigTransactionController {
                         .to_string(),
                 )
             })??;
+            let mut progress = RuntimeConfigMutationProgress {
+                operation: None,
+                principal: context.request_context().principal().cloned(),
+            };
             let Some((watchdog, daemon_gate)) = self.settlement.clone() else {
-                let result = self
-                    .apply_locked(
-                        request,
-                        confirmed,
-                        &RuntimeConfigMutationProgress::default(),
-                        true,
-                    )
-                    .await;
+                let result = self.apply_locked(request, confirmed, &progress, true).await;
                 drop(context);
                 return result;
             };
@@ -851,7 +860,7 @@ impl ConfigTransactionController {
                     "config transaction rejected: daemon is shutting down".to_string(),
                 ));
             }
-            let progress = RuntimeConfigMutationProgress::owned(&operation);
+            progress.operation = Some(operation.clone());
             let result = self.apply_locked(request, confirmed, &progress, true).await;
             if let Err(ConfigTransactionApplyError::RecoveryRequired { reason, .. }) = &result {
                 let _ = operation.fence_recovery(*reason);
@@ -898,9 +907,8 @@ impl ConfigTransactionController {
                 context,
                 "gNMI Set rejected: daemon is shutting down",
                 "gNMI Set transaction task did not complete",
-                move |controller, operation| async move {
+                move |controller, progress| async move {
                     let self_ = controller;
-                    let progress = RuntimeConfigMutationProgress(operation);
                     match transaction.commit_action.clone() {
                         Some(GnmiSetCommitAction::Confirm { confirm_id }) => {
                             let confirm_id = validate_confirm_id(&confirm_id)
@@ -1335,8 +1343,7 @@ impl ConfigTransactionController {
             context,
             "config transaction confirm rejected: daemon is shutting down",
             "config transaction confirm task did not complete",
-            move |controller, operation| async move {
-                let progress = RuntimeConfigMutationProgress(operation);
+            move |controller, progress| async move {
                 controller.confirm_locked(confirm_id, &progress).await
             },
         )
@@ -1411,8 +1418,7 @@ impl ConfigTransactionController {
             context,
             "config transaction abort rejected: daemon is shutting down",
             "config transaction abort task did not complete",
-            move |controller, operation| async move {
-                let progress = RuntimeConfigMutationProgress(operation);
+            move |controller, progress| async move {
                 controller.abort_locked(confirm_id, &progress).await
             },
         )
@@ -1650,13 +1656,14 @@ impl ConfigTransactionController {
                 provenance_status: provenance_status.into(),
                 normalized_toml_bytes: entry.normalized_toml_bytes.unwrap_or_default(),
                 metadata_only_reason: entry.metadata_only_reason.clone().unwrap_or_default(),
+                principal: entry.principal.clone(),
             });
         }
         let human_text = if proto_entries.is_empty() {
             "No config snapshots recorded yet.\n".to_string()
         } else {
             format!(
-                "{} config history row(s) retained; index 0 is newest. Recorded v2 rows can be restored with `rbgp config rollback N`; metadata-only and unreadable rows are rollback-ineligible.\n",
+                "{} config history row(s) retained; index 0 is newest. Recorded rows can be restored with `rbgp config rollback N`; metadata-only and unreadable rows are rollback-ineligible.\n",
                 proto_entries.len()
             )
         };
@@ -1702,9 +1709,8 @@ impl ConfigTransactionController {
             context,
             "config rollback rejected: daemon is shutting down",
             "config rollback task did not complete",
-            move |controller, operation| async move {
+            move |controller, progress| async move {
                 let self_ = controller;
-                let progress = RuntimeConfigMutationProgress(operation);
                 // Resolve the entry under the coordinator lock so a concurrent
                 // commit cannot shift indexes between resolution and apply.
                 let index = request.index;
@@ -2006,8 +2012,7 @@ impl ConfigTransactionController {
             OwnedRuntimeConfigRequestContext::detached(),
             "config transaction auto-revert rejected: daemon is shutting down",
             "config transaction auto-revert task did not complete",
-            move |controller, operation| async move {
-                let progress = RuntimeConfigMutationProgress(operation);
+            move |controller, mut progress| async move {
                 // Bound to the armed deadline: a waiter left over from before a
                 // rollback-duration reset owns nothing and steps aside for the
                 // re-armed timer's own waiter.
@@ -2017,6 +2022,8 @@ impl ConfigTransactionController {
                 if tokio::time::Instant::now() < pending.deadline {
                     return Ok(());
                 }
+                // No caller: never attribute a timeout to the original committer.
+                progress.principal = Some(Arc::from(""));
                 progress.begin_settling();
                 match controller
                     .rollback_pending_locked(&pending, &progress)
@@ -4270,6 +4277,7 @@ async fn stage_candidate_config(
     let (commit_tx, commit_rx) = oneshot::channel();
     permit.send(ConfigEvent::ConfigTransactionCommitted {
         candidate_toml,
+        principal: progress.principal.clone(),
         ack: Some(ConfigPersistAck::Staged {
             staged: staged_tx,
             commit: commit_rx,

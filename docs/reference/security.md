@@ -509,7 +509,7 @@ Exact binding consumption is role-agnostic.
 
 ## Recorded config history confidentiality
 
-V2 JSON history, ignored retained TOML, the commit-confirm v3 raw prior, and
+Both v2 and v4 JSON history payloads, ignored retained TOML, the commit-confirm v3 raw prior, and
 retired v1/v2 `commit-confirm-journal.json` contain normalized TOML with
 credentials/keys. Config-adjacent `<config>.unconfirmed-*` boot-revert backups
 use the resolved config target's name, including for a terminal launch symlink,
@@ -541,19 +541,20 @@ Production publishes raw prior, then metadata, then the locator as sole boot
 authority. Durable locator unlink and parent `fsync` is terminal; only later
 verified exact metadata/raw cleanup and pending-directory `fsync` are
 warning-only. Retired authority refuses untouched; v3 is the sole reader/writer.
-V2 history does not archive sources; rollback must reproduce their identity.
+History does not archive sources; rollback must reproduce their identity.
 Keep owner-controlled local storage as secret-bearing configuration, not telemetry.
 
 `ListConfigHistory` exposes explicit provenance status without inferring trust
 from a readable file or filename digest. Its additive config-source digest is
 defined over the normalized-TOML digest plus the canonical accepted rpol/dataset
-source roster. Payload-bearing v2 rows are `RECORDED`; oversized accepted
-snapshots produce `METADATA_ONLY` config-history v3 rows. These rows of at
-most 64 KiB retain no TOML, source paths, or source roster: only identity
-hashes, byte count, timestamp, reason, and a redacted identity/count summary
+source roster. Readers with `sensitive_read` access also see the recorded
+principal, which may identify a person. Payload rows are `RECORDED`; oversized
+snapshots produce `METADATA_ONLY` rows. These rows of at most 64 KiB retain
+no TOML, source paths, or source roster: only identity hashes, byte count,
+timestamp, principal when recorded, reason and a redacted identity/count summary
 of at most 4 KiB.
 They remain owner-private and disclose equality between accepted generations.
-They are permanently rollback-ineligible. Config-history v3 has no authority
+They are permanently rollback-ineligible. Config history has no authority
 over the separate commit-confirm v3 raw prior or cleanup residue.
 The retired enum value 2, `LEGACY_TOML_ONLY`, is reserved; the CLI
 renders it as `unknown`. Unreadable rows

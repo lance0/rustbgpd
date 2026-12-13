@@ -23,7 +23,7 @@ use tower::{Layer, Service};
 
 use super::*;
 use crate::audit::{GrpcAuditHandle, GrpcRequestSummary};
-use crate::authz::{AuthTier, LOCAL_OPERATOR_PRINCIPAL, PrincipalRole};
+use crate::authz::{AuthTier, LOCAL_OPERATOR_PRINCIPAL, PrincipalRole, ResolvedPrincipal};
 use crate::connect_info::{RustbgpdTcpConnectInfo, RustbgpdTcpStream};
 use crate::test_support::metrics_text as gather_text;
 
@@ -117,6 +117,27 @@ impl Service<Request<Body>> for RoleCaptureService {
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         *self.0.lock().unwrap() = req.extensions().get::<PrincipalRole>().copied();
+        Box::pin(async { Ok(Response::new(Body::empty())) })
+    }
+}
+
+#[derive(Clone)]
+struct PrincipalCaptureService(Arc<Mutex<Option<String>>>);
+
+impl Service<Request<Body>> for PrincipalCaptureService {
+    type Response = Response<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        *self.0.lock().unwrap() = req
+            .extensions()
+            .get::<ResolvedPrincipal>()
+            .map(|principal| principal.as_str().to_string());
         Box::pin(async { Ok(Response::new(Body::empty())) })
     }
 }
@@ -350,6 +371,48 @@ async fn retired_paths_reach_unimplemented_for_any_authenticated_caller() {
     assert!(!retired.known_method);
     let unknown = audit_decision_for_path("/rustbgpd.v1.RibService/ListVpnRoutesV2");
     assert_eq!(unknown.tier, AuthTier::OperatorOnly);
+}
+
+#[tokio::test]
+async fn resolved_principal_extension_rides_only_recording_paths() {
+    let context = tier_test_context(
+        "tcp://127.0.0.1:50051",
+        AuthTier::OperatorOnly,
+        GrpcAuthnKind::BearerToken,
+        "ops.example",
+        PrincipalRole::Operator,
+    );
+    for (path, expected) in [
+        (
+            "/rustbgpd.v1.ConfigService/ApplyConfigTransaction",
+            Some("ops.example"),
+        ),
+        (
+            "/rustbgpd.v1.ConfigService/StreamApplyConfigTransaction",
+            Some("ops.example"),
+        ),
+        (
+            "/rustbgpd.v1.ConfigService/AbortConfigTransaction",
+            Some("ops.example"),
+        ),
+        (
+            "/rustbgpd.v1.ConfigService/RollbackConfigTransaction",
+            Some("ops.example"),
+        ),
+        ("/gnmi.gNMI/Set", Some("ops.example")),
+        ("/rustbgpd.v1.ConfigService/ConfirmConfigTransaction", None),
+        ("/gnmi.gNMI/Get", None),
+    ] {
+        let captured = Arc::new(Mutex::new(None));
+        let mut service = GrpcAuthzLayer::new(context.clone(), BgpMetrics::new())
+            .layer(PrincipalCaptureService(Arc::clone(&captured)));
+        let response = service
+            .call(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK, "{path}");
+        assert_eq!(captured.lock().unwrap().as_deref(), expected, "{path}");
+    }
 }
 
 #[tokio::test]

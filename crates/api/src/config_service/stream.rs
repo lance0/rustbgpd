@@ -1301,8 +1301,13 @@ mod tests {
             mpsc::channel::<(proto::ApplyConfigTransactionRequest, HookReply)>(2);
         let hook: ConfigTransactionApplyFn = Arc::new(move |request, context| {
             let hook_tx = hook_tx.clone();
+            // The bearer listener resolves this label; it must survive the
+            // layer extension and the detached stream handoff to the hook.
+            assert_eq!(
+                context.request_context().principal().map(AsRef::as_ref),
+                Some("stream-test")
+            );
             Box::pin(async move {
-                let _context = context;
                 let (reply, receive) = oneshot::channel();
                 hook_tx.send((request, reply)).await.unwrap();
                 receive.await.unwrap()

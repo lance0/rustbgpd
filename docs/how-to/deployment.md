@@ -1783,7 +1783,7 @@ verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
 locator-free `commit-confirm-journal.json` are absent. The fixed v3 raw prior
 and metadata may remain after a warning-only cleanup failure: once locator
 absence is verified they are non-authoritative, and rustbgpd v0.64.0 ignores
-those commit-confirm v3-only names. If the target predates either retained
+those commit-confirm v3-only names. If the target predates any retained
 history format, preserve and move the complete `config-history/` directory
 aside after stopping the daemon and before installing the older binary. In
 particular, writable downgrade after a config-history v3 row has been published
@@ -1794,6 +1794,8 @@ an over-cap roster; it cannot make an old writer's collisions trustworthy.
 Builds that recognize newer-format history rows (see
 [ADR-0124](../adr/0124-bounded-config-history-retention.md)) list them as
 unreadable and skip recording, with a warning, until they are moved aside.
+For example, v0.87.0 preserves v4 and v5 rows but cannot read them or
+record more history while they remain in the directory.
 
 For a rollback to v0.64.0 that needs an epoch-aware config converted, v0.83.0
 was the last release with the Linux `downgrade-v0.64` action. Extract both
@@ -1847,7 +1849,7 @@ processes is unsupported even when their configuration files differ.
 | `<runtime_state_dir>/commit-confirm-v3-prior.toml` | Fixed v3 raw accepted prior; secret-bearing normalized TOML. Published first. | Until terminal cleanup; safe residue may remain |
 | `<runtime_state_dir>/commit-confirm-v3-metadata.json` | Fixed confidential provenance, digest, and file-identity metadata; no raw TOML. Published after the raw prior. | Until terminal cleanup; safe residue may remain |
 | `<absolute lexical config path>.commit-confirm-locator.json` | Confidential paths/digests and sole v3 pending boot authority; no raw TOML. Published last and checked before candidate contents. | Until durable unlink and parent sync make the transaction terminal |
-| `config-history/*` | Last 20 owner-private v2/v3 JSON rows for `rbgp config history`; newest is index 0. V2 retains secret-bearing TOML up to 10 MiB; larger accepted snapshots receive at-most-64-KiB metadata-only v3 rows without payloads or source rosters. V3 is permanently rollback-ineligible and independent of commit-confirm recovery. Retired TOML files are ignored and retained. V2 records hash but do not archive external sources and are rollback-eligible only when live sources exactly reproduce recorded provenance. | Yes |
+| `config-history/*` | Last 20 owner-private JSON rows for `rbgp config history`; newest is index 0. v2/v4 payloads retain secret-bearing TOML up to 10 MiB and hash external sources without archiving them. Rollback requires matching live sources. Larger snapshots get v3/v5 metadata rows (at most 64 KiB) without payloads, source rosters or rollback capability. v4/v5 add the recorded principal. History is independent of commit-confirm recovery. Retired TOML files are ignored and retained. | Yes |
 | `fib-owned.json` | FIB ownership receipt — which kernel routes the daemon installed (ADR-0061). Used to drain orphan installs on next start. | Yes |
 | `fib-owned.json.stale` | At startup the daemon tries to rename an unreadable, malformed or unsupported FIB receipt here and starts owning nothing. For a changed `[[fib_tables]]` signature it copies the receipt here and keeps the live `fib-owned.json`, so unchanged tables keep their owned routes. Diagnostic only; never read back. | Yes; replaced by the next one |
 | `blackhole-owned.json` | Exact BLACKHOLE prefix authority. Mode `0600`; adoption and deletion require this receipt plus the kernel marker. | Yes |
