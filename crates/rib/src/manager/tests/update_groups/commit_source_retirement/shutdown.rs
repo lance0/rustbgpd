@@ -55,7 +55,11 @@ async fn channel_close_and_begin_close_during_clean_reload() {
             let end = run_shutdown(manager, signal, vec![]);
             assert!(end.manager.pending_clean_policy_transition.is_none());
             let result = response.try_recv().expect("the transition reply");
-            assert!(result.is_ok(), "rows={rows} {signal:?}: {result:?}");
+            assert_eq!(
+                result.unwrap(),
+                crate::update::ExportPolicyCohortOutcome::Committed,
+                "rows={rows} {signal:?}"
+            );
         }
     }
 }

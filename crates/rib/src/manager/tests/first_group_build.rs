@@ -3533,32 +3533,40 @@ async fn shutdown_during_the_first_group_build() {
                         "the waiting policy command is answered"
                     );
                 }
-                let markers: usize = receivers
-                    .iter_mut()
-                    .map(|rx| {
-                        let mut markers = 0;
-                        while let Ok(page) = rx.try_recv() {
-                            markers += page.end_of_rib.len();
+                let mut tables = Vec::new();
+                let mut markers = 0;
+                for rx in &mut receivers {
+                    let mut table = Inventory::default();
+                    while let Ok(page) = rx.try_recv() {
+                        for row in page.announce.iter() {
+                            table.insert(row.prefix, (row.peer, row.local_pref()));
                         }
-                        markers
-                    })
-                    .sum();
-                let table = end
-                    .manager
-                    .group_ribs
-                    .values()
-                    .map(|group| group.table.len())
-                    .max()
-                    .unwrap_or(0);
+                        markers += page.end_of_rib.len();
+                    }
+                    tables.push(table);
+                }
                 let expected_markers = usize::from(case != "discarded_writer") * 2;
                 assert_eq!(
                     markers, expected_markers,
                     "rows={rows} {case} {signal:?}: marker count"
                 );
-                assert!(
-                    markers == 0 || table >= usize::from(rows),
-                    "rows={rows} {case} {signal:?}: markers with an incomplete table ({table})"
-                );
+                let expected = initial_inventory(rows);
+                let mut seen = Inventory::default();
+                for (n, table) in tables.iter().enumerate() {
+                    if !table.is_empty() {
+                        assert_eq!(
+                            table, &expected,
+                            "rows={rows} {case} {signal:?}: member {n} table"
+                        );
+                        seen.extend(table.iter().map(|(key, value)| (*key, *value)));
+                    }
+                }
+                if expected_markers > 0 {
+                    assert_eq!(
+                        seen, expected,
+                        "rows={rows} {case} {signal:?}: the received routes"
+                    );
+                }
             }
         }
     }

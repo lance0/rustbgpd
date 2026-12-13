@@ -745,7 +745,10 @@ async fn runtime_cancellation_of_a_replay_leaves_no_marker() {
     let actor = tokio::spawn(manager.run_actor());
     tokio::task::yield_now().await;
     actor.abort();
-    let _ = actor.await;
+    let Err(error) = actor.await else {
+        panic!("the cancelled actor must not finish");
+    };
+    assert!(error.is_cancelled());
     let mut actual = Inventory::default();
     let mut markers = 0;
     while let Ok(page) = rx.try_recv() {
