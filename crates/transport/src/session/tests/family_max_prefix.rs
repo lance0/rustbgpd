@@ -417,6 +417,64 @@ async fn gr_replay_vpn_path_block_preserves_the_admitted_sibling() {
     assert_eq!(withdrawn, [key]);
 }
 
+/// Mutant: a family whose withheld keys do not reach its withdrawals keeps the
+/// previous connection's stale path until End-of-RIB.
+#[tokio::test]
+async fn gr_replay_block_withdraws_withheld_keys_of_every_family() {
+    for family in PrefixLimitFamily::ALL {
+        let labeled_or_vpn = matches!(family.afi_safi().1, Safi::MplsVpn | Safi::LabeledUnicast);
+        for path_cap in [false, true] {
+            if path_cap && !labeled_or_vpn {
+                continue;
+            }
+            let config = if path_cap {
+                mode_config(MaxPrefixAction::Block)
+            } else {
+                family_config(family, 1, MaxPrefixAction::Block)
+            };
+            let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+            install_family_session(&mut session, family, path_cap);
+            enable_replay(&mut session, family);
+            let update = if path_cap {
+                session.config.peer.paths_limit_receive_max = 1;
+                family_update(family, &[(1, 1), (1, 2)], &[], true)
+            } else {
+                announce(family, &[1, 2])
+            };
+            session.process_update(update).await;
+            let counts = match rx.try_recv().unwrap() {
+                RibUpdate::RoutesReceived {
+                    flowspec_announced,
+                    flowspec_withdrawn,
+                    evpn_announced,
+                    evpn_withdrawn,
+                    ..
+                } => (
+                    flowspec_announced.len() + evpn_announced.len(),
+                    flowspec_withdrawn.len() + evpn_withdrawn.len(),
+                ),
+                RibUpdate::VpnRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                RibUpdate::LabeledRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                RibUpdate::RtcRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                _ => panic!("{family:?}: expected a route delivery"),
+            };
+            assert_eq!(counts, (1, 1), "{family:?} path_cap={path_cap}");
+        }
+    }
+}
+
 /// Mutant: skipping the family admission seam installs the over-limit route
 /// (usage 3, delivered to the RIB); blocking already-accepted identities drops
 /// the attribute change; never ending the episode sends no ROUTE-REFRESH.
