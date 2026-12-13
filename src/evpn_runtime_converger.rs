@@ -289,6 +289,12 @@ pub(crate) struct EvpnRuntimeReloadApply {
     apply_lock: Arc<tokio::sync::Mutex<()>>,
     converger: Arc<dyn DaemonEvpnRuntimeConverger>,
     committed_config: Arc<Mutex<Config>>,
+    /// Coordinator generation at which the running model and
+    /// [`Self::committed_config`] last matched. A partly applied change (a
+    /// decomposed step, API call, or reload that failed mid-way) leaves it
+    /// behind the live generation, so a later reload knows the model needs
+    /// repair even when its table text matches the file again.
+    last_complete_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Standalone/test fallback without the accepted-config watch. API
     /// candidates never become source authority.
     source_limits: Arc<Mutex<crate::config::CandidateSourceLimits>>,
@@ -341,6 +347,30 @@ impl EvpnRuntimeReloadApply {
         converger: Arc<dyn DaemonEvpnRuntimeConverger>,
         committed_config: Config,
     ) -> Self {
+        // The stored generation is only trustworthy when the supplied
+        // committed config still resolves to the coordinator's model. A
+        // caller that builds this after a partial change (a test, or a
+        // future late wiring) supplies a config the coordinator has already
+        // left; seed `0` — never a real generation — so the next reload
+        // repairs instead of trusting a generation the config never reached.
+        let committed_candidate =
+            evpn_runtime_candidate_from_config(&committed_config, &AutoLacpEsis::default());
+        let last_complete_generation = {
+            let coordinator = coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let model = coordinator.model();
+            let matches = committed_candidate.is_ok_and(|candidate| {
+                model.instances() == candidate.instances()
+                    && model.ip_vrfs() == candidate.ip_vrfs()
+                    && model.ethernet_segments() == candidate.ethernet_segments()
+            });
+            Arc::new(std::sync::atomic::AtomicU64::new(if matches {
+                model.generation().as_u64()
+            } else {
+                0
+            }))
+        };
         Self {
             coordinator,
             apply_lock,
@@ -349,6 +379,7 @@ impl EvpnRuntimeReloadApply {
             accepted_source: None,
             candidate_loads: Arc::new(tokio::sync::Semaphore::new(MAX_EVPN_CANDIDATE_LOADS)),
             committed_config: Arc::new(Mutex::new(committed_config)),
+            last_complete_generation,
             forwarding_state: None,
             es_link_bindings_tx: None,
             core_isolation_tx: None,
@@ -440,6 +471,23 @@ impl EvpnRuntimeReloadApply {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         copy_evpn_runtime_fields(target, &committed);
+    }
+
+    /// Whether the running model has moved past the last full commit: an
+    /// earlier apply or repair left part of a change applied and never
+    /// restored it. Only a later successful apply clears it.
+    pub(crate) fn needs_repair(&self) -> bool {
+        let current = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model()
+            .generation()
+            .as_u64();
+        current
+            != self
+                .last_complete_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn committed_config_locked(&self) -> Config {
@@ -710,10 +758,15 @@ impl EvpnRuntimeReloadApply {
         })
     }
 
+    /// Converge `config` when it changes the EVPN tables or when a partial
+    /// change still needs repair. `svd_pinned` keeps today's behavior for a
+    /// reload whose SVD binding change requires a restart: the EVPN model is
+    /// pinned to the committed config and is not repaired here.
     pub(crate) async fn apply_config_if_changed<F, M>(
         &self,
         config: &Config,
         changed: F,
+        svd_pinned: bool,
         begin_mutation: M,
     ) -> EvpnRuntimeReloadAttempt
     where
@@ -727,7 +780,8 @@ impl EvpnRuntimeReloadApply {
         let join = tokio::spawn(async move {
             let _apply_guard = this.apply_lock.lock().await;
             let baseline = this.committed_config_locked();
-            if !changed(&config, &baseline) {
+            let changed_now = changed(&config, &baseline);
+            if !changed_now && (svd_pinned || !this.needs_repair()) {
                 // The EVPN model holds, but the on-disk config may still
                 // have moved its policy directories or credential files.
                 this.set_source_limits(&config);
@@ -735,6 +789,16 @@ impl EvpnRuntimeReloadApply {
                     baseline,
                     terminal: EvpnRuntimeReloadTerminal::Unchanged,
                 };
+            }
+            if !changed_now {
+                // The file matches the committed config, but the running
+                // model still holds the committed part of an earlier failed
+                // change. Converge the file anyway so the model goes back
+                // to what it describes.
+                tracing::info!(
+                    "reload: EVPN runtime tables are unchanged, but the running model still \
+                     holds part of an earlier failed change; converging it back to the file"
+                );
             }
 
             let before = match this.reload_state() {
@@ -934,6 +998,23 @@ impl EvpnRuntimeReloadApply {
             && !self.converger.segment_closed_for_shutdown()
         {
             self.converger.restore_link_drain(prior);
+        }
+        // A successful apply is the only point where the running model and
+        // the committed config agree again. Record the generation the model
+        // settled on; a decomposed apply that failed above returns `Err` and
+        // leaves the stored generation behind, so the next reload repairs
+        // the remainder (a no-op `Ok` clears a repairable partial too, since
+        // the committed config then adopts the running model).
+        if result.is_ok() && !validate_only {
+            let generation = self
+                .coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model()
+                .generation()
+                .as_u64();
+            self.last_complete_generation
+                .store(generation, std::sync::atomic::Ordering::SeqCst);
         }
         result
     }

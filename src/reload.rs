@@ -2952,6 +2952,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     }
     let dynamic_neighbors_changed = new_config.dynamic_neighbors != current.dynamic_neighbors;
     let evpn_runtime_pending = !svd_pinned && evpn_runtime_changed(&new_config, current);
+    // A repair is not an EVPN table change: it must not enter
+    // `evpn_runtime_pending`, which also decides the route and would reject a
+    // neighbor or policy reload. The sequential path still plans the step,
+    // because `apply_config_if_changed` converges the pending repair there.
+    let evpn_repair_pending =
+        !svd_pinned && evpn_runtime_apply.is_some_and(EvpnRuntimeReloadApply::needs_repair);
     // The listener inbound-auth inventory is config-derived, so the family
     // is known even where no listener handle is attached; only the
     // replacement itself needs the handle.
@@ -3140,7 +3146,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 if listener_replacement.is_some() {
                     trace.plan("listener_auth.apply", "[neighbors]");
                 }
-                if evpn_runtime_pending && evpn_runtime_apply.is_some() {
+                if (evpn_runtime_pending || evpn_repair_pending) && evpn_runtime_apply.is_some() {
                     trace.plan("evpn_runtime.apply", "[[evpn_instances]]");
                 }
                 if rib_tx.is_some()
@@ -3280,6 +3286,15 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             );
         }
         config::SighupReloadRoute::Generation => {
+            if let Some(apply) = evpn_runtime_apply
+                && apply.needs_repair()
+            {
+                warn!(
+                    "EVPN runtime still holds part of an earlier failed change; this \
+                     reload's generation path does not touch it. Reload the EVPN runtime \
+                     config without other changes to repair it."
+                );
+            }
             return Box::pin(reload_generation_route(
                 &mut progress,
                 current,
@@ -3516,6 +3531,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             .apply_config_if_changed(
                 &new_config,
                 move |new, live| !svd_pinned && evpn_runtime_changed(new, live),
+                svd_pinned,
                 move || {
                     if let Some(operation) = evpn_operation.as_ref() {
                         operation.advance_phase(RuntimeConfigSettlementPhase::Mutating);
@@ -5506,7 +5522,8 @@ log_format = "json"
             // +1: the static TCP-AO pin test loads its prior.
             // +1: the pinned-TCP-AO hot-global test loads its prior.
             // +1: the unchanged-maxima generation loads its prior.
-            (concat!("load_tier", "_test_config("), 42),
+            // +2: the partial-repair reload tests load their initial file.
+            (concat!("load_tier", "_test_config("), 44),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
             (concat!("load_tier", "_test_toml("), 13),
@@ -7214,6 +7231,194 @@ local_vtep_ip = "10.0.0.1"
                 .get(removed)
                 .is_none(),
             "SIGHUP file state should converge the committed EVPN runtime model"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// One L2VNI and one Ethernet Segment with its link binding.
+    const EVPN_ONE_ES_TOML: &str = r#"
+[global]
+asn = 65000
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[evpn_instances]]
+vni = 100
+rd = "65000:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.1"
+
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:01"
+member_vnis = [100]
+originator_ip = "10.0.0.1"
+interface = "bond0"
+"#;
+
+    /// A mixed edit that decomposes into three steps: delete the segment,
+    /// redefine L2VNI 100, add L2VNI 200.
+    const EVPN_MIXED_DECOMPOSED_TOML: &str = r#"
+[global]
+asn = 65000
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[evpn_instances]]
+vni = 100
+rd = "65000:101"
+route_targets = ["65000:101"]
+local_vtep_ip = "10.0.0.1"
+
+[[evpn_instances]]
+vni = 200
+rd = "65000:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.1"
+"#;
+
+    fn decomposed_second_step_failure()
+    -> crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError {
+        crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::KnownDivergence(
+            rustbgpd_evpn::EvpnRuntimeConvergeError::new("second decomposed step failed"),
+        )
+    }
+
+    /// Run the mixed candidate endpoint-to-endpoint over `initial` and leave
+    /// the first decomposed step committed.
+    async fn leave_a_partial_decomposed_apply(
+        apply: &crate::evpn_runtime_converger::EvpnRuntimeReloadApply,
+    ) {
+        let mixed = load_config_from_toml("reload-evpn-mixed", EVPN_MIXED_DECOMPOSED_TOML);
+        apply
+            .apply_config(&mixed)
+            .await
+            .expect_err("the second decomposed step must fail");
+        assert!(apply.needs_repair());
+    }
+
+    #[tokio::test]
+    async fn reload_of_the_original_file_repairs_a_partial_evpn_runtime_apply() {
+        let path = unique_temp_path("reload-evpn-partial-repair");
+        std::fs::write(&path, EVPN_ONE_ES_TOML).unwrap();
+        let initial = load_tier_test_config(&path);
+        let live_grpc_tcp = initial.global.telemetry.grpc_tcp.clone();
+        let live_grpc_uds = initial.global.telemetry.grpc_uds.clone();
+        let (apply, coordinator) = evpn_reload_apply_sequence(
+            &initial,
+            vec![Ok(()), Err(decomposed_second_step_failure())],
+        );
+        let original = coordinator.lock().unwrap().model().clone();
+        leave_a_partial_decomposed_apply(&apply).await;
+        let partial = coordinator.lock().unwrap().model().clone();
+        assert_ne!(partial, original, "the first step must have committed");
+
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let returned = reload_config(
+            path.to_str().unwrap(),
+            &initial,
+            live_grpc_tcp.as_ref(),
+            live_grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            None,
+            Some(&apply),
+        )
+        .await
+        .expect("reloading the original file must repair the partial model");
+
+        assert!(!apply.needs_repair());
+        assert_eq!(returned.evpn_instances, initial.evpn_instances);
+        let repair = coordinator.lock().unwrap().model().clone();
+        assert_eq!(
+            repair.instances(),
+            original.instances(),
+            "the running model must match the file again"
+        );
+        assert_eq!(repair.ip_vrfs(), original.ip_vrfs());
+        assert_eq!(repair.ethernet_segments(), original.ethernet_segments());
+        assert_ne!(repair.generation(), partial.generation());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn generation_reload_warns_about_a_pending_evpn_repair() {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let path = unique_temp_path("reload-evpn-partial-generation-warn");
+        std::fs::write(&path, EVPN_ONE_ES_TOML).unwrap();
+        let initial = load_tier_test_config(&path);
+        let live_grpc_tcp = initial.global.telemetry.grpc_tcp.clone();
+        let live_grpc_uds = initial.global.telemetry.grpc_uds.clone();
+        let (apply, _coordinator) = evpn_reload_apply_sequence(
+            &initial,
+            vec![Ok(()), Err(decomposed_second_step_failure())],
+        );
+        leave_a_partial_decomposed_apply(&apply).await;
+
+        // A neighbor add takes the generation route and leaves the EVPN
+        // tables (and the pending repair) alone.
+        std::fs::write(
+            &path,
+            format!(
+                "{EVPN_ONE_ES_TOML}\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n"
+            ),
+        )
+        .unwrap();
+
+        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let (internal_tx, internal_handle) =
+            spawn_generation_mock(vec![GenerationReply::Applied], None);
+        let outcome = reload_config_recorded_with_internal(
+            path.to_str().unwrap(),
+            &initial,
+            live_grpc_tcp.as_ref(),
+            live_grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            Some(&internal_tx),
+            None,
+            Some(&apply),
+            None,
+            None,
+        )
+        .await;
+        drop(internal_tx);
+        let _calls = internal_handle.await.unwrap();
+
+        assert!(
+            outcome.is_some(),
+            "a pending EVPN repair must not reject a neighbor reload: {outcome:?}"
+        );
+        assert!(
+            apply.needs_repair(),
+            "the generation route does not touch the EVPN runtime"
+        );
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("EVPN runtime still holds part of an earlier failed change"),
+            "the reload must warn about the pending repair; captured: {log}"
         );
         std::fs::remove_file(&path).ok();
     }

@@ -231,6 +231,7 @@ async fn reload_classifier_reports_transport_and_join_uncertainty_as_ambiguous()
         .apply_config_if_changed(
             &candidate,
             |_, _| panic!("join-error proof"),
+            false,
             || panic!("join-error must fail before mutation"),
         )
         .await;
@@ -3574,6 +3575,232 @@ async fn binding_only_edit_is_reported_as_applied_and_validated_as_bindings() {
 
 /// A dry run whose plan has row changes keeps the shape message instead of
 /// replacing it with the binding sentence.
+struct FailSecondConverger {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl DaemonEvpnRuntimeConverger for FailSecondConverger {
+    fn converge<'a>(
+        &'a self,
+        _current: &'a rustbgpd_evpn::EvpnRuntimeModel,
+        _candidate: &'a rustbgpd_evpn::EvpnRuntimeCandidate,
+        _plan: &'a rustbgpd_evpn::EvpnRuntimePlan,
+    ) -> DaemonEvpnRuntimeConvergeFuture<'a> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 0 {
+                Ok(())
+            } else {
+                Err(DaemonEvpnRuntimeConvergeError::failed(
+                    "second decomposed step failed",
+                ))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn reload_of_the_original_file_repairs_a_partial_decomposed_apply() {
+    let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
+    );
+    let baseline = load_runtime_test_config(&baseline_toml, "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let original = coordinator.lock().unwrap().model().clone();
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(FailSecondConverger {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        baseline.clone(),
+    );
+    let request = proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: crate::test_support::tier_authorized_uds_test_config(
+            decomposer_mixed_candidate_toml(),
+        ),
+        validate_only: false,
+    };
+    assert!(apply.apply_request(&request, None).await.is_err());
+    let partial = coordinator.lock().unwrap().model().clone();
+    assert_ne!(partial, original, "the first step must have committed");
+
+    let reload = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline.clone(),
+    );
+    let attempt = reload
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(
+        coordinator.lock().unwrap().model() == &original
+            || !matches!(attempt.terminal, EvpnRuntimeReloadTerminal::Unchanged),
+        "reload of the original file reported {:?} and left a partial model {:?}",
+        attempt.terminal,
+        coordinator.lock().unwrap().model()
+    );
+}
+
+/// Baseline with one L2VNI and one Ethernet Segment, extended with the
+/// interface binding so the config passes full validation.
+fn decomposer_baseline_toml() -> String {
+    l2vni_one_es_runtime_candidate_toml().replace(
+        "originator_ip = \"10.0.0.1\"",
+        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
+    )
+}
+
+fn mixed_candidate_request() -> proto::ApplyEvpnRuntimeRequest {
+    proto::ApplyEvpnRuntimeRequest {
+        candidate_toml: crate::test_support::tier_authorized_uds_test_config(
+            decomposer_mixed_candidate_toml(),
+        ),
+        validate_only: false,
+    }
+}
+
+/// Apply the mixed candidate over `baseline` through the API path, with a
+/// converger that fails its second accepted step, and return the apply
+/// instance so the caller can inspect the pending repair.
+async fn partial_decomposed_apply(
+    coordinator: &Arc<Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>>,
+    baseline: &Config,
+) -> EvpnRuntimeReloadApply {
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(ShapeCheckingConverger::failing_on(2)),
+        baseline.clone(),
+    );
+    assert!(
+        apply
+            .apply_request(&mixed_candidate_request(), None)
+            .await
+            .is_err(),
+        "the second decomposed step must fail"
+    );
+    assert!(apply.needs_repair(), "the first step stays applied");
+    apply
+}
+
+#[tokio::test]
+async fn successful_api_apply_clears_a_partial_decomposed_repair() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let apply = partial_decomposed_apply(&coordinator, &baseline).await;
+
+    let response = apply
+        .apply_request(&mixed_candidate_request(), None)
+        .await
+        .expect("retrying the same candidate converges the remaining steps");
+    assert_eq!(
+        response.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyCommitted as i32
+    );
+    assert!(
+        !apply.needs_repair(),
+        "a successful full apply matches the committed config again"
+    );
+}
+
+/// Fails every converge and counts the attempts.
+struct CountingFailConverger {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DaemonEvpnRuntimeConverger for CountingFailConverger {
+    fn converge<'a>(
+        &'a self,
+        _current: &'a rustbgpd_evpn::EvpnRuntimeModel,
+        _candidate: &'a rustbgpd_evpn::EvpnRuntimeCandidate,
+        _plan: &'a rustbgpd_evpn::EvpnRuntimePlan,
+    ) -> DaemonEvpnRuntimeConvergeFuture<'a> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err(DaemonEvpnRuntimeConvergeError::failed("repair failed")) })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_repair_stays_pending_for_the_next_reload() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    partial_decomposed_apply(&coordinator, &baseline).await;
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let repair = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(CountingFailConverger {
+            calls: calls.clone(),
+        }),
+        baseline.clone(),
+    );
+    let first = repair
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(
+        !matches!(first.terminal, EvpnRuntimeReloadTerminal::Unchanged),
+        "the pending repair must be attempted"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(repair.needs_repair(), "a failed repair stays pending");
+
+    let second = repair
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(
+        !matches!(second.terminal, EvpnRuntimeReloadTerminal::Unchanged),
+        "the next reload must try the repair again"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both reloads reached the converger"
+    );
+}
+
+#[tokio::test]
+async fn validate_only_does_not_clear_a_pending_repair() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    partial_decomposed_apply(&coordinator, &baseline).await;
+
+    let repair = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline.clone(),
+    );
+    assert!(repair.needs_repair());
+
+    let mut dry_run = mixed_candidate_request();
+    dry_run.validate_only = true;
+    let response = repair
+        .apply_request(&dry_run, None)
+        .await
+        .expect("the mixed candidate validates against the partial model");
+    assert_eq!(
+        response.outcome,
+        proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
+    );
+    assert!(
+        repair.needs_repair(),
+        "a dry run must not clear the pending repair"
+    );
+
+    let attempt = repair
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(matches!(
+        attempt.terminal,
+        EvpnRuntimeReloadTerminal::Applied(_)
+    ));
+    assert!(!repair.needs_repair());
+}
+
 #[tokio::test]
 async fn binding_change_beside_a_decomposed_plan_keeps_both_messages() {
     let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
@@ -4645,7 +4872,7 @@ async fn unchanged_evpn_reload_still_refreshes_the_source_authority() {
         baseline,
     );
     let attempt = apply
-        .apply_config_if_changed(&reloaded, |_, _| false, || {})
+        .apply_config_if_changed(&reloaded, |_, _| false, false, || {})
         .await;
     assert!(matches!(
         attempt.terminal,
@@ -4777,6 +5004,7 @@ async fn reload_apply_dropped_mid_converge_still_commits_and_advances_baseline()
             .apply_config_if_changed(
                 &candidate,
                 |_, _| true,
+                false,
                 move || phase.store(true, std::sync::atomic::Ordering::SeqCst),
             )
             .await
@@ -4847,7 +5075,7 @@ async fn committed_config_advance_republishes_es_link_bindings() {
 
     // Bind: SIGHUP-shaped apply commits the binding and republishes.
     let attempt = reload_apply
-        .apply_config_if_changed(&bound, evpn_runtime_changed_for_test, || {
+        .apply_config_if_changed(&bound, evpn_runtime_changed_for_test, false, || {
             panic!("planner no-op must remain preflight")
         })
         .await;
@@ -4867,7 +5095,7 @@ async fn committed_config_advance_republishes_es_link_bindings() {
     // Unbind: removing the keys republishes the empty map.
     let unbound = load_runtime_test_config(l2vni_one_es_runtime_candidate_toml(), "test candidate");
     let attempt = reload_apply
-        .apply_config_if_changed(&unbound, evpn_runtime_changed_for_test, || {
+        .apply_config_if_changed(&unbound, evpn_runtime_changed_for_test, false, || {
             panic!("planner no-op must remain preflight")
         })
         .await;
@@ -4915,7 +5143,7 @@ async fn committed_config_advance_republishes_core_isolation() {
     let changed =
         |new: &Config, current: &Config| new.evpn_core_isolation != current.evpn_core_isolation;
     let attempt = reload_apply
-        .apply_config_if_changed(&enabled, changed, || {
+        .apply_config_if_changed(&enabled, changed, false, || {
             panic!("planner no-op must remain preflight")
         })
         .await;
@@ -10965,6 +11193,7 @@ local_vtep_ip = "10.0.0.1"
         .apply_config_if_changed(
             &candidate,
             |_, _| true,
+            false,
             move || phase.store(true, std::sync::atomic::Ordering::SeqCst),
         )
         .await;
@@ -11049,7 +11278,7 @@ async fn sighup_classification_matches_live_apply_for_ready_auto_lacp_segment() 
             )
             .with_auto_lacp_esis(esis);
             let attempt = apply
-                .apply_config_if_changed(&candidate, evpn_runtime_changed_for_test, || {})
+                .apply_config_if_changed(&candidate, evpn_runtime_changed_for_test, false, || {})
                 .await;
             let live_rejected = match attempt.terminal {
                 EvpnRuntimeReloadTerminal::Applied(_) => false,
