@@ -3390,9 +3390,6 @@ impl InMemoryHandle {
             .insert((vni, vlan, mac));
     }
 
-    /// Omit `(l3vxlan_ifindex, router_mac)` from the next full L3 census dump
-    /// while leaving the row intact in the simulated kernel (modelling a Linux
-    /// `AF_BRIDGE` dump that silently skips a live row without `NLM_F_DUMP_INTR`).
     /// Hide a route from the next adoption census while leaving the
     /// simulated kernel row in place, like a full read that skipped it.
     pub fn omit_l3_route_from_next_census(&self, table_id: u32, prefix: EvpnIpPrefixValue) {
@@ -3403,6 +3400,9 @@ impl InMemoryHandle {
             .insert((table_id, prefix));
     }
 
+    /// Omit `(l3vxlan_ifindex, router_mac)` from the next full L3 census dump
+    /// while leaving the row intact in the simulated kernel (modelling a Linux
+    /// `AF_BRIDGE` dump that silently skips a live row without `NLM_F_DUMP_INTR`).
     pub fn omit_l3_vxlan_fdb_in_next_dump(&self, l3vxlan_ifindex: u32, router_mac: MacAddress) {
         self.state
             .lock()

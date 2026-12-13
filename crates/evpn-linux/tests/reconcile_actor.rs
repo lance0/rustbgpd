@@ -11981,6 +11981,14 @@ async fn first_install_actor_keeps_hidden_foreign_route() {
             .map(|row| row.next_hop),
         Some(ipa("10.0.0.2"))
     );
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert!(
+        !h.handle.l3_routes().contains_key(&(L3_TABLE_ID, p1)),
+        "the receipt must authorize a withdrawal"
+    );
     h.shutdown().await;
 }
 
