@@ -2828,7 +2828,7 @@ RTC accepts `ADDRESS_FAMILY_UNSPECIFIED` (0) or
 rather than IP prefixes or RDs: optional `origin_as_filter` and exact full
 `/96` `route_target_filter` (`RT:65000:1`, numeric ASN or IPv4 administrator),
 or `0x` plus 16 raw hexadecimal digits. Raw input must encode a Route Target
-extended community; it preserves the administrator encoding. Default and
+or ES-Import extended community; it preserves the administrator encoding. Default and
 partial RTC memberships remain visible without that full-target filter.
 
 VPN and labeled-unicast `extended_communities` strings and the RTC

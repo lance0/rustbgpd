@@ -1965,12 +1965,14 @@ fn parse_rtc_page_key(value: &str) -> Result<rustbgpd_rib::RtcRouteQueryKey, Sta
     let [origin, rt, length, peer, path] = parts.as_slice() else {
         return Err(invalid());
     };
+    let nlri = rustbgpd_wire::RtcNlri::new(
+        origin.parse().map_err(|_| invalid())?,
+        rt.parse().map_err(|_| invalid())?,
+        length.parse().map_err(|_| invalid())?,
+    )
+    .map_err(|_| invalid())?;
     Ok((
-        rustbgpd_wire::RtcNlri {
-            origin_as: origin.parse().map_err(|_| invalid())?,
-            route_target_bits: rt.parse().map_err(|_| invalid())?,
-            prefix_len: length.parse().map_err(|_| invalid())?,
-        },
+        nlri,
         peer.parse().map_err(|_| invalid())?,
         path.parse().map_err(|_| invalid())?,
     ))
@@ -7999,6 +8001,25 @@ mod tests {
         let entry = route_to_proto(&route, false);
         assert!(!entry.stale);
         assert!(!entry.llgr_stale);
+    }
+
+    #[test]
+    fn rtc_page_cursor_accepts_only_valid_lengths() {
+        let peer = rustbgpd_rib::PageSource::of(rustbgpd_rib::PeerId::from_addr(
+            "192.0.2.1".parse().unwrap(),
+        ));
+        for length in [0u8, 32, 48, 96] {
+            let nlri = rustbgpd_wire::RtcNlri::new(65000, 0x0002_FDE9_0000_0064, length).unwrap();
+            let cursor = format!(
+                "{}~{}~{}~{peer}~7",
+                nlri.origin_as, nlri.route_target_bits, nlri.prefix_len
+            );
+            assert_eq!(parse_rtc_page_key(&cursor).unwrap(), (nlri, peer, 7));
+        }
+        for length in [31u8, 97] {
+            let cursor = format!("65000~169869312000100~{length}~{peer}~7");
+            assert!(parse_rtc_page_key(&cursor).is_err(), "length {length}");
+        }
     }
 
     #[test]
