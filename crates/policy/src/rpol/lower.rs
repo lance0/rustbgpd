@@ -61,6 +61,7 @@ use crate::engine::{
     encode_route_extended_community,
 };
 use crate::eval::{arith, clamp};
+use crate::ir::AddressField;
 use crate::ir::{
     Cmp, CommunitySetRef, CompiledChain, CompiledPolicy, DatasetId, DatasetProbe, DatasetSlot,
     ForEachNode, LoopSource, MatchExpr, PolicySource, RegexId, SetId, Term, TermAction,
@@ -1166,6 +1167,8 @@ impl<'a> Lowerer<'a> {
                 if self.file.dataset(&set.node).is_some() {
                     let probe = match resolve_field(field).expect("typechecked") {
                         Field::Prefix => DatasetProbe::Prefix,
+                        Field::NextHop => DatasetProbe::Address(AddressField::NextHop),
+                        Field::PeerAddress => DatasetProbe::Address(AddressField::Peer),
                         Field::OriginAs => DatasetProbe::OriginAs,
                         Field::PathScalar(field) => DatasetProbe::AsPath(field),
                         Field::PeerAsn => DatasetProbe::PeerAs,
@@ -1183,6 +1186,13 @@ impl<'a> Lowerer<'a> {
                 }
                 match resolve_field(field).expect("typechecked") {
                     Field::Prefix => MatchExpr::PrefixInSet(self.prefix_set_ids[&set.node]),
+                    Field::NextHop => MatchExpr::AddressInSet(
+                        AddressField::NextHop,
+                        self.prefix_set_ids[&set.node],
+                    ),
+                    Field::PeerAddress => {
+                        MatchExpr::AddressInSet(AddressField::Peer, self.prefix_set_ids[&set.node])
+                    }
                     Field::OriginAs => MatchExpr::OriginAsInSet(self.asn_set_ids[&set.node]),
                     Field::PathScalar(field) => {
                         MatchExpr::AsPathInSet(field, self.asn_set_ids[&set.node])

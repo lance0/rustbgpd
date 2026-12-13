@@ -430,6 +430,26 @@ pub(crate) fn exec_bind(
     Ok(())
 }
 
+impl crate::ir::AddressField {
+    pub(crate) fn read(self, ctx: &RouteContext<'_>) -> Option<std::net::IpAddr> {
+        match self {
+            Self::NextHop => ctx.next_hop,
+            Self::Peer => ctx.peer_address,
+        }
+    }
+
+    fn matches(self, ctx: &RouteContext<'_>, set: &crate::sets::PrefixSet) -> bool {
+        use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
+        use std::net::IpAddr;
+        self.read(ctx).is_some_and(|addr| {
+            set.matches(match addr {
+                IpAddr::V4(addr) => Prefix::V4(Ipv4Prefix::new(addr, 32)),
+                IpAddr::V6(addr) => Prefix::V6(Ipv6Prefix::new(addr, 128)),
+            })
+        })
+    }
+}
+
 impl AsPathField {
     pub(crate) fn read(self, ctx: &RouteContext<'_>) -> Option<u32> {
         match self {
@@ -2528,6 +2548,9 @@ impl CompiledChain {
                     return false;
                 };
                 match (probe, &snapshot.data) {
+                    (DatasetProbe::Address(field), DatasetData::Prefix(set)) => {
+                        field.matches(ctx, set)
+                    }
                     (DatasetProbe::Prefix, DatasetData::Prefix(set)) => {
                         ctx.prefix.is_some_and(|candidate| set.matches(candidate))
                     }
@@ -2613,6 +2636,9 @@ impl CompiledChain {
             MatchExpr::PrefixNe { prefix, ge, le } => ctx
                 .prefix
                 .is_some_and(|candidate| !prefix_entry_matches(*prefix, *ge, *le, candidate)),
+            MatchExpr::AddressInSet(field, id) => {
+                field.matches(ctx, &self.prefix_sets[id.0 as usize])
+            }
             MatchExpr::PrefixInSet(id) => ctx
                 .prefix
                 .is_some_and(|candidate| self.prefix_sets[id.0 as usize].matches(candidate)),

@@ -354,7 +354,8 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
 ```
 
 Guards reference a dataset **exactly like a set of its kind** —
-`route.prefix in bogons`, `route.origin-as in customers`,
+`route.prefix in bogons`, `route.next-hop in loopbacks`,
+`peer.address in clients`, `route.origin-as in customers`,
 `route.as-path.first in customers`, `route.as-path.unique-len in lengths`,
 `peer.asn in customers`, `route.communities in scrub-tags`, and the
 binding/parameter forms `<binding> in customers`. Probes run the same
@@ -724,7 +725,8 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.local-pref >= 200`, `route.med <= 50` | u32 comparisons; `==`/`!=` also allowed |
 | `route.med + 50 >= threshold`, `route.as-path.len * 10 >= route.med` | saturating-arithmetic comparison (see "Saturating u32 value expressions"); a missing operand makes it false |
 | `exists route.origin-as` | the route carries the value; also `route.as-path.first`, `route.as-path.unique-len`, `peer.asn`, `route.med`, `route.local-pref` and `route.next-hop` (see "Conditions never fail") |
-| `route.next-hop == 10.0.0.1` | next-hop equality (`==`/`!=` only) |
+| `route.next-hop == 10.0.0.1` | next-hop equality (`==` or `!=`) |
+| `route.next-hop in loopbacks` | resolved next hop as a host prefix in a prefix-set |
 | `route.next-hop == peer.address` | strict next-hop — the one field-vs-field comparison; reads peer identity, so an export chain using it makes the peer ineligible for update-group sharing (`policy_peer_context`) |
 | `route.rpki == invalid` | RPKI origin validation state |
 | `route.aspa == unknown` | ASPA verification state |
@@ -732,9 +734,24 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.evpn-route-type == 2` | EVPN route type (integer literal 1–6, RFC 7432 §7 / RFC 9136 / RFC 9251; `==`/`!=` only) |
 | `route.family == ipv4-unicast` | typed AFI/SAFI route family (`==`/`!=` only); route-context-only, so it never disqualifies update-group sharing |
 | `peer.address == 192.0.2.1` | evaluation-peer address |
+| `peer.address in clients` | evaluation peer as a host prefix in a prefix-set; on export this prevents update-group sharing (`policy_peer_context`) |
 | `peer.asn == 65010` | evaluation-peer ASN (`==`/`!=` only) |
 | `peer.group == "leaf"` | evaluation-peer group name |
 | `apply(other-policy)` / `apply(p(42))` | policy-as-predicate (below) |
+
+**Address membership.** `route.next-hop in NAME` and `peer.address in NAME`
+look up a /32 or /128, not the route's destination. For example,
+`10.0.0.0/8 le 32` matches `10.1.2.3`, but `10.0.0.0/8` alone does not.
+Address families must agree: an IPv4-mapped IPv6 address is still IPv6.
+An absent address does not match. Write `!(route.next-hop in NAME)` for
+“not in”; it matches an absent next hop. Add `exists route.next-hop &&`
+if a next hop is required.
+
+The lookup uses the same next hop as equality, including a resolved
+link-local address. A two-address IPv6 next hop contributes only its
+resolved primary address, never a second lookup for its companion.
+Peer prefix membership selects addresses across all interfaces, so it
+cannot distinguish peers that share a link-local address.
 
 `peer.address` comparisons (`==` and `!=`) reject IPv6 link-local addresses,
 including values passed through `ip` parameters. The same address can identify
@@ -2770,6 +2787,8 @@ and the
 | RPL | `.rpol` |
 |---|---|
 | `prefix-set NAME` with `ge`/`le`, `destination in NAME` | `prefix-set NAME { ... }`, `route.prefix in NAME` |
+| `next-hop in NAME` | `route.next-hop in NAME` (allow /32 or /128 in the prefix-set) |
+| `source in NAME` | `peer.address in NAME` (on export, the receiving peer) |
 | `as-path originates-from '64500'` | `route.origin-as == 64500`, or `route.origin-as in <asn-set>` for many ASNs |
 | `as-path length ge 50` | `route.as-path.len >= 50` |
 | `as-path neighbor-is '65001'` | `route.as-path.first == 65001` |
@@ -3548,6 +3567,7 @@ settles these cases:
 | `ast.test.with.without.prepend` | v1 | `with without prepend` |
 | `ir.guard.true` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.prefix-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
+| `ir.guard.address-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.prefix-eq` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.prefix-ne` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.community-contains` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |

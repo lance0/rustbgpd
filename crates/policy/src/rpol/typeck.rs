@@ -2485,7 +2485,9 @@ impl<'a> Checker<'a> {
             Expr::In { field, set } => {
                 if let Some(ty) = scope.typed_param(&set.node) {
                     let wanted: &[ParamType] = match resolve_field(field) {
-                        Ok(Field::Prefix) => &[ParamType::PrefixSet],
+                        Ok(Field::Prefix | Field::NextHop | Field::PeerAddress) => {
+                            &[ParamType::PrefixSet]
+                        }
                         Ok(
                             Field::Communities
                             | Field::LargeCommunities
@@ -3280,7 +3282,7 @@ impl<'a> Checker<'a> {
         // declared kind; a wrong-kind dataset is the same class of
         // error as a wrong-kind set.
         let expected_kind = match resolved {
-            Field::Prefix => Some(DatasetKind::Prefix),
+            Field::Prefix | Field::NextHop | Field::PeerAddress => Some(DatasetKind::Prefix),
             Field::Communities
             | Field::LargeCommunities
             | Field::ExtCommunities
@@ -3308,10 +3310,14 @@ impl<'a> Checker<'a> {
         match resolved {
             // Right-kind datasets are valid `in` targets (LAN-305), so
             // they are suggestion candidates alongside the sets.
-            Field::Prefix => self.check_set_reference(
+            Field::Prefix | Field::NextHop | Field::PeerAddress => self.check_set_reference(
                 set,
                 "prefix-set",
-                "`route.prefix in` needs a prefix-set",
+                match resolved {
+                    Field::NextHop => "`route.next-hop in` needs a prefix-set",
+                    Field::PeerAddress => "`peer.address in` needs a prefix-set",
+                    _ => "`route.prefix in` needs a prefix-set",
+                },
                 self.file
                     .prefix_sets
                     .iter()
@@ -3359,7 +3365,7 @@ impl<'a> Checker<'a> {
                     "`in` tests set membership",
                 )
                 .with_note(
-                    "`in` works on route.prefix (prefix-sets), community lists \
+                    "`in` works on route.prefix / route.next-hop / peer.address (prefix-sets), community lists \
                      (community-sets), and route.origin-as / peer.asn / route.as-path.first / \
                      route.as-path.unique-len (asn-sets)",
                 ),
