@@ -4053,6 +4053,30 @@ impl RibManager {
         let mut visits = self.frozen_group_local_visit_budget(newly_held);
         for peer in peers {
             self.replacement_checkpoint(false);
+            // A writer already dirty here may have missed a replacement before
+            // the hold, when no pass recorded its key. Owe each blackholing
+            // local row once more, as `defer_unsent_outbound_pass` does.
+            if self.dirty_peers.contains(&peer)
+                && self.grouped_member_of(peer).is_some()
+                && let Some(rib) = self.adj_ribs_out.get(&peer)
+            {
+                let keys: Vec<_> = rib
+                    .local_export_sources()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .filter(|(key, source)| {
+                        source.deferral_exempt
+                            && newly_held.contains(&super::helpers::prefix_family(&key.0))
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                if !keys.is_empty() {
+                    self.pending_extra_withdraws
+                        .entry(peer)
+                        .or_default()
+                        .unicast
+                        .extend(keys);
+                }
+            }
             // Freeze known clean counts before a bounded capture can refuse;
             // desired group state may advance after this activation hook.
             let previous = self.initial_group_admitted_counts(peer).or_else(|| {
@@ -4134,6 +4158,7 @@ impl RibManager {
                 self.set_initial_group_admitted_counts(peer, previous);
             }
         }
+        self.refresh_group_residue_gauge();
     }
 
     pub(super) fn complete_initial_selection_replay(&mut self, peer: PeerId) {
