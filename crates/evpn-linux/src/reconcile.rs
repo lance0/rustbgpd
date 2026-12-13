@@ -16625,6 +16625,117 @@ mod accepted_probe_tests {
         assert_eq!(warns.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn tracked_self_withdrawal_conflict_warns_once_per_conflict() {
+        use crate::in_memory::InMemoryDataplane;
+        use crate::snapshot::{KernelFdbEntry, KernelFdbFlags, KernelSnapshot};
+        use rustbgpd_evpn::RemoteMacTable;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x31]);
+        let a: IpAddr = "10.0.0.2".parse().unwrap();
+        let b: IpAddr = "10.0.0.9".parse().unwrap();
+        let key = (vni, None, mac);
+        let repaired = |dst| KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some(dst),
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                noarp: true,
+                self_repair: true,
+                self_flag: true,
+                ..Default::default()
+            },
+        };
+
+        let dp = InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (_intent_tx, intent_rx) = tokio::sync::watch::channel(std::sync::Arc::new(
+            rustbgpd_evpn::DataplaneIntent::empty(),
+        ));
+        let (report_tx, _report_rx) = tokio::sync::mpsc::channel(8);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        actor.state.owned.record_applied(
+            vni,
+            mac,
+            OwnedEntry {
+                vlan: None,
+                kind: OwnedEntryKind::SingleDst {
+                    dst: a,
+                    mobility_seq: None,
+                },
+            },
+        );
+        actor.state.repaired_self.insert(key);
+
+        let desired = RemoteMacTable::builder().build();
+        let instances = EvpnInstanceTable::new();
+        let probes = InstanceProbes::new();
+        let unconfirmed = BTreeSet::new();
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        let run = |actor: &mut ReconcileActor<InMemoryDataplane>| {
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.insert_fdb(vni, repaired(a));
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_tracked_self_legs(
+                    &desired,
+                    &instances,
+                    &mut snapshot,
+                    &probes,
+                    &unconfirmed,
+                ));
+            });
+        };
+
+        for pass in 0..3 {
+            handle.pre_load_fdb(vni, repaired(b));
+            run(&mut actor);
+            assert!(actor.state.repaired_self.contains(&key), "pass {pass}");
+            assert!(actor.state.retry.next_due_for((vni, mac)).is_some());
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "three due passes");
+
+        // The conflict clears: the leg we track comes back and is withdrawn.
+        handle.force_remove_fdb(vni, None, mac);
+        handle.pre_load_fdb(vni, repaired(a));
+        run(&mut actor);
+        assert!(!actor.state.repaired_self.contains(&key));
+        assert_eq!(actor.state.retry.next_due_for((vni, mac)), None);
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+
+        // A new conflict on a fresh receipt warns again.
+        handle.force_remove_fdb(vni, None, mac);
+        handle.pre_load_fdb(vni, repaired(b));
+        actor.state.owned.record_applied(
+            vni,
+            mac,
+            OwnedEntry {
+                vlan: None,
+                kind: OwnedEntryKind::SingleDst {
+                    dst: a,
+                    mobility_seq: None,
+                },
+            },
+        );
+        actor.state.repaired_self.insert(key);
+        run(&mut actor);
+        assert_eq!(warns.load(Ordering::Relaxed), 2);
+    }
+
     #[tokio::test]
     async fn reconcile_l3_fdb_drift_requires_both_ready_and_verified_scope() {
         let vrf_id = IpVrfId::new(101).unwrap();

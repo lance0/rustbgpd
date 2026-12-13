@@ -1235,10 +1235,7 @@ mod tests {
     fn plan_self_leg_table_matches_the_documented_post_conditions() {
         #[derive(Debug)]
         enum Want {
-            Done,
-            Create(SelfTarget),
-            Replace(SelfTarget),
-            Delete(SelfTarget),
+            Action(SelfLegAction),
             Conflict,
             Other,
         }
@@ -1253,20 +1250,26 @@ mod tests {
             Want,
         )> = vec![
             ("none, create", None, None, a, Want::Other),
-            ("nothing withdraw", None, a, None, Want::Done),
+            (
+                "nothing withdraw",
+                None,
+                a,
+                None,
+                Want::Action(SelfLegAction::Done),
+            ),
             (
                 "master create",
                 Some(master(true)),
                 None,
                 a,
-                Want::Create(target(2)),
+                Want::Action(SelfLegAction::Create(target(2))),
             ),
             (
                 "master group",
                 Some(master(true)),
                 None,
                 group,
-                Want::Create(SelfTarget::Group(7)),
+                Want::Action(SelfLegAction::Create(SelfTarget::Group(7))),
             ),
             (
                 "master no extern_learn",
@@ -1275,13 +1278,19 @@ mod tests {
                 a,
                 Want::Conflict,
             ),
-            ("repaired same", Some(repaired(target(2))), a, a, Want::Done),
+            (
+                "repaired same",
+                Some(repaired(target(2))),
+                a,
+                a,
+                Want::Action(SelfLegAction::Done),
+            ),
             (
                 "repaired rekey",
                 Some(repaired(target(2))),
                 a,
                 b,
-                Want::Replace(target(3)),
+                Want::Action(SelfLegAction::Replace(target(3))),
             ),
             (
                 "repaired other",
@@ -1295,7 +1304,7 @@ mod tests {
                 Some(repaired(SelfTarget::Group(7))),
                 group,
                 group,
-                Want::Done,
+                Want::Action(SelfLegAction::Done),
             ),
             ("full pair", Some(full_pair()), a, a, Want::Conflict),
             (
@@ -1310,7 +1319,7 @@ mod tests {
                 Some(repaired(target(2))),
                 a,
                 None,
-                Want::Delete(target(2)),
+                Want::Action(SelfLegAction::Delete(target(2))),
             ),
             (
                 "repaired withdraw other",
@@ -1319,7 +1328,13 @@ mod tests {
                 None,
                 Want::Conflict,
             ),
-            ("master withdraw", Some(master(true)), a, None, Want::Done),
+            (
+                "master withdraw",
+                Some(master(true)),
+                a,
+                None,
+                Want::Action(SelfLegAction::Done),
+            ),
             (
                 "untracked repaired, create A",
                 Some(repaired(target(2))),
@@ -1367,14 +1382,14 @@ mod tests {
                 Some(repaired(SelfTarget::Group(7))),
                 group,
                 None,
-                Want::Delete(SelfTarget::Group(7)),
+                Want::Action(SelfLegAction::Delete(SelfTarget::Group(7))),
             ),
             (
                 "group rekey",
                 Some(repaired(SelfTarget::Group(7))),
                 group,
                 a,
-                Want::Replace(target(2)),
+                Want::Action(SelfLegAction::Replace(target(2))),
             ),
             ("master expected", Some(master(true)), a, a, Want::Conflict),
             ("nothing, create B", None, a, b, Want::Other),
@@ -1382,22 +1397,14 @@ mod tests {
         for (name, observed, expected, desired, want) in cases {
             let actual = plan_self_leg(vni(), mac(), observed.as_ref(), expected, desired);
             match (want, actual) {
-                (Want::Done, Ok(SelfLegAction::Done))
-                | (
-                    Want::Conflict,
-                    Err(crate::dataplane::DataplaneError::LocalMacConflict { .. }),
-                )
-                | (Want::Other, Err(crate::dataplane::DataplaneError::Other(_))) => {}
+                (Want::Action(expected), Ok(actual)) => assert_eq!(actual, expected, "{name}"),
                 (
-                    Want::Create(expected) | Want::Replace(expected) | Want::Delete(expected),
-                    Ok(
-                        SelfLegAction::Create(actual)
-                        | SelfLegAction::Replace(actual)
-                        | SelfLegAction::Delete(actual),
+                    Want::Conflict | Want::Other,
+                    Err(
+                        crate::dataplane::DataplaneError::LocalMacConflict { .. }
+                        | crate::dataplane::DataplaneError::Other(_),
                     ),
-                ) => {
-                    assert_eq!(actual, expected, "{name}");
-                }
+                ) => {}
                 (want, actual) => panic!("{name}: want {want:?}, got {actual:?}"),
             }
         }
