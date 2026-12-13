@@ -139,14 +139,36 @@ async fn full_replay_writer_resumes_without_a_whole_table_resync_and_a_sibling_f
 
 #[tokio::test(start_paused = true)]
 async fn replacing_the_sender_with_the_same_session_id_restarts_at_the_first_page() {
+    for force in [false, true] {
+        replace_sender_during_replay(force).await;
+    }
+}
+
+async fn replace_sender_during_replay(force: bool) {
     let (mut manager, tx, expected) = replay_fixture();
     let peer = receiver(1);
     let mut old = member(&mut manager, peer, 1, false, false);
     let first = first_page(&mut manager, &mut old);
     let old_sender = manager.outbound_peers[&peer].clone();
+    if force {
+        // Hold the first page so the forced reconcile cannot finish before
+        // the next PeerUp reuses session 7 with a different writer.
+        let (reply, result) = oneshot::channel();
+        manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+        result.await.unwrap().unwrap();
+        assert!(manager.initial_member_replay_changes_pending(peer));
+        assert!(!manager.force_outbound_peers.contains(&peer));
+        crate::manager::tests::assert_paced_fallbacks(
+            &manager.metrics,
+            &[("initial_replay", "forced_resync", 1.0)],
+        );
+    }
     let mut current = member(&mut manager, peer, 64, false, false);
     finish(&mut manager);
     assert!(!old_sender.same_channel(&manager.outbound_peers[&peer]));
+    assert_eq!(manager.outbound_session_ids[&peer], 7);
+    assert!(!manager.force_outbound_peers.contains(&peer));
+    assert!(!manager.dirty_peers.contains(&peer));
     assert_eq!(manager.actual_unicast_advertised_count(peer), 0);
     assert!(manager.outbound_operation_live(peer));
     // The predecessor still owns the per-peer operation until transport releases its page.
@@ -163,6 +185,8 @@ async fn replacing_the_sender_with_the_same_session_id_restarts_at_the_first_pag
         manager.neighbor_rib_snapshot(peer).advertised_count,
         expected.len()
     );
+    assert!(!manager.force_outbound_peers.contains(&peer));
+    assert!(!manager.dirty_peers.contains(&peer));
     assert!(old.is_empty() && current.is_empty());
 }
 
