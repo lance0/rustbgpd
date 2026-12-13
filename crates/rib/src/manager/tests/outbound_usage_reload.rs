@@ -52,7 +52,7 @@ impl Wire {
     }
 }
 
-fn gauge(metrics: &BgpMetrics, name: &str, peer: PeerId, family: &str) -> Option<f64> {
+pub(super) fn gauge(metrics: &BgpMetrics, name: &str, peer: PeerId, family: &str) -> Option<f64> {
     let peer = peer.to_string();
     metrics
         .registry()
