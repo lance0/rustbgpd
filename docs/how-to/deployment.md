@@ -1692,8 +1692,11 @@ running daemon, not the file on disk.
    systemctl is-active rustbgpd # expected: inactive
    ```
 
-   The coordinated stop writes the GR restart marker. With GR enabled, the new
-   process can advertise `R=1` while sessions rebuild. Families with configured
+   The coordinated stop writes the GR restart marker and closes sessions with
+   Cease / Administrative Shutdown; see
+   [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit)
+   for which neighbors keep our routes. With GR enabled, the new process can
+   advertise `R=1` while sessions rebuild. Families with configured
    kernel installers (FIB, blackhole discard, EVPN) still advertise
    `forwarding_preserved = false`, while control-plane-only families advertise
    F=1 under the [role rules](../reference/rfc-notes.md#3--graceful-restart-capability).

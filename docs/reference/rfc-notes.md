@@ -1430,7 +1430,10 @@ determines whether previously GR-stale routes survive. With N, rustbgpd
 retains them and the existing End-of-RIB deadline caps both the restart
 and End-of-RIB waits. Without N, rustbgpd deletes them. Routes refreshed
 between resets become stale in either case. An ordinary NOTIFICATION
-enters GR only with N. A Hard Reset purges the routes.
+enters GR only with N. A Hard Reset purges the routes. On the sending side,
+nothing here changes what rustbgpd sends on a planned stop: it closes with
+Cease / Administrative Shutdown, so a helper without N removes the routes
+immediately.
 [RFC 8538 §4.1](https://www.rfc-editor.org/rfc/rfc8538.html#section-4.1)
 
 If a replacement registers before the RIB receives the retired session's end,

@@ -1529,8 +1529,10 @@ probe — and see [`CONFIGURATION.md`](configuration.md) → `config_epoch` for
 what each action writes.
 
 When Graceful Restart is enabled (the default), a coordinated stop writes a GR
-restart marker. On the next start, the daemon advertises `R=1` to static peers,
-asking them to retain eligible routes while sessions rebuild. Configured kernel
+restart marker. See [Graceful shutdown](#graceful-shutdown-daemon-exit) for
+what each neighbor does with our routes before that marker can matter. On the
+next start, the daemon advertises `R=1` to static peers, asking them to retain
+eligible routes while sessions rebuild. Configured kernel
 installers still advertise `forwarding_preserved = false`; control-plane-only
 families advertise F=1 under the [role rules](rfc-notes.md#3--graceful-restart-capability).
 This is not a forwarding-continuity guarantee.
@@ -5557,9 +5559,17 @@ declined prompt exits `1` without changing anything.
 rbgp shutdown
 ```
 
-Sends NOTIFICATION to all peers, writes GR marker, exits cleanly. On a
-terminal, `rbgp shutdown` names the endpoint and asks `[y/N]` first; pass
-`-y`/`--yes` to skip the prompt. Non-interactive runs never prompt.
+A planned stop closes every established session with a Cease /
+Administrative Shutdown NOTIFICATION (6/2), not an RFC 8538 Hard Reset, and
+then writes the graceful-restart marker. A neighbor that negotiated RFC 8538
+notification graceful restart keeps our routes as stale until we return or its
+restart time ends. Every other neighbor removes them at once, including one
+that supports plain RFC 4724 graceful restart, so `R=1` on the next start
+cannot help there. Move traffic away from those neighbors first with
+[`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
+drained route-server pair. `sends NOTIFICATION` wording aside, on a terminal
+`rbgp shutdown` names the endpoint and asks `[y/N]` first; pass `-y`/`--yes` to
+skip the prompt, and non-interactive runs never prompt.
 
 ### RFC 8326 graceful-shutdown community (planned maintenance)
 
