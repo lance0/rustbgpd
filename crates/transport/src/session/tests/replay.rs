@@ -901,7 +901,7 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
     assert!(!suppressed);
 }
 
-fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingReplay {
+pub(super) fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingReplay {
     PendingReplay {
         replay: token,
         target: None,

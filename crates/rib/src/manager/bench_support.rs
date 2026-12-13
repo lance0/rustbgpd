@@ -2805,6 +2805,105 @@ impl RibManager {
         }
     }
 
+    /// Step the production registration, release and retry lanes between TCP
+    /// drains in the transport wire tests. No primary input is admitted here.
+    pub fn bench_step_refresh_work(&mut self) -> bool {
+        if self.unicast_release_runnable() {
+            self.advance_unicast_release();
+        } else if self.pending_destination_prestage.is_some() {
+            self.advance_destination_prestage();
+        } else if self.first_group_build.is_some()
+            || self.registration_runnable()
+            || self.initial_member_replays.runnable()
+            || self.wake_initial_member_replay()
+        {
+            self.advance_pending_initial_registration();
+        } else if self.resync_tick_pending() {
+            self.resync_dirty_peers_bounded();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Exercise the retry tick while the founder still owns the slot.
+    pub fn bench_retry_refreshes(&mut self) {
+        self.retry_deferred_refreshes(std::time::Instant::now());
+    }
+
+    /// The live job at the point a wire test submits a Normal refresh.
+    #[must_use]
+    pub fn bench_refresh_job(&self, peer: PeerId, afi: Afi) -> Option<&'static str> {
+        if self.accepted_reload_build() {
+            Some("reload")
+        } else if self.first_group_build.is_some() {
+            Some("founder")
+        } else if self.pending_clean_policy_transition.is_some() {
+            Some("clean")
+        } else if self.source_departure.is_some() {
+            Some("departure")
+        } else if self.unicast_release_in_progress(afi) && !self.release_delivery_pending() {
+            Some("release")
+        } else if self.resync_reconcile_since(peer).is_some() {
+            Some("resync")
+        } else if self.is_initial_member_replay(peer) {
+            Some("replay")
+        } else {
+            None
+        }
+    }
+
+    /// Check both the selection hold and the ordinary retry queue.
+    #[must_use]
+    pub fn bench_refresh_owed(&self, peer: PeerId, afi: Afi) -> bool {
+        self.orf_refresh_queued(peer, (afi, Safi::Unicast))
+    }
+
+    /// Check for residue once the transport has drained every envelope.
+    #[must_use]
+    pub fn bench_export_pending(&self, peer: PeerId, afi: Afi) -> bool {
+        let family = (afi, Safi::Unicast);
+        self.bench_refresh_owed(peer, afi)
+            || self.pending_refresh_suppress_eor.contains(&(peer, family))
+            || self.owes(peer, family)
+            || self.eor.owes(peer, family)
+            || self.is_initial_member_replay(peer)
+            || self.outbound_operation_live(peer)
+            || self.dirty_peers.contains(&peer)
+    }
+
+    /// Park at the first sealed clean-transition seam.
+    ///
+    /// # Panics
+    /// If the fixture did not qualify for a paged transition.
+    pub fn bench_reach_clean_seam(&mut self) {
+        use super::distribution::CleanPolicyTransitionAdvance;
+        for _ in 0..256 {
+            let pending = self
+                .pending_clean_policy_transition
+                .take()
+                .expect("clean pair");
+            let CleanPolicyTransitionAdvance::Continue(next) =
+                self.advance_clean_policy_transition(pending)
+            else {
+                panic!("transition ended before its first sealed seam");
+            };
+            let sealed = next.sealed_pair().is_some();
+            self.pending_clean_policy_transition = Some(next);
+            if sealed {
+                return;
+            }
+        }
+        panic!("no sealed seam after 256 transition steps");
+    }
+
+    /// Run the fenced job and the queued request through the real actor.
+    /// Return the owner at EOF so the wire test can check outstanding debt.
+    pub fn bench_finish_refresh_fence(mut self) -> impl Future<Output = Self> {
+        self.rx.close();
+        self.run_actor()
+    }
+
     /// Inventory for production-path attribute-intern churn measurements:
     /// Adj-RIB-In routes, Loc-RIB routes, interned sets, and intern capacity.
     #[must_use]
