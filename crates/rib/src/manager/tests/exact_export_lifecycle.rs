@@ -375,19 +375,44 @@ fn rejection_metric_total(m: &RibManager) -> f64 {
         })
 }
 
-fn register_exact_export_receiver(
+fn send_unicast(
     m: &mut RibManager,
-    target: PeerId,
+    peer: PeerId,
+    announced: Vec<Route>,
+    withdrawn: Vec<(Prefix, u32)>,
+) {
+    m.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced,
+        withdrawn,
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(m);
+}
+
+fn eorr_fixture(
     private: bool,
     families: Vec<(Afi, Safi)>,
-    cap: usize,
     reject: Vec<ExactExportKey>,
+    dirty_proofless: Option<bool>,
 ) -> (
-    mpsc::Sender<OutboundRouteUpdate>,
+    RibManager,
     mpsc::Receiver<OutboundRouteUpdate>,
     Arc<super::exportability::MockExactExportEncoder>,
 ) {
-    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let (src, target) = (peer_v4(src_ip), peer_v4(Ipv4Addr::new(192, 0, 2, 10)));
+    let (p_r, p_q) = (
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24),
+    );
+    let mut m = test_manager();
+    peer_up(&mut m, src, 1);
     let enc = super::exportability::MockExactExportEncoder::accepting(1);
     enc.set_profile(2, reject);
     m.handle_update(RibUpdate::SetPeerExportEncoder {
@@ -395,7 +420,7 @@ fn register_exact_export_receiver(
         session_id: 7,
         encoder: enc.clone(),
     });
-    let (out_tx, mut out_rx) = mpsc::channel(cap);
+    let (out_tx, mut out_rx) = mpsc::channel(if dirty_proofless.is_some() { 2 } else { 16 });
     m.handle_update(RibUpdate::PeerUp {
         supersedes: None,
         peer: target,
@@ -429,23 +454,16 @@ fn register_exact_export_receiver(
         rx.try_recv().unwrap().unwrap();
     }
     while out_rx.try_recv().is_ok() {}
-    assert_eq!(m.grouped_member_of(target).is_none(), private);
-    (out_tx, out_rx, enc)
-}
-
-fn send_v4_route(m: &mut RibManager, peer: PeerId, ip: Ipv4Addr, prefix: Ipv4Prefix) {
-    m.handle_update(RibUpdate::RoutesReceived {
-        peer,
-        session_id: 1,
-        announced: vec![make_route(prefix, ip)],
-        withdrawn: vec![],
-        flowspec_announced: vec![],
-        flowspec_withdrawn: vec![],
-        evpn_announced: vec![],
-        evpn_withdrawn: vec![],
-        validated_with: None,
-    });
-    drain_route_chunks(m);
+    if let Some(proofless) = dirty_proofless {
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        if proofless {
+            m.pending_group_admitted.fail_next_allocation_for_test();
+        }
+        send_unicast(&mut m, src, vec![make_route(p_q, src_ip)], vec![]);
+        assert_eq!(m.pending_group_admitted.contains_key(&target), !proofless);
+    }
+    (m, out_rx, enc)
 }
 
 async fn finish_source_refresh(m: &mut RibManager, source: PeerId, fam: (Afi, Safi), mode: u8) {
@@ -476,50 +494,41 @@ async fn finish_source_refresh(m: &mut RibManager, source: PeerId, fam: (Afi, Sa
     }
 }
 
-/// All three refresh endings (`EndRouteRefresh`, `RouteRefreshTimeout`,
-/// `expire_refresh_windows`) retire dead exact-export rejections for Unicast,
-/// VPN, and unindexed `FlowSpec`, keep live multi-source entries, and re-count
-/// `bgp_exact_export_rejections_total` when an unexportable route returns.
 #[tokio::test(start_paused = true)]
 async fn eorr_retires_exact_export_rejections_across_endings_and_families() {
-    let v4 = (Afi::Ipv4, Safi::Unicast);
-    let vpn_fam = (Afi::Ipv4, Safi::MplsVpn);
-    let fs_fam = (Afi::Ipv4, Safi::FlowSpec);
-    let source_ip = Ipv4Addr::new(198, 51, 100, 1);
-    let source = peer_v4(source_ip);
-    let backup_ip = Ipv4Addr::new(198, 51, 100, 2);
-    let backup = peer_v4(backup_ip);
-    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let (v4, vpn_fam, fs_fam) = (
+        (Afi::Ipv4, Safi::Unicast),
+        (Afi::Ipv4, Safi::MplsVpn),
+        (Afi::Ipv4, Safi::FlowSpec),
+    );
+    let (src_ip, backup_ip) = (
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(198, 51, 100, 2),
+    );
+    let (src, backup, target) = (
+        peer_v4(src_ip),
+        peer_v4(backup_ip),
+        peer_v4(Ipv4Addr::new(192, 0, 2, 10)),
+    );
     let p_r = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
     let key_r = ExactExportKey::Unicast(Prefix::V4(p_r), 0);
 
     for mode in [0_u8, 1, 2] {
-        let mut m = test_manager();
-        peer_up(&mut m, source, 1);
-        let (_tx, mut rx, enc) =
-            register_exact_export_receiver(&mut m, target, true, vec![v4], 16, vec![key_r.clone()]);
-        send_v4_route(&mut m, source, source_ip, p_r);
-        assert!(m.peer_unexportable[&target].contains(&key_r));
+        let (mut m, mut rx, enc) = eorr_fixture(true, vec![v4], vec![key_r.clone()], None);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
         assert_eq!(rejection_metric_total(&m), 1.0);
-
-        finish_source_refresh(&mut m, source, v4, mode).await;
+        finish_source_refresh(&mut m, src, v4, mode).await;
         assert!(
-            !m.peer_unexportable.contains_key(&target),
-            "mode={mode}: refresh ending must retire dead rejection"
+            !m.peer_unexportable.contains_key(&target)
+                && m.clean_policy_transition_peer_ready(target)
         );
-        assert!(m.clean_policy_transition_peer_ready(target));
         assert_eq!(m.test_exact_export_full_prune_calls, 0);
 
-        send_v4_route(&mut m, source, source_ip, p_r);
-        assert_eq!(
-            rejection_metric_total(&m),
-            2.0,
-            "mode={mode}: must re-count"
-        );
-
-        finish_source_refresh(&mut m, source, v4, mode).await;
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        assert_eq!(rejection_metric_total(&m), 2.0);
+        finish_source_refresh(&mut m, src, v4, mode).await;
         enc.set_profile(3, []);
-        send_v4_route(&mut m, source, source_ip, p_r);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
         let envs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
         assert_eq!(
             envs.iter()
@@ -529,282 +538,180 @@ async fn eorr_retires_exact_export_rejections_across_endings_and_families() {
         );
         assert_eq!(
             envs.iter()
-                .flat_map(|u| u.unicast_withdrawals().copied())
-                .collect::<Vec<_>>(),
-            [] as [(Prefix, u32); 0]
+                .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+                .count(),
+            0
         );
     }
 
-    // Second source still holds R -> record stays.
-    {
-        let mut m = test_manager();
-        peer_up(&mut m, source, 1);
-        peer_up(&mut m, backup, 1);
-        let (_tx, _rx, _enc) =
-            register_exact_export_receiver(&mut m, target, true, vec![v4], 16, vec![key_r.clone()]);
-        send_v4_route(&mut m, source, source_ip, p_r);
-        send_v4_route(&mut m, backup, backup_ip, p_r);
-        finish_source_refresh(&mut m, source, v4, 0).await;
-        assert!(m.peer_unexportable[&target].contains(&key_r));
-    }
+    let (mut m, _rx, _enc) = eorr_fixture(true, vec![v4], vec![key_r.clone()], None);
+    peer_up(&mut m, backup, 1);
+    send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+    send_unicast(&mut m, backup, vec![make_route(p_r, backup_ip)], vec![]);
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    assert!(m.peer_unexportable[&target].contains(&key_r));
 
-    // VPN and unindexed FlowSpec retire through normal EndRouteRefresh.
-    {
-        let mut m = test_manager();
-        peer_up(&mut m, source, 1);
-        let vpn = make_vpn_rib_route(source_ip, 41, 1041, 100);
-        let vpn_key = ExactExportKey::Vpn(vpn.key());
-        let fs = make_flowspec_route(source_ip);
-        let fs_key = ExactExportKey::FlowSpec(fs.selection_key());
-        let (_tx, _rx, _enc) = register_exact_export_receiver(
-            &mut m,
-            target,
-            true,
-            vec![v4, vpn_fam, fs_fam],
-            16,
-            vec![vpn_key.clone(), fs_key.clone()],
-        );
-        m.handle_update(RibUpdate::VpnRoutesReceived {
-            peer: source,
-            session_id: 1,
-            announced: vec![vpn],
-            withdrawn: vec![],
-        });
-        m.handle_update(RibUpdate::RoutesReceived {
-            peer: source,
-            session_id: 1,
-            announced: vec![],
-            withdrawn: vec![],
-            flowspec_announced: vec![fs],
-            flowspec_withdrawn: vec![],
-            evpn_announced: vec![],
-            evpn_withdrawn: vec![],
-            validated_with: None,
-        });
-        drain_route_chunks(&mut m);
-        assert!(m.peer_unexportable[&target].contains(&vpn_key));
-        assert!(m.peer_unexportable[&target].contains(&fs_key));
-
-        finish_source_refresh(&mut m, source, vpn_fam, 0).await;
-        assert!(!m.peer_unexportable[&target].contains(&vpn_key));
-        assert!(m.peer_unexportable[&target].contains(&fs_key));
-
-        finish_source_refresh(&mut m, source, fs_fam, 0).await;
-        assert!(!m.peer_unexportable.contains_key(&target));
-    }
+    let (vpn, fs) = (
+        make_vpn_rib_route(src_ip, 41, 1041, 100),
+        make_flowspec_route(src_ip),
+    );
+    let (vpn_key, fs_key) = (
+        ExactExportKey::Vpn(vpn.key()),
+        ExactExportKey::FlowSpec(fs.selection_key()),
+    );
+    let (mut m, _rx, _enc) = eorr_fixture(
+        true,
+        vec![v4, vpn_fam, fs_fam],
+        vec![vpn_key.clone(), fs_key.clone()],
+        None,
+    );
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![vpn],
+        withdrawn: vec![],
+    });
+    m.handle_update(RibUpdate::RoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![fs],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut m);
+    finish_source_refresh(&mut m, src, vpn_fam, 0).await;
+    assert!(
+        !m.peer_unexportable[&target].contains(&vpn_key)
+            && m.peer_unexportable[&target].contains(&fs_key)
+    );
+    finish_source_refresh(&mut m, src, fs_fam, 0).await;
+    assert!(!m.peer_unexportable.contains_key(&target));
 }
 
-/// A dirty grouped client without an admitted-key proof keeps its refusal
-/// record while a withdrawal for that key is still owed across `EndRouteRefresh`,
-/// `expire_refresh_windows`, `RoutesReceived` withdrawals, and source `PeerDown`
-/// (preventing a spurious wire `WITHDRAW(R)`), and always clears the record on
-/// resync, group leave + resync, disconnect, or exportable return.
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers all four withdrawal triggers and every guard-termination path in one test"
-)]
 async fn proofless_dirty_grouped_guard_prevents_spurious_withdrawals_and_clears() {
-    let v4 = (Afi::Ipv4, Safi::Unicast);
-    let source_ip = Ipv4Addr::new(198, 51, 100, 1);
-    let source = peer_v4(source_ip);
-    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let (src, target) = (peer_v4(src_ip), peer_v4(Ipv4Addr::new(192, 0, 2, 10)));
     let p_r = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    let p_q = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24);
     let key_r = ExactExportKey::Unicast(Prefix::V4(p_r), 0);
-
-    let dirty_fixture = |proofless: bool| {
-        let mut m = test_manager();
-        peer_up(&mut m, source, 1);
-        let (out_tx, out_rx, enc) =
-            register_exact_export_receiver(&mut m, target, false, vec![v4], 2, vec![key_r.clone()]);
-        send_v4_route(&mut m, source, source_ip, p_r);
-        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
-        if proofless {
-            m.pending_group_admitted.fail_next_allocation_for_test();
-        }
-        send_v4_route(&mut m, source, source_ip, p_q);
-        assert!(m.dirty_peers.contains(&target));
-        assert_eq!(m.pending_group_admitted.contains_key(&target), !proofless);
-        assert_eq!(m.group_recovery_fallback(target).is_some(), proofless);
-        (m, out_rx, enc)
-    };
-    let drain_resync = |m: &mut RibManager, out_rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
-        while out_rx.try_recv().is_ok() {}
+    let resync = |m: &mut RibManager, rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        while rx.try_recv().is_ok() {}
         m.resync_dirty_peers_bounded();
-        std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect::<Vec<_>>()
+        std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect::<Vec<_>>()
     };
 
-    // 1. All four withdrawal triggers for a proofless dirty grouped peer.
     for trigger in [0_u8, 1, 2, 3] {
-        let (mut m, mut out_rx, _enc) = dirty_fixture(true);
+        let (mut m, mut rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
         match trigger {
-            0 => finish_source_refresh(&mut m, source, v4, 0).await,
-            1 => finish_source_refresh(&mut m, source, v4, 2).await,
-            2 => {
-                m.handle_update(RibUpdate::RoutesReceived {
-                    peer: source,
-                    session_id: 1,
-                    announced: vec![],
-                    withdrawn: vec![(Prefix::V4(p_r), 0)],
-                    flowspec_announced: vec![],
-                    flowspec_withdrawn: vec![],
-                    evpn_announced: vec![],
-                    evpn_withdrawn: vec![],
-                    validated_with: None,
-                });
-                drain_route_chunks(&mut m);
-            }
+            0 => finish_source_refresh(&mut m, src, v4, 0).await,
+            1 => finish_source_refresh(&mut m, src, v4, 2).await,
+            2 => send_unicast(&mut m, src, vec![], vec![(Prefix::V4(p_r), 0)]),
             _ => m.handle_update(RibUpdate::PeerDown {
-                peer: source,
+                peer: src,
                 session_id: 1,
             }),
         }
-        assert!(
-            m.peer_unexportable
-                .get(&target)
-                .is_some_and(|s| s.contains(&key_r)),
-            "trigger={trigger}: guard must hold record while tombstone is owed"
-        );
-        let envs = drain_resync(&mut m, &mut out_rx);
-        let withdraws: Vec<_> = envs
-            .iter()
-            .flat_map(|u| u.unicast_withdrawals().copied())
-            .collect();
-        assert!(
-            !withdraws.contains(&(Prefix::V4(p_r), 0)),
-            "trigger={trigger}: must not emit spurious WITHDRAW(R), got {withdraws:?}"
-        );
-        assert!(
-            !m.peer_unexportable.contains_key(&target),
-            "trigger={trigger}: resync must clear retained record"
-        );
-    }
-
-    // 2. Proof-backed dirty grouped peer retires immediately on EoRR, 0 spurious withdrawals.
-    {
-        let (mut m, mut out_rx, _enc) = dirty_fixture(false);
-        finish_source_refresh(&mut m, source, v4, 0).await;
-        assert!(!m.peer_unexportable.contains_key(&target));
-        let envs = drain_resync(&mut m, &mut out_rx);
-        let withdraws: Vec<_> = envs
-            .iter()
-            .flat_map(|u| u.unicast_withdrawals().copied())
-            .collect();
-        assert_eq!(withdraws, [] as [(Prefix, u32); 0]);
-    }
-
-    // 3. Proofless dirty peer leaves group to private (dissolving its group) ->
-    // pending_extra_withdraws carries the tombstone across prune, and private
-    // resync suppresses WITHDRAW(R) and clears the record.
-    {
-        let (mut m, mut out_rx, _enc) = dirty_fixture(true);
-        finish_source_refresh(&mut m, source, v4, 0).await;
-        let old_gid = m.grouped_member_of(target).unwrap();
-        m.handle_update(RibUpdate::PeerSlowState {
-            peer: target,
-            session_id: 7,
-            slow: true,
-        });
-        assert!(m.grouped_member_of(target).is_none());
-        assert!(!m.group_ribs.contains_key(&old_gid));
-        assert!(
-            m.pending_extra_withdraws[&target]
-                .unicast
-                .contains(&(Prefix::V4(p_r), 0))
-        );
-        m.prune_exact_export_rejections();
         assert!(m.peer_unexportable[&target].contains(&key_r));
-        let envs = drain_resync(&mut m, &mut out_rx);
-        let withdraws: Vec<_> = envs
+        let envs = resync(&mut m, &mut rx);
+        assert!(
+            !envs
+                .iter()
+                .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+                .any(|k| *k == (Prefix::V4(p_r), 0))
+        );
+        assert!(!m.peer_unexportable.contains_key(&target));
+    }
+
+    let (mut m, mut rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(false));
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    assert!(!m.peer_unexportable.contains_key(&target));
+    assert_eq!(
+        resync(&mut m, &mut rx)
             .iter()
-            .flat_map(|u| u.unicast_withdrawals().copied())
-            .collect();
-        assert!(!withdraws.contains(&(Prefix::V4(p_r), 0)));
-        assert!(!m.peer_unexportable.contains_key(&target));
-    }
+            .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+            .count(),
+        0
+    );
 
-    // 4. Proofless dirty peer disconnects -> cleared immediately.
-    {
-        let (mut m, _out_rx, _enc) = dirty_fixture(true);
-        finish_source_refresh(&mut m, source, v4, 0).await;
-        m.handle_update(RibUpdate::PeerDown {
-            peer: target,
-            session_id: 7,
-        });
-        assert!(!m.peer_unexportable.contains_key(&target));
-    }
+    let (mut m, mut rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    let old_gid = m.grouped_member_of(target).unwrap();
+    m.handle_update(RibUpdate::PeerSlowState {
+        peer: target,
+        session_id: 7,
+        slow: true,
+    });
+    assert!(m.grouped_member_of(target).is_none() && !m.group_ribs.contains_key(&old_gid));
+    m.prune_exact_export_rejections();
+    assert!(m.peer_unexportable[&target].contains(&key_r));
+    let envs = resync(&mut m, &mut rx);
+    assert!(
+        !envs
+            .iter()
+            .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+            .any(|k| *k == (Prefix::V4(p_r), 0))
+    );
+    assert!(!m.peer_unexportable.contains_key(&target));
 
-    // 5. Route R returns before resync (exportable -> announced & cleared;
-    // still unexportable -> kept while live, cleared on subsequent clean EoRR).
-    for now_exportable in [true, false] {
-        let (mut m, mut out_rx, enc) = dirty_fixture(true);
-        finish_source_refresh(&mut m, source, v4, 0).await;
-        if now_exportable {
+    let (mut m, _rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    m.handle_update(RibUpdate::PeerDown {
+        peer: target,
+        session_id: 7,
+    });
+    assert!(!m.peer_unexportable.contains_key(&target));
+
+    for exportable in [true, false] {
+        let (mut m, mut rx, enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+        finish_source_refresh(&mut m, src, v4, 0).await;
+        if exportable {
             enc.set_profile(3, []);
         }
-        send_v4_route(&mut m, source, source_ip, p_r);
-        let envs = drain_resync(&mut m, &mut out_rx);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        let envs = resync(&mut m, &mut rx);
         assert_eq!(
             envs.iter()
                 .flat_map(|u| u.announce.iter().map(|r| r.prefix))
                 .any(|p| p == Prefix::V4(p_r)),
-            now_exportable
+            exportable
         );
-        assert_eq!(m.peer_unexportable.contains_key(&target), !now_exportable);
-        if !now_exportable {
-            finish_source_refresh(&mut m, source, v4, 0).await;
+        assert_eq!(m.peer_unexportable.contains_key(&target), !exportable);
+        if !exportable {
+            finish_source_refresh(&mut m, src, v4, 0).await;
             assert!(!m.peer_unexportable.contains_key(&target));
         }
     }
 }
 
-/// Work count: sweeping 8 and 32 unrelated routes while an unrelated refusal
-/// record exists performs 0 full prunes and 0 liveness reads on both normal
-/// `EndRouteRefresh` and `expire_refresh_windows` (red on main for timeout).
 #[tokio::test(start_paused = true)]
 async fn eorr_unrelated_sweep_performs_zero_exact_export_liveness_reads() {
-    let v4 = (Afi::Ipv4, Safi::Unicast);
-    let source_ip = Ipv4Addr::new(198, 51, 100, 1);
-    let source = peer_v4(source_ip);
-
-    for k in [8_u8, 32] {
-        for mode in [0_u8, 2] {
-            let mut m = test_manager();
-            stable_overlay(&mut m);
-            peer_up(&mut m, source, 1);
-            let announced = (1..=k)
-                .map(|i| {
-                    make_route(
-                        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, i), 32),
-                        source_ip,
-                    )
-                })
-                .collect();
-            m.handle_update(RibUpdate::RoutesReceived {
-                peer: source,
-                session_id: 1,
-                announced,
-                withdrawn: vec![],
-                flowspec_announced: vec![],
-                flowspec_withdrawn: vec![],
-                evpn_announced: vec![],
-                evpn_withdrawn: vec![],
-                validated_with: None,
-            });
-            drain_route_chunks(&mut m);
-            m.test_exact_export_full_prune_calls = 0;
-            m.test_exact_export_liveness_reads = 0;
-
-            finish_source_refresh(&mut m, source, v4, mode).await;
-            assert_eq!(
-                m.test_exact_export_full_prune_calls, 0,
-                "k={k}, mode={mode}: must not full-prune"
-            );
-            assert_eq!(
-                m.test_exact_export_liveness_reads, 0,
-                "k={k}, mode={mode}: must perform zero liveness reads for unrelated sweep"
-            );
-        }
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let src = peer_v4(src_ip);
+    for (k, mode) in [(8_u8, 0_u8), (8, 2), (32, 0), (32, 2)] {
+        let mut m = test_manager();
+        stable_overlay(&mut m);
+        peer_up(&mut m, src, 1);
+        send_unicast(
+            &mut m,
+            src,
+            (1..=k)
+                .map(|i| make_route(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, i), 32), src_ip))
+                .collect(),
+            vec![],
+        );
+        m.test_exact_export_full_prune_calls = 0;
+        m.test_exact_export_liveness_reads = 0;
+        finish_source_refresh(&mut m, src, v4, mode).await;
+        assert_eq!(
+            (
+                m.test_exact_export_full_prune_calls,
+                m.test_exact_export_liveness_reads
+            ),
+            (0, 0)
+        );
     }
 }

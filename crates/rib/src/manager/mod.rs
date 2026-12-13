@@ -7879,47 +7879,33 @@ impl RibManager {
         match key {
             ExactExportKey::Unicast(prefix, path_id) => {
                 let k = (*prefix, *path_id);
-                if let Some(gid) = self.grouped_member_of(peer) {
-                    self.group_ribs.get(&gid).is_some_and(|group| {
-                        group.dirty_members.contains(&peer) && group.tombstones.contains(&k)
-                    }) || self
+                self.grouped_member_of(peer)
+                    .and_then(|gid| self.group_ribs.get(&gid))
+                    .is_some_and(|g| g.dirty_members.contains(&peer) && g.tombstones.contains(&k))
+                    || self
                         .pending_extra_withdraws
                         .get(&peer)
-                        .is_some_and(|extras| extras.unicast.contains(&k))
-                        || self
-                            .pending_regroup_baseline
-                            .get(&peer)
-                            .is_some_and(|base| base.unicast.contains_key(&k))
-                } else {
-                    self.group_recovery_fallback(peer).is_some()
-                        && self
-                            .pending_extra_withdraws
-                            .get(&peer)
-                            .is_some_and(|extras| extras.unicast.contains(&k))
-                }
+                        .is_some_and(|e| e.unicast.contains(&k))
+                    || self
+                        .pending_regroup_baseline
+                        .get(&peer)
+                        .is_some_and(|b| b.unicast.contains_key(&k))
             }
             ExactExportKey::Vpn(vpn_key) => {
-                let nlri_key = vpn_key.nlri_key;
-                if let Some(gid) = self.vpn_grouped_member_of(peer) {
-                    self.group_ribs.get(&gid).is_some_and(|group| {
-                        group.dirty_members.contains(&peer)
-                            && group.vpn_tombstones.contains(&nlri_key)
-                    }) || self
+                let k = vpn_key.nlri_key;
+                self.vpn_grouped_member_of(peer)
+                    .and_then(|gid| self.group_ribs.get(&gid))
+                    .is_some_and(|g| {
+                        g.dirty_members.contains(&peer) && g.vpn_tombstones.contains(&k)
+                    })
+                    || self
                         .pending_extra_withdraws
                         .get(&peer)
-                        .is_some_and(|extras| extras.vpn.contains(&nlri_key))
-                        || self
-                            .pending_regroup_baseline
-                            .get(&peer)
-                            .is_some_and(|base| base.vpn.contains_key(&nlri_key))
-                } else {
-                    self.grouped_member_of(peer).is_none()
-                        && self.group_recovery_fallback(peer).is_some()
-                        && self
-                            .pending_extra_withdraws
-                            .get(&peer)
-                            .is_some_and(|extras| extras.vpn.contains(&nlri_key))
-                }
+                        .is_some_and(|e| e.vpn.contains(&k))
+                    || self
+                        .pending_regroup_baseline
+                        .get(&peer)
+                        .is_some_and(|b| b.vpn.contains_key(&k))
             }
             _ => false,
         }

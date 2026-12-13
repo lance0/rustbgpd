@@ -3158,61 +3158,29 @@ impl RibManager {
             // withdrawn from this peer's Adj-RIB-Out.
             self.rebuild_rtc_membership_and_restage_vpn(peer);
         }
-        let mut retired = Vec::new();
-        if any_affected && !self.peer_unexportable.is_empty() {
+        let retired = if any_affected && !self.peer_unexportable.is_empty() {
             use crate::update::ExactExportKey;
 
-            let mut match_bgpls: Option<HashSet<_>> = None;
-            let mut match_vpn: Option<HashSet<_>> = None;
-            let mut match_labeled: Option<HashSet<_>> = None;
-            let mut match_rtc: Option<HashSet<_>> = None;
-            for key in self.peer_unexportable.values().flatten() {
-                inventory();
-                let hit = match key {
-                    ExactExportKey::Unicast(prefix, _) => affected.contains(prefix),
-                    ExactExportKey::FlowSpec(fs_key) => fs_affected.contains(fs_key),
-                    ExactExportKey::Evpn(evpn_key) => evpn_affected.contains(evpn_key),
-                    ExactExportKey::BgpLs(bgpls_key) => {
-                        !bgpls_affected.is_empty()
-                            && match_bgpls
-                                .get_or_insert_with(|| {
-                                    bgpls_affected
-                                        .iter()
-                                        .map(|k| (k.family, k.nlri.clone()))
-                                        .collect()
-                                })
-                                .contains(&(bgpls_key.family, bgpls_key.nlri.clone()))
-                    }
-                    ExactExportKey::Vpn(vpn_key) => {
-                        !vpn_affected.is_empty()
-                            && match_vpn
-                                .get_or_insert_with(|| {
-                                    vpn_affected.iter().map(|k| k.nlri_key).collect()
-                                })
-                                .contains(&vpn_key.nlri_key)
-                    }
-                    ExactExportKey::Labeled(labeled_key) => {
-                        !labeled_affected.is_empty()
-                            && match_labeled
-                                .get_or_insert_with(|| {
-                                    labeled_affected.iter().map(|k| k.prefix).collect()
-                                })
-                                .contains(&labeled_key.prefix)
-                    }
-                    ExactExportKey::Rtc(rtc_key) => {
-                        !rtc_affected.is_empty()
-                            && match_rtc
-                                .get_or_insert_with(|| {
-                                    rtc_affected.iter().map(|k| k.nlri).collect()
-                                })
-                                .contains(&rtc_key.nlri)
-                    }
-                };
-                if hit {
-                    retired.push(key.nlri_identity());
-                }
-            }
-        }
+            affected
+                .iter()
+                .copied()
+                .map(|p| ExactExportKey::Unicast(p, 0))
+                .chain(fs_affected.iter().cloned().map(ExactExportKey::FlowSpec))
+                .chain(evpn_affected.iter().copied().map(ExactExportKey::Evpn))
+                .chain(bgpls_affected.iter().cloned().map(ExactExportKey::BgpLs))
+                .chain(vpn_affected.iter().cloned().map(ExactExportKey::Vpn))
+                .chain(
+                    labeled_affected
+                        .iter()
+                        .copied()
+                        .map(ExactExportKey::Labeled),
+                )
+                .chain(rtc_affected.iter().cloned().map(ExactExportKey::Rtc))
+                .inspect(|_| inventory())
+                .collect()
+        } else {
+            Vec::new()
+        };
         super::retire_hash_set(&mut affected, &mut inventory);
         super::retire_hash_set(&mut fs_affected, &mut inventory);
         super::retire_hash_set(&mut evpn_affected, &mut inventory);
