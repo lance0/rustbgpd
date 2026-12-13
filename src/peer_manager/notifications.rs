@@ -885,8 +885,10 @@ impl PeerManager {
             .and_then(|peer| self.peers.get(&peer))
             .is_some_and(|managed| {
                 managed.session_id() == *session_id
-                    && !managed.is_dynamic
-                    && managed.pending_inbound.is_some()
+                    && managed
+                        .pending_inbound
+                        .as_ref()
+                        .is_some_and(|pending| !managed.is_dynamic || pending.restart_reconnect)
                     && managed.enabled
                     && !self.bfd_withholding(&managed.transport_config.remote_addr.ip())
             })
@@ -1367,7 +1369,9 @@ impl PeerManager {
                 } else if self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic) {
                     // Retiring removes the peer from the table. A policy
                     // walk that owns the actor captured it, so the walk
-                    // holds the notice until it ends.
+                    // holds the notice until it ends. A reconnect accepted to
+                    // replace this session is promoted instead, as a static
+                    // neighbor's is, and carries the session's retention.
                     if self
                         .hold_for_owned_walk(SessionNotification::BackToIdle {
                             session_id,
@@ -1375,12 +1379,16 @@ impl PeerManager {
                             peer_addr,
                         })
                         .is_some()
+                        && !super::boxed(|| self.promote_dynamic_restart_reconnect(&peer_key)).await
+                        && self
+                            .peers
+                            .get(&peer_key)
+                            .is_some_and(|m| m.session_id() == session_id)
                         && let Some(retirement) =
                             self.prepare_dynamic_notification_retirement(&peer_key)
                     {
                         retirements.push(retirement);
                     }
-                    // Skip pending inbound logic for removed dynamic peers
                 } else {
                     let enabled = self.peers.get(&peer_key).is_some_and(|m| m.enabled);
                     // RFC 5882 coupling: a BFD hold must also gate candidate
@@ -1626,6 +1634,24 @@ impl PeerManager {
                 }
             }
         }
+    }
+
+    /// Promote the restart reconnect pending beside a dynamic member whose
+    /// session just went Idle. `false` leaves the member, and any candidate
+    /// it still has, to its retirement.
+    async fn promote_dynamic_restart_reconnect(&mut self, peer: &PeerKey) -> bool {
+        if !self.restart_reconnect_pending(peer) || self.bfd_withholding(&peer.address) {
+            return false;
+        }
+        // An exited or silent session has no known reconnect wait, so its
+        // candidate is closed and the neighbor retries.
+        let Some(rustbgpd_transport::StateQueryOutcome::State(state)) =
+            self.idle_primary_state_for_pending(peer).await
+        else {
+            return false;
+        };
+        self.promote_pending_inbound_unless_backoff(peer, Some(&state))
+            .await
     }
 
     fn prepare_dynamic_notification_retirement(

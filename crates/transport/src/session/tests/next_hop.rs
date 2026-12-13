@@ -3619,6 +3619,89 @@ fn vpn_route_with(prefix: VpnPrefix, next_hop: IpAddr) -> rustbgpd_rib::VpnRibRo
     route
 }
 
+fn link_local_only_vpnv6() -> rustbgpd_rib::VpnRibRoute {
+    let mut route = vpn_route_with(
+        VpnPrefix::v6("2001:db8:100::".parse().unwrap(), 48).unwrap(),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    );
+    route.link_local_next_hop = Some("fe80::3".parse().unwrap());
+    route
+}
+
+#[tokio::test]
+async fn vpnv6_unspecified_pair_received_on_scoped_session_keeps_both_slots() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    configure_scoped_link_local_peer(&mut session);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::MplsVpn)];
+    install_test_negotiated_session(&mut session, negotiated);
+    let route = link_local_only_vpnv6();
+    let update = session
+        .publish_export_profile()
+        .build_mp_reach(
+            Afi::Ipv6,
+            Safi::MplsVpn,
+            route.next_hop,
+            route.link_local_next_hop,
+            &route.attributes,
+            super::super::export::ReachNlri::Vpn(&[rustbgpd_wire::VpnNlriEntry {
+                path_id: 0,
+                nlri: route.nlri,
+            }]),
+            Ipv4UnicastMode::Body,
+        )
+        .unwrap();
+    session.process_update(update).await;
+    let RibUpdate::VpnRoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected a VPNv6 update");
+    };
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].next_hop, route.next_hop);
+    assert_eq!(announced[0].link_local_next_hop, route.link_local_next_hop);
+    assert_eq!(announced[0].next_hop_scope.as_deref().unwrap().ifindex, 7);
+}
+
+#[tokio::test]
+async fn vpnv6_unspecified_pair_is_reflected_only_on_its_own_link() {
+    for (scoped, source_index) in [(true, 7), (true, 8), (false, 7)] {
+        let (mut session, _rx) = make_test_session_with_rib(65001, 65001);
+        if scoped {
+            configure_scoped_link_local_peer(&mut session);
+        }
+        let (client, mut server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        let mut negotiated = negotiated_session(65001, false);
+        negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::MplsVpn)];
+        session.negotiated = Some(Arc::new(negotiated));
+        let mut route = link_local_only_vpnv6();
+        route.next_hop_scope = Some(Box::new(rustbgpd_rib::NextHopScope {
+            interface: Arc::from("eth1"),
+            ifindex: source_index,
+        }));
+        let profile = session.publish_export_profile();
+        let probe = profile.probe_announcement(ExportCandidate::Vpn(&route));
+        if !scoped || source_index != 7 {
+            assert_eq!(probe.err(), Some(ExportProbeError::LinkLocalNextHopScope));
+            assert_eq!(
+                profile.prepare_vpn_candidate(&route).err(),
+                Some(ExportProbeError::LinkLocalNextHopScope)
+            );
+            continue;
+        }
+        probe.unwrap();
+        let mut expected = vec![0; 32]; // RD + :: + RD
+        expected.extend(route.link_local_next_hop.unwrap().octets());
+        let mut update = empty_outbound_update();
+        update.exact_export_snapshot = Some(profile);
+        update.vpn_announce = vec![route].into();
+        session.send_route_update(update);
+        assert_eq!(
+            mp_reach_next_hop_field(&read_single_raw_bgp_message(&mut server).await),
+            expected
+        );
+    }
+}
+
 const MPLS_FAMILIES: [(Afi, Safi); 4] = [
     (Afi::Ipv4, Safi::LabeledUnicast),
     (Afi::Ipv6, Safi::LabeledUnicast),
@@ -3626,24 +3709,16 @@ const MPLS_FAMILIES: [(Afi, Safi); 4] = [
     (Afi::Ipv6, Safi::MplsVpn),
 ];
 
-/// An export policy that bypassed config validation sets an IPv4 next hop
-/// on every MPLS family. Through the real RIB staging, exact-export preflight
-/// and transport encoder, every labeled-unicast and VPN route keeps its
-/// received next hop, where its labels are bound (RFC 8277 §3.2.2): 4, 16,
-/// 12 and 24 octets. A `VPNv6` route stored with an IPv4 next hop (defensive
-/// guard for synthetic or non-wire routes; wire decode rejects 12-octet `VPNv6`
-/// next hops) is withheld rather than encoded.
-/// Explain reports the next hop that reaches the wire and no next-hop
-/// modification.
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one ordered RIB-to-wire scenario across four MPLS families"
-)]
-async fn export_set_next_hop_keeps_labeled_and_vpn_next_hops_on_the_wire() {
+/// A global receiver whose export policy attempts to replace the next hop.
+async fn mpls_export_with_policy() -> (
+    PeerSession,
+    TcpStream,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    tokio::task::JoinHandle<()>,
+) {
     let (mut session, rib_rx) =
         make_test_session_with_metrics_and_identity(BgpMetrics::new(), SessionIdentity::primary(7));
-    let (client, mut server) = connected_stream_pair().await;
+    let (client, server) = connected_stream_pair().await;
     session.test_install_stream(client);
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = MPLS_FAMILIES.to_vec();
@@ -3655,7 +3730,7 @@ async fn export_set_next_hop_keeps_labeled_and_vpn_next_hops_on_the_wire() {
 
     let set_ipv4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
     let policy = set_next_hop_import(rustbgpd_policy::NextHopAction::Specific(set_ipv4));
-    let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+    let (outbound_tx, outbound_rx) = mpsc::channel(16);
     session
         .rib_tx
         .send(RibUpdate::SetPeerExportEncoder {
@@ -3689,6 +3764,98 @@ async fn export_set_next_hop_keeps_labeled_and_vpn_next_hops_on_the_wire() {
         .await
         .unwrap();
 
+    (session, server, outbound_rx, manager_task)
+}
+
+#[tokio::test]
+async fn vpnv6_unspecified_pair_withdraws_off_link_and_global_replacement_recovers() {
+    use rustbgpd_rib::update::ExplainDecision;
+
+    let (session, _server, mut outbound, manager) = mpls_export_with_policy().await;
+    let mut local = link_local_only_vpnv6();
+    local.next_hop_scope = Some(Box::new(rustbgpd_rib::NextHopScope {
+        interface: Arc::from("eth1"),
+        ifindex: 7,
+    }));
+    let mut global = vpn_route_with(local.nlri.prefix, RECEIVED_IPV6_NEXT_HOP.parse().unwrap());
+    global.nlri = local.nlri.clone();
+    register_test_source(&session.rib_tx, local.peer, 0).await;
+    let key = local.key();
+    for route in [Some(&global), Some(&local), Some(&global), None] {
+        session
+            .rib_tx
+            .send(RibUpdate::VpnRoutesReceived {
+                peer: local.peer,
+                session_id: 0,
+                announced: route.cloned().into_iter().collect(),
+                withdrawn: if route.is_none() {
+                    vec![key.clone()]
+                } else {
+                    vec![]
+                },
+            })
+            .await
+            .unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let update = outbound.recv().await.unwrap();
+                if !update.vpn_announce.is_empty() || !update.vpn_withdraw.is_empty() {
+                    break update;
+                }
+            }
+        })
+        .await
+        .expect("VPN replacement or withdrawal");
+        let advertise = route.is_some_and(|r| r.next_hop == global.next_hop);
+        if advertise {
+            assert_eq!(update.vpn_announce[0].next_hop, global.next_hop);
+            assert_eq!(update.vpn_withdraw.len(), 0);
+        } else {
+            assert_eq!(update.vpn_announce.len(), 0);
+            assert_eq!(update.vpn_withdraw.as_slice(), std::slice::from_ref(&key));
+        }
+        let (reply, answer) = oneshot::channel();
+        session
+            .rib_tx
+            .send(RibUpdate::ExplainAdvertisedRoute {
+                peer: PeerId::from_addr(session.peer_ip),
+                prefix: Prefix::V6(Ipv6Prefix::new("2001:db8:100::".parse().unwrap(), 48)),
+                rd: Some(local.nlri.route_distinguisher),
+                labeled: false,
+                source: None,
+                reply,
+            })
+            .await
+            .unwrap();
+        let explain = answer.await.unwrap().unwrap();
+        assert_eq!(explain.already_advertised, advertise);
+        if advertise {
+            assert_eq!(explain.decision, ExplainDecision::Advertise);
+            assert_eq!(explain.next_hop, Some(global.next_hop));
+        } else if route.is_some() {
+            assert_eq!(explain.decision, ExplainDecision::Deny);
+            assert_eq!(explain.reasons[0].code, "exact_export_rejected");
+        }
+    }
+    manager.abort();
+}
+
+/// An export policy that bypassed config validation sets an IPv4 next hop
+/// on every MPLS family. Through the real RIB staging, exact-export preflight
+/// and transport encoder, every labeled-unicast and VPN route keeps its
+/// received next hop, where its labels are bound (RFC 8277 §3.2.2): 4, 16,
+/// 12 and 24 octets. A `VPNv6` route stored with an IPv4 next hop (defensive
+/// guard for synthetic or non-wire routes; wire decode rejects 12-octet `VPNv6`
+/// next hops) is withheld rather than encoded.
+/// Explain reports the next hop that reaches the wire and no next-hop
+/// modification.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered RIB-to-wire scenario across four MPLS families"
+)]
+async fn export_set_next_hop_keeps_labeled_and_vpn_next_hops_on_the_wire() {
+    let (mut session, mut server, mut outbound_rx, manager_task) = mpls_export_with_policy().await;
     let source = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
     register_test_source(&session.rib_tx, source, 0).await;
     let v6_next_hop: IpAddr = RECEIVED_IPV6_NEXT_HOP.parse().unwrap();

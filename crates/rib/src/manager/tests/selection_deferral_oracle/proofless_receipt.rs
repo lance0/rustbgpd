@@ -211,6 +211,31 @@ fn private_successor_joining_a_group_lets_a_new_exempt_host_through_the_hold() {
     }
 }
 
+/// The join succeeds. Only the next resync or send runs out of proof space.
+#[test]
+fn refusal_after_private_rejoin_still_delivers_a_new_host_during_the_hold() {
+    for cause in [RefusalCause::PeerLimit, RefusalCause::DaemonLimit] {
+        let hold = [
+            per_peer_policy(true),
+            reconnect(false),
+            per_peer_policy(false),
+            Op::RefuseProof {
+                required: false,
+                cause,
+            },
+            injected(0, false),
+            Op::Drain,
+        ];
+        run_required(
+            refusal_config(false, false),
+            &[received(1)],
+            &hold,
+            Require::exempt_row(0).with_grouped(true).with_cause(cause),
+        )
+        .unwrap();
+    }
+}
+
 /// The receipt taken into the group counts what the private session sent,
 /// not zero: a host sent before the join is in it, and the host sent after
 /// the join moves it. An undercount could prove a row the peer holds absent.

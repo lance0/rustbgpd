@@ -4,7 +4,9 @@
 use super::cohort_budgets::cohort_session_with_import_stats;
 use super::*;
 
-use rustbgpd_api::peer_types::{PeerManagerOperatorQuery, ResolvedPeerPolicy};
+use rustbgpd_api::peer_types::{
+    PeerManagerOperatorQuery, PeerManagerReadinessQuery, ResolvedPeerPolicy,
+};
 
 /// Sample count, sample sum, and `(upper_bound, cumulative_count)` buckets of
 /// one seam series.
@@ -1434,4 +1436,574 @@ async fn reload_hot_undo_fences_reads_after_a_failed_replacement_undo() {
     stopped.await.unwrap();
     let wait = walk.reads.time_read(EARLY, actor).await;
     assert!(wait >= Duration::from_secs(7), "got {wait:?}");
+}
+
+const TEST_IPV6_NEXTHOP: &str = "2001:db8::1";
+
+type ExportChainReply = oneshot::Sender<Option<rustbgpd_rib::update::InstalledExportChain>>;
+
+fn group_toml_with_ipv6(members: usize, group_ipv6: bool, neighbor_extra: &str) -> String {
+    use std::fmt::Write as _;
+    let mut toml = String::from(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n\
+         [peer_groups.edge]\nhold_time = 90\n",
+    );
+    if group_ipv6 {
+        let _ = writeln!(toml, "local_ipv6_nexthop = \"{TEST_IPV6_NEXTHOP}\"");
+    }
+    for index in 1..=members {
+        let _ = writeln!(
+            toml,
+            "[[neighbors]]\naddress = \"{}\"\nremote_asn = 65002\npeer_group = \"edge\"\n{neighbor_extra}",
+            walk_addr(index)
+        );
+    }
+    toml
+}
+
+/// Stub RIB that answers dampening updates and hands the first IPv6 unlock
+/// pacing query's reply channel to the test so the wait stays paused until
+/// released.
+fn spawn_ipv6_pacing_rib() -> (mpsc::Sender<RibUpdate>, oneshot::Receiver<ExportChainReply>) {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let (entered_tx, entered_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut entered_tx = Some(entered_tx);
+        while let Some(update) = rib_rx.recv().await {
+            match update {
+                RibUpdate::PublishDampeningOwners { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                RibUpdate::QueryInstalledExportChain { reply, .. } => {
+                    if let Some(tx) = entered_tx.take() {
+                        let _ = tx.send(reply);
+                    } else {
+                        let _ = reply.send(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    (rib_tx, entered_rx)
+}
+
+fn spawn_group_ipv6_edit(
+    mut manager: PeerManager,
+    local_ipv6_nexthop: Option<String>,
+) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
+    let mut members: Vec<PeerKey> = manager.peers.keys().cloned().collect();
+    members.sort();
+    let (done_tx, done_rx) = oneshot::channel();
+    let actor = tokio::spawn(async move {
+        let event = rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+            name: "edge".to_string(),
+            definition: rustbgpd_api::peer_types::PeerGroupDefinition {
+                hold_time: Some(90),
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                md5_password: None,
+                ttl_security: None,
+                ttl_security_hops: None,
+                families: Vec::new(),
+                required_families: Vec::new(),
+                graceful_restart: None,
+                gr_restart_time: None,
+                gr_peer_restart_time_max: None,
+                gr_stale_routes_time: None,
+                llgr_stale_time: None,
+                local_ipv6_nexthop,
+                route_reflector_client: None,
+                orr_vantage: None,
+                route_server_client: None,
+                per_client_best: None,
+                remove_private_as: None,
+                discard_path_attributes: Vec::new(),
+                add_path: None,
+                import_policy: Vec::new(),
+                export_policy: Vec::new(),
+                import_policy_chain: Vec::new(),
+                export_policy_chain: Vec::new(),
+            },
+            ack: None,
+        };
+        let _ = manager.apply_peer_group_change_owned(event, members).await;
+        let _ = done_tx.send(());
+        Box::pin(manager.run()).await;
+    });
+    (actor, done_rx)
+}
+
+async fn assert_ipv6_unlock_pacing_read(
+    reads: ReadLane,
+    readiness: mpsc::Sender<PeerManagerReadinessQuery>,
+    pacing_entered: oneshot::Receiver<ExportChainReply>,
+    mut done_rx: oneshot::Receiver<()>,
+    actor: tokio::task::JoinHandle<()>,
+    expect_served: bool,
+    label: &str,
+) {
+    let pacing_reply = tokio::time::timeout(Duration::from_secs(5), pacing_entered)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: operation did not reach pace_ipv6_unlock"))
+        .unwrap();
+
+    // Readiness health checks must stay served even when operator reads are fenced.
+    let (ping_tx, ping_rx) = oneshot::channel();
+    readiness
+        .send(PeerManagerReadinessQuery::Ping { reply: ping_tx })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(200), ping_rx)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: readiness ping blocked during pace_ipv6_unlock"))
+        .unwrap();
+
+    let (read_tx, mut read_rx) = oneshot::channel();
+    reads
+        .operator
+        .send(
+            PeerManagerOperatorQuery::HasPeerAddress {
+                address: walk_addr(1),
+                reply: read_tx,
+            }
+            .into(),
+        )
+        .await
+        .unwrap();
+    let mid_pacing = tokio::time::timeout(Duration::from_millis(200), &mut read_rx).await;
+    if expect_served {
+        assert!(
+            mid_pacing.is_ok_and(|res| res.unwrap()),
+            "{label}: operator read must be answered during pace_ipv6_unlock"
+        );
+    } else {
+        assert!(
+            mid_pacing.is_err(),
+            "{label}: fenced pace_ipv6_unlock must block operator reads until the undo finishes"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "{label}: undo must still be waiting inside pace_ipv6_unlock"
+        );
+    }
+
+    let _ = pacing_reply.send(None);
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: operation did not finish after pacing release"))
+        .unwrap();
+    if !expect_served {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), read_rx)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: operator read not answered after undo"))
+                .unwrap(),
+            "{label}: first neighbor stays managed after undo"
+        );
+    }
+
+    drop((reads, readiness));
+    actor.await.unwrap();
+}
+
+async fn run_peer_group_ipv6_undo_pacing(
+    members: usize,
+    trigger_answer: Option<Result<bool, rustbgpd_transport::PeerCommandError>>,
+    first_restore_fails: bool,
+    expect_served: bool,
+    label: &str,
+) {
+    let (rib_tx, pacing_entered) = spawn_ipv6_pacing_rib();
+    let mut walk = WalkManager::new(Some(load(&group_toml_with_ipv6(members, true, ""))), rib_tx);
+    let (readiness_tx, readiness_rx) = mpsc::channel(4);
+    walk.manager = walk.manager.with_readiness_queries(readiness_rx);
+    let pace = SessionPace::default();
+    let ipv6: std::net::Ipv6Addr = TEST_IPV6_NEXTHOP.parse().unwrap();
+    for index in 1..members {
+        let addr = walk_addr(index);
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+        walk.manager
+            .peers
+            .get_mut(&key(addr))
+            .unwrap()
+            .transport_config
+            .local_ipv6_nexthop = Some(ipv6);
+    }
+    let (trigger, _undo_next) = spawn_knob_session(&pace, [trigger_answer]);
+    let trigger_addr = walk_addr(members);
+    walk.insert_member(trigger_addr, trigger);
+    walk.manager
+        .peers
+        .get_mut(&key(trigger_addr))
+        .unwrap()
+        .transport_config
+        .local_ipv6_nexthop = Some(ipv6);
+    if first_restore_fails {
+        // The undo runs in reverse order: member `members - 1` restores first.
+        walk.manager
+            .inject_hot_update_failures
+            .insert(key(walk_addr(members - 1)), 1);
+    }
+    let (actor, done_rx) = spawn_group_ipv6_edit(walk.manager, None);
+    assert_ipv6_unlock_pacing_read(
+        walk.reads,
+        readiness_tx,
+        pacing_entered,
+        done_rx,
+        actor,
+        expect_served,
+        label,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_unlock_pacing_fences_reads_on_ambiguous_or_failed_peer_group_undo() {
+    use rustbgpd_transport::PeerCommandError::PendingRibAdmission;
+
+    // Ambiguous trigger (lost reply) fences the undo's IPv6 unlock pacing wait
+    // while keeping readiness health checks answered.
+    run_peer_group_ipv6_undo_pacing(3, None, false, false, "ambiguous peer-group undo").await;
+
+    // A clean refusal keeps operator reads served during IPv6 unlock pacing.
+    run_peer_group_ipv6_undo_pacing(
+        3,
+        Some(Err(PendingRibAdmission)),
+        false,
+        true,
+        "clean-refusal peer-group undo",
+    )
+    .await;
+
+    // After a clean refusal, a failed earlier restore fences later IPv6 unlock
+    // pacing waits while keeping readiness health checks answered.
+    run_peer_group_ipv6_undo_pacing(
+        4,
+        Some(Err(PendingRibAdmission)),
+        true,
+        false,
+        "failed-restore peer-group undo",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_unlock_pacing_serves_reads_on_forward_peer_group_edit() {
+    let (rib_tx, pacing_entered) = spawn_ipv6_pacing_rib();
+    let mut walk = WalkManager::new(Some(load(&group_toml_with_ipv6(2, false, ""))), rib_tx);
+    let (readiness_tx, readiness_rx) = mpsc::channel(4);
+    walk.manager = walk.manager.with_readiness_queries(readiness_rx);
+    let pace = SessionPace::default();
+    for index in 1..=2 {
+        let addr = walk_addr(index);
+        walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+    }
+    let (actor, done_rx) = spawn_group_ipv6_edit(walk.manager, Some(TEST_IPV6_NEXTHOP.to_string()));
+    assert_ipv6_unlock_pacing_read(
+        walk.reads,
+        readiness_tx,
+        pacing_entered,
+        done_rx,
+        actor,
+        true,
+        "forward peer-group edit",
+    )
+    .await;
+}
+
+fn spawn_reload_with_done(
+    mut manager: PeerManager,
+    prior: Config,
+    candidate: Config,
+) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
+    let (done_tx, done_rx) = oneshot::channel();
+    let actor = tokio::spawn(async move {
+        let actions = crate::config::plan_reload_peer_actions(&prior, &candidate).unwrap();
+        let _ = manager
+            .apply_reload_generation(
+                candidate,
+                actions,
+                crate::config::PreparedDatasetGeneration::default(),
+            )
+            .await;
+        let _ = done_tx.send(());
+        Box::pin(manager.run()).await;
+    });
+    (actor, done_rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_unlock_pacing_respects_reload_forward_and_undo_read_admission() {
+    // 1. Forward reload adding local_ipv6_nexthop serves reads during pacing.
+    {
+        let prior = load(&group_toml_with_ipv6(2, false, ""));
+        let candidate = load(&group_toml_with_ipv6(2, true, ""));
+        let (rib_tx, pacing_entered) = spawn_ipv6_pacing_rib();
+        let mut walk = WalkManager::new(Some(prior.clone()), rib_tx);
+        let (readiness_tx, readiness_rx) = mpsc::channel(4);
+        walk.manager = walk.manager.with_readiness_queries(readiness_rx);
+        let pace = SessionPace::default();
+        for index in 1..=2 {
+            let addr = walk_addr(index);
+            walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+        }
+        let (actor, done_rx) = spawn_reload_with_done(walk.manager, prior, candidate);
+        assert_ipv6_unlock_pacing_read(
+            walk.reads,
+            readiness_tx,
+            pacing_entered,
+            done_rx,
+            actor,
+            true,
+            "forward reload",
+        )
+        .await;
+    }
+
+    // 2. Clean reload undo restoring local_ipv6_nexthop serves reads; after a
+    //    failed earlier unwind step it fences reads while keeping readiness served.
+    for (earlier_fails, expect_served, label) in [
+        (false, true, "clean reload undo"),
+        (true, false, "failed-earlier-step reload undo"),
+    ] {
+        let replaced = |hold_time: u16| {
+            format!(
+                "[[neighbors]]\naddress = \"10.42.0.100\"\nremote_asn = 65002\n\
+                 hold_time = {hold_time}\nadmin_down = true\n"
+            )
+        };
+        let prior = load(&format!(
+            "{}{}",
+            group_toml_with_ipv6(2, true, ""),
+            replaced(90)
+        ));
+        let candidate = load(&format!(
+            "{}{}{FAILING_ADDITION}",
+            group_toml_with_ipv6(2, false, ""),
+            replaced(45)
+        ));
+        let (rib_tx, pacing_entered) = spawn_ipv6_pacing_rib();
+        let mut walk = WalkManager::new(Some(prior.clone()), rib_tx);
+        let (readiness_tx, readiness_rx) = mpsc::channel(4);
+        walk.manager = walk.manager.with_readiness_queries(readiness_rx);
+        let pace = SessionPace::default();
+        let ipv6: std::net::Ipv6Addr = TEST_IPV6_NEXTHOP.parse().unwrap();
+        for index in 1..=2 {
+            let addr = walk_addr(index);
+            walk.insert_member(addr, spawn_controlled_session(addr, &pace));
+            walk.manager
+                .peers
+                .get_mut(&key(addr))
+                .unwrap()
+                .transport_config
+                .local_ipv6_nexthop = Some(ipv6);
+        }
+        let replaced_addr = walk_addr(100);
+        insert_test_managed_peer(
+            &mut walk.manager,
+            replaced_addr,
+            spawn_replaceable_session(|| {}),
+            false,
+        );
+        if earlier_fails {
+            walk.manager
+                .inject_reconfigure_failures
+                .insert(key(replaced_addr), 1);
+        }
+        walk.manager.fail_next_peer_start = true;
+        let (actor, done_rx) = spawn_reload_with_done(walk.manager, prior, candidate);
+        assert_ipv6_unlock_pacing_read(
+            walk.reads,
+            readiness_tx,
+            pacing_entered,
+            done_rx,
+            actor,
+            expect_served,
+            label,
+        )
+        .await;
+    }
+}
+
+fn conditional_reload_toml(hold_time: u16, with_conditional: bool, extra: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut toml = String::from(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n",
+    );
+    if with_conditional {
+        toml.push_str(
+            "[policy.definitions.backup-routes]\ndefault_action = \"deny\"\n\
+             [policy.conditional_advertisements.backup]\n\
+             advertise_policy = \"backup-routes\"\n\
+             advertise_if = \"absent\"\n\
+             condition_prefixes = [\"0.0.0.0/0\"]\n",
+        );
+    }
+    for index in 1..=5 {
+        let _ = writeln!(
+            toml,
+            "[[neighbors]]\naddress = \"{}\"\nremote_asn = 65002\n\
+             hold_time = {hold_time}\nadmin_down = true",
+            walk_addr(index)
+        );
+        if with_conditional && index == 1 {
+            toml.push_str("conditional_advertisements = [\"backup\"]\n");
+        }
+    }
+    toml.push_str(extra);
+    toml
+}
+
+/// Hold time observed by an operator read queued right as reload unwind
+/// finishes restoring conditional advertisements: 45 when the replacement undo
+/// serves reads, 90 when an earlier unwind failure fences it.
+async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -> Option<u16> {
+    let prior = load(&conditional_reload_toml(90, false, ""));
+    let candidate = load(&conditional_reload_toml(45, true, FAILING_ADDITION));
+
+    let (real_rib_tx, real_rib_rx) = mpsc::channel(32);
+    let real_rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            real_rib_rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            BgpMetrics::new(),
+        )
+        .run(),
+    );
+
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
+    let mut walk = WalkManager::new(Some(prior.clone()), rib_tx);
+    for index in 1..=5 {
+        let addr = walk_addr(index);
+        insert_test_managed_peer(
+            &mut walk.manager,
+            addr,
+            spawn_replaceable_session(|| {}),
+            false,
+        );
+        walk.manager.peers.get_mut(&key(addr)).unwrap().enabled = false;
+    }
+    walk.manager.fail_next_peer_start = true;
+
+    let (read_reply, read_response) = oneshot::channel();
+    let operator_tx = walk.reads.operator.clone();
+    let relay = tokio::spawn(async move {
+        let mut read_reply = Some(read_reply);
+        while let Some(update) = rib_rx.recv().await {
+            match update {
+                RibUpdate::InstallConditionalAdvertisements { .. } => {
+                    let _ = real_rib_tx.send(update).await;
+                }
+                RibUpdate::RestoreConditionalAdvertisements { capture, reply } => {
+                    if conditional_restore_succeeds {
+                        let (inner_tx, inner_rx) = oneshot::channel();
+                        let _ = real_rib_tx
+                            .send(RibUpdate::RestoreConditionalAdvertisements {
+                                capture,
+                                reply: inner_tx,
+                            })
+                            .await;
+                        let _ = inner_rx.await;
+                    }
+                    if let Some(reply_tx) = read_reply.take() {
+                        let read = PeerManagerOperatorQuery::GetPeerState {
+                            peer: key(walk_addr(1)),
+                            reply: reply_tx,
+                        };
+                        assert!(operator_tx.try_send(read.into()).is_ok());
+                    }
+                    if conditional_restore_succeeds {
+                        let _ = reply.send(());
+                    } else {
+                        drop(reply);
+                    }
+                }
+                RibUpdate::PublishDampeningOwners { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let actor = spawn_reload(walk.manager, prior, candidate);
+    let hold_time = tokio::time::timeout(Duration::from_secs(5), read_response)
+        .await
+        .expect("operator read answered")
+        .unwrap()
+        .expect("first neighbor stays managed")
+        .hold_time;
+    drop(walk.reads);
+    actor.await.unwrap();
+    relay.abort();
+    real_rib.abort();
+    hold_time
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_replacement_undo_fences_reads_after_failed_conditional_restore() {
+    assert_eq!(
+        reload_replacement_undo_hold_time(true).await,
+        Some(45),
+        "clean earlier unwind step keeps replacement undo serving reads"
+    );
+    assert_eq!(
+        reload_replacement_undo_hold_time(false).await,
+        Some(90),
+        "failed earlier unwind step fences replacement undo until unwind finishes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_drain_excludes_operator_read_time_from_rib_budget() {
+    let addr = walk_addr(1);
+    let mut walk = WalkManager::new(None, spawn_ok_rib());
+    let read_delay = Duration::from_millis(80);
+    let (peer_tx, mut peer_rx) = mpsc::channel::<PeerCommand>(8);
+    let session = tokio::spawn(async move {
+        while let Some(command) = peer_rx.recv().await {
+            if matches!(command, PeerCommand::Shutdown) {
+                break;
+            }
+            if matches!(command, PeerCommand::QueryState { .. }) {
+                tokio::time::sleep(read_delay).await;
+            }
+            super::wait_sites::answer_session(command, addr, true, false);
+        }
+        Ok(())
+    });
+    insert_test_managed_peer(
+        &mut walk.manager,
+        addr,
+        PeerHandle::from_parts(peer_tx, session),
+        false,
+    );
+
+    let (reply, response) = oneshot::channel();
+    walk.reads
+        .operator
+        .send(
+            PeerManagerOperatorQuery::GetPeerState {
+                peer: key(addr),
+                reply,
+            }
+            .into(),
+        )
+        .await
+        .unwrap();
+
+    let advance = walk.manager.rollback_read_drain_budget_advance(addr).await;
+    assert!(response.await.unwrap().is_some());
+    assert!(
+        advance >= read_delay,
+        "operator read time during rollback must be excluded from the rollback RIB budget (advanced {advance:?})"
+    );
 }

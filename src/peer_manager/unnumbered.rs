@@ -1204,15 +1204,17 @@ impl PeerManager {
 
     /// Put back the chains [`Self::apply_interface_only_policy_deltas`]
     /// replaced; `false` when that failed and runtime state is uncertain.
+    /// `operator_reads` is `Fenced` when the edit already ended ambiguously.
     pub(super) async fn restore_interface_only_policies(
         &mut self,
         priors: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
+        operator_reads: super::OperatorReadAdmission,
     ) -> bool {
         if priors.is_empty() {
             return true;
         }
         let Err(error) = self
-            .restore_resolved_policy_snapshot(priors, true, super::OperatorReadAdmission::Served)
+            .restore_resolved_policy_snapshot(priors, true, operator_reads)
             .await
         else {
             return true;

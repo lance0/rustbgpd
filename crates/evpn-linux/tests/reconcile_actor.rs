@@ -11954,7 +11954,8 @@ async fn l3_fdb_drift_lookup_error_schedules_retry_and_puts_failing_key_last() {
                 .is_some()
         );
     }
-    h.handle.set_l3_fdb_lookup_failing_mac(Some(l3_r2_mac(0)));
+    h.handle
+        .set_l3_fdb_lookup_failing_mac(Some((l3_r2_mac(0), None)));
     let _ = next_periodic_report(&mut h).await;
     assert_eq!(
         h.handle.l3_vxlan_fdb().len(),
@@ -12029,6 +12030,53 @@ fn skipped_row_nhg_entry(primary: &str, alias: &str) -> RemoteMacEntry {
         )),
         single_active_backup_vtep_ip: None,
         source: RemoteMacSource::EvpnRibBestPath,
+    }
+}
+/// A kernel error for one router MAC must not hold back the installs of the
+/// other router MACs planned in the same pass.
+#[tokio::test(start_paused = true)]
+async fn l3_lookup_errno_for_one_router_mac_spares_other_planned_installs() {
+    for group in [true, false] {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+        h.handle
+            .set_l3_fdb_lookup_failing_mac(Some((l3_r2_mac(0), Some(105))));
+        h.intent_tx
+            .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(201, 1, group)))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 1).await;
+        assert_eq!(
+            h.handle.l3_routes().len(),
+            200,
+            "only the failing router MAC may wait for its retry (group={group})"
+        );
+        assert!(
+            !h.handle
+                .l3_vxlan_fdb()
+                .contains_key(&(L3_IFINDEX, l3_r2_mac(0)))
+        );
+
+        h.handle.set_l3_fdb_lookup_failing_mac(None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while h.handle.l3_routes().len() < 201 {
+            let _ = tokio::time::timeout_at(deadline, h.report_rx.recv())
+                .await
+                .expect("the failing router MAC must install on its retry");
+        }
+
+        // The drift check spares the other keys as well.
+        for k in 0..201 {
+            let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(k));
+        }
+        h.handle
+            .set_l3_fdb_lookup_failing_mac(Some((l3_r2_mac(0), Some(105))));
+        h.intent_tx
+            .send(l3_intent(2, l3_ip_vrfs(), l3_r2_table(201, 1, group)))
+            .unwrap();
+        let _ = wait_for_generation(&mut h, 2).await;
+        assert_eq!(h.handle.l3_vxlan_fdb().len(), 200);
+        h.shutdown().await;
     }
 }
 
@@ -13536,6 +13584,117 @@ mod rekey_vrf;
 
 #[path = "reconcile_actor/l3_nhg_withdrawal.rs"]
 mod l3_nhg_withdrawal;
+
+/// A kernel EINVAL for the L3 FDB-NHG row is retried on the normal
+/// schedule; a permanent rejection must not hammer the kernel, and it
+/// installs as soon as the kernel accepts the row.
+#[tokio::test(start_paused = true)]
+async fn l3_nhg_row_invalid_argument_backs_off_and_recovers() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .set_l3_fdb_nhg_row_invalid_argument(Some(l3_r2_mac(0)));
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    let key = (L3_IFINDEX, l3_r2_mac(0));
+    assert!(!h.handle.l3_vxlan_fdb().contains_key(&key));
+    let before = h.handle.install_l3_fdb_nhg_row_calls();
+    for _ in 0..60 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    let writes = h.handle.install_l3_fdb_nhg_row_calls() - before;
+    assert!(
+        (4..=20).contains(&writes),
+        "EINVAL retries must use backoff, not a tight loop: {writes} writes in 60 s"
+    );
+
+    h.handle.set_l3_fdb_nhg_row_invalid_argument(None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !h.handle.l3_vxlan_fdb().contains_key(&key) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "row did not install after the rejection cleared"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = h.try_drain_reports().await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_update_with_skipped_bridge_half_updates_same_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let instances = skipped_row_instances();
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(1, instances.clone(), macs.build()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+
+    h.handle.inject_lost_reply(
+        DataplaneOp::UpdateRemoteFdb {
+            vni: vni(100),
+            mac: mac(1),
+            vlan: None,
+            dst: ipa("10.0.0.3"),
+        },
+        true,
+    );
+    let mut moved = RemoteMacTable::builder();
+    moved
+        .insert(vni(100), mac(1), entry("10.0.0.3", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(2, instances.clone(), moved.build()))
+        .unwrap();
+    let lost = wait_for_generation(&mut h, 2).await;
+    assert_eq!(lost.failed.len(), 1, "the update reply must be lost");
+
+    // A real dump: no native row, one VLAN copy row, and the copy key.
+    h.handle.edit_next_dump(|snapshot| {
+        snapshot.remove_fdb_in_vlan(vni(100), mac(1), None);
+        let mut copy = master_only_row(mac(1));
+        copy.vlan = Some(1);
+        snapshot.insert_fdb(vni(100), copy);
+        snapshot.vlan_copies.insert((vni(100), mac(1), 1));
+    });
+    let dumps_before = h.handle.snapshot_dump_calls();
+    let mut next = RemoteMacTable::builder();
+    next.insert(vni(100), mac(1), entry("10.0.0.4", None))
+        .unwrap();
+    h.intent_tx
+        .send(intent(3, instances, next.build()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+    assert_eq!(
+        h.handle
+            .kernel_snapshot()
+            .find_fdb(vni(100), mac(1))
+            .and_then(|row| row.dst),
+        Some(ipa("10.0.0.4")),
+        "MAC update must not wait a pass for the leftover VLAN copy"
+    );
+    assert_eq!(
+        h.handle.snapshot_dump_calls(),
+        dumps_before + 1,
+        "the update must land in the first pass of generation 3"
+    );
+    h.shutdown().await;
+}
 
 #[path = "reconcile_actor/census_work_count.rs"]
 mod census_work_count;
