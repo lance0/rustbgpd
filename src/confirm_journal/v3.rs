@@ -2295,19 +2295,65 @@ log_format = "json"
             .unwrap();
         let candidate = b"unconfirmed candidate";
         fs::write(&fixture.config, candidate).unwrap();
-        fs::write(&fixture.metadata, b"{bad").unwrap();
+        let bad = b"not = [";
+        let mut wire = decode_metadata(&fs::read(&fixture.metadata).unwrap()).unwrap();
+        wire.raw_length = bad.len() as u64;
+        wire.raw_sha256 = Sha256::digest(bad).into();
+        wire.manifest.toml_sha256 = wire.raw_sha256;
+        wire.raw_source_sha256 = history_v2::manifest_source_sha256(&wire.manifest);
+        let path = fixture.launch.locator_path();
+        let mut locator = decode_locator(&fs::read(&path).unwrap()).unwrap();
+        locator.prior_sha256 = wire.raw_sha256;
+        locator.prior_source_sha256 = wire.raw_source_sha256;
+        fs::write(&path, encode_locator(&locator).unwrap()).unwrap();
+        fs::write(&fixture.metadata, encode_metadata(&wire).unwrap()).unwrap();
+        fs::write(&fixture.raw, bad).unwrap();
         let Err(error) = fixture.launch.boot_revert_check() else {
-            panic!("corrupt metadata must fail boot revert");
+            panic!("invalid prior config must fail boot revert");
         };
         let text = error.clone();
         assert!(
             text.contains(
-                "inspect the config-adjacent locator and fixed owner-only pending files:"
+                "journaled prior sources are unavailable or changed: error: failed to parse config"
             ),
             "{text}"
         );
-        assert!(!text.ends_with("files:"), "the cause is missing: {text}");
+        assert!(
+            !text.contains("password") && !text.contains("secret"),
+            "{text}"
+        );
         assert_eq!(fs::read(&fixture.config).unwrap(), candidate);
+    }
+
+    #[test]
+    fn boot_revert_error_redacts_the_secret_line() {
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-1", 9, &fixture.prior)
+            .unwrap();
+        fs::write(&fixture.config, b"unconfirmed candidate").unwrap();
+        let bad = b"[[neighbors]]\nmd5_password = \"supersecret\"\nnot = [\n";
+        let mut wire = decode_metadata(&fs::read(&fixture.metadata).unwrap()).unwrap();
+        wire.raw_length = bad.len() as u64;
+        wire.raw_sha256 = Sha256::digest(bad).into();
+        wire.manifest.toml_sha256 = wire.raw_sha256;
+        wire.raw_source_sha256 = history_v2::manifest_source_sha256(&wire.manifest);
+        let path = fixture.launch.locator_path();
+        let mut locator = decode_locator(&fs::read(&path).unwrap()).unwrap();
+        locator.prior_sha256 = wire.raw_sha256;
+        locator.prior_source_sha256 = wire.raw_source_sha256;
+        fs::write(&path, encode_locator(&locator).unwrap()).unwrap();
+        fs::write(&fixture.metadata, encode_metadata(&wire).unwrap()).unwrap();
+        fs::write(&fixture.raw, bad).unwrap();
+        let Err(error) = fixture.launch.boot_revert_check() else {
+            panic!("invalid prior config must fail boot revert");
+        };
+        assert!(!error.contains("supersecret"), "{error}");
+        assert!(
+            error.contains("<line contains sensitive material, redacted>"),
+            "{error}"
+        );
     }
 
     #[test]

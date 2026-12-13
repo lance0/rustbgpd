@@ -610,6 +610,62 @@ class ReleaseInstallContractTest(unittest.TestCase):
     def test_repository_contract(self) -> None:
         self.assertEqual(contract.check(ROOT), [])
 
+    def test_postinstall_warns_only_for_tarball_units(self) -> None:
+        script = (ROOT / "packaging/postinstall.sh").read_text()
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        base = Path(root.name)
+        etc = base / "etc/systemd/system"
+        run = base / "run/systemd/system"
+        etc.mkdir(parents=True)
+        run.mkdir(parents=True)
+        script = script.replace("/etc/systemd/system", str(etc))
+        script = script.replace("/run/systemd/system", str(run))
+        path = base / "postinstall.sh"
+        path.write_text(script)
+
+        def execute() -> str:
+            return subprocess.run(
+                ["sh", str(path), "abort-upgrade"],
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stderr
+
+        cases = {
+            "nothing": {},
+            "drop-in": {"rustbgpd.service.d/extra.conf": "ExecStart=/usr/bin/rustbgpd\n"},
+            "edited": {"rustbgpd.service": "ExecStart=/usr/bin/rustbgpd /etc/rustbgpd/config.toml\n"},
+            "tarball": {"rustbgpd.service": "ExecStart=/usr/local/bin/rustbgpd\n"},
+            "template": {"rustbgpd@.service": "ExecStart=/usr/local/bin/rustbgpd %i\n"},
+        }
+        for name, files in cases.items():
+            with self.subTest(name=name):
+                for child in etc.iterdir():
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                for relative, content in files.items():
+                    target = etc / relative
+                    if not target.parent.is_dir():
+                        target.parent.mkdir(parents=True)
+                    target.write_text(content)
+                stderr = execute()
+                self.assertEqual(
+                    "still starts /usr/local/bin/rustbgpd" in stderr,
+                    name in ("tarball", "template"),
+                    stderr,
+                )
+        # A masked unit is a link to /dev/null, not a regular file.
+        for child in etc.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        (etc / "rustbgpd.service").symlink_to("/dev/null")
+        self.assertNotIn("still starts", execute())
+
     def test_required_container_image_guard_is_empty_safe(self) -> None:
         unit = (ROOT / contract.SYSTEMD_CONTAINER_UNIT).read_text()
         guards = [

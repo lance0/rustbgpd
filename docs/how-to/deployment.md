@@ -156,29 +156,6 @@ sudo install -m 0644 share/systemd/rustbgpd-dataplane.conf \
 ```
 <!-- release-install-contract:tarball:end -->
 
-### Switching from a tarball install to the package
-
-The tarball install puts `rustbgpd.service` and `rustbgpd@.service` in
-`/etc/systemd/system`, and binaries in `/usr/local/bin`. The package ships a
-unit in `/lib/systemd/system` (`/usr/lib/systemd/system` on merged-`/usr`
-systems) with binaries in `/usr/bin`; systemd prefers the `/etc` unit, so an
-installed package can keep starting the old binary.
-
-Remove the tarball units and binaries, keeping the drop-in directory:
-
-```bash
-sudo rm -f /etc/systemd/system/rustbgpd.service /etc/systemd/system/rustbgpd@.service
-sudo rm -f /usr/local/bin/rustbgpd /usr/local/bin/rbgp   /usr/local/bin/rs-config-render /usr/local/bin/birdwatcher-adapter
-# Keep /etc/systemd/system/rustbgpd.service.d/, but check it for /usr/local/bin paths.
-sudo systemctl daemon-reload
-systemctl show -P FragmentPath rustbgpd
-sudo systemctl restart rustbgpd
-```
-
-`FragmentPath` must name the package unit under `/lib/systemd/system` or
-`/usr/lib/systemd/system`. Compare the running and package versions with the
-[upgrade runbook](#upgrade) before considering the switch complete.
-
 The man pages and completions are also generated on demand by the
 binaries themselves (`rbgp man`, `rustbgpd --man`,
 `rbgp completions bash|zsh|fish`), so an installed binary can always
@@ -326,6 +303,40 @@ the [tool README](../../tools/rs-config-render/README.md#exit-codes):
 | 7 | **rolled back** — the candidate was not applied: the activation command never started, or the daemon rejected its reload without runtime effect; the prior generation is restored and proven and the lock is released; retrying is safe |
 | 8 | **output unusable** — the candidate directory is not an absent or empty private directory (IXP Manager mode), could not be created or written (arouteserver mode), or a `prune --apply` removal failed |
 | 9 | **strict check failed** — `rustbgpd --check --strict` ran and rejected the rendered IXP Manager candidate (the only path to this code); its files stay in the candidate directory without a receipt |
+
+### Switching from a tarball install to the package
+
+The tarball install puts `rustbgpd.service` and `rustbgpd@.service` in
+`/etc/systemd/system`, and binaries in `/usr/local/bin`. The package ships a
+unit in `/lib/systemd/system` (`/usr/lib/systemd/system` on merged-`/usr`
+systems) with binaries in `/usr/bin`; systemd prefers the `/etc` unit, so an
+installed package can keep starting the old binary.
+
+Remove the tarball units, binaries, and manual pages, keeping the drop-in
+directory and configuration:
+
+```bash
+sudo rm -f /etc/systemd/system/rustbgpd.service /etc/systemd/system/rustbgpd@.service
+sudo rm -f /usr/local/bin/rustbgpd /usr/local/bin/rbgp \
+  /usr/local/bin/rs-config-render /usr/local/bin/birdwatcher-adapter
+sudo rm -f /usr/local/share/man/man1/rbgp.1 /usr/local/share/man/man8/rustbgpd.8
+# Keep /etc/systemd/system/rustbgpd.service.d/, but check it for /usr/local/bin paths.
+# Keep /etc/rustbgpd/config.toml. dpkg may ask about it; rpm may write config.toml.rpmnew.
+sudo systemctl daemon-reload
+# If the old unit was enabled, re-enable so multi-user.target.wants names the package unit.
+sudo systemctl reenable rustbgpd
+systemctl show -P FragmentPath rustbgpd
+/usr/bin/rustbgpd --check --strict /etc/rustbgpd/config.toml
+sudo systemctl restart rustbgpd
+# For each configured template instance:
+# sudo systemctl restart rustbgpd@<handle>
+```
+
+`FragmentPath` must name the package unit under `/lib/systemd/system` or
+`/usr/lib/systemd/system`. An enabled tarball unit leaves
+`multi-user.target.wants/rustbgpd.service` pointing at the deleted file;
+`systemctl reenable` replaces it. Compare the running and package versions
+with the [upgrade runbook](#upgrade) before considering the switch complete.
 
 ### Debian / RPM packages
 

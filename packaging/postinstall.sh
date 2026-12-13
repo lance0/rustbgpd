@@ -1,24 +1,16 @@
 #!/bin/sh
 set -e
 
-# A tarball install places units in /etc/systemd/system, which systemd prefers
-# over the package unit. Do not remove or rewrite anything here.
-unit_dir=${RUSTBGPD_UNIT_DIR:-/etc/systemd/system}
-warned=
+# A tarball install can leave a unit in /etc/systemd/system that systemd
+# prefers over the package unit. Warn only when it starts the old binary; the
+# file may be a deliberate `systemctl edit --full` copy.
 for unit in rustbgpd.service rustbgpd@.service; do
-    if [ -f "$unit_dir/$unit" ]; then
-        warned="$warned $unit"
+    path="/etc/systemd/system/$unit"
+    if [ -f "$path" ] && grep -q '^ExecStart=.*/usr/local/bin/rustbgpd' "$path"; then
+        echo "warning: $path from an earlier tarball install still starts /usr/local/bin/rustbgpd." >&2
+        echo "         Remove it and run systemctl daemon-reload; see docs/how-to/deployment.md." >&2
     fi
 done
-if [ -n "$warned" ]; then
-    echo "warning: /etc/systemd/system holds$warned that overrides the package unit;" >&2
-    echo "         remove the tarball unit files and /usr/local/bin binaries, then run" >&2
-    echo "         systemctl daemon-reload. See docs/how-to/deployment.md," >&2
-    echo "         'Switching from a tarball install to the package'." >&2
-fi
-if [ "${RUSTBGPD_POSTINSTALL_WARN_ONLY:-}" = 1 ]; then
-    exit 0
-fi
 
 # Pick up the new/changed unit when installing onto a live system.
 if [ -d /run/systemd/system ]; then

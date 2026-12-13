@@ -1713,8 +1713,6 @@ A capture result observed at or after the shared absolute deadline returns
 `DEADLINE_EXCEEDED`, including an otherwise successful final dataset read. See
 [ADR-0133](../adr/0133-installed-import-counter-reads.md).
 
-The partial marker requires both `rbgp` and the daemon on 0.86 or later.
-
 For fleet reads during peer churn, set `allow_partial=true` with an empty
 `peer_address` and `direction=import` or `both` (CLI:
 `rbgp policy stats --direction both --allow-partial`). Only a selected import
@@ -1731,7 +1729,9 @@ of whether their last installed policy had a chain. In `both` mode, complete
 export rows precede the retained import rows. The CLI prints
 `Partial import stats` and the missing neighbors; its JSON includes
 `incomplete_peer_addresses`, scoped (`fe80::1%eth0`) for a link-local
-neighbor, only when nonempty.
+neighbor, only when nonempty. The marker requires both `rbgp` and the daemon
+on 0.86 or later; with mixed versions it is missing, so an incomplete result
+looks complete.
 
 Using `allow_partial` with a peer filter or the export direction (including
 the empty default direction) returns `INVALID_ARGUMENT` before backend work.
