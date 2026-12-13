@@ -3394,11 +3394,29 @@ struct StatFleet {
 /// never does. Both sources feed three routes per family through the
 /// production receive path.
 fn stat_fleet(v4: Option<u32>, v6: Option<u32>, ungrouped: bool) -> StatFleet {
+    stat_fleet_with_role(v4, v6, ungrouped, None)
+}
+
+fn stat_fleet_with_role(
+    v4: Option<u32>,
+    v6: Option<u32>,
+    ungrouped: bool,
+    local_role: Option<rustbgpd_wire::BgpRole>,
+) -> StatFleet {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.test_force_ungrouped = ungrouped;
     let member = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
     let sibling = peer_v4(Ipv4Addr::new(10, 113, 0, 2));
+    if let Some(role) = local_role {
+        for peer in [member, sibling] {
+            manager.handle_update(RibUpdate::SetPeerExportContext {
+                peer,
+                session_id: 0,
+                local_role: Some(role),
+            });
+        }
+    }
     let member_rx = register_peer_with_families(&mut manager, member, &dual_sendable());
     let sibling_rx = register_peer_with_families(&mut manager, sibling, &dual_sendable());
     if v4.is_some() || v6.is_some() {
@@ -3584,4 +3602,24 @@ fn bmp_stat17_uses_saved_admission_proof_for_limited_grouped_member() {
         advertised_prefixes(&mut fleet.manager, fleet.member),
         member_sent
     );
+}
+
+/// An RFC 9234 OTC-attributed route is refused at this customer-role group's
+/// egress gate, so neither member receives it and statistic 17 must not count
+/// it even while the limited member substitutes its admitted projection.
+#[test]
+fn bmp_stat17_excludes_otc_blocked_routes_for_limited_grouped_member() {
+    let mut fleet =
+        stat_fleet_with_role(Some(9), None, false, Some(rustbgpd_wire::BgpRole::Customer));
+    assert!(fleet.manager.grouped_member_of(fleet.member).is_some());
+    let source = Ipv4Addr::new(192, 0, 2, 114);
+    let mut otc =
+        crate::test_support::make_route(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 4), 32), source);
+    crate::attr_set::AttrSet::edit(&mut otc.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(64_512));
+    });
+    announce(&mut fleet.manager, peer_v4(source), vec![otc]);
+    let (member, sibling) = assert_queries_match_wire(&mut fleet, "otc-blocked");
+    assert_eq!(sent_families(&member), (3, 3));
+    assert_eq!(sent_families(&sibling), (3, 3));
 }
