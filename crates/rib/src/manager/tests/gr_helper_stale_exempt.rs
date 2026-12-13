@@ -506,6 +506,98 @@ fn grouped_helper_withdraws_deleted_rtbh_suppressed_by_per_client_rules() {
 }
 
 #[test]
+fn private_limited_helper_stale_exempt_withdrawals_before_and_after_eor() {
+    use super::outbound_prefix_limits::{apply as apply_limits, limit_config, prepare};
+
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let (_old_tx, mut old_rx, _) = register(&mut manager, 82, false, false);
+    let mut peer_rib = PeerRib::new();
+    apply(&mut old_rx, &mut peer_rib, None);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+
+    let prefixes = [1_u8, 2, 3].map(|h| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, h), 32));
+    for p in prefixes {
+        inject_rtbh(&mut manager, p);
+    }
+    apply(&mut old_rx, &mut peer_rib, None);
+    assert_eq!(peer_rib.len(), 3);
+
+    clean_end(&mut manager, 82);
+    drop(old_rx);
+    for stale in peer_rib.values_mut() {
+        *stale = true;
+    }
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(peer_v4(OBSERVER), Some(1), None)], &[]),
+    )
+    .unwrap();
+    apply_limits(&mut manager, 1, true).unwrap();
+
+    let (_new_tx, mut new_rx, _) = register(&mut manager, 182, false, false);
+    let mut markers = apply(&mut new_rx, &mut peer_rib, None);
+    assert_eq!(markers, 0);
+    let admitted = *prefixes
+        .iter()
+        .find(|&&p| peer_rib.get(&(Prefix::V4(p), 0)) == Some(&false))
+        .expect("one route admitted");
+    let withheld: Vec<_> = prefixes
+        .iter()
+        .copied()
+        .filter(|&p| p != admitted)
+        .collect();
+    assert_eq!(withheld.len(), 2);
+    let admitted_key = (Prefix::V4(admitted), 0);
+
+    // Before End-of-RIB: while both withheld routes stay in Loc-RIB, no withdrawal goes out.
+    manager.resync_dirty_peers_bounded();
+    markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    assert_eq!(markers, 0);
+    for &w in &withheld {
+        assert_eq!(peer_rib.get(&(Prefix::V4(w), 0)), Some(&true));
+    }
+
+    // Deleting one withheld route inside the hold withdraws it before End-of-RIB.
+    delete(&mut manager, withheld[0]);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    }
+    assert_eq!(markers, 0);
+    assert!(!peer_rib.contains_key(&(Prefix::V4(withheld[0]), 0)));
+    assert_eq!(peer_rib.get(&(Prefix::V4(withheld[1]), 0)), Some(&true));
+
+    // Releasing the hold sends exactly one End-of-RIB, purging the remaining stale route.
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    for _ in 0..4 {
+        manager.distribute_resync_request();
+        manager.resync_dirty_peers_bounded();
+        markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    }
+    let row = manager
+        .outbound_prefix_limit_rows(peer_v4(OBSERVER))
+        .swap_remove(0);
+    assert_eq!(
+        (markers, row.usage, row.limit, row.blocking),
+        (1, 1, Some(1), true)
+    );
+    assert_eq!(
+        peer_rib.into_iter().collect::<Vec<_>>(),
+        [(admitted_key, false)]
+    );
+    assert!(manager.helper_stale_exempt.is_empty());
+}
+
+#[test]
 fn grouped_helper_drops_rtbh_deleted_before_the_new_table_is_admitted() {
     assert_deleted_exempt_leaves_helper_within_hold(true, false, 182, false);
 }
@@ -3742,6 +3834,78 @@ fn oversized_carried_set_retires_chunk_by_chunk() {
     }
     assert_eq!(withdrawn, keys, "every carried key is withdrawn");
     assert_eq!(carried(&manager), 0);
+}
+
+/// A second session ends before a resync tick, having advertised nothing
+/// exempt. The first session's carry must name the second as its ended
+/// session, or that end's own pass spends the withdrawal on the dying
+/// session and the third session never gets it. A blackhole route that
+/// appears afterward and still exists is not withdrawn.
+#[test]
+fn second_session_loss_keeps_the_stale_blackhole_withdrawal_for_the_third() {
+    for grouped in [false, true] {
+        for closed in [false, true] {
+            for gr_end in [true, false] {
+                let case = format!("grouped={grouped} closed={closed} gr_end={gr_end}");
+                let mut manager = manager_with_dormant_waiter();
+                let _source = connect(&mut manager, SOURCE, 64, false, false);
+                let (tx, mut rx, _) = register_rs_client(&mut manager, 82, grouped);
+                let mut rib = PeerRib::new();
+                apply(&mut rx, &mut rib, None);
+                let _waiter = connect(&mut manager, WAITER, 64, true, false);
+                let gone = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+                let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+                inject_rtbh(&mut manager, gone);
+                apply(&mut rx, &mut rib, None);
+                let (gone_key, kept_key) = ((Prefix::V4(gone), 0), (Prefix::V4(kept), 0));
+                assert_eq!(rib.len(), 1, "{case}");
+                clean_end(&mut manager, 82);
+                drop((tx, rx));
+                for stale in rib.values_mut() {
+                    *stale = true;
+                }
+                delete(&mut manager, gone);
+
+                // The second session ends before its table is built.
+                let (tx, rx, _) = register_rs_client(&mut manager, 182, grouped);
+                let receiver = if closed {
+                    drop(rx);
+                    None
+                } else {
+                    Some(rx)
+                };
+                if gr_end {
+                    clean_end(&mut manager, 182);
+                } else {
+                    manager.handle_update(RibUpdate::PeerDown {
+                        peer: peer_v4(OBSERVER),
+                        session_id: 182,
+                    });
+                }
+                drop((tx, receiver));
+                inject_rtbh(&mut manager, kept);
+
+                let (_tx, mut rx, _) = register_rs_client(&mut manager, 282, grouped);
+                let mut withdrawn = [0, 0];
+                for _ in 0..4 {
+                    manager.resync_dirty_peers_bounded();
+                    apply_observing(&mut rx, &mut rib, None, |update, _| {
+                        for key in update.unicast_withdrawals() {
+                            withdrawn[0] += usize::from(*key == gone_key);
+                            withdrawn[1] += usize::from(*key == kept_key);
+                        }
+                    });
+                }
+                assert!(manager.selection_deferred(FAMILY), "{case}");
+                assert_eq!(withdrawn, [1, 0], "{case}: withdrawals of [gone, kept]");
+                assert_eq!(
+                    rib.keys().copied().collect::<Vec<_>>(),
+                    [kept_key],
+                    "{case}: only the live blackhole route stays at the helper"
+                );
+            }
+        }
+    }
 }
 
 mod carry_cap;

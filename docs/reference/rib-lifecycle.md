@@ -1026,7 +1026,10 @@ changed sessions to the RIB, which moves them by one of three paths.
   wait for commit. The RIB accounts for changed winners before publishing
   the destination. Inventory comparison, membership and outbound commit
   still run together, and the batch replies after that work finishes.
-  An occupied destination already has its table. Below 10,000 winners, and
+  An occupied destination already has its table. If another cohort finishes
+  its initial replay while the batch waits for a joining peer's table, the
+  batch reuses that table and builds only the missing destinations.
+  Below 10,000 winners, and
   for larger or more complex policies or batches spanning multiple groups,
   one turn builds any missing destination table, compares the tables and
   commits the members (`apply_batched_group_transition` in

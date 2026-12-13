@@ -1422,7 +1422,9 @@ impl RibManager {
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
             return;
         };
-        if !keys.is_empty() {
+        // An earlier session's carry also moves to this session when it
+        // advertised no exempt route, so its end does not spend the carry.
+        if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
             let carried =
                 self.helper_stale_exempt
                     .entry(peer)

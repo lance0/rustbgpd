@@ -1,4 +1,6 @@
 //! Distinct source groups share one policy command and one retirement budget.
+mod publication;
+
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE as PAGE;
 use crate::manager::first_group_order::Intake;
