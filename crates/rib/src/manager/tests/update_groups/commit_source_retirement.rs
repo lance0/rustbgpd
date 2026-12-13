@@ -2,6 +2,7 @@
 //! after the fence, not inside its terminal commit poll.
 
 mod intake;
+mod shutdown;
 mod wire;
 
 use super::*;

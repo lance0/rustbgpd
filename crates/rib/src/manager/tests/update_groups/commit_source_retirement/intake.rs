@@ -395,55 +395,65 @@ async fn session_events_follow_every_retained_prepare_and_shutdown_keeps_the_fif
 
 #[tokio::test]
 async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_resumes() {
+    use crate::manager::tests::ShutdownSignal;
     use crate::manager::tests::selection_deferral_dirty_rtbh::connect;
     use std::future::Future;
     use std::task::{Context, Waker};
-    let waiter = Ipv4Addr::new(192, 0, 2, 83);
-    let family = (Afi::Ipv4, Safi::Unicast);
-    let (mut manager, peers, _receivers) = rs_fixture(32, 8);
-    let old = one_prefix_chain(0xFDE8_2101);
-    let new = one_prefix_chain(0xFDE8_2102);
-    complete_prestage(&mut manager, peers[0], &new);
-    commit_fenced(&mut manager, &peers, &new);
-    manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
-        timeout: std::time::Duration::from_secs(60),
-        waiters: vec![crate::SelectionDeferralWaiterConfig {
-            peer: peer_v4(waiter).into(),
-            families: vec![family],
-        }],
-    });
-    let _waiter_wire = connect(&mut manager, waiter, 64, true, false);
-    assert!(manager.selection_deferred(family));
-    let (tx, rx) = mpsc::channel(8);
-    manager.rx = rx;
-    let (command, mut pending) = prepare(peers[0], &old);
-    assert!(manager.admit_primary(command).is_none());
-    tx.try_send(RibUpdate::EndOfRib {
-        peer: peer_v4(waiter),
-        session_id: 83,
-        afi: family.0,
-        safi: family.1,
-    })
-    .unwrap();
-    assert!(manager.drain_ready_updates().await);
-    assert!(manager.unicast_release_runnable());
-    assert!(manager.transition_source_retiring().is_some());
-    let before = group_work();
-    let mut actor = Box::pin(manager.run_actor());
-    assert!(
-        actor
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
-    assert!(matches!(
-        pending.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    drop(tx);
-    let manager = actor.await;
-    assert!(!manager.unicast_release_runnable());
-    assert!(manager.transition_source_retiring().is_none());
-    pending.await.unwrap().unwrap();
+    for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
+        let waiter = Ipv4Addr::new(192, 0, 2, 83);
+        let family = (Afi::Ipv4, Safi::Unicast);
+        let (mut manager, peers, _receivers) = rs_fixture(32, 8);
+        let old = one_prefix_chain(0xFDE8_2101);
+        let new = one_prefix_chain(0xFDE8_2102);
+        complete_prestage(&mut manager, peers[0], &new);
+        commit_fenced(&mut manager, &peers, &new);
+        manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
+            timeout: std::time::Duration::from_secs(60),
+            waiters: vec![crate::SelectionDeferralWaiterConfig {
+                peer: peer_v4(waiter).into(),
+                families: vec![family],
+            }],
+        });
+        let _waiter_wire = connect(&mut manager, waiter, 64, true, false);
+        assert!(manager.selection_deferred(family));
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        let (command, mut pending) = prepare(peers[0], &old);
+        assert!(manager.admit_primary(command).is_none());
+        tx.try_send(RibUpdate::EndOfRib {
+            peer: peer_v4(waiter),
+            session_id: 83,
+            afi: family.0,
+            safi: family.1,
+        })
+        .unwrap();
+        assert!(manager.drain_ready_updates().await);
+        assert!(manager.unicast_release_runnable());
+        assert!(manager.transition_source_retiring().is_some());
+        let before = group_work();
+        let mut actor = Box::pin(manager.run_actor());
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
+        assert!(matches!(
+            pending.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        if matches!(signal, ShutdownSignal::BeginClose) {
+            tx.try_send(RibUpdate::BeginClose).unwrap();
+        }
+        drop(tx);
+        let manager = actor.await;
+        assert!(!manager.unicast_release_runnable());
+        assert!(manager.transition_source_retiring().is_none());
+        assert_eq!(
+            manager.outbound_closing,
+            matches!(signal, ShutdownSignal::BeginClose)
+        );
+        pending.await.unwrap().unwrap();
+    }
 }
