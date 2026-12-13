@@ -5564,8 +5564,10 @@ exit. On a terminal, `rbgp shutdown` names the endpoint and asks `[y/N]`
 first; `-y`/`--yes` skips the prompt. Non-interactive runs never prompt.
 
 What a neighbor does with rustbgpd's routes during the restart depends on what
-it negotiated. With RFC 8538 notification graceful restart, it keeps them as
-stale until the sessions are back or the advertised restart time ends. Every
+it negotiated. With RFC 8538 notification graceful restart, it keeps them as stale. They go
+away if the session is not back within the advertised restart time. Once it is
+back, the neighbor replaces them as rustbgpd sends its routes again and removes
+the rest at End-of-RIB, or when its own stale-route timer ends. Every
 other neighbor removes them at once, even if it supports plain graceful
 restart (RFC 4724), and `R=1` on the next start can't bring them back. Move
 traffic away from those neighbors first, with
