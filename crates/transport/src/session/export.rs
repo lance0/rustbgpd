@@ -2433,6 +2433,12 @@ fn exact_export_result(
 ) -> Result<ExactExportResult, ExactExportError> {
     let probe = probe.map_err(|error| {
         let code = match &error {
+            // An attribute over its 16-bit length field is over every message
+            // ceiling too; the encoder just refuses it before the size check.
+            ExportProbeError::Encode(EncodeError::ValueOutOfRange {
+                field: "attribute length",
+                ..
+            }) => ExactExportErrorCode::MessageTooLong,
             // Unmodeled EVPN route types are encoding failures too; the
             // error text names the precise cause.
             ExportProbeError::Encode(_) | ExportProbeError::UnmodeledEvpnRouteType => {
@@ -4369,6 +4375,30 @@ mod tests {
         };
         assert_eq!(error.code(), ExactExportErrorCode::MessageTooLong);
         assert!(error.detail().contains("4105"), "{}", error.detail());
+    }
+
+    /// One attribute over 65,535 octets fails in the encoder, before a length
+    /// can be compared; it is still a route too long for any message.
+    #[test]
+    fn attribute_over_the_length_field_is_reported_as_too_long() {
+        let mut route = as4_projection_route(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        );
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities((0..16_384).collect()));
+        });
+        let Err(error) = <SessionExportProfile as ExactExportSnapshot>::probe_announcement(
+            as4_projection_snapshot(true).as_ref(),
+            ExactExportCandidate::Unicast {
+                route: &route,
+                next_hop_override: None,
+            },
+        ) else {
+            panic!("a 65536-octet attribute cannot be exported");
+        };
+        assert_eq!(error.code(), ExactExportErrorCode::MessageTooLong);
+        assert!(error.detail().contains("65536"), "{}", error.detail());
     }
 
     fn encoded(message: UpdateMessage) -> Vec<u8> {
