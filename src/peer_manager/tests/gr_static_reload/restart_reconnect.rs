@@ -4,6 +4,7 @@
 //! carries the capability, the old session ends as a transport failure and
 //! the new one is kept. Assertions read the real RIB.
 
+use super::refused_policy::{announce, until_held};
 use super::*;
 
 use tokio::io::AsyncReadExt;
@@ -343,5 +344,87 @@ async fn a_candidate_accepted_before_the_primary_established_keeps_the_collision
     );
     assert_eq!(mgr.peers[&key(SOURCE)].session_id(), primary);
     await_dialed_established(&commands).await;
+    rib_task.abort();
+}
+
+/// A restarting peer reconnects while its old session's routes and restart
+/// end still wait for fleet rows, and the new connection's session task
+/// crashes before its OPEN. The second replacement follows that held end
+/// too, so the old session's routes are retained as stale.
+/// Red proof: without the crash replacement inheriting the registration, its
+/// `PeerUp` is admitted while the rows are taken, the end is then discarded,
+/// and no route is left.
+#[tokio::test]
+async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
+    const BURST: u8 = 17;
+    let (mgr, rib, rib_task) = manager_with_rib();
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(32);
+    let mut mgr = mgr.with_fleet_ingest(fleet.clone());
+    mgr.add_peer(make_config(SOURCE, SOURCE_ASN), false)
+        .await
+        .unwrap();
+    // Held input parks the socket, so the hold timer finds the closed one.
+    let open = OpenMessage {
+        hold_time: 3,
+        ..graceful_open(SOURCE_ASN)
+    };
+    let (mut old, first) = establish_source_with(&mut mgr, open).await;
+    let peer = mgr.rib_peer_of(&key(SOURCE));
+    send_bgp_message(&mut old, &peer_update([198, 51, 100, 0], None)).await;
+    await_loc_rib_count(&rib, 1).await;
+    let others = fleet.acquire(32).await.unwrap();
+    send_bgp_message(&mut old, &announce([203, 0, 113, 0], BURST)).await;
+    until_held(&mgr, "fleet_budget").await;
+    drop(old);
+    await_back_to_idle(&mut mgr, first).await;
+
+    let _second_connection = accept_reconnect(&mut mgr).await;
+    let second = mgr.peers[&key(SOURCE)].session_id();
+    assert_ne!(second, first);
+    let listener = TcpListener::bind((SOURCE, 0)).await.unwrap();
+    mgr.peers
+        .get_mut(&key(SOURCE))
+        .unwrap()
+        .transport_config
+        .remote_addr = listener.local_addr().unwrap();
+    mgr.handle_session_notification(SessionNotification::TaskExited {
+        session_id: second,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: SOURCE,
+        cause: "test crash".into(),
+    })
+    .await;
+    let third = mgr.peers[&key(SOURCE)].session_id();
+    assert_ne!(third, second);
+    let _third_connection = dialed_handshake(&listener).await;
+    await_dialed_established(&mgr.peers[&key(SOURCE)].handle().commands_sender()).await;
+    let registered = |mgr: &PeerManager| {
+        mgr.peers[&key(SOURCE)]
+            .handle()
+            .rib_registration_owner(third)
+    };
+    assert_eq!(
+        registered(&mgr),
+        Some(first),
+        "the Established replacement still waits for the first session's end"
+    );
+
+    drop(others);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registered(&mgr) != Some(third) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the replacement registers once the held end is delivered");
+    let all = 1 + usize::from(BURST);
+    assert_eq!(
+        (
+            loc_rib_count(&rib).await,
+            peer_retention(&rib, peer).await.stale_routes
+        ),
+        (all, all),
+        "(installed, stale)"
+    );
     rib_task.abort();
 }
