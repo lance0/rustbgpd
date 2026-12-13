@@ -1606,6 +1606,238 @@ fn flowspec_pages_invalidate_on_receive_withdraw_injection_and_export() {
     );
 }
 
+#[test]
+fn advertised_stale_clears_on_unchanged_refresh_for_a_peer_joining_during_gr() {
+    let (mut manager, addr) = fixture();
+    let source = peer_v4(addr);
+    let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let scope = RouteQueryScope::Advertised { peer: destination };
+    let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::L2Vpn, Safi::Evpn)];
+    let announce = |manager: &mut RibManager, session_id, announced| {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: source,
+            session_id,
+            announced,
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![make_evpn_imet(addr, 100)],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(manager);
+    };
+    let flags = |manager: &mut RibManager| {
+        let unicast = unicast_page(manager, scope, None, None).unwrap();
+        let (reply, mut rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::QueryEvpnRoutesPage {
+            scope,
+            filter: None,
+            after: None,
+            expected_version: None,
+            page_size: 1,
+            reply,
+        });
+        let evpn = rx.try_recv().unwrap().unwrap();
+        (
+            (unicast.routes[0].is_stale, evpn.routes[0].is_stale),
+            evpn.version,
+        )
+    };
+
+    manager.handle_update(registering_peer_up(source, 1));
+    announce(&mut manager, 1, vec![make_indexed_route(1, addr)]);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: source,
+        session_id: 1,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: families.clone(),
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    let mut out = register_destination(&mut manager, destination.addr(), families);
+    assert_eq!(flags(&mut manager).0, (true, true));
+    let mut sent = (0, 0);
+    while let Ok(update) = out.try_recv() {
+        sent.0 += update.announce.len();
+        sent.1 += update.evpn_announce.len();
+    }
+    assert_eq!(sent, (1, 1));
+
+    manager.handle_update(registering_peer_up(source, 2));
+    // PeerUp and unicast ingest both advance the advertised version.
+    // Isolate the EVPN refresh: only its live source status changes.
+    let (initial, version) = flags(&mut manager);
+    assert_eq!(initial, (true, true));
+    announce(&mut manager, 2, vec![]);
+    assert!(out.is_empty(), "EVPN-only refresh sent an UPDATE");
+    assert_eq!(flags(&mut manager), ((true, false), version));
+
+    announce(&mut manager, 2, vec![make_indexed_route(1, addr)]);
+    assert!(out.is_empty(), "unchanged refresh sent an UPDATE");
+    assert_eq!(flags(&mut manager).0, (false, false));
+}
+
+#[test]
+fn advertised_stale_uses_source_consensus_not_outbound_rank() {
+    let (mut manager, addr) = fixture();
+    let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let mut row = make_indexed_route(1, addr);
+    let source = row.peer;
+    row.path_id = 1;
+    let mut out = AdjRibOut::new(destination);
+    out.insert(row.clone());
+    manager.adj_ribs_out.insert(destination, out);
+    let flags = |manager: &mut RibManager| {
+        let page = unicast_page(
+            manager,
+            RouteQueryScope::Advertised { peer: destination },
+            None,
+            None,
+        )
+        .unwrap();
+        let advertised = &page.routes[0];
+        assert_eq!(advertised.path_id, 1);
+        (advertised.is_stale, advertised.is_llgr_stale)
+    };
+
+    // The selected route from another peer is not the advertised source.
+    let mut winner = make_indexed_route(1, Ipv4Addr::new(192, 0, 2, 3));
+    winner.is_stale = true;
+    manager.handle_update(registering_peer_up(winner.peer, 0));
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: winner.peer,
+        announced: vec![winner],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    assert_ne!(manager.loc_rib.get(&row.prefix).unwrap().peer, source);
+    assert_eq!(flags(&mut manager), (false, false));
+
+    let mut input = AdjRibIn::new(source);
+    row.is_stale = true;
+    input.insert(row.clone());
+    row.path_id = 42;
+    row.is_stale = false;
+    input.insert(row.clone());
+    manager.ribs.insert(source, input);
+    assert_eq!(flags(&mut manager), (false, false), "mixed paths");
+    row.is_stale = true;
+    manager.ribs.get_mut(&source).unwrap().insert(row.clone());
+    assert_eq!(flags(&mut manager), (true, false), "all paths agree");
+
+    // The source community still counts when export policy removed it.
+    row.is_stale = false;
+    row.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![
+        rustbgpd_wire::COMMUNITY_LLGR_STALE,
+    ])]);
+    let input = manager.ribs.get_mut(&source).unwrap();
+    input.withdraw(&row.prefix, 1);
+    input.insert(row);
+    assert_eq!(flags(&mut manager), (false, true));
+    manager.ribs.remove(&source);
+    assert_eq!(
+        flags(&mut manager),
+        (false, false),
+        "committed row unchanged"
+    );
+}
+
+#[test]
+fn advertised_stale_reads_only_the_group_members_page_and_stops_at_disagreement() {
+    let (mut manager, addr) = fixture();
+    let source = peer_v4(addr);
+    let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let _out = register_destination(
+        &mut manager,
+        destination.addr(),
+        vec![(Afi::Ipv4, Safi::Unicast)],
+    );
+    assert!(manager.grouped_member_of(destination).is_some());
+    manager.handle_update(registering_peer_up(source, 0));
+    receive_unicast(&mut manager, source, &[1, 2, 3, 4], &[]);
+    let scope = RouteQueryScope::Advertised { peer: destination };
+    let first = unicast_page(&mut manager, scope, None, None).unwrap();
+    assert_eq!(first.total, 4);
+    let mut path = first.routes[0].clone();
+    let input = manager.ribs.get_mut(&source).unwrap();
+    for id in 1..32 {
+        path.path_id = id;
+        path.is_stale = true;
+        input.insert(path.clone());
+    }
+    AdjRibIn::take_path_visits();
+    let mixed = unicast_page(&mut manager, scope, None, None).unwrap();
+    assert!(!mixed.routes[0].is_stale);
+    assert_eq!(AdjRibIn::take_path_visits(), 2);
+    path.path_id = 0;
+    manager.ribs.get_mut(&source).unwrap().insert(path);
+    AdjRibIn::take_path_visits();
+    let stale = unicast_page(&mut manager, scope, None, None).unwrap();
+    assert!(stale.routes[0].is_stale);
+    assert_eq!(AdjRibIn::take_path_visits(), 32);
+}
+
+#[test]
+fn advertised_stale_follows_each_family_source_after_paging() {
+    let (mut manager, addr) = fixture();
+    let source = peer_v4(addr);
+    let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let mut input = AdjRibIn::new(source);
+    let mut out = AdjRibOut::new(destination);
+    let mut vpn = make_vpn_rib_route(addr, 1, 100, 100);
+    let mut labeled = make_labeled_rib_route(addr, 1, 100, 100);
+    let mut rtc = make_rtc_rib_route(addr, 100, 100);
+    let mut bgpls = make_bgpls_route(addr, 1, 100);
+    let mut fs = make_flowspec_route(addr);
+    out.insert_vpn(vpn.clone());
+    out.insert_labeled(labeled.clone());
+    out.insert_rtc(rtc.clone());
+    out.insert_bgpls(bgpls.clone());
+    out.insert_flowspec(fs.clone());
+    vpn.path_id = 423;
+    labeled.path_id = 67;
+    vpn.is_stale = true;
+    labeled.is_stale = true;
+    rtc.is_stale = true;
+    bgpls.is_stale = true;
+    fs.is_stale = true;
+    input.insert_vpn(vpn);
+    input.insert_labeled(labeled);
+    input.insert_rtc(rtc);
+    input.insert_bgpls(bgpls);
+    input.insert_flowspec(fs);
+    manager.ribs.insert(source, input);
+    manager.adj_ribs_out.insert(destination, out);
+    let scope = RouteQueryScope::Advertised { peer: destination };
+    let stale = [
+        vpn_page(&mut manager, scope, None, None, 1).unwrap().routes[0].is_stale,
+        labeled_page(&mut manager, scope, None, None, 1)
+            .unwrap()
+            .routes[0]
+            .is_stale,
+        rtc_page(&mut manager, scope, None, None, 1).unwrap().routes[0].is_stale,
+        bgpls_page(&mut manager, scope, None, None, 1)
+            .unwrap()
+            .routes[0]
+            .is_stale,
+        flowspec_page(&mut manager, scope, None, None, 1)
+            .unwrap()
+            .routes[0]
+            .is_stale,
+    ];
+    assert_eq!(stale, [true; 5]);
+}
+
 fn unicast_page(
     manager: &mut RibManager,
     scope: RouteQueryScope,

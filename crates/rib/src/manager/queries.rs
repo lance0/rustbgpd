@@ -37,6 +37,68 @@ thread_local! {
     pub(super) static ROUTE_PAGE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The advertised path ID is an outbound rank, not a received ID. Use the
+/// retained source's flags only when all its paths for this NLRI agree.
+/// Never substitute a new winner, or change an entry in the committed table.
+fn consensus(mut paths: impl Iterator<Item = (bool, bool)>) -> Option<(bool, bool)> {
+    let first = paths.next()?;
+    paths.all(|flags| flags == first).then_some(first)
+}
+
+trait AdvertisedRow: Sized {
+    fn refresh_flags(manager: &RibManager, rows: &mut [Self]);
+}
+
+// Only the index and NLRI identity differ between families. A sorted page
+// keeps ranks for one source together: scan those input paths once per run,
+// not once per rank. Single-path families need only an exact lookup.
+macro_rules! advertised_row {
+    ($ty:ident, |$rib:ident, $row:ident| $path:expr) => {
+        advertised_row!($ty, |$rib, $row| ($path).into_iter(), |_, _| false);
+    };
+    ($ty:ident, |$rib:ident, $row:ident| $paths:expr, $same:expr) => {
+        impl AdvertisedRow for crate::route::$ty {
+            fn refresh_flags(manager: &RibManager, rows: &mut [Self]) {
+                let same_nlri: fn(&Self, &Self) -> bool = $same;
+                for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && same_nlri(a, b)) {
+                    let $row = &ranks[0];
+                    let Some($rib) = manager.ribs.get(&$row.peer) else {
+                        continue;
+                    };
+                    if let Some(flags) = consensus(($paths).map(|path| {
+                        (
+                            path.is_stale,
+                            path.is_llgr_stale || path.attributes.summary().llgr_stale,
+                        )
+                    })) {
+                        for rank in ranks {
+                            (rank.is_stale, rank.is_llgr_stale) = flags;
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+advertised_row!(Route, |rib, row| rib.iter_prefix(&row.prefix), |a, b| a
+    .prefix
+    == b.prefix);
+advertised_row!(
+    VpnRibRoute,
+    |rib, row| rib.iter_vpn_for_nlri(&row.nlri.key()),
+    |a, b| a.nlri.key() == b.nlri.key()
+);
+advertised_row!(
+    LabeledRibRoute,
+    |rib, row| rib.iter_labeled_for_prefix(&row.nlri.prefix),
+    |a, b| a.nlri.prefix == b.nlri.prefix
+);
+advertised_row!(EvpnRibRoute, |rib, row| rib.get_evpn(&row.key()));
+advertised_row!(FlowSpecRoute, |rib, row| rib.get_flowspec(&row.key()));
+advertised_row!(BgpLsRibRoute, |rib, row| rib.get_bgpls(&row.key()));
+advertised_row!(RtcRibRoute, |rib, row| rib.get_rtc(&row.key()));
+
 /// Full-snapshot queries check cancellation at bounded work intervals instead
 /// of adding a branch and clock read to every route on the normal path.
 const FULL_SNAPSHOT_CANCELLATION_STRIDE: usize = 256;
@@ -601,6 +663,12 @@ thread_local! {
 }
 
 impl RibManager {
+    fn refresh_advertised_flags<R: AdvertisedRow>(&self, scope: RouteQueryScope, rows: &mut [R]) {
+        if matches!(scope, RouteQueryScope::Advertised { .. }) {
+            R::refresh_flags(self, rows);
+        }
+    }
+
     /// Visit cancellation at bounded intervals even when every row is filtered
     /// out. Only matching committed rows are cloned; no export re-evaluation.
     pub(super) fn collect_advertised_flowspec(
@@ -619,7 +687,9 @@ impl RibManager {
                     return None;
                 }
                 if filter.is_none_or(|filter| filter(route)) {
-                    rows.push(route.clone());
+                    let mut row = route.clone();
+                    AdvertisedRow::refresh_flags(self, std::slice::from_mut(&mut row));
+                    rows.push(row);
                 }
             }
         }
@@ -844,6 +914,7 @@ impl RibManager {
                     page_size,
                 ),
             };
+            self.refresh_advertised_flags(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -932,6 +1003,7 @@ impl RibManager {
                     }
                 }
             };
+            self.refresh_advertised_flags(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -996,6 +1068,7 @@ impl RibManager {
                     key,
                 ),
             };
+            self.refresh_advertised_flags(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1063,6 +1136,7 @@ impl RibManager {
                     key,
                 ),
             };
+            self.refresh_advertised_flags(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1120,6 +1194,7 @@ impl RibManager {
                     flowspec_page_key,
                 ),
             };
+            self.refresh_advertised_flags(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1342,6 +1417,7 @@ impl RibManager {
                     key,
                 ),
             };
+            self.refresh_advertised_flags(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1511,7 +1587,8 @@ impl RibManager {
             if let Some(baseline) = self.grouped_dirty_unicast_baseline(peer) {
                 // The baseline is unordered, so each page scans it whole;
                 // it exists only until the member's next successful resync.
-                let page = page_routes(baseline.unicast.values(), filter, after, page_size);
+                let mut page = page_routes(baseline.unicast.values(), filter, after, page_size);
+                self.refresh_advertised_flags(scope, &mut page.routes);
                 // Advertised rows carry outbound path IDs, so they are not
                 // tagged; see `tag_injected_rows`.
                 let _ = reply.send(Ok(RoutePage {
@@ -1687,6 +1764,7 @@ impl RibManager {
         };
         if let RouteQueryScope::Advertised { peer } = scope {
             self.rewrite_grouped_advertised_rows(peer, &mut page.routes);
+            self.refresh_advertised_flags(scope, &mut page.routes);
         } else {
             self.tag_injected_rows(&mut page);
         }
@@ -3061,9 +3139,11 @@ impl RibManager {
         };
         let companion = lookup(&companion_key);
         let result = crate::srv6::inspect_argument_pair(lookup(&key), companion);
+        let mut companion = companion.cloned();
+        self.refresh_advertised_flags(scope, companion.as_mut_slice());
         crate::update::ExplainSrv6Argument {
             companion_key,
-            companion: companion.cloned(),
+            companion,
             scope,
             status: result.status,
             detail: result.detail.to_string(),
@@ -3153,6 +3233,8 @@ impl RibManager {
                 detail,
             });
         }
+        let mut advertised = rib_out.get_evpn(&key).cloned();
+        AdvertisedRow::refresh_flags(self, advertised.as_mut_slice());
         crate::update::ExplainEvpnExport {
             peer,
             decision,
@@ -3160,7 +3242,7 @@ impl RibManager {
             gates: trace.gates,
             modifications: trace.modifications,
             staged: trace.staged_evpn,
-            advertised: rib_out.get_evpn(&key).cloned(),
+            advertised,
             already_advertised: trace.suppressed_identical,
             outbound_dirty: self.dirty_peers.contains(&peer),
         }
