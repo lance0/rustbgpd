@@ -169,6 +169,174 @@ fn helper_ledger_survives_until_its_release_marker_visit() {
     assert_eq!(remaining, 0);
 }
 
+fn release_seam(
+    total: u16,
+) -> (
+    RibManager,
+    PeerId,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    Wire,
+) {
+    let mut manager = manager_with_dormant_waiter();
+    std::mem::forget(connect(&mut manager, WAITER, 64, true, false));
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
+    let announced: Vec<_> = (0..total)
+        .map(|i| {
+            let third = u8::try_from(i / 256).unwrap();
+            let fourth = u8::try_from(i % 256).unwrap();
+            let p = Ipv4Prefix::new(Ipv4Addr::new(10, 21, third, fourth), 32);
+            make_route_with_lp(p, SOURCE, 100)
+        })
+        .collect();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+        announced,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let peer = peer_v4(receiver(0));
+    let mut rx = connect(&mut manager, receiver(0), 256, false, false);
+    assert!(manager.grouped_member_of(peer).is_some());
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    let mut wire = Wire::default();
+    while wire.table.is_empty() && manager.unicast_release_in_progress(Afi::Ipv4) {
+        manager.advance_unicast_release();
+        while manager.release_delivery_pending() {
+            manager.advance_unicast_release();
+        }
+        wire.write(&mut rx, true);
+    }
+    assert!(
+        manager.unicast_release_in_progress(Afi::Ipv4)
+            && !wire.table.is_empty()
+            && wire.table.len() < usize::from(total)
+    );
+    (manager, peer, rx, wire)
+}
+
+fn set_release_limit(manager: &mut RibManager, peer: PeerId, txn: u64, lim: Option<u32>) {
+    use super::outbound_prefix_limits::{apply, limit_config, prepare};
+    prepare(manager, txn, limit_config(&[(peer, lim, None)], &[])).unwrap();
+    apply(manager, txn, true).unwrap();
+}
+
+fn finish_release(
+    manager: &mut RibManager,
+    peer: PeerId,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut Wire,
+) -> crate::OutboundPrefixLimitFamilyState {
+    while manager.unicast_release_runnable() {
+        manager.advance_unicast_release();
+        wire.write(rx, false);
+    }
+    manager
+        .outbound_prefix_limit_rows(peer)
+        .into_iter()
+        .find(|r| r.family == "ipv4_unicast")
+        .unwrap()
+}
+
+#[test]
+fn outbound_limit_transitions_mid_selection_release() {
+    use super::outbound_prefix_limits::{limit_config, prepare};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Added,
+        Refused,
+        Lowered,
+        Raised,
+        Removed,
+    }
+    const TOTAL: u16 = 2_400;
+    for edit in [
+        Edit::Added,
+        Edit::Refused,
+        Edit::Lowered,
+        Edit::Raised,
+        Edit::Removed,
+    ] {
+        let (mut manager, peer, mut rx, mut wire) = release_seam(TOTAL);
+        let so_far = u32::try_from(wire.table.len()).unwrap();
+        match edit {
+            Edit::Refused => {
+                let cfg = limit_config(&[(peer, Some(so_far - 1), None)], &[]);
+                assert!(prepare(&mut manager, 1, cfg).is_err());
+                let r = finish_release(&mut manager, peer, &mut rx, &mut wire);
+                assert_eq!(
+                    (wire.table.len(), wire.markers, r.limit, r.blocking),
+                    (usize::from(TOTAL), 1, None, false)
+                );
+            }
+            Edit::Added | Edit::Lowered => {
+                let cap = so_far + 20;
+                if matches!(edit, Edit::Lowered) {
+                    set_release_limit(&mut manager, peer, 1, Some(so_far + 60));
+                }
+                set_release_limit(&mut manager, peer, 2, Some(cap));
+                let r = finish_release(&mut manager, peer, &mut rx, &mut wire);
+                assert_eq!(
+                    (wire.table.len(), wire.markers, r.usage, r.limit, r.blocking),
+                    (cap as usize, 1, u64::from(cap), Some(cap), true),
+                    "{edit:?}"
+                );
+            }
+            Edit::Raised | Edit::Removed => {
+                set_release_limit(&mut manager, peer, 1, Some(so_far + 10));
+                while !manager.outbound_blocking(peer, Afi::Ipv4)
+                    && manager.unicast_release_in_progress(Afi::Ipv4)
+                {
+                    manager.advance_unicast_release();
+                    wire.write(&mut rx, false);
+                }
+                assert!(
+                    manager.unicast_release_in_progress(Afi::Ipv4)
+                        && manager.outbound_blocking(peer, Afi::Ipv4)
+                );
+                let next = matches!(edit, Edit::Raised).then_some(so_far + 80);
+                set_release_limit(&mut manager, peer, 2, next);
+                assert!(
+                    manager.outbound_limit_recovery_pending()
+                        && !manager.outbound_limit_recovery_runnable()
+                        && !manager.drain_outbound_limit_recovery()
+                );
+                let _ = finish_release(&mut manager, peer, &mut rx, &mut wire);
+                assert!(
+                    wire.markers == 1
+                        && manager.outbound_limit_recovery_runnable()
+                        && manager.drain_outbound_limit_recovery()
+                );
+                wire.write(&mut rx, false);
+                assert!(!manager.outbound_limit_recovery_pending() && wire.markers == 1);
+                let r = finish_release(&mut manager, peer, &mut rx, &mut wire);
+                if let Some(lim) = next {
+                    assert_eq!(
+                        (wire.table.len(), r.usage, r.limit, r.blocking),
+                        (lim as usize, u64::from(lim), Some(lim), true)
+                    );
+                } else {
+                    assert_eq!(
+                        (wire.table.len(), r.limit, r.blocking),
+                        (usize::from(TOTAL), None, false)
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn wires(receivers: &Receivers) -> Vec<Wire> {
     receivers.iter().map(|_| Wire::default()).collect()
 }

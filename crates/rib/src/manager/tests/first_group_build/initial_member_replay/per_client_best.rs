@@ -746,6 +746,226 @@ fn outbound_prefix_limit_prepared_mid_replay_does_not_reject_the_full_table() {
     }
 }
 
+fn apply_limit(m: &mut RibManager, peer: PeerId, txn: u64, lim: Option<u32>) -> Result<(), String> {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    prepare(m, txn, limit_config(&[(peer, lim, None)], &[])).map_err(|e| format!("{e:?}"))?;
+    apply(m, txn, true)
+}
+
+fn limit_row(m: &RibManager, peer: PeerId) -> crate::update::OutboundPrefixLimitFamilyState {
+    m.outbound_prefix_limit_rows(peer)
+        .into_iter()
+        .find(|r| r.family == "ipv4_unicast")
+        .unwrap()
+}
+
+#[test]
+fn outbound_limit_transitions_mid_initial_replay() {
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Refused,
+        Lowered,
+        Raised,
+        Removed,
+    }
+    let peer = receiver(1);
+    for shape in [PCB_RS, RS] {
+        let full = reference(shape, &[]);
+        for edit in [Edit::Refused, Edit::Lowered, Edit::Raised, Edit::Removed] {
+            let mut paced = Run::start(true, shape);
+            while paced.table.len() < 1024 {
+                paced.turn();
+            }
+            assert!(paced.replaying(), "{shape:?} {edit:?}");
+            match edit {
+                Edit::Refused => {
+                    assert!(apply_limit(&mut paced.manager, peer, 1, Some(512)).is_err());
+                    paced.churn(0, 0, 0);
+                    let r = limit_row(&paced.manager, peer);
+                    assert_eq!((paced.markers, r.limit, r.blocking), (1, None, false));
+                    assert_eq!(paced.table, full, "{shape:?} {edit:?}");
+                }
+                Edit::Lowered => {
+                    apply_limit(&mut paced.manager, peer, 1, Some(2_000)).unwrap();
+                    assert!(apply_limit(&mut paced.manager, peer, 2, Some(512)).is_err());
+                    apply_limit(&mut paced.manager, peer, 3, Some(1_500)).unwrap();
+                    paced.churn(0, 0, 0);
+                    let r = limit_row(&paced.manager, peer);
+                    assert_eq!(
+                        (
+                            paced.markers,
+                            paced.table.len(),
+                            r.usage,
+                            r.limit,
+                            r.blocking
+                        ),
+                        (1, 1_500, 1_500, Some(1_500), true),
+                        "{shape:?} {edit:?}"
+                    );
+                }
+                Edit::Raised | Edit::Removed => {
+                    apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
+                    while !paced.manager.outbound_blocking(peer, FAMILY.0) {
+                        paced.turn();
+                    }
+                    assert!(paced.replaying(), "{shape:?} {edit:?}");
+                    let next = matches!(edit, Edit::Raised).then_some(1_800);
+                    apply_limit(&mut paced.manager, peer, 2, next).unwrap();
+                    assert!(paced.manager.outbound_limit_recovery_pending());
+                    assert!(!paced.manager.drain_outbound_limit_recovery());
+                    assert_eq!(paced.markers, 0);
+                    paced.churn(0, 0, 0);
+                    assert!(paced.manager.drain_outbound_limit_recovery());
+                    paced.read();
+                    assert!(!paced.manager.outbound_limit_recovery_pending());
+                    let r = limit_row(&paced.manager, peer);
+                    assert_eq!(paced.markers, 1, "{shape:?} {edit:?}");
+                    if let Some(lim) = next {
+                        assert_eq!(
+                            (paced.table.len(), r.usage, r.limit, r.blocking),
+                            (lim as usize, u64::from(lim), Some(lim), true)
+                        );
+                    } else {
+                        assert_eq!((r.limit, r.blocking), (None, false));
+                        assert_eq!(paced.table, full, "{shape:?} {edit:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn operator_replay(
+    m: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+) -> (
+    Result<(), crate::RibCommandError>,
+    Arc<rustbgpd_bmp::BmpReplay>,
+) {
+    let (token, _done) = rustbgpd_bmp::BmpReplay::new(Duration::from_secs(60));
+    let (reply, mut rx) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplayPeerOutbound {
+        peer,
+        session_id,
+        families: vec![FAMILY],
+        replay: Arc::clone(&token),
+        reply,
+    });
+    (rx.try_recv().unwrap(), token)
+}
+
+fn start_delayed_recovery_replay(peer: PeerId) -> Run {
+    let mut paced = Run::start(true, RS);
+    while paced.table.len() < 1024 {
+        paced.turn();
+    }
+    apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
+    while !paced.manager.outbound_blocking(peer, FAMILY.0) {
+        paced.turn();
+    }
+    assert!(paced.replaying());
+    apply_limit(&mut paced.manager, peer, 2, Some(1_800)).unwrap();
+    assert!(!paced.manager.drain_outbound_limit_recovery());
+    let (res, token) = operator_replay(&mut paced.manager, peer, 1);
+    assert!(res.is_err() && !token.is_valid());
+    paced
+}
+
+#[test]
+fn delayed_recovery_and_operator_replay_across_initial_replay_outcomes() {
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Finished,
+        Canceled,
+        Fallback,
+        Replaced,
+    }
+    let peer = receiver(1);
+    for outcome in [
+        Outcome::Finished,
+        Outcome::Canceled,
+        Outcome::Fallback,
+        Outcome::Replaced,
+    ] {
+        let mut paced = start_delayed_recovery_replay(peer);
+        match outcome {
+            Outcome::Finished => {
+                paced.churn(0, 0, 0);
+                assert!(paced.manager.drain_outbound_limit_recovery());
+                paced.read();
+                assert!(!paced.manager.outbound_limit_recovery_pending());
+                assert_eq!((paced.table.len(), paced.markers), (1_800, 1));
+                assert!(operator_replay(&mut paced.manager, peer, 1).0.is_ok());
+            }
+            Outcome::Canceled => {
+                paced.manager.handle_update(RibUpdate::PeerDown {
+                    peer,
+                    session_id: 1,
+                });
+                assert!(!paced.replaying() && !paced.manager.outbound_limit_recovery_pending());
+                assert!(!paced.manager.drain_outbound_limit_recovery());
+                let (res, token) = operator_replay(&mut paced.manager, peer, 1);
+                assert!(res.is_err() && !token.is_valid());
+            }
+            Outcome::Fallback => {
+                paced.manager.handle_update(RibUpdate::PeerSlowState {
+                    peer,
+                    session_id: 1,
+                    slow: true,
+                });
+                assert!(
+                    !paced.replaying()
+                        && paced.manager.adj_rib_out_commit_stats.resync_builds > paced.builds
+                );
+                for _ in 0..8 {
+                    paced.manager.resync_dirty_peers_bounded();
+                    paced.manager.drain_outbound_limit_recovery();
+                    paced.read();
+                }
+                let r = limit_row(&paced.manager, peer);
+                assert!(!paced.manager.outbound_limit_recovery_pending());
+                assert_eq!(
+                    (paced.table.len(), paced.markers, r.usage, r.blocking),
+                    (1_800, 1, 1_800, true)
+                );
+                assert!(operator_replay(&mut paced.manager, peer, 1).0.is_ok());
+            }
+            Outcome::Replaced => {
+                let (new_tx, mut new_rx) = mpsc::channel(4096);
+                let mut up = crate::manager::tests::lifecycle::test_peer_up(peer, 2, new_tx);
+                if let RibUpdate::PeerUp {
+                    supersedes,
+                    sendable_families,
+                    ..
+                } = &mut up
+                {
+                    *supersedes = std::num::NonZeroU64::new(1);
+                    *sendable_families = vec![FAMILY];
+                }
+                paced.manager.handle_update(up);
+                settle(&mut paced.manager);
+                let (mut new_table, mut new_markers) = (Table::new(), 0);
+                read_into(&mut new_rx, &mut new_table, &mut new_markers);
+                paced.read();
+                let r = limit_row(&paced.manager, peer);
+                assert!(!paced.manager.outbound_limit_recovery_pending());
+                assert_eq!(
+                    (
+                        paced.markers,
+                        new_markers,
+                        new_table.len(),
+                        r.usage,
+                        r.blocking
+                    ),
+                    (0, 1, 1_800, 1_800, true)
+                );
+                assert!(operator_replay(&mut paced.manager, peer, 2).0.is_ok());
+            }
+        }
+    }
+}
+
 // A ROUTE-REFRESH at a partial page waits for the initial marker, then
 // answers with the member's whole current table.
 #[tokio::test(start_paused = true)]
