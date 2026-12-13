@@ -22,6 +22,9 @@ struct SessionCounters {
     starts: AtomicU32,
     link_checks: AtomicU32,
     exports: AtomicU32,
+    refreshes: AtomicU32,
+    /// The import and export chains the session last accepted.
+    chains: Mutex<(Option<PolicyChain>, Option<PolicyChain>)>,
     /// Runs once, when the session installs its first export-policy update
     /// and before it acknowledges it.
     on_export: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -73,17 +76,20 @@ fn walk_session(
                 command => command,
             });
             match command {
-                Some(PeerCommand::UpdateExportPolicy { reply, .. }) => {
+                Some(PeerCommand::UpdateExportPolicy { policy, reply }) => {
+                    counters.chains.lock().unwrap().1 = policy.map(|chain| *chain);
                     counters.exports.fetch_add(1, Ordering::SeqCst);
                     if let Some(hook) = counters.on_export.lock().unwrap().take() {
                         hook();
                     }
                     let _ = reply.send(Ok(()));
                 }
-                Some(
-                    PeerCommand::UpdateImportPolicy { reply, .. }
-                    | PeerCommand::SendRouteRefresh { reply, .. },
-                ) => {
+                Some(PeerCommand::UpdateImportPolicy { policy, reply, .. }) => {
+                    counters.chains.lock().unwrap().0 = policy.map(|chain| *chain);
+                    let _ = reply.send(Ok(()));
+                }
+                Some(PeerCommand::SendRouteRefresh { reply, .. }) => {
+                    counters.refreshes.fetch_add(1, Ordering::SeqCst);
                     let _ = reply.send(Ok(()));
                 }
                 Some(PeerCommand::QueryState { reply }) => {
@@ -201,7 +207,7 @@ fn is_walk_command(update: &RibUpdate) -> bool {
 }
 
 /// Acknowledge one of the walk's RIB commands as applied.
-fn answer(update: RibUpdate) {
+pub(super) fn answer(update: RibUpdate) {
     match update {
         RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
             let _ = reply.send(Ok(Vec::new()));
@@ -251,6 +257,459 @@ async fn set(flag: &AtomicBool) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("the awaited step never happened");
+}
+
+pub(super) fn cohort_targets(peers: &[IpAddr]) -> Vec<ResolvedPeerPolicy> {
+    let chain = Some(deny_policy_chain());
+    peers
+        .iter()
+        .map(|&address| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: None,
+            export_policy: chain.clone(),
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn prestage_serves_bfd_and_max_prefix_once_before_the_reply() {
+    let Lab {
+        mgr,
+        mut rib_rx,
+        peers,
+        sessions,
+        ..
+    } = lab(2);
+    let (mut mgr, states) = couple_bfd(mgr, peers[1]);
+    begin_generation(&mut mgr);
+    let mut events = mgr.session_events_tx.subscribe();
+    let notices = mgr.session_notify_tx.clone();
+    let session_id = mgr.peers[&key(peers[0])].session_id();
+    let targets = cohort_targets(&peers);
+    let apply = tokio::spawn(async move {
+        mgr.apply_resolved_policy_snapshot(targets).await.unwrap();
+        mgr
+    });
+    let held = rib_rx.recv().await.unwrap();
+    assert!(matches!(
+        held,
+        RibUpdate::PrepareExportPolicyDestination { .. }
+    ));
+    // This Down shares the wake token of a level the generation holds.
+    states.send(up(peers[1]));
+    tokio::time::sleep(Duration::from_millis(26)).await;
+    states.send(down(peers[1]));
+    notices
+        .send(SessionNotification::MaxPrefixWarning {
+            session_id,
+            role: SessionRole::Primary,
+            peer_addr: peers[0],
+            family: "ipv4_unicast",
+            stage: "received",
+            usage: 80,
+            bound: 100,
+            percent: 80,
+            crossings: 1,
+        })
+        .unwrap();
+    let mut warnings = || {
+        let mut count = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event.as_ref(), SessionEvent::Lifecycle(e)
+                if e.peer == peers[0] && e.event_type == SessionLifecycleEventType::MaxPrefixWarning)
+            {
+                count += 1;
+            }
+        }
+        count
+    };
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let before = (sessions[1].bfd_downs.load(Ordering::SeqCst), warnings());
+    assert_eq!(sessions[0].exports.load(Ordering::SeqCst), 0);
+    answer(held);
+    let rib = tokio::spawn(async move {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            answer(update);
+        }
+    });
+    let mgr = apply.await.unwrap();
+    assert!(mgr.bfd_withholding(&peers[1]));
+    assert_eq!(
+        (
+            sessions[1].bfd_downs.load(Ordering::SeqCst),
+            before.1 + warnings()
+        ),
+        (1, 1)
+    );
+    drop(mgr);
+    rib.await.unwrap();
+    assert_eq!(
+        before,
+        (1, 1),
+        "BFD Down and warning before Prepare returned"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prestage_exemplar_replaced_before_capture_takes_the_new_chain_while_held() {
+    let Lab {
+        mgr,
+        mut rib_rx,
+        peers,
+        sessions,
+        ..
+    } = lab(2);
+    let peer = peers[0];
+    let (mut mgr, states) = couple_bfd(mgr, peer);
+    begin_generation(&mut mgr);
+    let old = mgr.peers[&key(peer)].session_id();
+    let exit = task_exited(&mgr, peer);
+    let notices = mgr.session_notify_tx.clone();
+    let rib = tokio::spawn(async move {
+        let prepare = rib_rx.recv().await.unwrap();
+        assert!(
+            matches!(&prepare, RibUpdate::PrepareExportPolicyDestination { peer: exemplar, .. } if exemplar.addr() == peer)
+        );
+        states.send(down(peer));
+        notices.send(exit).unwrap();
+        // Replacement publishes the old owner's Down before Prepare answers.
+        let end = tokio::time::timeout(Duration::from_millis(50), rib_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(end, Some(RibUpdate::PeerDown { session_id, .. }) if session_id == old));
+        answer(prepare);
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            answer(update);
+        }
+    });
+    let mut targets = cohort_targets(&peers);
+    targets[0].import_policy = Some(deny_policy_chain());
+    let outcome = mgr
+        .apply_resolved_policy_snapshot_classified(targets, true)
+        .await;
+    assert!(outcome.is_ok(), "{:?}", outcome.err().map(|e| e.message));
+    let member = &mgr.peers[&key(peer)];
+    assert_ne!(member.session_id(), old);
+    assert!(mgr.bfd_withholding(&peer));
+    assert_eq!(member.import_policy, Some(deny_policy_chain()));
+    assert_eq!(member.export_policy, Some(deny_policy_chain()));
+    assert!(!member.pending_refresh && !member.pending_export_apply);
+    assert_eq!(sessions[0].exports.load(Ordering::SeqCst), 0);
+    assert_eq!(sessions[1].exports.load(Ordering::SeqCst), 1);
+    drop(mgr);
+    rib.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn prestage_publishes_unrelated_down_but_queues_another_reload_and_shutdown() {
+    let Lab {
+        mgr,
+        mut rib_rx,
+        peers,
+        command_tx,
+        sessions,
+    } = lab(3);
+    let lifecycle = mgr.session_lifecycle_tx.clone();
+    let mut events = mgr.session_events_tx.subscribe();
+    let unrelated = peers[2];
+    let session_id = mgr.peers[&key(unrelated)].session_id();
+    let manager = tokio::spawn(mgr.run());
+    let (reply, first) = oneshot::channel();
+    command_tx
+        .send(PeerManagerCommand::ApplyPolicyImpactSnapshot {
+            static_targets: cohort_targets(&peers[..2]),
+            dynamic_ranges: Vec::new(),
+            reply,
+        })
+        .await
+        .unwrap();
+    let held = rib_rx.recv().await.unwrap();
+    assert!(matches!(
+        held,
+        RibUpdate::PrepareExportPolicyDestination { .. }
+    ));
+    let (reply, mut second) = oneshot::channel();
+    command_tx
+        .send(PeerManagerCommand::ApplyPolicyImpactSnapshot {
+            static_targets: Vec::new(),
+            dynamic_ranges: Vec::new(),
+            reply,
+        })
+        .await
+        .unwrap();
+    command_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    lifecycle
+        .send(SessionLifecycleNotification::StateChanged {
+            session_id,
+            role: SessionRole::Primary,
+            peer_addr: unrelated,
+            peer_asn: None,
+            old: SessionState::Established,
+            new: SessionState::Idle,
+            teardown_cause: None,
+        })
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_millis(50), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event.as_ref(), SessionEvent::Lifecycle(e)
+        if e.peer == unrelated && e.event_type == SessionLifecycleEventType::Lost));
+    assert_eq!(
+        second.try_recv().unwrap_err(),
+        oneshot::error::TryRecvError::Empty
+    );
+    assert!(!manager.is_finished());
+    assert_eq!(command_tx.capacity(), command_tx.max_capacity() - 2);
+    answer(held);
+    let rib = tokio::spawn(async move {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            answer(update);
+        }
+    });
+    assert!(first.await.unwrap().is_ok());
+    assert!(second.await.unwrap().is_ok());
+    manager.await.unwrap();
+    rib.await.unwrap();
+    assert_eq!(sessions[2].exports.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prestage_timeout_charges_actual_wait_not_service_or_number_of_events() {
+    let Lab {
+        mgr,
+        mut rib_rx,
+        peers,
+        ..
+    } = lab(3);
+    let peer = peers[2];
+    let (mut mgr, states) = couple_bfd(mgr, peer);
+    // Serving Down takes exactly one lifecycle budget.
+    attach_test_pending_inbound(
+        &mut mgr,
+        peer,
+        stalled_shutdown_peer_handle(Arc::default()).await,
+        60,
+    );
+    let lifecycle = mgr.session_lifecycle_tx.clone();
+    let session_id = mgr.peers[&key(peer)].session_id();
+    let events = mgr.session_events_tx.subscribe();
+    let rib = tokio::spawn(async move {
+        let Some(RibUpdate::PrepareExportPolicyDestination {
+            preparation,
+            mut reply,
+            ..
+        }) = rib_rx.recv().await
+        else {
+            panic!("expected Prepare");
+        };
+        let started = tokio::time::Instant::now();
+        states.send(down(peer));
+        // Delay the first poll across several slice boundaries. Counting
+        // just one nominal slice would extend the deadline.
+        tokio::time::advance(Duration::from_millis(120)).await;
+        loop {
+            tokio::select! {
+                () = reply.closed() => break,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    assert!(started.elapsed() < RIB_REPLY_TIMEOUT * 2, "servicing renewed the deadline");
+                    lifecycle.try_send(SessionLifecycleNotification::StateChanged {
+                        session_id, role: SessionRole::Primary, peer_addr: peer, peer_asn: None,
+                        old: SessionState::Established, new: SessionState::Idle, teardown_cause: None,
+                    }).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            started.elapsed(),
+            RIB_REPLY_TIMEOUT + PEER_LIFECYCLE_COMMAND_TIMEOUT
+        );
+        assert!(
+            events.len() > 400,
+            "lifecycle notices were not served throughout"
+        );
+        assert!(
+            matches!(rib_rx.recv().await, Some(RibUpdate::DiscardPreparedExportPolicyDestination { prepared_batch, .. })
+            if prepared_batch.is_some() && prepared_batch == preparation)
+        );
+        let transition = rib_rx.recv().await.unwrap();
+        assert!(matches!(
+            transition,
+            RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
+                ..
+            }
+        ));
+        answer(transition);
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            answer(update);
+        }
+    });
+    mgr.apply_resolved_policy_snapshot(cohort_targets(&peers[..2]))
+        .await
+        .unwrap();
+    drop(mgr);
+    rib.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn prestage_reply_ready_at_the_seam_wins() {
+    let Lab { mgr, peers, .. } = lab(1);
+    let (mut mgr, states) = couple_bfd(mgr, peers[0]);
+    assert!(mgr.begin_owned_walk());
+    states.send(down(peers[0]));
+    let started = tokio::time::Instant::now();
+    // Only the timeout wakes this future. On that poll both are ready.
+    let reply = std::future::poll_fn(|_| {
+        if started.elapsed() >= Duration::from_millis(25) {
+            std::task::Poll::Ready(17)
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    assert_eq!(
+        mgr.await_with_readiness_budget_and_walk(
+            reply,
+            RIB_REPLY_TIMEOUT,
+            OperatorReadAdmission::Served,
+            Some(&mut crate::peer_manager::policy::LazyRibBudget::default()),
+        )
+        .await,
+        Some(17)
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(25));
+    assert!(!mgr.bfd_withholding(&peers[0]));
+    mgr.serve_owned_walk_events().await;
+    assert!(mgr.bfd_withholding(&peers[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn prestage_serves_bfd_down_under_frequent_readiness_probes() {
+    let Lab {
+        mgr,
+        mut rib_rx,
+        peers,
+        sessions,
+        ..
+    } = lab(2);
+    let (probes, readiness_rx) = mpsc::channel(1);
+    let (mut mgr, states) = couple_bfd(mgr.with_readiness_queries(readiness_rx), peers[1]);
+    begin_generation(&mut mgr);
+    let targets = cohort_targets(&peers);
+    let apply = tokio::spawn(async move { mgr.apply_resolved_policy_snapshot(targets).await });
+    let held = rib_rx.recv().await.unwrap();
+    states.send(down(peers[1]));
+    // Each probe ends the current wait well inside one 25 ms slice.
+    for _ in 0..6 {
+        let (reply, answered) = oneshot::channel();
+        probes
+            .send(PeerManagerReadinessQuery::Ping { reply })
+            .await
+            .unwrap();
+        answered.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let downs = sessions[1].bfd_downs.load(Ordering::SeqCst);
+    answer(held);
+    let rib = tokio::spawn(async move {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            answer(update);
+        }
+    });
+    apply.await.unwrap().unwrap();
+    rib.await.unwrap();
+    assert_eq!(downs, 1, "BFD Down before Prepare returned");
+}
+
+/// After the RIB yields, every session already holds the new chains while
+/// the rest of the cohort waits for a second Prepare.
+#[tokio::test(start_paused = true)]
+async fn prestage_after_a_yield_serves_events_and_keeps_every_chain_exact() {
+    use rustbgpd_rib::ExportPolicyCohortOutcome::{Committed, Yielded};
+    for commit in [true, false] {
+        let Lab {
+            mgr,
+            mut rib_rx,
+            peers,
+            sessions,
+            ..
+        } = lab(5);
+        let ended = peers[3];
+        let (mut mgr, states) = couple_bfd(mgr, ended);
+        begin_generation(&mut mgr);
+        let old = mgr.peers[&key(ended)].session_id();
+        let exit = task_exited(&mgr, ended);
+        let notices = mgr.session_notify_tx.clone();
+        let rib = tokio::spawn(async move {
+            answer(rib_rx.recv().await.unwrap());
+            let Some(RibUpdate::ReplacePeerExportPolicies {
+                replacements,
+                reply,
+                ..
+            }) = rib_rx.recv().await
+            else {
+                panic!("expected the first transition");
+            };
+            let (first, exemplar) = (replacements[1].peer, replacements[2].peer);
+            reply.send(Ok(Yielded { first, exemplar })).unwrap();
+            let prepare = rib_rx.recv().await.unwrap();
+            assert!(matches!(
+                prepare,
+                RibUpdate::PrepareExportPolicyDestination { .. }
+            ));
+            states.send(down(ended));
+            notices.send(exit).unwrap();
+            let end = tokio::time::timeout(Duration::from_millis(50), rib_rx.recv()).await;
+            assert!(
+                matches!(end, Ok(Some(RibUpdate::PeerDown { session_id, .. })) if session_id == old),
+                "the ended session is replaced before the second Prepare returns"
+            );
+            answer(prepare);
+            let Some(RibUpdate::ReplacePeerExportPolicies { reply, .. }) = rib_rx.recv().await
+            else {
+                panic!("expected the resumed transition");
+            };
+            if commit {
+                reply.send(Ok(Committed)).unwrap();
+            } else {
+                drop(reply);
+            }
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+                answer(update);
+            }
+        });
+        let mut targets = cohort_targets(&peers);
+        for target in &mut targets[1..] {
+            target.import_policy = Some(deny_policy_chain());
+        }
+        let outcome = mgr
+            .apply_resolved_policy_snapshot_classified(targets, false)
+            .await;
+        assert_eq!(
+            outcome.err().map(|failure| failure.kind),
+            (!commit).then_some(PolicySnapshotFailureKind::FullyCompensated)
+        );
+        assert_ne!(mgr.peers[&key(ended)].session_id(), old);
+        assert!(mgr.bfd_withholding(&ended));
+        for (index, peer) in peers.iter().enumerate() {
+            let member = &mgr.peers[&key(*peer)];
+            let expected = (
+                (commit && index > 0).then(deny_policy_chain),
+                commit.then(deny_policy_chain),
+            );
+            assert_eq!(member.import_policy, expected.0, "{peer}");
+            assert_eq!(member.export_policy, expected.1, "{peer}");
+            if *peer != ended {
+                assert_eq!(*sessions[index].chains.lock().unwrap(), expected, "{peer}");
+                let refreshes = sessions[index].refreshes.load(Ordering::SeqCst);
+                assert_eq!(refreshes, u32::from(index > 0), "{peer}");
+            }
+        }
+        drop(mgr);
+        rib.await.unwrap();
+    }
 }
 
 /// E-1, RPC path and inside a generation: a BFD Down that arrives during

@@ -331,6 +331,10 @@ const READINESS_QUERY_BUDGET_PER_POLICY_STEP: usize = 1;
 /// notification the walk holds.
 const OWNED_WALK_EVENT_BUDGET: usize = 8;
 
+// A new BFD Down can overwrite a queued level without another wake. Slice
+// the existing Prepare timeout rather than consuming a held Up to wake it.
+const PRESTAGE_EVENT_SLICE: Duration = Duration::from_millis(25);
+
 struct RestoredPrimary {
     acknowledged: u64,
     owner: u64,
@@ -1940,7 +1944,10 @@ impl PeerManager {
     ///
     /// Operator reads stay queued: until every command settles, the sessions
     /// and this actor's bookkeeping can disagree.
-    async fn await_session_sweep<T>(&mut self, sweep: impl Future<Output = T>) -> T {
+    fn await_session_sweep<T>(
+        &mut self,
+        sweep: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
         self.await_with_readiness(
             sweep,
             OperatorReadAdmission::Fenced {
@@ -1948,7 +1955,6 @@ impl PeerManager {
                          settles, sessions and manager bookkeeping can disagree",
             },
         )
-        .await
     }
 
     /// Like [`Self::await_with_readiness`], but bound the step by a budget
@@ -1959,22 +1965,51 @@ impl PeerManager {
     /// would be deducted from a healthy session command's deadline — the
     /// mechanism behind the cohort-setup starvation. Returns `None` when the
     /// accrued budget elapses before the future completes.
-    async fn await_with_readiness_budget<F>(
+    fn await_with_readiness_budget<F: Future>(
         &mut self,
         future: F,
         budget: Duration,
         admission: OperatorReadAdmission,
-    ) -> Option<F::Output>
-    where
-        F: Future,
-    {
+    ) -> impl Future<Output = Option<F::Output>> {
+        self.await_with_readiness_budget_and_walk(future, budget, admission, None)
+    }
+
+    /// Only Prepare is between session steps: no handle is borrowed across
+    /// the wait. Other waits must not dispatch an event that replaces it.
+    async fn await_with_readiness_budget_and_walk<F: Future>(
+        &mut self,
+        future: F,
+        budget: Duration,
+        admission: OperatorReadAdmission,
+        mut prestage: Option<&mut policy::LazyRibBudget>,
+    ) -> Option<F::Output> {
         tokio::pin!(future);
         let mut remaining = budget;
         loop {
             let attended = tokio::time::Instant::now();
+            let mut deadline = attended + remaining;
+            if prestage.is_some()
+                && self.session_notification_depth == 0
+                && let Some(walk) = &self.owned_walk
+            {
+                // Interleaved reads must not restart the service interval.
+                deadline = deadline.min(walk.served_at + PRESTAGE_EVENT_SLICE);
+            }
             tokio::select! {
                 biased;
-                result = tokio::time::timeout(remaining, &mut future) => return result.ok(),
+                // Timeout polls the pinned operation first, even at the seam.
+                result = tokio::time::timeout_at(deadline, &mut future) => {
+                    if let Ok(value) = result {
+                        return Some(value);
+                    }
+                    remaining = remaining.saturating_sub(attended.elapsed());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    if let Some(forward) = prestage.as_deref_mut() {
+                        boxed(|| self.serve_walk_events(forward)).await;
+                    }
+                }
                 // As in `await_with_readiness`: ahead of the read and event
                 // lanes. Sending is not the step, so it is not charged.
                 sent = self.deferred_rib.send_oldest(), if self.deferred_rib.ready() => {

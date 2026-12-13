@@ -3093,29 +3093,38 @@ fn run_loop_accepts_inbound_during_collision_burst_on_reduced_stack() {
 /// A startup collision nests one handler chain per notice its peer has
 /// queued, because each promotion first drains that peer's notices: the
 /// primary's OPEN, its fall to Idle, the candidate's OPEN, and the exit of
-/// the primary's task, replaced at the innermost level. Run from the
-/// run loop's inbound-accept command, the deepest entry, the whole chain
-/// fits in half of a runtime worker's 2 MiB stack in an unoptimized build.
+/// the primary's task, replaced at the innermost level. From either an
+/// inbound accept or a reload's Prepare wait the chain must fit in half
+/// of a runtime worker's 2 MiB stack in an unoptimized build.
 ///
 /// LOAD-BEARING: with the command arms, the notification round or the
 /// collision steps awaited in place (no `boxed`), their futures are slots of
 /// every enclosing poll frame and this test aborts with a stack overflow.
 #[test]
+fn run_loop_resolves_nested_collision_notices_on_half_a_worker_stack() {
+    nested_collision_on_half_stack(false);
+}
+
+#[test]
+fn prestage_resolves_nested_collision_notices_on_half_a_worker_stack() {
+    nested_collision_on_half_stack(true);
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "one actor fixture queues a peer's four nested notices behind an inbound accept"
+    reason = "one actor fixture queues the same four nested notices inside either command"
 )]
-fn run_loop_resolves_nested_collision_notices_on_half_a_worker_stack() {
+fn nested_collision_on_half_stack(during_prepare: bool) {
     std::thread::Builder::new()
         .stack_size(1 << 20)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
                 .block_on(Box::pin(async {
                     let (commands, command_rx) = mpsc::channel(4);
-                    let (rib_tx, _rib_rx) = mpsc::channel(1024);
+                    let (rib_tx, mut rib_rx) = mpsc::channel(1024);
                     let metrics = BgpMetrics::new();
                     let mut mgr = PeerManager::new(
                         command_rx,
@@ -3167,13 +3176,8 @@ fn run_loop_resolves_nested_collision_notices_on_half_a_worker_stack() {
                         false,
                     );
                     let notifications = mgr.session_notify_tx.clone();
-                    mgr.test_command_hook = Some(Arc::new(move |command| {
-                        if !matches!(command, PeerManagerCommand::AcceptInbound { .. }) {
-                            return;
-                        }
-                        // Queued after selection so AcceptInbound owns the
-                        // drain. Each notice is handled inside the promotion
-                        // the one before it started.
+                    // Each notice runs inside the promotion the one before it started.
+                    let queue = move || {
                         let role = rustbgpd_transport::SessionRole::Primary;
                         let open = |session_id| SessionNotification::OpenReceived {
                             session_id,
@@ -3200,32 +3204,82 @@ fn run_loop_resolves_nested_collision_notices_on_half_a_worker_stack() {
                         ] {
                             notifications.send(notification).unwrap();
                         }
-                    }));
-                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-                    let _remote = TcpStream::connect(listener.local_addr().unwrap())
-                        .await
-                        .unwrap();
-                    let (stream, accepted_from) = listener.accept().await.unwrap();
-                    // Spawned as the daemon spawns it.
-                    let actor = tokio::spawn(mgr.run());
-                    commands
-                        .send(PeerManagerCommand::AcceptInbound {
-                            stream,
-                            peer_addr: accepted_from,
-                            tcp_ao_info: None,
-                            tcp_ao_generation: None,
-                        })
-                        .await
-                        .unwrap();
-                    let (reply, response) = oneshot::channel();
-                    commands
-                        .send(PeerManagerCommand::Ping { reply })
-                        .await
-                        .unwrap();
-                    tokio::time::timeout(Duration::from_secs(5), response)
-                        .await
-                        .expect("inbound command settles")
-                        .unwrap();
+                    };
+                    let _remote;
+                    let actor = if during_prepare {
+                        let peers = [1, 2].map(|i| IpAddr::V4(Ipv4Addr::new(10, 42, 0, i)));
+                        for peer in peers {
+                            insert_test_managed_peer(
+                                &mut mgr,
+                                peer,
+                                fake_peer_handle(
+                                    peer,
+                                    SessionState::Established,
+                                    None,
+                                    Arc::default(),
+                                ),
+                                false,
+                            );
+                        }
+                        let actor = tokio::spawn(mgr.run());
+                        let (reply, response) = oneshot::channel();
+                        commands
+                            .send(PeerManagerCommand::ApplyPolicyImpactSnapshot {
+                                static_targets: super::walk_events::cohort_targets(&peers),
+                                dynamic_ranges: Vec::new(),
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                        let held = rib_rx.recv().await.unwrap();
+                        assert!(matches!(
+                            held,
+                            RibUpdate::PrepareExportPolicyDestination { .. }
+                        ));
+                        queue();
+                        // Promotion must finish before we let Prepare answer.
+                        wait_counter(&counters.activate_max_prefix_metrics, 1).await;
+                        super::walk_events::answer(held);
+                        let rib = tokio::spawn(async move {
+                            while let Some(update) = rib_rx.recv().await {
+                                super::walk_events::answer(update);
+                            }
+                        });
+                        response.await.unwrap().unwrap();
+                        rib.abort();
+                        actor
+                    } else {
+                        mgr.test_command_hook = Some(Arc::new(move |command| {
+                            if matches!(command, PeerManagerCommand::AcceptInbound { .. }) {
+                                queue();
+                            }
+                        }));
+                        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                        _remote = TcpStream::connect(listener.local_addr().unwrap())
+                            .await
+                            .unwrap();
+                        let (stream, accepted_from) = listener.accept().await.unwrap();
+                        let actor = tokio::spawn(mgr.run());
+                        commands
+                            .send(PeerManagerCommand::AcceptInbound {
+                                stream,
+                                peer_addr: accepted_from,
+                                tcp_ao_info: None,
+                                tcp_ao_generation: None,
+                            })
+                            .await
+                            .unwrap();
+                        let (reply, response) = oneshot::channel();
+                        commands
+                            .send(PeerManagerCommand::Ping { reply })
+                            .await
+                            .unwrap();
+                        tokio::time::timeout(Duration::from_secs(5), response)
+                            .await
+                            .expect("inbound command settles")
+                            .unwrap();
+                        actor
+                    };
                     assert_eq!(
                         counters.activate_max_prefix_metrics.load(Ordering::SeqCst),
                         1,

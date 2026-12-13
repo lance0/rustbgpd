@@ -2842,10 +2842,13 @@ def self_test() -> None:
                 "total_targets": 320, "cohort_targets": 300, "remainder_targets": 20,
                 "refresh_count": 32, "outcome": outcome, "authoritative_fallback": fallback,
                 "preflight_us": 10, "cohort_selection_us": 20,
-                "cohort_prestage_session_apply_us": 30, "cohort_rib_transition_us": 40,
+                "cohort_prestage_session_apply_us": 30_000, "cohort_rib_transition_us": 40,
                 "authoritative_remainder_apply_us": 50, "deferred_refresh_dispatch_us": 60,
-                "convergence_check_us": 70, "total_us": 300, "unattributed_us": 20,
+                "convergence_check_us": 70, "total_us": 30_270, "unattributed_us": 20,
             }
+            # New and historical records must both close on the aggregate alone.
+            if second == 0:
+                fields.update(cohort_prestage_us=24_000, cohort_session_apply_us=6_000)
             return json.dumps({"timestamp": f"2243-08-25T12:00:0{second}.000001Z", "level": "INFO",
                                "fields": fields, "target": "rustbgpd::peer_manager::policy"}) + "\n"
         daemon_log.write_text(phase_line(0, "committed", False) + phase_line(1, "failed", True))
