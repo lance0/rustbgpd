@@ -251,6 +251,10 @@ struct State {
 /// `(table_id, prefix)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryL3Route {
+    /// Kernel route metric: 0 for IPv4, 1024 for IPv6 (the kernel default).
+    pub metric: u32,
+    /// IPv4 TOS; our writes use 0.
+    pub tos: u8,
     /// Output device.
     pub l3vxlan_ifindex: u32,
     /// Representative gateway kept for ADR-0079 scalar adoption and
@@ -1668,6 +1672,8 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
+                        metric: l3_route_metric(*prefix),
+                        tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: *next_hop,
                         targets: InMemoryL3RouteTargets::Single {
@@ -1691,6 +1697,8 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
+                        metric: l3_route_metric(*prefix),
+                        tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: targets.representative_next_hop(),
                         targets,
@@ -1910,10 +1918,15 @@ impl InMemoryDataplane {
         collect_l3_routes(&state, ip_vrfs, &mut out);
         let omitted_routes = std::mem::take(&mut state.omit_l3_routes_in_next_census);
         if !omitted_routes.is_empty() {
-            out.routes
-                .retain(|(_, prefix), _| !omitted_routes.iter().any(|(_, p)| p == prefix));
+            let tables: BTreeMap<_, _> = ip_vrfs.iter().map(|vrf| (vrf.id, vrf.table_id)).collect();
+            let omitted = |vrf: &IpVrfId, prefix: &EvpnIpPrefixValue| {
+                tables
+                    .get(vrf)
+                    .is_some_and(|table| omitted_routes.contains(&(*table, *prefix)))
+            };
+            out.routes.retain(|(vrf, prefix), _| !omitted(vrf, prefix));
             out.foreign_routes
-                .retain(|(_, prefix)| !omitted_routes.iter().any(|(_, p)| p == prefix));
+                .retain(|(vrf, prefix)| !omitted(vrf, prefix));
             out.prior_table_routes
                 .retain(|key, _| !omitted_routes.contains(key));
         }
@@ -2059,8 +2072,19 @@ fn destroy_netdev(state: &mut State, ifindex: u32) {
     state.l3_vxlan_fdb.retain(|&(dev, _), _| dev != ifindex);
 }
 
+/// Metric our IPv4/IPv6 first-install writes get from the kernel.
+fn l3_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
+    if matches!(prefix, EvpnIpPrefixValue::V6(_)) {
+        1024
+    } else {
+        0
+    }
+}
+
 fn adopted_route(table_id: u32, row: &InMemoryL3Route) -> AdoptedL3Route {
     AdoptedL3Route {
+        metric: row.metric,
+        tos: row.tos,
         table_id,
         l3vxlan_ifindex: row.l3vxlan_ifindex,
         next_hop: row.next_hop,
@@ -3074,9 +3098,37 @@ impl InMemoryHandle {
         next_hop: IpAddr,
         marked: bool,
     ) {
+        self.pre_load_l3_route_with_metric(
+            table_id,
+            prefix,
+            l3vxlan_ifindex,
+            next_hop,
+            marked,
+            0,
+            0,
+        );
+    }
+
+    /// Pre-load a route with an explicit kernel metric and TOS.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test staging names every kernel row field explicitly"
+    )]
+    pub fn pre_load_l3_route_with_metric(
+        &self,
+        table_id: u32,
+        prefix: EvpnIpPrefixValue,
+        l3vxlan_ifindex: u32,
+        next_hop: IpAddr,
+        marked: bool,
+        metric: u32,
+        tos: u8,
+    ) {
         self.state.lock().expect("poisoned").l3_routes.insert(
             (table_id, prefix),
             InMemoryL3Route {
+                metric,
+                tos,
                 l3vxlan_ifindex,
                 next_hop,
                 targets: InMemoryL3RouteTargets::Single { next_hop },
@@ -3102,6 +3154,8 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_routes.insert(
             (table_id, prefix),
             InMemoryL3Route {
+                metric: 0,
+                tos: 0,
                 l3vxlan_ifindex,
                 next_hop: next_hops[0],
                 targets: InMemoryL3RouteTargets::Ecmp { next_hops },
@@ -4325,6 +4379,50 @@ mod tests {
         dp.dump_l3_adoption_candidates(vrfs, &BTreeMap::new())
             .await
             .expect("census")
+    }
+
+    #[tokio::test]
+    async fn omitted_routes_are_scoped_by_table_and_prefix() {
+        let (mut table, vrf) = parity_ip_vrf();
+        let mut second = vrf.clone();
+        second.name = "tenant-green".into();
+        second.id = IpVrfId::new(5001).unwrap();
+        second.table_id = 202;
+        second.vrf_device = "vrf-green".into();
+        second.l3vxlan_device = "vni5001".into();
+        table.insert(second.clone()).unwrap();
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.set_ip_vrf_status(
+            vrf.id,
+            IpVrfStatus::Ready {
+                vrf_ifindex: 11,
+                l3vxlan_ifindex: 12,
+                table_id: vrf.table_id,
+                local_vtep_ip: ip("10.0.0.1"),
+                router_mac: PARITY_ROUTER_MAC,
+            },
+        );
+        h.set_ip_vrf_status(
+            second.id,
+            IpVrfStatus::Ready {
+                vrf_ifindex: 21,
+                l3vxlan_ifindex: 22,
+                table_id: second.table_id,
+                local_vtep_ip: ip("10.0.0.1"),
+                router_mac: PARITY_ROUTER_MAC,
+            },
+        );
+        let prefix = EvpnIpPrefixValue::V4(rustbgpd_evpn::Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        h.pre_load_l3_route(vrf.table_id, prefix, 12, ip("10.0.0.2"), true);
+        h.pre_load_l3_route(second.table_id, prefix, 22, ip("10.0.0.3"), true);
+        h.omit_l3_route_from_next_census(vrf.table_id, prefix);
+        let dump = census(&mut dp, &table).await;
+        assert!(!dump.routes.contains_key(&(vrf.id, prefix)));
+        assert!(dump.routes.contains_key(&(second.id, prefix)));
     }
 
     /// Observed devices alone drive scope and row visibility, and the

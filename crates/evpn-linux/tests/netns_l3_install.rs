@@ -2690,6 +2690,47 @@ async fn linux_exclusive_create_keeps_hidden_routes() {
             ip(&format!("{family} route del {spec} table {table}"));
         }
     }
+
+    // A marked route at a better metric can hide another program's route at
+    // our metric. The lookup must carry the metric so the caller can tell.
+    let dual = "2001:db8:22::/64";
+    ip(&format!(
+        "-6 route add {dual} via 2001:db8:a::99 dev l3vxlan-test proto bgp onlink metric 100 table {table}"
+    ));
+    ip(&format!(
+        "-6 route add {dual} via 2001:db8:a::100 dev l3vxlan-test proto static metric 1024 table {table}"
+    ));
+    let dual_prefix = rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+        "2001:db8:22::".parse().unwrap(),
+        64,
+    ));
+    let op = DataplaneOp::AddRemoteIpRoute {
+        vrf_id,
+        prefix: dual_prefix,
+        table_id: TABLE_ID,
+        l3vxlan_ifindex,
+        next_hop: "2001:db8:a::99".parse().unwrap(),
+        router_mac: MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]),
+    };
+    assert!(!dp.add_missing_ip_route(&op).await.unwrap());
+    let mut live = rustbgpd_evpn_linux::l3_adoption::L3AdoptionDump::default();
+    live.vrf_ifindexes.insert(TABLE_ID, vrf_ifindex);
+    let row = rustbgpd_evpn_linux::l3_adoption::L3RowKey::Route((TABLE_ID, dual_prefix));
+    assert!(dp.lookup_l3_row(vrf_id, row, &mut live).await.unwrap());
+    assert_eq!(
+        live.routes
+            .get(&(vrf_id, dual_prefix))
+            .map(|route| route.metric),
+        Some(100),
+        "the lookup must carry the metric of the route it found"
+    );
+    assert!(live.foreign_in_lookup.is_empty());
+    ip(&format!(
+        "-6 route del {dual} dev l3vxlan-test proto static metric 1024 table {table}"
+    ));
+    ip(&format!(
+        "-6 route del {dual} dev l3vxlan-test proto bgp metric 100 table {table}"
+    ));
 }
 
 /// Whether `report` holds `prefix` as a local route of `vrf_id`. `None` if
