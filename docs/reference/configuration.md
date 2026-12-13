@@ -5443,8 +5443,8 @@ max_routes = 1000
 When at least one table is configured on Linux, rustbgpd starts a
 level-triggered reconciler that projects Loc-RIB best routes into the
 declared tables only. The actor preserves foreign kernel rows, writes
-routes as `RTPROT_BGP` with the configured table and metric, drains
-daemon-owned rows on coordinated shutdown, and publishes per-route
+routes as `RTPROT_BGP` with the configured table and metric, attempts to
+drain daemon-owned rows on coordinated shutdown, and publishes per-route
 status through `RibService.ListFibRoutes` and
 `rbgp rib fib`. The actor also writes a crash-recovery owned-state
 file at `<runtime_state_dir>/fib-owned.json` so an ungraceful process
@@ -5502,6 +5502,31 @@ replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row.
+
+**Shutdown and table retirement.** The daemon waits up to five seconds for
+the general FIB worker. A large table or a delayed kernel reply can leave
+routes forwarding after a clean stop. Once the drain starts, the warning
+reports `remaining_owned_rows`: rows still owned at the cutoff, including
+any unconfirmed delete. This is not a fresh kernel count. If the worker
+has not entered the drain, the count is unavailable. With a readable
+`fib-owned.json` and the same table signature, the next start checks the
+kernel and removes matching rows that are no longer wanted.
+
+Before removing or changing a table offline, let the running daemon
+withdraw its routes and verify the table is clear. For example, remove
+the table by live reload and check `ip -4 route show table 1000 proto bgp`
+and `ip -6 route show table 1000 proto bgp`. If shutdown was incomplete,
+restart with the original configuration and receipt first. Editing the
+file while stopped does not create a two-generation transition receipt.
+Without a matching signature the daemon will not claim those old rows.
+
+If restart is not possible, stop rustbgpd and inspect both address
+families. **Only if rustbgpd was the sole BGP writer in table 1000**, run
+`ip -4 route flush table 1000 proto bgp` and
+`ip -6 route flush table 1000 proto bgp` (substitute your table ID).
+These commands delete **all** BGP routes in that table, including other
+writers' routes at any metric. In a shared table, remove only individually
+verified entries.
 
 ### Fields
 
