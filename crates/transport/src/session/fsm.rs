@@ -1293,7 +1293,14 @@ impl PeerSession {
                     }
                     self.session_telemetry_metric_lease.set_state(new);
                     if new != SessionState::OpenConfirm && self.collision_verdict_pending() {
-                        self.collision_hold = CollisionHold::Armed;
+                        // A claim outlives the connection: until activation,
+                        // the claimed session may be the neighbor's only one.
+                        self.collision_hold =
+                            if matches!(self.collision_hold, CollisionHold::Claimed(_)) {
+                                CollisionHold::Reserved
+                            } else {
+                                CollisionHold::Armed
+                            };
                         self.collision_verdict_timer = None;
                     }
                     // An unpromoted candidate's accepted connection is gone for
@@ -1395,6 +1402,22 @@ impl PeerSession {
                         self.handle_tcp_disconnect();
                         follow_up.push(Event::TcpConnectionFails);
                         return follow_up;
+                    }
+
+                    // RFC 4271 sends OpenSent to Active on TCP loss. A dynamic
+                    // member or an unclaimed collision candidate owns only this
+                    // socket. Stop in the same turn to cancel ConnectRetry and
+                    // publish BackToIdle before a claim can succeed. A claimed
+                    // static candidate inherits the primary's retry duty.
+                    if old == SessionState::OpenSent
+                        && matches!(new, SessionState::Active | SessionState::Idle)
+                        && (self.config.accepted_dynamic_range.is_some()
+                            || matches!(self.collision_hold, CollisionHold::Armed))
+                    {
+                        self.stop_requested = true;
+                        if new == SessionState::Active {
+                            follow_up.push(Event::ManualStop { reason: None });
+                        }
                     }
 
                     // Auto-restart: when the FSM falls back to Idle after
