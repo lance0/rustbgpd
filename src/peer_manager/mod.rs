@@ -31,7 +31,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, raw_config_document_bounded};
 use crate::policy_admin::{
-    apply_config_event, global_policy_chains_from_config, named_neighbor_set_from_config,
+    global_policy_chains_from_config, named_neighbor_set_from_config,
     named_neighbor_sets_from_config, named_peer_group_from_config, named_peer_groups_from_config,
     named_policies_from_config, named_policy_from_config, neighbor_policy_chains_from_config,
 };
@@ -2865,10 +2865,6 @@ impl PeerManager {
                 let result = boxed(|| self.add_configured_peers(configs)).await;
                 let _ = reply.send(result);
             }
-            PeerManagerCommand::RuntimeCreatePeer { spec, reply } => {
-                let result = boxed(|| self.runtime_create_peer(spec)).await;
-                let _ = reply.send(result);
-            }
             PeerManagerCommand::DeletePeer {
                 peer,
                 sync_config_snapshot,
@@ -3294,17 +3290,6 @@ impl PeerManager {
                 self.set_fib_tables_snapshot(&tables);
                 let _ = reply.send(());
             }
-            PeerManagerCommand::ApplyConfigEvent { event, reply } => {
-                let result = apply_config_event(&mut self.current_config, &event)
-                    .map_err(|error| error.to_string());
-                // A committed transaction event replaces the whole
-                // config, dataset bindings included.
-                self.peers.set_datasets(&self.current_config);
-                if result.is_ok() {
-                    self.reconcile_stale_dynamic_max_prefix_restarts();
-                }
-                let _ = reply.send(result);
-            }
             PeerManagerCommand::GetPeerState { peer, reply } => {
                 self.answer_normal_operator_query(PeerManagerOperatorQuery::GetPeerState {
                     peer,
@@ -3606,16 +3591,6 @@ impl PeerManager {
                     })
                     .collect();
                 let _ = reply.send(ranges);
-            }
-            PeerManagerCommand::AddDynamicRange {
-                prefix,
-                peer_group,
-                remote_asn,
-                description,
-                reply,
-            } => {
-                let result = self.add_dynamic_range(prefix, peer_group, remote_asn, description);
-                let _ = reply.send(result);
             }
             PeerManagerCommand::DeleteDynamicRange { prefix, reply } => {
                 let result = self.delete_dynamic_range(&prefix).map(|cfg| {

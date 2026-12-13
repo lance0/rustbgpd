@@ -2659,7 +2659,7 @@ async fn a_runtime_create_whose_bfd_session_cannot_be_derived_is_refused() {
 #[tokio::test]
 async fn re_adding_a_deleted_strict_bfd_neighbor_without_bfd_is_not_withheld() {
     let mut config = strict_bfd_group_config();
-    apply_config_event(
+    crate::policy_admin::apply_config_event(
         &mut config,
         &ConfigEvent::PresenceAwareNeighborAdded {
             spec: runtime_neighbor(Some("strict-bfd"), 65009),

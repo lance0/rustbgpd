@@ -1145,6 +1145,37 @@ fn community_key(cm: CommunityMatch) -> CommunityKey {
 /// Canonical interning key for an ASN set: exact members, then ranges.
 type AsnSetKey = (Vec<u32>, Vec<(u32, u32)>);
 
+/// Independently scoped AS-path expressions, indexed in lexicographic order.
+#[derive(Debug)]
+pub struct AsPathSet {
+    patterns: Arc<[String]>,
+    matcher: regex::RegexSet,
+}
+
+impl PartialEq for AsPathSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.patterns == other.patterns
+    }
+}
+
+impl Eq for AsPathSet {}
+
+impl AsPathSet {
+    pub(crate) fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    pub(crate) fn is_match(&self, path: &str) -> bool {
+        self.matcher.is_match(path)
+    }
+
+    /// Explain only. The live evaluator never materializes the matching IDs.
+    pub(crate) fn first_match(&self, path: &str) -> Option<&str> {
+        let id = self.matcher.matches(path).iter().next()?;
+        Some(&self.patterns[id])
+    }
+}
+
 /// Content-hash interner for match sets and AS-path regexes.
 ///
 /// Two policies — or two chains compiled through the same store —
@@ -1156,6 +1187,7 @@ pub struct SetStore {
     prefix_sets: FxHashMap<Vec<PrefixEntryKey>, Arc<PrefixSet>>,
     community_sets: FxHashMap<(Vec<CommunityKey>, Vec<CommunityPattern>), Arc<CommunitySet>>,
     asn_sets: FxHashMap<AsnSetKey, Arc<AsnSet>>,
+    as_path_sets: FxHashMap<Arc<[String]>, Arc<AsPathSet>>,
     as_path_regexes: FxHashMap<String, Arc<AsPathRegex>>,
 }
 
@@ -1227,6 +1259,32 @@ impl SetStore {
             self.asn_sets
                 .entry((set.asns.clone(), set.ranges.clone()))
                 .or_insert_with(|| Arc::new(set)),
+        )
+    }
+
+    pub(crate) fn compile_as_path_set(
+        &mut self,
+        mut patterns: Vec<String>,
+    ) -> Result<Arc<AsPathSet>, regex::Error> {
+        patterns.sort_unstable();
+        patterns.dedup();
+        if let Some(set) = self.as_path_sets.get(patterns.as_slice()) {
+            return Ok(Arc::clone(set));
+        }
+        // A text alternation would couple capture names and inline flags.
+        let matcher = regex::RegexSet::new(patterns.iter().map(|p| AsPathRegex::expand(p)))?;
+        let set = Arc::new(AsPathSet {
+            patterns: patterns.into(),
+            matcher,
+        });
+        Ok(self.intern_as_path_set(&set))
+    }
+
+    pub(crate) fn intern_as_path_set(&mut self, set: &Arc<AsPathSet>) -> Arc<AsPathSet> {
+        Arc::clone(
+            self.as_path_sets
+                .entry(Arc::clone(&set.patterns))
+                .or_insert_with(|| Arc::clone(set)),
         )
     }
 

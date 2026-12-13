@@ -2647,6 +2647,9 @@ impl CompiledChain {
             MatchExpr::CommunityKindInSet(id, kind) => {
                 self.community_sets[id.0 as usize].matches_kind(ctx, *kind)
             }
+            MatchExpr::AsPathMatchesSet(id) => {
+                self.as_path_sets[id.0 as usize].is_match(ctx.as_path_str)
+            }
             MatchExpr::AsPathMatches(id) => {
                 self.as_path_regexes[id.0 as usize].is_match(ctx.as_path_str)
             }

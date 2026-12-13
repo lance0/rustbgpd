@@ -1055,13 +1055,6 @@ pub enum PeerManagerCommand {
         /// Reply channel: success, or the failing index and its error.
         reply: oneshot::Sender<Result<(), (usize, PeerLifecycleError)>>,
     },
-    /// Create a runtime peer from a presence-preserving raw specification.
-    RuntimeCreatePeer {
-        /// Boxed raw create intent resolved only inside the actor.
-        spec: Box<PresenceAwareNeighborCreate>,
-        /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), PeerLifecycleError>>,
-    },
     /// Remove an existing peer by address.
     DeletePeer {
         /// Peer identity to remove.
@@ -1347,14 +1340,6 @@ pub enum PeerManagerCommand {
         tables: Vec<FibTableSnapshot>,
         /// Acknowledgement, sent after `current_config.fib_tables` is assigned.
         reply: oneshot::Sender<()>,
-    },
-    /// Apply a persisted runtime config event to the peer manager's runtime
-    /// config snapshot without changing live peer/session state.
-    ApplyConfigEvent {
-        /// Event that has already been accepted by the config persister.
-        event: ConfigEvent,
-        /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), String>>,
     },
     /// Query a single peer's state by address.
     GetPeerState {
@@ -1687,19 +1672,6 @@ pub enum PeerManagerCommand {
     /// List configured dynamic neighbor ranges.
     ListDynamicRanges {
         reply: oneshot::Sender<Vec<DynamicNeighborInfo>>,
-    },
-    /// Add a dynamic neighbor range at runtime.
-    AddDynamicRange {
-        /// IP prefix range (e.g., `10.0.0.0/24`).
-        prefix: String,
-        /// Peer group whose config dynamic peers inherit.
-        peer_group: String,
-        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
-        remote_asn: u32,
-        /// Optional description applied to dynamic peers from this range.
-        description: Option<String>,
-        /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), DynamicRangeError>>,
     },
     /// Remove a dynamic neighbor range at runtime. Does not tear down
     /// already-established dynamic peers — they drain on Idle.

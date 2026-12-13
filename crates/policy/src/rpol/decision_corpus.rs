@@ -897,6 +897,7 @@ const CONSTRUCTS: &[&str] = &[
     "ast.decl.prefix-set.ge-le",
     "ast.decl.community-set",
     "ast.decl.asn-set",
+    "ast.decl.as-path-set",
     "ast.decl.dataset.prefix-set",
     "ast.decl.dataset.asn-set",
     "ast.decl.dataset.community-set",
@@ -966,6 +967,7 @@ const CONSTRUCTS: &[&str] = &[
     "ir.guard.community-in-set",
     "ir.guard.community-kind-in-set",
     "ir.guard.as-path-matches",
+    "ir.guard.as-path-matches-set",
     "ir.guard.as-path-len",
     "ir.guard.origin-as-eq",
     "ir.guard.origin-as-ne",
@@ -1410,6 +1412,7 @@ fn declared_constructs(file: &RpolFile) -> Seen {
         prefix_sets,
         community_sets,
         asn_sets,
+        as_path_sets,
         datasets,
         fns,
         // Walked per evaluated case by `Corpus::count`.
@@ -1434,6 +1437,9 @@ fn declared_constructs(file: &RpolFile) -> Seen {
         for member in entries {
             community_member(&member.node, &mut seen);
         }
+    }
+    if !as_path_sets.is_empty() {
+        seen.insert("ast.decl.as-path-set");
     }
     for AsnSetDef { name: _, entries } in asn_sets {
         seen.insert("ast.decl.asn-set");
@@ -1797,6 +1803,7 @@ fn ir_guard(expr: &MatchExpr, seen: &mut std::collections::BTreeSet<&'static str
         MatchExpr::CommunityInSet(_) => "ir.guard.community-in-set",
         MatchExpr::CommunityKindInSet(..) => "ir.guard.community-kind-in-set",
         MatchExpr::AsPathMatches(_) => "ir.guard.as-path-matches",
+        MatchExpr::AsPathMatchesSet(_) => "ir.guard.as-path-matches-set",
         MatchExpr::AsPathLen(_) => "ir.guard.as-path-len",
         MatchExpr::OriginAsEq(_) => "ir.guard.origin-as-eq",
         MatchExpr::OriginAsNe(_) => "ir.guard.origin-as-ne",
