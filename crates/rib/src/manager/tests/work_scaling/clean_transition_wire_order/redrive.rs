@@ -368,6 +368,18 @@ async fn scenario(size: usize, event: Event) -> Count {
     }
     drop(tx);
     let m = actor.await.unwrap();
+    if matches!(event, Event::Idle | Event::Down) {
+        let commits = crate::manager::tests::counter_metric_value(
+            &m.metrics,
+            "bgp_rib_policy_transition_total",
+            &[("outcome", "committed")],
+        );
+        let expected = if event == Event::Idle { 1.0 } else { 2.0 };
+        assert!(
+            (commits - expected).abs() < f64::EPSILON,
+            "{event:?}: {commits}"
+        );
+    }
     if !event.rolls_back() {
         assert_eq!(installs() - before, total);
     }
@@ -444,37 +456,25 @@ async fn scenario(size: usize, event: Event) -> Count {
 
 #[tokio::test(start_paused = true)]
 async fn one_ordered_event_at_the_first_install_does_not_wait_for_the_fleet() {
-    let mut waits = Vec::new();
-    for size in [SMALL, LARGE] {
-        for event in [
-            Event::Idle,
-            Event::Down,
-            Event::Flap,
-            Event::Refresh,
-            Event::Eor,
-        ] {
-            let count = scenario(size, event).await;
-            if event == Event::Idle {
-                // Same fixture on the parent, including unfenced preparation.
-                assert_eq!(
-                    count,
-                    Count {
-                        ahead: 0,
-                        slots: 128,
-                        rows: 128,
-                        checkpoints: if size == SMALL { 10027 } else { 11047 }
-                    }
-                );
-            } else {
-                waits.push(count.ahead);
-            }
+    let mut idle = [0; 2];
+    for (index, size) in [SMALL, LARGE].into_iter().enumerate() {
+        let count = scenario(size, Event::Idle).await;
+        assert_eq!((count.ahead, count.slots, count.rows), (0, 128, 128));
+        idle[index] = count.checkpoints;
+        for event in [Event::Down, Event::Flap, Event::Refresh, Event::Eor] {
+            assert_eq!(scenario(size, event).await.ahead, 0, "{size} {event:?}");
         }
     }
-    assert_eq!(waits, [0; 8]);
+    // Parent including prestage: 10_027 / 11_047. With bench-internals,
+    // ExportMemo::record_replacement_capacities visits three entries at
+    // either size. That fixed cost cancels in the additional 24 members.
+    let [small, large] = idle;
+    assert!(small <= 10_030 && large <= 11_050, "{idle:?}");
+    assert_eq!(large, small + 1_020);
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_initial_cohort_requires_two_members_and_can_yield() {
+async fn only_the_initial_forward_cohort_can_yield() {
     for event in [
         Event::Member(0),
         Event::Member(1),
@@ -490,19 +490,29 @@ async fn only_the_initial_cohort_requires_two_members_and_can_yield() {
     }
     scenario(3, Event::Member(1)).await;
     scenario(2, Event::Last).await;
+}
 
-    let (tx, mut m) = manager();
-    let _feeds = members(&mut m, 1, true, Some(&community_chain(OLD)));
-    m.handle_update(input(external(), 0, [0]));
-    drain_route_chunks(&mut m);
-    let actor = tokio::spawn(m.run_actor());
-    prepare(&tx, member(0), NonZeroU64::MIN).await;
-    assert_eq!(
-        apply(&tx, 0..1, CohortPreparation::Initial(NonZeroU64::MIN)).await,
-        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
-    );
-    drop(tx);
-    assert_eq!(actor.await.unwrap().policy_transition_stats.plan_builds, 0);
+#[tokio::test(start_paused = true)]
+async fn initial_and_restore_require_two_members() {
+    let id = NonZeroU64::MIN;
+    for preparation in [
+        CohortPreparation::Initial(id),
+        CohortPreparation::Restore(id),
+    ] {
+        let (tx, mut m) = manager();
+        let _feeds = members(&mut m, 1, true, Some(&community_chain(OLD)));
+        m.handle_update(input(external(), 0, [0]));
+        drain_route_chunks(&mut m);
+        let actor = tokio::spawn(m.run_actor());
+        prepare(&tx, member(0), id).await;
+        assert_eq!(
+            apply(&tx, 0..1, preparation).await,
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+            "{preparation:?}"
+        );
+        drop(tx);
+        assert_eq!(actor.await.unwrap().policy_transition_stats.plan_builds, 0);
+    }
 }
 
 fn checkpoints(stage: &str) -> usize {
@@ -589,6 +599,32 @@ async fn cut_retires_unsent_private_rows_one_checkpoint_at_a_time() {
             "{checkpoints} checkpoints for {rows} rows"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_rebuilds_missing_inventory_under_the_original_fence() {
+    let (tx, mut m) = manager();
+    let _feeds = members(&mut m, SMALL, true, Some(&community_chain(OLD)));
+    m.handle_update(input(external(), 0, [0, 1, 3]));
+    drain_route_chunks(&mut m);
+    let actor = tokio::spawn(m.run_actor());
+    let id = NonZeroU64::MIN;
+    prepare(&tx, member(0), id).await;
+    tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: member(0),
+        export_policy: Some(community_chain(NEW)),
+        prepared_batch: Some(id),
+    })
+    .await
+    .unwrap();
+    let before = work("fenced_inventory_rows");
+    assert_eq!(
+        apply(&tx, 0..SMALL, CohortPreparation::Restore(id)).await,
+        ExportPolicyCohortOutcome::Committed
+    );
+    assert_eq!(work("fenced_inventory_rows") - before, 3);
+    drop(tx);
+    actor.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

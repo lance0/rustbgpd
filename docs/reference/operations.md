@@ -998,9 +998,12 @@ inputs are omitted and output remains nonblocking, with existing drop counts.
 
 Readiness retains its live actor checks and existing transaction seams.
 Operator deadlines and complete-result requirements remain unchanged.
-During a grouped export-policy reload, a queued peer departure, Route Refresh
-or End-of-RIB can split a prepared group change once. Reads between the two
-commits can see some clients on the new policy and others on the old one.
+A queued peer departure, Route Refresh or End-of-RIB can split a prepared
+grouped export-policy change once. This applies to SIGHUP, gRPC policy edits,
+policy-only peer-group edits and config transactions, including
+`rbgp config rollback N`. Reads between commits can see clients on different
+policies. Restoring prior policies after a failed, aborted or unconfirmed
+change does not pause for these events.
 If the remaining clients can no longer move together, or their preparation
 times out, the daemon applies their policies through the ordinary batched
 path. It does not repeat the first part. If that fallback fails or the RIB

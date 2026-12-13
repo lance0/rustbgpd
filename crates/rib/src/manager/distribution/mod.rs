@@ -1964,7 +1964,8 @@ impl PendingCleanPolicyTransition {
     }
 
     /// Read the same head the sealed seam refused. A closed log, a guarded
-    /// seam, Restore, deferred members and a second event retain the fence.
+    /// seam, compensating Restore, deferred members and a second event keep
+    /// the fence. Applying a history revision is a new forward change.
     /// Finish a solitary tail here: there is no further stride to save.
     fn yield_at_barrier(&mut self, manager: &RibManager, cursor: usize) -> bool {
         if self.owed.stop != Some("barrier")

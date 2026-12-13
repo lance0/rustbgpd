@@ -1,7 +1,6 @@
 ### Changed
 
-- A grouped export-policy reload can pause once to process a queued peer
-  departure, Route Refresh or End-of-RIB. During that pause, clients can
-  show different policy versions. If the remaining clients can't switch
-  together, the reload applies the policy to them individually. It still
-  waits for the whole group.
+- A grouped export-policy change can pause once for a peer departure,
+  Route Refresh or End-of-RIB. Clients can briefly show different policy
+  versions. This includes `rbgp config rollback N`, but not automatic
+  restoration after a failed, aborted or unconfirmed change.
