@@ -130,6 +130,7 @@ fn session_messages(
                 session_id,
                 peer_restart_state: session.restarting,
                 peer_gr_helper: session.helper,
+                peer_restart_time: 120,
                 // Helper-only: the capability lists no family.
                 peer_gr_families: vec![],
                 peer_enhanced_refresh: true,

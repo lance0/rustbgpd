@@ -1333,9 +1333,9 @@ advertise forwarding-state bits clear.
 advertised GR capability (`peer_gr_capable`) AND local config has
 `graceful_restart = true`. The R-bit is NOT checked — it indicates
 restart state in the NEW OPEN after reconnection, not in the dying session.
-A peer whose GR capability lists no usable family also enters retention when
-it advertised LLGR and `llgr_stale_time` is non-zero locally (RFC 9494 §4.2,
-below).
+A peer whose Restart Time is zero, or whose GR capability lists no usable
+family, enters retention only when it advertised a non-zero Long-Lived Stale
+Time and `llgr_stale_time` is non-zero locally (RFC 9494 §4.2, below).
 
 **Reconnect while Established:** RFC 4724 §4.2 covers a restarting peer whose
 old TCP session this side has not seen end: it "MUST treat the subsequent open
@@ -1575,7 +1575,8 @@ At session down, a family in the peer's LLGR capability but not in its GR
 capability is retained and enters the LLGR phase immediately: its routes
 become LLGR-stale, receive the `LLGR_STALE` community, and are swept at that
 family's Long-Lived Stale Time. Families in both capabilities run the GR phase
-first. A peer that sends a GR capability with an empty family list plus LLGR
+first, unless the peer's Restart Time is zero: then every family skips it.
+A peer that sends a GR capability with an empty family list plus LLGR
 is LLGR-capable when at least one family has a non-zero Long-Lived Stale Time,
 and RFC 8538 Notification GR applies to its retention too. A family with both a
 zero Restart Time and a zero Long-Lived Stale Time gets no retention ("none of

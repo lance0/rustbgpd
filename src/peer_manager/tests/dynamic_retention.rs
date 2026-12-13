@@ -167,6 +167,7 @@ fn session(
             session_id,
             peer_restart_state: restarting,
             peer_gr_helper: helper,
+            peer_restart_time: 120,
             peer_gr_families: vec![FAMILY],
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
