@@ -1699,7 +1699,7 @@ fn interface_only_checks(
             name: name("session"),
             status,
             detail: format!(
-                "interface-only neighbor on {interface} is {latch} {since}; it stays down, even once a peer is discovered, until `rbgp neighbor {interface} enable`"
+                "interface-only neighbor on {interface} is {latch} {since}; it stays down, even once a peer is discovered; once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
             ),
         });
     }
@@ -6916,6 +6916,12 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             session
                 .detail
                 .contains("latched down after max-prefix shutdown")
+        );
+        assert!(
+            session
+                .detail
+                .contains("once a peer address is bound on the link"),
+            "{session:?}"
         );
         assert!(session.detail.contains("`rbgp neighbor swp1 enable`"));
         assert!(

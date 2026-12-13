@@ -284,7 +284,9 @@ groups:
           description: >-
             Peer {{ $labels.peer }} on interface "{{ $labels.interface }}" at
             {{ $labels.instance }} is held down after a max-prefix shutdown.
-            It stays down until `rbgp neighbor <addr> enable` or, when
+            It stays down until a peer address is bound on the link and
+            `rbgp neighbor <addr> enable` clears it (for an interface-only
+            neighbor, use its interface name), or, when
             max_prefix_restart_seconds is set, until the hold-down expires
             into a successful restart or, under strict BFD, into the BFD
             withhold.
