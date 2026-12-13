@@ -3455,3 +3455,48 @@ hold_time = 90
     );
     assert_eq!(actions[0].kind, super::ReloadPeerActionKind::Add);
 }
+
+#[test]
+fn diff_policy_lists_names_sorted() {
+    let base = parse(valid_toml()).unwrap().policy;
+    let (mut old, mut new) = (base.clone(), base);
+    let def = |action: &str| NamedPolicyConfig {
+        default_action: action.to_string(),
+        statements: Vec::new(),
+    };
+    let set = |asn: u32| NeighborSetConfig {
+        remote_asns: vec![asn],
+        ..NeighborSetConfig::default()
+    };
+    // 16 names visited in a scrambled order (7 is coprime with 16).
+    for i in (0..16).map(|i| i * 7 % 16) {
+        for (kind, in_old, in_new) in [
+            ("add", false, true),
+            ("rem", true, false),
+            ("chg", true, true),
+        ] {
+            let name = format!("{kind}{i:02}");
+            if in_old {
+                old.definitions.insert(name.clone(), def("permit"));
+                old.neighbor_sets.insert(name.clone(), set(65001));
+            }
+            if in_new {
+                let (d, n) = if in_old {
+                    ("deny", 65002)
+                } else {
+                    ("permit", 65001)
+                };
+                new.definitions.insert(name.clone(), def(d));
+                new.neighbor_sets.insert(name, set(n));
+            }
+        }
+    }
+    let diff = diff_policy(&old, &new);
+    let expected = |kind: &str| (0..16).map(|i| format!("{kind}{i:02}")).collect::<Vec<_>>();
+    assert_eq!(diff.definitions_added, expected("add"));
+    assert_eq!(diff.definitions_removed, expected("rem"));
+    assert_eq!(diff.definitions_changed, expected("chg"));
+    assert_eq!(diff.neighbor_sets_added, expected("add"));
+    assert_eq!(diff.neighbor_sets_removed, expected("rem"));
+    assert_eq!(diff.neighbor_sets_changed, expected("chg"));
+}
