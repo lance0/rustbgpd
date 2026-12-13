@@ -1063,6 +1063,9 @@ jobs:
       - name: Local hosts on another bridge with the same VNI netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_bridge_local_hosts
 
+      - name: Hosts follow a bridge VLAN reload netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh bridge_vlan_reload
+
       - name: Local hosts after a netlink overflow netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_overflow
 

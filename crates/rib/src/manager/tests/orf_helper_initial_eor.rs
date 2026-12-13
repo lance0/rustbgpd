@@ -74,6 +74,7 @@ fn context_of(address: Ipv4Addr, session_id: u64, open: Open) -> RibUpdate {
         session_id,
         peer_restart_state: matches!(open, Open::Gr { restarting: true }),
         peer_gr_helper: open != Open::NoGr,
+        peer_restart_time: 120,
         peer_gr_families: if matches!(open, Open::Gr { .. }) {
             vec![FAMILY]
         } else {

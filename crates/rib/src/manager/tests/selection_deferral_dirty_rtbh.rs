@@ -81,6 +81,7 @@ fn connect_session_mode(
         session_id,
         peer_restart_state: restarting,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: if waiter { vec![FAMILY] } else { vec![] },
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -488,6 +489,7 @@ fn target_with_policy(
         session_id,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],
@@ -1089,6 +1091,7 @@ fn ipv6_selection_hold_does_not_keep_ipv4_only_recovery_or_initial_eor_pending()
         session_id,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![v6],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],
@@ -1160,6 +1163,7 @@ fn replacement_channel_drops_old_frozen_source_and_count_state() {
         session_id: 182,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],
@@ -1243,6 +1247,7 @@ fn held_group_vpn_inventory_does_not_block_unicast_rtbh_recovery() {
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY, vpn_family],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -1460,6 +1465,7 @@ fn partial_family_release_wakes_omitted_data_before_its_initial_eor() {
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY, v6],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -1702,10 +1708,8 @@ fn check_refused_host_inventory(received_length: u8) {
     assert!(!manager.pending_group_admitted.contains_record(observer));
 }
 
-/// The refused-proof replay candidate exists only for a refused proof. A
-/// proved held receiver's resync already carries its changed body, so it
-/// must get no `pending_extra_withdraws` entry, no residue-gauge growth and
-/// therefore no lagging flag before release.
+/// Even when the proof survives the retry, the changed body must retire
+/// its candidate at admission, not when the selection hold ends.
 #[test]
 fn proved_held_receiver_keeps_no_replay_candidate_or_residue() {
     let mut manager = manager_with_dormant_waiter();
@@ -1742,16 +1746,15 @@ fn proved_held_receiver_keeps_no_replay_candidate_or_residue() {
     assert!(manager.selection_resync_held(observer));
     assert!(!manager.held_admission_proof_refused(observer));
     assert!(manager.initial_group_admitted(observer).is_some());
-    // Block the writer and replace the proven key's body in place, so the
-    // pass defers exactly where the refused-proof replay would insert.
+    let residue_before =
+        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+    // Block the writer and replace the proven key's body in place.
     let permit = manager.outbound_peers[&observer]
         .clone()
         .try_reserve_owned()
         .unwrap();
     inject_aggregate(&mut manager, first, 0, true);
     assert!(apply_wire(&mut rx, &mut wire).is_empty());
-    let residue_before =
-        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
     drop(permit);
     manager.distribute_resync_request();
     apply_wire(&mut rx, &mut wire);
@@ -1845,6 +1848,7 @@ fn private_vpn_only_handoff_refuses_unproved_unicast_admission() {
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![vpn],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -1992,6 +1996,7 @@ fn refused_private_handoff_withdraws_removed_old_unicast_and_vpn_at_release() {
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY, vpn],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -2178,6 +2183,7 @@ async fn assert_removed_rtbh_after_proof_refusal(
             session_id,
             peer_restart_state: false,
             peer_gr_helper: true,
+            peer_restart_time: 120,
             peer_gr_families: if waiter { vec![family] } else { vec![] },
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
@@ -2659,6 +2665,7 @@ fn assert_late_waiter_private_counts(ipv6: bool, refuse_capture: bool, fresh_cha
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![family],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -2928,6 +2935,7 @@ async fn late_waiter_private_capture_services_readiness_before_completion() {
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![family],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -3124,6 +3132,7 @@ fn late_waiter_private_refused_capture_keeps_known_capacity_and_recovers_intent(
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![family],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -3844,6 +3853,7 @@ fn assert_limited_dirty_member_counts_its_wire(
         session_id: 82,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -4121,6 +4131,7 @@ fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
         session_id: 83,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![vpn_family],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
@@ -4663,6 +4674,7 @@ fn vpn_proof_refused_by_the_release_still_delivers_the_table_before_end_of_rib()
             session_id: 1,
             peer_restart_state: false,
             peer_gr_helper: true,
+            peer_restart_time: 120,
             peer_gr_families: if waits { vec![vpn] } else { vec![] },
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],

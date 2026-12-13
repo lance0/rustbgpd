@@ -47,6 +47,7 @@ fn connect_waiter(manager: &mut RibManager) -> mpsc::Receiver<OutboundRouteUpdat
         session_id: WAITER_SESSION,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![FAMILY],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],

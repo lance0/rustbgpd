@@ -173,6 +173,9 @@ including a full destination queue, rather than a similar helper path.
 | SIGHUP policy/dataset compensation | served while earlier restoration steps succeeded; fenced after an earlier ambiguous restoration |
 | SIGHUP honor-only `set_honor_graceful_shutdown` and `set_honor_blackhole` fan-outs | served after each import acknowledgement and matching bookkeeping, and one read after each failed neighbor once its retry intent is recorded; desired configuration and ordinary commands retain their existing ordering |
 | Retained-route purges after a committed import change | each purge is fenced; one read is served after it, when the edit's session settings and bookkeeping are final |
+| Per-neighbor policy rollback (`restore_resolved_policies`) | fenced while a failed neighbor's retry intent is unrecorded; once recorded, one read is served per finished neighbor under the rollback's own admission setting without spending the rollback RIB budget |
+| Session replacements (`apply_peer_reshape_snapshot_unbatched` and `restore_peer_reshape_priors_unbatched`) | forward serves one read after each completed neighbor; undo serves one read after each completed neighbor only while no undo has failed and the triggering failure left no ambiguous neighbor |
+| Peer-group and SIGHUP hot-knob walks (`apply_peer_group_hot_change`, reload step 3, and reload hot-prior unwind) | forward serves one read after each succeeding neighbor; undo serves one read after each succeeding restore only while no undo has failed and the triggering neighbor refused without effect (or earlier reload unwind steps succeeded) |
 | Outbound refresh and graceful-shutdown refresh | served; a hot-knob caller retains its fence until manager metadata is updated |
 | Outbound replay scheduling | served during the exact-session wait; preserve session identity, cancellation, and the existing five-second scheduling bound |
 

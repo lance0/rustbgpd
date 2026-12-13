@@ -138,7 +138,7 @@ issue #187) so reviewers can distinguish real stability from flake masking.
   `bfd_runtime`, `dataplane_vlan_fdb`, `dataplane_port_churn`, `peer_sync_local_fdb`,
   `dataplane_remote_mac`, `vlan_local_mac_attribution`, `macip_vlan_attribution`,
   `port_permanent_mac_filter`, `local_hosts_startup`, `foreign_bridge_local_hosts`,
-  `local_hosts_overflow`, `local_hosts_ips_startup`,
+  `bridge_vlan_reload`, `local_hosts_overflow`, `local_hosts_ips_startup`,
   `svd_fdb_vni`, `flood_list`, `svd_flood_list`,
   `managed_bridge`, `managed_vxlan`, `managed_svd_vxlan`, `managed_vlan_upper`,
   `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`, `core_isolation`,
@@ -157,8 +157,8 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 
 The job always publishes a stable `netns-selector-receipt` JSON artifact and a
 concise job summary. A selector is recorded only after its harness invocation
-succeeds. The finalizer requires all 45 selectors when VRF is available; when
-VRF is unavailable it requires the 36 unconditional selectors and records the
+succeeds. The finalizer requires all 46 selectors when VRF is available; when
+VRF is unavailable it requires the 37 unconditional selectors and records the
 nine L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
 unexpected required selectors fail the job.
 
