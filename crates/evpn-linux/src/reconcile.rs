@@ -6382,7 +6382,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 snapshot.insert_fdb(vni, row);
                             }
                             self.record_self_receipt(key, receipt, want, desired);
-                            self.state.warned_self_conflict.remove(&key);
                             self.state.retry.record_success((vni, mac));
                         }
                         Err(error) if error.stops_fdb_pass() => {
@@ -7496,6 +7495,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
     ) {
         let (vni, vlan, mac) = key;
+        self.state.warned_self_conflict.remove(&key);
         match receipt {
             SelfReceiptAction::Own => {
                 let dst = target.expect("an owned SELF receipt has a destination");
@@ -16743,6 +16743,92 @@ mod accepted_probe_tests {
         track(&mut actor);
         run(&mut actor);
         assert_eq!(warns.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_self_write_clears_the_withdrawal_conflict_warning() {
+        use crate::in_memory::InMemoryDataplane;
+        use crate::snapshot::{KernelFdbEntry, KernelFdbFlags, KernelSnapshot};
+        use rustbgpd_evpn::RemoteMacTable;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x32]);
+        let a: IpAddr = "10.0.0.2".parse().unwrap();
+        let b: IpAddr = "10.0.0.9".parse().unwrap();
+        let key = (vni, None, mac);
+        let repaired = |dst| KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some(dst),
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                noarp: true,
+                self_repair: true,
+                self_flag: true,
+                ..Default::default()
+            },
+        };
+        let dp = InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (_intent_tx, intent_rx) = tokio::sync::watch::channel(std::sync::Arc::new(
+            rustbgpd_evpn::DataplaneIntent::empty(),
+        ));
+        let (report_tx, _report_rx) = tokio::sync::mpsc::channel(8);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        actor
+            .state
+            .owned
+            .record_applied(vni, mac, OwnedEntry::single_dst_in_vlan(a, None, None));
+        actor.state.repaired_self.insert(key);
+        let desired = RemoteMacTable::builder().build();
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        let withdraw_with_conflict = |actor: &mut ReconcileActor<InMemoryDataplane>| {
+            handle.pre_load_fdb(vni, repaired(b));
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.insert_fdb(vni, repaired(a));
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_tracked_self_legs(
+                    &desired,
+                    &EvpnInstanceTable::new(),
+                    &mut snapshot,
+                    &InstanceProbes::new(),
+                    &BTreeSet::new(),
+                ));
+            });
+        };
+        withdraw_with_conflict(&mut actor);
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "first conflict");
+        assert!(actor.state.warned_self_conflict.contains(&key));
+
+        // A lost reply is settled from the next snapshot as applied.
+        let mut snapshot = KernelSnapshot::new();
+        snapshot.insert_fdb(vni, repaired(a));
+        actor.settle_pending_self_attempt(
+            &snapshot,
+            &desired,
+            vni,
+            mac,
+            None,
+            Some(b),
+            Some(a),
+            SelfReceiptAction::Keep,
+        );
+        assert!(actor.state.warned_self_conflict.is_empty(), "settled write");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        withdraw_with_conflict(&mut actor);
+        assert_eq!(warns.load(Ordering::Relaxed), 2, "conflict after settle");
     }
 
     #[tokio::test]
