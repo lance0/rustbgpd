@@ -3338,7 +3338,7 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
     // Poison the gauge so a clean reload that forgets to republish leaves a
     // visibly wrong value even though the route count itself does not change.
     for &peer in &peers {
-        metrics.set_adj_rib_out_prefixes(&peer.to_string(), "ipv4_unicast", 1);
+        metrics.set_outbound_prefix_usage(&peer.to_string(), "ipv4_unicast", 1, false);
     }
 
     let (reply, response) = oneshot::channel();

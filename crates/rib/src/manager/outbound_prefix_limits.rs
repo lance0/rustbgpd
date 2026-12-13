@@ -1158,13 +1158,9 @@ impl RibManager {
             .collect()
     }
 
-    /// Republish one peer's capacity gauges from the same admitted truth the
-    /// API reports. A family that became unlimited drops its limit and
-    /// headroom series instead of keeping a stale finite value.
-    /// Publish admitted usage after a reload commits this member's new group
-    /// and rejection records. The reload sends envelopes directly, so it does
-    /// not run the per-envelope commit that normally refreshes the gauge.
-    pub(in crate::manager) fn refresh_reload_member_usage(&self, peer: PeerId) {
+    /// Publish a member's admitted-usage gauges after its group and
+    /// rejection records are committed, using its limit or usage refresh.
+    pub(in crate::manager) fn refresh_outbound_gauges(&self, peer: PeerId) {
         if self.outbound_prefix_limits.contains_key(&peer) {
             self.refresh_outbound_limit_gauges(peer);
         } else {
@@ -1172,6 +1168,9 @@ impl RibManager {
         }
     }
 
+    /// Republish one peer's capacity gauges from the same admitted truth the
+    /// API reports. A family that became unlimited drops its limit and
+    /// headroom series instead of keeping a stale finite value.
     pub(in crate::manager) fn refresh_outbound_limit_gauges(&self, peer: PeerId) {
         self.replacement_checkpoint(true);
         let series = self.peer_series(peer);
