@@ -4173,7 +4173,12 @@ impl RibManager {
                 // unsent reservations before settling the committed prefix;
                 // the normal terminal pass still pays both groups' owed keys.
                 if pending.yield_at_barrier(manager, cursor) {
-                    super::retire_vec(&mut prepared, &mut || checkpoint());
+                    while let Some(mut member) = prepared.pop() {
+                        if let Some(rules) = &mut member.rules {
+                            rules.retire_with(&mut || manager.replacement_checkpoint_at("rs_rule_retirement", false));
+                        }
+                        checkpoint();
+                    }
                 }
                 // Flush stride-sized batches until the poll budget elapses.
                 let poll_start = std::time::Instant::now();

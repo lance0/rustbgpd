@@ -1214,13 +1214,15 @@ pub enum CohortPreparation {
     Initial(std::num::NonZeroU64),
     /// Finish the unsent suffix, even if another event arrives.
     Resume(std::num::NonZeroU64),
+    /// Restore the whole cohort under one fence, retaining the batch for cleanup.
+    Restore(std::num::NonZeroU64),
 }
 
 impl CohortPreparation {
     /// Batch to settle if the caller cannot consume the prepared table.
     pub(crate) const fn id(self) -> std::num::NonZeroU64 {
         match self {
-            Self::Initial(id) | Self::Resume(id) => id,
+            Self::Initial(id) | Self::Resume(id) | Self::Restore(id) => id,
         }
     }
 }

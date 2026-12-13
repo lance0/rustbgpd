@@ -3992,9 +3992,13 @@ impl PeerManager {
             .as_ref()
             .map(|b| b.begin(&self.metrics));
         let command = RibUpdate::ReplacePeerExportPolicies {
-            preparation: preparation
-                .filter(|_| prestaged)
-                .map(CohortPreparation::Initial),
+            preparation: preparation.filter(|_| prestaged).map(|id| {
+                if context.install == rustbgpd_transport::ImportPolicyInstall::Restore {
+                    CohortPreparation::Restore(id)
+                } else {
+                    CohortPreparation::Initial(id)
+                }
+            }),
             replacements: replacements.clone(),
             reply: reply_tx,
         };

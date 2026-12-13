@@ -3713,6 +3713,37 @@ async fn yielded_cohort_keeps_the_original_priors_until_the_suffix_settles() {
     check_suffix(Suffix::FailedBatch).await;
 }
 
+#[tokio::test]
+async fn prepared_restore_keeps_its_batch_without_permitting_a_cut() {
+    let (mut manager, mut rx, peers, _) = paced_handoff_fixture(47, 4);
+    let restore = manager.restore_resolved_policy_snapshot(
+        paced_targets(&peers, &deny_policy_chain()),
+        false,
+        OperatorReadAdmission::Served,
+    );
+    let drive = async {
+        let id = prepare_for_handoff(&mut rx, true).await.unwrap();
+        let RibUpdate::ReplacePeerExportPolicies {
+            preparation, reply, ..
+        } = recv_rib(&mut rx).await
+        else {
+            panic!("expected a prepared restore");
+        };
+        assert_eq!(
+            preparation,
+            Some(rustbgpd_rib::update::CohortPreparation::Restore(id))
+        );
+        reply
+            .send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed))
+            .unwrap();
+    };
+    let (outcome, ()) = tokio::join!(restore, drive);
+    outcome.unwrap();
+    for peer in peers {
+        manager.delete_peer(key(peer), false).await.unwrap();
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the same mailbox transcript checks the exact handoff and compensation boundaries"

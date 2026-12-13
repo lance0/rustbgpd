@@ -82,6 +82,7 @@ fn input(peer: PeerId, session: u64, keys: impl IntoIterator<Item = usize>) -> R
 enum Event {
     Idle,
     Down,
+    GuardedDown,
     Flap,
     Refresh,
     Eor,
@@ -142,6 +143,7 @@ fn events(event: Event, size: usize) -> Vec<RibUpdate> {
         Event::Member(i) => vec![down(member(i), 1)],
         Event::Last => vec![down(member(size - 1), 1)],
         Event::Down
+        | Event::GuardedDown
         | Event::Second
         | Event::Full
         | Event::Lost
@@ -217,6 +219,9 @@ async fn scenario(size: usize, event: Event) -> Count {
     let slots = work("prepared_inventory_slots");
     let fenced = work("fenced_inventory_rows");
     let checks = slice_timing::checkpoint_count();
+    if event == Event::GuardedDown {
+        m = m.with_flowspec_validation(65_000);
+    }
     let mut events = events(event, size);
     let target = m.outbound_peers[&member(size - 1)].clone();
     let (reply, handled) = oneshot::channel();
@@ -256,7 +261,10 @@ async fn scenario(size: usize, event: Event) -> Count {
         installs() - before - 1
     };
     let mut total = size;
-    if matches!(event, Event::Idle | Event::Last | Event::CountQuery) {
+    if matches!(
+        event,
+        Event::Idle | Event::Last | Event::CountQuery | Event::GuardedDown
+    ) {
         assert_eq!(result, ExportPolicyCohortOutcome::Committed);
     } else {
         let start = 1 + usize::from(event == Event::Owed);
@@ -389,7 +397,7 @@ async fn scenario(size: usize, event: Event) -> Count {
         }
         if matches!(
             event,
-            Event::Down | Event::Flap | Event::Owed | Event::Second
+            Event::Down | Event::GuardedDown | Event::Flap | Event::Owed | Event::Second
         ) || event.rolls_back()
         {
             let pos = w
@@ -497,9 +505,100 @@ async fn only_the_initial_cohort_requires_two_members_and_can_yield() {
     assert_eq!(actor.await.unwrap().policy_transition_stats.plan_builds, 0);
 }
 
+fn checkpoints(stage: &str) -> usize {
+    slice_timing::checkpoints()
+        .get(stage)
+        .copied()
+        .unwrap_or_default()
+}
+
+async fn commit_with_private_suffix(
+    preparation: CohortPreparation,
+    event: Event,
+    rows: usize,
+) -> ExportPolicyCohortOutcome {
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let mut receivers = members(&mut m, SMALL, true, Some(&community_chain(OLD)));
+    let mut update = input(external(), 0, 10..10 + rows);
+    let RibUpdate::RoutesReceived { announced, .. } = &mut update else {
+        unreachable!()
+    };
+    // Member 1 alone needs a private rewrite of every row. It is still
+    // unsent when member 0's install exposes the barrier.
+    for route in announced {
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::LargeCommunities(vec![
+                large(101, 0),
+                large(103, 65_101),
+            ]));
+        });
+    }
+    m.handle_update(update);
+    drain_route_chunks(&mut m);
+    // Charge a wildcard visit to member 0, forcing a poll after its install.
+    m.handle_update(input(external(), 0, [3]));
+    drain_route_chunks(&mut m);
+    super::super::drain(&mut receivers);
+    let before = installs();
+    let private = checkpoints("rs_private_rows");
+    ARRIVAL.with_borrow_mut(|slot| {
+        *slot = Some(Trigger {
+            at: before + 1,
+            tx: tx.clone(),
+            events: events(event, SMALL),
+        });
+    });
+    m.actor_turn_check = Some(inject);
+    let actor = tokio::spawn(m.run_actor());
+    prepare(&tx, member(0), preparation.id()).await;
+    let result = apply(&tx, 0..SMALL, preparation).await;
+    assert!(ARRIVAL.with_borrow(Option::is_none));
+    assert_eq!(checkpoints("rs_private_rows") - private, rows);
+    drop(tx);
+    actor.await.unwrap();
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_restore_commits_once_across_ordered_events() {
+    for event in [Event::Down, Event::Refresh, Event::Eor] {
+        let before = installs();
+        let result =
+            commit_with_private_suffix(CohortPreparation::Restore(NonZeroU64::MIN), event, 8).await;
+        assert_eq!(result, ExportPolicyCohortOutcome::Committed, "{event:?}");
+        assert_eq!(installs() - before, SMALL);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cut_retires_unsent_private_rows_one_checkpoint_at_a_time() {
+    for rows in [512, 4096] {
+        let before = checkpoints("rs_rule_retirement");
+        let result = commit_with_private_suffix(
+            CohortPreparation::Initial(NonZeroU64::MIN),
+            Event::Eor,
+            rows,
+        )
+        .await;
+        assert!(matches!(result, ExportPolicyCohortOutcome::Yielded { .. }));
+        let checkpoints = checkpoints("rs_rule_retirement") - before;
+        eprintln!("{rows} private rows: {checkpoints} private checkpoints");
+        assert!(
+            checkpoints >= rows,
+            "{checkpoints} checkpoints for {rows} rows"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn resume_without_a_prepared_inventory_hands_off_without_a_fenced_scan() {
     scenario(SMALL, Event::Discarded).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn guarded_departure_waits_for_the_complete_cohort() {
+    assert_eq!(scenario(SMALL, Event::GuardedDown).await.ahead, SMALL - 1);
 }
 
 #[tokio::test(start_paused = true)]
