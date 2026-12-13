@@ -971,9 +971,12 @@ impl EvpnRuntimeReloadApply {
         // ADR-0085 fail-closed: the link coordinator first probes a new
         // binding only after the commit publishes it, so a newly added
         // bound segment starts link-drained and originates nothing until
-        // that probe finds its link up.
-        let seeded = if validate_only || self.es_link_bindings_tx.is_none() {
-            None
+        // that probe finds its link up. The set is also handed to the
+        // decomposed-step executor, which re-seeds it before every step: a
+        // step that touches segments GCs marks for segments its intermediate
+        // model does not contain, including one a later step adds.
+        let link_drain_added: BTreeSet<_> = if validate_only || self.es_link_bindings_tx.is_none() {
+            BTreeSet::new()
         } else {
             let committed: BTreeSet<_> = self
                 .coordinator
@@ -984,13 +987,17 @@ impl EvpnRuntimeReloadApply {
                 .iter()
                 .map(|segment| segment.esi)
                 .collect();
-            let added: BTreeSet<_> = config
+            config
                 .resolve_es_link_bindings(&self.auto_lacp_esis)
                 .map_err(|err| GrpcEvpnRuntimeApplyError::InvalidArgument(err.to_string()))?
                 .into_keys()
                 .filter(|esi| !committed.contains(esi))
-                .collect();
-            self.converger.seed_link_drain(&added)
+                .collect()
+        };
+        let seeded = if link_drain_added.is_empty() {
+            None
+        } else {
+            self.converger.seed_link_drain(&link_drain_added)
         };
         let bindings_changed = {
             let committed = self
@@ -1015,6 +1022,7 @@ impl EvpnRuntimeReloadApply {
             validate_only,
             &self.coordinator,
             self.converger.as_ref(),
+            &link_drain_added,
             &self.metrics,
             begin_mutation,
             self.forwarding_state.as_deref(),
@@ -3287,11 +3295,16 @@ fn evpn_runtime_candidate_from_config(
     clippy::too_many_lines,
     reason = "the plan/validate-only/converge/decompose/commit sequence reads clearest as one flow"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the apply threads the coordinator, converger, link-drain seed and forwarding state without a new context struct"
+)]
 async fn apply_evpn_runtime_candidate_locked<M>(
     candidate: rustbgpd_evpn::EvpnRuntimeCandidate,
     validate_only: bool,
     coordinator: &Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>,
     converger: &dyn DaemonEvpnRuntimeConverger,
+    link_drain_added: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
     metrics: &BgpMetrics,
     begin_mutation: M,
     forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
@@ -3501,6 +3514,7 @@ where
                         &plan,
                         coordinator,
                         converger,
+                        link_drain_added,
                         metrics,
                         forwarding_state,
                     )
@@ -3548,6 +3562,7 @@ where
                         &plan,
                         coordinator,
                         converger,
+                        link_drain_added,
                         metrics,
                         forwarding_state,
                     )
@@ -3634,6 +3649,7 @@ async fn apply_decomposed_evpn_runtime_steps(
     overall_plan: &rustbgpd_evpn::EvpnRuntimePlan,
     coordinator: &Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>,
     converger: &dyn DaemonEvpnRuntimeConverger,
+    link_drain_added: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
     metrics: &BgpMetrics,
     forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
 ) -> Result<proto::ApplyEvpnRuntimeResponse, GrpcEvpnRuntimeApplyError> {
@@ -3673,6 +3689,15 @@ async fn apply_decomposed_evpn_runtime_steps(
         };
         if step_plan.is_noop() {
             continue;
+        }
+        // ADR-0085: an earlier step's drain GC drops marks for segments its
+        // intermediate model does not contain, including one a later step
+        // adds. Re-seed the apply's added set before every step; the seed is
+        // an idempotent no-op for a mark that is still present, and the
+        // apply-level restore still returns to the state before the first
+        // mark when a failure leaves the committed model in place.
+        if !link_drain_added.is_empty() {
+            let _ = converger.seed_link_drain(link_drain_added);
         }
         let mut forwarding_attempt = forwarding_state.map(|state| {
             state.begin_evpn_attempt(
