@@ -1180,6 +1180,12 @@ recovery, if rustbgpd cannot identify the routes the peer holds, it sends
 a withdrawal for each replacement the limit blocks. Otherwise the peer
 could keep the old route even after the source withdraws it.
 
+When a source disconnects, the daemon can process a new route before it
+finishes sending the withdrawals. A client at its limit can therefore
+record a blocked attempt even if those withdrawals will free space.
+Once a slot opens, the daemon rechecks that client's routes for the
+affected family without waiting for another UPDATE.
+
 The same `rbgp neighbor <addr>` output reports one row per unicast family with
 its admitted prefix count, effective maximum, remaining headroom, and whether
 a blocking episode is open (stable reason `outbound_prefix_limit_reached`).
