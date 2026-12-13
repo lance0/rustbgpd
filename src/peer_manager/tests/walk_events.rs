@@ -210,7 +210,7 @@ fn answer(update: RibUpdate) {
             let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
         }
         RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-            let _ = reply.send(Ok(()));
+            let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
         }
         RibUpdate::PublishDampeningOwners { reply, .. } => {
             let _ = reply.send(Ok(()));
@@ -2098,6 +2098,135 @@ async fn dynamic_task_exit_after_its_restore_step_needs_a_teardown_receipt() {
         Some(true),
         "the task ended before the rollback's refreshes"
     );
+}
+
+/// The first member of the second pair exits after its state query but
+/// before Prepare replies. The walk must hold its exit before switching it.
+#[tokio::test(start_paused = true)]
+async fn first_promoted_member_exits_during_prepare() {
+    let Lab {
+        mut mgr,
+        mut rib_rx,
+        peers,
+        ..
+    } = lab(4);
+    let dynamic = IpAddr::V4(Ipv4Addr::new(10, 42, 9, 1));
+    let (crash, exited) = insert_crashing_dynamic_peer(&mut mgr, dynamic);
+    let rib = tokio::spawn(async move {
+        let mut crash = Some(crash);
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            if matches!(&update, RibUpdate::PrepareExportPolicyDestination { peer, .. } if peer.addr() == dynamic)
+            {
+                crash.take().unwrap().send(()).unwrap();
+                set(&exited).await;
+            }
+            answer(update);
+        }
+        assert!(crash.is_none(), "the second pair reached Prepare");
+    });
+    let targets = [peers[0], peers[1], peers[2], dynamic, peers[3]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, address)| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: None,
+            export_policy: Some(distinct_deny_policy_chain(i / 3)),
+        })
+        .collect();
+    let applied = mgr
+        .apply_resolved_policy_snapshot_classified(targets, true)
+        .await;
+    assert!(
+        applied.is_ok(),
+        "{:?}",
+        applied.err().map(|e| e.message().to_owned())
+    );
+    let expected = Some(distinct_deny_policy_chain(1));
+    assert_eq!(mgr.peers[&key(dynamic)].export_policy, expected);
+    assert_eq!(mgr.peers[&key(peers[3])].export_policy, expected);
+    retire_held_peer(&mut mgr, dynamic).await;
+    drop(mgr);
+    rib.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_prepare_timeout_skips_later_promotions() {
+    for timeout in [true, false] {
+        let Lab {
+            mut mgr,
+            mut rib_rx,
+            peers,
+            ..
+        } = lab(6);
+        let rib = tokio::spawn(async move {
+            let mut attempts = 0;
+            let mut commits = Vec::new();
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+                match update {
+                    RibUpdate::PrepareExportPolicyDestination { mut reply, .. } => {
+                        attempts += 1;
+                        if attempts != 2 {
+                            reply
+                                .send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged))
+                                .unwrap();
+                        } else if timeout {
+                            reply.closed().await;
+                        } else {
+                            reply.send(Err("destination busy".into())).unwrap();
+                        }
+                    }
+                    other => {
+                        match &other {
+                            RibUpdate::ReplacePeerExportPolicies { .. } => commits.push("clean"),
+                            RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. } => {
+                                commits.push("batch");
+                            }
+                            _ => {}
+                        }
+                        answer(other);
+                    }
+                }
+            }
+            (attempts, commits)
+        });
+        let targets = peers
+            .iter()
+            .enumerate()
+            .map(|(i, &address)| ResolvedPeerPolicy {
+                address,
+                interface: None,
+                import_policy: None,
+                export_policy: Some(distinct_deny_policy_chain(i / 2)),
+            })
+            .collect();
+        mgr.apply_resolved_policy_snapshot(targets).await.unwrap();
+        let metrics = mgr.metrics.clone();
+        drop(mgr);
+        let (attempts, commits) = rib.await.unwrap();
+        assert_eq!(attempts, if timeout { 2 } else { 3 });
+        assert_eq!(
+            commits,
+            ["clean", "batch", if timeout { "batch" } else { "clean" }]
+        );
+        let lag: f64 = metrics
+            .registry()
+            .gather()
+            .iter()
+            .filter(|f| f.name() == "bgp_rib_paced_fallback_total")
+            .flat_map(prometheus::proto::MetricFamily::get_metric)
+            .filter(|m| {
+                let label = |name, value| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.name() == name && l.value() == value)
+                };
+                label("job", "destination_prestage") && label("cause", "lag")
+            })
+            .map(|m| m.get_counter().get_value())
+            .sum();
+        assert!((lag - f64::from(u8::from(timeout))).abs() < f64::EPSILON);
+    }
 }
 
 /// E-4 in a cohort, first member: a dynamic member's task ends while the

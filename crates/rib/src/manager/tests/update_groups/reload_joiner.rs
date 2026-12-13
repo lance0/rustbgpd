@@ -552,7 +552,7 @@ impl Run {
         use crate::update::ExportPolicyCohortOutcome::Committed;
 
         let (peer, export_policy) = (self.targets[0], || Some(policy.clone()));
-        let () = command! { self, PrepareExportPolicyDestination {
+        let _preparation = command! { self, PrepareExportPolicyDestination {
             preparation: None, peer: peer, export_policy: export_policy()
         } };
         self.accept_policy(policy);

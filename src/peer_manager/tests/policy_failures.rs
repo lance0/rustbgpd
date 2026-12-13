@@ -1741,7 +1741,8 @@ impl ImportProbeWalk {
             while let Some(update) = rib_rx.recv().await {
                 match update {
                     RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                        let _ = reply.send(Ok(()));
+                        let _ =
+                            reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                     }
                     RibUpdate::ReplacePeerExportPolicies {
                         replacements,

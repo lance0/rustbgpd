@@ -29,6 +29,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
@@ -2046,6 +2047,158 @@ async fn linux_dataplane_ignores_port_permanent_macs_inner() {
     expect_aged(&mut rx, 200, static_mac_1).await;
 }
 
+/// Changing an instance's bridge VLAN withdraws a host only on the old VLAN
+/// and advertises one only on the new one; a host on both stays.
+#[tokio::test]
+async fn linux_dataplane_follows_a_bridge_vlan_reload() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("vlan-reload") {
+        linux_dataplane_follows_a_bridge_vlan_reload_inner().await;
+        return;
+    }
+    let ns = NetnsFixture::create("vlan-reload");
+    setup_vlan_aware_vxlan_topology(&ns, "10.255.0.10");
+    setup_vlan_access_port(&ns);
+    ns.exec("bridge", &["vlan", "add", "vid", "30", "dev", "vxlan100"]);
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "linux_dataplane_follows_a_bridge_vlan_reload",
+        ])
+        .env("RUSTBGPD_NETNS_INNER", "vlan-reload")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "inner vlan-reload test failed");
+}
+
+async fn linux_dataplane_follows_a_bridge_vlan_reload_inner() {
+    let local_ip = "10.255.0.10";
+    let macs = [0x71, 0x72, 0x73].map(mac);
+    for (mac, vlan) in [
+        (macs[0], "10"),
+        (macs[1], "30"),
+        (macs[2], "10"),
+        (macs[2], "30"),
+    ] {
+        run(
+            "bridge",
+            &[
+                "fdb",
+                "add",
+                &mac_str(mac),
+                "dev",
+                "swp1",
+                "master",
+                "vlan",
+                vlan,
+                "static",
+            ],
+        );
+    }
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("LinuxDataplane::connect");
+    let reader = dp.take_local_host_reader().expect("local host reader");
+    let table = |vlan: u32| {
+        let mut table = EvpnInstanceTable::new();
+        let id = EvpnInstanceId::new(100).unwrap();
+        table
+            .insert(
+                EvpnInstance::new(
+                    id,
+                    rd_for(id),
+                    vec![RouteTarget::TwoOctetAs {
+                        asn: 65001,
+                        value: 100,
+                    }],
+                    local_ip.parse::<IpAddr>().unwrap(),
+                    Some("brvlan".to_string()),
+                    false,
+                )
+                .unwrap()
+                .with_bridge_vlan(Some(BridgeVlan::new(vlan).unwrap())),
+            )
+            .unwrap();
+        Arc::new(table)
+    };
+    let port = std::fs::read_to_string("/sys/class/net/swp1/ifindex")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let table10 = table(10);
+    dp.probe(&table10).await.expect("probe binds VLAN 10");
+    tokio::time::timeout(Duration::ZERO, reader.resync_needed())
+        .await
+        .expect("the VLAN 10 probe asks for a comparison");
+    let mut held = LocalHosts::new();
+    let first = reader
+        .request(Arc::clone(&table10), held.clone(), LocalHostIps::new())
+        .expect("reader idle")
+        .await
+        .expect("read")
+        .expect("first read");
+    assert_eq!(
+        first,
+        vec![
+            LocalMacObservation::Learned {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: macs[0],
+                ifindex: port
+            },
+            LocalMacObservation::Learned {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: macs[2],
+                ifindex: port
+            },
+        ]
+    );
+    held.insert(
+        EvpnInstanceId::new(100).unwrap(),
+        std::collections::BTreeMap::from([(macs[0], port), (macs[2], port)]),
+    );
+    let table30 = table(30);
+    dp.probe(&table30).await.expect("probe binds VLAN 30");
+    tokio::time::timeout(Duration::from_secs(2), reader.resync_needed())
+        .await
+        .expect("the VLAN 30 probe asks for a new comparison");
+    let second = reader
+        .request(Arc::clone(&table30), held, LocalHostIps::new())
+        .expect("reader idle")
+        .await
+        .expect("read")
+        .expect("second read");
+    assert!(
+        second.contains(&LocalMacObservation::Aged {
+            vni: EvpnInstanceId::new(100).unwrap(),
+            mac: macs[0],
+        }),
+        "{second:?}"
+    );
+    assert!(
+        second.contains(&LocalMacObservation::Learned {
+            vni: EvpnInstanceId::new(100).unwrap(),
+            mac: macs[1],
+            ifindex: port,
+        }),
+        "{second:?}"
+    );
+    assert!(
+        !second.iter().any(|change| matches!(
+            change,
+            LocalMacObservation::Aged { mac, .. } if *mac == macs[2]
+        )),
+        "the shared host must stay: {second:?}"
+    );
+}
+
 /// Send `count` Ethernet frames from `02:d0:00:00:XX:YY` (`start..start+count`)
 /// over `dev` in one raw AF_PACKET socket so the bridge learns all of them
 /// quickly without spawning thousands of subprocesses.
@@ -3211,4 +3364,140 @@ async fn keeps_live_ports_inner() {
     );
     assert_eq!((false_not_ready, missing_ports), (0, 0));
     assert!(probes > 0 && snapshots > 0, "every pass was held");
+}
+
+/// Two bridges carry the same VNI. Only hosts on the configured one count,
+/// also after a reload names the other.
+#[tokio::test]
+async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("foreign-bridge-hosts") {
+        linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner().await;
+        return;
+    }
+    let ns = NetnsFixture::create("foreign-bridge-hosts");
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni",
+        ])
+        .env("RUSTBGPD_NETNS_INNER", "foreign-bridge-hosts")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "inner foreign-bridge-hosts test failed");
+}
+
+async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner() {
+    let local_ip = "10.255.0.10";
+    for (bridge, vxlan, port, host, mac, dstport) in [
+        (
+            "br100",
+            "vxlan100",
+            "veth0",
+            "host0",
+            "02:aa:00:00:00:01",
+            "4789",
+        ),
+        (
+            "br100b",
+            "vxlan100b",
+            "veth3",
+            "host3",
+            "02:cc:00:00:00:01",
+            "4791",
+        ),
+    ] {
+        run("ip", &["link", "add", bridge, "type", "bridge"]);
+        run(
+            "ip",
+            &[
+                "link",
+                "add",
+                vxlan,
+                "type",
+                "vxlan",
+                "id",
+                "100",
+                "local",
+                local_ip,
+                "dstport",
+                dstport,
+                "nolearning",
+            ],
+        );
+        run("ip", &["link", "set", vxlan, "master", bridge]);
+        run(
+            "ip",
+            &["link", "add", port, "type", "veth", "peer", "name", host],
+        );
+        run("ip", &["link", "set", port, "address", mac]);
+        run("ip", &["link", "set", port, "master", bridge]);
+        run("ip", &["link", "set", bridge, "up"]);
+        run("ip", &["link", "set", vxlan, "up"]);
+        run("ip", &["link", "set", port, "up"]);
+        run("ip", &["link", "set", host, "addrgenmode", "none"]);
+        run("ip", &["link", "set", host, "up"]);
+    }
+    for (host, own) in [
+        ("host0", "02:aa:00:00:00:02"),
+        ("host3", "02:cc:00:00:00:02"),
+    ] {
+        send_ethernet_frame(host, own);
+        send_ethernet_frame(host, "02:dd:00:00:00:02");
+    }
+    let host = |first| MacAddress::new([0x02, first, 0x00, 0x00, 0x00, 0x02]);
+    let (ours, foreign, both) = (host(0xaa), host(0xcc), host(0xdd));
+
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("LinuxDataplane::connect");
+    let reader = dp.take_local_host_reader().expect("local host reader");
+    let id = EvpnInstanceId::new(100).unwrap();
+    let on_bridge = |bridge: &str| {
+        let route_target = RouteTarget::TwoOctetAs {
+            asn: 65001,
+            value: 100,
+        };
+        let instance = EvpnInstance::new(
+            id,
+            rd_for(id),
+            vec![route_target],
+            local_ip.parse::<IpAddr>().unwrap(),
+            Some(bridge.to_string()),
+            false,
+        );
+        let mut table = EvpnInstanceTable::new();
+        table.insert(instance.expect("EvpnInstance")).unwrap();
+        Arc::new(table)
+    };
+    let mut held = HeldHosts::default();
+    // Nothing has bound the config yet, so the VNI alone counts.
+    held.compare(&reader, &on_bridge("br100")).await;
+    let macs: Vec<_> = held.0[&id].keys().copied().collect();
+    assert_eq!(macs, [ours, foreign, both]);
+
+    for (bridge, port, own) in [
+        ("br100", "veth0", ours),
+        ("br100b", "veth3", foreign),
+        ("br100", "veth0", ours),
+    ] {
+        let table = on_bridge(bridge);
+        let probes = dp.probe(&table).await.expect("probe binds the config");
+        assert!(probes.get(id).is_some(), "configured instance probes");
+        held.compare(&reader, &table).await;
+        let port = std::fs::read_to_string(format!("/sys/class/net/{port}/ifindex")).unwrap();
+        let port: u32 = port.trim().parse().unwrap();
+        assert_eq!(
+            held.0[&id],
+            BTreeMap::from([(own, port), (both, port)]),
+            "only hosts on {bridge} count"
+        );
+    }
 }

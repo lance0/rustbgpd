@@ -31,7 +31,7 @@ fn network(addr: [u8; 4]) -> Prefix {
 }
 
 /// `count` /24 announcements starting at `first`.
-fn announce(first: [u8; 4], count: u8) -> Message {
+pub(super) fn announce(first: [u8; 4], count: u8) -> Message {
     let Message::Update(one) = peer_update(first, None) else {
         unreachable!("peer_update builds an UPDATE")
     };
@@ -76,7 +76,7 @@ fn holds_in(metrics: &BgpMetrics, cause: &str) -> f64 {
 /// The session counts a route message it could not deliver as it parks, so
 /// the count proves the hold. An uncounted message, such as the fixture's
 /// End-of-RIB, would hold the session without it: hence the marker.
-async fn until_held(mgr: &PeerManager, cause: &str) {
+pub(super) async fn until_held(mgr: &PeerManager, cause: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while holds(mgr, cause) < 1.0 {
             tokio::task::yield_now().await;

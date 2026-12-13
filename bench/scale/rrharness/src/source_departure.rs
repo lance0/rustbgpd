@@ -194,6 +194,7 @@ fn seed(mode: Mode, indices: std::ops::Range<usize>) -> RibUpdate {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         })
         .collect();
     update

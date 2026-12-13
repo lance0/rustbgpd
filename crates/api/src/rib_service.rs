@@ -9414,6 +9414,7 @@ mod tests {
                     is_stale: false,
                     is_llgr_stale: false,
                     path_id: 0,
+                    received_as_path: None,
                 };
                 let filter = filter.unwrap();
                 assert!(filter(&row));
@@ -9550,6 +9551,7 @@ mod tests {
                     is_stale: false,
                     is_llgr_stale: false,
                     path_id: u32::MAX,
+                    received_as_path: None,
                 },
                 selected: false,
                 validation: FlowSpecValidationStatus::Infeasible,
@@ -9632,6 +9634,7 @@ mod tests {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         }
     }
 
@@ -12918,6 +12921,7 @@ mod tests {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         };
         let rd = RouteDistinguisher::new([0, 0, 0xFD, 0xE9, 0, 0, 0, 100]);
         let evpn_route = EvpnRibRoute {

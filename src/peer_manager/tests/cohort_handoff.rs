@@ -836,7 +836,9 @@ async fn prepare_for_handoff(
     else {
         panic!("expected the transaction's destination preparation");
     };
-    reply.send(Ok(())).unwrap();
+    reply
+        .send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged))
+        .unwrap();
     Some(id)
 }
 

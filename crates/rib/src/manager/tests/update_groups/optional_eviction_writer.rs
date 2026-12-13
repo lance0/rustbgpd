@@ -86,7 +86,7 @@ fn completed_preparation(manager: &mut RibManager, peer: PeerId, target: &Policy
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    response.try_recv().unwrap().expect("destination staged");
     let gid = manager
         .prepared_destination
         .expect("acknowledged optional destination");

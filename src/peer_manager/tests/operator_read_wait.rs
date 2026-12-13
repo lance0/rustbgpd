@@ -100,7 +100,7 @@ fn rib_with_cohort_outcome(
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let outcome = cohort.take().expect("one cohort transition");
@@ -579,7 +579,8 @@ async fn read_admitted_during_prestage_is_labelled_prestage() {
                         if let Some(release) = release {
                             let _ = release.await;
                         }
-                        let _ = reply.send(Ok(()));
+                        let _ =
+                            reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                     });
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {

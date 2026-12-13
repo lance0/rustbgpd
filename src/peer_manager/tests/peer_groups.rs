@@ -64,6 +64,70 @@ fn peer_group_reshape_manager(config: Config) -> PeerManager {
 }
 
 #[tokio::test]
+async fn dynamic_local_as_refuses_remove_private_as_group_edit() {
+    let mut mgr = dynamic_test_manager();
+    mgr.add_dynamic_range("10.9.0.0/24".into(), "ix-members".into(), 65001, None)
+        .unwrap();
+    let prior = mgr.current_config.clone();
+    let mut definition =
+        crate::policy_admin::config_peer_group_to_api(&prior.peer_groups["ix-members"]);
+    definition.remove_private_as = Some("all".into());
+    let error = mgr
+        .apply_peer_group_change(
+            rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+                name: "ix-members".into(),
+                definition,
+                ack: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("remove_private_as requires eBGP"),
+        "{error}"
+    );
+    assert_eq!(mgr.current_config, prior);
+}
+
+#[tokio::test]
+async fn dynamic_hot_edit_leaves_private_as_removal_to_negotiated_export() {
+    use rustbgpd_transport::RemovePrivateAs;
+    let mut mgr = dynamic_test_manager();
+    let addr = "127.0.0.91".parse().unwrap();
+    let (handle, _caps) = recording_runtime_config_handle();
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        91,
+        handle,
+        true,
+        "127.0.0.0".parse().unwrap(),
+        8,
+        "ix-members",
+    );
+    let mut next = mgr.current_config.clone();
+    next.peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .remove_private_as = Some("all".into());
+    for asn in [0, 65001, 65002] {
+        let live = mgr.peers.get_mut(&key(addr)).unwrap();
+        live.remote_asn = asn;
+        live.transport_config.peer.remote_asn = asn;
+        live.rfc8212_external = true;
+        let cohort = mgr.peer_group_hot_cohort(&next, "ix-members", &[]).unwrap();
+        assert_eq!(
+            cohort[0].0.remove_private_as,
+            RemovePrivateAs::All,
+            "learned AS {asn}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn targeted_required_family_edit_revalidates_dynamic_consumers() {
     // Load-bearing: skipping whole-config validation in SetPeerGroup commits
     // IPv6 as required even though the existing IPv4 dynamic range defaults

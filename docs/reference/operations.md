@@ -1039,10 +1039,22 @@ is close to one table per policy pair. Peers whose export change is their own
 table, so the change scales with distinct policy chains times table size: at
 a full table, on the order of a second per such peer.
 
-The change is applied one step at a time. A step is the peers of one policy
-pair, at most 100 of them; a larger pair takes several steps in a row. Steps
-run in the order in which the first peer of each pair appears in the
-change. Each step does three things before the next one starts: the peers'
+The largest eligible pair goes first. The other pairs follow in order of
+first appearance. A step can include all Established peers of a pair, even
+more than 100. For additional pairs this requires an export-only change,
+single best path, no dataset references in either export chain and a
+successful destination preparation. Otherwise the manager takes up to 100
+peers per step. If the RIB commit fails, every session in the current step
+may already have switched and need its old policy restored.
+
+The five-second preparation budget includes time waiting for the RIB to
+retire the previous table. A timeout skips preparation for all later
+pairs in this reload. A refusal skips only the current attempt. Session
+events can run between session updates but wait during the whole-pair RIB
+commit. Peers with different exportable families can switch as a pair and
+still need separate RIB batches.
+
+Each step does three things before the next one starts: the peers'
 sessions take their new import and export policies, the RIB commits the
 step's export change, and a Route Refresh is sent to each of its peers whose
 import policy changed. Each of these peers is a step of its own: a peer with
@@ -1138,10 +1150,13 @@ These still wait until the walk or rollback has ended:
   of an interface-only neighbor, configuration changes and peer lifecycle
   commands.
 
-One wait has no unit boundary: the shared transition of the largest group
-of peers that make the same export change, reported as
-`cohort_rib_transition_us`. Session events and BFD changes wait for it;
-link-state changes, readiness and admitted reads do not.
+Each shared export transition runs without a unit boundary. Session events
+and BFD changes wait for that pair, not for all pairs together. Link-state
+changes, readiness and admitted reads continue. `cohort_rib_transition_us`
+sums these waits; `cohort_targets` counts only the initial, largest pair.
+If preparation already sees that a later pair permits different prefixes, or
+that only the next hop of a route changes, that pair stays in batches of at
+most 100 sessions.
 
 The `reload generation phase timing` line reports this service:
 `owned_wait_service_gap_max_us` is the longest interval in which no session
@@ -2353,7 +2368,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
-| `inventory_rejected` | The fenced inventory failed a check on group state, route identity, the groups' export denials or a member's denial history. A group in a normal table passes with at most 56 stable unicast denials. Larger sets take the authoritative path. Denial tables don't shrink, but the check reads the smaller of the current and destination tables, so a reload is refused for size only when both groups' denial tables once held more than 56 |
+| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. A group in a normal table passes with at most 56 stable unicast denials. Larger sets take the authoritative path. Denial tables don't shrink, but the check reads the smaller of the current and destination tables, so a reload is refused for size only when both groups' denial tables once held more than 56 |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, or holding an exact-export refusal, could not take the shared move's RFC 7947 rule rows and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
@@ -2449,7 +2464,9 @@ Member and slot checks report `ineligible_shape`, `group_changed`,
 `slot_busy`. Inventory and send checks report `inventory_rejected`,
 `rs_control_changed`, `exact_export`, `source_changed`, `writer_unavailable`
 or `commit_refused`.
-The precommit watchdog reports `lag`.
+The precommit watchdog reports `lag`. A five-second preparation timeout
+counts once as `destination_prestage` / `lag`, including a timeout before
+the RIB starts the work.
 
 ```promql
 sum by (instance, cause) (increase(bgp_rib_paced_fallback_total{job="clean_transition"}[15m]))
@@ -4157,8 +4174,9 @@ by interface:
   the link. A bound neighbor's session is checked as
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
-  holding an unbound neighbor down, with `rbgp neighbor <if> enable` to clear
-  it. Like a latched peer, it is yellow and turns red once the last retained
+  holding an unbound neighbor down; it stays down until a peer address is
+  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
+  peer, it is yellow and turns red once the last retained
   event on the interface is more than two minutes old. A max-prefix restart
   countdown is a timed hold instead: yellow with the time remaining, however
   long, unless a session-crash latch also holds the neighbor. While either
@@ -4797,11 +4815,16 @@ Retention is per-session and self-maintaining: an identity that is
 later **accepted** or **explicitly withdrawn** drops out (the listing
 never claims a live route is filtered), and the store resets on session
 flap. It is bounded per peer (`[policy.reject_retention] capacity`, default
-1024, LRU on rejection recency). `evictions_since_reset = 0` proves the
-retained listing is complete for this session; a positive value makes the CLI
-warn that older rejects were lost. Absence means an older daemon cannot answer,
-not zero. Max-prefix violations don't appear here: exceeding the limit tears
-the session down (Cease/1), which is its own, louder signal.
+1024, LRU on rejection recency). `evictions_since_reset = 0` means no entries
+were lost to capacity, not that the list includes every denial. A positive
+value makes the CLI warn that older rejects were lost. Absence means an older
+daemon cannot answer, not zero.
+
+A full received-prefix limit in `block` mode keeps new rejections out of the
+list without counting an eviction. Check `rbgp neighbor <addr>` for
+`blocking=inbound_prefix_limit_reached`. Max-prefix violations aren't policy
+rejects: `shutdown` sends Cease/1, `block` withholds routes and `warning`
+keeps accepting them.
 
 `bgp_rejected_routes_retained{peer}` gauges the store per peer — a
 sustained high value on a member session is the "their filters are

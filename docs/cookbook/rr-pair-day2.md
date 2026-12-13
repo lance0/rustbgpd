@@ -43,7 +43,7 @@ client inside the range needs nothing. Otherwise:
 ```bash
 rbgp neighbor 10.0.0.42 add --remote-asn 65000 --peer-group rr-clients --description new-client
 # or widen the accept range:
-rbgp dynamic-neighbor add 10.0.9.0/24 --peer-group rr-clients
+rbgp dynamic-neighbor add 10.0.9.0/24 --remote-asn 65000 --peer-group rr-clients
 ```
 
 Both persist to the daemon's config file (the `rustbgpd [CONFIG_PATH]`

@@ -2927,7 +2927,10 @@ async fn all_deferred_cohort_releases_prepared_destination() {
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(prepared.await.unwrap(), Ok(()));
+    assert_eq!(
+        prepared.await.unwrap(),
+        Ok(crate::update::DestinationPreparation::InventoryRejected)
+    );
     let destination = manager
         .prepared_destination
         .expect("the preparation staged a destination");

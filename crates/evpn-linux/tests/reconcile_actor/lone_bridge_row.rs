@@ -644,11 +644,19 @@ async fn a_static_row_also_blocks_a_mac_that_was_ours() {
             for row in &left {
                 h.handle.pre_load_fdb(vni(100), row.clone());
             }
-            let first = want(&mut h, 2, wanted.clone()).await;
-            let second = want(&mut h, 3, wanted.clone()).await;
-            assert_eq!((first.0 + second.0, first.1 + second.1), (1, 1));
+            let mut reports = (0, 0);
+            for generation in 2..=6 {
+                if left.len() == 2 {
+                    h.handle.edit_next_dump(|snapshot| {
+                        snapshot.vlan_copies.insert((vni(100), mac(1), 1));
+                    });
+                }
+                let (blocked, given_up) = want(&mut h, generation, wanted.clone()).await;
+                reports = (reports.0 + blocked, reports.1 + given_up);
+            }
+            assert_eq!(reports, (1, 1));
             assert_eq!(rows(&h), left);
-            assert_eq!(want(&mut h, 4, None).await, (0, 0));
+            assert_eq!(want(&mut h, 7, None).await, (0, 0));
             assert_eq!(rows(&h), left);
             h.shutdown().await;
         }
@@ -742,4 +750,41 @@ async fn a_pair_over_a_lost_repair_is_not_ours() {
         assert!(h.handle.nexthop_ops().is_empty(), "applied {applied}");
         h.shutdown().await;
     }
+}
+
+/// The kernel refuses for good to delete our VXLAN row when the instance moves
+/// to another VLAN. The normal pair in the new VLAN is ours and goes at
+/// shutdown, also after another MAC's write lost its reply.
+#[tokio::test(start_paused = true)]
+async fn a_refused_delete_before_a_vlan_move_leaves_no_marker() {
+    let mut h = harness(&[bridge_row(1, Some(10))]);
+    h.handle.inject_lost_reply(
+        DataplaneOp::AddRemoteFdb {
+            vni: vni(100),
+            mac: mac(2),
+            vlan: Some(20),
+            dst: ipa(DST),
+        },
+        true,
+    );
+    for (generation, vlan, macs) in [(1, 10, 1), (2, 20, 1), (3, 20, 2), (4, 20, 2)] {
+        if generation == 2 {
+            h.handle.inject_failure_permission_denied(None);
+        }
+        let mut table = RemoteMacTable::builder();
+        table.insert(vni(100), mac(1), grouped().unwrap()).unwrap();
+        if macs == 2 {
+            table.insert(vni(100), mac(2), single().unwrap()).unwrap();
+        }
+        let instances =
+            one_instance_table(instance_with_bridge_vlan(100, "br100", vlan, "10.0.0.1"));
+        h.intent_tx
+            .send(intent(generation, instances, table.build()))
+            .unwrap();
+        wait_for_generation(&mut h, generation).await;
+    }
+    let handle = h.handle.clone();
+    h.shutdown().await;
+    let left = handle.kernel_snapshot();
+    assert!(left.iter_fdb().all(|(_, row)| row.vlan == Some(10)));
 }

@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustbgpd_wire::{Afi, FlowSpecRule, Ipv4Prefix, Ipv6Prefix, Prefix, Safi};
+use rustbgpd_wire::{Afi, AsPath, FlowSpecRule, Ipv4Prefix, Ipv6Prefix, Prefix, Safi};
 
 use super::RibManager;
 use crate::adj_rib_in::AdjRibIn;
@@ -29,6 +29,8 @@ type CandidateId = (FlowSpecKey, PeerId, u32);
 /// The attributes are shared with the Adj-RIB-In row, not copied.
 struct Candidate {
     attributes: Arc<AttrSet>,
+    /// Two received paths can store the same attributes after import policy.
+    received_as_path: Option<Arc<Option<AsPath>>>,
     origin: RouteOrigin,
     revision: u64,
     observed_unicast_revision: u64,
@@ -330,7 +332,9 @@ impl ValidationState {
                     // A re-received identical payload (route refresh, GR
                     // re-sync, periodic re-send) carries a fresh timestamp;
                     // only the payload decides whether the verdict is stale.
-                    old.attributes == route.attributes && old.origin == route.origin_type
+                    old.attributes == route.attributes
+                        && old.received_as_path == route.received_as_path
+                        && old.origin == route.origin_type
                 })
             {
                 continue;
@@ -345,6 +349,7 @@ impl ValidationState {
                 identity,
                 Candidate {
                     attributes: route.attributes.clone(),
+                    received_as_path: route.received_as_path.clone(),
                     origin: route.origin_type,
                     revision,
                     observed_unicast_revision: self.unicast_revision,
@@ -957,7 +962,7 @@ mod tests {
     use std::time::Duration;
 
     use rustbgpd_telemetry::BgpMetrics;
-    use rustbgpd_wire::{Afi, AsPath, AsPathSegment, PathAttribute};
+    use rustbgpd_wire::{Afi, AsPathSegment, PathAttribute};
     use tokio::sync::mpsc;
 
     use super::*;

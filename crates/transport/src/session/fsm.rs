@@ -1417,6 +1417,8 @@ impl PeerSession {
                 }
                 Action::SessionEstablished(legacy_negotiated) => {
                     // The new session takes over from any GR-retained one.
+                    // During local restart the RIB may hold restored routes even
+                    // without a predecessor session or a remote restart bit.
                     self.inherited_stale_replay = self.gr_retained_connection.get().is_some()
                         || self.local_gr_restart_active();
                     self.gr_retained_connection.set(None);

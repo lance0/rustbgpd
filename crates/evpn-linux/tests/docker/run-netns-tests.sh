@@ -94,6 +94,10 @@
 #       (VLAN-scoped local MAC observation attribution proof)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_startup
 #       (hosts learned before startup found on VLAN-aware and unaware bridges)
+#   bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_bridge_local_hosts
+#       (only the configured one of two bridges with the same VNI has hosts)
+#   bash crates/evpn-linux/tests/docker/run-netns-tests.sh bridge_vlan_reload
+#       (hosts follow a changed bridge VLAN and only the old VLAN is withdrawn)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_overflow
 #       (hosts whose removal events were lost in a burst are recovered)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_ips_startup
@@ -201,6 +205,8 @@ case "${1:-all}" in
     macip_vlan_attribution) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_attributes_vlan_mac_ip_observations" ;;
     port_permanent_mac_filter) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_ignores_port_permanent_macs_in_vlan_unaware_and_aware_bridges" ;;
     local_hosts_startup) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_finds_hosts_learned_before_startup" ;;
+    foreign_bridge_local_hosts) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni" ;;
+    bridge_vlan_reload) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_follows_a_bridge_vlan_reload" ;;
     local_hosts_overflow) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_recovers_hosts_after_burst_overflow" ;;
     local_hosts_ips_startup) TEST_BIN="netns_dataplane"; FILTER="linux_dataplane_finds_prelearned_host_ips_before_startup" ;;
     svd_fdb_vni)        TEST_BIN="netns_svd"; FILTER="" ;;
@@ -219,7 +225,7 @@ case "${1:-all}" in
     l3_router_mac_fdb_drift) TEST_BIN="netns_l3_install"; FILTER="linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows" ;;
     route_dump_skip_decision) TEST_BIN="netns_l3_install"; FILTER="route_dump_skip_decision" ;;
     *)
-        echo "ERROR: unknown filter '$1' — pick one of: spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, dataplane_port_churn, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, local_hosts_startup, local_hosts_overflow, local_hosts_ips_startup, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle, l3_router_mac_fdb_drift, route_dump_skip_decision" >&2
+        echo "ERROR: unknown filter '$1' — pick one of: spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, dataplane_port_churn, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, local_hosts_startup, foreign_bridge_local_hosts, bridge_vlan_reload, local_hosts_overflow, local_hosts_ips_startup, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle, l3_router_mac_fdb_drift, route_dump_skip_decision" >&2
         exit 2
         ;;
 esac
