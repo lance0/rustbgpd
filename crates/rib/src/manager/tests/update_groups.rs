@@ -22733,6 +22733,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
 mod authoritative_cohort;
 mod cancelled_prestage;
 mod clean_destination_discovery;
+mod clean_session_end;
 mod clean_transition_timers;
 mod cohort_caller_refusals;
 mod cohort_mover_retry;

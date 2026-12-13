@@ -6,6 +6,7 @@ mod grouped_resync;
 mod per_client_best;
 mod reconcile;
 mod reservation;
+mod session_end;
 mod source_departure;
 
 use super::*;
