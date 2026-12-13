@@ -711,6 +711,7 @@ impl RibManager {
             if let Some(trace) = target.trace() {
                 trace.modifications = super::effective_explain_modifications(
                     result.modifications.clone(),
+                    &mut trace.gates,
                     best.is_llgr_stale,
                     best.communities(),
                     evpn_family,

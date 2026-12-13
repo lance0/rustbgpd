@@ -693,6 +693,7 @@ impl RibManager {
                 // denied route carries none (mirrors the unicast arm; #722).
                 trace.modifications = super::effective_explain_modifications(
                     result.modifications.clone(),
+                    &mut trace.gates,
                     best.is_llgr_stale,
                     best.communities(),
                     family,

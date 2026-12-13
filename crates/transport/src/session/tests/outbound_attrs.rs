@@ -1601,3 +1601,111 @@ fn prepared_attr_cache_separates_fresh_and_stale_routes_with_equal_post_policy_a
     assert!(mp_stale_comms.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE));
     assert!(mp_stale_comms.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
 }
+
+/// The frames a non-LLGR iBGP member sends for `update` through the shared
+/// group encoder or its own private one.
+async fn llgr_wire_attributes(
+    family: (Afi, Safi),
+    mut update: OutboundRouteUpdate,
+    shared: bool,
+) -> Vec<Vec<PathAttribute>> {
+    let mut member = make_test_session(65001, 65001);
+    let mut negotiated = negotiated_session(65001, false);
+    negotiated.negotiated_families = vec![family];
+    member.negotiated = Some(Arc::new(negotiated));
+    let (bulk, mut frames) = mpsc::channel(4);
+    member.writer_bulk_tx = Some(bulk);
+    update.exact_export_snapshot = Some(member.publish_export_profile());
+    if shared {
+        update.shared_group_encode = Some(Arc::new(rustbgpd_rib::SharedGroupEncode::default()));
+        assert!(member.prepare_shared_group(&update).await.is_some());
+    } else {
+        member.test_drain_outbound(update).await;
+    }
+    let mut sent = Vec::new();
+    while let Ok(mut frame) = frames.try_recv() {
+        let Message::Update(message) =
+            rustbgpd_wire::decode_message(&mut frame, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap()
+        else {
+            panic!("expected UPDATE")
+        };
+        sent.push(message.parse(true, false, &[]).unwrap().attributes);
+    }
+    sent
+}
+
+/// A fresh and a stale route share one post-policy attribute set. Every
+/// encoder that memoizes prepared attributes sends them as two UPDATEs, and
+/// only the stale one carries the RFC 9494 §4.6 form.
+#[tokio::test]
+async fn shared_and_private_encoders_send_the_llgr_form_for_stripped_stale_routes() {
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    let evpn = (Afi::L2Vpn, Safi::Evpn);
+    let labeled = (Afi::Ipv4, Safi::LabeledUnicast);
+    let unicast = (Afi::Ipv4, Safi::Unicast);
+    for (family, shared) in [
+        (unicast, false),
+        (unicast, true),
+        (vpn, false),
+        (vpn, true),
+        (evpn, false),
+        (evpn, true),
+        (labeled, false),
+    ] {
+        let mut update = OutboundRouteUpdate::default();
+        if family == unicast {
+            let prefix = |octet| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, octet, 0), 24));
+            let fresh = make_ibgp_llgr_route(prefix(1), "10.0.0.2".parse().unwrap(), false);
+            let mut stale = fresh.clone();
+            stale.prefix = prefix(2);
+            stale.is_llgr_stale = true;
+            update.announce = vec![fresh, stale].into();
+            update.next_hop_override = vec![None, None].into();
+        } else if family == vpn {
+            let fresh = make_vpn_rib_route(101);
+            let mut stale = fresh.clone();
+            stale.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 2]);
+            stale.is_llgr_stale = true;
+            update.vpn_announce = vec![fresh, stale].into();
+        } else if family == evpn {
+            let fresh = make_smet_route(2);
+            let mut stale = fresh.clone();
+            if let EvpnRoute::Smet(smet) = &mut stale.route {
+                smet.ethernet_tag = rustbgpd_wire::EthernetTagId(200);
+            }
+            stale.is_llgr_stale = true;
+            update.evpn_announce = vec![fresh, stale].into();
+        } else {
+            let fresh = make_labeled_rib_route(101);
+            let mut stale = fresh.clone();
+            stale.nlri.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 2, 0), 24));
+            stale.is_llgr_stale = true;
+            update.labeled_announce = vec![fresh, stale];
+        }
+        let mut forms: Vec<(u32, Vec<u32>)> = llgr_wire_attributes(family, update, shared)
+            .await
+            .iter()
+            .map(|attrs| {
+                let local_pref = attrs
+                    .iter()
+                    .find_map(|attr| match attr {
+                        PathAttribute::LocalPref(value) => Some(*value),
+                        _ => None,
+                    })
+                    .expect("iBGP carries LOCAL_PREF");
+                let communities = attrs.iter().find_map(PathAttribute::communities);
+                (local_pref, communities.unwrap_or_default().to_vec())
+            })
+            .collect();
+        forms.sort_unstable();
+        let stale_communities = vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+            rustbgpd_wire::COMMUNITY_NO_EXPORT,
+        ];
+        assert_eq!(
+            forms,
+            [(0, stale_communities), (100, vec![])],
+            "{family:?} shared={shared}"
+        );
+    }
+}

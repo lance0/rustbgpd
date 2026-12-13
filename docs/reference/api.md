@@ -2666,8 +2666,10 @@ once the peer refreshes the rule. In the advertised view, FlowSpec distribution
 commits the updated best route without an identical-attribute skip, so an
 advertised FlowSpec row reports `stale: true` as soon as the source peer enters
 GR and `llgr_stale: true` after LLGR promotion (unlike an already-advertised
-EVPN row, which keeps what was sent on the wire during GR until `LLGR_STALE`
-triggers re-advertisement).
+EVPN row, which keeps what was sent on the wire during GR until LLGR promotion
+triggers re-advertisement). In every family's advertised view, `llgr_stale` is
+also true for a route that arrived already carrying the `LLGR_STALE` community,
+even when export policy removes it: the peer is still sent a stale route.
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -3034,10 +3036,12 @@ across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
 `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. In the
 selected and received views both clear once the peer refreshes the route.
 `ListAdvertisedEvpnRoutes` shows each row as it was when last sent, and a
-change of stale state alone does not re-send a route. An already-advertised
+change of GR stale state alone does not re-send a route. An already-advertised
 row therefore stays `stale: false` during GR, and updates to
-`llgr_stale: true` on LLGR promotion, when the added `LLGR_STALE` community
-triggers a re-advertisement. A row first advertised during GR, for example to
+`llgr_stale: true` on LLGR promotion, which triggers a re-advertisement even
+when export policy removes the added `LLGR_STALE` community. The advertised
+view also reports `llgr_stale: true` for a route that arrived already carrying
+that community. A row first advertised during GR, for example to
 a peer that joined then, keeps `stale: true` after a refresh with unchanged
 attributes, until the route is next re-sent or withdrawn.
 

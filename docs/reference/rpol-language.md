@@ -1610,7 +1610,9 @@ staleness from the pre-policy route (local LLGR stale state or a received
 readvertisements always re-attach `LLGR_STALE` (RFC 9494 §4.3), and toward a
 non-LLGR iBGP peer wire export also attaches `NO_EXPORT` and rewrites
 `LOCAL_PREF` to `0` (RFC 9494 §4.6). Removing `65535:6` in export policy
-therefore cannot make an LLGR-stale route appear fresh to a peer.
+therefore cannot make an LLGR-stale route appear fresh to a peer. Adding
+`65535:6` to a fresh route makes a non-LLGR iBGP peer receive the same
+`NO_EXPORT` and `LOCAL_PREF 0` form, whatever `LOCAL_PREF` the policy sets.
 
 ### Removing by set membership
 
