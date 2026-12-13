@@ -169,16 +169,16 @@ impl AdminLinks {
     /// no other flag.
     ///
     /// # Errors
-    /// The classified netlink error.
+    /// The classified netlink error, or [`DataplaneError::Unconfirmed`] when
+    /// the reply was lost and the follow-up state read also failed.
     pub async fn set_admin_up(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
         let builder = LinkUnspec::new_with_index(ifindex);
         let message = if up { builder.up() } else { builder.down() }.build();
-        self.handle
-            .link()
-            .set(message)
-            .execute()
-            .await
-            .map_err(|e| match e {
+        let result =
+            tokio::time::timeout(LOOKUP_TIMEOUT, self.handle.link().set(message).execute()).await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(match e {
                 rtnetlink::Error::NetlinkError(ref m)
                     if matches!(-m.raw_code(), libc::EPERM | libc::EACCES) =>
                 {
@@ -190,7 +190,26 @@ impl AdminLinks {
                     }
                 }
                 other => DataplaneError::Other(format!("link {ifindex} admin state: {other}")),
-            })
+            }),
+            Err(_) => self.check_after_lost_write(ifindex, up).await,
+        }
+    }
+
+    /// The write's reply was lost. Ask the link what actually happened
+    /// before the caller changes its receipt.
+    async fn check_after_lost_write(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
+        match self.get(ifindex).await {
+            Ok(Some(state)) if state.admin_up == up => Ok(()),
+            Ok(Some(_)) => Err(DataplaneError::Other(format!(
+                "link {ifindex} admin state: the write did not take effect"
+            ))),
+            Ok(None) => Err(DataplaneError::LinkNotFound {
+                name: ifindex.to_string(),
+            }),
+            Err(error) => Err(DataplaneError::Unconfirmed(format!(
+                "link {ifindex} admin state: write reply lost and the state read failed: {error}"
+            ))),
+        }
     }
 }
 
@@ -320,6 +339,57 @@ mod tests {
             .await
             .expect("the lookup waited without a limit");
         assert!(answer.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_write_reply_is_checked_against_the_link() {
+        for (requested_up, observed_up) in
+            [(false, false), (false, true), (true, true), (true, false)]
+        {
+            let handle = super::super::scripted_socket::handle(move |request| {
+                match &request.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                        let mut link = LinkMessage::default();
+                        link.header.index = 7;
+                        link.header.flags = if observed_up {
+                            LinkFlags::Up
+                        } else {
+                            LinkFlags::empty()
+                        };
+                        link.attributes.push(LinkAttribute::IfName("m0".into()));
+                        vec![(
+                            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)),
+                            0,
+                        )]
+                    }
+                    // The write's reply is lost.
+                    _ => Vec::new(),
+                }
+            });
+            let result = tokio::time::timeout(
+                LOOKUP_TIMEOUT * 3,
+                AdminLinks::from_handle(handle).set_admin_up(7, requested_up),
+            )
+            .await
+            .expect("set_admin_up waited without a limit");
+            assert_eq!(
+                result.is_ok(),
+                observed_up == requested_up,
+                "requested up={requested_up} observed up={observed_up}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_write_reply_with_no_state_check_is_unconfirmed() {
+        let handle = super::super::scripted_socket::handle(|_| Vec::new());
+        let result = tokio::time::timeout(
+            LOOKUP_TIMEOUT * 3,
+            AdminLinks::from_handle(handle).set_admin_up(7, false),
+        )
+        .await
+        .expect("set_admin_up waited without a limit");
+        assert!(matches!(result, Err(DataplaneError::Unconfirmed(_))));
     }
 
     /// Both kinds of connection report the end of a dump.

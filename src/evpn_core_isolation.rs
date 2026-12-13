@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustbgpd_evpn_linux::{AdminLinkState, AdminLinks};
+use rustbgpd_evpn_linux::{AdminLinkState, AdminLinks, DataplaneError};
 use rustbgpd_rib::{EvpnEsSnapshot, EvpnSessionsSync, RibUpdate, route::EvpnRibRoute};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::EvpnRoute;
@@ -1054,16 +1054,19 @@ impl Controller {
             return;
         }
         let fresh = self.fresh(&entry.link).await;
-        let result = match fresh {
-            Ok(Some((identity, true))) if identity == entry.link => self
-                .links
-                .as_ref()
-                .expect("kernel handles are open")
-                .set_admin_up(entry.link.ifindex, false)
-                .await
-                .map_err(|e| e.to_string()),
-            Ok(_) => Err("link changed before the write".to_string()),
-            Err(error) => Err(error),
+        let (result, ambiguous) = match fresh {
+            Ok(Some((identity, true))) if identity == entry.link => {
+                let write = self
+                    .links
+                    .as_ref()
+                    .expect("kernel handles are open")
+                    .set_admin_up(entry.link.ifindex, false)
+                    .await;
+                let ambiguous = matches!(&write, Err(DataplaneError::Unconfirmed(_)));
+                (write.map_err(|e| e.to_string()), ambiguous)
+            }
+            Ok(_) => (Err("link changed before the write".to_string()), false),
+            Err(error) => (Err(error), false),
         };
         match result {
             Ok(()) => info!(
@@ -1073,8 +1076,10 @@ impl Controller {
                 "core-isolation hold took a CE-facing member administratively down"
             ),
             Err(error) => {
-                self.receipt.retain(|e| *e != entry);
-                self.persist();
+                if !ambiguous {
+                    self.receipt.retain(|e| *e != entry);
+                    self.persist();
+                }
                 self.fail(&entry.binding, &entry.link.name, &error);
             }
         }
