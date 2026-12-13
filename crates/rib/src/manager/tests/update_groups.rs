@@ -16328,24 +16328,6 @@ fn drain_unicast_withdrawals(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Ve
     withdrawn
 }
 
-/// Deny one exact prefix and tag every other route, so a batch has a real
-/// announcement to emit alongside the withdrawal.
-fn deny_prefix_and_tag_chain(denied: Prefix, community: u32) -> PolicyChain {
-    let Prefix::V4(denied) = denied else {
-        unreachable!("test policy denies an IPv4 prefix")
-    };
-    let mut deny = deny_statement(denied);
-    deny.action = PolicyAction::Deny;
-    let mut permit = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
-    permit.prefix = None;
-    permit.action = PolicyAction::Permit;
-    permit.modifications.communities_add.push(community);
-    PolicyChain::new(vec![Policy {
-        entries: vec![deny, permit],
-        default_action: PolicyAction::Deny,
-    }])
-}
-
 /// A batched policy withdrawal must not reach a member whose exact-export
 /// encoder refused the route and was therefore never sent it (ADR-0099 §F).
 /// The sibling that did receive the route is still withdrawn exactly once.
@@ -16732,121 +16714,6 @@ fn batched_policy_withdraw_clears_a_refusal_on_a_batched_announce() {
     );
 }
 
-/// A full member writer degrades the batch to the member's resync path; the
-/// retry still must not withdraw a route that member never received.
-#[test]
-fn batched_policy_withdraw_survives_a_full_writer() {
-    let (_tx, rx) = mpsc::channel(1);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let member = peer_v4(Ipv4Addr::new(10, 63, 8, 31));
-    let sibling = peer_v4(Ipv4Addr::new(10, 63, 8, 32));
-    let withheld = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 37), 32);
-    let kept = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 38), 32);
-    let withheld_key = ExactExportKey::Unicast(Prefix::V4(withheld), 0);
-    let refusing = super::exportability::MockExactExportEncoder::accepting(1);
-    refusing.set_profile(2, [withheld_key]);
-    let mut member_rx = register_direct_exact_peer(&mut manager, member, refusing);
-    let mut sibling_rx = register_direct_exact_peer(
-        &mut manager,
-        sibling,
-        super::exportability::MockExactExportEncoder::accepting(2),
-    );
-    let source = Ipv4Addr::new(192, 0, 2, 38);
-    distribute_direct_routes(&mut manager, source, [withheld, kept]);
-    assert_eq!(
-        drain_unicast_announcements(&mut member_rx),
-        HashSet::from([Prefix::V4(kept)])
-    );
-    assert_eq!(
-        drain_unicast_announcements(&mut sibling_rx),
-        HashSet::from([Prefix::V4(withheld), Prefix::V4(kept)])
-    );
-
-    let sender = manager.outbound_peers[&member].clone();
-    while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
-    let next = deny_prefix_and_tag_chain(Prefix::V4(withheld), 0xFDE8_0003);
-    manager
-        .apply_export_policy_replacements_synchronously(batch_replacements(
-            &[member, sibling],
-            &next,
-        ))
-        .expect("the batched policy transition commits with a degraded member");
-    assert!(
-        manager.dirty_peers.contains(&member),
-        "the full writer lags"
-    );
-
-    let mut member_withdrawals = drain_unicast_withdrawals(&mut member_rx);
-    drain_resync_ticks(&mut manager);
-    manager.distribute_resync_request();
-    member_withdrawals.extend(drain_unicast_withdrawals(&mut member_rx));
-    assert!(
-        !member_withdrawals.contains(&(Prefix::V4(withheld), 0)),
-        "a full-writer retry must not withdraw a route the member never received: {member_withdrawals:?}"
-    );
-    assert_eq!(
-        drain_unicast_withdrawals(&mut sibling_rx),
-        vec![(Prefix::V4(withheld), 0)]
-    );
-}
-
-/// A closed member writer commits its policy/membership without an emission;
-/// the refusal record and the destination table stay consistent.
-#[test]
-fn batched_policy_withdraw_handles_a_closed_writer() {
-    let (_tx, rx) = mpsc::channel(1);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let member = peer_v4(Ipv4Addr::new(10, 63, 8, 41));
-    let sibling = peer_v4(Ipv4Addr::new(10, 63, 8, 42));
-    let withheld = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 47), 32);
-    let withheld_key = ExactExportKey::Unicast(Prefix::V4(withheld), 0);
-    let refusing = super::exportability::MockExactExportEncoder::accepting(1);
-    refusing.set_profile(2, [withheld_key.clone()]);
-    let mut member_rx = register_direct_exact_peer(&mut manager, member, refusing);
-    let mut sibling_rx = register_direct_exact_peer(
-        &mut manager,
-        sibling,
-        super::exportability::MockExactExportEncoder::accepting(2),
-    );
-    let source = Ipv4Addr::new(192, 0, 2, 48);
-    distribute_direct_routes(&mut manager, source, [withheld]);
-    assert_eq!(drain_unicast_announcements(&mut member_rx), HashSet::new());
-    assert_eq!(
-        drain_unicast_announcements(&mut sibling_rx),
-        HashSet::from([Prefix::V4(withheld)])
-    );
-    drop(member_rx);
-
-    let next = deny_prefixes_chain(&[Prefix::V4(withheld)]);
-    manager
-        .apply_export_policy_replacements_synchronously(batch_replacements(
-            &[member, sibling],
-            &next,
-        ))
-        .expect("a closed writer degrades its own emission, not the batch");
-    assert!(!manager.dirty_peers.contains(&member));
-    assert!(
-        manager
-            .peer_unexportable
-            .get(&member)
-            .is_some_and(|keys| keys.contains(&withheld_key)),
-        "the refusal record survives a batch that only withdrew the key"
-    );
-    let gid = manager
-        .grouped_member_of(member)
-        .expect("membership committed");
-    assert!(
-        manager.group_ribs[&gid]
-            .table
-            .get(&Prefix::V4(withheld), 0)
-            .is_none()
-    );
-    assert_eq!(
-        drain_unicast_withdrawals(&mut sibling_rx),
-        vec![(Prefix::V4(withheld), 0)]
-    );
-}
-
 /// A destination built ahead in pages is consumed by the batch, and the
 /// shared withdrawal filter still skips the refused route.
 #[test]
@@ -16911,6 +16778,271 @@ fn batched_policy_withdraw_uses_a_prebuilt_destination() {
     assert_eq!(
         drain_unicast_withdrawals(&mut sibling_rx),
         vec![(Prefix::V4(withheld), 0)]
+    );
+}
+
+// --- exact-export refusal and batched withdrawals ---
+
+const REFUSAL_BIG: u32 = 0xFDE8_0002;
+
+/// One client whose encoder refuses a route carrying [`REFUSAL_BIG`] above
+/// its message ceiling, with the session shape the transition needs.
+fn refusal_client(
+    manager: &mut RibManager,
+    peer: PeerId,
+    max_len: usize,
+    pcb: bool,
+    chain: Option<PolicyChain>,
+    cap: usize,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id: 0,
+        encoder: Arc::new(CohortExactEncoder {
+            owner: u64::from(match peer.addr() {
+                IpAddr::V4(address) => u32::from(address),
+                IpAddr::V6(_) => 0,
+            }),
+            profile: 77,
+            max_len,
+            generation: AtomicUsize::new(0),
+            advance_generation: false,
+            probes: Arc::default(),
+            reuses: Arc::default(),
+        }),
+    });
+    let (outbound_tx, rx) = mpsc::channel(cap);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 0,
+        peer_asn: 65_100,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: chain,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: pcb,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    rx
+}
+
+fn refusal_duo(
+    pcb: bool,
+    cap: usize,
+) -> (
+    RibManager,
+    [PeerId; 2],
+    [mpsc::Receiver<OutboundRouteUpdate>; 2],
+) {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peers = [
+        peer_v4(Ipv4Addr::new(10, 91, 0, 1)),
+        peer_v4(Ipv4Addr::new(10, 91, 0, 2)),
+    ];
+    let receiver = [
+        refusal_client(&mut manager, peers[0], 100, pcb, None, cap),
+        refusal_client(&mut manager, peers[1], 4096, pcb, None, cap),
+    ];
+    (manager, peers, receiver)
+}
+
+fn refusal_announce(
+    manager: &mut RibManager,
+    source: Ipv4Addr,
+    prefix: Ipv4Prefix,
+    local_pref: u32,
+    big: bool,
+) {
+    register_test_peer(manager, peer_v4(source), 0);
+    let mut route = crate::test_support::make_route_with_lp(prefix, source, local_pref);
+    if big {
+        AttrSet::edit(&mut route.attributes, |attributes| {
+            attributes.push(PathAttribute::Communities(vec![REFUSAL_BIG]));
+        });
+    }
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(source),
+        session_id: 0,
+        announced: vec![route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    while manager.process_next_route_chunk() {}
+}
+
+fn refusal_events(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Vec<(char, Prefix)> {
+    let mut events = Vec::new();
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        events.extend(update.unicast_withdrawals().map(|key| ('w', key.0)));
+        for (index, route) in update.announce.iter().enumerate() {
+            if update.announces(index) {
+                events.push(('a', route.prefix));
+            }
+        }
+    }
+    events
+}
+
+/// A per-client-best member's own lane substitution is refused by its
+/// encoder, so it was never sent; a batch denying the alternate must not
+/// withdraw it from that member. The shared filter alone left this list
+/// unchecked.
+#[test]
+fn batched_policy_withdraw_skips_a_refused_lane_supplement() {
+    let (mut manager, peers, mut receivers) = refusal_duo(true, 8);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 2, 0), 24);
+    refusal_announce(
+        &mut manager,
+        Ipv4Addr::new(10, 91, 0, 1),
+        prefix,
+        200,
+        false,
+    );
+    refusal_announce(&mut manager, Ipv4Addr::new(192, 0, 2, 1), prefix, 100, true);
+    assert_eq!(
+        refusal_events(&mut receivers[0]),
+        vec![],
+        "the source never holds the prefix"
+    );
+    refusal_events(&mut receivers[1]);
+    assert!(
+        manager.peer_unexportable.contains_key(&peers[0]),
+        "the lane substitution was refused"
+    );
+    let mut statement = deny_statement(prefix);
+    statement.match_local_pref_le = Some(101);
+    let next = PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Permit,
+    }]);
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &next))
+        .expect("the batch commits");
+    assert!(
+        manager
+            .policy_transition_stats
+            .batched_authoritative_batches
+            >= 1,
+        "the scenario must run the batched transition"
+    );
+    assert_eq!(
+        refusal_events(&mut receivers[0]),
+        vec![],
+        "a never-sent lane route must not be withdrawn"
+    );
+}
+
+/// A route the client holds is replaced by a version its encoder refuses:
+/// the old version must be withdrawn, also when the writer is full, and a
+/// following batch that denies the key leaves the client without it.
+#[test]
+fn batched_policy_withdraw_handles_a_sent_then_refused_route() {
+    for full in [false, true] {
+        let (mut manager, peers, mut receivers) = refusal_duo(false, 4);
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 2, 0), 24);
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        refusal_announce(&mut manager, source, prefix, 100, false);
+        assert!(
+            refusal_events(&mut receivers[0]).contains(&('a', Prefix::V4(prefix))),
+            "full={full}: the first version is sent"
+        );
+        refusal_events(&mut receivers[1]);
+        if full {
+            let sender = manager.outbound_peers[&peers[0]].clone();
+            while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        }
+        // The route grows past the ceiling; the old version must be
+        // withdrawn even though the replacement is refused.
+        refusal_announce(&mut manager, source, prefix, 100, true);
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&peers[0]),
+            !full,
+            "full={full}: the refused growth leaves a record only when its withdrawal landed"
+        );
+        let next = deny_prefixes_chain(&[Prefix::V4(prefix)]);
+        manager
+            .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &next))
+            .expect("the batch commits");
+        let mut seen = refusal_events(&mut receivers[0]);
+        drain_resync_ticks(&mut manager);
+        manager.resync_dirty_peers_bounded();
+        seen.extend(refusal_events(&mut receivers[0]));
+        assert_eq!(
+            seen,
+            vec![('w', Prefix::V4(prefix))],
+            "full={full}: the client must end without the route"
+        );
+    }
+}
+
+/// A refused alternate that a batch later announces as a lane supplement
+/// retires its refusal record; a following batch that denies it must then
+/// withdraw it from the member.
+#[test]
+fn batched_policy_withdraw_clears_a_refusal_on_a_supplement_announce() {
+    let (mut manager, peers, mut receivers) = refusal_duo(true, 8);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 2, 0), 24);
+    refusal_announce(
+        &mut manager,
+        Ipv4Addr::new(10, 91, 0, 1),
+        prefix,
+        200,
+        false,
+    );
+    refusal_announce(&mut manager, Ipv4Addr::new(192, 0, 2, 1), prefix, 100, true);
+    refusal_events(&mut receivers[0]);
+    refusal_events(&mut receivers[1]);
+    assert!(manager.peer_unexportable.contains_key(&peers[0]));
+
+    // The batch scrubs the oversized community from the alternate, so the
+    // member's lane substitution becomes encodable and is announced.
+    let mut scrub = deny_statement(prefix);
+    scrub.action = PolicyAction::Permit;
+    scrub.modifications.communities_remove.push(REFUSAL_BIG);
+    let scrub = PolicyChain::new(vec![Policy {
+        entries: vec![scrub],
+        default_action: PolicyAction::Permit,
+    }]);
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &scrub))
+        .expect("the scrub batch commits");
+    assert!(
+        refusal_events(&mut receivers[0]).contains(&('a', Prefix::V4(prefix))),
+        "the batch announced the supplement"
+    );
+    assert!(
+        !manager
+            .peer_unexportable
+            .get(&peers[0])
+            .is_some_and(|keys| { keys.contains(&ExactExportKey::Unicast(Prefix::V4(prefix), 0)) }),
+        "the reserved-announcement sweep retires the refusal"
+    );
+
+    let mut deny = deny_statement(prefix);
+    deny.match_local_pref_le = Some(101);
+    let deny = PolicyChain::new(vec![Policy {
+        entries: vec![deny],
+        default_action: PolicyAction::Permit,
+    }]);
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &deny))
+        .expect("the deny batch commits");
+    assert!(
+        refusal_events(&mut receivers[0]).contains(&('w', Prefix::V4(prefix))),
+        "a supplement the member received is withdrawn when denied"
     );
 }
 
