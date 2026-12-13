@@ -794,6 +794,10 @@ impl<'a> Lowerer<'a> {
                     ));
                     return out;
                 }
+                Stmt::Action(ActionStmt::Done(_)) => {
+                    out.push((MatchExpr::True, TermAction::Done(pending)));
+                    return out;
+                }
                 Stmt::Action(ActionStmt::Reject(_)) => {
                     out.push((MatchExpr::True, TermAction::Deny));
                     return out;
@@ -1390,6 +1394,8 @@ impl<'a> Lowerer<'a> {
     /// - a `Bind` clearing the flag;
     /// - each callee term behind "flag is clear", so nothing after a
     ///   return runs;
+    /// - a `done` unchanged through every call and loop, so it still
+    ///   permits the enclosing chain member;
     /// - an `accept` (`Permit`) as a flag `Bind` of that term's ordinal,
     ///   then its modifications behind "flag is that ordinal";
     /// - for a callee falling through to `default-action reject`, a final
@@ -1799,7 +1805,10 @@ fn term_names(
         .rev()
         .find(|&i| {
             lowered[i].2.is_none()
-                && matches!(lowered[i].1, TermAction::Permit(_) | TermAction::Deny)
+                && matches!(
+                    lowered[i].1,
+                    TermAction::Permit(_) | TermAction::Done(_) | TermAction::Deny
+                )
         })
         .or_else(|| final_rows().next_back());
     let mut ordinals: HashMap<usize, usize> = HashMap::new();
@@ -2025,6 +2034,10 @@ impl Lowerer<'_> {
                     tail.push(TermAction::Permit(mods));
                     return (binds, tail);
                 }
+                ActionStmt::Done(_) => {
+                    tail.push(TermAction::Done(mods));
+                    return (binds, tail);
+                }
                 ActionStmt::Reject(_) => {
                     tail.push(TermAction::Deny);
                     return (binds, tail);
@@ -2122,6 +2135,7 @@ impl Lowerer<'_> {
     ) {
         match action {
             ActionStmt::Accept(_)
+            | ActionStmt::Done(_)
             | ActionStmt::Reject(_)
             | ActionStmt::Let { .. }
             | ActionStmt::Break(_)
@@ -2586,6 +2600,9 @@ fn accept_predicate(policy: &CompiledPolicy) -> MatchExpr {
             | TermAction::CommunityVar { .. } => {
                 unreachable!("typechecked: apply targets declare no bindings or loops")
             }
+            TermAction::Done(_) => {
+                unreachable!("typechecked: predicate targets cannot contain done")
+            }
             TermAction::Permit(_) => {
                 let mut children = not_prior.clone();
                 children.push(term.guard.clone());
@@ -2640,6 +2657,7 @@ fn static_loop_walk(
         match stmt {
             Stmt::Action(
                 ActionStmt::Accept(_)
+                | ActionStmt::Done(_)
                 | ActionStmt::Reject(_)
                 | ActionStmt::Break(_)
                 | ActionStmt::Continue(_),

@@ -972,7 +972,7 @@ async fn overdue_work_waits_for_the_job(
     assert_eq!(TURN.get(), (false, false), "overdue work never ran");
 }
 
-/// GR, refresh-window and selection-deferral expiry keep their deadlines but
+/// GR, LLGR, refresh-window and selection expiry keep their deadlines but
 /// fire only after a private-only job.
 #[tokio::test(start_paused = true)]
 async fn private_departure_holds_each_due_protocol_timer_until_it_ends() {
@@ -998,11 +998,31 @@ async fn private_departure_holds_each_due_protocol_timer_until_it_ends() {
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
-    let gr = |manager: &RibManager| manager.loc_rib.get(&Prefix::V4(probe_prefix())).is_some();
+    let gr = |manager: &RibManager| {
+        // Starting expiry parks the sweep before it removes the route.
+        assert!(manager.stale_expiry.is_none());
+        manager.loc_rib.get(&Prefix::V4(probe_prefix())).is_some()
+    };
     Box::pin(overdue_work_waits_for_the_job(
         manager,
         tx,
         Duration::from_secs(3),
+        gr,
+        || {},
+    ))
+    .await;
+
+    let (mut manager, tx) = fixture();
+    let mut end = crate::manager::tests::timer_cutoffs::llgr_end(OTHER);
+    if let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut end {
+        *session_id = 0;
+    }
+    manager.handle_update(end);
+    let due = manager.next_llgr_deadline().expect("direct LLGR entry");
+    Box::pin(overdue_work_waits_for_the_job(
+        manager,
+        tx,
+        due - tokio::time::Instant::now(),
         gr,
         || {},
     ))

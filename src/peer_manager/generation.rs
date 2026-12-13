@@ -153,6 +153,7 @@ pub(super) fn retain_installed_policy(
                         let action_comparable = match &term.action {
                             TermAction::ForEach(_) => false,
                             TermAction::Permit(_)
+                            | TermAction::Done(_)
                             | TermAction::Deny
                             | TermAction::Continue(_)
                             | TermAction::Bind { .. }

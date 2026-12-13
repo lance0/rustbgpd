@@ -846,7 +846,10 @@ fn term_always_decides(term: &TermDef) -> bool {
 /// the later branches of its chain.
 pub(super) fn body_decides(body: &[Stmt]) -> bool {
     body.iter().any(|stmt| match stmt {
-        Stmt::Action(action) => matches!(action, ActionStmt::Accept(_) | ActionStmt::Reject(_)),
+        Stmt::Action(action) => matches!(
+            action,
+            ActionStmt::Accept(_) | ActionStmt::Done(_) | ActionStmt::Reject(_)
+        ),
         // A callee may return, so a call never decides on its own.
         Stmt::For(_) | Stmt::Call(_) => false,
         Stmt::If(if_stmt) => if_decides(if_stmt),
@@ -1057,6 +1060,7 @@ impl<'a> Refs<'a> {
                 self.sets.insert(&set.node);
             }
             ActionStmt::Accept(_)
+            | ActionStmt::Done(_)
             | ActionStmt::Reject(_)
             | ActionStmt::SetNextHop(..)
             | ActionStmt::Community { .. }

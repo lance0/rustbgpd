@@ -82,6 +82,61 @@ fn bulk_candidate_overflow_invalidates_an_unqueued_partial_walk() {
     assert!(loc.registration_candidate_queued(&prefix));
 }
 
+/// A recorded batch fits exactly up to [`REGISTRATION_REPAIR_LIMIT`] distinct
+/// keys; the first excess overflows, and the bulk fast path takes the same
+/// bound.
+#[test]
+fn batch_repair_changes_accept_exactly_the_limit() {
+    use super::REGISTRATION_REPAIR_LIMIT;
+    let keys = |count: usize| -> std::collections::HashSet<Prefix> {
+        (0..u32::try_from(count).unwrap())
+            .map(|n| registration_route(n).prefix)
+            .collect()
+    };
+    let mut loc = LocRib::new();
+    loc.start_registration_scan();
+    loc.track_registration_candidates();
+    loc.record_registration_candidate_changes(&keys(REGISTRATION_REPAIR_LIMIT - 1));
+    assert_eq!(
+        loc.registration_scan_status(),
+        RegistrationScanStatus::Scanning
+    );
+    loc.record_registration_candidate_changes(&keys(REGISTRATION_REPAIR_LIMIT));
+    assert_eq!(
+        loc.registration_scan_status(),
+        RegistrationScanStatus::Scanning
+    );
+    {
+        let scan = loc
+            .registration_scans
+            .as_ref()
+            .unwrap()
+            .build
+            .as_ref()
+            .unwrap();
+        assert_eq!(scan.repairs.len(), REGISTRATION_REPAIR_LIMIT);
+    }
+    loc.record_registration_candidate_changes(&keys(REGISTRATION_REPAIR_LIMIT + 1));
+    assert_eq!(
+        loc.registration_scan_status(),
+        RegistrationScanStatus::Overflow
+    );
+
+    let mut loc = LocRib::new();
+    loc.start_registration_scan();
+    loc.track_registration_candidates();
+    assert!(loc.begin_bulk_candidate_changes(REGISTRATION_REPAIR_LIMIT));
+    assert_eq!(
+        loc.registration_scan_status(),
+        RegistrationScanStatus::Scanning
+    );
+    assert!(!loc.begin_bulk_candidate_changes(REGISTRATION_REPAIR_LIMIT + 1));
+    assert_eq!(
+        loc.registration_scan_status(),
+        RegistrationScanStatus::Overflow
+    );
+}
+
 fn change_next_hops(loc: &mut LocRib, routes: &mut [Route], last_octet: u8) {
     for route in routes {
         route.next_hop = Ipv4Addr::new(192, 0, 2, last_octet).into();

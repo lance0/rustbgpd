@@ -148,6 +148,11 @@ enum Mode {
 // repair log and certain completion. A rewind still pending is not counted
 // again. The shared lag bound replaces this with a forced bounded unit and a
 // paced restart.
+//
+// Both jobs allow eight restarts. The replay counts the rewind request before
+// checking it, so the ninth request is the fallback; the selection release
+// counts finished discards, so its eighth discard ends restarts. Neither count
+// resets on progress: steady changes could otherwise restart the job forever.
 pub(super) const MAX_REARMS: u16 = 8;
 
 #[expect(
@@ -294,6 +299,26 @@ impl RibManager {
             .members
             .get(&peer)
             .is_some_and(|replay| replay.mode == Mode::Reconcile || replay.changes.unsent())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_initial_member_replay_body_room(&mut self, peer: PeerId, room: usize) {
+        if let Some(replay) = self.initial_member_replays.members.get_mut(&peer) {
+            replay.changes.set_body_room(room);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_member_replay_has_ordered_change(&self, peer: PeerId) -> bool {
+        self.initial_member_replays
+            .members
+            .get(&peer)
+            .is_some_and(|replay| replay.changes.has_ordered_change())
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_member_replay_body_charge(route: &crate::route::Route) -> Option<usize> {
+        ReplayChanges::announcement_body_charge(route)
     }
 
     /// Whether `peer` owes a one-turn resync its replay's fallback counted.

@@ -400,9 +400,36 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
     ];
     settle(&mut manager);
     assert!(manager.rides_cohort_scan(receiver(2)));
-    run(&mut manager, &mut riders, &[2], |manager, _| {
-        !manager.rides_cohort_scan(receiver(2))
-    });
+    // Drive the scan page by page. The laggard stays behind a log of two
+    // pages; the request for the next page releases it. Its writer is never
+    // read (it is parked), and `pages` counts the cohort pages produced.
+    let before_pages = work("cohort_scan_pages");
+    let pages = || work("cohort_scan_pages") - before_pages;
+    let mut turns = 0;
+    while pages() < 3 {
+        riders[0].read();
+        turn(&mut manager);
+        turns += 1;
+        assert!(turns < 10_000, "the cohort produced too few pages");
+    }
+    riders[0].read();
+    assert!(
+        manager.rides_cohort_scan(receiver(2)),
+        "the laggard stays behind the two-page log"
+    );
+    assert_eq!(work("cohort_scan_evictions") - before[0], 0);
+    while pages() < 4 {
+        riders[0].read();
+        turn(&mut manager);
+        turns += 1;
+        assert!(turns < 10_000, "the cohort did not request another page");
+    }
+    riders[0].read();
+    assert_eq!(pages(), 4);
+    assert!(
+        !manager.rides_cohort_scan(receiver(2)),
+        "the next page request releases the laggard"
+    );
     assert_eq!(work("cohort_scan_evictions") - before[0], 1);
     assert_eq!(work("initial_replay_reconciles") - before[1], 1);
     // The reconcile names the cohort's log as its cause, not the scan's

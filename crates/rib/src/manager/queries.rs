@@ -4986,23 +4986,30 @@ impl RibManager {
         } else {
             BTreeSet::new()
         };
+        let mut counts = super::selection_deferral::WaiterCounts::new();
         send_neighbor_rib_snapshot(
             reply,
             peers,
             comparison,
             retained_candidates,
-            |peer| self.neighbor_rib_snapshot(peer),
+            |peer| self.neighbor_rib_snapshot_with_proof(peer, None, &mut counts),
             |primary, comparison| self.update_group_comparison(primary, comparison),
         );
     }
+    #[cfg(test)]
     pub(super) fn neighbor_rib_snapshot(&self, peer: PeerId) -> NeighborRibSnapshot {
-        self.neighbor_rib_snapshot_with_proof(peer, None)
+        self.neighbor_rib_snapshot_with_proof(
+            peer,
+            None,
+            &mut super::selection_deferral::WaiterCounts::new(),
+        )
     }
 
     pub(super) fn neighbor_rib_snapshot_with_proof(
         &self,
         peer: PeerId,
         initial_proof: Option<bool>,
+        counts: &mut super::selection_deferral::WaiterCounts,
     ) -> NeighborRibSnapshot {
         NeighborRibSnapshot {
             peer,
@@ -5012,7 +5019,7 @@ impl RibManager {
                 .get(&peer)
                 .map(crate::update::ExportPolicyCounters::snapshot)
                 .unwrap_or_default(),
-            outbound: self.peer_outbound_state(peer),
+            outbound: self.peer_outbound_state_with_counts(peer, counts),
             remote_asn: self.peer_asn.get(&peer).copied(),
             gr_retention: self.gr_retention_snapshot(peer),
             outbound_resync: self.outbound_resync_state(peer, initial_proof),

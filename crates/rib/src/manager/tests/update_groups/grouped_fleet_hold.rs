@@ -94,10 +94,11 @@ fn check_rows(polls: &[PollWork], n: usize, w: usize, state: Hold) {
     assert_eq!(units("calls"), 1);
     assert_eq!(units("summary neighbor rows"), n);
     let configured = matches!(state, Hold::Armed | Hold::Configured);
-    assert_eq!(units("waiter scans"), if configured { n } else { 0 });
+    // One scan per capture, whatever the number of captured peers.
+    assert_eq!(units("waiter scans"), usize::from(configured));
     assert_eq!(
         units("waiter entries visited"),
-        if configured { n * w } else { 0 }
+        if configured { w } else { 0 }
     );
     assert_eq!(
         units("active peer-key lookups"),
@@ -111,7 +112,14 @@ fn check_rows(polls: &[PollWork], n: usize, w: usize, state: Hold) {
 
 #[tokio::test(start_paused = true)]
 async fn forward_restore_match_material_summary_rows_and_waiters() {
-    for (k, n, w) in [(8, 8, 3), (8, 32, 3), (32, 32, 3), (32, 32, 8)] {
+    for (k, n, w) in [
+        (2, 2, 2),
+        (8, 8, 2),
+        (8, 8, 3),
+        (8, 32, 3),
+        (32, 32, 3),
+        (32, 32, 8),
+    ] {
         for state in [Hold::Absent, Hold::Configured, Hold::Armed, Hold::Released] {
             let old = community_chain(0xfde8_0001);
             let next = community_chain(0xfde8_0002);

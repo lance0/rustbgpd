@@ -994,7 +994,7 @@ fn connect_llgr_peer(
 
 /// An LLGR-only session end: the family enters LLGR at once, with a 10 s
 /// Long-Lived Stale Time.
-fn llgr_end(address: Ipv4Addr) -> RibUpdate {
+pub(super) fn llgr_end(address: Ipv4Addr) -> RibUpdate {
     RibUpdate::PeerGracefulRestart {
         peer: peer_v4(address),
         session_id: 1,

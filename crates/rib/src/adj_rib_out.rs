@@ -849,7 +849,7 @@ impl AdjRibOut {
         debug_assert_eq!(self.routes.slot_count(), 0);
         self.next_hop_overrides = RouteRows::Ordered(BTreeMap::new());
         let sets_self = |term: &rustbgpd_policy::ir::Term| {
-            matches!(&term.action, TermAction::Permit(mods) | TermAction::Continue(mods)
+            matches!(&term.action, TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods)
                 if matches!(mods.set_next_hop, Some(NextHopAction::Self_)))
         };
         if chain

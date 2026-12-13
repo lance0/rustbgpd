@@ -2553,3 +2553,24 @@ fn an_empty_owning_iterator_still_brackets_its_drop_with_forced_checkpoints() {
         "an allocated empty iterator was dropped without its forced checkpoints: {work:?}"
     );
 }
+
+/// Close the actor while a source departure is running. The departure still
+/// finishes before the actor exits, for both a closed channel and `BeginClose`.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_source_departure() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for rows in [16, 128] {
+        for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
+            let (_tx, manager, mut receivers, _no_exports) = fixture(Shape::Grouped, 2, rows);
+            let end = run_shutdown(manager, signal, vec![down(SOURCE)]);
+            assert!(end.manager.source_departure.is_none());
+            for rx in &mut receivers {
+                let mut withdrawn = 0;
+                while let Ok(page) = rx.try_recv() {
+                    withdrawn += page.unicast_withdrawals().count();
+                }
+                assert_eq!(withdrawn, rows as usize, "every source row is withdrawn");
+            }
+        }
+    }
+}
