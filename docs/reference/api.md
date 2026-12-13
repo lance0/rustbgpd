@@ -1644,8 +1644,10 @@ Down. **Repeat the replay after a timeout or an error that says the view may
 be empty.** Until a replay succeeds or a new session starts, ordinary traffic
 alone does not prove a complete view.
 
-Only the BMP copies wait for the RIB's answer. BGP sends continue, even if
-the answer is lost. On refusal or timeout before reset, the collector still
+Only the BMP copies wait for the RIB's answer. After the writer sends the
+replay End-of-RIBs, later BGP UPDATEs continue even if the BMP reset has
+not answered. Their copies wait behind the replay's terminal BMP markers.
+On refusal or timeout before reset, the collector still
 sees those UPDATEs in order as live traffic, without a terminal replay EoR.
 If half of the BMP event queue, which all neighbors share, is in use while a
 copy waits, the session cancels the replay and releases its copies so that

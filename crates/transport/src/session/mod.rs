@@ -3079,7 +3079,8 @@ impl PeerSession {
         // admission, charged to the same bounded BMP source queue as usual.
         if matches!(&event, BmpEvent::RouteMonitoring { peer_info, .. } if peer_info.is_rib_out)
             && let Some(pending) = &mut self.pending_replay
-            && matches!(pending.scheduling, Some(replay::Scheduling::Rib(_)))
+            && (matches!(pending.scheduling, Some(replay::Scheduling::Rib(_)))
+                || pending.terminal_written())
         {
             match tx.clone().try_reserve_owned() {
                 Ok(permit) => {

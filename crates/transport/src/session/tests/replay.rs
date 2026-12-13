@@ -917,19 +917,31 @@ fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingReplay {
 
 #[tokio::test]
 async fn replay_scheduling_drains_one_slot_queue_and_ack_precedes_completion() {
-    exercise_replay_actor(false).await;
+    exercise_replay_actor(ReplayWait::Neither).await;
 }
 
 #[tokio::test]
 async fn replay_held_completion_keeps_commands_responsive_and_later_rows_queued() {
-    exercise_replay_actor(true).await;
+    exercise_replay_actor(ReplayWait::Writer).await;
+}
+
+#[tokio::test]
+async fn replay_held_reset_delays_only_the_mirror_of_the_next_update() {
+    exercise_replay_actor(ReplayWait::Reset).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayWait {
+    Neither,
+    Writer,
+    Reset,
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "real actor fixture verifies the complete scheduling, writer, and BMP ordering boundary"
 )]
-async fn exercise_replay_actor(hold_completion: bool) {
+async fn exercise_replay_actor(wait: ReplayWait) {
     let (mut session, mut rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.config.bmp_rib_out = true;
     let (client, mut server) = connected_stream_pair().await;
@@ -955,7 +967,7 @@ async fn exercise_replay_actor(hold_completion: bool) {
     let exact: Arc<dyn rustbgpd_rib::ExactExportSnapshot> = session.publish_export_profile();
     let actual_completed = session.writer_completed.as_ref().unwrap().clone();
     let (release, held) = tokio::sync::watch::channel(0);
-    if hold_completion {
+    if wait == ReplayWait::Writer {
         session.writer_completed = Some(held);
     }
     let actor = tokio::spawn(async move { session.run().await });
@@ -977,25 +989,45 @@ async fn exercise_replay_actor(hold_completion: bool) {
     let BmpEvent::OutboundReplayReset { reply, .. } = bmp_rx.recv().await.unwrap() else {
         panic!("expected reset");
     };
-    reply.try_send(true).unwrap();
+    if wait != ReplayWait::Reset {
+        reply.try_send(true).unwrap();
+    }
     for _ in 0..4 {
         assert!(matches!(
             bmp_rx.recv().await.unwrap(),
             BmpEvent::RouteMonitoring { .. }
         ));
     }
-    tokio::time::timeout(Duration::from_secs(1), response)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let mut response = response;
+    if wait != ReplayWait::Reset {
+        tokio::time::timeout(Duration::from_secs(1), &mut response)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
     let mut later = empty_outbound_update();
     later.exact_export_snapshot = Some(exact);
     later.announce = vec![make_route(200)].into();
     later.next_hop_override = vec![None].into();
     outbound_tx.send(later).await.unwrap();
     let mut rows = 4;
-    if hold_completion {
+    if wait == ReplayWait::Reset {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for _ in 0..7 {
+                assert!(matches!(
+                    read_single_bgp_message(&mut server).await,
+                    Message::Update(_)
+                ));
+            }
+        })
+        .await
+        .expect("the live UPDATE after both terminal EoRs must reach BGP before reset answers");
+        assert!(bmp_rx.try_recv().is_err(), "no copy ahead of the terminal");
+        reply.try_send(true).unwrap();
+        response.await.unwrap().unwrap();
+    }
+    if wait == ReplayWait::Writer {
         for _ in 0..6 {
             assert!(matches!(
                 read_single_bgp_message(&mut server).await,
@@ -1049,7 +1081,12 @@ async fn exercise_replay_actor(hold_completion: bool) {
             other => panic!("unexpected event {other:?}"),
         }
     }
-    for _ in 0..if hold_completion { 1 } else { 7 } {
+    let unread = match wait {
+        ReplayWait::Writer => 1,
+        ReplayWait::Neither => 7,
+        ReplayWait::Reset => 0,
+    };
+    for _ in 0..unread {
         assert!(matches!(
             read_single_bgp_message(&mut server).await,
             Message::Update(_)

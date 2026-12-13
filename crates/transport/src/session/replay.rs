@@ -81,8 +81,14 @@ pub(super) struct PendingReplay {
 }
 
 impl PendingReplay {
-    // Owned permits reserve capacity, not FIFO positions. Send after Reset
-    // on success, or without one on every cancellation and refusal.
+    /// The terminal sets both fields together; only the writer reaching
+    /// the fence clears the target while we still own the terminal.
+    pub(super) fn terminal_written(&self) -> bool {
+        self.target.is_none() && !self.end_of_rib.is_empty()
+    }
+
+    // Permits reserve capacity, not FIFO positions. Pre-reset copies follow
+    // Reset; later live copies follow Complete. Cancellation releases either.
     fn release_mirrors(&mut self) {
         for (permit, event) in std::mem::take(&mut self.mirrors) {
             permit.send(event);
@@ -124,13 +130,29 @@ pub(super) async fn poll_completion(
             .reply
             .as_mut()
             .expect("scheduling owns caller reply");
-        let result = tokio::time::timeout_at(pending.deadline, async {
+        // The manager may still be resetting the view when the writer
+        // finishes. Wake the actor at the fence to resume BGP, not just
+        // when the reset answers. The RIB answers before publishing.
+        let reset = matches!(admitted, Scheduling::Reset(_));
+        let answer = async {
+            let result = tokio::time::timeout_at(pending.deadline, async {
+                tokio::select! {
+                    result = admitted.answer() => result,
+                    () = reply.closed() => Err(PeerCommandError::ReplayUnavailable("replay caller canceled before acknowledgement".into())),
+                }
+            }).await.unwrap_or(Err(timed_out()));
+            ReplayProgress::Scheduled(result)
+        };
+        if reset
+            && let Some(target) = pending.target
+            && let Some(written) = completed
+        {
             tokio::select! {
-                result = admitted.answer() => result,
-                () = reply.closed() => Err(PeerCommandError::ReplayUnavailable("replay caller canceled before acknowledgement".into())),
+                result = answer => return result,
+                result = written.wait_for(|&n| n >= target) => return ReplayProgress::Completed(result.is_ok()),
             }
-        }).await.unwrap_or(Err(timed_out()));
-        return ReplayProgress::Scheduled(result);
+        }
+        return answer.await;
     }
     let Some(completed) = completed else {
         return ReplayProgress::Completed(false);
@@ -320,8 +342,7 @@ impl PeerSession {
                     "RIB manager is unavailable".into(),
                 ));
             }
-            // The RIB can publish an owed ordinary EoR before answering.
-            // It must never certify an abandoned operation.
+            // An owed ordinary EoR must never certify an abandoned operation.
             self.replay_eor_suppressed = true;
             permit.send(RibUpdate::ReplayPeerOutbound {
                 peer: self.rib_peer(),
@@ -465,11 +486,30 @@ impl PeerSession {
                         .is_some_and(|reply| reply.send(result).is_ok());
                     if failed || !delivered {
                         self.cancel_outbound_replay();
+                        return;
                     }
                 }
-                return;
+                // If the writer won the race, certify now, before Drop
+                // releases the copies of later live UPDATEs.
+                if !self
+                    .pending_replay
+                    .as_ref()
+                    .is_some_and(PendingReplay::terminal_written)
+                {
+                    return;
+                }
+                true
             }
-            ReplayProgress::Completed(completed) => completed,
+            ReplayProgress::Completed(completed) => {
+                if completed
+                    && let Some(pending) = &mut self.pending_replay
+                    && matches!(pending.scheduling, Some(Scheduling::Reset(_)))
+                {
+                    pending.target = None;
+                    return;
+                }
+                completed
+            }
         };
         let Some(mut pending) = self.pending_replay.take() else {
             return;

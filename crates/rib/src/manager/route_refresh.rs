@@ -912,6 +912,7 @@ impl RibManager {
                     // hold that withholds one refuses it, including the
                     // restart grace window.
                     || self.eor_withheld(peer, (afi, safi))
+                    || self.check_owed_absorption(peer, (afi, safi)).is_err()
                     || self
                         .peer_orf_pending
                         .get(&peer)
@@ -940,38 +941,18 @@ impl RibManager {
         let absorbed = self.owed_absorptions(peer, families);
         let owed_marker = families.iter().any(|&family| self.eor.owes(peer, family));
         let envelopes = families.len() + absorbed + usize::from(owed_marker) + 1;
-        let mut operation =
-            match self
-                .begin_outbound_operation(peer, envelopes)
-                .and_then(|operation| {
-                    if operation.reserved() == envelopes {
-                        Ok(operation)
-                    } else {
-                        Err(OutboundCommitFailure::WriterUnavailable)
-                    }
-                }) {
-                Ok(operation) => operation,
-                Err(failure) => {
-                    let _ = self.outbound_commit_failed(peer, failure);
-                    return Err(RibCommandError::internal(
-                        "outbound replay could not admit a complete family",
-                    ));
+        self.begin_outbound_operation(peer, envelopes)
+            .and_then(|operation| {
+                if operation.reserved() == envelopes {
+                    Ok(operation)
+                } else {
+                    Err(OutboundCommitFailure::WriterUnavailable)
                 }
-            };
-        // Owed keys of the replayed families go first, so the terminal
-        // follows every route the operation covers. Copied, not popped, and
-        // only after acceptance, so a refusal above left them as they were.
-        for &family in families {
-            if self
-                .absorb_owed_family(peer, family, &mut operation)
-                .is_err()
-            {
-                return Err(RibCommandError::internal(
-                    "outbound replay could not admit a complete family",
-                ));
-            }
-        }
-        Ok(operation)
+            })
+            .map_err(|failure| {
+                let _ = self.outbound_commit_failed(peer, failure);
+                RibCommandError::internal("outbound replay could not admit a complete family")
+            })
     }
 
     /// Publish an accepted replay. `false` means its terminal was not sent.
@@ -982,6 +963,16 @@ impl RibManager {
         replay: &std::sync::Arc<rustbgpd_bmp::BmpReplay>,
         mut operation: OutboundOperation,
     ) -> bool {
+        // Absorption publishes too. Answer before any of it, and withhold
+        // the terminal if a reserved write fails, just as for the tables.
+        for &family in &families {
+            if self
+                .absorb_owed_family(peer, family, &mut operation)
+                .is_err()
+            {
+                return false;
+            }
+        }
         for &(afi, safi) in &families {
             if self.send_route_refresh_response_in(
                 peer,
