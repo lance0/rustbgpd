@@ -1118,7 +1118,7 @@ impl InMemoryDataplane {
                 if state
                     .kernel
                     .find_fdb_in_vlan(*vni, *mac, *vlan)
-                    .is_some_and(|row| crate::linux::remove_matches_row(row, *dst, *nh_id))
+                    .is_some_and(|row| row.matches_removal(*dst, *nh_id))
                 {
                     state.kernel.remove_fdb_in_vlan(*vni, *mac, *vlan);
                 }
