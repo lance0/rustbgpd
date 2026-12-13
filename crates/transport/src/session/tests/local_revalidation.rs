@@ -763,6 +763,104 @@ async fn aspa_change_admits_and_withdraws_locally() {
     f.assert_wire_silent().await;
 }
 
+/// RFC 9324 local ASPA re-evaluation handles IPv6 unicast with Add-Path:
+/// flipping the U-SPAS entries admits the previously rejected `path_id` and
+/// withdraws the previously accepted `path_id` without Route Refresh.
+#[tokio::test]
+async fn aspa_change_revalidates_ipv6_and_add_path_locally() {
+    let v6 = Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32);
+    let ipv6_aspa_announce = |path_id: u32, as_path: Vec<u32>| {
+        UpdateMessage::build(
+            &[],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(as_path)],
+                }),
+                PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                    afi: Afi::Ipv6,
+                    safi: Safi::Unicast,
+                    next_hop: "2001:db8::2".parse().unwrap(),
+                    link_local_next_hop: None,
+                    announced: vec![NlriEntry {
+                        path_id,
+                        prefix: Prefix::V6(v6),
+                    }],
+                    flowspec_announced: vec![],
+                    evpn_announced: vec![],
+                    bgpls_announced: vec![],
+                    vpn_announced: vec![],
+                    labeled_announced: vec![],
+                    rtc_announced: vec![],
+                    vpn_flowspec_announced: vec![],
+                })),
+            ],
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        )
+    };
+
+    let mut f = fixture(
+        aspa(vec![(65003, 65002), (65004, 65099)]),
+        deny_invalid(false),
+    )
+    .await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    negotiated
+        .add_path_families
+        .insert((Afi::Ipv6, Safi::Unicast), AddPathMode::Both);
+    install_test_negotiated_session(&mut f.session, negotiated);
+
+    // path_id 1 ([65002, 65003]) is Valid -> accepted; path_id 2 ([65002, 65004]) is Invalid -> rejected.
+    f.session
+        .process_update(ipv6_aspa_announce(1, vec![65002, 65003]))
+        .await;
+    f.session
+        .process_update(ipv6_aspa_announce(2, vec![65002, 65004]))
+        .await;
+    let mut initial_announced = Vec::new();
+    while let Ok(update) = f.rib_rx.try_recv() {
+        if let RibUpdate::RoutesReceived { announced, .. } = update {
+            initial_announced.extend(announced);
+        }
+    }
+    assert_eq!(initial_announced.len(), 1);
+    assert_eq!(initial_announced[0].prefix, Prefix::V6(v6));
+    assert_eq!(initial_announced[0].path_id, 1);
+
+    // Flip U-SPAS entries: path_id 2 becomes Valid (admitted), path_id 1 becomes Invalid (withdrawn).
+    f.revalidate(
+        aspa(vec![(65003, 65099), (65004, 65002)]),
+        ValidationDelta::Aspa(Some(Arc::new([65003, 65004].into_iter().collect()))),
+    )
+    .await;
+    let mut announced = Vec::new();
+    let mut withdrawn = Vec::new();
+    while let Ok(update) = f.rib_rx.try_recv() {
+        if let RibUpdate::RoutesReceived {
+            announced: routes,
+            withdrawn: gone,
+            ..
+        } = update
+        {
+            announced.extend(routes);
+            withdrawn.extend(gone);
+        }
+    }
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].prefix, Prefix::V6(v6));
+    assert_eq!(announced[0].path_id, 2);
+    assert_eq!(
+        announced[0].next_hop,
+        IpAddr::V6("2001:db8::2".parse().unwrap())
+    );
+    assert_eq!(withdrawn, vec![(Prefix::V6(v6), 1)]);
+    f.assert_wire_silent().await;
+}
+
 #[tokio::test]
 async fn ipv6_mp_reach_input_replays_with_its_next_hop() {
     let v6 = Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32);
