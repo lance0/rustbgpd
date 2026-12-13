@@ -3956,6 +3956,11 @@ impl PeerSession {
                                     afi: mp.afi,
                                     rd: None,
                                     peer: self.rib_peer(),
+                                    received_as_path: import_attr_memo.received_path_override(
+                                        parsed_as_path,
+                                        &attrs,
+                                        &result.modifications,
+                                    ),
                                     attributes: attrs,
                                     received_at: now,
                                     origin_type: route_origin,

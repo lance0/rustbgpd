@@ -1330,6 +1330,7 @@ async fn extended_flowspec_chunks_fill_the_message_and_preserve_exact_order() {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         })
         .collect();
     session.send_route_update(OutboundRouteUpdate {
@@ -1447,6 +1448,7 @@ async fn flowspec_chunks_follow_a_change_in_rule_size() {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         })
         .collect();
     session.send_route_update(OutboundRouteUpdate {
@@ -1521,6 +1523,7 @@ async fn destinationless_flowspec_withdrawal_uses_explicit_afi() {
         is_stale: false,
         is_llgr_stale: false,
         path_id: 0,
+        received_as_path: None,
     };
     session.send_route_update(OutboundRouteUpdate {
         exact_export_snapshot: Some(session.publish_export_profile()),
@@ -1628,6 +1631,7 @@ async fn send_route_update_chunks_flowspec_without_infallible_build() {
                 is_stale: false,
                 is_llgr_stale: false,
                 path_id: 0,
+                received_as_path: None,
             })
         })
         .collect();
