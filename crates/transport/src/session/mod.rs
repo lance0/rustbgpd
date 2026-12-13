@@ -1812,10 +1812,21 @@ impl PeerSession {
     /// take a net-new slot beyond a full bound. A prefix already accepted
     /// (attribute change, new Add-Path identity) always passes; a prefix
     /// blocked by its accepted-route bound is still a received rejection.
-    fn block_over_limit_announcements(&mut self, announced: &mut Vec<Route>) {
+    fn block_over_limit_announcements(
+        &mut self,
+        announced: &mut Vec<Route>,
+        withdrawn: &mut Vec<(Prefix, u32)>,
+    ) {
         if !self.blocks_over_limit() || announced.is_empty() {
             return;
         }
+        let mut append = Self::withdrawal_batch(withdrawn);
+        let mut withhold = |session: &mut Self, route: &Route| {
+            session.unicast_announcement_withheld = true;
+            if session.rib_may_retain((prefix_afi(route.prefix), Safi::Unicast)) {
+                append((route.prefix, route.path_id), false);
+            }
+        };
         let mut kept = Vec::with_capacity(announced.len());
         let mut reserved = HashSet::new();
         let mut reserved_accepted = [0_usize; 2];
@@ -1835,7 +1846,7 @@ impl PeerSession {
                 && !self.received_slot_available(prefix, reserved_received[family_index])
             {
                 self.note_max_prefix_block(received_scope);
-                self.unicast_announcement_withheld = true;
+                withhold(self, &route);
                 continue;
             }
             let (usage, bound) = self.max_prefix_scope_usage(accepted_scope);
@@ -1844,7 +1855,7 @@ impl PeerSession {
             }) {
                 self.note_max_prefix_block(accepted_scope);
                 self.remember_rejected_path(prefix, route.path_id);
-                self.unicast_announcement_withheld = true;
+                withhold(self, &route);
                 continue;
             }
             reserved.insert(prefix);

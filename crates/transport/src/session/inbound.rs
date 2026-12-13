@@ -2243,6 +2243,46 @@ impl PeerSession {
             })
     }
 
+    /// Once a replay key needs deduplication, keep tracking later keys too:
+    /// another unknown ID can overlap a known one or an explicit withdrawal.
+    pub(super) fn withdrawal_batch<K: Clone + Eq + std::hash::Hash>(
+        withdrawn: &mut Vec<K>,
+    ) -> impl FnMut(K, bool) + '_ {
+        let mut seen: Option<std::collections::HashSet<K>> = None;
+        move |key, known| {
+            if (!known || seen.is_some())
+                && !withdrawn.is_empty()
+                && !seen
+                    .get_or_insert_with(|| withdrawn.iter().cloned().collect())
+                    .insert(key.clone())
+            {
+                return;
+            }
+            withdrawn.push(key);
+        }
+    }
+
+    // Path admission runs before either rejection path. Blocked IDs no longer
+    // appear in the input vectors, but the cap records each exact attempt.
+    fn withdraw_capped_unicast(
+        &mut self,
+        withdrawn: &mut Vec<(Prefix, u32)>,
+        admission: &super::PathReceiveAdmission,
+    ) {
+        let blocked = admission.exceeded.iter().filter_map(|path| match path.key {
+            super::PathCapKey::Prefix(prefix) if path.action == super::MaxPrefixAction::Block => {
+                Some((prefix, path.path_id))
+            }
+            _ => None,
+        });
+        self.withdraw_rejected(
+            withdrawn,
+            blocked,
+            |&(prefix, _)| (super::prefix_afi(prefix), Safi::Unicast),
+            |_, _| false,
+        );
+    }
+
     /// Preserve the explicit withdrawals at the head of the batch. Normally
     /// removing the live key also deduplicates it. Only an untracked key in
     /// an open replay window needs a batch-local overlap check.
@@ -2253,21 +2293,12 @@ impl PeerSession {
         family: impl Fn(&K) -> (Afi, Safi),
         mut forget: impl FnMut(&mut Self, &K) -> bool,
     ) {
-        let mut seen: Option<std::collections::HashSet<K>> = None;
+        let mut append = Self::withdrawal_batch(withdrawn);
         for key in rejected {
             let known = forget(self, &key);
-            if !known && !self.rib_may_retain(family(&key)) {
-                continue;
+            if known || self.rib_may_retain(family(&key)) {
+                append(key, known);
             }
-            if (!known || seen.is_some())
-                && !withdrawn.is_empty()
-                && !seen
-                    .get_or_insert_with(|| withdrawn.iter().cloned().collect())
-                    .insert(key.clone())
-            {
-                continue;
-            }
-            withdrawn.push(key);
         }
     }
 
@@ -2581,10 +2612,11 @@ impl PeerSession {
         // gauges) after the complete accounting transaction and before the
         // first awaited RIB delivery so actor state and gauges cannot diverge
         // on backpressure or channel failure.
-        if let Some(admission) = path_admission
-            && self.enforce_path_receive_limits(admission.exceeded).await
-        {
-            return;
+        if let Some(admission) = path_admission {
+            self.withdraw_capped_unicast(&mut loop_withdrawn, &admission);
+            if self.enforce_path_receive_limits(admission.exceeded).await {
+                return;
+            }
         }
         if self.enforce_max_prefix_limits(true).await {
             return;
@@ -4756,7 +4788,10 @@ impl PeerSession {
         // `Block`: withhold net-new prefixes beyond a full bound before
         // they are accounted or delivered; withdrawals above already freed
         // their slots.
-        self.block_over_limit_announcements(&mut announced);
+        if let Some(admission) = &path_admission {
+            self.withdraw_capped_unicast(&mut withdrawn, admission);
+        }
+        self.block_over_limit_announcements(&mut announced, &mut withdrawn);
         // RFC 9324: evaluated identities are retained or forgotten by their
         // import outcome, but only past Add-Path admission and `Block`: a
         // withheld identity is not in the Adj-RIB-In, so it is forgotten.
@@ -4800,7 +4835,7 @@ impl PeerSession {
             FlowSpecKey::family,
             Self::forget_flowspec,
         );
-        self.block_over_limit_flowspec(&mut flowspec_announced);
+        self.block_over_limit_flowspec(&mut flowspec_announced, &mut flowspec_withdrawn);
         for route in &flowspec_announced {
             self.remember_flowspec(route.selection_key());
         }
@@ -4813,7 +4848,7 @@ impl PeerSession {
             |_| (Afi::L2Vpn, Safi::Evpn),
             |s, k| s.known_evpn.remove(k),
         );
-        self.block_over_limit_evpn(&mut evpn_announced);
+        self.block_over_limit_evpn(&mut evpn_announced, &mut evpn_withdrawn);
         for route in &evpn_announced {
             self.known_evpn.insert(route.key());
         }
@@ -4839,8 +4874,12 @@ impl PeerSession {
             Self::forget_vpn,
         );
         let mut vpn_labeled_exceeded = Vec::new();
-        self.withhold_excess_vpn_paths(&mut vpn_announced, &mut vpn_labeled_exceeded);
-        self.block_over_limit_vpn(&mut vpn_announced);
+        self.withhold_excess_vpn_paths(
+            &mut vpn_announced,
+            &mut vpn_labeled_exceeded,
+            &mut vpn_withdrawn,
+        );
+        self.block_over_limit_vpn(&mut vpn_announced, &mut vpn_withdrawn);
         for route in &vpn_announced {
             // Keyed by (RD+prefix, path_id): under VPN Add-Path each received
             // path counts toward the aggregate max-prefix separately.
@@ -4858,8 +4897,12 @@ impl PeerSession {
             LabeledRibRouteKey::afi_safi,
             Self::forget_labeled,
         );
-        self.withhold_excess_labeled_paths(&mut labeled_announced, &mut vpn_labeled_exceeded);
-        self.block_over_limit_labeled(&mut labeled_announced);
+        self.withhold_excess_labeled_paths(
+            &mut labeled_announced,
+            &mut vpn_labeled_exceeded,
+            &mut labeled_withdrawn,
+        );
+        self.block_over_limit_labeled(&mut labeled_announced, &mut labeled_withdrawn);
         for route in &labeled_announced {
             // Keyed by (prefix, path_id): under labeled Add-Path each
             // received path counts toward the aggregate max-prefix
@@ -4876,7 +4919,7 @@ impl PeerSession {
             |_| (Afi::Ipv4, Safi::RtConstrain),
             |s, k| s.known_rtc.remove(k),
         );
-        self.block_over_limit_rtc(&mut rtc_announced);
+        self.block_over_limit_rtc(&mut rtc_announced, &mut rtc_withdrawn);
         for route in &rtc_announced {
             self.known_rtc.insert(route.key());
         }

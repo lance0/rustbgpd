@@ -2968,6 +2968,10 @@ removes unrefreshed stale paths. The RIB uses logarithmic per-key indexes
 for these accumulated IDs, but does not impose an additional retained-path
 memory cap. Account for this retention when enabling LLGR on Add-Path peers.
 
+If a peer reannounces a stale path during GR or LLGR and a path or prefix
+limit blocks it, rustbgpd withdraws that exact stale path before End-of-RIB.
+Other path IDs for the prefix are unaffected.
+
 Past the cap, `max_prefix_action = "block"` withholds a net-new ID and
 counts it as `"block"`. `"shutdown"` sends Cease/1, latches the peer and
 counts the attempt as `"shutdown"`, at any `receive_max`. `"warning"` admits
