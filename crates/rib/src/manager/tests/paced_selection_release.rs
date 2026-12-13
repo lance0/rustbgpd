@@ -606,6 +606,64 @@ fn repeated_mutation_of_a_crowded_prefix_allows_cold_release_keys_to_finish() {
     assert!(!manager.selection_convergence_held(FAMILY));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_late_receiver_replaced_mid_release_gets_a_fresh_table_and_one_marker() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut m = gated_source(rx);
+    let mut witness = private_receiver(&mut m, Ipv4Addr::new(203, 0, 113, 7));
+    let expected = start_release(&mut m);
+    for _ in 0..128 {
+        m.advance_unicast_release();
+        if !m.loc_rib.is_empty() && !m.release_delivery_pending() {
+            break;
+        }
+    }
+    assert!((1..expected.len()).contains(&m.loc_rib.len()));
+    let peer = peer_v4(TARGET);
+    let mut old = private_receiver(&mut m, TARGET);
+    assert!(m.late_release_join_pending(peer, FAMILY));
+    tx.try_send(RibUpdate::PeerDown {
+        peer,
+        session_id: 2,
+    })
+    .unwrap();
+    assert!(m.drain_ready_updates().await);
+    assert!(!m.late_release_join_pending(peer, FAMILY));
+    assert!(!m.release_peer_batch(None, 10).contains(&peer));
+    assert!(!m.eor_pending(peer).contains(&FAMILY));
+    let (out, mut new) = mpsc::channel(64);
+    tx.try_send(super::lifecycle::test_peer_up(peer, 3, out))
+        .unwrap();
+    tx.try_send(RibUpdate::LateSessionEnd(Box::new(RibUpdate::PeerDown {
+        peer,
+        session_id: 2,
+    })))
+    .unwrap();
+    let actor = tokio::spawn(m.run_actor());
+    for rx in [&mut new, &mut witness] {
+        let mut table = InitialTable::default();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while table.markers == 0 {
+                let update = rx.recv().await.expect("receiver remains live");
+                apply(&mut table.rows, &update);
+                if !update.end_of_rib.is_empty() {
+                    assert_eq!(update.end_of_rib, [FAMILY]);
+                    table.markers += 1;
+                }
+            }
+        })
+        .await
+        .expect("missing release marker");
+        assert_eq!(table.rows, expected);
+    }
+    drop(tx);
+    let m = actor.await.unwrap();
+    assert!(old.try_recv().is_err() && new.is_empty() && witness.is_empty());
+    assert_eq!(m.current_session_id(peer), Some(3));
+    assert!(!m.owes(peer, FAMILY) && !m.eor_pending(peer).contains(&FAMILY));
+    assert!(!m.unicast_release_runnable());
+}
+
 #[test]
 fn live_joins_on_both_sides_of_enrollment_receive_the_full_released_family() {
     let (_tx, rx) = mpsc::channel(8);

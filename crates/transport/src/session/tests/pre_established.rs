@@ -289,3 +289,61 @@ async fn pre_established_notification_does_not_become_the_next_bmp_down_reason()
         "a pre-Established NOTIFICATION became the next session's down reason"
     );
 }
+
+/// A neighbor accepted from a range is never dialed. A start without a socket
+/// ends in Idle in the same turn, with the one `BackToIdle` that lets
+/// `PeerManager` remove it, no armed timer and no other trace; a lost
+/// connection waits for no reconnect. A configured neighbor dials and waits.
+#[tokio::test]
+async fn a_neighbor_accepted_from_a_range_is_never_dialed() {
+    for dynamic in [true, false] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (notify_tx, mut notices) = crate::session_notification_channel(BgpMetrics::new());
+        session.session_notify_tx = Some(notify_tx);
+        if dynamic {
+            session.config.accepted_dynamic_range =
+                Some(rustbgpd_rib::update::AcceptedDynamicRange {
+                    addr: "10.0.0.0".parse().unwrap(),
+                    prefix_len: 8,
+                    peer_group: "members".to_string(),
+                });
+        }
+        let mut closes = move || {
+            std::iter::from_fn(|| notices.try_recv().ok())
+                .filter(|notice| matches!(notice, SessionNotification::BackToIdle { .. }))
+                .count()
+        };
+
+        let (client, _peer) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        session.handle_tcp_read_result(Ok(0)).await;
+        assert_eq!(session.fsm.state(), SessionState::Idle);
+        assert_eq!(closes(), 1);
+        assert_eq!(session.reconnect_timer.is_some(), !dynamic);
+
+        while rib_rx.try_recv().is_ok() {}
+        let trace = |session: &PeerSession| {
+            (
+                session.flap_count,
+                session.last_error.clone(),
+                session.notification_idle_failures,
+                session.tcp_loss_idle_failures,
+                session.established.end_retention(),
+            )
+        };
+        let before = trace(&session);
+        let _ = session.handle_command(PeerCommand::Start).await;
+        assert_eq!(session.connect_task.is_some(), !dynamic, "the dial");
+        assert_eq!(session.timers.connect_retry.is_some(), !dynamic);
+        assert_eq!(closes(), usize::from(dynamic));
+        assert!(session.reconnect_timer.is_none());
+        if dynamic {
+            assert_eq!(session.fsm.state(), SessionState::Idle);
+            assert_eq!(trace(&session), before);
+            assert!(rib_rx.try_recv().is_err(), "the RIB hears nothing");
+        } else {
+            assert_eq!(session.fsm.state(), SessionState::Connect);
+        }
+    }
+}

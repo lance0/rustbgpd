@@ -88,6 +88,8 @@ boundaries; each finding carries its error message.
   `expect`, `with`, `as`, `self`, `u32`. Field names (`local-pref`,
   `communities`, …) and enum members (`valid`, `internal`, …) are
   contextual, not reserved.
+  `done` is a verdict only at the start of a statement. You can still
+  name a policy, term or parameter `done`.
 - **Literals** are single tokens, longest-match:
   - Prefix: `10.0.0.0/8`, `2001:db8::/32`. Host bits set beyond the
     prefix length are a compile error (not silently masked). IPv6
@@ -615,6 +617,9 @@ policy NAME[(param: u32, ...)] {
   executed so far in this policy); `reject` denies it (a denied route
   has no attributes — modifications in a rejecting branch are
   discarded). A verdict ends the policy's evaluation.
+  `done` permits the current **chain member** with its staged writes.
+  It ends every enclosing loop and caller in that member. Outside a
+  called policy it has the same effect as `accept`.
 - **Fallthrough**: if a guard doesn't match, or a matched body ends
   without a verdict, evaluation continues to the next term.
   Modifications executed along the way (Junos-style
@@ -623,7 +628,7 @@ policy NAME[(param: u32, ...)] {
   When omitted, it remains `accept`, with accumulated modifications.
   An accepting policy continues the chain; a rejecting policy stops it
   and discards staged modifications.
-- Statements after a bare `accept`/`reject` in the same term (or
+- Statements after a bare `accept`, `done` or `reject` in the same term (or
   statements after a verdict in the same `if` body) are **unreachable
   and a compile error**.
 
@@ -666,7 +671,7 @@ to one or more IR terms:
   may evaluate its operands in either order (cheapest first), so
   `if A && B { ... }` is not `if A { if B { ... } }` when `B` can fail
   closed. Nest the `if` when `B` must not run unless `A` holds.
-- A branch whose body always ends in `accept` or `reject` adds no
+- A branch whose body always ends in `accept`, `done` or `reject` adds no
   negation to the later branches: first-match already keeps the walk from
   reaching them after it matched, and a guard that fails closed denies the
   route at the branch's own term. A chain of deciding branches therefore
@@ -687,7 +692,7 @@ to one or more IR terms:
   is pure and cannot diverge.
 - IR terms are named after the source statement they execute. One row of
   the term's final statement owns the bare term name: the last of its rows
-  that holds the statement's own `accept` or `reject`, or, when none does,
+  that holds the statement's own `accept`, `done` or `reject`, or, when none does,
   its last row. Every other row is the term name, then `.<statement>`, the
   1-based position of the statement in the term body (omitted when the body
   has one statement), then `.<k>`, the row's 1-based position among its
@@ -1227,10 +1232,9 @@ the `let` rules — the loop variable shadows outer bindings, a body
 **`break`, `continue`, verdicts.** `break` exits the innermost loop
 (the walk continues after it); `continue` skips to the next iteration.
 Staged modifications before either still apply — they are control, not
-verdicts. `accept`/`reject` inside the body terminate the whole policy
-at that iteration, exactly as in an `if` body; staged modifications
-from earlier iterations merge under an `accept` and are discarded by a
-`reject`, the ordinary rules.
+verdicts. `accept` ends the current policy, `done` ends the entire
+chain member and `reject` denies the route. Earlier iterations' writes
+survive `accept` and `done` but not `reject`.
 
 **Iterated collections cannot change mid-loop.** Conditions and loop
 sources always read the route as it arrived — staged modifications are
@@ -1578,6 +1582,12 @@ test customer-route-is-scrubbed {
   policy runs, its writes are kept, and evaluation continues with the
   caller's next statement and later terms. An `accept` in a called policy
   never permits the route on its own.
+- **Its `done` ends the whole chain member.** No caller resumes. Later
+  chain members still run and can override writes or reject the route.
+  The daemon's `honor_graceful_shutdown` and `honor_blackhole` import
+  policies still run when enabled. A predicate `apply(p)` cannot target
+  a policy containing `done`: use `accept` for true or call `p` as a
+  statement to end the member.
 - **Falling off its end applies its `default-action`**: `accept`, or no
   declaration, returns; `default-action reject` denies. A policy means the
   same thing when called, as a chain member and under its own tests.
@@ -1639,7 +1649,7 @@ to the loop term, like any loop body.
 
 | Action | Effect |
 |---|---|
-| `accept` / `reject` | terminal verdict (see evaluation order) |
+| `accept` / `done` / `reject` | return from this policy / permit this chain member / deny the route |
 | `set local-pref <u32 \| value-expr>` | override `LOCAL_PREF`, e.g. `set local-pref min(route.local-pref * 2, 400)` |
 | `set med <u32 \| value-expr>` | override `MED`, e.g. `set med route.med + 50` |
 | `set next-hop <ip>` / `set next-hop self` | override `NEXT_HOP` (an unspecified or multicast address is a compile error); an IPv4 address does not apply to an IPv6 unicast route, no next hop applies to labeled-unicast, L3VPN or EVPN routes (export bindings reaching them are rejected), `self` is rejected on export for RTC and BGP-LS while `<ip>` still applies, and FlowSpec ignores `set next-hop` ([details](configuration.md#route-modifications-set-actions)) |
@@ -2165,7 +2175,7 @@ Static lints ride the same pass and need no fixtures:
 - `unused-set` / `unused-dataset` / `unused-fn` — declared, never
   referenced by any policy (fn-to-fn calls count as uses).
 - `unreachable-term` — an earlier term in the policy always decides.
-  Statically-certain cases only: a bare `accept`/`reject`, an
+  Statically-certain cases only: a bare `accept`, `done` or `reject`, an
   `if` chain whose branches and `else` are all terminal, or a constant
   guard that folds true (e.g. a folded builtin call). Runtime guards are
   conservatively reachable — this is not a reachability prover.
@@ -2877,9 +2887,10 @@ and the
 | `extcommunity-set opaque` (color) | `community-set colors { COLOR:100 }` (zero flags); use `0x` and 16 hex digits for other opaque values |
 | `prepend as-path 65000 3` | `prepend as 65000 3` |
 | `set next-hop self` | `set next-hop self` |
-| `pass` followed by the policy end | `accept`, or nothing when no `default-action reject` is declared |
+| `pass` | omit for default accept; for default reject, accept eligible routes after the remaining checks (example below) |
+| `done` | `done` ends the attached policy and its calls. Separately configured chain members still run. |
 | `apply NAME` / `apply NAME(args)` | `apply NAME` / `apply NAME(args)` as a statement (see [`apply` as a statement](#apply-as-a-statement--calling-a-policy)); drop `default-action reject` from a ported child, since RPL children always return when they fall through |
-| `if ... then ... elseif ... then ... else ... endif`, nested `if` | `if ... { ... } else if ... { ... } else { ... }`, nested up to four levels; one branch runs, and a branch without `accept` or `reject` continues with the rest of the policy |
+| `if ... then ... elseif ... then ... else ... endif`, nested `if` | `if ... { ... } else if ... { ... } else { ... }`, nested up to four levels; one branch runs, and a branch without a verdict continues with the rest of the policy |
 | `drop` | `reject` |
 | conditions read the route's initial data ("comparison operators always run on the initial data in the route", 24.x guide) | the same: reads never observe a staged `set` |
 | `neighbor ... route-policy NAME in` | `import_policy_chain = ["NAME"]` on the neighbor (see [Using policies in the daemon](#using-policies-in-the-daemon)) |
@@ -3229,18 +3240,40 @@ compiles now:
 - **`$parameter` of a set, address or community type** — declare the
   parameter with its type, such as `pfx: prefix-set`, `tag: community` or
   `nh: ip` (see "Parameters"), and pass the set name or value in the call.
-- **`done`** — differs. RPL `done` accepts the route and runs no further
-  policy statements. A `.rpol` `accept` ends only the current policy, and
-  the neighbor's chain continues: a later member's `set` overrides the
-  same attribute, community additions and removals merge, and a rejection
-  by any member ends the chain with a rejection whatever its position.
-  Putting the policy last in the configured chain keeps its scalar writes
-  when the earlier members permit, but it cannot stop another member from
-  rejecting. To skip later checks on the `done` path, keep those checks in
-  later terms of the same policy, after a guarded `accept`, or make their
-  chain members permit that path without modifying it. With
-  `honor_graceful_shutdown` or `honor_blackhole`, the daemon's own EBGP
-  import policies still run after the last configured member.
+- **`pass`** — marks a route eligible but continues checking it. With
+  default accept, omit it. For RPL's implicit drop, use `default-action
+  reject` and put the eligibility test last. For example, if gold routes
+  get `pass` but long paths get `drop`, reject long paths before accepting
+  gold routes. An immediate `accept` would skip that check.
+
+```rpol
+policy pass-gold {
+    default-action reject
+    term length { if route.as-path.len >= 2 { reject } }
+    term eligible { if route.communities has 65000:1 { accept } }
+}
+
+test eligible {
+    route { prefix 192.0.2.0/24; communities [65000:1] }
+    expect pass-gold == accept
+}
+
+test later-drop-wins {
+    route { prefix 192.0.2.0/24; communities [65000:1]; as-path "64500 64501" }
+    expect pass-gold == reject
+}
+
+test no-pass {
+    route { prefix 192.0.2.0/24 }
+    expect pass-gold == reject
+}
+```
+
+### Branches and `done` in a chain
+
+Treat one attached RPL policy and everything it calls as **one** `.rpol`
+chain member. Below, `finish` skips its caller's length check, but it
+cannot skip `reject-long` when that check is a separate member.
 
 ```rpol
 # RPL `if gold then set local-preference 300 elseif silver then set
@@ -3306,7 +3339,7 @@ test neighbor-is-ignores-later-asns {
 
 # RPL `set local-preference 200` then `done`.
 policy finish {
-    term t { set local-pref 200; accept }
+    term t { set local-pref 200; done }
 }
 
 policy later-member {
@@ -3320,14 +3353,14 @@ policy reject-long {
 # The `done` path skips the length check that a later term holds.
 policy done-then-checks {
     term done-path {
-        if route.communities has 65000:1 { set local-pref 200; accept }
+        if route.communities has 65000:1 { apply finish }
     }
     term too-long {
         if route.as-path.len >= 10 { reject }
     }
 }
 
-test accept-does-not-stop-the-chain {
+test done-does-not-stop-the-chain {
     route { prefix 192.0.2.0/24 }
     expect chain [finish, later-member] == accept with local-pref 100
 }
@@ -3346,6 +3379,7 @@ test a-rejection-wins-in-either-order {
 test done-path-skips-the-later-check {
     route { prefix 192.0.2.0/24; communities [65000:1]; as-path "64500 64501 64502 64503 64504 64505 64506 64507 64508 64509" }
     expect done-then-checks == accept with local-pref 200
+    expect chain [done-then-checks, reject-long] == reject
 }
 
 test other-paths-still-run-the-check {
@@ -3411,7 +3445,7 @@ settles these cases:
   name, so a generated row such as `tag.1` or `t.1/lib:x` never matches a
   source term name. `term tag.1 { ... }` is a parse error.
 - **A final statement that lowers to several IR terms** gives the bare
-  name to the last row holding its own `accept` or `reject`, or, when none
+  name to the last row holding its own `accept`, `done` or `reject`, or, when none
   does, to its last row. Its other rows keep `.<k>`:
   `term w { set med 4; if A { accept } else { reject } }` lowers to `w.1`,
   `w.2.1` (the `accept`) and `w` (the `reject`), and
@@ -3453,6 +3487,7 @@ settles these cases:
 | `ast.for.field` | v1 | loop over `route.communities` or `route.as-path` |
 | `ast.for.set` | v1 | loop over an `asn-set` |
 | `ast.action.accept` | v1 | `accept` verdict |
+| `ast.action.done` | v1 | `done` permits the enclosing chain member, including its callers |
 | `ast.action.reject` | v1 | `reject` verdict |
 | `ast.action.set-local-pref` | v1 | `set local-pref <value>` |
 | `ast.action.set-med` | v1 | `set med <value>` |
@@ -3692,6 +3727,7 @@ settles these cases:
 | `ir.value.max` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.value.clamp` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.action.permit` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
+| `ir.action.done` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.action.deny` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.action.continue` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.action.bind` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |

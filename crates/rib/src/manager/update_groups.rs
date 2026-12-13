@@ -6048,11 +6048,26 @@ impl RibManager {
         peer: PeerId,
         reply: tokio::sync::oneshot::Sender<crate::update::PeerOutboundState>,
     ) {
-        let _ = reply.send(self.peer_outbound_state(peer));
+        let _ = reply.send(self.peer_outbound_state_with_counts(
+            peer,
+            &mut super::selection_deferral::WaiterCounts::new(),
+        ));
+    }
+
+    #[cfg(test)]
+    pub(super) fn peer_outbound_state(&self, peer: PeerId) -> crate::update::PeerOutboundState {
+        self.peer_outbound_state_with_counts(
+            peer,
+            &mut super::selection_deferral::WaiterCounts::new(),
+        )
     }
 
     /// Compute the atomically-read outbound projection for one peer.
-    pub(super) fn peer_outbound_state(&self, peer: PeerId) -> crate::update::PeerOutboundState {
+    pub(super) fn peer_outbound_state_with_counts(
+        &self,
+        peer: PeerId,
+        counts: &mut super::selection_deferral::WaiterCounts,
+    ) -> crate::update::PeerOutboundState {
         use crate::update::PeerOutboundState;
         let update_group = self
             .update_groups
@@ -6076,7 +6091,9 @@ impl RibManager {
             selection_deferral: self
                 .selection_deferral
                 .as_ref()
-                .map_or_else(Vec::new, |selection| selection.peer_snapshot(peer)),
+                .map_or_else(Vec::new, |selection| {
+                    selection.peer_snapshot_with_counts(peer, counts)
+                }),
             outbound_prefix_limits,
         }
     }

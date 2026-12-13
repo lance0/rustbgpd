@@ -1226,6 +1226,32 @@ async fn parked_and_hashed_rows_stay_within_their_caps() {
     );
 }
 
+/// A queue that lands exactly on [`PARK_ROW_LIMIT`] reads nothing further:
+/// the next message stays in the mailbox.
+#[tokio::test(start_paused = true)]
+async fn a_queue_exactly_at_the_row_cap_is_not_read_past() {
+    use crate::manager::parked_primaries::PARK_ROW_LIMIT;
+    const TABLE: u32 = 1_023;
+    let tables = u8::try_from(PARK_ROW_LIMIT / TABLE as usize).unwrap();
+    let remainder = u32::try_from(PARK_ROW_LIMIT % TABLE as usize).unwrap();
+    let (tx, mut manager, _log) = fleet(tables + 2, 2);
+    for index in 0..tables {
+        tx.try_send(rows(source(index), u32::from(index) * 2_000, TABLE))
+            .unwrap();
+    }
+    tx.try_send(rows(source(tables), 400_000, remainder))
+        .unwrap();
+    tx.try_send(rows(OTHER, 900_000, 1)).unwrap();
+    for _ in 0..8 {
+        manager
+            .parked
+            .read_ahead(&mut manager.rx, &manager.ribs, &|_: PeerId, _: u64| false);
+    }
+    assert_eq!(manager.parked.len(), usize::from(tables) + 1);
+    assert_eq!(manager.parked.parked_rows(), PARK_ROW_LIMIT);
+    assert_eq!(manager.rx.len(), 1, "the next message stays queued");
+}
+
 /// Rows are hashed only for a message that could pass, a read-ahead that
 /// hashed rows ends its poll even when nothing passes, and a burst of tables
 /// with no small UPDATE behind it is never hashed.

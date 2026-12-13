@@ -193,12 +193,17 @@ async fn full_handshake_reaches_established() {
         peer_group: "wildcard-members".into(),
     };
     config.accepted_dynamic_range = Some(accepted.clone());
-    let handle = PeerHandle::spawn(
+    // A neighbor accepted from a range connects; its session never dials.
+    let mut peer_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (stream, peer_addr) = listener.accept().await.unwrap();
+    config.remote_addr = peer_addr;
+    let handle = PeerHandle::spawn_inbound(
         config,
         metrics.clone(),
         rib_tx,
         None,
         None,
+        stream,
         None,
         None,
         None,
@@ -206,8 +211,6 @@ async fn full_handshake_reaches_established() {
     );
     handle.start().await.unwrap();
 
-    // Accept the inbound connection from rustbgpd
-    let (mut peer_stream, _) = listener.accept().await.unwrap();
     let mut buf = BytesMut::with_capacity(4096);
 
     // Read the OPEN from rustbgpd

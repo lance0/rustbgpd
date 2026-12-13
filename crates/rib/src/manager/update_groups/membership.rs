@@ -27,7 +27,7 @@ fn bounded_reload_policy(chain: &PolicyChain) -> bool {
                             | MatchExpr::RpkiIs(_)
                     ) && match &term.action {
                         TermAction::Deny => true,
-                        TermAction::Permit(mods) => {
+                        TermAction::Permit(mods) | TermAction::Done(mods) => {
                             mods.communities_add.len() <= 2
                                 && mods.same_as(&RouteModifications {
                                     communities_add: mods.communities_add.clone(),

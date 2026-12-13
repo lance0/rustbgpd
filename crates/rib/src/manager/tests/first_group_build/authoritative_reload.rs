@@ -1,6 +1,7 @@
 //! Cold authoritative replacement: physical actor polls and the synchronous export oracle.
 mod grouped_limit_work;
 mod memo_capacity;
+mod timer_order;
 
 use std::future::{Future, poll_fn};
 
@@ -808,5 +809,79 @@ fn native_policy_source_trace_follows_the_disposed_source_through_its_last_page(
         assert_eq!(batches[1]["outcome"], "empty");
         assert_eq!(rows(disposition).len(), 1);
         assert_eq!(rows(terminal), released);
+    }
+}
+
+/// A cold 2,049-row accepted reload builds the new table step by step. Shut the
+/// actor down mid-build: an open reply may only acknowledge a table the members
+/// actually received.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_an_accepted_reload_build() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for rows in [2_049, 4_097] {
+        for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
+            let mut fleet = Fleet::new(rows, true, OLD);
+            fleet.manager.first_group_build_min_routes = 1;
+            let mut reply = start(&mut fleet, &policy(NEW), false);
+            assert!(
+                fleet.manager.first_group_build.is_some(),
+                "the build must run"
+            );
+            assert!(fleet.manager.accepted_reload_build());
+            assert!(!reply.received(), "the reply waits for the build");
+            let Fleet {
+                manager,
+                tx: _tx,
+                mut feeds,
+                mut wire,
+                ..
+            } = fleet;
+            let end = run_shutdown(manager, signal, vec![]);
+            assert!(end.manager.first_group_build.is_none());
+            for (rx, view) in feeds.iter_mut().zip(&mut wire) {
+                fold(rx, view);
+            }
+            let expected = expected_table(&end.manager, NEW);
+            assert!(
+                reply.received(),
+                "rows={rows} {signal:?}: the accepted reload replies"
+            );
+            assert!(
+                wire.iter().all(|view| view == &expected),
+                "rows={rows} {signal:?}: the reply's members hold the new table"
+            );
+        }
+    }
+}
+
+/// The caller is gone before the step-by-step reload finishes. The accepted
+/// reload still commits for every member; only the reply is discarded.
+#[tokio::test(start_paused = true)]
+async fn shutdown_with_a_closed_reload_reply() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
+        let mut fleet = Fleet::new(2_049, true, OLD);
+        fleet.manager.first_group_build_min_routes = 1;
+        let reply = start(&mut fleet, &policy(NEW), false);
+        assert!(fleet.manager.first_group_build.is_some());
+        drop(reply);
+        let Fleet {
+            manager,
+            tx: _tx,
+            mut feeds,
+            mut wire,
+            ..
+        } = fleet;
+        let end = run_shutdown(manager, signal, vec![]);
+        assert!(end.manager.first_group_build.is_none());
+        assert!(!end.manager.accepted_reload_build());
+        for (rx, view) in feeds.iter_mut().zip(&mut wire) {
+            fold(rx, view);
+        }
+        let expected = expected_table(&end.manager, NEW);
+        assert!(
+            wire.iter().all(|view| view == &expected),
+            "an accepted reload commits even when the caller's reply is closed"
+        );
     }
 }

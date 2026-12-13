@@ -6378,6 +6378,39 @@ mod tests {
     }
 
     #[test]
+    fn indexed_churn_at_the_mismatch_budget_keeps_the_indexed_capture() {
+        let mut table = slot_table(4_096);
+        let mut ledger = AdmittedRecovery::new();
+        let anchor = capture_slots(&mut ledger, peer(1), None, &table, &mut |_| {});
+        table.clear_unicast();
+        for n in 0..4_096 {
+            table.insert(slot_route(n));
+        }
+        let shape = ledger
+            .full_old_shape_with_checkpoint(
+                anchor.handle,
+                &table,
+                true,
+                |route| Some(Key::Unicast(route.prefix, route.path_id)),
+                |_| None,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(shape.count, 4_096);
+        assert_eq!(shape.mismatches, SLOT_MISMATCH_BUDGET);
+        assert_eq!(shape.additions, 0);
+        assert_eq!(shape.fallback, None);
+        let result = capture_slots(&mut ledger, peer(2), anchor.handle, &table, &mut |_| {});
+        assert_eq!(result.strategy, FullCaptureStrategy::Indexed);
+        assert_eq!(result.fallback, None);
+        let proof = ledger.get(&peer(2)).unwrap();
+        assert_eq!(proof.len(), 4_096);
+        assert!(proof.contains(&slot_key(0).into()));
+        assert!(proof.contains(&slot_key(4_095).into()));
+        assert_retained_credit(&ledger);
+    }
+
+    #[test]
     fn indexed_capture_counts_holes_and_preserves_mask_for_filtered_actual_rows() {
         let mut table = slot_table(128);
         for n in 0..64 {

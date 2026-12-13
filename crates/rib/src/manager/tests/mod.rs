@@ -2011,3 +2011,58 @@ mod work_scaling;
 mod llgr_add_path_retention;
 
 mod advertised_gauge_after_hold;
+
+/// How the actor's primary channel is closed. `BeginClose` is admitted before
+/// EOF, so the actor must process it and then exit.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::manager) enum ShutdownSignal {
+    ChannelClose,
+    BeginClose,
+}
+
+pub(in crate::manager) struct ShutdownEnd {
+    pub(in crate::manager) manager: RibManager,
+    pub(in crate::manager) work: BTreeMap<&'static str, usize>,
+}
+
+/// Poll the real actor by hand with a fresh primary channel. Setup done by the
+/// caller is not counted; `work` is the slice-timing delta from the first poll.
+/// A job that never yields fails the poll cap instead of hanging the test.
+pub(in crate::manager) fn run_shutdown(
+    mut manager: RibManager,
+    signal: ShutdownSignal,
+    prelude: Vec<RibUpdate>,
+) -> ShutdownEnd {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    const MAX_TURNS: usize = 200_000;
+    let (tx, rx) = mpsc::channel(prelude.len() + 2);
+    manager.rx = rx;
+    manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
+    for update in prelude {
+        tx.try_send(update).unwrap();
+    }
+    if matches!(signal, ShutdownSignal::BeginClose) {
+        tx.try_send(RibUpdate::BeginClose).unwrap();
+    }
+    let before = crate::manager::slice_timing::group_work();
+    drop(tx);
+    let mut actor = Box::pin(manager.run_actor());
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 1..=MAX_TURNS {
+        if let Poll::Ready(manager) = actor.as_mut().poll(&mut context) {
+            let work = crate::manager::slice_timing::group_work()
+                .into_iter()
+                .map(|(stage, count)| {
+                    (
+                        stage,
+                        count - before.get(stage).copied().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            return ShutdownEnd { manager, work };
+        }
+    }
+    panic!("the actor did not finish within {MAX_TURNS} polls");
+}
