@@ -228,6 +228,7 @@ async fn either_family_can_veto_the_build_until_selection_release() {
                 session_id: 1,
                 peer_restart_state: false,
                 peer_gr_helper: true,
+                peer_restart_time: 120,
                 peer_gr_families: vec![family],
                 peer_enhanced_refresh: true,
                 peer_llgr_families: vec![],
