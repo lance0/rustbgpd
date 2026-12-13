@@ -5434,10 +5434,14 @@ status through `RibService.ListFibRoutes` and
 file at `<runtime_state_dir>/fib-owned.json` so an ungraceful process
 restart can recover routes the previous rustbgpd instance installed.
 Unscoped, same-family, non-link-local next hops whose complete Add/Replace
-target Linux rejects with the family-specific unreachable errno are held in
-memory rather than reported as permanent apply failures. A route notification
-whose prefix contains a held next hop wakes a retry, and the periodic reconcile
-retries all holds. These holds are derived runtime state and are not persisted.
+target Linux rejects with the family-specific unreachable errno, and targets
+containing a scoped IPv6 link-local next hop rejected with `ENETDOWN` while
+the output interface is down, are held in memory rather than reported as
+permanent apply failures. A deleted interface (`ENODEV`) still reports
+`failed`. A route notification whose prefix contains a held unscoped next hop,
+an `RTM_NEWROUTE` (`fe80::/64`) or `RTNLGRP_LINK` link-up event matching a
+held scoped link-local next hop's output interface, and the periodic reconcile
+all wake retries. These holds are derived runtime state and are not persisted.
 
 Peer and route-count guardrails are enforced before any kernel apply.
 If `allowed_peer_groups` or `allowed_neighbors` is non-empty, a best

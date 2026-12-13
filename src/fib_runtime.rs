@@ -662,18 +662,54 @@ fn kernel_route_drift_wakes(
                     })
                 })
         }
+        KernelRouteEventKind::LinkUp => event.oif.is_some_and(|oif| {
+            owned.routes.values().any(|route| {
+                route.target.next_hops.iter().any(|nh| {
+                    is_scoped_ipv6_link_local(nh) && nh.scope.is_some_and(|s| s.ifindex == oif)
+                })
+            })
+        }),
     }
 }
 
-/// Held routes whose unscoped next-hop falls within a kernel route event's
-/// prefix. Route notifications are only reachability hints: both NEW and DEL,
-/// and every table/protocol/type/metric, are accepted. The next reconcile still
-/// applies the complete desired route and lets Linux decide whether resolution
-/// is now possible.
+fn is_scoped_ipv6_link_local(next_hop: &FibNextHop) -> bool {
+    next_hop.scope.is_some()
+        && matches!(next_hop.addr, IpAddr::V6(addr) if addr.is_unicast_link_local())
+}
+
+/// Held routes whose next-hop may now be installable because of `event`:
+/// - Unscoped next hops match any route notification (`New` or `Del`, any
+///   table/protocol/type/metric) whose prefix contains `next_hop.addr`.
+/// - Scoped IPv6 link-local next hops match `New` route notifications whose
+///   prefix contains `next_hop.addr` and whose `RTA_OIF` matches the hold's
+///   scope `ifindex` (for example `fe80::/64 dev X` on link-up), or `LinkUp`
+///   notifications whose interface index matches the hold's scope `ifindex`
+///   (covering interfaces that emit no `fe80::/64` route on link-up, such as
+///   `addrgenmode none`).
 fn matching_unresolved_holds(
     event: &KernelRouteEvent,
     unresolved: &UnresolvedHolds,
 ) -> BTreeSet<FibRouteKey> {
+    if event.kind == KernelRouteEventKind::LinkUp {
+        let Some(oif) = event.oif else {
+            return BTreeSet::new();
+        };
+        return unresolved
+            .routes
+            .iter()
+            .filter_map(|(key, held)| {
+                held.route
+                    .target
+                    .next_hops
+                    .iter()
+                    .any(|next_hop| {
+                        is_scoped_ipv6_link_local(next_hop)
+                            && next_hop.scope.is_some_and(|scope| scope.ifindex == oif)
+                    })
+                    .then_some(*key)
+            })
+            .collect();
+    }
     let Some(prefix) = event.prefix else {
         return BTreeSet::new();
     };
@@ -685,7 +721,16 @@ fn matching_unresolved_holds(
                 .target
                 .next_hops
                 .iter()
-                .any(|next_hop| prefix_contains_addr(prefix, next_hop.addr))
+                .any(|next_hop| {
+                    if is_scoped_ipv6_link_local(next_hop) {
+                        event.kind == KernelRouteEventKind::New
+                            && event.oif.is_some()
+                            && event.oif == next_hop.scope.map(|scope| scope.ifindex)
+                            && prefix_contains_addr(prefix, next_hop.addr)
+                    } else {
+                        next_hop.scope.is_none() && prefix_contains_addr(prefix, next_hop.addr)
+                    }
+                })
                 .then_some(*key)
         })
         .collect()
@@ -3385,6 +3430,9 @@ fn is_next_hop_unresolved(op: &FibOp, error: &rtnetlink::Error) -> bool {
 
 #[cfg(target_os = "linux")]
 fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
+    if raw_errno == -libc::ENETDOWN {
+        return route.target.next_hops.iter().any(is_scoped_ipv6_link_local);
+    }
     match route.key.prefix {
         Prefix::V4(_) if raw_errno == -libc::ENETUNREACH => {
             route.target.next_hops.iter().all(|next_hop| {
@@ -8256,6 +8304,7 @@ metric = 200
             table_id,
             metric,
             prefix,
+            oif: None,
             protocol_is_bgp,
             route_type,
         }
@@ -9149,6 +9198,62 @@ metric = 200
             let event = drift_event(KernelRouteEventKind::New, 1000, 200, prefix, true);
             assert!(matching_unresolved_holds(&event, &held).is_empty());
         }
+    }
+
+    #[test]
+    fn scoped_link_local_hold_wakes_only_for_matching_oif_or_link_up() {
+        let mut route = fib_route(v6(64), ip("fe80::2"));
+        route.target = FibRouteTarget::from_set_with_best_hop(
+            FibNextHop::scoped(ip("fe80::2"), 7),
+            [FibNextHop::scoped(ip("fe80::2"), 7)],
+        );
+        let held = unresolved_with(route);
+        let fe80 = Prefix::V6(Ipv6Prefix::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+            64,
+        ));
+
+        // Matching fe80::/64 RTM_NEWROUTE on ifindex 7 wakes the hold.
+        let mut matching_route =
+            drift_event(KernelRouteEventKind::New, 254, 256, Some(fe80), false);
+        matching_route.oif = Some(7);
+        assert_eq!(
+            matching_unresolved_holds(&matching_route, &held),
+            BTreeSet::from([key(v6(64))])
+        );
+
+        // fe80::/64 on another interface (ifindex 8) or without oif wakes nothing.
+        let mut other_if = matching_route;
+        other_if.oif = Some(8);
+        assert!(matching_unresolved_holds(&other_if, &held).is_empty());
+        let mut missing_oif = matching_route;
+        missing_oif.oif = None;
+        assert!(matching_unresolved_holds(&missing_oif, &held).is_empty());
+
+        // RTM_DELROUTE on the same interface must not wake a scoped hold on link-down.
+        let mut del_same_if = matching_route;
+        del_same_if.kind = KernelRouteEventKind::Del;
+        assert!(matching_unresolved_holds(&del_same_if, &held).is_empty());
+
+        // LinkUp wakes only for the matching interface, never another interface.
+        let link_up_7 = KernelRouteEvent {
+            kind: KernelRouteEventKind::LinkUp,
+            table_id: 0,
+            metric: 0,
+            prefix: None,
+            oif: Some(7),
+            protocol_is_bgp: false,
+            route_type: KernelRouteType::Other,
+        };
+        assert_eq!(
+            matching_unresolved_holds(&link_up_7, &held),
+            BTreeSet::from([key(v6(64))])
+        );
+        let link_up_8 = KernelRouteEvent {
+            oif: Some(8),
+            ..link_up_7
+        };
+        assert!(matching_unresolved_holds(&link_up_8, &held).is_empty());
     }
 
     #[test]
@@ -10521,6 +10626,37 @@ metric = 200
             &link_local,
             -libc::EHOSTUNREACH
         ));
+        assert!(!next_hop_unresolved_for_raw_errno(
+            &link_local,
+            -libc::ENETDOWN
+        ));
+
+        // Scoped IPv6 link-local routes (both IPv6 and RFC 8950 IPv4-via-link-local)
+        // are Unresolved on ENETDOWN (device down), but stay Failed on ENODEV
+        // (deleted interface) or unreachable errnos.
+        for prefix in [v6(64), v4(24)] {
+            let mut scoped_ll = fib_route(prefix, ip("fe80::2"));
+            scoped_ll.target = FibRouteTarget::from_set_with_best_hop(
+                FibNextHop::scoped(ip("fe80::2"), 7),
+                [FibNextHop::scoped(ip("fe80::2"), 7)],
+            );
+            assert!(next_hop_unresolved_for_raw_errno(
+                &scoped_ll,
+                -libc::ENETDOWN
+            ));
+            assert!(!next_hop_unresolved_for_raw_errno(
+                &scoped_ll,
+                -libc::ENODEV
+            ));
+            assert!(!next_hop_unresolved_for_raw_errno(
+                &scoped_ll,
+                -libc::EHOSTUNREACH
+            ));
+            assert!(!next_hop_unresolved_for_raw_errno(
+                &scoped_ll,
+                -libc::ENETUNREACH
+            ));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -11699,6 +11835,139 @@ metric = 200
             "withdraw left link-local route installed"
         );
         assert!(owned.routes.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the link-local netns scenario keeps initial install, link down/up recovery, and shutdown drain together"
+    )]
+    async fn netns_general_unicast_fib_link_local_recovers_after_link_down_up() {
+        async fn wait_state(
+            rx: &mut watch::Receiver<Arc<Vec<FibRuntimeStatus>>>,
+            prefix: Prefix,
+            want: FibRuntimeState,
+        ) {
+            tokio::time::timeout(EVENT_WAKE_BUDGET, async {
+                loop {
+                    if rx
+                        .borrow()
+                        .iter()
+                        .any(|row| row.prefix == prefix && row.state == want)
+                    {
+                        return;
+                    }
+                    rx.changed().await.expect("status watch closed");
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for {prefix} to reach {want:?}; current={:?}",
+                    rx.borrow()
+                )
+            });
+        }
+
+        if !netns_gate() {
+            eprintln!(
+                "skipping: set EVPN_LINUX_NETNS=1 to run privileged link-local link-up FIB test"
+            );
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("ll-linkup");
+            setup_link_local_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_link_local_recovers_after_link_down_up",
+            );
+            return;
+        }
+
+        let v6_prefix = Prefix::V6(Ipv6Prefix::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 0),
+            64,
+        ));
+        let v6_text = "2001:db8:ffff::/64";
+        let v4_prefix = v4(24);
+        let v4_text = "203.0.113.0/24";
+        let scope_ifindex = ifindex("fib0");
+        let mut v6_route = scoped_route(v6_prefix, ip("fe80::2"), scope_ifindex);
+        v6_route.origin_type = RouteOrigin::Ibgp;
+        let mut v4_route = scoped_route(v4_prefix, ip("fe80::2"), scope_ifindex);
+        v4_route.origin_type = RouteOrigin::Ibgp;
+
+        // Static RIB serving the two iBGP link-local routes: no RIB events are
+        // ever emitted after startup, proving recovery comes solely from kernel
+        // notifications rather than RIB activity or the 30 s periodic backstop.
+        let rib_tx = rib_with_routes(vec![v6_route, v4_route]);
+        let metrics = metrics();
+        let fib = LinuxUnicastFib::connect(metrics.clone()).expect("LinuxUnicastFib::connect");
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let shutdown = CancellationToken::new();
+        let handle = spawn_with_fib(
+            config(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics,
+            status_tx,
+            event_tx,
+            shutdown.clone(),
+            None,
+        );
+
+        // 1. Both routes install initially.
+        wait_state(&mut status_rx, v6_prefix, FibRuntimeState::Installed).await;
+        wait_state(&mut status_rx, v4_prefix, FibRuntimeState::Installed).await;
+        assert!(route_show_v6(1000, v6_text).contains("via fe80::2"));
+        assert!(route_show(1000, v4_text).contains("via inet6 fe80::2"));
+
+        // 2. Link down while iBGP session stays up (no RIB withdrawal): kernel
+        // deletes the routes; the actor reacts to RTM_DELROUTE, hits ENETDOWN,
+        // and holds both scoped link-local routes as Unresolved (not Failed).
+        run("ip", &["link", "set", "fib0", "down"]);
+        wait_state(&mut status_rx, v6_prefix, FibRuntimeState::Unresolved).await;
+        wait_state(&mut status_rx, v4_prefix, FibRuntimeState::Unresolved).await;
+        assert_eq!(route_show_v6(1000, v6_text).trim(), "");
+        assert_eq!(route_show(1000, v4_text).trim(), "");
+
+        // 3. Link back up (no RIB event): both IPv6 and IPv4-via-link-local
+        // routes must be reinstalled well within EVENT_WAKE_BUDGET (5 s),
+        // ahead of the 30 s periodic pass.
+        run("ip", &["link", "set", "fib0", "up"]);
+        wait_state(&mut status_rx, v6_prefix, FibRuntimeState::Installed).await;
+        wait_state(&mut status_rx, v4_prefix, FibRuntimeState::Installed).await;
+        let v6_back = route_show_v6(1000, v6_text);
+        assert!(
+            v6_back.contains("via fe80::2") && v6_back.contains("dev fib0"),
+            "IPv6 link-local route missing after link-up: {v6_back}"
+        );
+        let v4_back = route_show(1000, v4_text);
+        assert!(
+            v4_back.contains("via inet6 fe80::2") && v4_back.contains("dev fib0"),
+            "IPv4-via-link-local route missing after link-up: {v4_back}"
+        );
+
+        // 4. Repeat with addrgenmode none so link-up emits no fe80::/64 route
+        // notification — RTNLGRP_LINK must still wake the holds within budget.
+        run("ip", &["link", "set", "fib0", "addrgenmode", "none"]);
+        run("ip", &["link", "set", "fib0", "down"]);
+        wait_state(&mut status_rx, v6_prefix, FibRuntimeState::Unresolved).await;
+        wait_state(&mut status_rx, v4_prefix, FibRuntimeState::Unresolved).await;
+        run("ip", &["link", "set", "fib0", "up"]);
+        wait_state(&mut status_rx, v6_prefix, FibRuntimeState::Installed).await;
+        wait_state(&mut status_rx, v4_prefix, FibRuntimeState::Installed).await;
+        assert!(route_show_v6(1000, v6_text).contains("via fe80::2"));
+        assert!(route_show(1000, v4_text).contains("via inet6 fe80::2"));
+
+        shutdown.cancel();
+        handle.shutdown().await;
+        assert_eq!(route_show_v6(1000, v6_text).trim(), "");
+        assert_eq!(route_show(1000, v4_text).trim(), "");
     }
 
     #[cfg(target_os = "linux")]

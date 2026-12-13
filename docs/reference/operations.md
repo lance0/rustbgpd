@@ -3600,7 +3600,7 @@ FIB runtime. The actor is still default-off; configure at least one
 |--------|-------------------|
 | `bgp_fib_routes_installed_total` | Configured-table routes successfully installed or replaced in the Linux kernel |
 | `bgp_fib_routes_withdrawn_total` | Daemon-owned configured-table routes successfully removed from the kernel |
-| `bgp_fib_routes_unresolved` | Current desired Add/Replace rows held after Linux returned the family-specific route-level unreachable errno for a target made entirely of unscoped, same-family, non-link-local next hops; one uncovered ECMP member can hold the whole route, and relevant route events plus the periodic reconcile trigger retries |
+| `bgp_fib_routes_unresolved` | Current desired Add/Replace rows held after Linux returned the family-specific route-level unreachable errno for an unscoped, same-family, non-link-local target, or `ENETDOWN` for a target with a scoped IPv6 link-local next hop on a down interface; one uncovered ECMP member can hold the whole route, and relevant route/link-up events plus the periodic reconcile trigger retries |
 | `bgp_fib_routes_rejected_total{reason="foreign_route_exists"}` | Desired route suppressed because a kernel row already exists at the same table / metric / prefix and is not daemon-owned |
 | `bgp_fib_routes_rejected_total{reason="owned_route_drifted"}` | A row rustbgpd previously owned was externally changed; rustbgpd released ownership and preserved the live kernel row |
 | `bgp_fib_routes_rejected_total{reason="next_hop_family_unsupported"}` | Desired route suppressed because the table family and BGP next-hop family do not match |
@@ -3617,7 +3617,7 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_dataplane_reconcile_planning_failures_total{actor="general_fib",reason}` | Pre-kernel planning aborts; the last successful status snapshot and all kernel/ownership state remain unchanged |
 | `bgp_fib_consecutive_planning_failures` | Consecutive pre-kernel planning failures, capped at 3. A complete plan for the active tables clears the gauge, even if a later kernel operation fails. No configured tables and no owned routes also clears it. Cancellation, a failed receipt write or a rejected table edit cannot clear the streak |
 | `bgp_kernel_route_notify_dropped_total{actor,reason="channel_full"}` | Kernel route-event wake feed dropped an event before the FIB or BLACKHOLE reconciler could consume it; periodic reconcile remains the repair backstop |
-| `bgp_kernel_route_notify_subscription_failures_total{actor,group}` | The FIB or BLACKHOLE reconciler failed to subscribe to an IPv4/IPv6 route multicast group and is running with periodic-only kernel-drift repair |
+| `bgp_kernel_route_notify_subscription_failures_total{actor,group}` | The FIB or BLACKHOLE reconciler failed to subscribe to an IPv4/IPv6 route or link (`general_fib` only) multicast group and is running with degraded kernel-drift / link-up repair (periodic backstop still applies) |
 | `bgp_netlink_subscription_overruns_total{actor}` | The kernel reported a receive-buffer overrun to the `link_carrier`, `general_fib`, `blackhole_discard`, `fast_external_failover`, or `evpn` NETLINK_ROUTE actor. Each increment is one overrun notification—not a count of lost events—and proves only that one or more multicast events may have been lost. The `evpn` socket carries neighbor, link and route events, so its count alone does not show that a MAC event was lost |
 | `bgp_session_notification_outstanding` | Current lossless session notifications from sender entry through successful PeerManager dequeue. This includes synchronous in-flight reservations plus queued notifications; handling occurs after the value is decremented. |
 | `bgp_session_notification_outstanding_high_watermark` | Monotonic daemon-lifetime high-water mark of that outstanding population. It resets only when the daemon restarts and is not an exact per-flap or per-round peak. |
@@ -5262,10 +5262,12 @@ for sampled `route_limit_exceeded` rows.
   the current best route.
 - `unresolved` / `next_hop_unresolved`: Linux returned the family-specific
   route-level unreachable errno while applying a target made entirely of
-  unscoped, same-family, non-link-local next hops. One uncovered ECMP member can
-  therefore hold the whole route. The desired row is held without counting a
-  rejection/failure; relevant kernel route events and the 30-second periodic
-  reconcile retry it.
+  unscoped, same-family, non-link-local next hops, or `ENETDOWN` while applying
+  a target containing a scoped IPv6 link-local next hop whose output interface
+  is down (a deleted interface returning `ENODEV` stays `failed`). One
+  uncovered ECMP member can therefore hold the whole route. The desired row is
+  held without counting a rejection/failure; matching kernel route or link-up
+  events and the 30-second periodic reconcile retry it.
   Withdrawal, target change, foreign-row appearance, or owned drift clears the
   stale hold.
 - `rejected` / `foreign_route_exists`: a kernel row already exists at the
