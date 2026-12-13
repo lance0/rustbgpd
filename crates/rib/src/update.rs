@@ -4473,7 +4473,8 @@ pub enum RibUpdate {
         families: Vec<(Afi, Safi)>,
         /// Metadata-only operation token; cancellation suppresses completion.
         replay: Arc<rustbgpd_bmp::BmpReplay>,
-        /// Acknowledges scheduling, not socket or collector completion.
+        /// Acknowledges scheduling, not socket or collector completion. Sent
+        /// before the first replayed table.
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     },
     /// Force re-emission of all currently-advertised routes to a peer
@@ -4732,6 +4733,13 @@ pub enum RibUpdate {
         advertised_to: Option<PeerId>,
         srv6_argument_companion: Option<EvpnRouteKey>,
         reply: oneshot::Sender<ExplainEvpnRoute>,
+    },
+    /// Type 2 best paths for the MAC originator. Excludes the daemon's
+    /// own MACs by owner, even during a change of local VTEP address.
+    /// API-injected routes still participate in remote-site detection.
+    QueryEvpnRemoteMacs {
+        /// Response channel.
+        reply: oneshot::Sender<Vec<EvpnRibRoute>>,
     },
     /// Query EVPN routes from the Loc-RIB (RFC 7432).
     QueryEvpnRoutes {
@@ -5308,6 +5316,7 @@ impl RibUpdate {
             | Self::QueryReceivedFlowSpecRoutesPage { .. }
             | Self::ExplainEvpnRoute { .. }
             | Self::QueryEvpnRoutes { .. }
+            | Self::QueryEvpnRemoteMacs { .. }
             | Self::QueryEvpnSessionsSynced { .. }
             | Self::QueryEvpnEsSnapshot { .. }
             | Self::QueryEvpnRoutesPage { .. }

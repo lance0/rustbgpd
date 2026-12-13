@@ -140,11 +140,13 @@ pub struct PeerConfig {
 }
 
 impl Default for PeerConfig {
-    /// Defaults suitable for a plain IPv4-unicast eBGP peer with no optional
-    /// capabilities negotiated: zero ASNs, an unspecified router ID, a 90s
-    /// hold time, a 120s connect-retry, an empty family set, and every
-    /// optional feature disabled. `Ipv4Addr` has no `Default`, so this is
-    /// written by hand.
+    /// Blank baseline configuration: zero ASNs, an unspecified router ID, a 90s
+    /// hold time, a 120s connect-retry, an empty `families` list, and every
+    /// optional feature disabled. Callers constructing a `PeerConfig` from
+    /// `Default` must populate `families` before opening a session (otherwise
+    /// OPEN negotiation rejects with Unsupported Capability); use
+    /// [`PeerConfig::new`] for a ready-to-use IPv4-unicast eBGP peer.
+    /// `Ipv4Addr` has no `Default`, so this is written by hand.
     fn default() -> Self {
         Self {
             local_asn: 0,
@@ -177,16 +179,18 @@ impl PeerConfig {
     /// Construct a `PeerConfig` for an IPv4-unicast eBGP peer with default
     /// optional settings.
     ///
-    /// Because `PeerConfig` is `#[non_exhaustive]`, external crates cannot
-    /// build it with a struct literal; use this constructor and then set any
-    /// optional fields in place (the fields are `pub`). The remaining fields
-    /// take their [`Default`] values.
+    /// Sets `families` to `[(Afi::Ipv4, Safi::Unicast)]`. Because `PeerConfig`
+    /// is `#[non_exhaustive]`, external crates cannot build it with a struct
+    /// literal; use this constructor and then set any optional fields in place
+    /// (the fields are `pub`). The remaining fields take their [`Default`]
+    /// values.
     #[must_use]
     pub fn new(local_asn: u32, remote_asn: u32, local_router_id: Ipv4Addr) -> Self {
         Self {
             local_asn,
             remote_asn,
             local_router_id,
+            families: vec![(Afi::Ipv4, Safi::Unicast)],
             ..Default::default()
         }
     }

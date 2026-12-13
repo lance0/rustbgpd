@@ -1603,10 +1603,12 @@ traffic, because the reset clears the entire cached peer inventory.
 Eligible collectors have a `monitor` list that includes `rib_out_post` and
 omits `rib_in_pre` (for example `monitor = ["rib_out_post"]`; the default
 `["rib_in_pre"]` is not eligible).
-Before replay, each receives a monitoring-only Peer Down (reason 5) followed
-by the current Peer Up, clearing its previous peer inventory. The BGP session
+Enrollment selects connected collectors without clearing their inventory.
+Once the RIB accepts the replay, each still-connected enrolled collector
+receives a monitoring-only Peer Down (reason 5) followed by the current Peer
+Up, clearing its previous peer inventory before replay rows. The BGP session
 stays established. Mixed inbound/outbound collectors are excluded because
-this operation cannot rebuild their inbound inventory. After enrollment,
+this operation cannot rebuild their inbound inventory. After submission to the RIB,
 ordinary initial-table and peer-refresh unicast EoRs are not mirrored for the
 rest of this BGP writer generation, including for collectors excluded from
 enrollment. The actual BGP EoRs are still sent. Further complete BMP boundaries require
@@ -1634,14 +1636,22 @@ no eligible connected `rib_out_post` collector,
 or an export gate that prevents complete replay return `FAILED_PRECONDITION`.
 A replay that runs out of its five-second budget returns `INTERNAL`.
 
-A failure before the monitoring reset leaves the collector's view unchanged.
-That includes a RIB queue that stays full for the whole budget, a collector
-that is not eligible, and another active replay. After the reset, the replay
-can still fail: the RIB can refuse it, for example while an End-of-RIB is
-withheld, or answer too late. The collector's view of this neighbor is then
-empty until a replay succeeds or a new BGP session starts. The error says the
-view may be empty whenever the daemon cannot rule that out, which includes
-every timeout. Repeat the replay.
+A RIB refusal, for example while an End-of-RIB is withheld or the outbound
+queue is full, leaves the collector's inventory intact. The session does not
+request a reset if its wait for the RIB times out. A timeout at the RPC
+caller can still race an accepted reset, and a reset can fail after Peer
+Down. **Repeat the replay after a timeout or an error that says the view may
+be empty.** Until a replay succeeds or a new session starts, ordinary traffic
+alone does not prove a complete view.
+
+Only the BMP copies wait for the RIB's answer. After the writer sends the
+replay End-of-RIBs, later BGP UPDATEs continue even if the BMP reset has
+not answered. Their copies wait behind the replay's terminal BMP markers.
+On refusal or timeout before reset, the collector still
+sees those UPDATEs in order as live traffic, without a terminal replay EoR.
+If half of the BMP event queue, which all neighbors share, is in use while a
+copy waits, the session cancels the replay and releases its copies so that
+other neighbors keep room.
 
 Later writer, peer, or collector generation failures suppress terminal BMP
 completion for affected streams. Absence of terminal BMP EoRs is incomplete
@@ -2666,8 +2676,10 @@ once the peer refreshes the rule. In the advertised view, FlowSpec distribution
 commits the updated best route without an identical-attribute skip, so an
 advertised FlowSpec row reports `stale: true` as soon as the source peer enters
 GR and `llgr_stale: true` after LLGR promotion (unlike an already-advertised
-EVPN row, which keeps what was sent on the wire during GR until `LLGR_STALE`
-triggers re-advertisement).
+EVPN row, which keeps what was sent on the wire during GR until LLGR promotion
+triggers re-advertisement). In every family's advertised view, `llgr_stale` is
+also true for a route that arrived already carrying the `LLGR_STALE` community,
+even when export policy removes it: the peer is still sent a stale route.
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -3038,10 +3050,12 @@ across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
 `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. In the
 selected and received views both clear once the peer refreshes the route.
 `ListAdvertisedEvpnRoutes` shows each row as it was when last sent, and a
-change of stale state alone does not re-send a route. An already-advertised
+change of GR stale state alone does not re-send a route. An already-advertised
 row therefore stays `stale: false` during GR, and updates to
-`llgr_stale: true` on LLGR promotion, when the added `LLGR_STALE` community
-triggers a re-advertisement. A row first advertised during GR, for example to
+`llgr_stale: true` on LLGR promotion, which triggers a re-advertisement even
+when export policy removes the added `LLGR_STALE` community. The advertised
+view also reports `llgr_stale: true` for a route that arrived already carrying
+that community. A row first advertised during GR, for example to
 a peer that joined then, keeps `stale: true` after a refresh with unchanged
 attributes, until the route is next re-sent or withdrawn.
 

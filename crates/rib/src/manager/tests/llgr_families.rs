@@ -2019,3 +2019,655 @@ async fn reflector_does_not_propagate_received_llgr_stale_over_fresh_path() {
         handle.await.unwrap();
     }
 }
+
+fn strip_llgr_stale_export_policy() -> PolicyChain {
+    use rustbgpd_policy::{Policy, PolicyAction, PolicyStatement, RouteModifications};
+    PolicyChain::new(vec![Policy {
+        entries: vec![PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: PolicyAction::Permit,
+            match_community: vec![],
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            match_evpn_route_type: None,
+            modifications: RouteModifications {
+                communities_remove: vec![rustbgpd_wire::COMMUNITY_LLGR_STALE],
+                ..RouteModifications::default()
+            },
+        }],
+        default_action: PolicyAction::Permit,
+    }])
+}
+
+async fn llgr_ibgp_peer_up_with_policy(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    sendable: Vec<(Afi, Safi)>,
+    export_policy: PolicyChain,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out_tx, out_rx) = mpsc::channel(64);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer,
+        peer_asn: 65001,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        outbound_tx: out_tx,
+        export_policy: Some(export_policy),
+        sendable_families: sendable,
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    })
+    .await
+    .unwrap();
+    out_rx
+}
+
+#[tokio::test]
+async fn export_policy_cannot_strip_llgr_stale_from_received_tagged_route_unicast_and_ipv6() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut out_rx = llgr_ibgp_peer_up_with_policy(
+        &tx,
+        target,
+        vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+        strip_llgr_stale_export_policy(),
+    )
+    .await;
+    drain_eor(&mut out_rx).await;
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+
+    let v4_prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let v6_prefix = Ipv6Prefix::new("2001:db8:42::".parse().unwrap(), 48);
+    let mut v4_route = make_route(v4_prefix, Ipv4Addr::new(10, 0, 0, 1));
+    let mut v6_route = make_v6_route(v6_prefix, "2001:db8::1".parse().unwrap());
+    set_peer(&mut v4_route, source);
+    set_peer(&mut v6_route, source);
+    let v4_prefix = Prefix::V4(v4_prefix);
+    let v6_prefix = Prefix::V6(v6_prefix);
+    for route in [&mut v4_route, &mut v6_route] {
+        // Received already tagged from an upstream helper: local flag is false.
+        assert!(!route.is_llgr_stale);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_LLGR_STALE,
+            ]));
+        });
+    }
+
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![v4_route, v6_route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+
+    let update = fixture_delivery(out_rx.recv()).await.unwrap();
+    assert_eq!(update.announce.len(), 2);
+    for staged in update.announce.iter() {
+        assert!(
+            staged.is_llgr_stale,
+            "staged {:?} must preserve pre-policy LLGR staleness after policy strips 65535:6",
+            staged.prefix
+        );
+    }
+
+    // Explain must not claim LLGR_STALE was removed and must note wire enforcement.
+    for prefix in [v4_prefix, v6_prefix] {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(RibUpdate::ExplainAdvertisedRoute {
+            peer: target,
+            prefix,
+            rd: None,
+            labeled: false,
+            source: None,
+            reply: reply_tx,
+        })
+        .await
+        .unwrap();
+        let explain = reply_rx.await.unwrap().unwrap();
+        assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+        assert!(
+            !explain
+                .modifications
+                .communities_remove
+                .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
+            "explain must not claim LLGR_STALE is removed on a stale route"
+        );
+        let llgr_gate = explain
+            .gates
+            .iter()
+            .find(|g| g.gate == "llgr")
+            .expect("llgr gate present");
+        assert!(
+            llgr_gate.detail.contains("LLGR_STALE")
+                && llgr_gate.detail.contains("NO_EXPORT")
+                && llgr_gate.detail.contains("LOCAL_PREF 0"),
+            "unexpected llgr gate detail: {}",
+            llgr_gate.detail
+        );
+    }
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_to_stale_transition_reannounces_when_export_policy_strips_llgr_stale() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut out_rx = llgr_ibgp_peer_up_with_policy(
+        &tx,
+        target,
+        ipv4_sendable(),
+        strip_llgr_stale_export_policy(),
+    )
+    .await;
+    drain_eor(&mut out_rx).await;
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let mut fresh = make_route(prefix, Ipv4Addr::new(10, 0, 0, 1));
+    set_peer(&mut fresh, source);
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![fresh.clone()],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let first = fixture_delivery(out_rx.recv()).await.unwrap();
+    assert_eq!(first.announce.len(), 1);
+    assert!(!first.announce[0].is_llgr_stale);
+
+    // Same route now arrives carrying LLGR_STALE; export policy removes 65535:6,
+    // leaving post-policy attributes identical to `fresh`. It MUST still re-announce.
+    let mut stale = fresh;
+    AttrSet::edit(&mut stale.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ]));
+    });
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![stale],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+
+    let second = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .expect("fresh -> stale must re-announce even when policy strips LLGR_STALE")
+        .unwrap();
+    assert_eq!(second.announce.len(), 1);
+    assert!(second.announce[0].is_llgr_stale);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn evpn_export_policy_cannot_strip_llgr_stale_and_reannounces_fresh_to_stale() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 0, 0, 254)),
+        BgpMetrics::new(),
+    );
+    let handle = tokio::spawn(manager.run());
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut out_rx = llgr_ibgp_peer_up_with_policy(
+        &tx,
+        target,
+        vec![(Afi::L2Vpn, Safi::Evpn)],
+        strip_llgr_stale_export_policy(),
+    )
+    .await;
+    drain_eor(&mut out_rx).await;
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+
+    let evpn_fresh = make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), 100);
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![evpn_fresh.clone()],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let first = fixture_delivery(out_rx.recv()).await.unwrap();
+    assert_eq!(first.evpn_announce.len(), 1);
+    assert!(!first.evpn_announce[0].is_llgr_stale);
+
+    let mut evpn_stale = evpn_fresh;
+    AttrSet::edit(&mut evpn_stale.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ]));
+    });
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![evpn_stale],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .expect("EVPN fresh -> stale must re-announce when policy strips LLGR_STALE")
+        .unwrap();
+    assert_eq!(second.evpn_announce.len(), 1);
+    assert!(second.evpn_announce[0].is_llgr_stale);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn vpn_export_policy_cannot_strip_llgr_stale_and_reannounces_fresh_to_stale() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 0, 0, 254)),
+        BgpMetrics::new(),
+    );
+    let handle = tokio::spawn(manager.run());
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut out_rx = llgr_ibgp_peer_up_with_policy(
+        &tx,
+        target,
+        vec![(Afi::Ipv4, Safi::MplsVpn)],
+        strip_llgr_stale_export_policy(),
+    )
+    .await;
+    drain_eor(&mut out_rx).await;
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+
+    let vpn_fresh = crate::route::VpnRibRoute {
+        nlri: rustbgpd_wire::VpnNlri {
+            labels: vec![rustbgpd_wire::MplsLabelEntry::try_new(100, 0, true).unwrap()],
+            route_distinguisher: rustbgpd_wire::RouteDistinguisher([0, 0, 0xFD, 0xE9, 0, 0, 0, 1]),
+            prefix: rustbgpd_wire::VpnPrefix::V4 {
+                addr: Ipv4Addr::new(198, 51, 100, 0),
+                len: 24,
+            },
+        },
+        next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: source,
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+        ]),
+        received_at: std::time::Instant::now(),
+        origin_type: crate::RouteOrigin::Ibgp,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+    };
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![vpn_fresh.clone()],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let first_vpn = fixture_delivery(out_rx.recv()).await.unwrap();
+    assert_eq!(first_vpn.vpn_announce.len(), 1);
+    assert!(!first_vpn.vpn_announce[0].is_llgr_stale);
+
+    let mut vpn_stale = vpn_fresh;
+    AttrSet::edit(&mut vpn_stale.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ]));
+    });
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![vpn_stale],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let second_vpn = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .expect("VPNv4 fresh -> stale must re-announce when policy strips LLGR_STALE")
+        .unwrap();
+    assert_eq!(second_vpn.vpn_announce.len(), 1);
+    assert!(second_vpn.vpn_announce[0].is_llgr_stale);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// One received UPDATE carrying one route of `family`, tagged `LLGR_STALE` on
+/// request. `FlowSpec`, labeled, BGP-LS, RTC and VPN share this shape.
+fn llgr_family_update(family: (Afi, Safi), tagged: bool) -> RibUpdate {
+    let address = Ipv4Addr::new(10, 0, 0, 1);
+    let peer = peer_v4(address);
+    let tag = |attributes: &mut std::sync::Arc<AttrSet>| {
+        if tagged {
+            AttrSet::edit(attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![
+                    rustbgpd_wire::COMMUNITY_LLGR_STALE,
+                ]));
+            });
+        }
+    };
+    match family {
+        (Afi::Ipv4, Safi::MplsVpn) => {
+            let mut route = make_vpn_rib_route(address, 31, 100, 100);
+            tag(&mut route.attributes);
+            RibUpdate::VpnRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![route],
+                withdrawn: vec![],
+            }
+        }
+        (Afi::Ipv4, Safi::LabeledUnicast) => {
+            let mut route = make_labeled_rib_route(address, 31, 100, 100);
+            tag(&mut route.attributes);
+            RibUpdate::LabeledRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![route],
+                withdrawn: vec![],
+            }
+        }
+        (Afi::BgpLs, _) => {
+            let mut route = make_bgpls_route(address, 1, 100);
+            tag(&mut route.attributes);
+            RibUpdate::BgpLsRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![route],
+                withdrawn: vec![],
+            }
+        }
+        (Afi::Ipv4, Safi::RtConstrain) => {
+            let mut route = make_rtc_rib_route(address, 100, 100);
+            tag(&mut route.attributes);
+            RibUpdate::RtcRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![route],
+                withdrawn: vec![],
+            }
+        }
+        (Afi::Ipv4, Safi::FlowSpec) => {
+            let mut route = crate::test_support::make_flowspec_route(address);
+            tag(&mut route.attributes);
+            RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![],
+                withdrawn: vec![],
+                flowspec_announced: vec![route],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            }
+        }
+        other => unreachable!("no fixture for {other:?}"),
+    }
+}
+
+/// Toward a target whose export policy strips `LLGR_STALE`, every family
+/// re-announces fresh to stale and stale to fresh, and stages the pre-policy
+/// staleness. The single-best and Add-Path stagers are separate code.
+#[tokio::test]
+async fn stripped_llgr_stale_reannounces_both_transitions_in_every_family() {
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    let labeled = (Afi::Ipv4, Safi::LabeledUnicast);
+    for (family, add_path) in [
+        (vpn, true),
+        (labeled, false),
+        (labeled, true),
+        ((Afi::Ipv4, Safi::FlowSpec), false),
+        ((Afi::BgpLs, Safi::BgpLs), false),
+        ((Afi::Ipv4, Safi::RtConstrain), false),
+    ] {
+        let (tx, rx) = mpsc::channel(64);
+        let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 254));
+        let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+        let handle = tokio::spawn(manager.run());
+
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        tx.send(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 0,
+            peer: peer_v4(Ipv4Addr::new(10, 0, 0, 2)),
+            peer_asn: 65001,
+            peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+            outbound_tx: out_tx,
+            export_policy: Some(strip_llgr_stale_export_policy()),
+            sendable_families: vec![family],
+            is_ebgp: false,
+            route_reflector_client: true,
+            orr_vantage: None,
+            add_path_send_families: if add_path {
+                add_path_limits([family], 2)
+            } else {
+                vec![]
+            },
+            add_path_send_max: if add_path { 2 } else { 0 },
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        })
+        .await
+        .unwrap();
+        drain_until_eor(&mut out_rx, family).await;
+        tx.send(registering_peer_up(peer_v4(Ipv4Addr::new(10, 0, 0, 1)), 0))
+            .await
+            .unwrap();
+
+        for tagged in [false, true, false] {
+            tx.send(llgr_family_update(family, tagged)).await.unwrap();
+            let update = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{family:?} add_path={add_path} tagged={tagged}: not re-announced")
+                })
+                .unwrap();
+            let update = delivered(update);
+            let staged: Vec<bool> = (update.vpn_announce.iter().map(|r| r.is_llgr_stale))
+                .chain(update.labeled_announce.iter().map(|r| r.is_llgr_stale))
+                .chain(update.flowspec_announce.iter().map(|r| r.is_llgr_stale))
+                .chain(update.bgpls_announce.iter().map(|r| r.is_llgr_stale))
+                .chain(update.rtc_announce.iter().map(|r| r.is_llgr_stale))
+                .collect();
+            assert_eq!(staged, [tagged], "{family:?} add_path={add_path}");
+        }
+        drop(tx);
+        handle.await.unwrap();
+    }
+}
+
+/// Transport also rewrites a route that is stale only because export policy
+/// added `LLGR_STALE`, so explain reports the same form: `LOCAL_PREF 0` and
+/// `NO_EXPORT` toward a non-LLGR iBGP peer, whatever the policy set.
+#[tokio::test]
+async fn explain_reports_the_wire_form_for_policy_added_llgr_stale() {
+    use rustbgpd_wire::{COMMUNITY_LLGR_STALE as STALE, COMMUNITY_NO_EXPORT as NO_EXPORT};
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    for (source_tagged, remove, add, llgr_peer, is_ebgp, rewritten) in [
+        (false, vec![], vec![STALE], false, false, true),
+        (
+            false,
+            vec![STALE, NO_EXPORT],
+            vec![STALE],
+            false,
+            false,
+            true,
+        ),
+        (true, vec![STALE], vec![STALE], false, false, true),
+        (true, vec![STALE, NO_EXPORT], vec![], false, false, true),
+        (false, vec![STALE], vec![], false, false, false),
+        (false, vec![], vec![STALE], true, false, false),
+        (false, vec![], vec![STALE], false, true, false),
+    ] {
+        let case = format!(
+            "tagged={source_tagged} remove={remove:?} add={add:?} llgr={llgr_peer} ebgp={is_ebgp}"
+        );
+        let (tx, rx) = mpsc::channel(64);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let handle = tokio::spawn(manager.run());
+        let mut policy = strip_llgr_stale_export_policy();
+        let modifications = &mut policy.policies[0].policy.entries[0].modifications;
+        modifications.set_local_pref = Some(200);
+        modifications.communities_remove = remove;
+        modifications.communities_add.clone_from(&add);
+
+        let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+        let llgr = if llgr_peer { vec![family] } else { vec![] };
+        let _out = llgr_gate_peer_up(&tx, target, vec![family], is_ebgp, llgr, None).await;
+        let (reply, installed) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPolicy {
+            peer: target,
+            expected_registration: None,
+            export_policy: Some(policy),
+            reply,
+        })
+        .await
+        .unwrap();
+        installed.await.unwrap().unwrap();
+
+        let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+        tx.send(registering_peer_up(source, 0)).await.unwrap();
+        let mut route = make_route(prefix, Ipv4Addr::new(10, 0, 0, 1));
+        set_peer(&mut route, source);
+        if source_tagged {
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![STALE]));
+            });
+        }
+        tx.send(lifecycle::test_routes_received(source, vec![route]))
+            .await
+            .unwrap();
+
+        let (reply, explained) = oneshot::channel();
+        tx.send(RibUpdate::ExplainAdvertisedRoute {
+            peer: target,
+            prefix: Prefix::V4(prefix),
+            rd: None,
+            labeled: false,
+            source: None,
+            reply,
+        })
+        .await
+        .unwrap();
+        let explain = explained.await.unwrap().unwrap();
+        assert_eq!(
+            explain.decision,
+            crate::update::ExplainDecision::Advertise,
+            "{case}"
+        );
+        let mods = &explain.modifications;
+        let expected_local_pref = if rewritten { 0 } else { 200 };
+        assert_eq!(mods.set_local_pref, Some(expected_local_pref), "{case}");
+        assert_eq!(
+            mods.communities_add.contains(&NO_EXPORT),
+            rewritten,
+            "{case}"
+        );
+        let stale = source_tagged || !add.is_empty();
+        assert_eq!(mods.communities_remove.contains(&STALE), !stale, "{case}");
+        assert!(
+            !rewritten || !mods.communities_remove.contains(&NO_EXPORT),
+            "{case}"
+        );
+        let gate = explain
+            .gates
+            .iter()
+            .find(|step| step.gate == "llgr")
+            .unwrap();
+        assert_eq!(
+            gate.detail.contains("LOCAL_PREF 0"),
+            rewritten,
+            "{case}: {}",
+            gate.detail
+        );
+        drop(tx);
+        handle.await.unwrap();
+    }
+}
