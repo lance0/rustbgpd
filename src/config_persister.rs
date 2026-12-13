@@ -57,7 +57,10 @@ pub enum ConfigMutation {
         oneshot::Sender<Result<(), String>>,
     ),
     /// Publish the staged snapshot: rename it into place and adopt it.
-    CommitStagedConfig(oneshot::Sender<ConfigPersistCommitOutcome>),
+    CommitStagedConfig(
+        oneshot::Sender<ConfigPersistCommitOutcome>,
+        Option<Arc<str>>,
+    ),
     /// Drop the staged snapshot. The caller's runtime change did not land, so
     /// neither may the write.
     DiscardStagedConfig,
@@ -171,7 +174,7 @@ impl ConfigPersister {
         // History remains best-effort; the accepted config file is authority.
         let (mut persister, ()) = self
             .off_runtime(move |p| {
-                p.record_current_history(p.current.read_mtime());
+                p.record_current_history(p.current.read_mtime(), Some(""));
                 drop(boot_permit);
             })
             .await;
@@ -205,14 +208,16 @@ impl ConfigPersister {
                         .await;
                     let _ = ack.send(result);
                 }
-                ConfigMutation::CommitStagedConfig(ack) => {
+                ConfigMutation::CommitStagedConfig(ack, principal) => {
                     #[cfg(debug_assertions)]
                     let drop_ack = rustbgpd_api::runtime_config_settlement::settlement_test_control::persister_checkpoint(
                         rustbgpd_api::runtime_config_settlement::settlement_test_control::Checkpoint::StagedCommitBeforePublish,
                     )
                     .await;
                     let result;
-                    (persister, result) = persister.off_runtime(Self::commit_staged).await;
+                    (persister, result) = persister
+                        .off_runtime(move |p| p.commit_staged(principal.as_deref()))
+                        .await;
                     #[cfg(not(debug_assertions))]
                     let drop_ack = false;
                     if !drop_ack {
@@ -234,7 +239,7 @@ impl ConfigPersister {
                             // The mtime of the bytes the reload read, not the
                             // file's mtime now: a save that landed during the
                             // reload is still pending.
-                            p.record_current_history(p.current.read_mtime());
+                            p.record_current_history(p.current.read_mtime(), Some(""));
                         })
                         .await;
                     let _ = adopted.send(());
@@ -338,7 +343,7 @@ impl ConfigPersister {
     }
 
     /// Publish the staged candidate and adopt it as the persister snapshot.
-    fn commit_staged(&mut self) -> ConfigPersistCommitOutcome {
+    fn commit_staged(&mut self, principal: Option<&str>) -> ConfigPersistCommitOutcome {
         let Some((staged, config)) = self.staged.take() else {
             return ConfigPersistCommitOutcome::NotPublished(
                 "no staged config write to commit".to_string(),
@@ -358,7 +363,7 @@ impl ConfigPersister {
                 config.record_published_file(retained_file);
                 self.current = config;
                 self.on_disk = Some(written);
-                self.record_current_history(None);
+                self.record_current_history(None, principal);
                 ConfigPersistCommitOutcome::PublishedDurable
             }
             Err(crate::confirm_journal::AtomicPublishError::NotPublished(error)) => {
@@ -420,7 +425,7 @@ impl ConfigPersister {
             Ok(()) => {
                 self.current.record_published_file(retained_file);
                 self.on_disk = Some(written);
-                self.record_current_history(None);
+                self.record_current_history(None, None);
                 ConfigPersistCommitOutcome::PublishedDurable
             }
             Err(crate::confirm_journal::AtomicPublishError::NotPublished(error)) => {
@@ -520,13 +525,18 @@ impl ConfigPersister {
     /// current — boot, every durable write, and a SIGHUP snapshot refresh —
     /// already funnels here, which is why the marker is recorded here too
     /// rather than at each call site.
-    fn record_history(&self, read_mtime: Option<std::time::Duration>) {
+    fn record_current_history(
+        &self,
+        read_mtime: Option<std::time::Duration>,
+        principal: Option<&str>,
+    ) {
         self.record_last_persist(read_mtime);
         if let Some(dir) = self.history_dir() {
             match crate::config_history::record_accepted_at(
                 &dir,
                 self.state_dir.as_ref().map(|directory| &directory.file),
                 &self.current,
+                principal,
             ) {
                 Ok(
                     crate::config_history::RecordOutcome::Recorded { evicted }
@@ -594,10 +604,6 @@ impl ConfigPersister {
                 "failed to record the config last-persist marker — `rbgp doctor` may report the daemon's own config write as an external edit"
             );
         }
-    }
-
-    fn record_current_history(&self, read_mtime: Option<std::time::Duration>) {
-        self.record_history(read_mtime);
     }
 }
 
@@ -997,7 +1003,9 @@ log_format = "json"
         let refreshed = AcceptedConfigSnapshot::from_config_for_test(refreshed_config);
 
         let (tx, rx) = mpsc::channel(16);
-        let persister = ConfigPersister::new(rx, path.clone(), config, None);
+        let state = dir.path().to_path_buf();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let persister = ConfigPersister::new(rx, path.clone(), config, Some(state.clone()));
         let handle = tokio::spawn(persister.run(boot_permit()));
 
         let (adopted, adopted_rx) = oneshot::channel();
@@ -1029,6 +1037,11 @@ log_format = "json"
         );
         assert_eq!(reloaded.neighbors[0].address, "10.0.0.2");
         assert_eq!(reloaded.neighbors[1].address, "10.0.0.3");
+        let history =
+            crate::config_history::list_mixed(&crate::config_history::history_dir(&state)).unwrap();
+        assert_eq!(history[0].principal, None, "non-transaction write");
+        assert_eq!(history[1].principal.as_deref(), Some(""), "SIGHUP");
+        assert_eq!(history[2].principal.as_deref(), Some(""), "boot");
     }
 
     /// The first runtime mutation rewrites the operator's file canonically:
@@ -1426,7 +1439,7 @@ log_format = "json"
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let boot = AcceptedConfigSnapshot::from_config_for_test(minimal_config());
         crate::config_history::record_accepted(&history, &boot).unwrap();
-        let newer = history.join(format!("v4-{:020}-5-{}.json", 9, "4".repeat(64)));
+        let newer = history.join(format!("v6-{:020}-5-{}.json", 9, "4".repeat(64)));
         std::fs::write(&newer, b"future format").unwrap();
         let contents = || {
             let mut entries = std::fs::read_dir(&history)
@@ -1458,7 +1471,7 @@ log_format = "json"
                     Arc::clone(&changed),
                     Some(state_dir.clone()),
                 );
-                persister.record_current_history(persister.current.read_mtime());
+                persister.record_current_history(persister.current.read_mtime(), Some(""));
             };
             // A sibling test can cache this callsite's interest as never;
             // warm it, rebuild the cache, then observe a clean run.
@@ -1628,7 +1641,7 @@ log_format = "json"
             std::fs::write(&path, replacement_bytes).unwrap();
             std::fs::write(retained.join("config.toml"), retained_bytes).unwrap();
             assert!(matches!(
-                persister.commit_staged(),
+                persister.commit_staged(None),
                 ConfigPersistCommitOutcome::NotPublished(_)
             ));
             assert_eq!(
@@ -1748,7 +1761,7 @@ log_format = "json"
             let tx = tx.clone();
             async move {
                 let (ack, outcome) = oneshot::channel();
-                tx.send(ConfigMutation::CommitStagedConfig(ack))
+                tx.send(ConfigMutation::CommitStagedConfig(ack, None))
                     .await
                     .unwrap();
                 outcome.await.unwrap()
@@ -1845,7 +1858,7 @@ log_format = "json"
         std::os::unix::fs::symlink(&copy, &link).unwrap();
 
         let (ack, outcome) = oneshot::channel();
-        tx.send(ConfigMutation::CommitStagedConfig(ack))
+        tx.send(ConfigMutation::CommitStagedConfig(ack, None))
             .await
             .unwrap();
         let outcome = outcome.await.unwrap();
@@ -1969,7 +1982,7 @@ log_format = "json"
                 ConfigPersister::new_accepted(rx, path.clone(), Arc::clone(&prior), None);
             let outcome = if staged {
                 persister.stage(candidate).unwrap();
-                persister.commit_staged()
+                persister.commit_staged(None)
             } else {
                 persister.replace_ack(candidate)
             };

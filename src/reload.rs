@@ -1787,6 +1787,7 @@ async fn persist_acknowledged(
     mutation_tx: &mpsc::Sender<ConfigMutation>,
     candidate: Arc<AcceptedConfigSnapshot>,
     ack: ConfigPersistAck,
+    principal: Option<Arc<str>>,
 ) -> AckedPersistOutcome {
     let (reply, staged_commit) = match ack {
         ConfigPersistAck::Immediate(reply) => (reply, false),
@@ -1851,10 +1852,10 @@ async fn persist_acknowledged(
 
     let (commit_ack_tx, commit_ack_rx) = oneshot::channel();
     if let Err(error) = mutation_tx
-        .send(ConfigMutation::CommitStagedConfig(commit_ack_tx))
+        .send(ConfigMutation::CommitStagedConfig(commit_ack_tx, principal))
         .await
     {
-        let ConfigMutation::CommitStagedConfig(commit_ack) = error.0 else {
+        let ConfigMutation::CommitStagedConfig(commit_ack, _) = error.0 else {
             unreachable!("rejected mutation must be CommitStagedConfig")
         };
         let _ = commit_ack.send(ConfigPersistCommitOutcome::NotPublished(
@@ -2028,7 +2029,11 @@ pub(crate) async fn run_config_bridge_accepted(
                             error!("dropping config event without persistence acknowledgement");
                             continue;
                         };
-                        match persist_acknowledged(&mutation_tx, Arc::clone(&candidate), ack).await {
+                        let principal = match event {
+                            ConfigEvent::ConfigTransactionCommitted { principal, .. } => principal,
+                            _ => None,
+                        };
+                        match persist_acknowledged(&mutation_tx, Arc::clone(&candidate), ack, principal).await {
                             AckedPersistOutcome::Settled { outcome, reply } => {
                                 // The candidate is on disk; adopt it as the bridge snapshot.
                                 if matches!(
@@ -16554,6 +16559,7 @@ peer_group = "secure"
                 &closed_tx,
                 Arc::clone(&received_event),
                 ConfigPersistAck::immediate(oneshot::channel().0),
+                None,
             )
             .await,
         );
@@ -16568,6 +16574,7 @@ peer_group = "secure"
                     staged: oneshot::channel().0,
                     commit: commit_rx,
                 },
+                None,
             )
             .await
         });
@@ -16845,6 +16852,7 @@ peer_group = "secure"
             let (commit, commit_rx) = oneshot::channel();
             let event = ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml,
+                principal: None,
                 ack: Some(ConfigPersistAck::Staged {
                     staged,
                     commit: commit_rx,
@@ -16877,6 +16885,7 @@ peer_group = "secure"
         event_tx
             .send(ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml: candidate_toml.clone(),
+                principal: None,
                 ack: Some(ConfigPersistAck::immediate(ack_tx)),
             })
             .await
@@ -16906,7 +16915,8 @@ peer_group = "secure"
         assert!(matches!(staged_rx.await, Ok(Ok(()))));
         let (reply_tx, reply_rx) = oneshot::channel();
         commit.send(reply_tx).unwrap();
-        let Some(ConfigMutation::CommitStagedConfig(commit_ack)) = mutation_rx.recv().await else {
+        let Some(ConfigMutation::CommitStagedConfig(commit_ack, _)) = mutation_rx.recv().await
+        else {
             panic!("committed stage must be published");
         };
         assert_eq!(sink.orr_advisories(), 0, "logged before publication");
@@ -16959,6 +16969,7 @@ remote_asn = 65002
         event_tx
             .send(ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml,
+                principal: None,
                 ack: Some(ConfigPersistAck::immediate(ack_tx)),
             })
             .await

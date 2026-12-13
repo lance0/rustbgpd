@@ -819,9 +819,9 @@ retain tonic's 4 MiB decode default.
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
 | `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); the adopted per-session `[policy.explain]` and `[policy.reject_retention]` values appear only on the reload that changes them (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
 | `GetEffectiveConfig` | Return the effective running config as normalized TOML — defaults resolved, selected default-empty policy lists omitted, secrets redacted (`rbgp config effective`) |
-| `ListConfigHistory` | List up to twenty mixed v2/v3 config history rows — newest row at index 0, then older entries; per-entry timestamp, normalized-TOML SHA-256, config-source SHA-256 over that TOML digest plus the canonical accepted rpol/dataset source roster, provenance status, and one-line summary; never config documents (`rbgp config history`). Payload-bearing v2 rows are `RECORDED`; accepted normalized TOML above 10 MiB produces a rollback-ineligible `METADATA_ONLY` v3 row with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with both digests empty. Retired TOML files are ignored and retained. |
-| `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained v2 row (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
-| `RollbackConfigTransaction` | Restore a provenance-verified v2 row through the same transaction executor as apply — same plan/impact classification and receipts (`rbgp config rollback N`). Metadata-only rows return `FAILED_PRECONDITION` before payload/source access, planning, confirm authority, or mutation; index zero remains `INVALID_ARGUMENT`. Unreadable rows and provenance mismatches fail closed before planning or mutation. |
+| `ListConfigHistory` | `sensitive_read`. List up to twenty config history rows, newest at index 0, with the timestamp, principal when recorded, normalized-TOML SHA-256, config-source SHA-256 over that digest and the accepted rpol/dataset roster, provenance status and one-line summary. Never returns config documents (`rbgp config history`). Payloads are `RECORDED`; snapshots above 10 MiB are `METADATA_ONLY` with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with neither digests nor principal. Retired TOML files are ignored and retained. |
+| `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
+| `RollbackConfigTransaction` | Restore a provenance-verified payload through the same transaction executor as apply — same plan/impact classification and receipts (`rbgp config rollback N`). Metadata-only rows return `FAILED_PRECONDITION` before payload/source access, planning, confirm authority, or mutation; index zero remains `INVALID_ARGUMENT`. Unreadable rows and provenance mismatches fail closed before planning or mutation. |
 
 Rollback preview is an as-of plan: it reserves neither a history index nor a
 future commit. It captures the bounded retained envelope under the existing
@@ -834,11 +834,18 @@ Cancellation ends the read request; it creates no mutation owner, confirm
 authority, history row, or recovery journal. An older server returns
 `UNIMPLEMENTED`, with no fallback to a mutation RPC.
 
+`ConfigHistoryEntry.principal` is the authenticated caller of the transaction
+that produced the row. An empty string means boot, SIGHUP or automatic
+rollback. Absence means the caller was not recorded or the row is unreadable.
+`rbgp --json config history` preserves those as `""` and `null`, respectively.
+A manual rollback or abort records its caller, not the author of the restored
+config. Confirmation alone does not create a row.
+
 History recording is best effort after an accepted durable config. Exactly
-10 MiB of normalized TOML remains v2; larger accepted snapshots retain only a
+10 MiB of normalized TOML retains a payload; larger snapshots retain only a
 canonical metadata envelope of at most 64 KiB, including a redacted summary of
 at most 4 KiB. Neither normalized TOML nor the external-source roster is retained
-in v3. Both formats share one newest-first, twenty-row sequence. Listing rejects
+in metadata-only rows. All versions share one newest-first, twenty-row sequence. Listing rejects
 a twenty-first recognized final before decoding any row (`INTERNAL`, storage
 unavailable or unsafe); rollback maps the same unsafe roster to
 `FAILED_PRECONDITION`. Hashes identify accepted history; they cannot recover
@@ -851,7 +858,7 @@ without changing effective policy. Representation-only or posture-changing candi
 mutation. FIB transactions stage the full tables-plus-posture snapshot;
 determinate failures attempt to restore both. Lost persistence acknowledgement remains ambiguous after attempted restore; rollback or post-durable finalization failure is also ambiguous.
 
-Index 0 is not necessarily the running or currently persisted config. V2 rows
+Index 0 is not necessarily the running or currently persisted config. Payload rows
 hash the accepted external-source identity, but do not archive the
 `.rpol` or dataset bytes. Rollback performs one detached load and requires the
 normalized TOML, complete manifest, and source digest to match exactly.

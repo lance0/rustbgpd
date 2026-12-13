@@ -581,10 +581,11 @@ For operators coming from Junos, the four verbs map directly:
 | `rollback N` | `rbgp config rollback N` |
 
 The daemon retains a bounded, best-effort history of up to 20 recognized rows
-under `<runtime_state_dir>/config-history/`. Payload-bearing v2 rows and
-metadata-only v3 rows share that count and sequence. A new v2 row deduplicates
-only when the newest mixed-history row is verified v2 with matching TOML and
-manifest. Unreadable/duplicate rows count; retired TOML is ignored and retained. Transactions and gRPC CRUD record after writes. Boot and
+under `<runtime_state_dir>/config-history/`. Payload rows (v2/v4) and
+metadata-only rows (v3/v5) share that count and sequence. If the newest
+verified payload has the same TOML and manifest, the daemon keeps that row
+and its original attribution. Unreadable and duplicate rows count; retired
+TOML is ignored and retained. Transactions and gRPC CRUD record after writes. Boot and
 successful SIGHUP reload also record the canonical validated snapshot on a
 best-effort basis; SIGHUP does not rewrite the operator's file. History
 survives restarts:
@@ -604,6 +605,16 @@ rbgp config rollback "$HISTORY_INDEX"
 rbgp config rollback "$HISTORY_INDEX" --confirm-id undo-1 --confirm-timeout 120
 rbgp config confirm undo-1
 ```
+
+`principal` names the authenticated caller of an apply (including streamed
+apply and gNMI Set), manual rollback or abort. Everyone with `sensitive_read`
+access can see the label even after that principal leaves the configuration.
+Boot, SIGHUP, timeout rollback and boot revert show `none (local or automatic)`
+(JSON `""`), never the original committer. `unknown` (JSON `null`) means
+unavailable: an older daemon or row, an unreadable row, a non-transaction
+write, or a label over 4 KiB. The daemon warns and omits oversized labels
+rather than truncating them. Use the `grpc_authz` log for individual calls,
+including requests that did not produce a new snapshot.
 
 At boot, history directory ownership and private permissions are checked before
 gRPC starts serving. Recording then runs on the blocking pool, so a slow history
@@ -641,16 +652,16 @@ error without calling a mutation RPC.
 provenance status, and—when recorded—a config-source hash over that TOML digest
 plus the canonical accepted rpol/dataset source roster. It also shows a one-line
 summary per entry, never config document contents. The listing also exposes
-normalized byte count and a metadata-only reason. Valid v2 rows are `recorded`;
+normalized byte count and a metadata-only reason. Valid payloads are `recorded`;
 corrupt or duplicate-sequence rows are `unreadable` with both digests withheld.
-Accepted normalized TOML strictly above 10 MiB produces a `metadata_only` v3
+Accepted normalized TOML strictly above 10 MiB produces a `metadata_only`
 row, explicitly marked metadata-only and rollback-ineligible in human output
-and with `rollback_eligible: false` in JSON. Exactly 10 MiB remains v2. A v3
-row contains only hashes, byte count, recording identity, and a redacted summary;
+and with `rollback_eligible: false` in JSON. Exactly 10 MiB retains a payload.
+A metadata row contains hashes, byte count, recording identity and a redacted summary;
 it never retains normalized TOML or the external-source roster. It is capped
-at 64 KiB, with a 4 KiB summary limit. Only an identical verified newest v3
+at 64 KiB, with a 4 KiB summary limit. Only an identical verified newest metadata
 row deduplicates a new metadata record, comparing both hashes and byte count.
-An intervening v2 or unreadable row prevents that deduplication. New large rows
+An intervening payload or unreadable row prevents that deduplication. New large rows
 can evict old rollback-capable rows; successful eviction counts appear in the
 daemon log. Recording failure warns and leaves the accepted config authoritative.
 A directory containing over twenty recognized finals fails listing before any
@@ -663,7 +674,7 @@ an independent deployment copy of large configurations and their source data.
 
 Index 0 means the newest config-history row, not
 necessarily the running or currently persisted config. `config rollback N`
-accepts v2 only when one load reproduces TOML/manifest/source digests;
+accepts a payload only when one load reproduces TOML/manifest/source digests;
 unreadable/mismatched rows fail closed before mutation. An eligible
 row is routed through the **same transaction path as
 `config apply`**: the same plan classification, the same reload-impact and
@@ -671,7 +682,7 @@ update-group annotations, and the same receipts and exit codes. Confirmed rollba
 remains subject to that planner: a full-snapshot rollback with external policy
 inputs is admitted only when the verified history row's `.rpol`/dataset identity is
 byte-identical to the currently accepted one, and an unchanged-external-input
-pure-`[[fib_tables]]` rollback can carry the provenance-verified v2 history
+pure-`[[fib_tables]]` rollback can carry the provenance-verified history
 row's exact accepted prior snapshot through v3 authority. Rolling back across
 an external-content change stays rejected — reload the sources first.
 There is no second apply engine —
@@ -680,9 +691,9 @@ commit live (for example restart-required `[global]` fields) is rejected
 without mutation, exactly like an apply of that file would be. Rolling back
 past the retained history fails cleanly, naming how many entries exist.
 
-Each retained row includes the normalized-TOML digest. V2 rows also hash the
+Each retained row includes the normalized-TOML digest. Payload rows also hash the
 canonical accepted `.rpol` and dataset source roster, lengths, and content
-digests, but do not archive those external bytes. V2 rollback performs one
+digests, but do not archive those external bytes. Rollback performs one
 detached load and requires the live sources to reproduce that identity exactly.
 Keep the operator-authored TOML, `.rpol` graph, and datasets under version control or
 another coordinated deployment system.

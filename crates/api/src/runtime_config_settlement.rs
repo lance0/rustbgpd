@@ -1662,27 +1662,49 @@ pub enum OwnedRuntimeConfigOutcome<T, E> {
 /// Response attachment shared with a detached owned executor.
 pub struct OwnedRuntimeConfigRequestContext {
     response_attached: Arc<AtomicBool>,
+    principal: Option<Arc<str>>,
 }
 
 impl OwnedRuntimeConfigRequestContext {
     /// Create a unary response attachment owned by the outer RPC future.
     #[must_use]
     pub fn unary() -> (Self, OwnedRuntimeConfigResponseAttachment) {
+        Self::unary_with_principal(None)
+    }
+
+    /// Create a unary response attachment carrying the authorizing principal
+    /// the authorization layer resolved for this call.
+    #[must_use]
+    pub fn unary_with_principal(
+        principal: Option<Arc<str>>,
+    ) -> (Self, OwnedRuntimeConfigResponseAttachment) {
         let attached = Arc::new(AtomicBool::new(true));
         (
             Self {
                 response_attached: Arc::clone(&attached),
+                principal,
             },
             OwnedRuntimeConfigResponseAttachment(attached),
         )
     }
 
     /// Create a daemon-owned request with no response transport attached.
+    ///
+    /// Automatic rollback, SIGHUP reload, and startup have no authenticated
+    /// caller, so they record the principal as unknown.
     #[must_use]
     pub fn detached() -> Self {
         Self {
             response_attached: Arc::new(AtomicBool::new(false)),
+            principal: None,
         }
+    }
+
+    /// The exact authorization-resolved principal, or `None` when the
+    /// operation has no authenticated caller.
+    #[must_use]
+    pub fn principal(&self) -> Option<&Arc<str>> {
+        self.principal.as_ref()
     }
 
     /// Transfer the shared attachment sentinel to the detached executor.
@@ -3728,10 +3750,13 @@ mod tests {
             &["self.discard_staged()", "let result = self.persist();"],
         );
         ordered(
-            persister.split_once("CommitStagedConfig(ack)").unwrap().1,
+            persister
+                .split_once("ConfigMutation::CommitStagedConfig(")
+                .unwrap()
+                .1,
             &[
                 "Checkpoint::StagedCommitBeforePublish",
-                "Self::commit_staged",
+                "p.commit_staged(",
                 "if !drop_ack",
             ],
         );

@@ -14,6 +14,7 @@ use crate::audit::GrpcAuditHandle;
 use super::context::GrpcAuthAuditContext;
 use super::decision::{
     GrpcAuthAuditLookup, audit_lookup_for_path, audit_result_for_response, record_audit_decision,
+    records_config_principal,
 };
 
 /// Tower layer that records ADR-0064 runtime decisions and enforces
@@ -157,6 +158,10 @@ where
             .context
             .resolve_role(principal.as_ref())
             .expect("a request without a resolved role was denied above");
+        if records_config_principal(&path) {
+            req.extensions_mut()
+                .insert(crate::authz::ResolvedPrincipal::new(principal.as_ref()));
+        }
         let audit_handle = GrpcAuditHandle::default();
         req.extensions_mut().insert(role);
         req.extensions_mut().insert(crate::authz::CallerTier(

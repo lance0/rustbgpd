@@ -1100,6 +1100,7 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
                     normalized_toml_bytes: 0,
                     metadata_only_reason: String::new(),
                     provenance_status: server_proto::ConfigHistoryProvenanceStatus::Recorded.into(),
+                    principal: Some("ops@example".to_string()),
                 },
                 server_proto::ConfigHistoryEntry {
                     index: 1,
@@ -1110,6 +1111,8 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
                     normalized_toml_bytes: 0,
                     metadata_only_reason: String::new(),
                     provenance_status: server_proto::ConfigHistoryProvenanceStatus::Recorded.into(),
+                    // A row recorded before principals were stored has no field.
+                    principal: None,
                 },
             ],
             human_text: "2 applied config(s) retained.\n".to_string(),

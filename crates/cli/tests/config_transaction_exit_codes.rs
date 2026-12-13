@@ -443,7 +443,13 @@ async fn remaining_config_documents_preserve_plain_and_versioned_payloads() {
         match command[1] {
             "confirm" => assert_eq!(payload["confirmation"]["confirm_id"], "process-confirm"),
             "abort" => assert_eq!(payload["runtime_snapshot_token"], "kv1:rollback:3"),
-            "history" => assert_eq!(payload["entries"].as_array().unwrap().len(), 2),
+            "history" => {
+                assert_eq!(payload["entries"].as_array().unwrap().len(), 2);
+                // The newest row names who committed it; the older row
+                // predates stored principals, so the field is absent.
+                assert_eq!(payload["entries"][0]["principal"], "ops@example");
+                assert!(payload["entries"][1]["principal"].is_null());
+            }
             "effective" => assert_eq!(
                 payload,
                 serde_json::json!({
