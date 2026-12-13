@@ -15064,6 +15064,7 @@ impl RibManager {
                                 target_peer_group,
                                 target_is_ebgp,
                                 interpret_rfc1997,
+                                rs_control_asn,
                                 target_is_rr_client,
                                 cluster_id,
                                 sendable.as_ref(),

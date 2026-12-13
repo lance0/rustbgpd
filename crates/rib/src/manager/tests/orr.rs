@@ -1306,6 +1306,98 @@ async fn orr_client_initial_dump_gets_vantage_best() {
     );
 }
 
+#[tokio::test]
+async fn orr_single_best_rs_control_on_join_change_and_refresh() {
+    let (tx, handle) = orr_rr_manager().await;
+    let client = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let mut winner = ibgp_route(orr_prefix(), ORR_SRC_Y, orr_nh_y());
+    AttrSet::edit(&mut winner.attributes, |attrs| {
+        attrs.push(PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65010])],
+        }));
+        attrs.push(PathAttribute::LargeCommunities(vec![
+            rustbgpd_wire::LargeCommunity {
+                global_admin: 65000,
+                local_data1: 102,
+                local_data2: 65000,
+            },
+        ]));
+    });
+    let mut blocked = winner.clone();
+    AttrSet::edit(&mut blocked.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![65000])); // 0:65000
+    });
+    let transparent = peer_v4(Ipv4Addr::new(10, 0, 0, 4));
+    let mut plain = orr_client_peer_up(&tx, transparent, Some(vantage_at_node_b())).await;
+    let scans = || {
+        crate::manager::slice_timing::group_work()
+            .get("rs_control_scan")
+            .copied()
+            .unwrap_or_default()
+    };
+    let before = scans();
+    announce_unicast(&tx, ORR_SRC_Y, vec![blocked.clone()]).await;
+    let _ = query_best_routes(&tx).await;
+    assert_eq!(scans(), before, "no control scans without the opt-in");
+    assert_eq!(
+        drain_final_unicast(&mut plain)[&orr_prefix_key()].attributes,
+        blocked.attributes
+    );
+    tx.send(RibUpdate::SetPeerRsControl {
+        peer: client,
+        session_id: 0,
+        rs_control_asn: Some(65000),
+    })
+    .await
+    .unwrap();
+    // Initial dump must consist only of EoR.
+    let mut rx = orr_client_peer_up(&tx, client, Some(vantage_at_node_b())).await;
+    let explain = query_explain_advertised_route(&tx, client, Prefix::V4(orr_prefix())).await;
+    assert_eq!(explain.orr_vantage, Some(vantage_at_node_b()));
+    assert!(
+        explain
+            .gates
+            .iter()
+            .any(|s| s.code == "rs_control_suppressed")
+    );
+
+    announce_unicast(&tx, ORR_SRC_Y, vec![winner]).await;
+    for refresh in [false, true] {
+        if refresh {
+            tx.send(RibUpdate::RouteRefreshRequest {
+                queued: Arc::default(),
+                peer: client,
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            })
+            .await
+            .unwrap();
+        }
+        let explain = query_explain_advertised_route(&tx, client, Prefix::V4(orr_prefix())).await;
+        assert!(explain.already_advertised);
+        let routes = drain_final_unicast(&mut rx);
+        let route = &routes[&orr_prefix_key()];
+        assert_eq!(route.large_communities(), []);
+        assert_eq!(
+            route.as_path().unwrap().to_aspath_string(),
+            "65010 65010 65010"
+        );
+    }
+    announce_unicast(&tx, ORR_SRC_Y, vec![blocked]).await;
+    assert!(collect_advertised_routes(&tx, client).await.is_empty());
+    assert_eq!(
+        rx.try_recv()
+            .unwrap()
+            .unicast_withdrawals()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![orr_prefix_key()]
+    );
+    drop(tx);
+    handle.await.unwrap();
+}
+
 /// A ROUTE-REFRESH replay re-derives the same per-vantage best the live
 /// distribution path sent.
 #[tokio::test]

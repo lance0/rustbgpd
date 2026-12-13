@@ -3247,8 +3247,10 @@ Enforcement is gated per session by `rs_control_communities` — default
 `true` when `route_server_client = true` (the standard IXP posture),
 `false` otherwise, inheritable from the peer-group. It is evaluated
 pre-policy on the source route, like the RFC 1997 gates, and covers the
-unicast export shapes: single-best, Add-Path, and per-client-best
-(suppressed candidates are removed before ranking). Acted-on control
+unicast export shapes: single-best, Add-Path, and per-client-best.
+Add-Path and per-client-best remove suppressed candidates before ranking.
+With single-best ORR, the gate applies to the vantage winner: suppression
+withdraws the prefix rather than selecting a runner-up. Acted-on control
 communities are scrubbed from the wire-bound announcement toward
 enabled sessions; sessions explicitly set off keep RFC 7947 §2.2
 byte-level transparency. Enabled sessions stay in shared update-groups:

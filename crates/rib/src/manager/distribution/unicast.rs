@@ -285,6 +285,7 @@ fn multipath_candidates<'a>(
     cluster_id: Option<Ipv4Addr>,
     family: (Afi, Safi),
     llgr: Option<&'a Vec<(Afi, Safi)>>,
+    mut on_suppressed: impl FnMut(&'a crate::route::Route, CandidateStop),
 ) -> impl Iterator<Item = &'a crate::route::Route> {
     orr_candidates(
         ribs,
@@ -298,15 +299,50 @@ fn multipath_candidates<'a>(
         cluster_id,
     )
     .filter(move |route| {
-        !multipath_candidate_suppressed(
+        if let Some(stop) = candidate_stop(
             route,
             target_is_ebgp,
             interpret_rfc1997,
             rs_control,
             family,
             llgr,
-        )
+        ) {
+            on_suppressed(route, stop);
+            return false;
+        }
+        true
     })
+}
+
+#[derive(Clone, Copy)]
+enum CandidateStop {
+    NoAdvertise,
+    NoExport,
+    RsControl,
+    Llgr,
+}
+
+impl CandidateStop {
+    fn explanation(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::NoAdvertise => ("no_advertise", "no_advertise_suppressed", "NO_ADVERTISE"),
+            Self::NoExport => (
+                "no_export",
+                "no_export_suppressed",
+                "NO_EXPORT or NO_EXPORT_SUBCONFED",
+            ),
+            Self::RsControl => (
+                "rs_control",
+                "rs_control_suppressed",
+                "route-server control community for this target",
+            ),
+            Self::Llgr => (
+                "llgr",
+                "llgr_stale_suppressed",
+                "LLGR-stale route toward a peer without LLGR",
+            ),
+        }
+    }
 }
 
 /// Per-candidate source-route export gates of the multipath / per-client-best
@@ -322,17 +358,36 @@ pub(in crate::manager) fn multipath_candidate_suppressed(
     family: (Afi, Safi),
     llgr: Option<&Vec<(Afi, Safi)>>,
 ) -> bool {
+    candidate_stop(
+        route,
+        target_is_ebgp,
+        interpret_rfc1997,
+        rs_control,
+        family,
+        llgr,
+    )
+    .is_some()
+}
+
+fn candidate_stop(
+    route: &crate::route::Route,
+    target_is_ebgp: bool,
+    interpret_rfc1997: bool,
+    rs_control: Option<(u32, u32)>,
+    family: (Afi, Safi),
+    llgr: Option<&Vec<(Afi, Safi)>>,
+) -> Option<CandidateStop> {
     // RFC 1997: NO_ADVERTISE is selection ineligibility, not a
     // post-policy attribute rewrite. A permit policy that removes
     // the community must not make the route exportable.
     if super::no_advertise_export_suppressed(route.communities()) {
-        return true;
+        return Some(CandidateStop::NoAdvertise);
     }
     // RFC 1997: NO_EXPORT/NO_EXPORT_SUBCONFED are likewise source-route
     // ineligibility, but only toward eBGP targets in honor mode — see
     // `no_export_export_suppressed` for the source-only asymmetry.
     if super::no_export_export_suppressed(route.communities(), target_is_ebgp, interpret_rfc1997) {
-        return true;
+        return Some(CandidateStop::NoExport);
     }
     // RFC 7947 §2.3.2: a control community forbidding announcement
     // toward this target's ASN is candidate ineligibility — a
@@ -347,7 +402,7 @@ pub(in crate::manager) fn multipath_candidate_suppressed(
             peer_asn,
         )
     {
-        return true;
+        return Some(CandidateStop::RsControl);
     }
     // RFC 9494 §4.3: each staged candidate is gated individually —
     // a stale candidate must not occupy an Add-Path rank (or the
@@ -359,6 +414,7 @@ pub(in crate::manager) fn multipath_candidate_suppressed(
         target_is_ebgp,
         llgr,
     )
+    .then_some(CandidateStop::Llgr)
 }
 
 /// Checkpointed live counterpart to [`orr_candidates`]. Explain keeps the
@@ -803,6 +859,8 @@ impl RibManager {
             // and OTC egress — the same walk
             // `distribute_multipath_prefix(send_max = 1)` performs
             // live, with one recorded verdict per denied candidate.
+            let mut suppressed = 0_usize;
+            let mut best_stop: Option<(&crate::route::Route, &'static str, usize)> = None;
             let mut ranked: Vec<&crate::route::Route> = multipath_candidates(
                 ribs,
                 prefix_peers,
@@ -817,14 +875,36 @@ impl RibManager {
                 cluster_id,
                 family,
                 llgr,
+                |route, stop| {
+                    let (rung, code, why) = stop.explanation();
+                    suppressed += 1;
+                    if best_stop.is_none_or(|(prior, _, _)| crate::best_path::best_path_cmp(route, prior).is_lt()) {
+                        best_stop = Some((route, rung, explain.reasons.len()));
+                    }
+                    explain.reasons.push(ExplainReason {
+                        code,
+                        message: format!("candidate from {} (path ID {}, next hop {}) suppressed before ranking: {why}", route.peer, route.path_id, route.next_hop),
+                    });
+                },
             )
             .collect();
             ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b));
             if ranked.is_empty() {
+                if let Some((_, rung, index)) = best_stop {
+                    let reason = &explain.reasons[index];
+                    explain.decision = ExplainDecision::Deny;
+                    gate(
+                        &mut explain.gates,
+                        rung,
+                        reason.code,
+                        Stop,
+                        reason.message.clone(),
+                    );
+                    return explain;
+                }
                 let message =
                     "no candidate for this prefix survives SRv6 eligibility / split-horizon / \
-                               reflection / NO_ADVERTISE / LLGR filtering for this per-client \
-                               best-path peer"
+                               reflection filtering for this per-client best-path peer"
                         .to_string();
                 gate(
                     &mut explain.gates,
@@ -1021,7 +1101,18 @@ impl RibManager {
             }
             let Some((rank, winner)) = winner else {
                 explain.decision = ExplainDecision::Deny;
-                let message = if conditional_suppressions == 0 {
+                let code = if suppressed == 0 {
+                    "per_client_all_denied"
+                } else {
+                    "per_client_none_exportable"
+                };
+                let message = if suppressed > 0 {
+                    format!(
+                        "no candidate is exportable: {suppressed} suppressed before ranking; of {total} ranked, \
+                         {conditional_suppressions} suppressed by conditional advertisement, {denied} denied by export policy",
+                        denied = total - conditional_suppressions,
+                    )
+                } else if conditional_suppressions == 0 {
                     format!(
                         "all {total} candidate(s) denied by export policy — per-client \
                          best-path (RFC 7947 §2.3.2) advertises nothing"
@@ -1037,14 +1128,11 @@ impl RibManager {
                 gate(
                     &mut explain.gates,
                     "best_route",
-                    "per_client_all_denied",
+                    code,
                     Stop,
                     message.clone(),
                 );
-                explain.reasons.push(ExplainReason {
-                    code: "per_client_all_denied",
-                    message,
-                });
+                explain.reasons.push(ExplainReason { code, message });
                 return explain;
             };
             let selection = if all_permits_blocked {
@@ -1420,6 +1508,7 @@ impl RibManager {
                     cluster_id,
                     family,
                     llgr,
+                    |_, _| {},
                 )
                 .collect()
             };
@@ -1730,16 +1819,13 @@ impl RibManager {
             let mut memo = super::ExportMemo::default();
             let (mut modified, nh_action) = memo.apply(best, &result.modifications);
             modified.path_id = 0;
-            // The advertised row is this per-client-best peer's wire form:
-            // route-server control prepends and scrubs as its live multipath
-            // tail and group emit seams do. Live ORR staging applies none.
-            if let (None, Some(rs_asn), Some(peer_asn)) = (orr, rs_control_asn, target_peer_asn) {
-                let prepend = super::rs_control::rs_control_prepend_count(
+            // Compare the wire form, including ORR's per-target rewrite.
+            if let Some(control) = rs_control_asn.zip(target_peer_asn) {
+                super::rs_control::rs_control_route_rewrite(
+                    &mut modified,
                     best.large_communities(),
-                    rs_asn,
-                    peer_asn,
+                    Some(control),
                 );
-                super::rs_control::apply_rs_control_egress(&mut modified, rs_asn, prepend);
             }
             let existing = rib_out.and_then(|out| out.get(&prefix, 0));
             let in_sync = existing.is_some_and(|existing| {
@@ -3275,6 +3361,7 @@ impl RibManager {
         target_peer_group: Option<&str>,
         target_is_ebgp: bool,
         interpret_rfc1997: bool,
+        rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
         sendable: Option<&Vec<(Afi, Safi)>>,
@@ -3389,6 +3476,22 @@ impl RibManager {
             return;
         }
 
+        let control = rs_control_asn.zip(target_peer_asn);
+        if let Some((rs_asn, peer_asn)) = control
+            && super::rs_control::rs_control_export_suppressed(
+                best.communities(),
+                best.large_communities(),
+                rs_asn,
+                peer_asn,
+            )
+        {
+            for &path_id in &existing_path_ids {
+                checkpoint();
+                result.withdraw.push((*prefix, path_id));
+            }
+            return;
+        }
+
         // Export policy check — same tail as `distribute_single_best_prefix`.
         let aspath_str = (export_pol.is_some_and(PolicyChain::requires_as_path_string)
             || ConditionalGate::requires_as_path_string(conditional))
@@ -3472,6 +3575,14 @@ impl RibManager {
                 result.withdraw.push((*prefix, path_id));
             }
             return;
+        }
+
+        if control.is_some() {
+            super::rs_control::rs_control_route_rewrite(
+                &mut modified,
+                best.large_communities(),
+                control,
+            );
         }
 
         // `force` semantics as in `distribute_single_best_prefix`.
