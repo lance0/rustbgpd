@@ -1576,8 +1576,8 @@ async fn another_controllers_nexthop_group_is_preserved_on_withdrawal() {
     actor
         .want_entries([(source, alias_entry("127.0.0.41", "127.0.0.42", 9))])
         .await;
-    assert_eq!(rows_of(plain), before, "replacement group was deleted");
     actor.stop().await;
+    assert_eq!(rows_of(plain), before, "replacement group was deleted");
     let _ = run("ip", &["nexthop", "del", "id", other]);
 }
 
@@ -1713,12 +1713,12 @@ async fn another_controllers_vtep_is_preserved_on_withdrawal() {
     );
     actor.want(&[]).await;
     assert!(rows_of(moved).is_empty(), "{:?}", rows_of(moved));
+    actor.stop().await;
     assert_eq!(
         rows_of(replaced),
         before,
         "replacement was deleted at shutdown"
     );
-    actor.stop().await;
 }
 
 /// The VXLAN device leaves its bridge, or loses the VLAN mapping of the VNI,
