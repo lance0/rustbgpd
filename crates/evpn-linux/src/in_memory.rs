@@ -3471,8 +3471,6 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_fdb_lookup_failures += 1;
     }
 
-    /// Force every keyed `lookup_l3_vxlan_fdb` for one MAC to fail until
-    /// cleared: with a kernel errno, or with no kernel answer (`None`).
     /// Reject every `install_l3_fdb_nhg_row` for `mac` with EINVAL until
     /// cleared, as a group that the kernel keeps deleting would.
     pub fn set_l3_fdb_nhg_row_invalid_argument(&self, mac: Option<MacAddress>) {
@@ -3482,6 +3480,8 @@ impl InMemoryHandle {
             .l3_fdb_nhg_row_invalid_argument = mac;
     }
 
+    /// Force every keyed `lookup_l3_vxlan_fdb` for one MAC to fail until
+    /// cleared: with a kernel errno, or with no kernel answer (`None`).
     pub fn set_l3_fdb_lookup_failing_mac(&self, mac: Option<(MacAddress, Option<i32>)>) {
         self.state
             .lock()

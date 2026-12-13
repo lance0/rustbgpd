@@ -3464,6 +3464,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     Ok(outcome) => {
                         crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
+                        let recovered = l3_key.as_ref().is_some_and(|key| {
+                            self.state.l3_retry.next_due_for(*key).is_some()
+                                || self.state.l3_permanent_failures.contains_key(key)
+                        });
+                        if recovered && restore.is_none() {
+                            tracing::info!(?op, "L3 op recovered after its retry");
+                        }
                         if let Some((row, vrf_id)) = restore {
                             let count = restored.entry(vrf_id).or_default();
                             match (outcome, row) {
@@ -3540,6 +3547,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         }
                         match class {
                             FailureClass::Transient | FailureClass::Conflict => {
+                                let repeated = l3_key.is_some_and(|key| {
+                                    self.state.l3_retry.next_due_for(key).is_some()
+                                });
                                 let retry_in_ms = l3_key.map(|key| {
                                     let next_due_ms =
                                         self.state.l3_retry.record_failure(key, l3_now_ms);
@@ -3547,13 +3557,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         .unwrap_or(u32::MAX)
                                 });
                                 if restore.is_none() {
-                                    tracing::warn!(
-                                        ?class,
-                                        ?retry_in_ms,
-                                        error = %e,
-                                        ?op,
-                                        "L3 op failed; preserving owned state, retrying on backoff"
-                                    );
+                                    if repeated {
+                                        tracing::debug!(
+                                            ?class,
+                                            ?retry_in_ms,
+                                            error = %e,
+                                            ?op,
+                                            "L3 op still failing; retrying on backoff"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            ?class,
+                                            ?retry_in_ms,
+                                            error = %e,
+                                            ?op,
+                                            "L3 op failed; preserving owned state, retrying on backoff"
+                                        );
+                                    }
                                 }
                             }
                             FailureClass::Permanent => {
