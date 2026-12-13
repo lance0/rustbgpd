@@ -1,6 +1,138 @@
 use super::*;
 use rustbgpd_rib::AttrSet;
 
+/// Inject a mismatch at the handoff, not an input rejected by the RIB.
+/// The writer must not certify the incomplete table in this or a later envelope.
+fn committed_error(inject: impl FnOnce(&mut PeerSession, &mut OutboundRouteUpdate)) {
+    use rustbgpd_wire::notification::{NotificationCode, cease_subcode};
+
+    let (mut session, _rib) = make_test_session_with_rib(65001, 65002);
+    session.config.route_server_client = true;
+    enter_test_fsm_established(&mut session);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_enhanced_route_refresh = true;
+    install_test_negotiated_session(&mut session, negotiated);
+    let (bulk, mut frames) = mpsc::channel(8);
+    let (priority, mut notifications) = mpsc::unbounded_channel();
+    session.writer_bulk_tx = Some(bulk);
+    session.writer_priority_tx = Some(priority);
+    let mut update = empty_outbound_update();
+    update.exact_export_snapshot = Some(session.publish_export_profile());
+    update.refresh_markers = vec![(Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::EoRR)];
+    inject(&mut session, &mut update);
+    session.send_route_update(update);
+    let mut later = empty_outbound_update();
+    later.end_of_rib = vec![(Afi::Ipv4, Safi::Unicast)];
+    session.send_route_update(later);
+
+    assert!(frames.try_recv().is_err(), "incomplete table certified");
+    assert!(session.writer_bulk_tx.is_none());
+    assert_eq!(
+        session.pending_outbound_teardown_cause,
+        Some(crate::handle::SessionFailureCause::PostCommitInvariant)
+    );
+    let mut bytes = notifications.try_recv().unwrap();
+    let Message::Notification(notification) =
+        rustbgpd_wire::decode_message(&mut bytes, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap()
+    else {
+        panic!("expected Cease");
+    };
+    assert_eq!(notification.code, NotificationCode::Cease);
+    assert_eq!(notification.subcode, cease_subcode::OUT_OF_RESOURCES);
+    assert!(notifications.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn committed_ipv4_body_without_next_hop_stops_markers() {
+    committed_error(|_, update| {
+        let mut route = make_route(100);
+        route.next_hop = "2001:db8::1".parse().unwrap();
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.retain(|attr| !matches!(attr, PathAttribute::NextHop(_)));
+        });
+        update.announce = vec![route].into();
+        update.next_hop_override = vec![None].into();
+    });
+}
+
+#[tokio::test]
+async fn committed_non_ip_flowspec_withdrawal_stops_markers() {
+    committed_error(|_, update| {
+        let mut key = make_flowspec_route().selection_key();
+        key.afi = Afi::L2Vpn;
+        update.flowspec_withdraw.push(key);
+    });
+}
+
+#[tokio::test]
+async fn committed_non_ip_vpn_flowspec_withdrawal_stops_markers() {
+    committed_error(|_, update| {
+        let mut key = make_flowspec_route().selection_key();
+        key.afi = Afi::L2Vpn;
+        key.rd = Some(RouteDistinguisher([1; 8]));
+        update.flowspec_withdraw.push(key);
+    });
+}
+
+#[tokio::test]
+async fn committed_bulk_encode_error_stops_later_marker() {
+    committed_error(|session, update| {
+        // A real connection cannot change its negotiated ceiling in place.
+        let mut extended = negotiated_session(65002, false);
+        extended.peer_extended_message = true;
+        install_test_negotiated_session(session, extended);
+        let profile = session.publish_export_profile();
+        let mut route = make_route(100);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities((0..1100).collect()));
+        });
+        profile
+            .probe_announcement(ExportCandidate::Unicast {
+                route: &route,
+                next_hop_override: None,
+            })
+            .unwrap();
+        update.exact_export_snapshot = Some(profile);
+        update.announce = vec![route].into();
+        update.next_hop_override = vec![None].into();
+        install_test_negotiated_session(session, negotiated_session(65002, false));
+    });
+}
+
+#[tokio::test]
+async fn committed_bulk_counter_exhaustion_stops_later_marker() {
+    committed_error(|session, update| {
+        // The announcement would overflow, but a subsequent IPv4 EoR fits.
+        session.writer_bulk_admitted = u64::MAX - 23;
+        update.announce = vec![make_route(100)].into();
+        update.next_hop_override = vec![None].into();
+    });
+}
+
+#[tokio::test]
+async fn scoped_ipv4_without_extended_next_hop_still_sends_marker() {
+    let (mut session, _rib) = make_test_session_with_rib(65001, 65002);
+    configure_scoped_link_local_peer(&mut session);
+    install_test_negotiated_session(&mut session, negotiated_session(65002, false));
+    let (bulk, mut frames) = mpsc::channel(8);
+    let (priority, mut notifications) = mpsc::unbounded_channel();
+    session.writer_bulk_tx = Some(bulk);
+    session.writer_priority_tx = Some(priority);
+    let mut update = empty_outbound_update();
+    update.exact_export_snapshot = Some(session.publish_export_profile());
+    update.withdraw.push((make_route(100).prefix, 0));
+    update.announce = vec![make_route(100)].into();
+    update.next_hop_override = vec![None].into();
+    update.end_of_rib.push((Afi::Ipv4, Safi::Unicast));
+    session.send_route_update(update);
+    assert!(session.writer_bulk_tx.is_some());
+    assert!(notifications.try_recv().is_err());
+    assert!(super::super::replay::ordinary_eor(
+        &frames.try_recv().unwrap()
+    ));
+    assert!(frames.try_recv().is_err());
+}
+
 /// A route-bearing envelope is valid only when the RIB attaches the concrete
 /// snapshot used by precommit. Missing snapshots, foreign concrete types, and
 /// same-type snapshots owned by another session are invariant breaches, so all

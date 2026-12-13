@@ -192,10 +192,9 @@ async fn outbound_root_cause_survives_writer_exit() {
     );
 }
 
-/// Load-bearing: omitting a cause, classifying a snapshot breach as generic
-/// post-commit failure, or labeling any exact-export site as saturation changes
-/// one of these production-source inventory counts. Only admission expiry uses
-/// the saturation cause in this module.
+/// Snapshot breaches have distinct causes. Only admission expiry uses
+/// saturation here. The post-commit cases share the bulk writer's failure
+/// path and are exercised with mismatched envelopes in `exact_export`.
 #[test]
 fn outbound_out_of_resources_sites_have_specific_cause_inventory() {
     let source = include_str!("../outbound.rs");
@@ -203,12 +202,6 @@ fn outbound_out_of_resources_sites_have_specific_cause_inventory() {
         .split_once("\n#[cfg(test)]\nmod tests")
         .expect("outbound module keeps production before tests")
         .0;
-    assert_eq!(
-        production
-            .matches("trigger_outbound_out_of_resources_teardown(")
-            .count(),
-        7
-    );
     assert_eq!(
         production
             .matches("SessionFailureCause::ExportSnapshotMissing")
@@ -226,12 +219,6 @@ fn outbound_out_of_resources_sites_have_specific_cause_inventory() {
             .matches("SessionFailureCause::ExportSnapshotWrongOwner")
             .count(),
         1
-    );
-    assert_eq!(
-        production
-            .matches("SessionFailureCause::PostCommitInvariant")
-            .count(),
-        3
     );
     let (before_expiry, expiry_and_after) = production
         .split_once("pub(super) fn expire_outbound_admission(")
