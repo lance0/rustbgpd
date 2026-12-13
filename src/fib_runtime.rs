@@ -12046,6 +12046,31 @@ metric = 200
             });
         }
 
+        async fn wait_reconciler_idle(query_count: &AtomicUsize) -> usize {
+            let quiet_for = Duration::from_millis(1500);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut observed = query_count.load(Ordering::SeqCst);
+                let mut quiet_since = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let current = query_count.load(Ordering::SeqCst);
+                    if current != observed {
+                        observed = current;
+                        quiet_since = tokio::time::Instant::now();
+                    } else if quiet_since.elapsed() >= quiet_for {
+                        return observed;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "reconciler did not become idle within 10s (passes={})",
+                    query_count.load(Ordering::SeqCst),
+                )
+            })
+        }
+
         if !netns_gate() {
             eprintln!(
                 "skipping: set EVPN_LINUX_NETNS=1 to run privileged IPv4-only link-local link-up FIB test"
@@ -12113,14 +12138,12 @@ metric = 200
         // within EVENT_WAKE_BUDGET.
         for addrgenmode_none in [false, true] {
             if addrgenmode_none {
-                let passes_before_mode = query_count.load(Ordering::SeqCst);
                 run("ip", &["link", "set", "fib0", "addrgenmode", "none"]);
-                // Changing addrgenmode on an UP link emits RTM_NEWLINK(IFF_UP);
-                // wait for that debounced pass to complete before sampling
-                // `passes_before_down` so the link-down check starts idle.
-                wait_installed_in_kernel(&query_count, passes_before_mode, v4_text).await;
             }
-            let passes_before_down = query_count.load(Ordering::SeqCst);
+            // Wait until no reconcile passes have fired for 1.5 s (covering
+            // delayed linkwatch operstate RTM_NEWLINK events after link-up as
+            // well as the RTM_NEWLINK emitted by `addrgenmode none`).
+            let passes_before_down = wait_reconciler_idle(&query_count).await;
             run("ip", &["link", "set", "fib0", "down"]);
             assert_eq!(
                 route_show(1000, v4_text).trim(),
