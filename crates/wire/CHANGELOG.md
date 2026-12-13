@@ -5,6 +5,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- **Breaking (wire behavior):** BGP-LS and BGP-LS VPN decoding discards a
+  known NLRI with repeated, unordered or truncated Node Descriptor sub-TLVs.
+  `descriptor_tlvs()` rejects those descriptors too. `igp_metric` now
+  ignores the two reserved bits of an IS-IS small metric (RFC 9552).
+
 - **Breaking (wire behavior):** Fallible NLRI encoders now return
   `EncodeError::ValueOutOfRange` instead of panicking or writing corrupt bytes
   when a prefix constructed via a struct literal carries an out-of-range length

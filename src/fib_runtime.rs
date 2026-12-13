@@ -12,7 +12,8 @@ use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustbgpd_evpn_linux::worker_progress::{WorkerProgress, WorkerProgressState};
@@ -211,6 +212,8 @@ pub struct FibRuntimeHandle {
     task: tokio::task::JoinHandle<()>,
     cmd_tx: mpsc::Sender<FibRuntimeCommand>,
     pub(crate) progress: watch::Receiver<WorkerProgressState>,
+    // Set only on entry to the drain. A timeout before that has no count.
+    drain_remaining: Arc<OnceLock<AtomicUsize>>,
 }
 
 impl FibRuntimeHandle {
@@ -224,15 +227,29 @@ impl FibRuntimeHandle {
     /// Request shutdown and wait for bounded cleanup of owned routes.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await {
+        let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await;
+        // Only the count crosses tasks, not the ownership map. An outstanding
+        // delete still counts until the kernel confirms it.
+        let remaining_owned_rows = self
+            .drain_remaining
+            .get()
+            .map(|n| n.load(Ordering::Relaxed));
+        match result {
+            Ok(Ok(())) if remaining_owned_rows.is_some_and(|n| n > 0) => {
+                warn!(
+                    remaining_owned_rows,
+                    "general FIB drain incomplete; next start reconciles remaining routes if the table configuration still matches"
+                );
+            }
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                warn!(error = %e, "general FIB task panicked during shutdown");
+                warn!(error = %e, remaining_owned_rows, "general FIB task panicked during shutdown");
             }
             Err(_) => {
                 warn!(
                     timeout_ms = SHUTDOWN_TIMEOUT.as_millis(),
-                    "general FIB task did not finish before shutdown timeout"
+                    remaining_owned_rows,
+                    "general FIB shutdown timed out; routes may still forward until the next start removes unneeded rows in unchanged tables"
                 );
             }
         }
@@ -305,6 +322,8 @@ where
     let task_shutdown = shutdown.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let progress = fib.worker_progress().subscribe();
+    let drain_remaining = Arc::new(OnceLock::new());
+    let task_remaining = Arc::clone(&drain_remaining);
     let task = tokio::spawn(async move {
         run_loop(
             config,
@@ -316,6 +335,7 @@ where
             event_tx,
             cmd_rx,
             task_shutdown,
+            &task_remaining,
             forwarding_state,
         )
         .await;
@@ -325,6 +345,7 @@ where
         task,
         cmd_tx,
         progress,
+        drain_remaining,
     }
 }
 
@@ -344,6 +365,7 @@ async fn run_loop<F>(
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     mut cmd_rx: mpsc::Receiver<FibRuntimeCommand>,
     shutdown: CancellationToken,
+    drain_remaining: &OnceLock<AtomicUsize>,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
 ) where
     F: UnicastFib,
@@ -381,6 +403,7 @@ async fn run_loop<F>(
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
+                let remaining = drain_remaining.get_or_init(|| AtomicUsize::new(owned.routes.len()));
                 drain_owned_with_events(
                     &config,
                     &mut fib,
@@ -388,6 +411,7 @@ async fn run_loop<F>(
                     &status_tx,
                     &event_tx,
                     &mut owned,
+                    remaining,
                 )
                 .await;
                 metrics.set_fib_routes_unresolved(0);
@@ -1882,6 +1906,7 @@ async fn drain_owned_with_events<F>(
     status_tx: &watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
     event_tx: &broadcast::Sender<FibRuntimeEvent>,
     owned: &mut FibOwnedState,
+    remaining: &AtomicUsize,
 ) where
     F: UnicastFib,
 {
@@ -1899,6 +1924,7 @@ async fn drain_owned_with_events<F>(
         }
     };
     let mut owned_changed = resolve_in_flight(owned, &snapshot);
+    remaining.store(owned.routes.len(), Ordering::Relaxed);
     let routes = owned.routes.values().cloned().collect::<Vec<_>>();
     // One missed deadline ends the drain's kernel work; still-owned rows stay
     // in the persisted state for the first dump after restart.
@@ -1908,6 +1934,7 @@ async fn drain_owned_with_events<F>(
             None => {
                 if owned.routes.remove(&route.key).is_some() {
                     owned_changed = true;
+                    remaining.store(owned.routes.len(), Ordering::Relaxed);
                 }
                 continue;
             }
@@ -1926,6 +1953,7 @@ async fn drain_owned_with_events<F>(
                 );
                 if owned.routes.remove(&route.key).is_some() {
                     owned_changed = true;
+                    remaining.store(owned.routes.len(), Ordering::Relaxed);
                 }
                 continue;
             }
@@ -1945,6 +1973,7 @@ async fn drain_owned_with_events<F>(
                     "shutdown_drain",
                 );
                 owned_changed |= record_fib_success(owned, &op);
+                remaining.store(owned.routes.len(), Ordering::Relaxed);
             }
             Err(e) => {
                 if matches!(&e, FibApplyError::Unknown(_)) {
@@ -1982,7 +2011,11 @@ async fn drain_owned<F>(
     F: UnicastFib,
 {
     let (event_tx, _) = broadcast::channel(16);
-    drain_owned_with_events(config, fib, metrics, status_tx, &event_tx, owned).await;
+    let remaining = AtomicUsize::new(owned.routes.len());
+    drain_owned_with_events(
+        config, fib, metrics, status_tx, &event_tx, owned, &remaining,
+    )
+    .await;
 }
 
 fn emit_fib_event(
@@ -3924,10 +3957,6 @@ mod tests {
     use std::num::NonZeroI32;
     #[cfg(target_os = "linux")]
     use std::process::Command;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
 
     type ApplyHook = Box<dyn FnMut(&FibOp) + Send>;
     type CapturedFiles = Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>;
@@ -7802,6 +7831,78 @@ metric = 200
         let restarted = load_owned_state(&config);
         assert!(restarted.routes.contains_key(&first.key), "{restarted:?}");
         assert!(!restarted.routes.contains_key(&second.key), "{restarted:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_timeout_reports_unconfirmed_and_unattempted_owned_rows() {
+        use std::io::{Read, Seek};
+
+        let mut log = tempfile::tempfile().unwrap();
+        let writer = log.try_clone().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let (steps, mut ops) = mpsc::unbounded_channel();
+        let fib = FakeFib {
+            apply_step: Some(steps),
+            ..FakeFib::default()
+        };
+        let routes = (24..30)
+            .map(|len| route(v4(len), ip("192.0.2.1")))
+            .collect();
+        let (rib, _count, _events, _candidates) = rib_with_events(routes);
+        let (status, _rx) = watch::channel(Arc::new(Vec::new()));
+        let (events, _) = broadcast::channel(16);
+        let mut handle = spawn_with_fib(
+            config(),
+            rib.clone(),
+            rib,
+            fib,
+            metrics(),
+            status,
+            events,
+            CancellationToken::new(),
+            None,
+        );
+        for _ in 0..6 {
+            ops.recv().await.unwrap().send(()).unwrap();
+        }
+        handle
+            .progress
+            .wait_for(|state| state.initialized)
+            .await
+            .unwrap();
+
+        // No individual request hits its 2 s deadline. At the 5 s cutoff
+        // four deletes have succeeded, one is pending and one hasn't started.
+        let ((), pending) = tokio::join!(handle.shutdown(), async {
+            for _ in 0..4 {
+                let ack = ops.recv().await.unwrap();
+                tokio::time::advance(Duration::from_secs(1)).await;
+                ack.send(()).unwrap();
+            }
+            ops.recv().await.unwrap()
+        });
+        log.rewind().unwrap();
+        let mut output = String::new();
+        log.read_to_string(&mut output).unwrap();
+        let timeout = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|entry| entry["fields"].get("timeout_ms").is_some())
+            .unwrap_or_else(|| panic!("missing shutdown timeout: {output}"));
+        let fields = &timeout["fields"];
+        assert_eq!(fields["remaining_owned_rows"], 2, "{timeout}");
+        assert!(fields["message"].as_str().unwrap().contains("next start"));
+
+        // Timing out the join did not abort the worker.
+        pending.send(()).unwrap();
+        ops.recv().await.unwrap().send(()).unwrap();
+        assert!(ops.recv().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,0 +1,49 @@
+# M104 1.27.0 leg — arouteserver member roster (clients.yml).
+#
+# Three members reusing the M90 GoBGP configs and bgpq4 stub:
+#   - AS64500 member1 (192.0.2.11): client_community action: add
+#   - AS64501 member2 (192.0.2.12): client_community action: replace
+#   - AS64502 member3 (192.0.2.13): control (no client_community)
+clients:
+  - asn: 64500
+    ip: "192.0.2.11"
+    description: "member1 - blackhole client_community add"
+    cfg:
+      blackhole_filtering:
+        client_community:
+          action: "add"
+          peering_db: False
+          std: "64500:666"
+          lrg: "64500:666:1"
+      filtering:
+        irrdb:
+          as_sets:
+            - "AS-M90-ONE"
+        max_prefix:
+          limit_ipv4: 100
+  - asn: 64501
+    ip: "192.0.2.12"
+    description: "member2 - blackhole client_community replace"
+    cfg:
+      blackhole_filtering:
+        client_community:
+          action: "replace"
+          peering_db: False
+          std: "64501:666"
+          lrg: "64501:666:1"
+      filtering:
+        irrdb:
+          as_sets:
+            - "AS-M90-TWO"
+        max_prefix:
+          limit_ipv4: 100
+  - asn: 64502
+    ip: "192.0.2.13"
+    description: "member3 - blackhole control (no client_community)"
+    cfg:
+      filtering:
+        irrdb:
+          as_sets:
+            - "AS-M90-THREE"
+        max_prefix:
+          limit_ipv4: 100

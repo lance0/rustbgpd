@@ -42,7 +42,7 @@ const CHAIN_LOOP_FUEL_LIMIT: &str =
 /// Each policy, term, action, guard and value-expression node counts once.
 /// Loop bodies count once structurally, and repeated members count separately.
 /// [`Self::add_policy`] also sums each member's static named-set loop
-/// iterations against [`crate::eval::MAX_EVAL_COST`].
+/// iterations against `MAX_EVAL_COST`.
 /// [`Self::add_named`] also bounds the chain's merged dataset table by the
 /// [`MAX_UNIT_DATASETS`] slots one evaluation pins, and the ASNs its members
 /// can prepend to one route by [`crate::engine::MAX_PREPEND_ASNS`].
@@ -113,7 +113,7 @@ impl ChainNodeBudget {
     ///
     /// # Errors
     /// Returns a diagnostic when the cumulative chain exceeds the node cap or
-    /// [`crate::eval::MAX_EVAL_COST`] static loop iterations.
+    /// `MAX_EVAL_COST` static loop iterations.
     pub fn add_policy(&mut self, policy: &CompiledPolicy) -> Result<(), &'static str> {
         if self.exhausted(1) || policy.terms.iter().any(|term| self.term_exhausted(term)) {
             return Err(CHAIN_NODE_LIMIT);

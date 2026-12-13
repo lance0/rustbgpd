@@ -56,9 +56,9 @@ pub const BGP_LS_TLV_PREFIX_METRIC: u16 = 1155;
 /// Byte layout: `protocol_id (1) + identifier (8) + raw value bytes of the
 /// Local (TLV 256) or Remote (TLV 257) Node Descriptors container`. Byte
 /// equality is the identity contract: a Link NLRI's local-node key equals the
-/// matching Node NLRI's key because RFC 9552 §5.2.1 mandates canonical
-/// ascending TLV order, which the decoder already enforces. No router-ID
-/// interpretation happens here.
+/// matching Node NLRI's key. The decoder checks outer TLV order and
+/// strictly increasing sub-TLV types within each Node Descriptor (RFC 9552
+/// §§5.1, 5.2.1.4). No router-ID interpretation happens here.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BgpLsNodeKey(Bytes);
 
@@ -237,7 +237,7 @@ fn metric_u32_be(tlvs: &[BgpLsTlv], type_code: u16) -> Option<u32> {
 pub fn igp_metric(tlvs: &[BgpLsTlv]) -> Option<u32> {
     let value = attribute_value(tlvs, BGP_LS_TLV_IGP_METRIC)?;
     match value.as_ref() {
-        [a] => Some(u32::from(*a)),
+        [a] => Some(u32::from(*a & 0x3f)), // IS-IS small metric: ignore the two reserved bits.
         [a, b] => Some(u32::from(u16::from_be_bytes([*a, *b]))),
         [a, b, c] => Some(u32::from_be_bytes([0, *a, *b, *c])),
         _ => None,
@@ -549,6 +549,11 @@ mod tests {
             Bytes::from_static(&[63]),
         )]);
         assert_eq!(igp_metric(&one), Some(63));
+        let reserved = attr29(&[BgpLsTlv::new(
+            BGP_LS_TLV_IGP_METRIC,
+            Bytes::from_static(&[0xc5]),
+        )]);
+        assert_eq!(igp_metric(&reserved), Some(5));
 
         let two = attr29(&[BgpLsTlv::new(
             BGP_LS_TLV_IGP_METRIC,

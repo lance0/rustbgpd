@@ -2996,7 +2996,7 @@ impl BgpMetrics {
         let bgpls_nlri_discarded = PeerCounterVec::new(
             Opts::new(
                 "bgp_bgpls_nlri_discarded_total",
-                "Total known BGP-LS NLRIs discarded for out-of-order descriptor TLVs (RFC 9552); the session is preserved",
+                "Total known BGP-LS NLRIs discarded for noncanonical descriptors (RFC 9552); the session is preserved",
             ),
             &["peer"],
         )
@@ -7276,7 +7276,7 @@ impl BgpMetrics {
     }
 
     /// Record recoverable BGP-LS NLRI discards (RFC 9552): increment by the
-    /// number of known NLRIs dropped for out-of-order descriptor TLVs while
+    /// number of known NLRIs dropped for noncanonical descriptors while
     /// the session was preserved.
     pub fn record_bgpls_nlri_discarded(&self, peer: &str, count: u64) {
         self.0

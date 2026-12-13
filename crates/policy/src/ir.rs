@@ -1189,7 +1189,7 @@ pub struct CompiledPolicy {
     /// `iters * (1 + inner)` and `apply` calls add per call site; loops over
     /// route attributes are data-dependent and contribute zero). Chain
     /// attachment sums it across members against
-    /// [`MAX_EVAL_COST`](crate::eval::MAX_EVAL_COST). Zero for TOML and
+    /// `MAX_EVAL_COST`. Zero for TOML and
     /// hand-built IR.
     pub static_loop_iterations: u64,
 }

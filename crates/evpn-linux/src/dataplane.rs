@@ -1147,3 +1147,280 @@ pub enum KernelNexthopKind {
     /// adoption and from every reap/delete path.
     ShapeConflict,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{SelfLegAction, SelfTarget, plan_self_leg};
+    use crate::snapshot::{KernelFdbEntry, KernelFdbFlags};
+    use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn vni() -> EvpnInstanceId {
+        EvpnInstanceId::new(100).unwrap()
+    }
+
+    fn mac() -> MacAddress {
+        MacAddress::new([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01])
+    }
+
+    fn target(last: u8) -> SelfTarget {
+        SelfTarget::Vtep(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+    }
+
+    fn entry(flags: KernelFdbFlags, dst: Option<IpAddr>, nh_id: Option<u32>) -> KernelFdbEntry {
+        KernelFdbEntry {
+            mac: mac(),
+            vlan: None,
+            dst,
+            nh_id,
+            protocol: None,
+            flags,
+        }
+    }
+
+    fn master(extern_learn: bool) -> KernelFdbEntry {
+        entry(
+            KernelFdbFlags {
+                extern_learn,
+                master: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+    }
+
+    fn repaired(dst: SelfTarget) -> KernelFdbEntry {
+        let (dst, nh_id) = match dst {
+            SelfTarget::Vtep(ip) => (Some(ip), None),
+            SelfTarget::Group(id) => (None, Some(id)),
+        };
+        entry(
+            KernelFdbFlags {
+                extern_learn: true,
+                noarp: true,
+                self_repair: true,
+                self_flag: true,
+                ..Default::default()
+            },
+            dst,
+            nh_id,
+        )
+    }
+
+    fn full_pair() -> KernelFdbEntry {
+        entry(
+            KernelFdbFlags {
+                extern_learn: true,
+                permanent: true,
+                noarp: true,
+                master: true,
+                self_flag: true,
+                ..Default::default()
+            },
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            None,
+        )
+    }
+
+    #[test]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the table spells every observed/expected/desired axis in one place"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the table spells every observed/expected/desired axis in one place"
+    )]
+    #[expect(
+        clippy::match_same_arms,
+        reason = "conflict and other must each accept only their own error kind"
+    )]
+    fn plan_self_leg_table_matches_the_documented_post_conditions() {
+        #[derive(Debug)]
+        enum Want {
+            Action(SelfLegAction),
+            Conflict,
+            Other,
+        }
+        let a = Some(target(2));
+        let b = Some(target(3));
+        let group = Some(SelfTarget::Group(7));
+        let cases: Vec<(
+            &str,
+            Option<KernelFdbEntry>,
+            Option<SelfTarget>,
+            Option<SelfTarget>,
+            Want,
+        )> = vec![
+            ("none, create", None, None, a, Want::Other),
+            (
+                "nothing withdraw",
+                None,
+                a,
+                None,
+                Want::Action(SelfLegAction::Done),
+            ),
+            (
+                "master create",
+                Some(master(true)),
+                None,
+                a,
+                Want::Action(SelfLegAction::Create(target(2))),
+            ),
+            (
+                "master group",
+                Some(master(true)),
+                None,
+                group,
+                Want::Action(SelfLegAction::Create(SelfTarget::Group(7))),
+            ),
+            (
+                "master no extern_learn",
+                Some(master(false)),
+                None,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "repaired same",
+                Some(repaired(target(2))),
+                a,
+                a,
+                Want::Action(SelfLegAction::Done),
+            ),
+            (
+                "repaired rekey",
+                Some(repaired(target(2))),
+                a,
+                b,
+                Want::Action(SelfLegAction::Replace(target(3))),
+            ),
+            (
+                "repaired other",
+                Some(repaired(target(3))),
+                a,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "repaired group",
+                Some(repaired(SelfTarget::Group(7))),
+                group,
+                group,
+                Want::Action(SelfLegAction::Done),
+            ),
+            ("full pair", Some(full_pair()), a, a, Want::Conflict),
+            (
+                "full pair withdraw",
+                Some(full_pair()),
+                a,
+                None,
+                Want::Conflict,
+            ),
+            (
+                "repaired withdraw",
+                Some(repaired(target(2))),
+                a,
+                None,
+                Want::Action(SelfLegAction::Delete(target(2))),
+            ),
+            (
+                "repaired withdraw other",
+                Some(repaired(target(3))),
+                a,
+                None,
+                Want::Conflict,
+            ),
+            (
+                "master withdraw",
+                Some(master(true)),
+                a,
+                None,
+                Want::Action(SelfLegAction::Done),
+            ),
+            (
+                "untracked repaired, create A",
+                Some(repaired(target(2))),
+                None,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "untracked repaired, create B",
+                Some(repaired(target(2))),
+                None,
+                b,
+                Want::Conflict,
+            ),
+            (
+                "full pair, create A",
+                Some(full_pair()),
+                None,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "group instead of destination",
+                Some(repaired(SelfTarget::Group(7))),
+                a,
+                a,
+                Want::Conflict,
+            ),
+            (
+                "group instead of destination, withdraw",
+                Some(repaired(SelfTarget::Group(7))),
+                a,
+                None,
+                Want::Conflict,
+            ),
+            (
+                "destination instead of group",
+                Some(repaired(target(2))),
+                group,
+                group,
+                Want::Conflict,
+            ),
+            (
+                "group withdraw",
+                Some(repaired(SelfTarget::Group(7))),
+                group,
+                None,
+                Want::Action(SelfLegAction::Delete(SelfTarget::Group(7))),
+            ),
+            (
+                "group rekey",
+                Some(repaired(SelfTarget::Group(7))),
+                group,
+                a,
+                Want::Action(SelfLegAction::Replace(target(2))),
+            ),
+            ("master expected", Some(master(true)), a, a, Want::Conflict),
+            ("nothing, create B", None, a, b, Want::Other),
+        ];
+        for (name, observed, expected, desired, want) in cases {
+            let actual = plan_self_leg(vni(), mac(), observed.as_ref(), expected, desired);
+            match (want, actual) {
+                (Want::Action(expected), Ok(actual)) => assert_eq!(actual, expected, "{name}"),
+                (
+                    Want::Conflict,
+                    Err(crate::dataplane::DataplaneError::LocalMacConflict { .. }),
+                ) => {}
+                (Want::Other, Err(crate::dataplane::DataplaneError::Other(_))) => {}
+                (want, actual) => panic!("{name}: want {want:?}, got {actual:?}"),
+            }
+        }
+        assert!(matches!(
+            plan_self_leg(vni(), mac(), None, None, None),
+            Err(crate::dataplane::DataplaneError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            plan_self_leg(vni(), mac(), Some(&master(true)), None, None),
+            Err(crate::dataplane::DataplaneError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            plan_self_leg(vni(), mac(), None, None, a),
+            Err(crate::dataplane::DataplaneError::Other(_))
+        ));
+    }
+}

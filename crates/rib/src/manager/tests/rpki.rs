@@ -2445,3 +2445,115 @@ fn batch_validated_against_an_aspa_table_the_rib_lacks_stores_unknown() {
     manager.handle_aspa_cache_update(aspa, None);
     assert_eq!(aspa_state(&manager), rustbgpd_wire::AspaValidation::Valid);
 }
+
+/// An incremental ASPA U-SPAS update and a subsequent cache clear both
+/// re-evaluate every affected IPv6 Add-Path candidate (`Valid`, `Invalid`,
+/// `Unknown`) and re-run the BGP decision process.
+#[test]
+fn aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection() {
+    use rustbgpd_rpki::{AspaRecord, AspaTable};
+    use rustbgpd_wire::{AspaValidation, Ipv6Prefix};
+    use std::net::Ipv6Addr;
+
+    let mut manager = delta_manager();
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    register_test_peer(&mut manager, peer, 0);
+
+    let prefix = Prefix::V6(Ipv6Prefix::new(
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
+        32,
+    ));
+    let ctx_id = crate::route::AspaContextId::intern(
+        rustbgpd_rpki::aspa_verify::validation_context(65002, None),
+    );
+    let make_v6_path = |path_id: u32, origin: u32| Route {
+        prefix,
+        next_hop: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2)),
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer,
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002, origin])],
+            }),
+        ]),
+        received_at: crate::route::ReceivedAt::now(),
+        origin_type: crate::route::RouteOrigin::Ebgp,
+        peer_router_id: Ipv4Addr::new(192, 0, 2, 10),
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id,
+        validation_state: RpkiValidation::NotFound,
+        aspa_state: AspaValidation::Unknown,
+        aspa_context: ctx_id,
+        received_as_path: None,
+    };
+
+    receive_batch(
+        &mut manager,
+        peer,
+        vec![make_v6_path(1, 65003), make_v6_path(2, 65004)],
+        None,
+    );
+    while manager.process_next_route_chunk() {}
+
+    // Initial full ASPA table: path_id 1 Valid (65003 -> 65002), path_id 2 Invalid (65004 -> 65099).
+    let initial = Arc::new(AspaTable::new(vec![
+        AspaRecord {
+            customer_asn: 65003,
+            provider_asns: vec![65002],
+        },
+        AspaRecord {
+            customer_asn: 65004,
+            provider_asns: vec![65099],
+        },
+    ]));
+    manager.handle_aspa_cache_update(initial, None);
+    assert_eq!(
+        manager.ribs[&peer].get(&prefix, 1).unwrap().aspa_state,
+        AspaValidation::Valid
+    );
+    assert_eq!(
+        manager.ribs[&peer].get(&prefix, 2).unwrap().aspa_state,
+        AspaValidation::Invalid
+    );
+    assert_eq!(manager.loc_rib.get(&prefix).unwrap().path_id, 1);
+
+    // Incremental U-SPAS flip: path_id 1 becomes Invalid, path_id 2 becomes Valid -> best flips to 2.
+    let flipped = Arc::new(AspaTable::new(vec![
+        AspaRecord {
+            customer_asn: 65003,
+            provider_asns: vec![65099],
+        },
+        AspaRecord {
+            customer_asn: 65004,
+            provider_asns: vec![65002],
+        },
+    ]));
+    manager.handle_aspa_cache_update(flipped, Some([65003, 65004].into_iter().collect()));
+    assert_eq!(
+        manager.ribs[&peer].get(&prefix, 1).unwrap().aspa_state,
+        AspaValidation::Invalid
+    );
+    assert_eq!(
+        manager.ribs[&peer].get(&prefix, 2).unwrap().aspa_state,
+        AspaValidation::Valid
+    );
+    assert_eq!(manager.loc_rib.get(&prefix).unwrap().path_id, 2);
+
+    // Cache expiry / clear: both paths return to Unknown, decision process re-runs (tiebreaks to path_id 1).
+    manager.handle_aspa_cache_update(
+        Arc::new(AspaTable::new(vec![])),
+        Some([65003, 65004].into_iter().collect()),
+    );
+    assert_eq!(
+        manager.ribs[&peer].get(&prefix, 1).unwrap().aspa_state,
+        AspaValidation::Unknown
+    );
+    assert_eq!(
+        manager.ribs[&peer].get(&prefix, 2).unwrap().aspa_state,
+        AspaValidation::Unknown
+    );
+    assert_eq!(manager.loc_rib.get(&prefix).unwrap().path_id, 1);
+}
