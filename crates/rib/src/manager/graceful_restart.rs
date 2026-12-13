@@ -1508,7 +1508,32 @@ impl RibManager {
             self.advance_all_route_pages();
             page_topology
         };
-        info!(%peer, ?families, "LLGR timer expired — sweeping LLGR-stale routes");
+        info!(%peer, ?families, "LLGR timer expired — sweeping stale routes");
+        // A second reset before End-of-RIB marked the refreshed paths
+        // GR-stale. With no session left to finish replay, the original
+        // LLST ends that family's GR wait too. Otherwise the next GR
+        // timeout could promote those paths for another full LLST. A family
+        // that the selection timer synchronized first keeps its GR wait.
+        let ended: Vec<_> = families
+            .iter()
+            .copied()
+            .filter(|&family| {
+                self.current_session_id(peer).is_none()
+                    && !self.retention_owner.get(&peer).is_some_and(|&retired| {
+                        self.selection_timer_synchronized(peer, retired, family)
+                    })
+            })
+            .collect();
+        if !ended.is_empty()
+            && let Some(awaiting) = self.gr_peers.get_mut(&peer)
+        {
+            awaiting.retain(|family| !ended.contains(family));
+            if awaiting.is_empty() {
+                self.gr_peers.remove(&peer);
+                self.gr_stale_deadlines.remove(&peer);
+                self.gr_stale_timers.remove(&peer);
+            }
+        }
         if page_topology.is_none()
             && !self.gr_peers.contains_key(&peer)
             && self
@@ -1524,7 +1549,7 @@ impl RibManager {
         }
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
-            manager.sweep_llgr_stale_with_readiness(peer, families);
+            manager.sweep_llgr_stale_with_readiness(peer, families, &ended);
         });
 
         self.prune_exact_export_rejections();
@@ -1532,12 +1557,18 @@ impl RibManager {
     }
 
     /// Purge, recompute, distribute and clean up after LLGR expiry under
-    /// the changing-count readiness owner the caller holds.
+    /// the changing-count readiness owner the caller holds. Families in
+    /// `ended` lose their GR-stale paths too.
     #[expect(
         clippy::too_many_lines,
         reason = "family-scoped sweeps and recomputes across all seven route tables"
     )]
-    fn sweep_llgr_stale_with_readiness(&mut self, peer: PeerId, families: &[(Afi, Safi)]) {
+    fn sweep_llgr_stale_with_readiness(
+        &mut self,
+        peer: PeerId,
+        families: &[(Afi, Safi)],
+        ended: &[(Afi, Safi)],
+    ) {
         let peer_label = Self::owned_label(peer);
         let readiness = self.replacement_readiness.clone();
         let mut inventory = || {
@@ -1575,10 +1606,16 @@ impl RibManager {
                 awaiting.remove(&(afi, safi));
             }
         }
-        // Only LLGR-stale identities of the expiring families can be swept.
+        // A live or synchronized session keeps its refreshed paths. An
+        // interrupted replay loses both kinds of stale path, only in the
+        // expired families.
+        let sweeps = families.iter().flat_map(|&family| {
+            std::iter::once((family, true))
+                .chain(ended.contains(&family).then_some((family, false)))
+        });
         let capacities = self.ribs.get(&peer).map_or([0; 7], |rib| {
             let mut capacities = [0; 7];
-            for &family in families {
+            for (family, llgr) in sweeps.clone() {
                 inventory();
                 let index = match family.1 {
                     Safi::Unicast => 0,
@@ -1590,7 +1627,7 @@ impl RibManager {
                     Safi::RtConstrain => 6,
                     _ => continue,
                 };
-                capacities[index] += rib.retained_family_len(family, true);
+                capacities[index] += rib.retained_family_len(family, llgr);
             }
             capacities
         });
@@ -1612,40 +1649,43 @@ impl RibManager {
         let mut evpn_len = 0;
         if let Some(rib) = self.ribs.get_mut(&peer) {
             // Each helper is a family-scoped no-op for non-matching tuples.
-            for &family in families {
+            for (family, llgr) in sweeps {
+                if rib.retained_family_len(family, llgr) == 0 {
+                    continue;
+                }
                 extend_llgr_affected(
                     &mut affected,
-                    rib.sweep_stale_family_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_family_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
                 extend_llgr_affected(
                     &mut fs_affected,
-                    rib.sweep_stale_flowspec_family_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_flowspec_family_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
                 extend_llgr_affected(
                     &mut evpn_affected,
-                    rib.sweep_stale_family_evpn_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_family_evpn_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
                 extend_llgr_affected(
                     &mut bgpls_affected,
-                    rib.sweep_stale_family_bgpls_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_family_bgpls_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
                 extend_llgr_affected(
                     &mut vpn_affected,
-                    rib.sweep_stale_family_vpn_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_family_vpn_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
                 extend_llgr_affected(
                     &mut labeled_affected,
-                    rib.sweep_stale_family_labeled_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_family_labeled_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
                 extend_llgr_affected(
                     &mut rtc_affected,
-                    rib.sweep_stale_family_rtc_with_checkpoint(family, true, &mut purge),
+                    rib.sweep_stale_family_rtc_with_checkpoint(family, llgr, &mut purge),
                     &mut inventory,
                 );
             }
@@ -1683,7 +1723,7 @@ impl RibManager {
             || !labeled_affected.is_empty()
             || had_rtc_swept;
         if !affected.is_empty() {
-            info!(%peer, count = affected.len(), "swept LLGR-stale routes");
+            info!(%peer, count = affected.len(), "swept stale routes at LLGR expiry");
             self.stamp_received_write(peer);
             if let Some(peer_label) = &peer_label {
                 crate::manager::helpers::set_rib_prefixes(
@@ -1783,8 +1823,14 @@ impl RibManager {
 
     /// Whole-table departure is equivalent to a selective purge only when
     /// the returning session cannot own fresh rows and every physical path
-    /// in the live input is counted under the expiring families/stale kind.
-    fn can_detach_stale_input(&self, peer: PeerId, families: &[(Afi, Safi)], llgr: bool) -> bool {
+    /// in the live input is covered. GR expiry leaves LLGR paths alone;
+    /// terminal LLGR expiry covers both kinds (including Add-Path siblings).
+    fn can_detach_stale_input(
+        &self,
+        peer: PeerId,
+        families: &[(Afi, Safi)],
+        include_llgr: bool,
+    ) -> bool {
         self.retention_owner.contains_key(&peer)
             && self.can_detach_reset_input(peer)
             // PeerUp installs its live record before deferring the writer.
@@ -1792,9 +1838,17 @@ impl RibManager {
             && self.live_sessions.get(&peer).is_none_or(Vec::is_empty)
             && !self.staged_peer_session_present(peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens())
-                        .all(|(afi, n)| n == 0 || (families.contains(&(afi, Safi::Unicast))
-                            && rib.retained_family_len((afi, Safi::Unicast), llgr) == n))
+                [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()).all(|(afi, n)| {
+                    if n == 0 {
+                        return true;
+                    }
+                    let family = (afi, Safi::Unicast);
+                    let mut retained = rib.gr_stale_family_len(family);
+                    if include_llgr {
+                        retained += rib.retained_family_len(family, true);
+                    }
+                    families.contains(&family) && retained == n
+                })
             })
     }
 
