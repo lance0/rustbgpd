@@ -360,3 +360,555 @@ fn prune_settles_dead_unindexed_family_rejections_in_one_walk_per_family() {
         "per family: a probe and a keyed lookup per dead identity, then each row once"
     );
 }
+
+/// Reproduction (RIB state): trace `peer_unexportable`, metrics,
+/// clean-policy readiness, and outbound envelopes across normal `EoRR`,
+/// transport `RouteRefreshTimeout`, and RIB `expire_refresh_windows` for
+/// private and grouped receivers (including writer-full, second neighbor,
+/// mid-refresh change, disconnect, and repeated refreshes).
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "reproduction matrix covers every EoRR exact-export rejection variant in one harness"
+)]
+async fn eorr_exact_export_rejection_lifecycle_repro() {
+    use super::exportability::MockExactExportEncoder;
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let source_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let source = peer_v4(source_ip);
+    let backup_ip = Ipv4Addr::new(198, 51, 100, 2);
+    let backup_peer = peer_v4(backup_ip);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let p_r = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let key_r = ExactExportKey::Unicast(Prefix::V4(p_r), 0);
+
+    let rejection_metric = |manager: &RibManager| -> f64 {
+        manager
+            .metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|f| f.name() == "bgp_exact_export_rejections_total")
+            .map_or(0.0, |f| {
+                f.get_metric()
+                    .iter()
+                    .map(|m| m.get_counter().get_value())
+                    .sum()
+            })
+    };
+
+    let register_receiver = |manager: &mut RibManager,
+                             peer: PeerId,
+                             private: bool,
+                             capacity: usize,
+                             reject: Vec<ExactExportKey>|
+     -> (
+        mpsc::Sender<OutboundRouteUpdate>,
+        mpsc::Receiver<OutboundRouteUpdate>,
+        Arc<MockExactExportEncoder>,
+    ) {
+        let encoder = MockExactExportEncoder::accepting(1);
+        encoder.set_profile(2, reject);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 7,
+            encoder: encoder.clone(),
+        });
+        let (out_tx, mut out_rx) = mpsc::channel(capacity);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id: 7,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 10),
+            outbound_tx: out_tx.clone(),
+            export_policy: None,
+            sendable_families: vec![family],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: if private { vec![family] } else { vec![] },
+            negotiated_llgr_families: vec![],
+        });
+        if private {
+            let (reply, mut rx) = oneshot::channel();
+            manager.handle_update(RibUpdate::PeerOrfUpdate {
+                peer,
+                session_id: 7,
+                afi: family.0,
+                safi: family.1,
+                when: rustbgpd_wire::WhenToRefresh::Immediate,
+                groups: vec![],
+                reply,
+            });
+            rx.try_recv().unwrap().unwrap();
+        }
+        while out_rx.try_recv().is_ok() {}
+        assert_eq!(manager.grouped_member_of(peer).is_none(), private);
+        (out_tx, out_rx, encoder)
+    };
+
+    let send_route = |manager: &mut RibManager, peer: PeerId, ip: Ipv4Addr, prefix: Ipv4Prefix| {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer,
+            session_id: 1,
+            announced: vec![make_route(prefix, ip)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(manager);
+    };
+
+    // 1. Private receiver + normal EndRouteRefresh (BoRR -> EoRR omitting R).
+    {
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (_out_tx, mut out_rx, encoder) =
+            register_receiver(&mut manager, target, true, 16, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        let got: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert!(
+            got.iter().all(|u| u.announce.is_empty()),
+            "refused R not announced; envelopes={:?}, probed={:?}, has_enc={}",
+            got.iter()
+                .map(|u| (
+                    u.announce.len(),
+                    u.unicast_withdrawals().count(),
+                    &u.end_of_rib
+                ))
+                .collect::<Vec<_>>(),
+            encoder.probed(),
+            manager.peer_export_encoders.contains_key(&target),
+        );
+        assert!(manager.peer_unexportable[&target].contains(&key_r));
+        assert_eq!(rejection_metric(&manager), 1.0);
+
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        manager.handle_update(RibUpdate::EndRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        manager.settle_distribution_window();
+        manager.resync_dirty_peers_bounded();
+        assert!(manager.loc_rib.get(&Prefix::V4(p_r)).is_none());
+        let leftover = manager
+            .peer_unexportable
+            .get(&target)
+            .is_some_and(|s| s.contains(&key_r));
+        let clean_ready = manager.clean_policy_transition_peer_ready(target);
+        assert!(
+            leftover,
+            "repro: normal EoRR leaves dead record for private peer"
+        );
+        assert!(
+            !clean_ready,
+            "repro: leftover record keeps peer ineligible for clean policy transition"
+        );
+        assert_eq!(std::iter::from_fn(|| out_rx.try_recv().ok()).count(), 0);
+        // R comes back the same (still unexportable): leftover suppresses counter increment.
+        send_route(&mut manager, source, source_ip, p_r);
+        assert_eq!(
+            rejection_metric(&manager),
+            1.0,
+            "repro: stale record suppresses bgp_exact_export_rejections_total increment"
+        );
+        // R swept again, then returns exportable (smaller): announces cleanly, no wrong UPDATE.
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        manager.handle_update(RibUpdate::EndRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        encoder.set_profile(3, []);
+        send_route(&mut manager, source, source_ip, p_r);
+        let envelopes: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(
+            envelopes
+                .iter()
+                .flat_map(|u| u.announce.iter().map(|r| r.prefix))
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p_r)]
+        );
+        assert_eq!(
+            envelopes
+                .iter()
+                .flat_map(|u| u.unicast_withdrawals().copied())
+                .collect::<Vec<_>>(),
+            Vec::<(Prefix, u32)>::new()
+        );
+        assert!(!manager.peer_unexportable.contains_key(&target));
+    }
+
+    // 2. Grouped receiver (clean) + normal EoRR: group withdrawal clears record cleanly.
+    {
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (_out_tx, mut out_rx, _encoder) =
+            register_receiver(&mut manager, target, false, 16, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        let got: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert!(got.iter().all(|u| u.announce.is_empty()));
+        assert!(manager.peer_unexportable[&target].contains(&key_r));
+
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        manager.handle_update(RibUpdate::EndRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        let envelopes: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert!(!manager.peer_unexportable.contains_key(&target));
+        assert!(manager.clean_policy_transition_peer_ready(target));
+        assert_eq!(
+            envelopes
+                .iter()
+                .flat_map(|u| u.unicast_withdrawals().copied())
+                .collect::<Vec<_>>(),
+            Vec::<(Prefix, u32)>::new()
+        );
+    }
+
+    // 3. Grouped receiver with FULL WRITER during normal EoRR vs RIB expire_refresh_windows.
+    for use_rib_timer in [false, true] {
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (out_tx, mut out_rx, _encoder) =
+            register_receiver(&mut manager, target, false, 2, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        assert!(manager.peer_unexportable[&target].contains(&key_r));
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        if use_rib_timer {
+            let deadline = manager.next_refresh_deadline().unwrap();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            manager.expire_refresh_windows(deadline);
+        } else {
+            manager.handle_update(RibUpdate::EndRouteRefresh {
+                peer: source,
+                session_id: 1,
+                afi: family.0,
+                safi: family.1,
+            });
+        }
+        let leftover_while_dirty = manager.peer_unexportable.contains_key(&target);
+        let dirty = manager.dirty_peers.contains(&target);
+        assert!(dirty);
+        assert_eq!(leftover_while_dirty, !use_rib_timer);
+        while out_rx.try_recv().is_ok() {}
+        manager.resync_dirty_peers_bounded();
+        let envelopes: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        let withdraws: Vec<_> = envelopes
+            .iter()
+            .flat_map(|u| u.unicast_withdrawals().copied())
+            .collect();
+        assert_eq!(withdraws, [] as [(Prefix, u32); 0]);
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&target),
+            !use_rib_timer,
+            "repro: proof-backed dirty grouped peer keeps dead record even after resync on normal EoRR"
+        );
+    }
+
+    // 3b. Grouped receiver ALREADY DIRTY (with proof) before EoRR vs RIB timer.
+    for use_rib_timer in [false, true] {
+        let p_q = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24);
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (out_tx, mut out_rx, _encoder) =
+            register_receiver(&mut manager, target, false, 2, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        assert!(manager.peer_unexportable[&target].contains(&key_r));
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        send_route(&mut manager, source, source_ip, p_q);
+        assert!(manager.dirty_peers.contains(&target));
+
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        if use_rib_timer {
+            let deadline = manager.next_refresh_deadline().unwrap();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            manager.expire_refresh_windows(deadline);
+        } else {
+            manager.handle_update(RibUpdate::EndRouteRefresh {
+                peer: source,
+                session_id: 1,
+                afi: family.0,
+                safi: family.1,
+            });
+        }
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&target),
+            !use_rib_timer
+        );
+        while out_rx.try_recv().is_ok() {}
+        manager.resync_dirty_peers_bounded();
+        let envelopes: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        let withdraws: Vec<_> = envelopes
+            .iter()
+            .flat_map(|u| u.unicast_withdrawals().copied())
+            .collect();
+        assert_eq!(withdraws, [] as [(Prefix, u32); 0]);
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&target),
+            !use_rib_timer
+        );
+    }
+
+    // 3c. Proofless dirty grouped member + normal EoRR vs RIB timer:
+    // unconditional prune in `expire_refresh_windows` strips the overlay record
+    // before the member's dirty resync consumes `group.tombstones`, causing a
+    // spurious wire withdrawal of unadvertised `R`.
+    for use_rib_timer in [false, true] {
+        let p_q = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24);
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (out_tx, mut out_rx, _encoder) =
+            register_receiver(&mut manager, target, false, 2, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        assert!(manager.peer_unexportable[&target].contains(&key_r));
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        manager.mark_outbound_dirty(target);
+        manager.pending_group_admitted.remove(&target);
+        assert!(!manager.pending_group_admitted.contains_key(&target));
+        send_route(&mut manager, source, source_ip, p_q);
+
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        if use_rib_timer {
+            let deadline = manager.next_refresh_deadline().unwrap();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            manager.expire_refresh_windows(deadline);
+        } else {
+            manager.handle_update(RibUpdate::EndRouteRefresh {
+                peer: source,
+                session_id: 1,
+                afi: family.0,
+                safi: family.1,
+            });
+        }
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&target),
+            !use_rib_timer
+        );
+        while out_rx.try_recv().is_ok() {}
+        manager.resync_dirty_peers_bounded();
+        let envelopes: Vec<_> =
+            std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        let withdraws: Vec<_> = envelopes
+            .iter()
+            .flat_map(|u| u.unicast_withdrawals().copied())
+            .collect();
+        assert!(!manager.peer_unexportable.contains_key(&target));
+        assert_eq!(
+            withdraws.contains(&(Prefix::V4(p_r), 0)),
+            use_rib_timer,
+            "unconditional prune on expire_refresh_windows causes spurious WITHDRAW(R)"
+        );
+    }
+
+    // 4. Control: Private receiver + transport RouteRefreshTimeout vs RIB expire_refresh_windows.
+    for use_rib_timer in [false, true] {
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (_out_tx, mut out_rx, _encoder) =
+            register_receiver(&mut manager, target, true, 16, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        if use_rib_timer {
+            let deadline = manager.next_refresh_deadline().unwrap();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            manager.expire_refresh_windows(deadline);
+        } else {
+            manager.handle_update(RibUpdate::RouteRefreshTimeout {
+                peer: source,
+                session_id: 1,
+                afi: family.0,
+                safi: family.1,
+            });
+        }
+        while out_rx.try_recv().is_ok() {}
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&target),
+            !use_rib_timer,
+            "transport RouteRefreshTimeout leaves dead record; expire_refresh_windows prunes it"
+        );
+        assert_eq!(
+            manager.test_exact_export_full_prune_calls,
+            u64::from(use_rib_timer)
+        );
+    }
+
+    // 5. Variants: second neighbor also holds R; R changed during refresh;
+    // receiver disconnects; several refreshes accumulating records.
+    {
+        // 5a: Second neighbor also holds R (still unexportable) -> record must stay.
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        peer_up(&mut manager, backup_peer, 1);
+        let (_out_tx, _out_rx, _encoder) =
+            register_receiver(&mut manager, target, true, 16, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        send_route(&mut manager, backup_peer, backup_ip, p_r);
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        manager.handle_update(RibUpdate::EndRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        assert!(manager.loc_rib.get(&Prefix::V4(p_r)).is_some());
+        assert!(
+            manager
+                .peer_unexportable
+                .get(&target)
+                .is_some_and(|s| s.contains(&key_r))
+        );
+
+        // 5b: R changed (re-announced with exportable attributes) during refresh before EoRR.
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let (_out_tx, mut out_rx, encoder) =
+            register_receiver(&mut manager, target, true, 16, vec![key_r.clone()]);
+        send_route(&mut manager, source, source_ip, p_r);
+        assert!(manager.peer_unexportable[&target].contains(&key_r));
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        encoder.set_profile(3, []);
+        let mut smaller = make_route(p_r, source_ip);
+        crate::attr_set::AttrSet::edit(&mut smaller.attributes, |attrs| {
+            attrs.push(rustbgpd_wire::PathAttribute::Med(10));
+        });
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: source,
+            session_id: 1,
+            announced: vec![smaller],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        manager.handle_update(RibUpdate::EndRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+        });
+        let envs: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(
+            envs.iter()
+                .flat_map(|u| u.announce.iter().map(|r| r.prefix))
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p_r)]
+        );
+        assert!(!manager.peer_unexportable.contains_key(&target));
+
+        // 5c: Several refreshes with distinct prefixes accumulate in peer_unexportable;
+        // receiver disconnect clears them.
+        let mut manager = test_manager();
+        peer_up(&mut manager, source, 1);
+        let prefixes: Vec<Ipv4Prefix> = (1_u8..=5)
+            .map(|o| Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, o), 32))
+            .collect();
+        let keys: Vec<ExactExportKey> = prefixes
+            .iter()
+            .map(|p| ExactExportKey::Unicast(Prefix::V4(*p), 0))
+            .collect();
+        let (_out_tx, _out_rx, _encoder) = register_receiver(&mut manager, target, true, 16, keys);
+        for p in &prefixes {
+            send_route(&mut manager, source, source_ip, *p);
+            manager.handle_update(RibUpdate::BeginRouteRefresh {
+                peer: source,
+                session_id: 1,
+                afi: family.0,
+                safi: family.1,
+            });
+            manager.handle_update(RibUpdate::EndRouteRefresh {
+                peer: source,
+                session_id: 1,
+                afi: family.0,
+                safi: family.1,
+            });
+        }
+        assert_eq!(
+            manager
+                .peer_unexportable
+                .get(&target)
+                .map_or(0, HashSet::len),
+            5,
+            "repro: distinct rejected prefixes accumulate across EoRR sweeps"
+        );
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: target,
+            session_id: 7,
+        });
+        assert_eq!(
+            manager
+                .peer_unexportable
+                .get(&target)
+                .map_or(0, HashSet::len),
+            0,
+            "receiver disconnect clears peer_unexportable"
+        );
+    }
+}
