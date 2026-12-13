@@ -28,6 +28,8 @@ pub struct SourceFile {
     pub community_sets: Vec<CommunitySetDef>,
     /// `asn-set` definitions.
     pub asn_sets: Vec<AsnSetDef>,
+    /// `as-path-set` definitions.
+    pub as_path_sets: Vec<AsPathSetDef>,
     /// `dataset` declarations (LAN-305), in source order.
     pub datasets: Vec<DatasetDecl>,
     /// `fn` definitions (LAN-304), in source order.
@@ -294,6 +296,17 @@ pub struct TestDatasetDef {
     /// Members, parsed with the same literal parsers set definitions
     /// use.
     pub entries: Vec<Spanned<DatasetEntryAst>>,
+}
+
+/// `as-path-set NAME { "^64500_", "_64501$" }`.
+#[derive(Debug)]
+pub struct AsPathSetDef {
+    /// Set name.
+    pub name: Spanned<String>,
+    /// Independently scoped patterns with their diagnostic positions.
+    pub entries: Vec<Spanned<String>>,
+    /// Keep the automaton built when checking the combined size limit.
+    pub(super) compiled: std::sync::OnceLock<std::sync::Arc<crate::sets::AsPathSet>>,
 }
 
 /// `asn-set NAME { 64500, 64501, ... }`.

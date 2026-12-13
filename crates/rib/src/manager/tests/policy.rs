@@ -883,8 +883,6 @@ async fn export_as_path_regex_still_filters_through_distribution() {
     use rustbgpd_policy::{
         AsPathRegex, Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications,
     };
-    use rustbgpd_wire::{AsPath, AsPathSegment, PathAttribute};
-
     let deny_65200 = PolicyStatement {
         prefix: None,
         ge: None,
@@ -910,6 +908,26 @@ async fn export_as_path_regex_still_filters_through_distribution() {
         entries: vec![deny_65200],
         default_action: PolicyAction::Permit,
     }]);
+
+    assert_export_denies_65200(export_policy).await;
+}
+
+#[tokio::test]
+async fn export_as_path_regex_set_filters_through_distribution() {
+    use rustbgpd_policy::{NamedPolicy, PolicyChain, rpol::compile_rpol, sets::SetStore};
+
+    let compiled = compile_rpol(
+        r#"as-path-set upstreams { "^65400_", "_65200$" }
+           policy p { term block { if route.as-path in upstreams { reject } } }"#,
+        &mut SetStore::new(),
+    )
+    .unwrap();
+    let policy = NamedPolicy::from_rpol("p".into(), std::sync::Arc::new(compiled));
+    assert_export_denies_65200(PolicyChain::from_named(vec![policy])).await;
+}
+
+async fn assert_export_denies_65200(export_policy: rustbgpd_policy::PolicyChain) {
+    use rustbgpd_wire::{AsPath, AsPathSegment, PathAttribute};
 
     let with_as_path = |prefix: Ipv4Prefix, asns: Vec<u32>| Route {
         attributes: AttrSet::new(vec![PathAttribute::AsPath(AsPath {

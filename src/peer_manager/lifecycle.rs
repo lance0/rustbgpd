@@ -1158,6 +1158,7 @@ impl PeerManager {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn runtime_create_peer(
         &mut self,
         spec: Box<PresenceAwareNeighborCreate>,

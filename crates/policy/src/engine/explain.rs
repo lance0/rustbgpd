@@ -601,7 +601,7 @@ fn trace_rpol_policy(
                 term_traces.push(format!(
                     "term {}: {}{} => evaluation error: {kind} — fail closed => reject",
                     term.name.as_deref().unwrap_or("<unnamed>"),
-                    render_expr(&term.guard, tables),
+                    render_prec(&term.guard, tables, 0, Some(ctx.as_path_str)),
                     guard_note(&term.guard, tables, pinned, ctx),
                 ));
                 eval_failed = true;
@@ -617,7 +617,7 @@ fn trace_rpol_policy(
             term_traces.push(format!(
                 "term {}: {}{} => {} [{}]",
                 term.name.as_deref().unwrap_or("<unnamed>"),
-                render_expr(&term.guard, tables),
+                render_prec(&term.guard, tables, 0, Some(ctx.as_path_str)),
                 guard_note(&term.guard, tables, pinned, ctx),
                 render_term_action(&term.action, tables),
                 if matched { "matched" } else { "not matched" },
@@ -906,7 +906,7 @@ fn trace_rpol_policy(
             action,
             matched_conditions: vec![format!(
                 "guard {}{}",
-                render_expr(&term.guard, tables),
+                render_prec(&term.guard, tables, 0, Some(ctx.as_path_str)),
                 guard_note(&term.guard, tables, pinned, ctx)
             )],
             modifications,
@@ -1306,15 +1306,21 @@ fn binding(expr: &MatchExpr) -> u8 {
 
 /// Render `expr` against `tables` (the chain whose set/regex ids the
 /// expression references).
+#[cfg(test)]
 pub(crate) fn render_expr(expr: &MatchExpr, tables: &CompiledChain) -> String {
-    render_prec(expr, tables, 0)
+    render_prec(expr, tables, 0, None)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per MatchExpr node type; splitting would scatter the rendering table"
 )]
-fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> String {
+fn render_prec(
+    expr: &MatchExpr,
+    tables: &CompiledChain,
+    min_binding: u8,
+    path: Option<&str>,
+) -> String {
     let rendered = match expr {
         MatchExpr::True => "true".to_string(),
         MatchExpr::AddressInSet(field, id) => format!(
@@ -1370,6 +1376,16 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
             kind.field(),
             set_label(&tables.community_set_names, id.0, "community-set")
         ),
+        MatchExpr::AsPathMatchesSet(id) => {
+            let name = set_label(&tables.as_path_set_names, id.0, "as-path-set");
+            let mut guard = format!("route.as-path in {name}");
+            if let Some(path) = path
+                && let Some(pattern) = tables.as_path_sets[id.0 as usize].first_match(path)
+            {
+                let _ = write!(guard, " [matches {pattern:?}]");
+            }
+            guard
+        }
         MatchExpr::AsPathMatches(id) => format!(
             "route.as-path matches {:?}",
             tables
@@ -1489,7 +1505,7 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
             } else {
                 children
                     .iter()
-                    .map(|child| render_prec(child, tables, 2))
+                    .map(|child| render_prec(child, tables, 2, path))
                     .collect::<Vec<_>>()
                     .join(" && ")
             }
@@ -1501,7 +1517,7 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
             } else {
                 children
                     .iter()
-                    .map(|child| render_prec(child, tables, 1))
+                    .map(|child| render_prec(child, tables, 1, path))
                     .collect::<Vec<_>>()
                     .join(" || ")
             }
@@ -1535,7 +1551,7 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
         MatchExpr::Not(inner) => {
             // Always parenthesized: `!(...)` is unambiguous regardless
             // of the inner expression's shape.
-            return format!("!({})", render_prec(inner, tables, 0));
+            return format!("!({})", render_prec(inner, tables, 0, path));
         }
     };
     if binding(expr) < min_binding {
