@@ -12,12 +12,14 @@ SELF_TEST_MODE=${1:-}
 pass=0
 fail=0
 if [ "$SELF_TEST_MODE" != "--self-test-offline-contract" ] \
-    && [ "$SELF_TEST_MODE" != "--preflight-arouteserver-image" ]; then
+    && [ "$SELF_TEST_MODE" != "--preflight-arouteserver-image" ] \
+    && [ "$SELF_TEST_MODE" != "--preflight-arouteserver-1-27-image" ]; then
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/test-lib.sh"
 fi
 
 LAB_DIR="$SCRIPT_DIR/../m90-differential"
+SITE_127_DIR="$SCRIPT_DIR/../m104-arouteserver-current-rs-differential/site-1.27"
 MANIFEST="$LAB_DIR/announcements.json"
 POLICY_EXPLAIN_FRAGMENT="$LAB_DIR/policy-explain.toml"
 
@@ -29,6 +31,10 @@ readonly ARS_IMAGE="pierky/arouteserver@$ARS_MANIFEST_DIGEST"
 readonly ARS_CONFIG_DIGEST="sha256:4a08ef740f00a119f5897b0f834da9ff172a282c93d47fdff636c3b50c9aec93"
 readonly ARS_VERSION="1.23.2"
 readonly ARS_TAG_COMMIT="85f24252564822556bd93cb9eba1f73d1e8268ea"
+readonly ARS_127_MANIFEST_DIGEST="sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8"
+readonly ARS_127_IMAGE="pierky/arouteserver@$ARS_127_MANIFEST_DIGEST"
+readonly ARS_127_CONFIG_DIGEST="sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c"
+readonly ARS_127_VERSION="1.27.0"
 readonly BIRD_IMAGE="bird:v2.19.3-m104"
 readonly BIRD_VERSION="BIRD version 2.19.3"
 readonly BIRD_TARGET_VERSION="2.16"
@@ -126,6 +132,9 @@ require_sleeping_image() {
 
 validate_arouteserver_image_identity() {
     local image_metadata=${1:?} manifest_metadata=${2:?}
+    local expected_image=${3:-$ARS_IMAGE}
+    local expected_manifest=${4:-$ARS_MANIFEST_DIGEST}
+    local expected_config=${5:-$ARS_CONFIG_DIGEST}
     local config_digest descriptor_digest local_id repo_digests
 
     if ! jq -e '
@@ -145,7 +154,7 @@ validate_arouteserver_image_identity() {
     local_id=$(jq -er '.[0].Id' <<<"$image_metadata")
     repo_digests=$(jq -ec '.[0].RepoDigests' <<<"$image_metadata")
     descriptor_digest=$(jq -r '.[0].Descriptor.digest // empty' <<<"$image_metadata")
-    if ! jq -e --arg expected "$ARS_IMAGE" '
+    if ! jq -e --arg expected "$expected_image" '
         . == [$expected]
     ' <<<"$repo_digests" >/dev/null; then
         echo "ERROR: ARouteServer RepoDigests do not identify only the pinned manifest" >&2
@@ -166,17 +175,17 @@ validate_arouteserver_image_identity() {
         return 1
     fi
     config_digest=$(jq -er '.config.digest' <<<"$manifest_metadata")
-    require_equal "$config_digest" "$ARS_CONFIG_DIGEST" \
+    require_equal "$config_digest" "$expected_config" \
         "ARouteServer registry config digest" || return 1
 
     case "$local_id" in
-        "$ARS_CONFIG_DIGEST") ;;
-        "$ARS_MANIFEST_DIGEST")
+        "$expected_config") ;;
+        "$expected_manifest")
             if [ -z "$descriptor_digest" ]; then
                 echo "ERROR: ARouteServer containerd descriptor digest is missing" >&2
                 return 1
             fi
-            require_equal "$descriptor_digest" "$ARS_MANIFEST_DIGEST" \
+            require_equal "$descriptor_digest" "$expected_manifest" \
                 "ARouteServer containerd descriptor digest" || return 1
             ;;
         *)
@@ -185,7 +194,7 @@ validate_arouteserver_image_identity() {
             ;;
     esac
     if [ -n "$descriptor_digest" ]; then
-        require_equal "$descriptor_digest" "$ARS_MANIFEST_DIGEST" \
+        require_equal "$descriptor_digest" "$expected_manifest" \
             "ARouteServer local descriptor digest" || return 1
     fi
 }
@@ -195,7 +204,17 @@ preflight_arouteserver_image_identity() {
     image_metadata=$(docker image inspect "$ARS_IMAGE")
     manifest_metadata=$("$SCRIPT_DIR/../../../.github/scripts/retry-docker-image.sh" \
         docker buildx imagetools inspect --raw "$ARS_IMAGE")
-    validate_arouteserver_image_identity "$image_metadata" "$manifest_metadata"
+    validate_arouteserver_image_identity "$image_metadata" "$manifest_metadata" \
+        "$ARS_IMAGE" "$ARS_MANIFEST_DIGEST" "$ARS_CONFIG_DIGEST"
+}
+
+preflight_arouteserver_127_image_identity() {
+    local image_metadata manifest_metadata
+    image_metadata=$(docker image inspect "$ARS_127_IMAGE")
+    manifest_metadata=$("$SCRIPT_DIR/../../../.github/scripts/retry-docker-image.sh" \
+        docker buildx imagetools inspect --raw "$ARS_127_IMAGE")
+    validate_arouteserver_image_identity "$image_metadata" "$manifest_metadata" \
+        "$ARS_127_IMAGE" "$ARS_127_MANIFEST_DIGEST" "$ARS_127_CONFIG_DIGEST"
 }
 
 preflight_runtime_identities() {
@@ -641,7 +660,298 @@ self_test_offline_contract() {
     reject_arouteserver_identity_fixture wrong_id "$wrong_id" "$manifest"
     reject_arouteserver_identity_fixture wrong_config "$containerd" "$wrong_config"
     reject_arouteserver_identity_fixture missing_config "$containerd" "$missing_config"
+
+    local manifest_127 classic_127 containerd_127
+    manifest_127=$(jq -cn --arg config "$ARS_127_CONFIG_DIGEST" '{
+        schemaVersion: 2,
+        mediaType: "application/vnd.docker.distribution.manifest.v2+json",
+        config: {
+            mediaType: "application/vnd.docker.container.image.v1+json",
+            size: 9433,
+            digest: $config
+        },
+        layers: []
+    }')
+    classic_127=$(jq -cn --arg id "$ARS_127_CONFIG_DIGEST" --arg image "$ARS_127_IMAGE" \
+        '[{Id: $id, RepoDigests: [$image], Architecture: "amd64"}]')
+    containerd_127=$(jq -cn --arg id "$ARS_127_MANIFEST_DIGEST" --arg image "$ARS_127_IMAGE" '{
+        Id: $id,
+        RepoDigests: [$image],
+        Architecture: "amd64",
+        Descriptor: {digest: $id}
+    } | [.]')
+    validate_arouteserver_image_identity "$classic_127" "$manifest_127" \
+        "$ARS_127_IMAGE" "$ARS_127_MANIFEST_DIGEST" "$ARS_127_CONFIG_DIGEST"
+    validate_arouteserver_image_identity "$containerd_127" "$manifest_127" \
+        "$ARS_127_IMAGE" "$ARS_127_MANIFEST_DIGEST" "$ARS_127_CONFIG_DIGEST"
+    test -s "$SITE_127_DIR/general.yml"
+    test -s "$SITE_127_DIR/clients.yml"
+    test -s "$SITE_127_DIR/bgpq4-stub.sh"
     echo "M104 offline contract self-test passed"
+}
+
+preflight_m104_127_runtime_identities() {
+    local rust_id bird_id gobgp_id container config expected_config
+    local expected_sha=${M104_EXPECTED_GIT_SHA:?M104_EXPECTED_GIT_SHA must name the checked-out source SHA}
+    [[ "$expected_sha" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "ERROR: M104_EXPECTED_GIT_SHA must be a full lowercase SHA" >&2
+        return 1
+    }
+    require_equal "$(git rev-parse HEAD)" "$expected_sha" "checked-out rustbgpd SHA"
+    git merge-base --is-ancestor "$M104_BASE_SHA" "$expected_sha" || {
+        echo "ERROR: M104 source does not contain the post-M103 boundary $M104_BASE_SHA" >&2
+        return 1
+    }
+    test -s "$SITE_127_DIR/general.yml"
+    test -s "$SITE_127_DIR/clients.yml"
+    test -s "$SITE_127_DIR/bgpq4-stub.sh"
+
+    rust_id=$(docker image inspect -f '{{.Id}}' rustbgpd:dev)
+    bird_id=$(docker image inspect -f '{{.Id}}' "$BIRD_IMAGE")
+    gobgp_id=$(docker image inspect -f '{{.Id}}' "$GOBGP_IMAGE")
+
+    preflight_arouteserver_127_image_identity
+    require_equal "$(docker run --rm "$ARS_127_IMAGE" python3 -c \
+        'import importlib.metadata; print(importlib.metadata.version("arouteserver"))')" \
+        "$ARS_127_VERSION" "ARouteServer 1.27 Python package version"
+
+    require_sleeping_image "$RUSTBGPD" rustbgpd:dev "$rust_id"
+    require_sleeping_image "$BIRD" "$BIRD_IMAGE" "$bird_id"
+    require_equal "$(docker exec "$BIRD" bird --version 2>&1)" \
+        "$BIRD_VERSION" "$BIRD runtime version"
+
+    for container in member1 member2 member3; do
+        container="clab-${TOPO}-${container}"
+        require_sleeping_image "$container" "$GOBGP_IMAGE" "$gobgp_id"
+        require_equal "$(docker exec "$container" gobgp --version)" \
+            "$GOBGP_VERSION" "$container gobgp version"
+        require_equal "$(docker exec "$container" gobgpd --version)" \
+            "$GOBGPD_VERSION" "$container gobgpd version"
+        require_equal "$(container_file_sha "$container" /usr/local/bin/gobgp)" \
+            "$GOBGP_BINARY_SHA256" "$container gobgp binary SHA-256"
+        require_equal "$(container_file_sha "$container" /usr/local/bin/gobgpd)" \
+            "$GOBGPD_BINARY_SHA256" "$container gobgpd binary SHA-256"
+    done
+    for config in member1 member2 member3; do
+        case "$config" in
+            member1) expected_config=b7d897cb35aa657d469dbc7c35d9bdff2b346dc7169bcf820a331a06866f33e2 ;;
+            member2) expected_config=1cfea7eee37eb764a5ab8f090d7f3f25d252ed18d8ff0b9b7f9dbf5e2defd329 ;;
+            member3) expected_config=27e3955e743203ba352f177eb5e0899d061520bd14e7c0412a02007073c74f72 ;;
+        esac
+        require_equal "$(container_file_sha "clab-${TOPO}-${config}" /config/gobgp.toml)" \
+            "$expected_config" "$config mounted M90 config SHA-256"
+    done
+
+    log "M104 1.27 identities: source=$(git rev-parse HEAD) rustbgpd=$rust_id BIRD=$bird_id GoBGP=$gobgp_id"
+    log "ARouteServer 1.27 manifest=$ARS_127_MANIFEST_DIGEST config=$ARS_127_CONFIG_DIGEST package=$ARS_127_VERSION"
+}
+
+render_127_configs() {
+    local drop_client_community=${1:-0}
+    log "Rendering BIRD 2.16 target and template-context with exact ARouteServer 1.27.0..."
+    ARS_WORK=$(mktemp -d)
+    cp "$SITE_127_DIR/general.yml" "$SITE_127_DIR/clients.yml" \
+        "$SITE_127_DIR/bgpq4-stub.sh" "$LAB_DIR/bogons.yml" \
+        "$LAB_DIR/arouteserver.yml" "$ARS_WORK/"
+    mkdir -p "$ARS_WORK/cache" "$ARS_WORK/out"
+    chmod +x "$ARS_WORK/bgpq4-stub.sh"
+    chmod -R a+rwX "$ARS_WORK"
+
+    if docker run --rm -v "$ARS_WORK:/site" "$ARS_127_IMAGE" \
+        arouteserver bird --cfg /site/arouteserver.yml \
+        --target-version "$BIRD_TARGET_VERSION" \
+        -o /site/out/bird.conf; then
+        ok "ARouteServer 1.27 BIRD 2.16 render completed"
+    else
+        fail "ARouteServer 1.27 BIRD render failed"
+        return 1
+    fi
+    if [ -s "$ARS_WORK/out/bird.conf" ]; then
+        ok "1.27 bird.conf rendered and non-empty"
+    else
+        fail "1.27 bird.conf missing or empty after ARouteServer run"
+        return 1
+    fi
+    docker cp "$ARS_WORK/out/bird.conf" "$BIRD":/etc/bird/bird.conf
+    docker exec "$BIRD" bird -p -c /etc/bird/bird.conf >/dev/null 2>&1 || {
+        echo "ERROR: exact BIRD 2.19.3 rejected the ARouteServer 1.27 config" >&2
+        return 1
+    }
+    log "Exact BIRD 2.19.3 accepted the generated 1.27 config with bird -p"
+
+    if docker run --rm -v "$ARS_WORK:/site" "$ARS_127_IMAGE" \
+        arouteserver template-context --cfg /site/arouteserver.yml \
+        -o /site/out/context-sectioned.yml; then
+        ok "ARouteServer 1.27 template-context dump completed"
+    else
+        fail "ARouteServer 1.27 template-context dump failed"
+        return 1
+    fi
+
+    RENDER_DIR=$(mktemp -d)
+    if cargo run --release -q -p rs-config-render -- \
+        --context "$ARS_WORK/out/context-sectioned.yml" --out-dir "$RENDER_DIR"; then
+        ok "rs-config-render completed on 1.27 context"
+    else
+        fail "rs-config-render failed on 1.27 context"
+        return 1
+    fi
+    cat "$POLICY_EXPLAIN_FRAGMENT" >>"$RENDER_DIR/config.toml"
+
+    if [ "$drop_client_community" = "1" ]; then
+        log "RED PROOF: removing rendered client blackhole communities from rustbgpd config.toml..."
+        sed -i -E \
+            -e 's/, "64500:666", "LC:64500:666:1"//g' \
+            -e 's/"64501:666", "LC:64501:666:1"/"BLACKHOLE"/g' \
+            "$RENDER_DIR/config.toml"
+        if grep -qE '64500:666|64501:666' "$RENDER_DIR/config.toml"; then
+            echo "ERROR: red-proof mutation failed to strip rendered client communities" >&2
+            return 1
+        fi
+    fi
+
+    docker cp "$RENDER_DIR/config.toml" "$RUSTBGPD":/etc/rustbgpd/config.toml
+    docker cp "$RENDER_DIR/policy" "$RUSTBGPD":/etc/rustbgpd/policy
+    docker cp "$RENDER_DIR/datasets" "$RUSTBGPD":/etc/rustbgpd/datasets
+
+    if docker exec "$RUSTBGPD" /usr/local/bin/rustbgpd --check --strict \
+        /etc/rustbgpd/config.toml >/dev/null 2>&1; then
+        ok "1.27 rendered config passes rustbgpd --check --strict"
+    else
+        fail "1.27 rendered config fails rustbgpd --check --strict"
+        return 1
+    fi
+    local rpol
+    for rpol in rs-hygiene client-as64500-1 client-as64501-1 client-as64502-1; do
+        if docker exec "$RUSTBGPD" rbgp policy check \
+            "/etc/rustbgpd/policy/${rpol}.rpol" >/dev/null 2>&1; then
+            ok "1.27 rbgp policy check ${rpol}.rpol"
+        else
+            fail "1.27 rbgp policy check ${rpol}.rpol failed"
+        fi
+    done
+}
+
+member_adj_in_communities() {
+    local member=${1:?} rs_ip=${2:?} prefix=${3:?}
+    docker exec "$(member_container "$member")" \
+        gobgp neighbor "$rs_ip" adj-in -a ipv4 -j 2>/dev/null \
+        | jq -ce --arg prefix "$prefix" '
+            .[$prefix] |
+            if type != "array" or length != 1 then error("missing path") else .[0] end |
+            [
+                (.attrs[]? | select(.type == 8) | .communities[]? | "\((. / 65536 | floor)):\(. % 65536)"),
+                (.attrs[]? | select(.type == 32) | .value[]? | "LC:\(.ASN):\(.LocalData1):\(.LocalData2)"),
+                (.attrs[]? | select(.type == 16) | .value[]? | "EC:\(. | tojson)")
+            ] | sort
+        '
+}
+
+member_has_route_from_both() {
+    local member=${1:?} prefix=${2:?}
+    member_adj_in_communities "$member" 192.0.2.9 "$prefix" >/dev/null 2>&1 \
+        && member_adj_in_communities "$member" 192.0.2.10 "$prefix" >/dev/null 2>&1
+}
+
+assert_member_communities_match() {
+    local member=${1:?} prefix=${2:?} expected_json=${3:?} label=${4:?}
+    local rs_comms bird_comms
+    poll 20 2 "$member receives $prefix from both rustbgpd and BIRD" \
+        member_has_route_from_both "$member" "$prefix" || return 1
+    rs_comms=$(member_adj_in_communities "$member" 192.0.2.9 "$prefix")
+    bird_comms=$(member_adj_in_communities "$member" 192.0.2.10 "$prefix")
+    if [ "$rs_comms" = "$expected_json" ]; then
+        ok "$label: rustbgpd delivered exact communities $rs_comms"
+    else
+        fail "$label: rustbgpd communities mismatch: expected $expected_json, got $rs_comms (BIRD got $bird_comms)"
+    fi
+    if [ "$bird_comms" = "$expected_json" ]; then
+        ok "$label: BIRD delivered exact communities $bird_comms"
+    else
+        fail "$label: BIRD communities mismatch: expected $expected_json, got $bird_comms (rustbgpd got $rs_comms)"
+    fi
+    if [ "$rs_comms" = "$bird_comms" ]; then
+        ok "$label: rustbgpd and BIRD complete community sets match ($rs_comms)"
+    else
+        fail "$label: rustbgpd ($rs_comms) and BIRD ($bird_comms) community sets differ"
+    fi
+}
+
+inject_127_announcements() {
+    log "Injecting 1.27.0 blackhole and normal-route corpus..."
+    if docker exec "$(member_container member1)" \
+        gobgp global rib add -a ipv4 198.51.100.1/32 origin igp \
+        nexthop 192.0.2.11 community 64496:666; then
+        ok "member1 injected blackhole 198.51.100.1/32 (community 64496:666)"
+    else
+        fail "member1 failed to inject 198.51.100.1/32"
+    fi
+    if docker exec "$(member_container member1)" \
+        gobgp global rib add -a ipv4 198.51.100.0/24 origin igp \
+        nexthop 192.0.2.11; then
+        ok "member1 injected normal 198.51.100.0/24 (no communities)"
+    else
+        fail "member1 failed to inject 198.51.100.0/24"
+    fi
+    if docker exec "$(member_container member3)" \
+        gobgp global rib add -a ipv4 203.0.113.65/32 origin igp \
+        nexthop 192.0.2.13 community 65535:666; then
+        ok "member3 injected blackhole 203.0.113.65/32 (community 65535:666)"
+    else
+        fail "member3 failed to inject 203.0.113.65/32"
+    fi
+    if docker exec "$(member_container member3)" \
+        gobgp global rib add -a ipv4 203.0.113.64/26 origin igp \
+        nexthop 192.0.2.13; then
+        ok "member3 injected normal 203.0.113.64/26 (no communities)"
+    else
+        fail "member3 failed to inject 203.0.113.64/26"
+    fi
+}
+
+main_1_27() {
+    local drop_client_community=${M104_RED_PROOF_DROP_CLIENT_COMMUNITY:-0}
+    if [ "${1:-}" = "--red-proof-drop-client-community" ]; then
+        drop_client_community=1
+    fi
+    log "M104 1.27.0 leg — ARouteServer 1.27 client_community blackhole differential"
+    trap cleanup_m104 EXIT
+    preflight_m104_127_runtime_identities
+    render_127_configs "$drop_client_community"
+    start_daemons
+    inject_127_announcements
+
+    # member1 (action: add): keeps 65535:666 and adds 64500:666 + LC:64500:666:1.
+    assert_member_communities_match member1 203.0.113.65/32 \
+        '["64500:666","65535:666","LC:64500:666:1"]' \
+        "member1 (add) blackhole 203.0.113.65/32"
+    # member2 (action: replace): strips 65535:666 (and site marker 64496:666), adds 64501:666 + LC:64501:666:1.
+    assert_member_communities_match member2 198.51.100.1/32 \
+        '["64501:666","LC:64501:666:1"]' \
+        "member2 (replace) blackhole 198.51.100.1/32"
+    assert_member_communities_match member2 203.0.113.65/32 \
+        '["64501:666","LC:64501:666:1"]' \
+        "member2 (replace) blackhole 203.0.113.65/32"
+    # member3 (control, no client_community): receives only general 65535:666.
+    assert_member_communities_match member3 198.51.100.1/32 \
+        '["65535:666"]' \
+        "member3 (control) blackhole 198.51.100.1/32"
+    # Normal non-blackhole routes carry no blackhole or client communities on either daemon.
+    assert_member_communities_match member1 203.0.113.64/26 \
+        '[]' \
+        "member1 normal 203.0.113.64/26"
+    assert_member_communities_match member2 198.51.100.0/24 \
+        '[]' \
+        "member2 normal 198.51.100.0/24"
+    assert_member_communities_match member3 198.51.100.0/24 \
+        '[]' \
+        "member3 normal 198.51.100.0/24"
+
+    assert_sessions_survived
+
+    require_equal "$pass" 46 "M104 1.27 positive ledger"
+    require_equal "$fail" 0 "M104 1.27 failure ledger"
+    print_summary
 }
 
 main() {
@@ -665,5 +975,13 @@ main() {
 case "$SELF_TEST_MODE" in
     --self-test-offline-contract) self_test_offline_contract ;;
     --preflight-arouteserver-image) preflight_arouteserver_image_identity ;;
-    *) main "$@" ;;
+    --preflight-arouteserver-1-27-image) preflight_arouteserver_127_image_identity ;;
+    --leg-1-27) main_1_27 "${@:2}" ;;
+    *)
+        if [ "${M104_LEG:-1.23.2}" = "1.27" ]; then
+            main_1_27 "$@"
+        else
+            main "$@"
+        fi
+        ;;
 esac
