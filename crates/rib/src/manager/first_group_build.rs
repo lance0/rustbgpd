@@ -740,8 +740,8 @@ impl RibManager {
     }
 
     /// Retire a table published for a founder that waited for a replay slot
-    /// once no queued registration would join it: its founder left. One
-    /// retirement runs at a time; the rest wait for a later walk.
+    /// once no queued registration would join it: its founder left or
+    /// changed policy. Retry after the slot frees, rechecking every claim.
     pub(super) fn retire_unclaimed_founder_groups(&mut self) {
         let gids = self.initial_member_replays.take_founder_groups();
         for gid in gids {
@@ -758,6 +758,7 @@ impl RibManager {
                 || self.first_group_build.is_some()
                 || self.optional_destination_retirement_active()
             {
+                self.initial_member_replays.founder_retry |= !claimed;
                 self.initial_member_replays.note_founder_group(gid);
             } else {
                 self.retire_memberless_destination(gid, None);
@@ -1047,6 +1048,10 @@ impl RibManager {
             // has run. The founder's retry must not take the slot back
             // first: the command would wait for the retry again.
             if self.first_group_replay_due() {
+                return;
+            }
+            if self.founder_cleanup_due() {
+                self.retire_unclaimed_founder_groups();
                 return;
             }
             let queue = &self.pending_initial_registrations;

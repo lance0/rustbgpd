@@ -239,6 +239,9 @@ pub(super) struct InitialMemberReplays {
     // Groups published for a founder that then waited for a slot. One no
     // queued registration claims is retired.
     founder_groups: Vec<usize>,
+    // An unclaimed table couldn't take the retirement slot. Other
+    // registrations may all be parked, so no registration need wake us.
+    pub(super) founder_retry: bool,
     // Members whose replay fell back to the dirty resync, by session, with
     // the start of the dirty episode the replay had taken over: that resync runs in one
     // turn, the fallback the replay counted. Enrolling it again could repeat
@@ -264,6 +267,7 @@ impl InitialMemberReplays {
     }
 
     pub(super) fn take_founder_groups(&mut self) -> Vec<usize> {
+        self.founder_retry = false;
         std::mem::take(&mut self.founder_groups)
     }
 
@@ -444,9 +448,21 @@ impl RibManager {
     /// changes, or a message other than a unicast receipt arrives (a session
     /// or profile change can end a wait).
     pub(super) fn registration_runnable(&self) -> bool {
-        !self.pending_initial_registrations.is_empty()
+        (!self.pending_initial_registrations.is_empty()
             && self.initial_member_replays.slot_wait
-                != Some(self.pending_initial_registrations.len())
+                != Some(self.pending_initial_registrations.len()))
+            || self.founder_cleanup_due()
+    }
+
+    // Completing the last registration returns before the end-of-walk
+    // sweep. Give it its own turn, but never poll a busy retirement slot
+    // or wake a queue of replay waiters that still claim all their tables.
+    pub(super) fn founder_cleanup_due(&self) -> bool {
+        !self.initial_member_replays.founder_groups.is_empty()
+            && (self.pending_initial_registrations.is_empty()
+                || self.initial_member_replays.founder_retry)
+            && self.first_group_build.is_none()
+            && !self.optional_destination_retirement_active()
     }
 
     pub(super) fn set_registration_slot_wait(&mut self, waiting: bool) {

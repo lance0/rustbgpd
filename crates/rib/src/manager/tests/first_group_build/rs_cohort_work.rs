@@ -449,6 +449,55 @@ fn a_waiting_founders_group_retires_when_it_leaves() {
     assert!(!manager.optional_destination_retirement_active());
 }
 
+// Both cold founders publish before a replay slot frees. The second
+// departure removes the last waiter while the first table is retiring.
+#[test]
+fn unclaimed_founders_retire_in_pages_even_with_steady_input() {
+    for parked_joiner in [false, true] {
+        let Published {
+            mut manager,
+            tx: _tx,
+            ..
+        } = published();
+        let _parked = fill_replay_slots(&mut manager);
+        let groups = manager.group_ribs.len();
+        let _first = client(&mut manager, 100, 1 << 12, None, &DUAL);
+        let _second = shaped_client(&mut manager, 101, 1 << 12, None, &DUAL, true);
+        let _other = parked_joiner.then(|| rs_client(&mut manager, 102, 1 << 12));
+        settle(&mut manager);
+        assert_eq!(manager.group_ribs.len(), groups + 2);
+        for n in [100, 101] {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: receiver(n),
+                session_id: 1,
+            });
+            settle(&mut manager);
+            assert!(manager.optional_destination_retirement_active());
+        }
+        assert_eq!(
+            manager.pending_initial_registrations.len(),
+            usize::from(parked_joiner)
+        );
+        let mut search = 0;
+        let mut retired = 0;
+        for _ in 0..256 {
+            if manager.optional_destination_retirement_active() {
+                let work = manager.advance_optional_destination_retirement();
+                assert!(work <= REGISTRATION_PAGE_SIZE);
+                retired += work;
+            } else if manager.registration_runnable() {
+                manager.advance_busy_first_group(&mut search);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(manager.group_ribs.len(), groups);
+        assert!(retired >= 2 * ROWS);
+        assert!(!manager.optional_destination_retirement_active());
+        assert!(!manager.registration_runnable());
+    }
+}
+
 /// With every replay slot held, register client `n` and advance until it
 /// holds the IPv4 table: it must not wait for a slot.
 fn sends_without_waiting(manager: &mut RibManager, n: u8, rx: mpsc::Receiver<OutboundRouteUpdate>) {

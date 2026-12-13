@@ -542,8 +542,9 @@ holds under [Restart](#restart)).
   such as one whose policy build fell back, does not take a paceable joiner
   into its turn either; a joiner whose own paced replay would be refused
   still shares that turn. A session or profile change ends a wait that no
-  longer applies, and a founder that leaves while it waits retires the table
-  built for it. While a joiner waits, nothing is sent to it and no replay
+  longer applies. If the last waiting client disconnects or changes policy,
+  the RIB frees the unused table in pages, even if another table must finish
+  retiring first. While a joiner waits, nothing is sent to it and no replay
   starts for it: an export-policy change or reload makes it register later
   under the new policy, a ROUTE-REFRESH is answered by the table it waits
   for, an ORF update is refused (a paceable joiner negotiated none), and a read

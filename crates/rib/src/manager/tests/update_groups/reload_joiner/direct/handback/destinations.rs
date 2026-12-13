@@ -162,6 +162,84 @@ async fn pending_registration_and_next_command_wait_for_the_whole_retirement() {
     ));
 }
 
+/// The batch hands every mover back. One published destination has a
+/// waiting registration; any other destination starts retiring immediately.
+fn waiting_destination(failed: usize) -> (RibManager, Vec<Feed>, Table, Feed, usize) {
+    let table = Table::one_row(N + 1);
+    let (mut m, feeds) = grouped_receivers(&table, failed, 0, Miss::Reject, |i| i);
+    let target = &table.policies[1];
+    let (messages, waiting) = session(joiner(9), 0, target, None);
+    // Keep the registration queued without starting a private build.
+    m.paced_policy_destination = Some(usize::MAX);
+    for message in messages {
+        m.handle_update(message);
+    }
+    m.paced_policy_destination = None;
+    assert!(m.pending_initial_registrations.contains(&waiting.peer));
+    let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+    let mut reply = submit(&mut m, &peers, target, false);
+    assert_eq!(reply.poll().unwrap_or_else(|| finish(&mut m, reply)), peers);
+    let mut empty = m
+        .group_ribs
+        .iter()
+        .filter(|(_, group)| group.members.is_empty());
+    let (&gid, _) = empty.next().expect("kept for the waiting client");
+    assert!(empty.next().is_none());
+    assert_eq!(m.optional_destination_retirement_active(), failed > 1);
+    (m, feeds, table, waiting, gid)
+}
+
+fn drain_destinations(m: &mut RibManager, feeds: &mut [Feed]) {
+    for turn in 0..512 {
+        feeds.iter_mut().for_each(Feed::read);
+        if m.optional_destination_retirement_active()
+            && (turn % 2 == 1 || !m.registration_runnable())
+        {
+            assert!(m.advance_optional_destination_retirement() <= PAGE);
+        } else if m.registration_runnable()
+            || m.first_group_build.is_some()
+            || m.initial_member_replays.runnable()
+        {
+            m.advance_pending_initial_registration();
+        } else {
+            return;
+        }
+    }
+    panic!("registration and retirement did not settle");
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_destination_retires_after_disconnect_during_another_retirement() {
+    let (mut m, mut feeds, _, waiting, gid) = waiting_destination(2);
+    m.handle_update(RibUpdate::PeerDown {
+        peer: waiting.peer,
+        session_id: 0,
+    });
+    // The actor alternates registration and retirement. Process the stale
+    // queue entry before the other destination releases the slot.
+    assert!(m.registration_runnable());
+    m.advance_pending_initial_registration();
+    assert!(m.optional_destination_retirement_active());
+    assert!(m.pending_initial_registrations.is_empty());
+    drain_destinations(&mut m, &mut feeds);
+    assert!(!m.group_ribs.contains_key(&gid));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_destination_retires_after_policy_change() {
+    let (mut m, mut feeds, table, waiting, gid) = waiting_destination(1);
+    let peer = waiting.peer;
+    m.handle_update(RibUpdate::SetPeerSessionExportPolicy {
+        peer,
+        session_id: 0,
+        export_policy: Some(table.policies[0].clone()),
+    });
+    feeds.push(waiting);
+    drain_destinations(&mut m, &mut feeds);
+    assert!(!m.group_ribs.contains_key(&gid));
+    exact(&[feeds.pop().unwrap()], &table.wire(OLD, None), &[peer]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_waiting_founders_published_table_survives_an_unrelated_refusal() {
     use crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
@@ -331,48 +409,11 @@ async fn a_second_group_claims_a_destination_the_first_group_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_queued_registration_joins_the_refused_destination_without_rebuilding() {
     for failed in [1, 2] {
-        let table = Table::one_row(N + 1);
-        let target = &table.policies[1];
-        let (mut m, mut feeds) = grouped_receivers(&table, failed, 0, Miss::Reject, |i| i);
-        let peer = joiner(9);
-        let (messages, waiting) = session(peer, 0, target, None);
-        // Queue the registration without letting it start a build of its own.
-        m.paced_policy_destination = Some(usize::MAX);
-        for message in messages {
-            m.handle_update(message);
-        }
-        m.paced_policy_destination = None;
-        assert!(m.pending_initial_registrations.contains(&peer));
-        assert!(m.first_group_build.is_none());
-        let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
-        let mut reply = submit(&mut m, &peers, target, false);
-        assert_eq!(reply.poll().unwrap_or_else(|| finish(&mut m, reply)), peers);
-        let kept: Vec<_> = m
-            .group_ribs
-            .iter()
-            .filter(|(_, group)| group.members.is_empty())
-            .map(|(&gid, _)| gid)
-            .collect();
-        let [gid] = kept[..] else {
-            panic!("expected one waiting destination, got {kept:?}")
-        };
+        let (mut m, mut feeds, table, waiting, gid) = waiting_destination(failed);
+        let peer = waiting.peer;
         let before = work()[1];
         feeds.push(waiting);
-        for turn in 0..512 {
-            feeds.iter_mut().for_each(Feed::read);
-            if m.optional_destination_retirement_active()
-                && (turn % 2 == 1 || !m.registration_runnable())
-            {
-                m.advance_optional_destination_retirement();
-            } else if m.registration_runnable()
-                || m.first_group_build.is_some()
-                || m.initial_member_replays.runnable()
-            {
-                m.advance_pending_initial_registration();
-            } else {
-                break;
-            }
-        }
+        drain_destinations(&mut m, &mut feeds);
         settle(&mut m, &mut feeds);
         assert_eq!(m.grouped_member_of(peer), Some(gid));
         assert_eq!(work()[1], before, "rebuilt the waiting destination");
