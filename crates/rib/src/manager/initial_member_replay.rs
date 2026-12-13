@@ -77,6 +77,11 @@ struct Cohort {
 /// the others advance; the log holds at most this many pages for it.
 const COHORT_LOG_PAGES: usize = 64;
 
+/// A cohort log holds `length` pages; at `depth` its laggards leave.
+fn cohort_log_full(length: usize, depth: usize) -> bool {
+    length >= depth
+}
+
 /// One page of the cohort's scan: discovered buckets or changed keys.
 struct LogPage {
     keys: Vec<Prefix>,
@@ -1824,7 +1829,7 @@ impl RibManager {
                 .unwrap_or(COHORT_LOG_PAGES);
             #[cfg(not(test))]
             let depth = COHORT_LOG_PAGES;
-            if cohort.log.len() >= depth {
+            if cohort_log_full(cohort.log.len(), depth) {
                 self.evict_cohort_laggards(index);
             }
             // A member that has seen every bucket takes only repairs: the
@@ -2120,5 +2125,18 @@ impl RibManager {
             super::slice_timing::record_work("cohort_scan_evictions", 1);
             self.recover_initial_member_replay(peer, PacedFallbackCause::CohortLag);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COHORT_LOG_PAGES, cohort_log_full};
+
+    #[test]
+    fn a_cohort_log_releases_its_laggards_exactly_at_the_page_limit() {
+        assert!(!cohort_log_full(COHORT_LOG_PAGES - 1, COHORT_LOG_PAGES));
+        assert!(cohort_log_full(COHORT_LOG_PAGES, COHORT_LOG_PAGES));
+        assert!(cohort_log_full(COHORT_LOG_PAGES + 1, COHORT_LOG_PAGES));
+        assert_eq!(COHORT_LOG_PAGES, 64, "the cohort log depth is a contract");
     }
 }
