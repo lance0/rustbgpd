@@ -1944,7 +1944,10 @@ impl PeerManager {
     ///
     /// Operator reads stay queued: until every command settles, the sessions
     /// and this actor's bookkeeping can disagree.
-    async fn await_session_sweep<T>(&mut self, sweep: impl Future<Output = T>) -> T {
+    fn await_session_sweep<T>(
+        &mut self,
+        sweep: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
         self.await_with_readiness(
             sweep,
             OperatorReadAdmission::Fenced {
@@ -1952,7 +1955,6 @@ impl PeerManager {
                          settles, sessions and manager bookkeeping can disagree",
             },
         )
-        .await
     }
 
     /// Like [`Self::await_with_readiness`], but bound the step by a budget
@@ -1963,17 +1965,13 @@ impl PeerManager {
     /// would be deducted from a healthy session command's deadline — the
     /// mechanism behind the cohort-setup starvation. Returns `None` when the
     /// accrued budget elapses before the future completes.
-    async fn await_with_readiness_budget<F>(
+    fn await_with_readiness_budget<F: Future>(
         &mut self,
         future: F,
         budget: Duration,
         admission: OperatorReadAdmission,
-    ) -> Option<F::Output>
-    where
-        F: Future,
-    {
+    ) -> impl Future<Output = Option<F::Output>> {
         self.await_with_readiness_budget_and_walk(future, budget, admission, None)
-            .await
     }
 
     /// Only Prepare is between session steps: no handle is borrowed across
@@ -2009,7 +2007,7 @@ impl PeerManager {
                         return None;
                     }
                     if let Some(forward) = prestage.as_deref_mut() {
-                        self.serve_walk_events(forward).await;
+                        boxed(|| self.serve_walk_events(forward)).await;
                     }
                 }
                 // As in `await_with_readiness`: ahead of the read and event

@@ -894,8 +894,10 @@ impl PeerManager {
         let deadline_at = tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT;
         self.retiring_sessions.insert(session_id, peer.clone());
         let address = peer.address;
-        let outcome = self
-            .await_session_sweep(async move {
+        // Collision promotion can re-enter through another queued notice.
+        // Keep both retirement waits out of the enclosing promotion frames.
+        let outcome = super::boxed(|| {
+            self.await_session_sweep(async move {
                 if collision_dump {
                     let _ = handle
                         .collision_dump_timeout(
@@ -905,7 +907,8 @@ impl PeerManager {
                 }
                 Self::shutdown_handle_until_owned(address, context, handle, deadline_at).await
             })
-            .await;
+        })
+        .await;
         Box::pin(self.drain_ready_session_notifications(Some(peer))).await;
         self.retiring_sessions.remove(&session_id);
         self.unregister_session(session_id);
@@ -922,9 +925,11 @@ impl PeerManager {
         context: &'static str,
         handle: PeerHandle,
     ) -> PeerShutdownOutcome {
-        self.await_session_sweep(Self::shutdown_handle_bounded_owned(
-            address, context, handle,
-        ))
+        super::boxed(|| {
+            self.await_session_sweep(Self::shutdown_handle_bounded_owned(
+                address, context, handle,
+            ))
+        })
         .await
     }
 

@@ -2082,14 +2082,17 @@ impl PeerManager {
             install,
             reset_sessions: Vec::new(),
         };
-        let applied = self
-            .apply_resolved_policy_snapshot_classified_inner(
+        // Prepare can drain nested collision notices while this snapshot is
+        // live. Don't carry its transaction through every enclosing caller.
+        let applied = super::boxed(|| {
+            self.apply_resolved_policy_snapshot_classified_inner(
                 targets,
                 require_clean_convergence,
                 &mut phases,
                 &mut context,
             )
-            .await;
+        })
+        .await;
         let applied = context.fail_unrefreshed_restores(applied);
         let outcome = self.settle_policy_snapshot(&mut context, applied);
         let service = if owns_actor {
@@ -2291,7 +2294,7 @@ impl PeerManager {
             // commit calls `commit_import_retention`.
             return Ok(());
         }
-        self.commit_import_retention().await
+        super::boxed(|| self.commit_import_retention()).await
     }
 
     /// Settle one neighbor's retained-route purge in an honor fan-out, where

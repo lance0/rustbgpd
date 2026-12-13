@@ -207,7 +207,7 @@ fn is_walk_command(update: &RibUpdate) -> bool {
 }
 
 /// Acknowledge one of the walk's RIB commands as applied.
-fn answer(update: RibUpdate) {
+pub(super) fn answer(update: RibUpdate) {
     match update {
         RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
             let _ = reply.send(Ok(Vec::new()));
@@ -259,7 +259,7 @@ async fn set(flag: &AtomicBool) {
     panic!("the awaited step never happened");
 }
 
-fn cohort_targets(peers: &[IpAddr]) -> Vec<ResolvedPeerPolicy> {
+pub(super) fn cohort_targets(peers: &[IpAddr]) -> Vec<ResolvedPeerPolicy> {
     let chain = Some(deny_policy_chain());
     peers
         .iter()
