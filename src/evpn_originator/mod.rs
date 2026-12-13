@@ -24,7 +24,7 @@
 //!
 //! The originator subscribes to the RIB's [`EvpnRouteEvent`] broadcast
 //! (added by Gate 7c) and uses Type 2 best-path changes as wakeups for a
-//! full `QueryEvpnRoutes` projection. The first change after an idle
+//! full `QueryEvpnRemoteMacs` projection. The first change after an idle
 //! interval triggers an immediate query. Later changes invalidate the
 //! cached view at once but share the next refresh. Event refreshes leave
 //! a 50 ms gap after completion, including failure. The 5 s `poll_tick`
@@ -36,9 +36,8 @@
 //!      the broadcast is edge-triggered and won't replay history, so
 //!      the first poll is what populates `remote_view` initially.
 //!
-//! Self-NH filtering (skip routes whose next-hop matches our local
-//! VTEP IP) is applied per-event the same way `repoll_rib` applies it
-//! during a full sweep.
+//! The RIB excludes daemon-owned Type 2 routes before copying the snapshot.
+//! Next-hop filtering still applies to API and received routes at import.
 //!
 //! ## RR-only deployments
 //!

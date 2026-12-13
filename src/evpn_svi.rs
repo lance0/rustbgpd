@@ -1116,19 +1116,7 @@ mod tests {
                 shutdown.clone(),
             )
             .expect("SVI task spawns");
-            let originator = crate::evpn_originator::spawn(
-                crate::evpn_originator::OriginatorConfig {
-                    poll_interval: Duration::from_millis(50),
-                },
-                &instances,
-                rib_tx.clone(),
-                Some(local_mac_rx),
-                metrics.clone(),
-                counts.clone(),
-                shutdown,
-                Arc::new(BTreeMap::from([(vni(100), HOST_ESI)])),
-            )
-            .expect("originator task spawns");
+            let originator = start_host(&instances, &rib_tx, local_mac_rx, &metrics, &counts);
             Self {
                 inst: instances.get(vni(100)).unwrap().clone(),
                 mac: MacAddress::new([0x02, 0x77, 0, 0, 0, 1]),
@@ -1274,6 +1262,153 @@ mod tests {
             self.svi.shutdown().await;
             self.originator.shutdown().await;
         }
+    }
+
+    fn start_host(
+        instances: &Arc<EvpnInstanceTable>,
+        rib: &mpsc::Sender<RibUpdate>,
+        observations: mpsc::Receiver<rustbgpd_evpn::LocalMacObservation>,
+        metrics: &BgpMetrics,
+        counts: &OriginatedLocalMacCounts,
+    ) -> crate::evpn_originator::EvpnOriginatorHandle {
+        crate::evpn_originator::spawn(
+            crate::evpn_originator::OriginatorConfig {
+                poll_interval: Duration::from_millis(50),
+            },
+            instances,
+            rib.clone(),
+            Some(observations),
+            metrics.clone(),
+            counts.clone(),
+            CancellationToken::new(),
+            Arc::new(BTreeMap::from([(vni(100), HOST_ESI)])),
+        )
+        .unwrap()
+    }
+
+    fn changed_vtep(address: &str) -> Arc<EvpnInstanceTable> {
+        let mut inst = instance(100, true);
+        inst.local_vtep_ip = address.parse().unwrap();
+        let mut table = EvpnInstanceTable::new();
+        table.insert(inst).unwrap();
+        Arc::new(table)
+    }
+
+    impl SharedRoute {
+        async fn move_host(&self, model: &Arc<EvpnInstanceTable>, injects: u64) {
+            assert!(self.originator.replace_runtime_model(
+                model.clone(),
+                Arc::new(BTreeMap::from([(vni(100), HOST_ESI)])),
+                Arc::default(),
+            ));
+            self.wait_for("inject", injects).await;
+        }
+
+        async fn assert_host_sequence(&self, model: &EvpnInstanceTable, expected: Option<u32>) {
+            let (reply, rows) = oneshot::channel();
+            self.rib_tx
+                .send(RibUpdate::QueryEvpnRoutes {
+                    filter: None,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let host = rows.await.unwrap().into_iter().find(|row| {
+                matches!(&row.route, rustbgpd_wire::EvpnRoute::MacIp(m) if m.esi == HOST_ESI && m.mac == self.mac)
+            }).expect("host must be advertised");
+            assert_eq!(host.next_hop, model.get(vni(100)).unwrap().local_vtep_ip);
+            let mobility = host.attributes.iter().find_map(|attr| match attr {
+                rustbgpd_wire::PathAttribute::ExtendedCommunities(values) => {
+                    values.iter().find_map(|ec| ec.as_mac_mobility())
+                }
+                _ => None,
+            });
+            assert_eq!(mobility, expected.map(|seq| (false, seq)));
+        }
+    }
+
+    async fn shared_vtep_change(host_first: bool) {
+        let t = SharedRoute::start();
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.bridge_has(t.mac);
+        t.wait_for("svi_inject", 1).await;
+        let model = changed_vtep("10.0.0.77");
+        if host_first {
+            t.move_host(&model, 2).await;
+        }
+        assert!(t.svi.replace_evpn_instances(model.clone()));
+        t.wait_for("svi_withdraw", 1).await;
+        if !host_first {
+            t.move_host(&model, 2).await;
+        }
+        t.assert_host_sequence(&model, None).await;
+        t.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shared_route_vtep_host_first_is_not_a_move() {
+        shared_vtep_change(true).await;
+    }
+
+    #[tokio::test]
+    async fn shared_route_vtep_gateway_first_is_not_a_move() {
+        shared_vtep_change(false).await;
+    }
+
+    #[tokio::test]
+    async fn shared_route_vtep_restart_and_second_change_before_gateway_catches_up() {
+        let mut t = SharedRoute::start();
+        t.bridge_has(t.mac);
+        t.wait_for("svi_inject", 1).await;
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.originator.shutdown().await;
+        let first = changed_vtep("10.0.0.77");
+        let (tx, rx) = mpsc::channel(16);
+        t.local_mac_tx = tx;
+        t.originator = start_host(&first, &t.rib_tx, rx, &t.metrics, &t.counts);
+        t.host_learned().await;
+        t.wait_for("inject", 2).await;
+        t.assert_host_sequence(&first, None).await;
+        let second = changed_vtep("10.0.0.78");
+        t.move_host(&second, 3).await;
+        assert!(t.svi.replace_evpn_instances(second.clone()));
+        t.wait_for("svi_withdraw", 1).await;
+        t.assert_host_sequence(&second, None).await;
+        t.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shared_route_vtep_other_site_injected_by_api_still_counts() {
+        let t = SharedRoute::start();
+        let mut other = t.inst.clone();
+        other.rd = instance(200, true).rd;
+        other.local_vtep_ip = "10.0.0.99".parse().unwrap();
+        let route = build_originated_route(
+            &other,
+            t.mac,
+            None,
+            false,
+            svi_mac_key(&other, t.mac),
+            SVI_ESI,
+        );
+        let (reply, added) = oneshot::channel();
+        t.rib_tx
+            .send(RibUpdate::InjectEvpn {
+                route,
+                origin: rustbgpd_rib::LocalEvpnOrigin::Api,
+                reply,
+            })
+            .await
+            .unwrap();
+        added.await.unwrap().unwrap();
+        let model = changed_vtep("10.0.0.77");
+        t.host_learned().await;
+        t.wait_for("inject", 1).await;
+        t.move_host(&model, 2).await;
+        t.assert_host_sequence(&model, Some(1)).await;
+        t.finish().await;
     }
 
     /// A host's MAC moves onto the bridge: the originator's late withdraw

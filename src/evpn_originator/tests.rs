@@ -1311,7 +1311,7 @@ fn runtime_model_rib_responder(
                 RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                     let _ = reply.send(events_tx.subscribe());
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -1356,7 +1356,7 @@ fn runtime_model_full_route_responder(
                 RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                     let _ = reply.send(events_tx.subscribe());
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -2139,12 +2139,12 @@ async fn learn_emits_inject_then_aged_emits_withdraw() {
     let counts = OriginatedLocalMacCounts::default();
     let shutdown = CancellationToken::new();
 
-    // Auto-respond to QueryEvpnRoutes with empty so the polling
+    // Auto-respond to QueryEvpnRemoteMacs with empty so the polling
     // loop doesn't block.
     let rib_responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -2207,7 +2207,7 @@ async fn shutdown_drains_outstanding_originations_as_withdraws() {
     let _rib_responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -2285,7 +2285,7 @@ async fn rib_rejection_increments_evpn_local_origination_error_counter() {
     let _rib_responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { reply, .. } => {
@@ -2344,7 +2344,7 @@ async fn unknown_vni_observation_is_ignored() {
 
     let _rib_responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
-            if let RibUpdate::QueryEvpnRoutes { reply, .. } = msg {
+            if let RibUpdate::QueryEvpnRemoteMacs { reply } = msg {
                 let _ = reply.send(vec![]);
             }
         }
@@ -2403,7 +2403,7 @@ fn evpn_event_macip(
     }
 }
 
-/// Build a `QueryEvpnRoutes` responder that replies with `routes`
+/// Build a `QueryEvpnRemoteMacs` responder that replies with `routes`
 /// for every query and forwards `InjectEvpn` / `WithdrawEvpn`
 /// success replies. Returned join handle lives until `rib_rx` is
 /// closed.
@@ -2414,7 +2414,7 @@ fn rib_query_responder(
     tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(routes.clone());
                 }
                 RibUpdate::InjectEvpn { reply, .. } | RibUpdate::WithdrawEvpn { reply, .. } => {
@@ -2426,7 +2426,7 @@ fn rib_query_responder(
     })
 }
 
-/// Build a mutable `QueryEvpnRoutes` responder that also records
+/// Build a mutable `QueryEvpnRemoteMacs` responder that also records
 /// Inject/Withdraw actions. Tests use this to drive consecutive
 /// full-RIB projections without restarting originator state.
 fn rib_capture_dynamic_query_responder(
@@ -2439,7 +2439,7 @@ fn rib_capture_dynamic_query_responder(
     let join = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(routes_rx.borrow().clone());
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -2469,7 +2469,7 @@ async fn handle_evpn_event_repolls_and_populates_remote_view() {
     let mut state = originator_state(&instances);
 
     // RIB has one Type 2 from 10.0.0.2; the responder returns it
-    // for every QueryEvpnRoutes.
+    // for every QueryEvpnRemoteMacs.
     let route = evpn_macip_route(100, 0xAA, "10.0.0.2", Some(5), false);
     let _responder = rib_query_responder(rib_rx, vec![route.clone()]);
 
@@ -2522,7 +2522,7 @@ async fn slow_event_refresh_leaves_a_gap_after_success_and_failure() {
         panic!("expected subscription")
     };
     reply.send(events.subscribe()).unwrap();
-    let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await else {
+    let Some(RibUpdate::QueryEvpnRemoteMacs { reply }) = rib_rx.recv().await else {
         panic!("expected startup poll")
     };
     reply.send(vec![]).unwrap();
@@ -2536,7 +2536,7 @@ async fn slow_event_refresh_leaves_a_gap_after_success_and_failure() {
         None,
     ));
     events.send(event.clone()).unwrap();
-    let Some(RibUpdate::QueryEvpnRoutes { mut reply, .. }) = rib_rx.recv().await else {
+    let Some(RibUpdate::QueryEvpnRemoteMacs { mut reply }) = rib_rx.recv().await else {
         panic!("expected first event query")
     };
     for succeeds in [true, false] {
@@ -2552,7 +2552,7 @@ async fn slow_event_refresh_leaves_a_gap_after_success_and_failure() {
         } else {
             drop(reply);
         }
-        let Some(RibUpdate::QueryEvpnRoutes { reply: next, .. }) =
+        let Some(RibUpdate::QueryEvpnRemoteMacs { reply: next }) =
             tokio::time::timeout(Duration::from_millis(100), rib_rx.recv())
                 .await
                 .unwrap()
@@ -2598,7 +2598,7 @@ async fn assert_mac_event_refresh(spaced: bool, capacity: usize, expected: &[usi
                 RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                     let _ = reply.send(sender.subscribe());
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let seq = snapshot.load(Ordering::SeqCst);
                     let _ = reply.send(vec![evpn_macip_route_with_ip(
                         100,
@@ -2809,7 +2809,7 @@ async fn handle_evpn_event_non_winning_withdrawn_keeps_winning_view() {
 
 /// Non-Type-2 events (Type 1/3/4/5) are out of scope today — they
 /// must not trigger a repoll. Verified by counting
-/// `QueryEvpnRoutes` messages on the RIB channel.
+/// `QueryEvpnRemoteMacs` messages on the RIB channel.
 #[tokio::test]
 async fn handle_evpn_event_non_macip_does_not_repoll() {
     let instances = instance_table(100);
@@ -2822,7 +2822,7 @@ async fn handle_evpn_event_non_macip_does_not_repoll() {
     let qc = query_count.clone();
     let _responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
-            if let RibUpdate::QueryEvpnRoutes { reply, .. } = msg {
+            if let RibUpdate::QueryEvpnRemoteMacs { reply } = msg {
                 qc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = reply.send(vec![]);
             }
@@ -2891,7 +2891,7 @@ async fn sticky_mac_observation_emits_inject_with_sticky_extcomm() {
     let _rib_responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -3030,7 +3030,7 @@ fn rib_capture_responder(
                     log_clone.lock().await.push(RibAction::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 _ => {}
@@ -3684,7 +3684,7 @@ fn rib_capture_responder_with_seq(
                     log_clone.lock().await.push(RibActionWithSeq::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 _ => {}
@@ -3889,7 +3889,7 @@ async fn sticky_macs_propagates_to_mac_ip_route() {
     let _responder = tokio::spawn(async move {
         while let Some(msg) = rib_rx.recv().await {
             match msg {
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -4338,7 +4338,7 @@ async fn duplicate_mac_recovery_replay_is_suppressed_while_drained() {
 
 /// Like [`rib_capture_responder`] but also retains every injected
 /// route in the returned `routes` handle so tests can inspect path
-/// attributes (mobility extcomm). `QueryEvpnRoutes` still replies
+/// attributes (mobility extcomm). `QueryEvpnRemoteMacs` still replies
 /// empty — captured routes are visible only through the handle.
 fn rib_capture_responder_with_routes(
     mut rib_rx: mpsc::Receiver<RibUpdate>,
@@ -4363,7 +4363,7 @@ fn rib_capture_responder_with_routes(
                     log_clone.lock().await.push(RibAction::Withdraw(key));
                     let _ = reply.send(Ok(()));
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     let _ = reply.send(vec![]);
                 }
                 _ => {}
@@ -5276,7 +5276,7 @@ fn assert_no_duplicate_mac_moves(metrics: &BgpMetrics, v: u32, m: u8) {
 }
 
 /// One VNI 100 originator with `segments` as the VNI-to-ESI map and
-/// `routes` as the RIB's answer to every `QueryEvpnRoutes`. The log
+/// `routes` as the RIB's answer to every `QueryEvpnRemoteMacs`. The log
 /// records the MAC Mobility sequence of every Inject so a test can pin
 /// "no bump" rather than just "no action".
 struct PeerSyncHarness {
@@ -5314,7 +5314,7 @@ impl PeerSyncHarness {
         let responder = tokio::spawn(async move {
             while let Some(msg) = rib_rx.recv().await {
                 match msg {
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         let _ = reply.send(routes_rx.borrow().clone());
                     }
                     RibUpdate::InjectEvpn { route, reply, .. } => {
@@ -5801,7 +5801,7 @@ async fn ip_owner_sequence_actor_refreshes_before_queued_local_activation() {
                             let _ = reply.send(events_tx.subscribe());
                         }
                     }
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         query_count += 1;
                         if !drop_first_query || query_count > 1 {
                             let _ = reply.send(vec![evpn_macip_route_with_ip(
@@ -5911,7 +5911,7 @@ async fn ip_owner_sequence_actor_orders_dirty_snapshot_retry_and_cached_batches(
                             let _ = reply.send(responder_events.subscribe());
                         }
                     }
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                    RibUpdate::QueryEvpnRemoteMacs { reply } => {
                         query_count += 1;
                         if !responder_drop.swap(false, Ordering::SeqCst) {
                             let _ = reply.send(routes_rx.borrow().clone());
@@ -6044,7 +6044,7 @@ async fn ip_owner_sequence_actor_makes_local_progress_with_busy_invalidations() 
                     let _ = reply.send(events_tx.subscribe());
                     let _ = events_tx.send(event.clone());
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     queries += 1;
                     if queries == 4
                         && let Some(captured_tx) = captured_tx.take()
@@ -6149,7 +6149,7 @@ async fn ip_owner_sequence_actor_services_local_control_and_poll_during_irreleva
                         let _ = events_tx.send(event.clone());
                     }
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     query_count.fetch_add(1, Ordering::SeqCst);
                     let _ = reply.send(vec![evpn_macip_route_with_ip(
                         100,
@@ -6322,7 +6322,7 @@ async fn ip_owner_sequence_actor_withdraws_before_failed_snapshot_recovers() {
                 RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                     let _ = reply.send(responder_events.subscribe());
                 }
-                RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                RibUpdate::QueryEvpnRemoteMacs { reply } => {
                     if responder_fail.load(Ordering::SeqCst) {
                         drop(reply);
                         let _ = failed_tx.send(());

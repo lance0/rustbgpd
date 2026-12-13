@@ -1251,6 +1251,14 @@ impl OwingGate {
     };
 }
 
+/// Borrowed proof that the whole owed family can be read, including any
+/// remaining rows of its shared list. No rows have been staged yet.
+pub(super) struct OwedAbsorption<'a> {
+    family: OwedFamily,
+    owing: &'a PeerOwing,
+    cursor: Option<(RowCursor, u64)>,
+}
+
 /// One drain step, a barrier's absorption or a close flush, run through the
 /// distribution member body for one peer and one family.
 pub(super) struct OwingDrain {
@@ -3196,40 +3204,21 @@ impl RibManager {
         family: (Afi, Safi),
         operation: &mut OutboundOperation,
     ) -> Result<(), OutboundCommitFailure> {
-        if self.owed_release_open(family) {
-            // A refresh cannot absorb the rows of batches still to be published.
-            return Err(OutboundCommitFailure::Refused(
-                rustbgpd_telemetry::reason_labels::OutboundCommitRefusal::SelectionGate,
-            ));
-        }
-        let Some(family) = OwedFamily::of(family) else {
+        let Some(OwedAbsorption {
+            family,
+            owing,
+            cursor,
+        }) = self.check_owed_absorption(peer, family)?
+        else {
             return Ok(());
         };
-        // A dirty or forced peer's resync covers what it owes.
-        if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
-            return Ok(());
-        }
-        if self.owes_held_rebuild(peer, family) {
-            return Err(super::outbound_credit::CREDIT_REFUSAL);
-        }
-        let Some(owing) = self.owing(peer) else {
-            return Ok(());
-        };
-        if !owing.owes(family) {
-            return Ok(());
-        }
         let mut drain = if owing.is_whole(family) && !family.has_cursor() {
             OwingDrain::whole(peer, family)
         } else {
             // Copied, not popped: a refusal leaves the set and the cursor
             // as they were. A cursor's remainder joins the keys.
             let mut keys = owing.copy_keys(family, DrainScope::All, usize::MAX);
-            if let Some(list) = family.row_cursor().filter(|_| owing.is_whole(family)) {
-                // An evicted cursor has no remainder to absorb: the family
-                // stays owed for the tick's resync, as after a refusal.
-                let Some(cursor) = self.live_cursor(peer, owing, list as usize) else {
-                    return Err(super::outbound_credit::CREDIT_REFUSAL);
-                };
+            if let Some((list, cursor)) = cursor {
                 keys.extend(self.owed_rows_after(list, cursor, usize::MAX).0);
             }
             OwingDrain::keyed(peer, family, usize::MAX, keys)
@@ -3259,6 +3248,48 @@ impl RibManager {
             }
             None => Err(OutboundCommitFailure::WriterUnavailable),
         }
+    }
+
+    /// Inspect without copying or sending. Multi-family replay checks all
+    /// families before it lets the first one consume any owed keys.
+    pub(super) fn check_owed_absorption(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> Result<Option<OwedAbsorption<'_>>, OutboundCommitFailure> {
+        if self.owed_release_open(family) {
+            // A refresh cannot absorb the rows of batches still to be published.
+            return Err(OutboundCommitFailure::Refused(
+                rustbgpd_telemetry::reason_labels::OutboundCommitRefusal::SelectionGate,
+            ));
+        }
+        let Some(family) = OwedFamily::of(family) else {
+            return Ok(None);
+        };
+        // A dirty or forced peer's resync covers what it owes.
+        if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
+            return Ok(None);
+        }
+        if self.owes_held_rebuild(peer, family) {
+            return Err(super::outbound_credit::CREDIT_REFUSAL);
+        }
+        let Some(owing) = self.owing(peer).filter(|o| o.owes(family)) else {
+            return Ok(None);
+        };
+        let cursor = if let Some(list) = family.row_cursor().filter(|_| owing.is_whole(family)) {
+            // An evicted cursor has no remainder; the tick's resync owns it.
+            let pos = self
+                .live_cursor(peer, owing, list as usize)
+                .ok_or(super::outbound_credit::CREDIT_REFUSAL)?;
+            Some((list, pos))
+        } else {
+            None
+        };
+        Ok(Some(OwedAbsorption {
+            family,
+            owing,
+            cursor,
+        }))
     }
 
     /// How many of `families` `peer` owes, each needing one absorption
