@@ -2555,7 +2555,7 @@ fn an_empty_owning_iterator_still_brackets_its_drop_with_forced_checkpoints() {
 }
 
 /// Close the actor while a source departure is running. The departure still
-/// finishes before the actor exits, for both a closed channel and BeginClose.
+/// finishes before the actor exits, for both a closed channel and `BeginClose`.
 #[tokio::test(start_paused = true)]
 async fn shutdown_during_source_departure() {
     use crate::manager::tests::{ShutdownSignal, nonzero_work, run_shutdown};
