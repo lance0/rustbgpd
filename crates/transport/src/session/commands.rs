@@ -1466,6 +1466,7 @@ impl PeerSession {
                     }
                 });
                 Some(crate::NegotiatedSessionState {
+                    bmp_peer_up_pending: self.bmp_peer_up_pending(),
                     local_address: self.export_encoder.snapshot().local_addr(),
                     hold_time: negotiated.hold_time,
                     keepalive_interval: negotiated.keepalive_interval,

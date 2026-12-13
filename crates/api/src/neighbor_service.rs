@@ -3121,6 +3121,7 @@ mod tests {
         let mut info = peer_info("10.0.0.9".parse().unwrap());
         info.remote_asn = 65009; // learned from OPEN
         info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
+            bmp_peer_up_pending: false,
             local_address: None,
             hold_time: 90,
             keepalive_interval: 30,
@@ -6094,6 +6095,7 @@ mod tests {
     fn peer_info_to_proto_preserves_negotiated_session_presence_and_values() {
         let mut info = peer_info("10.0.0.2".parse().unwrap());
         info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
+            bmp_peer_up_pending: false,
             local_address: Some("127.0.0.1".parse().unwrap()),
             hold_time: 0,
             keepalive_interval: 0,

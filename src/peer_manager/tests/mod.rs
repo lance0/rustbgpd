@@ -1835,6 +1835,7 @@ fn install_import_recording_peer(
 /// incoherent stub would let a test pass against a peer no real session could be.
 fn test_negotiated_session(route_refresh: bool) -> rustbgpd_transport::NegotiatedSessionState {
     rustbgpd_transport::NegotiatedSessionState {
+        bmp_peer_up_pending: false,
         local_address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         hold_time: 90,
         keepalive_interval: 30,

@@ -757,14 +757,22 @@ impl PeerSession {
         self.inbound_warning_updates.fill(0);
     }
 
-    /// Abandon any pending BMP divergence repair (LAN-200). Once the TCP
-    /// session is gone the repair is meaningless: the reconnect re-floods
-    /// both views and the FSM's `SessionDown` emits the collector-visible
-    /// `PeerDown`. Clearing the latch and disarming its retry timer here
-    /// keeps the run loop's `bmp_repair_timer` arm from firing a spurious
-    /// synthetic `PeerDown`/`PeerUp` for a dead session (which a reconnect
-    /// would then stack a real `PeerUp` on top of).
-    fn clear_bmp_stream_repair(&mut self) {
+    /// Disarm on successful repair or teardown. A pending Up that never
+    /// made it to the channel is a drop; merely delaying one is not.
+    pub(super) fn clear_bmp_stream_repair(&mut self) {
+        if self.bmp_peer_up_pending() {
+            let reason = if self
+                .bmp_tx
+                .as_ref()
+                .is_some_and(tokio::sync::mpsc::Sender::is_closed)
+            {
+                "channel_closed"
+            } else {
+                "channel_full"
+            };
+            self.metrics
+                .record_bmp_source_drop(&self.peer_label, reason);
+        }
         self.bmp_stream_diverged = false;
         self.metrics
             .set_bmp_stream_diverged(&self.peer_label, false);
