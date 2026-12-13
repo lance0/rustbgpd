@@ -282,8 +282,10 @@ pub async fn list_peer(
         ));
     }
     let mut response = response.into_inner();
-    for route in &mut response.routes {
-        restore_matching_scoped_address(Some(&peer), &mut route.peer_address);
+    if received {
+        for route in &mut response.routes {
+            restore_matching_scoped_address(Some(&peer), &mut route.peer_address);
+        }
     }
     if json {
         output::print_json_pretty(&peer_page_to_json(&response, &peer, received))?;
@@ -613,25 +615,11 @@ pub async fn explain(
         .into());
     }
     restore_matching_scoped_address(Some(&received_from), &mut response.received_from);
-    for route in [
-        &mut response.received,
-        &mut response.best,
-        &mut response.selection_best,
-        &mut response.compared,
-    ]
-    .into_iter()
-    .flatten()
-    {
+    if let Some(route) = &mut response.received {
         restore_matching_scoped_address(Some(&received_from), &mut route.peer_address);
     }
     if let Some(export) = &mut response.export {
         restore_matching_scoped_address(Some(&advertised_to), &mut export.peer_address);
-        for route in [&mut export.staged, &mut export.advertised]
-            .into_iter()
-            .flatten()
-        {
-            restore_matching_scoped_address(Some(&received_from), &mut route.peer_address);
-        }
     }
     if let Some(argument) = &mut response.srv6_argument {
         let scope_peer = match argument.scope.as_str() {
@@ -640,7 +628,9 @@ pub async fn explain(
             _ => "",
         };
         restore_matching_scoped_address(Some(scope_peer), &mut argument.scope_peer);
-        if let Some(companion) = &mut argument.companion {
+        if argument.scope == "received"
+            && let Some(companion) = &mut argument.companion
+        {
             restore_matching_scoped_address(Some(&received_from), &mut companion.peer_address);
         }
     }
