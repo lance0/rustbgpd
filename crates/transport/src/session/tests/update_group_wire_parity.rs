@@ -335,6 +335,10 @@ struct Receiver {
 
 impl Receiver {
     async fn collect_wire(&mut self) -> Vec<Vec<u8>> {
+        self.collect_frames(false).await
+    }
+
+    async fn collect_frames(&mut self, markers: bool) -> Vec<Vec<u8>> {
         let mut sentinel = empty_outbound_update();
         sentinel.exact_export_snapshot = Some(self.session.publish_export_profile());
         sentinel.announce = vec![make_sourced_route(
@@ -346,22 +350,21 @@ impl Receiver {
         sentinel.next_hop_override = vec![None].into();
         self.session.test_drain_outbound(sentinel).await;
         let mut updates = Vec::new();
-        loop {
+        for _ in 0..100_000 {
             let frame = tokio::time::timeout(
                 Duration::from_secs(5),
                 read_single_raw_bgp_message(&mut self.wire),
             )
             .await
             .expect("wire read timed out");
-            if frame[18] != 2 {
-                continue;
+            if frame[18] == 2 && frame.ends_with(&[25, 192, 0, 2, 128]) {
+                return updates;
             }
-            if frame.ends_with(&[25, 192, 0, 2, 128]) {
-                break;
+            if frame[18] == 2 || (markers && frame[18] == 5) {
+                updates.push(frame);
             }
-            updates.push(frame);
         }
-        updates
+        panic!("wire fence not reached after 100000 frames")
     }
 }
 
@@ -452,6 +455,18 @@ impl Run {
         policy: PolicyChain,
         identity: SessionIdentity,
     ) {
+        self.open_session(addr, config, policy, identity, None)
+            .await;
+    }
+
+    async fn open_session(
+        &mut self,
+        addr: Ipv4Addr,
+        config: TransportConfig,
+        policy: PolicyChain,
+        identity: SessionIdentity,
+        refresh: Option<bool>,
+    ) {
         let remote_asn = config.peer.remote_asn;
         let mut capabilities: Vec<_> = config
             .peer
@@ -460,6 +475,12 @@ impl Run {
             .map(|&(afi, safi)| Capability::MultiProtocol { afi, safi })
             .collect();
         capabilities.push(Capability::FourOctetAs { asn: remote_asn });
+        if let Some(enhanced) = refresh {
+            capabilities.push(Capability::RouteRefresh);
+            if enhanced {
+                capabilities.push(Capability::EnhancedRouteRefresh);
+            }
+        }
         let (commands, cmd_rx) = mpsc::channel(8);
         let mut session = PeerSession::new_with_identity_and_lifecycle(
             config,
@@ -842,6 +863,24 @@ impl WireTrace {
 
 fn trace(frames: &[Vec<u8>]) -> WireTrace {
     let mut trace = WireTrace::default();
+    decode_updates(&mut trace, frames, |_, _, _| {});
+    trace
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireStep {
+    Announce,
+    Withdraw,
+    Eor,
+    Begin,
+    End,
+}
+
+fn decode_updates(
+    trace: &mut WireTrace,
+    frames: &[Vec<u8>],
+    mut record: impl FnMut(Family, WireStep, &[u8]),
+) {
     for frame in frames {
         let withdrawn_len = be16(&frame[19..]);
         let withdrawn = &frame[21..21 + withdrawn_len];
@@ -851,6 +890,7 @@ fn trace(frames: &[Vec<u8>]) -> WireTrace {
         let body_nlri = &frame[attrs_at + 2 + attrs_len..];
         if withdrawn.is_empty() && attrs.is_empty() && body_nlri.is_empty() {
             trace.end_of_rib((1, 1));
+            record((1, 1), WireStep::Eor, &[]);
             continue;
         }
         let mut plain = Vec::new();
@@ -872,15 +912,18 @@ fn trace(frames: &[Vec<u8>]) -> WireTrace {
         }
         for nlri in split_nlri(withdrawn) {
             trace.withdraw((1, 1), nlri);
+            record((1, 1), WireStep::Withdraw, nlri);
         }
         if let Some(value) = unreach {
             let family = (u16::from_be_bytes([value[0], value[1]]), value[2]);
             if value.len() == 3 && reach.is_none() && plain.is_empty() && withdrawn.is_empty() {
                 trace.end_of_rib(family);
+                record(family, WireStep::Eor, &[]);
                 continue;
             }
             for nlri in family_nlri(family, &value[3..]) {
                 trace.withdraw(family, nlri);
+                record(family, WireStep::Withdraw, nlri);
             }
         }
         if let Some(value) = reach {
@@ -889,14 +932,15 @@ fn trace(frames: &[Vec<u8>]) -> WireTrace {
             let attrs = (plain.clone(), value[4..4 + next_hop_len].to_vec());
             for nlri in family_nlri(family, &value[5 + next_hop_len..]) {
                 trace.announce(family, nlri, &attrs);
+                record(family, WireStep::Announce, nlri);
             }
         }
         let attrs = (plain, Vec::new());
         for nlri in split_nlri(body_nlri) {
             trace.announce((1, 1), nlri, &attrs);
+            record((1, 1), WireStep::Announce, nlri);
         }
     }
-    trace
 }
 
 /// The scenario must exercise every compared dimension, or a green
@@ -1034,5 +1078,6 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
 
 mod initial_replay;
 mod private_departure;
+mod refresh_jobs;
 mod release_window;
 mod retirement_intake;
