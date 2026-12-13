@@ -61,6 +61,7 @@ use crate::engine::{
     encode_route_extended_community,
 };
 use crate::eval::{arith, clamp};
+use crate::ir::AddressField;
 use crate::ir::{
     Cmp, CommunitySetRef, CompiledChain, CompiledPolicy, DatasetId, DatasetProbe, DatasetSlot,
     ForEachNode, LoopSource, MatchExpr, PolicySource, RegexId, SetId, Term, TermAction,
@@ -1166,7 +1167,10 @@ impl<'a> Lowerer<'a> {
                 if self.file.dataset(&set.node).is_some() {
                     let probe = match resolve_field(field).expect("typechecked") {
                         Field::Prefix => DatasetProbe::Prefix,
+                        Field::NextHop => DatasetProbe::Address(AddressField::NextHop),
+                        Field::PeerAddress => DatasetProbe::Address(AddressField::Peer),
                         Field::OriginAs => DatasetProbe::OriginAs,
+                        Field::PathScalar(field) => DatasetProbe::AsPath(field),
                         Field::PeerAsn => DatasetProbe::PeerAs,
                         Field::AnyCommunity => DatasetProbe::Community,
                         other => DatasetProbe::CommunityKind(
@@ -1182,7 +1186,17 @@ impl<'a> Lowerer<'a> {
                 }
                 match resolve_field(field).expect("typechecked") {
                     Field::Prefix => MatchExpr::PrefixInSet(self.prefix_set_ids[&set.node]),
+                    Field::NextHop => MatchExpr::AddressInSet(
+                        AddressField::NextHop,
+                        self.prefix_set_ids[&set.node],
+                    ),
+                    Field::PeerAddress => {
+                        MatchExpr::AddressInSet(AddressField::Peer, self.prefix_set_ids[&set.node])
+                    }
                     Field::OriginAs => MatchExpr::OriginAsInSet(self.asn_set_ids[&set.node]),
+                    Field::PathScalar(field) => {
+                        MatchExpr::AsPathInSet(field, self.asn_set_ids[&set.node])
+                    }
                     Field::PeerAsn => MatchExpr::PeerAsInSet(self.asn_set_ids[&set.node]),
                     Field::AnyCommunity => {
                         MatchExpr::CommunityInSet(self.community_set_ids[&set.node])
@@ -1493,20 +1507,21 @@ fn lower_cmp(
         Field::LocalPref => u32_cmp(op, rhs_u32(rhs, env), MatchExpr::LocalPref),
         Field::Med => u32_cmp(op, rhs_u32(rhs, env), MatchExpr::Med),
         Field::AsPathLen => u32_cmp(op, rhs_u32(rhs, env), MatchExpr::AsPathLen),
-        // Community counts have no dedicated scalar node: compare through
-        // the checked value node, which reads the count without error.
-        Field::CommunitiesLen | Field::LargeCommunitiesLen | Field::ExtCommunitiesLen => {
-            MatchExpr::ValueCmp(Box::new(ValueCmpNode {
-                op: match op {
-                    CmpOp::Eq => ValueCmpOp::Eq,
-                    CmpOp::Ne => ValueCmpOp::Ne,
-                    CmpOp::Ge => ValueCmpOp::Ge,
-                    CmpOp::Le => ValueCmpOp::Le,
-                },
-                lhs: ValueExpr::Field(value_field_of(resolved).expect("u32 count field")),
-                rhs: ValueExpr::Const(rhs_u32(rhs, env)),
-            }))
-        }
+        // No dedicated scalar node. ValueCmp makes every comparison
+        // (including !=) false when a path operand is missing.
+        Field::PathScalar(_)
+        | Field::CommunitiesLen
+        | Field::LargeCommunitiesLen
+        | Field::ExtCommunitiesLen => MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+            op: match op {
+                CmpOp::Eq => ValueCmpOp::Eq,
+                CmpOp::Ne => ValueCmpOp::Ne,
+                CmpOp::Ge => ValueCmpOp::Ge,
+                CmpOp::Le => ValueCmpOp::Le,
+            },
+            lhs: ValueExpr::Field(value_field_of(resolved).expect("u32 field")),
+            rhs: ValueExpr::Const(rhs_u32(rhs, env)),
+        })),
         // `!=` gets a dedicated Ne node rather than `Not(Eq)`: an absent
         // origin (empty or AS_SET-only path) must match neither `==` nor
         // `!=` (LAN-209 class), and `Not(OriginAsEq)` would wrongly

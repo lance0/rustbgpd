@@ -833,3 +833,627 @@ async fn eorr_retires_exact_export_rejection_for_wire_rearrival() {
     drop((rib_tx, src, rx));
     manager.await.unwrap();
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum WireEvent {
+    BoRR(Afi, Safi),
+    EoRR(Afi, Safi),
+    EoR,
+    Withdraw(Vec<Ipv4Prefix>),
+    Announce(Vec<Ipv4Prefix>),
+    Other(String),
+}
+
+struct OrfErrWireHarness {
+    session: PeerSession,
+    server: TcpStream,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    out_rx: mpsc::Receiver<OutboundRouteUpdate>,
+    manager: tokio::task::JoinHandle<()>,
+}
+
+impl OrfErrWireHarness {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "wire harness sets up real RIB, source routes, optional GR flap, and session"
+    )]
+    async fn start(enhanced: bool, gr_restarter: bool) -> Self {
+        let family = (Afi::Ipv4, Safi::Unicast);
+        let (mut session, server, _unused_rib_rx, _bmp_rx) = refresh_session(enhanced, false).await;
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let (_query_tx, query_rx) = mpsc::channel(8);
+        let manager = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+        );
+        session.rib_tx = rib_tx.clone();
+
+        let mut negotiated = (*session.negotiated.clone().expect("negotiated")).clone();
+        negotiated.peer_route_refresh = true;
+        negotiated.peer_enhanced_route_refresh = enhanced;
+        negotiated.negotiated_orf_recv = vec![family];
+        install_test_negotiated_session(&mut session, negotiated);
+
+        let p1 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 1, 0), 24);
+        let p2 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 2, 0), 24);
+        let source_ip = Ipv4Addr::new(10, 0, 0, 9);
+        let source = PeerId::from_addr(IpAddr::V4(source_ip));
+        register_test_source(&rib_tx, source, 0).await;
+        rib_tx
+            .send(RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer: source,
+                announced: vec![
+                    make_sourced_route(source_ip, p1, 65009),
+                    make_sourced_route(source_ip, p2, 65009),
+                ],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            })
+            .await
+            .unwrap();
+
+        let peer = session.rib_peer();
+        let sid = session.session_identity.id;
+        let make_peer_up = |outbound_tx| RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: sid,
+            peer,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx,
+            export_policy: None,
+            sendable_families: vec![family],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![family],
+            negotiated_llgr_families: vec![],
+        };
+
+        session.publish_export_profile();
+        if gr_restarter {
+            let (old_tx, mut old_rx) = mpsc::channel(64);
+            rib_tx
+                .send(RibUpdate::SetPeerExportEncoder {
+                    peer,
+                    session_id: sid,
+                    encoder: session.export_encoder.clone(),
+                })
+                .await
+                .unwrap();
+            rib_tx.send(make_peer_up(old_tx)).await.unwrap();
+            assert_eq!(old_rx.recv().await.unwrap().end_of_rib, vec![family]);
+            rib_tx
+                .send(RibUpdate::PeerGracefulRestart {
+                    session_id: sid,
+                    peer,
+                    restart_time: 120,
+                    stale_routes_time: 360,
+                    gr_families: vec![family],
+                    peer_notification_gr: false,
+                    peer_llgr_capable: false,
+                    peer_llgr_families: vec![],
+                    llgr_stale_time: 0,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (out_tx, out_rx) = mpsc::channel(64);
+        rib_tx
+            .send(RibUpdate::SetPeerExportEncoder {
+                peer,
+                session_id: sid,
+                encoder: session.export_encoder.clone(),
+            })
+            .await
+            .unwrap();
+        rib_tx.send(make_peer_up(out_tx)).await.unwrap();
+
+        let (reply, done) = oneshot::channel();
+        rib_tx
+            .send(RibUpdate::QueryLocRibCount { reply })
+            .await
+            .unwrap();
+        assert_eq!(done.await.unwrap(), 2, "both seeded routes in Loc-RIB");
+
+        Self {
+            session,
+            server,
+            rib_tx,
+            out_rx,
+            manager,
+        }
+    }
+
+    async fn drain_wire_events(&mut self) -> Vec<WireEvent> {
+        let (reply, done) = oneshot::channel();
+        self.rib_tx
+            .send(RibUpdate::QueryLocRibCount { reply })
+            .await
+            .unwrap();
+        let _ = done.await.unwrap();
+
+        while let Ok(update) = self.out_rx.try_recv() {
+            self.session.send_route_update(update);
+        }
+        self.session.enqueue_bulk(&Message::Keepalive).unwrap();
+
+        let mut events = Vec::new();
+        loop {
+            let msg = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_single_bgp_message(&mut self.server),
+            )
+            .await
+            .expect("wire message arrived");
+            match msg {
+                Message::Keepalive => break,
+                Message::RouteRefresh(rr) => {
+                    let (Some(afi), Some(safi)) = (rr.afi(), rr.safi()) else {
+                        events.push(WireEvent::Other(format!("unknown RR {rr:?}")));
+                        continue;
+                    };
+                    match rr.subtype() {
+                        RouteRefreshSubtype::BoRR => events.push(WireEvent::BoRR(afi, safi)),
+                        RouteRefreshSubtype::EoRR => events.push(WireEvent::EoRR(afi, safi)),
+                        other => events.push(WireEvent::Other(format!("RR {other:?}"))),
+                    }
+                }
+                Message::Update(upd) => {
+                    let parsed = upd.parse(true, false, &[]).expect("valid UPDATE");
+                    if parsed.withdrawn.is_empty() && parsed.announced.is_empty() {
+                        events.push(WireEvent::EoR);
+                    } else {
+                        if !parsed.withdrawn.is_empty() {
+                            let mut w: Vec<_> =
+                                parsed.withdrawn.into_iter().map(|e| e.prefix).collect();
+                            w.sort_by_key(|p| (p.addr, p.len));
+                            events.push(WireEvent::Withdraw(w));
+                        }
+                        if !parsed.announced.is_empty() {
+                            let mut a: Vec<_> =
+                                parsed.announced.into_iter().map(|e| e.prefix).collect();
+                            a.sort_by_key(|p| (p.addr, p.len));
+                            events.push(WireEvent::Announce(a));
+                        }
+                    }
+                }
+                other => events.push(WireEvent::Other(format!("{other:?}"))),
+            }
+        }
+        events
+    }
+
+    async fn send_inbound(&mut self, msg: &Message) -> Vec<WireEvent> {
+        let encoded = rustbgpd_wire::encode_message(msg).expect("encode inbound msg");
+        self.session.read_buf.buf.extend_from_slice(&encoded);
+        self.session.process_read_buffer().await;
+        self.drain_wire_events().await
+    }
+
+    async fn shutdown(self) {
+        drop(self.rib_tx);
+        drop(self.session);
+        self.manager.await.unwrap();
+    }
+}
+
+fn prefix_orf_rr(when: WhenToRefresh, entries: Vec<AddressPrefixOrf>) -> Message {
+    Message::RouteRefresh(RouteRefreshMessage::new_with_orf(
+        Afi::Ipv4,
+        Safi::Unicast,
+        OrfPayload {
+            when_to_refresh: when,
+            groups: vec![OrfEntryGroup {
+                orf_type: OrfType::AddressPrefix,
+                entries: OrfEntries::AddressPrefix(entries),
+            }],
+        },
+    ))
+}
+
+/// After the initial End-of-RIB, an IMMEDIATE ORF refresh on an Enhanced Route
+/// Refresh session must be bracketed by `BoRR` and `EoRR` (RFC 7313 §3.2 and §4),
+/// without altering initial ORF tables or non-ERR wire behavior:
+/// 1. First ORF table with GR (initial `EoR` held): routes then `EoR`, no `BoRR`/`EoRR`.
+/// 2. First ORF table without GR (initial empty `EoR` sent at `PeerUp`): no second
+///    `EoR`; non-ERR gets routes alone, ERR gets `BoRR` -> routes -> `EoRR`.
+/// 3. Plain ROUTE-REFRESH after initial `EoR`: `BoRR` and `EoRR` present.
+/// 4. DEFER ORF followed by plain ROUTE-REFRESH: `BoRR` and `EoRR` present.
+/// 5. Peer without ERR after initial `EoR`: plain refresh ends in `EoR`; IMMEDIATE
+///    ORF emits withdrawals/announcements with neither `BoRR`/`EoRR` nor trailing `EoR`.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single wire regression covers ERR, non-ERR, GR, non-GR, and plain refresh controls"
+)]
+async fn immediate_orf_refresh_brackets_err_without_altering_initial_or_legacy_wire() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let p1 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 1, 0), 24);
+    let p2 = Ipv4Prefix::new(Ipv4Addr::new(10, 10, 2, 0), 24);
+
+    let permit_both = vec![
+        AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 10,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(p1)),
+        },
+        AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 20,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(p2)),
+        },
+    ];
+    let permit_p1_deny_p2 = vec![
+        AddressPrefixOrf {
+            action: OrfAction::RemoveAll,
+            match_: OrfMatch::Permit,
+            sequence: 0,
+            min_len: 0,
+            max_len: 0,
+            prefix: None,
+        },
+        AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 10,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(p1)),
+        },
+        AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Deny,
+            sequence: 20,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(p2)),
+        },
+    ];
+    let plain_rr = Message::RouteRefresh(RouteRefreshMessage::new(family.0, family.1));
+
+    // Control 1a: first ORF table with GR (initial EoR held) -> no BoRR/EoRR, one EoR.
+    let mut err_h = OrfErrWireHarness::start(true, true).await;
+    assert_eq!(
+        err_h.drain_wire_events().await,
+        vec![],
+        "GR restarter initial EoR is held behind first ORF"
+    );
+    let first_orf_wire = err_h
+        .send_inbound(&prefix_orf_rr(
+            WhenToRefresh::Immediate,
+            permit_both.clone(),
+        ))
+        .await;
+    assert_eq!(
+        first_orf_wire,
+        vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR],
+        "first ORF table with GR must carry routes then initial EoR without BoRR/EoRR"
+    );
+
+    // Control 1b: first ORF table without GR (initial empty EoR already sent at PeerUp).
+    // No second EoR for either peer; ERR peer receives BoRR/EoRR since initial EoR is done.
+    let mut no_gr_err_h = OrfErrWireHarness::start(true, false).await;
+    assert_eq!(
+        no_gr_err_h.drain_wire_events().await,
+        vec![WireEvent::EoR],
+        "non-GR peer gets initial empty EoR at PeerUp"
+    );
+    assert_eq!(
+        no_gr_err_h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                permit_both.clone()
+            ))
+            .await,
+        vec![
+            WireEvent::BoRR(family.0, family.1),
+            WireEvent::Announce(vec![p1, p2]),
+            WireEvent::EoRR(family.0, family.1),
+        ],
+        "non-GR ERR peer's first IMMEDIATE ORF follows initial EoR, so it carries BoRR/EoRR and no second EoR"
+    );
+    no_gr_err_h.shutdown().await;
+
+    let mut no_gr_legacy_h = OrfErrWireHarness::start(false, false).await;
+    assert_eq!(
+        no_gr_legacy_h.drain_wire_events().await,
+        vec![WireEvent::EoR],
+        "non-GR non-ERR peer gets initial empty EoR at PeerUp"
+    );
+    assert_eq!(
+        no_gr_legacy_h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                permit_both.clone()
+            ))
+            .await,
+        vec![WireEvent::Announce(vec![p1, p2])],
+        "non-GR non-ERR peer's first IMMEDIATE ORF stays routes-only with no second EoR"
+    );
+    no_gr_legacy_h.shutdown().await;
+
+    // Control 2: plain ROUTE-REFRESH after initial EoR -> BoRR and EoRR present.
+    let plain_rr_wire = err_h.send_inbound(&plain_rr).await;
+    assert_eq!(
+        plain_rr_wire,
+        vec![
+            WireEvent::BoRR(family.0, family.1),
+            WireEvent::Announce(vec![p1, p2]),
+            WireEvent::EoRR(family.0, family.1),
+        ],
+        "plain refresh after initial EoR must be bracketed by BoRR and EoRR"
+    );
+
+    // Control 3: DEFER ORF permitting P1 and denying P2 + plain ROUTE-REFRESH -> BoRR and EoRR present.
+    let mut defer_h = OrfErrWireHarness::start(true, true).await;
+    assert_eq!(defer_h.drain_wire_events().await, vec![]);
+    assert_eq!(
+        defer_h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                permit_both.clone()
+            ))
+            .await,
+        vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR]
+    );
+    assert_eq!(
+        defer_h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Defer,
+                permit_p1_deny_p2.clone()
+            ))
+            .await,
+        vec![],
+        "DEFER ORF must not resync yet"
+    );
+    let defer_then_plain_wire = defer_h.send_inbound(&plain_rr).await;
+    assert_eq!(
+        defer_then_plain_wire,
+        vec![
+            WireEvent::BoRR(family.0, family.1),
+            WireEvent::Withdraw(vec![p2]),
+            WireEvent::Announce(vec![p1]),
+            WireEvent::EoRR(family.0, family.1),
+        ],
+        "DEFER + plain refresh must emit BoRR, Withdraw(P2), Announce(P1), EoRR"
+    );
+    defer_h.shutdown().await;
+
+    // Control 4: peer WITHOUT Enhanced Route Refresh -> no BoRR/EoRR, and no trailing EoR on IMMEDIATE ORF.
+    let mut no_err_h = OrfErrWireHarness::start(false, true).await;
+    assert_eq!(no_err_h.drain_wire_events().await, vec![]);
+    assert_eq!(
+        no_err_h
+            .send_inbound(&prefix_orf_rr(WhenToRefresh::Immediate, permit_both))
+            .await,
+        vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR]
+    );
+    let no_err_plain = no_err_h.send_inbound(&plain_rr).await;
+    assert_eq!(
+        no_err_plain,
+        vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR],
+        "legacy peer plain refresh emits routes + EoR without BoRR/EoRR"
+    );
+    let no_err_immediate_orf = no_err_h
+        .send_inbound(&prefix_orf_rr(
+            WhenToRefresh::Immediate,
+            permit_p1_deny_p2.clone(),
+        ))
+        .await;
+    assert_eq!(
+        no_err_immediate_orf,
+        vec![WireEvent::Withdraw(vec![p2]), WireEvent::Announce(vec![p1])],
+        "legacy peer IMMEDIATE ORF keeps today's wire: no BoRR/EoRR and no trailing EoR"
+    );
+    no_err_h.shutdown().await;
+
+    // Main case: ERR=true peer after initial EoR sends IMMEDIATE ORF permitting P1 and denying P2.
+    let immediate_orf_wire = err_h
+        .send_inbound(&prefix_orf_rr(WhenToRefresh::Immediate, permit_p1_deny_p2))
+        .await;
+    err_h.shutdown().await;
+
+    assert_eq!(
+        immediate_orf_wire,
+        vec![
+            WireEvent::BoRR(family.0, family.1),
+            WireEvent::Withdraw(vec![p2]),
+            WireEvent::Announce(vec![p1]),
+            WireEvent::EoRR(family.0, family.1),
+        ],
+        "IMMEDIATE ORF refresh after initial EoR must emit BoRR, Withdraw(P2), Announce(P1), EoRR"
+    );
+
+    // Control 5: merged plain ROUTE-REFRESH + IMMEDIATE ORF while an earlier
+    // refresh holds the outbound operation latch, in BOTH orders, for BOTH
+    // ERR and non-ERR peers. Non-ERR peers must keep their trailing EoR; ERR
+    // peers get one BoRR/EoRR bracket with the latest filter.
+    for enhanced in [true, false] {
+        for plain_first in [true, false] {
+            let mut h = OrfErrWireHarness::start(enhanced, true).await;
+            assert_eq!(h.drain_wire_events().await, vec![]);
+            let first = h
+                .send_inbound(&prefix_orf_rr(
+                    WhenToRefresh::Immediate,
+                    vec![
+                        AddressPrefixOrf {
+                            action: OrfAction::Add,
+                            match_: OrfMatch::Permit,
+                            sequence: 10,
+                            min_len: 0,
+                            max_len: 32,
+                            prefix: Some(Prefix::V4(p1)),
+                        },
+                        AddressPrefixOrf {
+                            action: OrfAction::Add,
+                            match_: OrfMatch::Permit,
+                            sequence: 20,
+                            min_len: 0,
+                            max_len: 32,
+                            prefix: Some(Prefix::V4(p2)),
+                        },
+                    ],
+                ))
+                .await;
+            assert_eq!(
+                first,
+                vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR]
+            );
+
+            // Start one whole-table refresh and keep its envelope undrained in
+            // `out_rx` so `outbound_operation_live` defers the merged pair.
+            let encoded_plain = rustbgpd_wire::encode_message(&plain_rr).unwrap();
+            let encoded_imm = rustbgpd_wire::encode_message(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                vec![
+                    AddressPrefixOrf {
+                        action: OrfAction::RemoveAll,
+                        match_: OrfMatch::Permit,
+                        sequence: 0,
+                        min_len: 0,
+                        max_len: 0,
+                        prefix: None,
+                    },
+                    AddressPrefixOrf {
+                        action: OrfAction::Add,
+                        match_: OrfMatch::Permit,
+                        sequence: 10,
+                        min_len: 0,
+                        max_len: 32,
+                        prefix: Some(Prefix::V4(p1)),
+                    },
+                ],
+            ))
+            .unwrap();
+            h.session.read_buf.buf.extend_from_slice(&encoded_plain);
+            h.session.process_read_buffer().await;
+            let (reply, done) = oneshot::channel();
+            h.rib_tx
+                .send(RibUpdate::QueryLocRibCount { reply })
+                .await
+                .unwrap();
+            let _ = done.await.unwrap();
+
+            // Queue both requests while the first refresh's latch is still held.
+            if plain_first {
+                h.session.read_buf.buf.extend_from_slice(&encoded_plain);
+                h.session.process_read_buffer().await;
+                h.session.read_buf.buf.extend_from_slice(&encoded_imm);
+                h.session.process_read_buffer().await;
+            } else {
+                h.session.read_buf.buf.extend_from_slice(&encoded_imm);
+                h.session.process_read_buffer().await;
+                h.session.read_buf.buf.extend_from_slice(&encoded_plain);
+                h.session.process_read_buffer().await;
+            }
+            let (reply, done) = oneshot::channel();
+            h.rib_tx
+                .send(RibUpdate::QueryLocRibCount { reply })
+                .await
+                .unwrap();
+            let _ = done.await.unwrap();
+
+            // Pop and discard the blocking first refresh envelope (releasing
+            // its latch), then wait for the single merged deferred answer.
+            let blocking = h.out_rx.try_recv().expect("blocking first refresh");
+            drop(blocking);
+            let merged = tokio::time::timeout(Duration::from_secs(2), h.out_rx.recv())
+                .await
+                .expect("merged deferred refresh arrived")
+                .expect("outbound channel open");
+            h.session.send_route_update(merged);
+            let wire = h.drain_wire_events().await;
+            let expected = if enhanced {
+                vec![
+                    WireEvent::BoRR(family.0, family.1),
+                    WireEvent::Withdraw(vec![p2]),
+                    WireEvent::Announce(vec![p1]),
+                    WireEvent::EoRR(family.0, family.1),
+                ]
+            } else {
+                vec![
+                    WireEvent::Withdraw(vec![p2]),
+                    WireEvent::Announce(vec![p1]),
+                    WireEvent::EoR,
+                ]
+            };
+            assert_eq!(
+                wire, expected,
+                "enhanced={enhanced}, plain_first={plain_first}: merged wire mismatch"
+            );
+            h.shutdown().await;
+        }
+    }
+
+    // Control 6 (wire, order-independent): a malformed IMMEDIATE ORF entry
+    // after initial EoR resets the filter and sends the complete unfiltered
+    // family (`BoRR -> Announce(p1, p2) -> EoRR` for ERR; `Announce(p1, p2)`
+    // with no trailing EoR for non-ERR). (The direct-answer race between a
+    // drained writer and a queued plain refresh is tested deterministically
+    // without a spawned timer in `rustbgpd_rib::manager::tests::orf`.)
+    for enhanced in [true, false] {
+        let mut h = OrfErrWireHarness::start(enhanced, true).await;
+        assert_eq!(h.drain_wire_events().await, vec![]);
+        // Initial table permits only p1.
+        let first = h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                vec![AddressPrefixOrf {
+                    action: OrfAction::Add,
+                    match_: OrfMatch::Permit,
+                    sequence: 10,
+                    min_len: 0,
+                    max_len: 32,
+                    prefix: Some(Prefix::V4(p1)),
+                }],
+            ))
+            .await;
+        assert_eq!(first, vec![WireEvent::Announce(vec![p1]), WireEvent::EoR]);
+
+        // Malformed IMMEDIATE entry (max_len=40 > 32) resets the filter and
+        // sends the full unfiltered IPv4 table through the family refresh path.
+        let reset_wire = h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                vec![AddressPrefixOrf {
+                    action: OrfAction::Add,
+                    match_: OrfMatch::Permit,
+                    sequence: 20,
+                    min_len: 0,
+                    max_len: 40,
+                    prefix: Some(Prefix::V4(p1)),
+                }],
+            ))
+            .await;
+        let expected = if enhanced {
+            vec![
+                WireEvent::BoRR(family.0, family.1),
+                WireEvent::Announce(vec![p1, p2]),
+                WireEvent::EoRR(family.0, family.1),
+            ]
+        } else {
+            vec![WireEvent::Announce(vec![p1, p2])]
+        };
+        assert_eq!(
+            reset_wire, expected,
+            "enhanced={enhanced}: malformed IMMEDIATE after EoR wire mismatch"
+        );
+        h.shutdown().await;
+    }
+}

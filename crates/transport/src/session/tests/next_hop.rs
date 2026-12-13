@@ -5662,6 +5662,42 @@ async fn dropped_ipv6_next_hop_warns_once_across_outbound_slices() {
     }
 }
 
+#[tokio::test]
+async fn address_membership_reads_the_resolved_mp_next_hop_not_the_companion() {
+    use rustbgpd_policy::{NamedPolicy, rpol::RpolFile, sets::SetStore};
+    let file = RpolFile::parse("prefix-set local { fe80::/10 le 128 }
+        prefix-set global { 2001:db8::/32 le 128 }
+        policy ingress {
+            term g { if route.next-hop == 2001:db8::2 && route.next-hop in global && !(route.next-hop in local) { accept } }
+            term l { if route.next-hop == fe80::2 && route.next-hop in local { accept } }
+            term other { reject }
+        }").unwrap();
+    let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+        "ingress".into(),
+        Arc::new(
+            file.compile_policy("ingress", &[], &mut SetStore::new())
+                .unwrap(),
+        ),
+    )]);
+    let global = "2001:db8::2".parse().unwrap();
+    let local = "fe80::2".parse().unwrap();
+    for (primary, expected) in [(global, global), (Ipv6Addr::UNSPECIFIED, local)] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        configure_scoped_link_local_peer(&mut session);
+        let mut neg = negotiated_session(65002, true);
+        neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        session.negotiated = Some(Arc::new(neg));
+        session.install_import_policy(Some(chain.clone()));
+        session
+            .process_update(raw_unicast_mp_reach_update(Afi::Ipv6, &[primary, local], 0))
+            .await;
+        let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+            panic!("expected routes")
+        };
+        assert_eq!(announced[0].next_hop, IpAddr::V6(expected));
+    }
+}
+
 /// BIRD's default next hop on a link-local session is the 32-octet
 /// `[::, fe80::x]` form, and BIRD never negotiates capability 77. A scoped
 /// session imports it with the link-local next hop on its interface, and

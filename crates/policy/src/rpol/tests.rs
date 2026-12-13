@@ -2415,6 +2415,109 @@ test untagged-route-passes {
 }
 
 #[test]
+fn address_membership_matches_only_host_lengths_and_preserves_address_family() {
+    for field in ["route.next-hop", "peer.address"] {
+        for (member, address, matches) in [
+            ("10.0.0.0/8 le 32", "10.1.2.3", true),
+            ("10.0.0.0/8", "10.0.0.0", false),
+            ("10.0.0.0/8 le 31", "10.1.2.3", false),
+            ("10.1.2.3/32", "10.1.2.3", true),
+            ("10.0.0.0/8 le 32", "11.1.2.3", false),
+            ("10.0.0.0/8 le 32", "::ffff:10.1.2.3", false),
+            ("::ffff:0:0/96 ge 128", "::ffff:10.1.2.3", true),
+            ("2001:db8::/32 ge 64 le 128", "2001:db8::12", true),
+            ("2001:db8::/32 le 127", "2001:db8::12", false),
+            ("fe80::/10 le 128", "fe80::2", true),
+            ("::/0 le 128", "10.1.2.3", false),
+            ("0.0.0.0/0 le 32", "2001:db8::1", false),
+        ] {
+            let chain = compile_ok(&format!(
+                "prefix-set hosts {{ {member} }} policy p {{ term t {{ if {field} in hosts {{ reject }} }} }}"
+            ));
+            let mut ctx = absent_ctx();
+            if field == "peer.address" {
+                ctx.peer_address = Some(address.parse().unwrap());
+            } else {
+                ctx.next_hop = Some(address.parse().unwrap());
+            }
+            assert_eq!(
+                chain.evaluate(&ctx).action == PolicyAction::Deny,
+                matches,
+                "{field}: {address} in {member}"
+            );
+        }
+        let (_, text) = diagnostics_of(&format!(
+            "asn-set bad {{ 123 }} policy p {{ term t {{ if {field} in bad {{ reject }} }} }}"
+        ));
+        assert!(
+            text.contains(&format!("`{field} in` needs a prefix-set")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn address_membership_explains_counts_and_negates_an_absent_operand() {
+    use crate::engine::explain::explain_chain_statements;
+    let source = "prefix-set clients { 192.0.2.0/24 le 32 }
+        policy p { term block { if peer.address in clients && !(route.next-hop in clients) { reject } } }";
+    let formatted = super::format_rpol(source).unwrap();
+    let compiled = compile_ok(&formatted);
+    let mut ctx = absent_ctx();
+    ctx.prefix = Some(v4(192, 0, 2, 0, 24));
+    assert_eq!(compiled.evaluate(&ctx).action, PolicyAction::Permit);
+    ctx.peer_address = Some("192.0.2.9".parse().unwrap());
+    let mut hits = compiled.zero_term_hits();
+    assert_eq!(
+        compiled.evaluate_recording_hits(&ctx, &mut hits).action,
+        PolicyAction::Deny
+    );
+    assert_eq!(hits, vec![vec![1]]);
+    let chain = crate::engine::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+        "p".into(),
+        Arc::new(compiled),
+    )]);
+    let trace = explain_chain_statements(Some(&chain), &ctx);
+    let guard = &trace.steps[0].matched_conditions[0];
+    for part in [
+        "peer.address in clients",
+        "peer.address=192.0.2.9",
+        "route.next-hop in clients",
+        "route.next-hop=absent",
+    ] {
+        assert!(guard.contains(part), "{guard}");
+    }
+    ctx.next_hop = ctx.peer_address;
+    assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+}
+
+#[test]
+fn address_membership_tracks_the_same_surviving_peer_reads_as_equality() {
+    for guard in ["peer.address in hosts", "peer.address == 192.0.2.1"] {
+        let file = RpolFile::parse(&format!(
+            "prefix-set hosts {{ 192.0.2.1/32 }}
+            asn-set known {{ 64500 }}
+            policy unused {{ term t {{ if {guard} {{ reject }} }} }}
+            policy plain {{ term t {{ if route.next-hop in hosts {{ reject }} }} }}
+            policy folded(n: u32) {{ term t {{ if n in known || {guard} {{ reject }} }} }}"
+        ))
+        .unwrap();
+        let mut store = SetStore::new();
+        let mut reads = |name, args: &[u32]| {
+            file.compile_policy(name, args, &mut store)
+                .unwrap()
+                .requires_peer_context()
+        };
+        assert!(!reads("plain", &[]));
+        assert!(reads("unused", &[]));
+        // The parameter probe folds, not the enclosing OR. Both reads
+        // still exist in the compiled guard, even on a short circuit.
+        assert!(reads("folded", &[64500]));
+        assert!(reads("folded", &[64501]));
+    }
+}
+
+#[test]
 fn link_local_peer_address_literals_are_not_unscoped_selectors() {
     for op in ["==", "!="] {
         let (_, rendered) = diagnostics_of(&format!(
@@ -3461,6 +3564,151 @@ fn path_first_ctx(segments: Vec<rustbgpd_wire::AsPathSegment>) -> RouteContext<'
     RouteContext {
         as_path: Some(path),
         ..prepend_ctx(None, None)
+    }
+}
+
+#[test]
+fn path_fields_compare_compute_and_explain_the_arrived_path() {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+    let source = "asn-set edge { 64500 } asn-set hops { 3 }
+        policy p { term ok { if route.as-path.first in edge && route.as-path.unique-len in hops {
+            set med route.as-path.first - 64000 + route.as-path.unique-len; accept
+        } } term rest { reject } }";
+    let formatted = super::format_rpol(source).unwrap();
+    let compiled = compile_ok(&formatted);
+    assert!(compiled.requires_as_path_asns());
+    assert!(!compiled.requires_as_path_string());
+    assert!(!compiled.requires_peer_context());
+    let ctx = path_first_ctx(vec![
+        AsSequence(vec![64500, 64500, 64501]),
+        AsSet(vec![1, 2, 3]),
+        AsSequence(vec![64500]),
+    ]);
+    let mut hits = compiled.zero_term_hits();
+    let result = compiled.evaluate_recording_hits(&ctx, &mut hits);
+    assert_eq!(result.modifications.set_med, Some(503));
+    assert_eq!(hits, vec![vec![1, 0]]);
+    let chain = crate::engine::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+        "p".into(),
+        Arc::new(compiled),
+    )]);
+    let trace = crate::engine::explain::explain_chain_statements(Some(&chain), &ctx);
+    let guard = &trace.steps[0].matched_conditions[0];
+    for text in [
+        "route.as-path.first in edge",
+        "route.as-path.first=64500",
+        "route.as-path.unique-len=3",
+    ] {
+        assert!(guard.contains(text), "{guard}");
+    }
+    assert_eq!(
+        chain
+            .evaluate(&path_first_ctx(vec![
+                AsSet(vec![64500]),
+                AsSequence(vec![64500, 64501])
+            ]))
+            .action,
+        PolicyAction::Deny
+    );
+}
+
+#[test]
+fn path_fields_missing_and_empty_are_distinct() {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+    let empty = path_first_ctx(vec![]);
+    let missing = absent_ctx();
+    for field in ["route.as-path.first", "route.as-path.unique-len"] {
+        for guard in [
+            format!("{field} != 5"),
+            format!("{field} >= 0"),
+            format!("exists {field}"),
+            format!("route.med <= {field} + 1"),
+        ] {
+            let chain = reject_if(&guard);
+            assert!(chain.requires_as_path_asns(), "{guard}");
+            assert_eq!(
+                chain.evaluate(&missing).action,
+                PolicyAction::Permit,
+                "{guard}"
+            );
+        }
+        for action in [
+            format!("set med {field}"),
+            format!("let bound = {field} + 1; set med bound"),
+        ] {
+            let chain = compile_ok(&format!("policy p {{ term t {{ {action}; accept }} }}"));
+            assert!(chain.requires_as_path_asns());
+            assert_eq!(chain.evaluate(&missing).action, PolicyAction::Deny);
+        }
+        let (_, text) = diagnostics_of(&format!(
+            "prefix-set p {{ 10.0.0.0/8 }} policy bad {{ term t {{ if {field} in p {{ reject }} }} }}"
+        ));
+        assert!(text.contains("asn-set"), "{text}");
+    }
+    let first = reject_if("exists route.as-path.first || route.as-path.first != 7");
+    for ctx in [
+        empty,
+        path_first_ctx(vec![AsSequence(vec![0])]),
+        path_first_ctx(vec![AsSet(vec![1]), AsSequence(vec![8])]),
+    ] {
+        assert_eq!(first.evaluate(&ctx).action, PolicyAction::Permit);
+    }
+    assert_eq!(
+        reject_if("route.as-path.unique-len == 0")
+            .evaluate(&path_first_ctx(vec![]))
+            .action,
+        PolicyAction::Deny
+    );
+}
+
+#[test]
+fn path_fields_see_the_canonical_path_after_confederation_removal() {
+    use rustbgpd_wire::{PathAttribute, attribute::decode_path_attributes};
+    // A legacy path of two AS_TRANS placeholders and an AS4_PATH
+    // with a leading confederation sequence followed by two equal ASNs.
+    let attrs = decode_path_attributes(
+        &[
+            0x40, 2, 6, 2, 2, 0x5b, 0xa0, 0x5b, 0xa0, 0xc0, 17, 16, 3, 1, 0, 0, 0xfd, 0xea, 2, 2,
+            0, 1, 0, 1, 0, 1, 0, 1,
+        ],
+        false,
+        &[],
+    )
+    .unwrap();
+    let [PathAttribute::AsPath(path)] = attrs.as_slice() else {
+        panic!("{attrs:?}")
+    };
+    let ctx = RouteContext {
+        as_path: Some(path),
+        ..absent_ctx()
+    };
+    assert_eq!(
+        reject_if("route.as-path.first == 65537 && route.as-path.unique-len == 1")
+            .evaluate(&ctx)
+            .action,
+        PolicyAction::Deny
+    );
+}
+
+#[test]
+fn path_fields_count_distinct_sequence_asns_across_blocks() {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+    let chain = compile_ok("policy p { term t { set med route.as-path.unique-len; accept } }");
+    for len in [1, 32, 33, 1023, 1024, 1025, 3073] {
+        let values = (0..len).map(|i| 1 + i * 37 % 923).collect::<Vec<u32>>();
+        let expected = values
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let ctx = path_first_ctx(vec![
+            AsSequence(values),
+            AsSet(vec![1, 2]),
+            AsSet(vec![2, 3]),
+        ]);
+        assert_eq!(
+            chain.evaluate(&ctx).modifications.set_med,
+            Some(u32::try_from(expected + 2).unwrap())
+        );
     }
 }
 
@@ -6696,6 +6944,54 @@ policy peer-guard {
     }
 
     #[test]
+    fn path_fields_dataset_swap_is_not_bounded_by_the_origin_as() {
+        let handle = asn_handle("edge", &[64500]);
+        let bindings = bindings_for(&[Arc::clone(&handle)]);
+        let ctx = super::path_first_ctx(vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![
+            64500, 64501,
+        ])]);
+        for (field, value) in [("first", 64500), ("unique-len", 2)] {
+            let source = format!(
+                "dataset asn-set edge policy p {{ term t {{ if route.as-path.{field} in edge {{ reject }} }} }}"
+            );
+            let file = RpolFile::parse(&source).unwrap();
+            let chain = file
+                .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+                .unwrap()
+                .unwrap();
+            assert!(!chain.dataset_probed_by_route_keys_only(&handle));
+            assert!(chain.requires_as_path_asns());
+            handle.refresh(DatasetData::Asn(AsnSet::new([value])));
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Deny);
+            handle.refresh(DatasetData::Asn(AsnSet::new([64501])));
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+        }
+    }
+
+    #[test]
+    fn address_membership_dataset_changes_are_not_bounded_by_nlri() {
+        let (_, bindings) = full_bindings();
+        let handle = bindings.get("bogons").unwrap();
+        let mut ctx = route_ctx(v4(10, 0, 0, 0, 24), &[], RpkiValidation::NotFound);
+        ctx.next_hop = Some("127.0.0.1".parse().unwrap());
+        ctx.peer_address = Some("127.0.0.2".parse().unwrap());
+        for field in ["route.next-hop", "peer.address"] {
+            let file = RpolFile::parse(&format!("dataset prefix-set bogons policy p {{ term t {{ if {field} in bogons {{ reject }} }} }}")).unwrap();
+            let chain = file
+                .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+                .unwrap()
+                .unwrap();
+            assert_eq!(chain.requires_peer_context(), field == "peer.address");
+            assert!(!chain.dataset_probed_by_route_keys_only(handle));
+            let original = parse_dataset_text("127.0.0.0/8 le 32\n", DatasetKind::Prefix).unwrap();
+            handle.refresh(original);
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Deny);
+            handle.refresh(DatasetData::Prefix(PrefixSet::new([])));
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+        }
+    }
+
+    #[test]
     fn dataset_probes_evaluate_like_sets() {
         let file = RpolFile::parse(DATASET_POLICY).expect("clean rpol");
         let (_, bindings) = full_bindings();
@@ -7542,6 +7838,32 @@ test t {
 
     /// Unused sets, datasets, and fns are flagged; referenced ones are
     /// not (including fn-to-fn calls).
+    #[test]
+    fn path_fields_count_as_set_uses_and_warn_on_negation() {
+        let cov = coverage_of(
+            "asn-set edges { 64500 } policy p { term t { if !(route.as-path.first in edges) { reject } } }",
+        );
+        assert!(!cov.lints.iter().any(|l| l.kind == LintKind::UnusedSet));
+        assert!(
+            cov.lints
+                .iter()
+                .any(|l| l.kind == LintKind::OptionalFieldNegation)
+        );
+    }
+
+    #[test]
+    fn address_membership_counts_for_lints() {
+        let cov = coverage_of("prefix-set clients { 192.0.2.0/24 le 32 }
+            prefix-set hops { 2001:db8::/32 le 128 }
+            policy p { term t { if peer.address in clients && !(route.next-hop in hops) { reject } } }");
+        assert!(!cov.lints.iter().any(|l| l.kind == LintKind::UnusedSet));
+        assert!(
+            cov.lints
+                .iter()
+                .any(|l| l.kind == LintKind::OptionalFieldNegation)
+        );
+    }
+
     #[test]
     fn unused_definition_lints() {
         let cov = coverage_of(

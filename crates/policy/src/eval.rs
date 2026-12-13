@@ -29,9 +29,9 @@ use crate::engine::{
     PrependAs, PrependAsn, RouteContext, RouteModifications, honor_tail_communities,
 };
 use crate::ir::{
-    ArithOp, Cmp, CommunityAttribute, CommunityAttributes, CompiledChain, CompiledPolicy,
-    DatasetProbe, ForEachNode, LoopSource, MatchExpr, OptionalField, PolicySource, Term,
-    TermAction, TermActionView, ValidationDimension, ValueCmpOp, ValueExpr, ValueField,
+    ArithOp, AsPathField, Cmp, CommunityAttribute, CommunityAttributes, CompiledChain,
+    CompiledPolicy, DatasetProbe, ForEachNode, LoopSource, MatchExpr, OptionalField, PolicySource,
+    Term, TermAction, TermActionView, ValidationDimension, ValueCmpOp, ValueExpr, ValueField,
     is_well_known_community,
 };
 use crate::sets::{CommunitySet, prefix_entry_matches};
@@ -430,6 +430,90 @@ pub(crate) fn exec_bind(
     Ok(())
 }
 
+impl crate::ir::AddressField {
+    pub(crate) fn read(self, ctx: &RouteContext<'_>) -> Option<std::net::IpAddr> {
+        match self {
+            Self::NextHop => ctx.next_hop,
+            Self::Peer => ctx.peer_address,
+        }
+    }
+
+    fn matches(self, ctx: &RouteContext<'_>, set: &crate::sets::PrefixSet) -> bool {
+        use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
+        use std::net::IpAddr;
+        self.read(ctx).is_some_and(|addr| {
+            set.matches(match addr {
+                IpAddr::V4(addr) => Prefix::V4(Ipv4Prefix::new(addr, 32)),
+                IpAddr::V6(addr) => Prefix::V6(Ipv6Prefix::new(addr, 128)),
+            })
+        })
+    }
+}
+
+impl AsPathField {
+    pub(crate) fn read(self, ctx: &RouteContext<'_>) -> Option<u32> {
+        match self {
+            Self::First => PrependAs::PathFirst.resolve(None, ctx),
+            Self::UniqueLen => Some(unique_path_len(ctx.as_path?)),
+        }
+    }
+}
+
+fn unique_path_len(path: &rustbgpd_wire::AsPath) -> u32 {
+    use rustbgpd_wire::AsPathSegment::{AsSequence, AsSet};
+
+    // Ordinary paths need neither sorting nor scratch space.
+    if let [AsSequence(seq)] = path.segments.as_slice()
+        && seq.len() <= 32
+    {
+        return saturating_len(
+            seq.iter()
+                .enumerate()
+                .filter(|(i, asn)| !seq[..*i].contains(asn))
+                .count(),
+        );
+    }
+    let sets = path
+        .segments
+        .iter()
+        .filter(|seg| matches!(seg, AsSet(_)))
+        .count();
+    let mut asns = path
+        .segments
+        .iter()
+        .flat_map(|seg| match seg {
+            AsSequence(seq) => seq.as_slice(),
+            AsSet(_) => &[],
+        })
+        .copied();
+    // Keep guards heap-free even above the default 750-hop limit.
+    // Count each ASN in the last block in which it occurs.
+    let mut count = sets;
+    loop {
+        let mut block = [0; 1024];
+        let mut n = 0;
+        for slot in &mut block {
+            let Some(asn) = asns.next() else { break };
+            *slot = asn;
+            n += 1;
+        }
+        let block = &mut block[..n];
+        block.sort_unstable();
+        count += block.chunk_by(|a, b| a == b).count();
+        if n < 1024 {
+            return saturating_len(count);
+        }
+        let mut later = [false; 1024];
+        for asn in asns.clone() {
+            let i = block.partition_point(|&value| value < asn);
+            if block.get(i) == Some(&asn) && !later[i] {
+                count -= 1;
+                later[i] = true;
+            }
+        }
+    }
+}
+
 /// Evaluate a compiled value expression against a route context and
 /// the current `let`-binding frame (`&[]` when the caller has none —
 /// expressions without `Local` reads never index it). Pure and
@@ -458,6 +542,7 @@ pub(crate) fn eval_value(
             // Wire-bounded far below u32::MAX; saturate rather than
             // invent an error kind for an impossible input.
             ValueField::AsPathLen => Ok(u32::try_from(ctx.as_path_len).unwrap_or(u32::MAX)),
+            ValueField::AsPath(path) => path.read(ctx).ok_or(EvalErrorKind::AbsentField(*field)),
             ValueField::CommunitiesLen => Ok(saturating_len(ctx.communities.len())),
             ValueField::LargeCommunitiesLen => Ok(saturating_len(ctx.large_communities.len())),
             ValueField::ExtCommunitiesLen => Ok(saturating_len(ctx.extended_communities.len())),
@@ -2463,8 +2548,14 @@ impl CompiledChain {
                     return false;
                 };
                 match (probe, &snapshot.data) {
+                    (DatasetProbe::Address(field), DatasetData::Prefix(set)) => {
+                        field.matches(ctx, set)
+                    }
                     (DatasetProbe::Prefix, DatasetData::Prefix(set)) => {
                         ctx.prefix.is_some_and(|candidate| set.matches(candidate))
+                    }
+                    (DatasetProbe::AsPath(field), DatasetData::Asn(set)) => {
+                        field.read(ctx).is_some_and(|value| set.contains(value))
                     }
                     (DatasetProbe::OriginAs, DatasetData::Asn(set)) => {
                         ctx.origin_asn.is_some_and(|origin| set.contains(origin))
@@ -2545,6 +2636,9 @@ impl CompiledChain {
             MatchExpr::PrefixNe { prefix, ge, le } => ctx
                 .prefix
                 .is_some_and(|candidate| !prefix_entry_matches(*prefix, *ge, *le, candidate)),
+            MatchExpr::AddressInSet(field, id) => {
+                field.matches(ctx, &self.prefix_sets[id.0 as usize])
+            }
             MatchExpr::PrefixInSet(id) => ctx
                 .prefix
                 .is_some_and(|candidate| self.prefix_sets[id.0 as usize].matches(candidate)),
@@ -2561,6 +2655,9 @@ impl CompiledChain {
             // `!=` mirrors `==`: an absent origin (empty or AS_SET-only
             // path) matches neither, so require it present first.
             MatchExpr::OriginAsNe(asn) => ctx.origin_asn.is_some_and(|origin| origin != *asn),
+            MatchExpr::AsPathInSet(field, id) => field
+                .read(ctx)
+                .is_some_and(|value| self.asn_sets[id.0 as usize].contains(value)),
             MatchExpr::OriginAsInSet(id) => ctx
                 .origin_asn
                 .is_some_and(|origin| self.asn_sets[id.0 as usize].contains(origin)),
@@ -2611,6 +2708,8 @@ impl CompiledChain {
             MatchExpr::AspaIs(state) => ctx.aspa_state == *state,
             MatchExpr::Exists(field) => match field {
                 OptionalField::OriginAs => ctx.origin_asn.is_some(),
+                OptionalField::AsPath(AsPathField::UniqueLen) => ctx.as_path.is_some(),
+                OptionalField::AsPath(field) => field.read(ctx).is_some(),
                 OptionalField::PeerAsn => ctx.peer_asn.is_some(),
                 OptionalField::Med => ctx.med.is_some(),
                 OptionalField::LocalPref => ctx.local_pref.is_some(),

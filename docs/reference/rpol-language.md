@@ -134,7 +134,7 @@ has a known type and every operator a fixed signature.
 | Type | Values | Where |
 |---|---|---|
 | bool | guard expressions | `if` conditions |
-| u32 | integer literals, parameters, `let` bindings | `local-pref`, `med`, `as-path.len`, `communities.len`, `large-communities.len`, `ext-communities.len`, arguments; the only arithmetic type — `+ - *` **saturate** at 0 and 4294967295, never wrap or trap, and a divisor can never be zero (see "Saturating u32 value expressions") |
+| u32 | integer literals, parameters, `let` bindings | `local-pref`, `med`, `as-path.len`, `as-path.first`, `as-path.unique-len`, `communities.len`, `large-communities.len`, `ext-communities.len`, arguments; the only arithmetic type — `+ - *` **saturate** at 0 and 4294967295, never wrap or trap, and a divisor can never be zero (see "Saturating u32 value expressions") |
 | asn | `route.origin-as`, `peer.asn`, `for` loops over `route.as-path` or an asn-set, `let` bindings of these | compared with `==`, `!=`, `>=`, `<=` against an integer literal or u32 parameter (private ranges: `route.origin-as >= 64512 && route.origin-as <= 65534`), with `==`/`!=` against another ASN, probed against asn-sets, and set as a whole value (`set med route.origin-as`); **no arithmetic** |
 | community value | standard community literals (`65000:1`), `for c in route.communities`, `community` parameters, `let` bindings of these | compared with `==`/`!=` against another community value, probed against community-sets (standard members only), added or removed; no arithmetic, no asn-set probe, and never equal to an ASN or an integer |
 | prefix | prefix literals | `route.prefix` |
@@ -196,7 +196,8 @@ not tell which to probe.
 - ASN sets hold ASN literals (u32; 4-byte ASNs are first-class,
   out-of-range literals are a compile error, duplicates deduplicate),
   inclusive ranges `a..b`, and `PRIVATE_AS` (see "ASN ranges" below).
-  Membership is probed by `route.origin-as in NAME` and
+  Membership is probed by `route.as-path.first in NAME`,
+  `route.as-path.unique-len in NAME`, `route.origin-as in NAME` and
   `peer.asn in NAME`: one hash probe for the exact members, then a
   binary search of the ranges when the set has any. Like strict
   next-hop, this is an `.rpol`-only surface: the TOML frontend has no
@@ -353,7 +354,9 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
 ```
 
 Guards reference a dataset **exactly like a set of its kind** —
-`route.prefix in bogons`, `route.origin-as in customers`,
+`route.prefix in bogons`, `route.next-hop in loopbacks`,
+`peer.address in clients`, `route.origin-as in customers`,
+`route.as-path.first in customers`, `route.as-path.unique-len in lengths`,
 `peer.asn in customers`, `route.communities in scrub-tags`, and the
 binding/parameter forms `<binding> in customers`. Probes run the same
 indexed structures in-language sets compile into, at the same cost.
@@ -711,6 +714,8 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.communities in tagged` | a standard route community matches a standard set member (`route.large-communities` and `route.ext-communities` likewise; a set member of another kind is a compile error) |
 | `route.any-community in tagged` | a route community of any kind matches a set member of its kind; for sets that mix kinds |
 | `route.as-path.len >= 3` | AS-path ASN count (RFC 4271 counting) |
+| `route.as-path.first in customers` | first ASN of a leading sequence, as for `prepend as path-first` |
+| `route.as-path.unique-len <= 3` | distinct ASNs across all sequences, plus one hop per `AS_SET` regardless of its members |
 | `route.communities.len >= 100` | number of standard communities on the route (`route.large-communities.len` and `route.ext-communities.len` likewise; 0 when the attribute is absent); route-context-only, so it never disqualifies update-group sharing |
 | `route.as-path contains 65001` | boundary-anchored ASN presence (sugar for `matches "_65001_"`) |
 | `route.as-path matches "^65010"` | Cisco/Quagga-style regex; `_` is a boundary anchor |
@@ -719,8 +724,9 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `peer.asn in customers` | evaluation-peer ASN against the same asn-sets |
 | `route.local-pref >= 200`, `route.med <= 50` | u32 comparisons; `==`/`!=` also allowed |
 | `route.med + 50 >= threshold`, `route.as-path.len * 10 >= route.med` | saturating-arithmetic comparison (see "Saturating u32 value expressions"); a missing operand makes it false |
-| `exists route.origin-as` | the route carries the value; also `peer.asn`, `route.med`, `route.local-pref` and `route.next-hop` (see "Conditions never fail") |
-| `route.next-hop == 10.0.0.1` | next-hop equality (`==`/`!=` only) |
+| `exists route.origin-as` | the route carries the value; also `route.as-path.first`, `route.as-path.unique-len`, `peer.asn`, `route.med`, `route.local-pref` and `route.next-hop` (see "Conditions never fail") |
+| `route.next-hop == 10.0.0.1` | next-hop equality (`==` or `!=`) |
+| `route.next-hop in loopbacks` | resolved next hop as a host prefix in a prefix-set |
 | `route.next-hop == peer.address` | strict next-hop — the one field-vs-field comparison; reads peer identity, so an export chain using it makes the peer ineligible for update-group sharing (`policy_peer_context`) |
 | `route.rpki == invalid` | RPKI origin validation state |
 | `route.aspa == unknown` | ASPA verification state |
@@ -728,9 +734,24 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.evpn-route-type == 2` | EVPN route type (integer literal 1–6, RFC 7432 §7 / RFC 9136 / RFC 9251; `==`/`!=` only) |
 | `route.family == ipv4-unicast` | typed AFI/SAFI route family (`==`/`!=` only); route-context-only, so it never disqualifies update-group sharing |
 | `peer.address == 192.0.2.1` | evaluation-peer address |
+| `peer.address in clients` | evaluation peer as a host prefix in a prefix-set; on export this prevents update-group sharing (`policy_peer_context`) |
 | `peer.asn == 65010` | evaluation-peer ASN (`==`/`!=` only) |
 | `peer.group == "leaf"` | evaluation-peer group name |
 | `apply(other-policy)` / `apply(p(42))` | policy-as-predicate (below) |
+
+**Address membership.** `route.next-hop in NAME` and `peer.address in NAME`
+look up a /32 or /128, not the route's destination. For example,
+`10.0.0.0/8 le 32` matches `10.1.2.3`, but `10.0.0.0/8` alone does not.
+Address families must agree: an IPv4-mapped IPv6 address is still IPv6.
+An absent address does not match. Write `!(route.next-hop in NAME)` for
+“not in”; it matches an absent next hop. Add `exists route.next-hop &&`
+if a next hop is required.
+
+The lookup uses the same next hop as equality, including a resolved
+link-local address. A two-address IPv6 next hop contributes only its
+resolved primary address, never a second lookup for its companion.
+Peer prefix membership selects addresses across all interfaces, so it
+cannot distinguish peers that share a link-local address.
 
 `peer.address` comparisons (`==` and `!=`) reject IPv6 link-local addresses,
 including values passed through `ip` parameters. The same address can identify
@@ -746,6 +767,19 @@ match when the corresponding attribute is absent. `route.origin-as` is
 absent on empty and `AS_SET`-only paths and then matches neither `==`
 nor `!=` nor `in` (`!(... in ...)` negates plainly, matching the
 prefix-set precedent).
+
+`route.as-path.first` and `route.as-path.unique-len` are u32 values. Both
+support arithmetic and asn-set membership. Neither reads staged prepends.
+For `64500 64500 64501 64500`, `first` is 64500 and `unique-len` is 2.
+Counting each set as one opaque hop keeps `unique-len` at most `len`.
+Confederation segments never reach policy: the decoder rejects them in
+`AS_PATH` and strips confederation sequences from `AS4_PATH`.
+
+Without an `AS_PATH` both fields are absent. A present empty path has
+`unique-len` 0. `first` is absent on an empty path, a leading `AS_SET`,
+an empty first sequence or an initial ASN of zero. As with `route.origin-as`,
+a missing field matches no comparison or set, and an action that needs
+its value rejects the route.
 
 For plain comparisons on optional attributes, `!=` and explicit Boolean
 negation are different. With an optional field `x` and a literal `y`:
@@ -782,7 +816,8 @@ u32 value positions — either side of a u32 comparison, and the
 `set local-pref` / `set med` arguments — accept **value expressions**
 (ADR-0103): arithmetic over integer literals, parameters,
 `let` bindings (below), u32-typed fields (`route.local-pref`,
-`route.med`, `route.as-path.len`, the three community counts such as
+`route.med`, `route.as-path.len`, `route.as-path.first`,
+`route.as-path.unique-len`, the three community counts such as
 `route.communities.len`), and three bounded builtins. An ASN
 (`route.origin-as`, `peer.asn`) is no arithmetic operand: it compares,
 orders against an integer, probes an asn-set, and may be set as a whole
@@ -833,8 +868,9 @@ if route.med >= threshold + 20 { set local-pref 90 }
 
 **A condition never fails: a comparison or probe whose operand is missing
 or cannot be computed is false, and only an action that needs a value it
-cannot compute denies the route.** A missing operand is `route.origin-as`
-on an empty or `AS_SET`-only path or an unknown `peer.asn`. Arithmetic
+cannot compute denies the route.** A missing operand can be an absent
+`route.origin-as`, `route.as-path.first`, `route.as-path.unique-len` or
+`peer.asn`. Arithmetic
 saturates, divisors are never zero and `clamp` is total, so a value that
 cannot be computed is one built from a missing operand.
 `route.local-pref` and `route.med` read their implicit defaults (100 / 0)
@@ -849,6 +885,7 @@ an origin-less route).
 
 **Rejecting when a value is missing.** Say so with `exists`, which tests
 whether the route carries the value (`route.origin-as`, `peer.asn`,
+`route.as-path.first`, `route.as-path.unique-len`,
 `route.med`, `route.local-pref`, `route.next-hop`):
 
 ```rpol
@@ -949,7 +986,8 @@ mutation: a binding's value is fixed by its initializer for the rest
 of its scope. The initializer is a value expression, and the binding
 takes its type: a u32 (integer literals, u32 parameters, arithmetic,
 and the u32 fields `route.local-pref`, `route.med`,
-`route.as-path.len` and the community counts), an ASN
+`route.as-path.len`, `route.as-path.first`, `route.as-path.unique-len`
+and the community counts), an ASN
 (`route.origin-as`, `peer.asn`, or another ASN binding), or a standard
 community (a literal such as `65000:1`, a `community` parameter, or a
 communities-loop variable). A typed value keeps its type through any
@@ -984,7 +1022,7 @@ error naming the value fields.
 **Evaluation is eager.** The initializer evaluates when its statement
 executes — reached in the term walk, branch taken — whether or not the
 value is ever read. An initializer that is missing or cannot be computed
-(an absent `route.origin-as` or `peer.asn`) binds that state instead of
+(for example, an absent `route.as-path.first`) binds that state instead of
 a value: a condition
 that reads the binding is false, and an action that needs it (`set med x`,
 `add community x`) denies the route with the original error kind (see
@@ -2749,8 +2787,12 @@ and the
 | RPL | `.rpol` |
 |---|---|
 | `prefix-set NAME` with `ge`/`le`, `destination in NAME` | `prefix-set NAME { ... }`, `route.prefix in NAME` |
+| `next-hop in NAME` | `route.next-hop in NAME` (allow /32 or /128 in the prefix-set) |
+| `source in NAME` | `peer.address in NAME` (on export, the receiving peer) |
 | `as-path originates-from '64500'` | `route.origin-as == 64500`, or `route.origin-as in <asn-set>` for many ASNs |
 | `as-path length ge 50` | `route.as-path.len >= 50` |
+| `as-path neighbor-is '65001'` | `route.as-path.first == 65001` |
+| `as-path unique-length ge 5` | `route.as-path.unique-len >= 5` (one hop per `AS_SET`) |
 | `as-path in (ios-regex '...')` | `route.as-path matches "..."` |
 | `community matches-any NAME` | `route.communities in NAME` |
 | `community-set` elements `65000:*`, `65000:[100..199]`, `private-as:*` | `community-set NAME { 65000:*, 65000:100..199, PRIVATE_AS:* }` (see [Community patterns](#community-patterns)) |
@@ -3113,11 +3155,6 @@ test scrub-all-removes-no-export {
 These RPL constructs have no `.rpol` spelling today. Each has a form that
 compiles now:
 
-- **`as-path neighbor-is '65001'`**, with one ASN —
-  `route.as-path matches "^65001_"`. `_` matches a space, a brace or either
-  end of the rendered path, so the pattern matches a path whose first ASN
-  is 65001, including a one-ASN path, and never a path that starts with an
-  `AS_SET`.
 - **`$parameter` of a set, address or community type** — declare the
   parameter with its type, such as `pfx: prefix-set`, `tag: community` or
   `nh: ip` (see "Parameters"), and pass the set name or value in the call.
@@ -3156,7 +3193,7 @@ policy tiers-then-check {
 # RPL `as-path neighbor-is '65001'`.
 policy from-65001 {
     term t {
-        if route.as-path matches "^65001_" { set local-pref 150; accept }
+        if route.as-path.first == 65001 { set local-pref 150; accept }
     }
     term rest { accept }
 }
@@ -3421,6 +3458,8 @@ settles these cases:
 | `ast.field.route.any-community` | v1 | `route.any-community in <set>`, every kind |
 | `ast.field.route.as-path` | v1 | `route.as-path` field |
 | `ast.field.route.as-path.len` | v1 | `route.as-path.len` |
+| `ast.field.route.as-path.first` | v1 | `route.as-path.first` |
+| `ast.field.route.as-path.unique-len` | v1 | `route.as-path.unique-len` |
 | `ast.field.route.communities.len` | v1 | `route.communities.len` |
 | `ast.field.route.large-communities.len` | v1 | `route.large-communities.len` |
 | `ast.field.route.ext-communities.len` | v1 | `route.ext-communities.len` |
@@ -3528,6 +3567,7 @@ settles these cases:
 | `ast.test.with.without.prepend` | v1 | `with without prepend` |
 | `ir.guard.true` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.prefix-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
+| `ir.guard.address-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.prefix-eq` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.prefix-ne` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.community-contains` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
@@ -3538,6 +3578,7 @@ settles these cases:
 | `ir.guard.origin-as-eq` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.origin-as-ne` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.origin-as-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
+| `ir.guard.as-path-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.peer-as-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.local-pref` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.med` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |

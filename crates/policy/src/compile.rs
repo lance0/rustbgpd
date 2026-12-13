@@ -391,12 +391,17 @@ fn remap_terms(terms: &[Term], donor: &CompiledChain, sets: &mut ChainSets) -> V
 /// Structure and semantics are otherwise preserved verbatim.
 fn remap_expr(expr: &MatchExpr, donor: &CompiledChain, sets: &mut ChainSets) -> MatchExpr {
     match expr {
-        MatchExpr::PrefixInSet(id) => {
+        MatchExpr::AddressInSet(_, id) | MatchExpr::PrefixInSet(id) => {
             let index = id.0 as usize;
-            MatchExpr::PrefixInSet(sets.prefix_set_id(
+            let remapped = sets.prefix_set_id(
                 donor.prefix_sets[index].clone(),
                 donor.prefix_set_names.get(index).cloned().flatten(),
-            ))
+            );
+            if let MatchExpr::AddressInSet(field, _) = expr {
+                MatchExpr::AddressInSet(*field, remapped)
+            } else {
+                MatchExpr::PrefixInSet(remapped)
+            }
         }
         MatchExpr::CommunityInSet(id) => {
             let index = id.0 as usize;
@@ -413,6 +418,16 @@ fn remap_expr(expr: &MatchExpr, donor: &CompiledChain, sets: &mut ChainSets) -> 
                     donor.community_set_names.get(index).cloned().flatten(),
                 ),
                 *kind,
+            )
+        }
+        MatchExpr::AsPathInSet(field, id) => {
+            let index = id.0 as usize;
+            MatchExpr::AsPathInSet(
+                *field,
+                sets.asn_set_id(
+                    donor.asn_sets[index].clone(),
+                    donor.asn_set_names.get(index).cloned().flatten(),
+                ),
             )
         }
         MatchExpr::OriginAsInSet(id) => {

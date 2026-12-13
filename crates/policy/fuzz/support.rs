@@ -98,8 +98,10 @@ dataset asn-set external_asns
 policy donor {
   term indexed {
     if route.prefix in p && route.communities in c && route.origin-as in a
-       && route.as-path matches "^64512" && route.origin-as in external_asns { accept }
+       && route.as-path matches "^64512" && route.origin-as in external_asns
+       && route.as-path.first in a && route.as-path.unique-len <= 20 { accept }
   }
+  term addresses { if peer.address in p || route.next-hop in p { reject } }
   term fallback { accept }
 }
 "#;
@@ -211,13 +213,16 @@ fn all_ids_resolve(expr: &MatchExpr, compiled: &rustbgpd_policy::ir::CompiledCha
     let valid = std::cell::Cell::new(true);
     expr.any_node(&|node| {
         let resolved = match node {
-            MatchExpr::PrefixInSet(id) => (id.0 as usize) < compiled.prefix_sets.len(),
+            MatchExpr::AddressInSet(_, id) | MatchExpr::PrefixInSet(id) => {
+                (id.0 as usize) < compiled.prefix_sets.len()
+            }
             MatchExpr::CommunityInSet(id)
             | MatchExpr::CommunityKindInSet(id, _)
             | MatchExpr::LocalInCommunitySet { set: id, .. } => {
                 (id.0 as usize) < compiled.community_sets.len()
             }
             MatchExpr::OriginAsInSet(id)
+            | MatchExpr::AsPathInSet(_, id)
             | MatchExpr::PeerAsInSet(id)
             | MatchExpr::LocalInAsnSet { set: id, .. } => (id.0 as usize) < compiled.asn_sets.len(),
             MatchExpr::AsPathMatches(id) => (id.0 as usize) < compiled.as_path_regexes.len(),

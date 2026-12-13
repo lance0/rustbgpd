@@ -859,7 +859,9 @@ struct ManagedPeerState {
     /// convergence debt, so it owes no Route Refresh to the transaction that
     /// armed them. The classification is written by the per-peer apply state
     /// query and retained across cohort captures so rollback compensation
-    /// does not treat a positively down member as convergence debt.
+    /// does not treat a positively down member as convergence debt. A
+    /// reconnect keeps this value; every reader must run after the apply's
+    /// own state query has written it.
     policy_known_down: bool,
     /// RFC 8326 graceful-shutdown initiator toggle — operator-driven
     /// desired state. When true, every outbound update gets
@@ -1932,9 +1934,9 @@ impl PeerManager {
         served
     }
 
-    /// Await one lifecycle sweep's per-peer session commands, sent at once
-    /// with `join_all` or [`bounded_fan_out`], serving readiness while they
-    /// wait.
+    /// Await a session command or a whole phase of one transaction.
+    /// The caller owns the deadlines and any fan-out. Readiness uses the
+    /// sessions' live Established publications, not the planned outcome.
     ///
     /// Operator reads stay queued: until every command settles, the sessions
     /// and this actor's bookkeeping can disagree.
@@ -3493,16 +3495,15 @@ impl PeerManager {
                 let result = match self.peers.get(&peer) {
                     _ if self.stale_neighbor_scope(&peer).is_some() => None,
                     Some(managed) => Some(
-                        managed
-                            .handle()
-                            .explain_import_policy_timeout(
-                                afi,
-                                safi,
-                                prefix,
-                                path_id,
-                                EXPLAIN_QUERY_TIMEOUT,
-                            )
-                            .await,
+                        self.await_session_sweep(PeerHandle::explain_import_policy_with(
+                            managed.handle().commands_sender(),
+                            afi,
+                            safi,
+                            prefix,
+                            path_id,
+                            EXPLAIN_QUERY_TIMEOUT,
+                        ))
+                        .await,
                     ),
                     None => Some(SessionQueryOutcome::SessionGone),
                 };
@@ -3521,14 +3522,13 @@ impl PeerManager {
                 let result = match self.peers.get(&peer) {
                     _ if self.stale_neighbor_scope(&peer).is_some() => None,
                     Some(managed) => Some(
-                        managed
-                            .handle()
-                            .list_rejected_routes_page_timeout(
-                                EXPLAIN_QUERY_TIMEOUT,
-                                after,
-                                page_size,
-                            )
-                            .await,
+                        self.await_session_sweep(PeerHandle::list_rejected_routes_page_with(
+                            managed.handle().commands_sender(),
+                            EXPLAIN_QUERY_TIMEOUT,
+                            after,
+                            page_size,
+                        ))
+                        .await,
                     ),
                     None => Some(SessionQueryOutcome::SessionGone),
                 };

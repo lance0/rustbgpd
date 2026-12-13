@@ -64,6 +64,26 @@ impl CommunitySetRef {
     }
 }
 
+/// Address operands of prefix-set membership. The NLRI is already a prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressField {
+    /// The same resolved address used for next-hop equality.
+    NextHop,
+    /// The evaluation peer, not the route's source peer on export.
+    Peer,
+}
+
+impl AddressField {
+    /// The `.rpol` source spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NextHop => "route.next-hop",
+            Self::Peer => "peer.address",
+        }
+    }
+}
+
 /// What a [`MatchExpr::InDataset`] guard probes against the pinned
 /// dataset snapshot — the dataset mirror of the per-kind `*InSet`
 /// nodes (LAN-305). Kind agreement (an ASN probe against an asn-set
@@ -73,9 +93,13 @@ impl CommunitySetRef {
 pub enum DatasetProbe {
     /// `route.prefix in <dataset>` (prefix-set kind).
     Prefix,
+    /// An address as a host prefix against a prefix-set dataset.
+    Address(AddressField),
     /// `route.origin-as in <dataset>` (asn-set kind). Never matches
     /// when the origin is absent, mirroring [`MatchExpr::OriginAsInSet`].
     OriginAs,
+    /// A numeric AS-path field against an asn-set dataset.
+    AsPath(AsPathField),
     /// `peer.asn in <dataset>` (asn-set kind). Reads peer identity, so
     /// it counts toward [`CompiledChain::requires_peer_context`].
     PeerAs,
@@ -188,12 +212,34 @@ impl ArithOp {
     }
 }
 
+/// Numeric subfields that read the typed path rather than its length or text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsPathField {
+    /// Leftmost ASN of a leading sequence.
+    First,
+    /// Distinct sequence ASNs plus one hop per set.
+    UniqueLen,
+}
+
+impl AsPathField {
+    /// The `.rpol` source spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "route.as-path.first",
+            Self::UniqueLen => "route.as-path.unique-len",
+        }
+    }
+}
+
 /// An optional route or peer value that `exists <field>` tests
 /// (LAN-2790).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OptionalField {
     /// `route.origin-as`: missing on an empty or `AS_SET`-only path.
     OriginAs,
+    /// Presence of a numeric AS-path field.
+    AsPath(AsPathField),
     /// `peer.asn`: missing when the evaluation peer's ASN is unknown.
     PeerAsn,
     /// `route.med`: the `MULTI_EXIT_DISC` attribute.
@@ -210,6 +256,7 @@ impl OptionalField {
     pub fn as_str(self) -> &'static str {
         match self {
             OptionalField::OriginAs => "route.origin-as",
+            OptionalField::AsPath(field) => field.as_str(),
             OptionalField::PeerAsn => "peer.asn",
             OptionalField::Med => "route.med",
             OptionalField::LocalPref => "route.local-pref",
@@ -240,6 +287,8 @@ pub enum ValueField {
     Med,
     /// `route.as-path.len`.
     AsPathLen,
+    /// A numeric field of the typed path.
+    AsPath(AsPathField),
     /// `route.origin-as` (absent on an empty or `AS_SET`-only path: a
     /// condition reading it is false, an action needing it denies).
     OriginAs,
@@ -264,6 +313,7 @@ impl ValueField {
             ValueField::LocalPref => "route.local-pref",
             ValueField::Med => "route.med",
             ValueField::AsPathLen => "route.as-path.len",
+            ValueField::AsPath(field) => field.as_str(),
             ValueField::OriginAs => "route.origin-as",
             ValueField::PeerAsn => "peer.asn",
             ValueField::CommunitiesLen => "route.communities.len",
@@ -543,6 +593,8 @@ pub enum MatchExpr {
     True,
     /// The route's prefix is a member of an indexed prefix set.
     PrefixInSet(SetId),
+    /// An address as a host prefix in an indexed prefix set.
+    AddressInSet(AddressField, SetId),
     /// The route's prefix matches one inline `(prefix, ge, le)` triple
     /// (see [`crate::sets::prefix_entry_matches`]). Single-prefix
     /// matches stay inline rather than paying a set indirection.
@@ -593,6 +645,8 @@ pub enum MatchExpr {
     /// The route's origin AS is a member of an indexed ASN set. Never
     /// matches when the origin is absent.
     OriginAsInSet(SetId),
+    /// A numeric AS-path field is present and in the indexed ASN set.
+    AsPathInSet(AsPathField, SetId),
     /// The evaluation peer's ASN is a member of an indexed ASN set.
     /// Never matches when the peer ASN is unknown. Reads peer identity,
     /// so it counts toward [`CompiledChain::requires_peer_context`].
@@ -756,12 +810,14 @@ impl MatchExpr {
             // cheap tier, like the comparisons it generalizes.
             | MatchExpr::ValueCmp(_) => 0,
             MatchExpr::PrefixInSet(_)
+            | MatchExpr::AddressInSet(..)
             | MatchExpr::PrefixEq { .. }
             | MatchExpr::PrefixNe { .. }
             // ASN-set membership is one hash probe against an indexed
             // table — cheaper than a community scan, comparable to the
             // prefix probe tier.
             | MatchExpr::OriginAsInSet(_)
+            | MatchExpr::AsPathInSet(_, _)
             | MatchExpr::PeerAsInSet(_)
             // A binding probe (LAN-303) is one frame load + one hash
             // probe — the same tier, for both set kinds (the community
@@ -1420,48 +1476,65 @@ impl CompiledChain {
             | MatchExpr::NextHopNePeer
             | MatchExpr::PeerAsInSet(_)
             | MatchExpr::Exists(OptionalField::PeerAsn)
+            | MatchExpr::AddressInSet(AddressField::Peer, _)
             | MatchExpr::InDataset {
-                probe: DatasetProbe::PeerAs,
+                probe: DatasetProbe::PeerAs | DatasetProbe::Address(AddressField::Peer),
                 ..
             } => true,
             MatchExpr::ValueCmp(node) => node.lhs.reads_peer() || node.rhs.reads_peer(),
             _ => false,
         }) || self.peer_prepend_action().is_some()
-            || self.any_action_mods(&|mods| {
+            || self.any_action_value(&ValueExpr::reads_peer)
+    }
+
+    // Include eager `let` initializers even if nobody reads the binding.
+    fn any_action_value(&self, reads: &impl Fn(&ValueExpr) -> bool) -> bool {
+        self.any_term_node(&|term| match &term.action {
+            TermAction::Bind { expr, .. } => reads(expr),
+            TermAction::Permit(mods) | TermAction::Continue(mods) => {
                 [&mods.set_local_pref_computed, &mods.set_med_computed]
                     .into_iter()
                     .flatten()
-                    .any(|expr| expr.reads_peer())
-            })
-            // A `let` initializer reading `peer.asn` (LAN-302)
-            // evaluates eagerly per route — an unknown peer ASN even
-            // denies — so the binding alone makes verdicts
-            // peer-dependent, whether or not the value is read.
-            || self.any_term_node(
-                &|term| matches!(&term.action, TermAction::Bind { expr, .. } if expr.reads_peer()),
-            )
+                    .any(|expr| reads(expr))
+            }
+            _ => false,
+        })
     }
 
     /// Whether evaluating this chain needs the typed `AS_PATH` on the
     /// route context — true iff some term (loop bodies included)
     /// iterates `route.as-path` (LAN-303, [`LoopSource::AsPath`]) or
-    /// resolves `prepend as path-first`.
+    /// resolves `prepend as path-first` or reads `first` or `unique-len`.
     /// Construction sites that leave [`crate::engine::RouteContext::as_path`]
     /// `None` make such loops iterate zero times, so callers with a
     /// typed path in hand should always pass it.
     #[must_use]
     pub fn requires_as_path_asns(&self) -> bool {
-        self.any_term_node(&|term| {
-            matches!(
-                &term.action,
-                TermAction::ForEach(node) if node.source == LoopSource::AsPath
-            )
-        }) || self.any_action_mods(&|mods| {
-            mods.as_path_prepend.iter().any(|prepend| {
-                prepend.asn
-                    == crate::engine::PrependAsn::Computed(crate::engine::PrependAs::PathFirst)
+        let reads = |value: &ValueExpr| {
+            value.any_node(&|node| matches!(node, ValueExpr::Field(ValueField::AsPath(_))))
+        };
+        self.any_guard_node(&|expr| match expr {
+            MatchExpr::AsPathInSet(..)
+            | MatchExpr::Exists(OptionalField::AsPath(_))
+            | MatchExpr::InDataset {
+                probe: DatasetProbe::AsPath(_),
+                ..
+            } => true,
+            MatchExpr::ValueCmp(node) => reads(&node.lhs) || reads(&node.rhs),
+            _ => false,
+        }) || self.any_action_value(&reads)
+            || self.any_term_node(&|term| {
+                matches!(
+                    &term.action,
+                    TermAction::ForEach(node) if node.source == LoopSource::AsPath
+                )
             })
-        })
+            || self.any_action_mods(&|mods| {
+                mods.as_path_prepend.iter().any(|prepend| {
+                    prepend.asn
+                        == crate::engine::PrependAsn::Computed(crate::engine::PrependAs::PathFirst)
+                })
+            })
     }
 
     /// The first `prepend as peer` action in the chain, as the owning
