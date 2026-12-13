@@ -928,6 +928,150 @@ fn push_v4_orf(manager: &mut RibManager, when: WhenToRefresh) {
         .expect("ORF update accepted");
 }
 
+/// The ORF gate kept this receiver out of the incremental release batches.
+/// Its first IPv4 announcement must be the complete resync, before its marker.
+fn check_orf_release(
+    manager: &mut RibManager,
+    output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    expected: &[Prefix],
+) {
+    drain_unicast_release(manager);
+    drain_resync_ticks(manager);
+    let mut tables = 0;
+    let mut markers = 0;
+    while let Ok(update) = output.try_recv().map(delivered) {
+        assert_eq!(update.refresh_markers, []);
+        assert!(update.unicast_withdrawals().next().is_none());
+        // A forced resync may repeat the unrelated IPv6 table too.
+        let rows: BTreeSet<_> = update
+            .announce
+            .iter()
+            .map(|route| route.prefix)
+            .filter(|prefix| matches!(prefix, Prefix::V4(_)))
+            .collect();
+        if !rows.is_empty() {
+            assert_eq!(markers, 0, "resync after initial End-of-RIB");
+            assert_eq!(rows.len(), expected.len(), "partial ORF resync");
+            assert_eq!(rows, expected.iter().copied().collect());
+            tables += 1;
+        }
+        if update.end_of_rib.contains(&V4) {
+            assert_eq!(tables, 1, "End-of-RIB overtook the forced ORF table");
+            markers += 1;
+        }
+    }
+    assert_eq!(
+        (tables, markers),
+        (1, 1),
+        "expected one ORF table then one End-of-RIB"
+    );
+    assert_completed(manager, output);
+}
+
+#[test]
+fn immediate_orf_mid_release_waits_for_the_complete_table() {
+    let (mut manager, _source, mut output) = setup(&[V4], 64, false);
+    let mut expected: Vec<_> = (0..2048)
+        .map(|n| make_indexed_route(n, SOURCE_ADDR).prefix)
+        .collect();
+    receive(&mut manager, &expected);
+    expected.push(ordinary_v4());
+    // Consume the initial IPv6 table and its End-of-RIB.
+    observe(
+        &mut output,
+        false,
+        &mut BTreeSet::new(),
+        &mut HashMap::new(),
+    );
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(SOURCE_ADDR),
+        session_id: SOURCE_SESSION,
+        afi: V4.0,
+        safi: V4.1,
+    });
+    manager.advance_unicast_release();
+    assert!(manager.unicast_release_in_progress(V4.0));
+    assert!(!manager.release_delivery_pending());
+    let selected = manager.loc_rib.family_lens().unicast[0];
+    assert!(selected > 0 && selected < expected.len());
+    push_v4_orf(&mut manager, WhenToRefresh::Immediate);
+    manager.resync_dirty_peers_bounded();
+    assert!(
+        output.is_empty(),
+        "ORF sent a partial table with only {selected} IPv4 rows selected"
+    );
+    check_orf_release(&mut manager, &mut output, &expected);
+}
+
+#[test]
+fn immediate_orf_mid_stage_survives_until_collision_release() {
+    use crate::outbound_credit::CHUNK_ROWS;
+
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 93));
+    let target = peer_v4(TARGET_ADDR);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(2),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![V4],
+            }],
+        });
+    manager.test_force_ungrouped = true;
+    register_test_peer(&mut manager, peer_v4(SOURCE_ADDR), SOURCE_SESSION);
+    let expected: Vec<_> = (0..u32::try_from(CHUNK_ROWS).unwrap())
+        .map(|n| make_indexed_route(n, SOURCE_ADDR).prefix)
+        .collect();
+    // One pre-arm key, then a full batch counting it. The last key's duplicate
+    // in the deferred/announcer merge leaves a poll after the last delivery.
+    // A further delivery would itself mark the forced receiver dirty.
+    receive(&mut manager, &expected[..1]);
+    let _survivor = connect(&mut manager, waiter, 1, false, &[], 64);
+    let _replacement = connect(&mut manager, waiter, 2, false, &[], 64);
+    receive(&mut manager, &expected[1..]);
+    let mut output = connect(&mut manager, target, TARGET_SESSION, false, &[V4], 64);
+    while let Ok(update) = output.try_recv() {
+        assert!(update.announce.is_empty() && !update.end_of_rib.contains(&V4));
+    }
+    // Expire only the ORF marker hold. Selection still holds the marker,
+    // and opening the filter no longer makes the receiver dirty by itself.
+    manager.expire_eor_holds(manager.orf_eor_hold[&target]);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: waiter,
+        session_id: 2,
+    });
+    for _ in 0..128 {
+        if manager.loc_rib.len() == expected.len() && !manager.release_delivery_pending() {
+            break;
+        }
+        manager.advance_unicast_release();
+    }
+    assert_eq!(manager.loc_rib.len(), expected.len());
+    assert!(!manager.release_delivery_pending());
+    assert!(manager.unicast_release_in_progress(V4.0));
+    push_v4_orf(&mut manager, WhenToRefresh::Immediate);
+    drain_unicast_release(&mut manager);
+    assert!(manager.selection_convergence_held(V4));
+    assert!(manager.force_outbound_peers.contains(&target));
+    assert!(!manager.dirty_peers.contains(&target));
+    assert!(output.is_empty(), "non-terminal Stage sent the ORF table");
+
+    // Drive the selection transition alone: an intervening ordinary
+    // distribution pass could consume the force and mask a lost wakeup.
+    assert!(
+        manager
+            .selection_deferral_begin_route_refresh(waiter, 1, V4)
+            .is_none()
+    );
+    let release = manager
+        .selection_deferral_end_route_refresh(waiter, 1, V4)
+        .unwrap();
+    manager.apply_selection_deferral_transitions([release], "collision refresh completed");
+    check_orf_release(&mut manager, &mut output, &expected);
+}
+
 #[test]
 fn deferred_orf_update_keeps_the_initial_gate_through_selection_release() {
     let (mut manager, _source_rx, mut target_rx) = setup(&[V4], 64, true);
