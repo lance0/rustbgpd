@@ -3913,12 +3913,17 @@ impl PeerManager {
     ///    toggle.
     /// 2. **Send the live-session command** — flips the per-session
     ///    bool; the next outbound advertise carries (or stops carrying)
-    ///    the community. Every session is told at once, so sessions that
-    ///    stopped draining commands share one deadline.
+    ///    the community. Every session is told at once under one shared
+    ///    deadline. A command that times out before the session claims it is
+    ///    withdrawn (`CommandTicket`), so the session keeps its old setting
+    ///    until a retry or its next session; one the session already claimed
+    ///    settles synchronously so it lands in step 3.
     /// 3. **Queue `RibUpdate::RefreshPeerOutbound`** for every peer whose
     ///    session acknowledged — forces re-emission of routes already in
     ///    `AdjRibOut` so the wire form updates without waiting for an
-    ///    unrelated RIB event. The outbound refresher sends them one at a
+    ///    unrelated RIB event. Because timed-out commands are withdrawn, a
+    ///    live session never activates the new setting without entering this
+    ///    step. The outbound refresher sends them one at a
     ///    time, each after the RIB answered the previous one, so a session's
     ///    route updates queue between the replays rather than behind all of
     ///    them. The reply does not wait for them: refresh failures are
@@ -3965,12 +3970,18 @@ impl PeerManager {
             None => self.peers.keys().cloned().collect(),
         };
 
-        // (1) Update authoritative state on ManagedPeer so it survives
-        // session restart.
+        // (1) Update authoritative state on ManagedPeer and the handle's
+        // shared atomic before sending the command, so a reconnect within the
+        // same session task (TCP flap or disable/enable) picks it up on
+        // Established, while a live Established session changes only if it
+        // claims the command below. Storing before sending guarantees
+        // Established never overwrites an applied command with an older value.
         let mut toggles = Vec::with_capacity(targets.len());
         for peer in &targets {
             // Targets were read from the table with no await since.
-            let commands = self.peers[peer].handle().commands_sender();
+            let handle = self.peers[peer].handle();
+            handle.set_desired_graceful_shutdown(enabled);
+            let commands = handle.commands_sender();
             if let Some(managed) = self.peers.get_mut(peer) {
                 managed.advertise_graceful_shutdown = enabled;
             }

@@ -1575,6 +1575,15 @@ impl PeerSession {
                         Vec::new()
                     };
                     self.negotiated = Some(negotiated);
+                    // Sync with the manager's latest stored desired state so a
+                    // reconnect (TCP flap or disable/enable) within this task
+                    // applies a toggle whose live command timed out. The
+                    // manager stores this before sending any command, so
+                    // Established never overwrites a live command with an older
+                    // value; an already-Established session never reads it.
+                    self.advertise_graceful_shutdown = self
+                        .desired_graceful_shutdown
+                        .load(std::sync::atomic::Ordering::Acquire);
                     let export_profile = self.publish_export_profile();
                     // Once per session, like the IPv6 family suppression
                     // above: the RIB logs each refused route at DEBUG only,

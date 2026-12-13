@@ -292,12 +292,11 @@ impl Default for SessionIdentity {
     }
 }
 
-/// Lossless notifications sent from a peer session to the `PeerManager` for
-/// Settles a conditional retirement command between the session and the
-/// caller waiting for its reply. Whichever side claims it first decides: a
-/// session that claims it acts and replies; a caller whose wait ended claims
-/// it to withdraw the command, so a session that reaches it later does
-/// nothing. A reply timeout then proves the command never acts.
+/// Settles a command between the session and the caller waiting for its reply.
+/// Whichever side claims it first decides: a session that claims it acts and
+/// replies synchronously in that turn; a caller whose wait ended claims it to
+/// withdraw the command, so a session that reaches it later does nothing. A
+/// reply timeout then proves the command never acts.
 #[derive(Clone, Debug, Default)]
 pub struct CommandTicket(Arc<AtomicBool>);
 
@@ -309,6 +308,7 @@ impl CommandTicket {
     }
 }
 
+/// Lossless notifications sent from a peer session to the `PeerManager` for
 /// TCP collision coordination.
 ///
 /// This path is intentionally unbounded so collision decisions never block or
@@ -934,6 +934,9 @@ pub enum PeerCommand {
     UpdateGracefulShutdown {
         /// `true` attaches the community; `false` clears it.
         enabled: bool,
+        /// Withdrawn by a caller whose wait ended: the command is then a
+        /// no-op.
+        ticket: CommandTicket,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -2394,6 +2397,7 @@ pub struct PeerHandle {
     import_policy_counters: watch::Receiver<Option<Arc<InstalledImportPolicy>>>,
     gr_retained_connection: RetainedConnectionState,
     established: EstablishedPublication,
+    desired_graceful_shutdown: Arc<AtomicBool>,
 }
 
 /// Channel buffer size for peer commands.
@@ -2572,6 +2576,7 @@ impl PeerHandle {
             import_policy_counters: watch::channel(None).1,
             gr_retained_connection: RetainedConnectionState::default(),
             established: EstablishedPublication::default(),
+            desired_graceful_shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2589,7 +2594,15 @@ impl PeerHandle {
             import_policy_counters,
             gr_retained_connection: RetainedConnectionState::default(),
             established: EstablishedPublication::default(),
+            desired_graceful_shutdown: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Share another handle's desired graceful-shutdown atomic with a test
+    /// handle built via [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn share_desired_graceful_shutdown(&mut self, other: &Self) {
+        self.desired_graceful_shutdown = Arc::clone(&other.desired_graceful_shutdown);
     }
 
     /// Select this exact session incarnation's publication for a fleet read.
@@ -2804,6 +2817,8 @@ impl PeerHandle {
             ..EstablishedPublication::default()
         };
         let publisher = EstablishedPublisher(established.clone());
+        let desired_graceful_shutdown = Arc::new(AtomicBool::new(advertise_graceful_shutdown));
+        let session_desired_gshut = Arc::clone(&desired_graceful_shutdown);
         let span = peer_session_span(&config);
         let exit = SessionTaskExitNotice::new(
             session_notify_tx.clone(),
@@ -2832,6 +2847,7 @@ impl PeerHandle {
                 session.set_fleet_ingest(fleet_ingest);
                 session.gr_retained_connection = retained_connection;
                 session.established = publisher;
+                session.desired_graceful_shutdown = session_desired_gshut;
                 let result = session.run().await;
                 // The session's drop queues its hand-off before the notice.
                 drop(session);
@@ -2845,6 +2861,7 @@ impl PeerHandle {
             import_policy_counters,
             gr_retained_connection,
             established,
+            desired_graceful_shutdown,
         }
     }
 
@@ -3000,6 +3017,8 @@ impl PeerHandle {
             ..EstablishedPublication::default()
         };
         let publisher = EstablishedPublisher(established.clone());
+        let desired_graceful_shutdown = Arc::new(AtomicBool::new(advertise_graceful_shutdown));
+        let session_desired_gshut = Arc::clone(&desired_graceful_shutdown);
         let span = peer_session_span(&config);
         let exit = SessionTaskExitNotice::new(
             session_notify_tx.clone(),
@@ -3031,6 +3050,7 @@ impl PeerHandle {
                 session.set_fleet_ingest(fleet_ingest);
                 session.gr_retained_connection = retained_connection;
                 session.established = publisher;
+                session.desired_graceful_shutdown = session_desired_gshut;
                 let result = session.run().await;
                 // The session's drop queues its hand-off before the notice.
                 drop(session);
@@ -3044,6 +3064,7 @@ impl PeerHandle {
             import_policy_counters,
             gr_retained_connection,
             established,
+            desired_graceful_shutdown,
         }
     }
 
@@ -3537,7 +3558,7 @@ impl PeerHandle {
         operation: &'static str,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        Self::conditional_shutdown_until(
+        Self::send_ticketed_command_until(
             self.commands.clone(),
             command,
             operation,
@@ -3557,7 +3578,7 @@ impl PeerHandle {
         commands: mpsc::Sender<PeerCommand>,
         deadline_at: tokio::time::Instant,
     ) -> Result<bool, PeerCommandError> {
-        Self::conditional_shutdown_until(
+        Self::send_ticketed_command_until(
             commands,
             |reply, ticket| PeerCommand::ShutdownUnlessEstablished { reply, ticket },
             "shutdown_unless_established",
@@ -3577,7 +3598,7 @@ impl PeerHandle {
         commands: mpsc::Sender<PeerCommand>,
         deadline_at: tokio::time::Instant,
     ) -> Result<bool, PeerCommandError> {
-        Self::conditional_shutdown_until(
+        Self::send_ticketed_command_until(
             commands,
             |reply, ticket| PeerCommand::ShutdownUnlessConnected { reply, ticket },
             "shutdown_unless_connected",
@@ -3587,16 +3608,13 @@ impl PeerHandle {
         .await
     }
 
-    async fn conditional_shutdown_until(
+    async fn send_ticketed_command_until<T>(
         commands: mpsc::Sender<PeerCommand>,
-        command: impl FnOnce(
-            oneshot::Sender<Result<bool, PeerCommandError>>,
-            CommandTicket,
-        ) -> PeerCommand,
+        command: impl FnOnce(oneshot::Sender<Result<T, PeerCommandError>>, CommandTicket) -> PeerCommand,
         operation: &'static str,
         deadline_at: tokio::time::Instant,
         deadline: Duration,
-    ) -> Result<bool, PeerCommandError> {
+    ) -> Result<T, PeerCommandError> {
         if deadline.is_zero() {
             return Err(PeerCommandError::TimedOut {
                 operation,
@@ -3604,14 +3622,14 @@ impl PeerHandle {
             });
         }
         let ticket = CommandTicket::default();
-        let (reply, mut shut_down) = oneshot::channel();
-        let command = command(reply, ticket.clone());
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let command = command(reply_tx, ticket.clone());
         let outcome = tokio::time::timeout_at(deadline_at, async {
             commands
                 .send(command)
                 .await
                 .map_err(|_| PeerCommandError::SessionExited)?;
-            (&mut shut_down)
+            (&mut reply_rx)
                 .await
                 .map_err(|_| PeerCommandError::ReplyDropped)?
         })
@@ -3622,10 +3640,10 @@ impl PeerHandle {
                 operation,
                 deadline,
             }),
-            // The session claimed it first and replies in the same turn.
-            Err(_elapsed) => shut_down
-                .await
-                .map_err(|_| PeerCommandError::ReplyDropped)?,
+            // The session claimed the ticket first and replies synchronously in
+            // that turn (zero `.await`s between claim and `reply_tx.send`), so
+            // awaiting the reply settles the outcome instead of racing it.
+            Err(_elapsed) => reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?,
         }
     }
 
@@ -4302,47 +4320,52 @@ impl PeerHandle {
         }
     }
 
-    /// Toggle attaching the RFC 8326 `GRACEFUL_SHUTDOWN` community to
-    /// outbound updates from this session. Mirrors the
-    /// `update_*_policy` shape for consistency.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session task isn't reachable or replies
-    /// with one.
-    pub async fn update_graceful_shutdown(&self, enabled: bool) -> Result<(), PeerCommandError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.commands
-            .send(PeerCommand::UpdateGracefulShutdown {
-                enabled,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| PeerCommandError::SessionExited)?;
-        reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
+    /// Store the desired RFC 8326 graceful-shutdown state for this session
+    /// task's next `Established` handshake without mutating an already-live
+    /// session. Call before sending [`PeerCommand::UpdateGracefulShutdown`] so
+    /// a reconnect picks up the latest value and never regresses an earlier
+    /// command.
+    pub fn set_desired_graceful_shutdown(&self, enabled: bool) {
+        self.desired_graceful_shutdown
+            .store(enabled, Ordering::Release);
     }
 
-    /// Bounded variant of [`Self::update_graceful_shutdown`]. See
-    /// [`Self::update_import_policy_timeout`] for rationale — same
-    /// wedge class: a session task parked on TCP write back-pressure
-    /// would otherwise park the peer-manager actor here, blocking
-    /// every other gRPC RPC for as long as the session is wedged.
+    /// Bounded toggle of attaching the RFC 8326 `GRACEFUL_SHUTDOWN` community
+    /// to outbound updates from this session. See
+    /// [`Self::update_import_policy_timeout`] for rationale — same wedge class:
+    /// a session task parked on TCP write back-pressure would otherwise park
+    /// the peer-manager actor here, blocking every other gRPC RPC for as long
+    /// as the session is wedged.
+    ///
+    /// Stores the desired state for the next `Established` handshake before
+    /// sending the command. A command still queued at `deadline` is withdrawn
+    /// via [`CommandTicket`], so `TimedOut` proves the live session keeps its
+    /// old setting until a retry or its next session. If the session already
+    /// claimed the ticket first, its synchronous reply is awaited so the
+    /// caller learns the actual outcome and queues any required refresh.
     ///
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with
-    /// one, or doesn't acknowledge inside `deadline`.
+    /// one, or doesn't claim the command inside `deadline`.
     pub async fn update_graceful_shutdown_timeout(
         &self,
         enabled: bool,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
+        self.set_desired_graceful_shutdown(enabled);
         Self::update_graceful_shutdown_with(self.commands.clone(), enabled, deadline).await
     }
 
     /// Driver-side variant of [`Self::update_graceful_shutdown_timeout`] that
     /// takes an owned command sender, so several sessions' toggles can run at
-    /// once.
+    /// once under one shared deadline. Callers must call
+    /// [`Self::set_desired_graceful_shutdown`] on the handle first.
+    ///
+    /// After a timeout, the command is withdrawn via [`CommandTicket`] and the
+    /// live session keeps its old setting until a retry or its next session. If
+    /// the session claimed the ticket before withdrawal, its synchronous reply
+    /// is awaited instead of returning `TimedOut`.
     ///
     /// # Errors
     ///
@@ -4352,25 +4375,18 @@ impl PeerHandle {
         enabled: bool,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(deadline, async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            commands
-                .send(PeerCommand::UpdateGracefulShutdown {
-                    enabled,
-                    reply: reply_tx,
-                })
-                .await
-                .map_err(|_| PeerCommandError::SessionExited)?;
-            reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
-        })
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::UpdateGracefulShutdown {
+                enabled,
+                ticket,
+                reply,
+            },
+            "update_graceful_shutdown",
+            tokio::time::Instant::now() + deadline,
+            deadline,
+        )
         .await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_graceful_shutdown",
-                deadline,
-            }),
-        }
     }
 
     /// Check if the session task has finished.
@@ -5639,5 +5655,96 @@ mod tests {
             .expect("the test channel stays open");
         assert_retained_purge(update, 7);
         wait_tail_open(&registration).await;
+    }
+
+    /// Boundary case: the session claimed the ticket before the caller's
+    /// deadline elapsed, then replies synchronously after the deadline. The
+    /// caller takes the session's result instead of reporting `TimedOut`, and
+    /// a concurrent sibling that times out still finishes at the shared
+    /// deadline.
+    #[tokio::test(start_paused = true)]
+    async fn update_graceful_shutdown_with_takes_reply_when_session_claims_before_deadline() {
+        let deadline = Duration::from_millis(50);
+
+        // (1) Apply arm claimed before deadline -> Ok(()), while a wedged
+        // sibling withdraws at the same deadline without extra delay.
+        let (claimed_tx, mut claimed_rx) = mpsc::channel(2);
+        let (wedged_tx, mut wedged_rx) = mpsc::channel(2);
+        let started = tokio::time::Instant::now();
+        let fleet = tokio::spawn(async move {
+            tokio::join!(
+                PeerHandle::update_graceful_shutdown_with(claimed_tx, true, deadline),
+                PeerHandle::update_graceful_shutdown_with(wedged_tx, true, deadline),
+            )
+        });
+
+        let Some(PeerCommand::UpdateGracefulShutdown {
+            enabled,
+            ticket: claimed_ticket,
+            reply: claimed_reply,
+        }) = claimed_rx.recv().await
+        else {
+            panic!("expected UpdateGracefulShutdown on claimed session");
+        };
+        assert!(enabled);
+        assert!(
+            claimed_ticket.claim(),
+            "session claims ticket before deadline"
+        );
+
+        let Some(PeerCommand::UpdateGracefulShutdown {
+            ticket: wedged_ticket,
+            reply: _wedged_reply,
+            ..
+        }) = wedged_rx.recv().await
+        else {
+            panic!("expected UpdateGracefulShutdown on wedged session");
+        };
+
+        // Pass the deadline before the claimed session sends its reply.
+        tokio::time::advance(deadline + Duration::from_millis(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !wedged_ticket.claim(),
+            "caller withdrew wedged session's ticket at the deadline"
+        );
+        claimed_reply.send(Ok(())).unwrap();
+
+        let (claimed_res, wedged_res) = fleet.await.unwrap();
+        assert_eq!(claimed_res, Ok(()));
+        assert!(matches!(
+            wedged_res,
+            Err(PeerCommandError::TimedOut {
+                operation: "update_graceful_shutdown",
+                ..
+            })
+        ));
+        assert_eq!(
+            started.elapsed(),
+            deadline + Duration::from_millis(1),
+            "lost claim settles synchronously without extending the shared fleet deadline"
+        );
+
+        // (2) Held-RIB refusal arm claimed before deadline -> PendingRibAdmission.
+        let (refused_tx, mut refused_rx) = mpsc::channel(2);
+        let call = tokio::spawn(PeerHandle::update_graceful_shutdown_with(
+            refused_tx, true, deadline,
+        ));
+        let Some(PeerCommand::UpdateGracefulShutdown { ticket, reply, .. }) =
+            refused_rx.recv().await
+        else {
+            panic!("expected UpdateGracefulShutdown on refused session");
+        };
+        assert!(ticket.claim());
+        tokio::time::advance(deadline + Duration::from_millis(1)).await;
+        reply
+            .send(Err(PeerCommandError::PendingRibAdmission))
+            .unwrap();
+        assert_eq!(
+            call.await.unwrap(),
+            Err(PeerCommandError::PendingRibAdmission)
+        );
     }
 }
