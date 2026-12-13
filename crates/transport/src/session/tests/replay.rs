@@ -1864,6 +1864,101 @@ async fn replay_admission_reset_precedes_route_and_completion() {
     );
 }
 
+async fn advance_replay(session: &mut PeerSession) {
+    let progress =
+        poll_completion(&mut session.pending_replay, &mut session.writer_completed).await;
+    session.finish_outbound_replay(progress);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_eor_after_a_refusal_respects_the_previous_replay() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Answer {
+        Accepted,
+        Lost,
+        Refused,
+    }
+    for first in [Answer::Accepted, Answer::Lost, Answer::Refused] {
+        let (mut session, mut wire) = established_rib_out_session().await;
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated
+            .negotiated_families
+            .push((Afi::Ipv6, Safi::Unicast));
+        install_test_negotiated_session(&mut session, negotiated);
+        let exact: Arc<dyn rustbgpd_rib::ExactExportSnapshot> = session.publish_export_profile();
+        let mut collector = ReplayCollector::attach(&mut session, 8).await;
+        let (tx, mut requests) = mpsc::channel(1);
+        session.rib_tx = tx;
+
+        for answer in [first, Answer::Refused] {
+            let (call, response) = oneshot::channel();
+            session.start_outbound_replay(call).await;
+            let RibUpdate::ReplayPeerOutbound {
+                reply,
+                replay,
+                families,
+                ..
+            } = requests.try_recv().unwrap()
+            else {
+                panic!("expected replay request");
+            };
+            let mut live = empty_outbound_update();
+            live.exact_export_snapshot = Some(Arc::clone(&exact));
+            live.announce = vec![make_route(100)].into();
+            live.next_hop_override = vec![None].into();
+            live.end_of_rib = vec![(Afi::Ipv6, Safi::Unicast)];
+            session.handle_outbound_route_update(live).await;
+            session.advance_pending_outbound(); // EoR follows the live payload slice.
+            assert!(session.pending_outbound.is_none());
+            let route = read_single_raw_bgp_message(&mut wire).await;
+            assert!(route.len() > 23 && route[18] == 2);
+            let eor = read_single_raw_bgp_message(&mut wire).await;
+            assert_eq!(&eor[19..], &[0, 0, 0, 6, 0x80, 15, 3, 0, 2, 1]);
+            assert_eq!(collector.message_types().await, [0_u8; 0]);
+
+            match answer {
+                Answer::Accepted => reply.send(Ok(())).unwrap(),
+                Answer::Lost => drop(reply),
+                Answer::Refused => {
+                    replay.cancel();
+                    reply
+                        .send(Err(rustbgpd_rib::RibCommandError::internal("gated")))
+                        .unwrap();
+                }
+            }
+            advance_replay(&mut session).await;
+            if answer == Answer::Accepted {
+                advance_replay(&mut session).await; // collector reset
+                response.await.unwrap().unwrap();
+                assert_eq!(collector.message_types().await, [2, 3, 0]);
+                let mut terminal = empty_outbound_update();
+                terminal.replay = Some(replay);
+                terminal.end_of_rib = families;
+                session.handle_outbound_route_update(terminal).await;
+                advance_replay(&mut session).await; // writer fence
+                read_single_bgp_message(&mut wire).await;
+                read_single_bgp_message(&mut wire).await;
+                assert_eq!(collector.message_types().await, [0, 0]);
+            } else {
+                assert!(response.await.unwrap().is_err());
+                let mut copies = Vec::new();
+                while let Ok(Some(pdu)) =
+                    tokio::time::timeout(Duration::from_millis(100), collector.messages.recv())
+                        .await
+                {
+                    assert_eq!(pdu[5], 0);
+                    copies.push(pdu.slice(48..));
+                }
+                let mut expected = vec![route];
+                if first == Answer::Refused {
+                    expected.push(eor);
+                }
+                assert_eq!(copies, expected, "{first:?} then {answer:?}");
+            }
+        }
+    }
+}
+
 /// A failed replay must not reset the BMP collector before the RIB can admit
 /// the request: an empty collector view with no terminal `EoR` is worse than a
 /// refused replay.
