@@ -312,7 +312,7 @@ fn vrps(prefix: Ipv4Prefix, origins: &[u32]) -> RibUpdate {
     }
 }
 
-fn validation_gate(settle: Duration) -> RibManager {
+fn validation_set(settle: Duration) -> ConditionalAdvertisementSet {
     let mut set = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
     set.condition_prefixes = [condition(), other()]
         .map(|p| rustbgpd_policy::sets::PrefixSetEntry::exact(v4(p)))
@@ -322,7 +322,11 @@ fn validation_gate(settle: Duration) -> RibManager {
         "c",
     ));
     set.settle_time = settle;
-    manager_with(install_set(set, &[TARGET]))
+    install_set(set, &[TARGET])
+}
+
+fn validation_gate(settle: Duration) -> RibManager {
+    manager_with(validation_set(settle))
 }
 
 #[tokio::test(start_paused = true)]
@@ -355,8 +359,17 @@ async fn validation_move_of_the_only_match_never_withdraws_the_controlled_route(
 /// before the last page finds the replacement, twice before the timer fires.
 #[tokio::test(start_paused = true)]
 async fn validation_moving_match_preserves_the_running_settle_interval() {
-    for restore in [false, true] {
-        let mut m = validation_gate(SETTLE);
+    #[derive(Debug)]
+    enum DuringWalk {
+        NoChange,
+        Restore,
+        Reload,
+    }
+    use DuringWalk::{NoChange, Reload, Restore};
+
+    for action in [NoChange, Restore, Reload] {
+        let set = validation_set(SETTLE);
+        let mut m = manager_with(set.clone());
         m.handle_update(vrps(condition(), &[65001]));
         let mk = |p| make_route_with_as_path(p, SOURCE, vec![65001]);
         let mut rows = vec![mk(condition())];
@@ -372,12 +385,21 @@ async fn validation_moving_match_preserves_the_running_settle_interval() {
             advance(Duration::from_secs(1)).await;
             m.handle_update(vrps(target, &[65001]));
             assert!(m.validation_walk.is_some());
-            if restore {
-                let capture = m.handle_install_conditional_advertisements(
-                    ConditionalAdvertisementSet::default(),
-                    &[],
-                );
-                m.handle_restore_conditional_advertisements(capture);
+            match action {
+                NoChange => {}
+                Restore => {
+                    let capture = m.handle_install_conditional_advertisements(
+                        ConditionalAdvertisementSet::default(),
+                        &[],
+                    );
+                    m.handle_restore_conditional_advertisements(capture);
+                }
+                Reload => {
+                    // The unchanged install reuses the definition. A source
+                    // context edit in the same reload forces a live rescan.
+                    m.handle_install_conditional_advertisements(set.clone(), &[]);
+                    m.reobserve_conditional_advertisement_source(ip(SOURCE));
+                }
             }
             if index == 2 {
                 advance(Duration::from_secs(2)).await;
@@ -390,7 +412,7 @@ async fn validation_moving_match_preserves_the_running_settle_interval() {
             assert_eq!(
                 m.next_conditional_advertisement_deadline(),
                 Some(due),
-                "restore={restore}"
+                "{action:?}"
             );
             assert_eq!(
                 m.conditional_advertisement_status()[0].observed_for,
@@ -1492,6 +1514,18 @@ async fn dataset_swap_reaches_both_predicates() {
     while manager.advance_validation_walk() {}
     assert_eq!(applied(&manager), "advertise");
     assert_eq!(manager.next_conditional_advertisement_deadline(), None);
+
+    // A dataset-only change still takes effect, but unlike the new
+    // definition above it owes a full interval after validation finishes.
+    manager.handle_update(vrps(condition(), &[65001]));
+    assert!(manager.validation_walk.is_some());
+    condition_set.refresh(data(None));
+    manager.handle_reobserve_conditional_advertisement_datasets(&swapping, &[]);
+    while manager.advance_validation_walk() {}
+    elapse(&mut manager, JUST_BEFORE_SETTLE).await;
+    assert_eq!(applied(&manager), "advertise");
+    elapse(&mut manager, Duration::from_millis(1)).await;
+    assert_eq!(applied(&manager), "suppress");
 }
 
 /// The actor's own run loop: the settle timer fires, the transition marks

@@ -582,7 +582,7 @@ impl RibManager {
         let mut transitions = Vec::new();
         for name in &names {
             self.replacement_checkpoint_at("conditional_restore_definition", false);
-            self.reobserve_definition(name, now, &mut transitions, self.validation_walk.is_some());
+            self.reobserve_definition(name, now, &mut transitions);
             let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
                 continue;
             };
@@ -820,7 +820,7 @@ impl RibManager {
                 if held || changed.contains(name) {
                     manager.evaluate_definition_now(name, now, &mut transitions);
                 } else {
-                    manager.reobserve_definition(name, now, &mut transitions, false);
+                    manager.reobserve_definition(name, now, &mut transitions);
                 }
             }
             manager.mark_conditional_advertisement_peers_dirty(&transitions);
@@ -892,7 +892,7 @@ impl RibManager {
             let now = Instant::now();
             let mut transitions = Vec::new();
             for name in &names {
-                manager.reobserve_definition(name, now, &mut transitions, false);
+                manager.reobserve_definition(name, now, &mut transitions);
             }
             manager.mark_conditional_advertisement_peers_dirty(&transitions);
             transitions
@@ -971,13 +971,7 @@ impl RibManager {
 
     /// Re-observe under the debounce. A held definition is skipped: its
     /// datasets still hold the prior contents until the publish.
-    fn reobserve_definition(
-        &mut self,
-        name: &Arc<str>,
-        now: Instant,
-        out: &mut Vec<Arc<str>>,
-        restoring_partial: bool,
-    ) {
+    fn reobserve_definition(&mut self, name: &Arc<str>, now: Instant, out: &mut Vec<Arc<str>>) {
         if self
             .conditional_advertisements
             .definitions
@@ -989,12 +983,11 @@ impl RibManager {
         let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
             return;
         };
-        let matches = self.scan_condition(&state.definition);
-        let observed = matches.observation();
-        state.matches = Arc::new(matches);
-        // A rollback rescans the live rows, but a partial rescan must not
-        // erase the captured observation and its original deadline.
-        if !restoring_partial {
+        state.matches = Arc::new(self.scan_condition(&state.definition));
+        // A rescan during validation sees only a partial table. Keep the
+        // original deadline until finish_validation_conditions compares it.
+        if self.validation_walk.is_none() {
+            let observed = state.matches.observation();
             self.settle_observation(&mut state, observed, now, out);
         }
         self.conditional_advertisements
