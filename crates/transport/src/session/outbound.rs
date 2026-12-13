@@ -2878,6 +2878,7 @@ impl PeerSession {
                             evpn_route.origin_type,
                             evpn_route.peer_router_id,
                             (Afi::L2Vpn, Safi::Evpn),
+                            evpn_route.is_llgr_stale,
                         )
                     });
                 let nh = prepared.next_hop;
@@ -3004,6 +3005,7 @@ impl PeerSession {
                         vpn_route.origin_type,
                         vpn_route.peer_router_id,
                         family,
+                        vpn_route.is_llgr_stale,
                     )
                 }) {
                     Ok(prepared) => prepared,
@@ -3075,6 +3077,7 @@ impl PeerSession {
                         labeled_route.origin_type,
                         labeled_route.peer_router_id,
                         family,
+                        labeled_route.is_llgr_stale,
                     )
                 }) {
                     Ok(prepared) => prepared,
