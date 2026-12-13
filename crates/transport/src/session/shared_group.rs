@@ -433,17 +433,20 @@ fn encode_chunks<E>(
     let mut idx: usize = 0;
     while idx < entries.len() {
         let end = idx + sizer.next(&entries[idx..], size);
-        let msg = build(&entries[idx..end]).ok()?;
-        if sizer.measured_only(Some(&msg)) {
+        let candidate = build(&entries[idx..end]);
+        if sizer.measured_only(candidate.as_ref().ok()) {
             continue;
         }
-        if msg.encoded_len() > max_len {
-            if end - idx <= 1 {
-                return None;
+        let msg = match candidate {
+            Ok(msg) if msg.encoded_len() <= max_len => msg,
+            other => {
+                if end - idx <= 1 {
+                    return None;
+                }
+                sizer.rejected_build(end - idx, other.as_ref());
+                continue;
             }
-            sizer.rejected(end - idx, Some(&msg));
-            continue;
-        }
+        };
         sizer.accepted(&msg, end - idx);
         let encoded = rustbgpd_wire::encode_message_with_limit(
             &Message::Update(msg),

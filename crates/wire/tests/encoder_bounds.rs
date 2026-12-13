@@ -451,3 +451,143 @@ fn encode_path_attributes_rejects_empty_community_and_cluster_lists() {
         assert!(buf.is_empty(), "{attr:?}: buffer must stay clean on error");
     }
 }
+
+#[test]
+fn attribute_length_boundary_65535_succeeds_and_65536_fails() {
+    let ok_attr = [PathAttribute::Unknown(RawAttribute {
+        flags: attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        type_code: 200,
+        data: Bytes::from(vec![0x55; 65_535]),
+    })];
+    let mut ok_buf = Vec::new();
+    encode_path_attributes(&ok_attr, &mut ok_buf, true, false)
+        .expect("exact 65,535-byte attribute value must succeed");
+    assert_eq!(ok_buf.len(), 4 + 65_535);
+    assert_eq!(u16::from_be_bytes([ok_buf[2], ok_buf[3]]), 65_535);
+
+    let too_big = [PathAttribute::Unknown(RawAttribute {
+        flags: attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        type_code: 200,
+        data: Bytes::from(vec![0x55; 65_536]),
+    })];
+    let mut bad_buf = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let err = encode_path_attributes(&too_big, &mut bad_buf, true, false)
+        .expect_err("65,536-byte attribute value must fail");
+    assert!(
+        matches!(
+            err,
+            EncodeError::ValueOutOfRange {
+                field: "attribute length",
+                ref value,
+            } if value == "65536"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(bad_buf, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+}
+
+#[test]
+fn as_path_whose_2byte_form_fits_but_as4_path_exceeds_65535_fails_and_leaves_buf_unchanged() {
+    // 16,384 ASNs with one 4-byte ASN (65536) and 16,383 2-byte ASNs:
+    // 2-byte AS_PATH is 32,898 bytes (<= 65,535), while AS4_PATH is 65,666 bytes (> 65,535).
+    let mut segments = Vec::new();
+    let mut remaining = 16_384_usize;
+    let mut first = true;
+    while remaining > 0 {
+        let take = remaining.min(255);
+        let mut asns = vec![65_001_u32; take];
+        if first {
+            asns[0] = 65_536;
+            first = false;
+        }
+        segments.push(rustbgpd_wire::AsPathSegment::AsSequence(asns));
+        remaining -= take;
+    }
+    let attrs = [PathAttribute::AsPath(rustbgpd_wire::AsPath { segments })];
+    let mut buf = vec![0x11, 0x22, 0x33];
+    let err = encode_path_attributes(&attrs, &mut buf, false, false)
+        .expect_err("AS4_PATH exceeding 65,535 bytes must fail");
+    assert!(
+        matches!(
+            err,
+            EncodeError::ValueOutOfRange {
+                field: "attribute length",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        buf,
+        vec![0x11, 0x22, 0x33],
+        "AS_PATH written before AS4_PATH failed must be rolled back"
+    );
+}
+
+#[test]
+fn partial_output_is_truncated_on_error_for_attrs_evpn_and_orf() {
+    // 1. Path attributes: valid Origin followed by invalid empty Communities.
+    let attrs = [
+        PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+        PathAttribute::Communities(Vec::new()),
+    ];
+    let mut buf = vec![0xCA, 0xFE];
+    assert!(encode_path_attributes(&attrs, &mut buf, true, false).is_err());
+    assert_eq!(buf, vec![0xCA, 0xFE]);
+
+    // 2. EVPN: valid IMET followed by invalid Type 5 prefix length (> 32).
+    let valid_imet = EvpnRoute::Imet(rustbgpd_wire::EvpnImet {
+        rd: RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]),
+        ethernet_tag: EthernetTagId(10),
+        originator_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    });
+    let invalid_t5 = EvpnRoute::IpPrefix(EvpnIpPrefixRoute {
+        rd: RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]),
+        esi: EthernetSegmentIdentifier::ZERO,
+        ethernet_tag: EthernetTagId(0),
+        prefix: EvpnIpPrefixValue::V4(Ipv4Prefix {
+            addr: Ipv4Addr::new(10, 0, 0, 0),
+            len: 33,
+        }),
+        gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        label: MplsLabel::new(100),
+    });
+    let mut evpn_buf = vec![0xBE, 0xEF];
+    assert!(encode_evpn_nlri(&[valid_imet, invalid_t5], &mut evpn_buf).is_err());
+    assert_eq!(evpn_buf, vec![0xBE, 0xEF]);
+
+    // 3. ORF: valid RemoveAll group followed by invalid IPv4 prefix length (> 32).
+    let payload = OrfPayload {
+        when_to_refresh: WhenToRefresh::Immediate,
+        groups: vec![
+            OrfEntryGroup {
+                orf_type: OrfType::AddressPrefix,
+                entries: OrfEntries::AddressPrefix(vec![AddressPrefixOrf {
+                    action: OrfAction::RemoveAll,
+                    match_: OrfMatch::Permit,
+                    sequence: 0,
+                    min_len: 0,
+                    max_len: 0,
+                    prefix: None,
+                }]),
+            },
+            OrfEntryGroup {
+                orf_type: OrfType::AddressPrefix,
+                entries: OrfEntries::AddressPrefix(vec![AddressPrefixOrf {
+                    action: OrfAction::Add,
+                    match_: OrfMatch::Permit,
+                    sequence: 10,
+                    min_len: 0,
+                    max_len: 32,
+                    prefix: Some(Prefix::V4(Ipv4Prefix {
+                        addr: Ipv4Addr::new(10, 0, 0, 0),
+                        len: 33,
+                    })),
+                }]),
+            },
+        ],
+    };
+    let mut orf_buf = vec![0xAB, 0xCD];
+    assert!(encode_route_refresh_orf(&payload, &mut orf_buf).is_err());
+    assert_eq!(orf_buf, vec![0xAB, 0xCD]);
+}

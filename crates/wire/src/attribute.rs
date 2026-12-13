@@ -3369,8 +3369,19 @@ pub(crate) fn encode_path_attributes_iter<'a>(
     four_octet_as: bool,
     add_path_mp: bool,
 ) -> Result<(), EncodeError> {
+    let start = buf.len();
     let mut value_scratch = Vec::new();
-    encode_path_attributes_with_scratch(attrs, buf, four_octet_as, add_path_mp, &mut value_scratch)
+    if let Err(err) = encode_path_attributes_with_scratch(
+        attrs,
+        buf,
+        four_octet_as,
+        add_path_mp,
+        &mut value_scratch,
+    ) {
+        buf.truncate(start);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[expect(
@@ -9958,7 +9969,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_retains_partial_output_before_as_set_error() {
+    fn encoder_truncates_partial_output_before_as_set_error() {
         let attributes = [
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
@@ -9974,10 +9985,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            encoded,
-            [0xaa, attr_flags::TRANSITIVE, attr_type::ORIGIN, 1, 0]
-        );
+        assert_eq!(encoded, [0xaa]);
     }
 
     /// Load-bearing stale-sidecar proof: removing the suppression branch

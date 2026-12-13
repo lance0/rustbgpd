@@ -396,7 +396,8 @@ pub fn encode_route_refresh_orf(
     payload: &OrfPayload,
     buf: &mut impl BufMut,
 ) -> Result<(), crate::error::EncodeError> {
-    buf.put_u8(payload.when_to_refresh.as_u8());
+    let mut encoded = bytes::BytesMut::new();
+    encoded.put_u8(payload.when_to_refresh.as_u8());
     for group in &payload.groups {
         let mut group_buf = bytes::BytesMut::new();
         match &group.entries {
@@ -413,10 +414,11 @@ pub fn encode_route_refresh_orf(
                 value: group_buf.len().to_string(),
             }
         })?;
-        buf.put_u8(group.orf_type.as_u8());
-        buf.put_u16(len);
-        buf.put_slice(&group_buf);
+        encoded.put_u8(group.orf_type.as_u8());
+        encoded.put_u16(len);
+        encoded.put_slice(&group_buf);
     }
+    buf.put_slice(&encoded);
     Ok(())
 }
 

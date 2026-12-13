@@ -1558,8 +1558,17 @@ fn encode_type6_body(r: &EvpnSmet, out: &mut Vec<u8>) -> Result<(), EncodeError>
 /// address family differs from its prefix, an EAD-per-ES route whose
 /// ethernet tag is not `MAX_ET`, or an EAD-per-EVI route whose ethernet
 /// tag is `MAX_ET`, or a Type 6 source/group family or wildcard mismatch.
-/// `buf` may hold a partial encoding after an error and must be discarded.
+/// `buf` is left unchanged on error.
 pub fn encode_evpn_nlri(routes: &[EvpnRoute], buf: &mut Vec<u8>) -> Result<(), EncodeError> {
+    let start = buf.len();
+    if let Err(err) = encode_evpn_nlri_inner(routes, buf) {
+        buf.truncate(start);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn encode_evpn_nlri_inner(routes: &[EvpnRoute], buf: &mut Vec<u8>) -> Result<(), EncodeError> {
     for route in routes {
         let route_type = route.route_type();
         let len_placeholder = buf.len();

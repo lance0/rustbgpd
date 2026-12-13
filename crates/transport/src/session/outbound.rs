@@ -2067,11 +2067,7 @@ impl PeerSession {
                         Some(&ipv4_entry_len(
                             export.add_path_send((Afi::Ipv4, Safi::Unicast)),
                         )),
-                        |chunk| {
-                            export.build_ipv4_body(&[], chunk, &[]).expect(
-                                "IPv4 body withdrawal construction was previously infallible",
-                            )
-                        },
+                        |chunk| export.build_ipv4_body(&[], chunk, &[]),
                     )
                 },
             ) {
@@ -2285,11 +2281,7 @@ impl PeerSession {
                             max_len,
                             "announce",
                             Some(&body_fit),
-                            |chunk| {
-                                export.build_ipv4_body(chunk, &[], attrs).expect(
-                                    "IPv4 body announcement construction was previously infallible",
-                                )
-                            },
+                            |chunk| export.build_ipv4_body(chunk, &[], attrs),
                         )
                     },
                 ) {
@@ -2318,17 +2310,15 @@ impl PeerSession {
                             "announce",
                             Some(&mp_fit),
                             |chunk| {
-                                export
-                                    .build_mp_reach(
-                                        Afi::Ipv4,
-                                        Safi::Unicast,
-                                        next_hop,
-                                        link_local_next_hop,
-                                        base_attrs,
-                                        ReachNlri::Unicast(chunk),
-                                        Ipv4UnicastMode::MpReach,
-                                    )
-                                    .expect("IPv4 MP_REACH construction was previously infallible")
+                                export.build_mp_reach(
+                                    Afi::Ipv4,
+                                    Safi::Unicast,
+                                    next_hop,
+                                    link_local_next_hop,
+                                    base_attrs,
+                                    ReachNlri::Unicast(chunk),
+                                    Ipv4UnicastMode::MpReach,
+                                )
                             },
                         )
                     },
@@ -3475,9 +3465,7 @@ impl PeerSession {
                         )
                     {
                         let kind = if withdrawal { "withdraw" } else { "announce" };
-                        self.send_v4_chunked(rows, max_len, kind, Some(&unicast_len), |chunk| {
-                            build(chunk).expect("validated unicast chunk")
-                        })?
+                        self.send_v4_chunked(rows, max_len, kind, Some(&unicast_len), build)?
                     } else if matches!(
                         slice.phase,
                         OutboundPhase::Announce
@@ -3526,144 +3514,39 @@ impl PeerSession {
         rows: &[usize],
         max_len: usize,
         (family, withdrawal): (&'static str, bool),
-        mut build: impl FnMut(&[usize]) -> Result<UpdateMessage, rustbgpd_wire::EncodeError>,
+        build: impl FnMut(&[usize]) -> Result<UpdateMessage, rustbgpd_wire::EncodeError>,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut next = 0;
-        while next < rows.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(next);
-            }
-            let end = next + sizer.next(&rows[next..], None);
-            let message = build(&rows[next..end]).expect("previously validated family chunk");
-            if sizer.measured_only(Some(&message)) {
-                continue;
-            }
-            if message.encoded_len() > max_len {
-                if end - next == 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = message.encoded_len(),
-                        max = max_len,
-                        "single {family} {} exceeds maximum message length — sending Cease/Out-of-Resources and tearing down",
-                        if withdrawal { "withdrawal" } else { "route" }
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - next, Some(&message));
-                continue;
-            }
-            sizer.accepted(&message, end - next);
-            if let Err(error) = self.enqueue_bulk(&Message::Update(message)) {
-                warn!(
-                    peer = %self.peer_label,
-                    %error,
-                    "failed to send {family} {} UPDATE",
-                    if withdrawal { "withdrawal" } else { "announce" }
-                );
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            next = end;
-        }
-        Ok(next)
+        let kind = if withdrawal { "withdrawal" } else { "route" };
+        self.send_mp_chunked(rows, max_len, family, kind, None, build)
     }
 
     /// Split `entries` into as many wire UPDATEs as needed so each
     /// `build`-produced message fits `max_len`, enqueueing each in order.
-    /// The exact profile builder emits one message regardless of size, so a
-    /// large same-attribute IPv4 group (e.g. 1000 /24s ≈ 4114 bytes) exceeds
-    /// the 4096-byte limit: `enqueue_bulk` would reject it, and that partial
-    /// delivery is never reported back across the RIB/session boundary, so
-    /// the RIB would believe the whole group was advertised. Chunking keeps
-    /// every prefix on the wire. Each chunk is the longest run of entries
-    /// whose encoded bytes fit (see [`ChunkSizer`]); the exact
-    /// `encoded_len()` check still guards every enqueue, and a lone entry
-    /// that cannot fit tears the session down (see below). `kind` names the
-    /// traffic for the failure log. Returns the successful entry count, or
-    /// an error so the caller stops. Used by all four IPv4-unicast paths
-    /// (body/MP announce and withdrawal); the per-family helpers below
-    /// follow the same shape.
+    /// Delegates to [`Self::send_mp_chunked`] so trial-build errors on
+    /// multi-entry chunks shrink the batch instead of panicking, and a lone
+    /// unsendable entry triggers the existing post-commit teardown.
     fn send_v4_chunked<E, F>(
         &mut self,
         entries: &[E],
         max_len: usize,
         kind: &'static str,
         size: Option<Fit<'_, E>>,
-        mut build: F,
+        build: F,
     ) -> Result<usize, ()>
     where
-        F: FnMut(&[E]) -> UpdateMessage,
+        F: FnMut(&[E]) -> Result<UpdateMessage, rustbgpd_wire::EncodeError>,
     {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < entries.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&entries[idx..], size);
-            let msg = build(&entries[idx..end]);
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            let encoded_len = msg.encoded_len();
-            if encoded_len > max_len {
-                if end - idx <= 1 {
-                    // A single entry plus its attributes exceeds the negotiated
-                    // maximum. The RIB has already committed this batch to
-                    // logical Adj-RIB-Out and this local encode failure is
-                    // invisible to the dirty/resync path, so just returning
-                    // would leave the wire permanently behind the RIB with the
-                    // session still Established. Tear the session down instead
-                    // (matching the BGP-LS/VPN chunkers): reconnect rebuilds
-                    // Adj-RIB-Out from scratch, so the peer is visibly unhealthy
-                    // rather than falsely advertised. An intrinsically
-                    // un-sendable route no longer flap-loops here: the RIB's
-                    // exact-export preflight probes encodability before the
-                    // Adj-RIB-Out commit and suppresses such routes as
-                    // peer-unexportable (re-probed on outbound refresh), so
-                    // this branch only fires if the wire encoding diverges
-                    // from that probe.
-                    warn!(
-                        peer = %self.peer_label,
-                        size = encoded_len,
-                        max = max_len,
-                        "single IPv4 {kind} entry exceeds maximum message length — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            if let Err(e) = self.enqueue_bulk(&Message::Update(msg)) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send IPv4 {kind} UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(entries, max_len, "IPv4", kind, size, build)
     }
 
-    /// Fallible size-aware sender for `MP_REACH/MP_UNREACH` families whose
-    /// structured NLRI codec can reject an individual entry (notably
-    /// `FlowSpec`). Chunks are sized from encoded bytes like
-    /// [`Self::send_v4_chunked`]; `size` is `None` for families whose entry
-    /// size is not arithmetic. Both an encoded-size overflow and a
-    /// structured-build error shrink a multi-entry chunk. A single entry
-    /// that still fails is the existing wire/RIB invariant breach: tear the
-    /// session down so it cannot remain Established with logical
-    /// Adj-RIB-Out ahead of the wire. LAN-361 will move that single-entry
-    /// decision before the RIB commit.
+    /// Fallible size-aware sender for UPDATE batches across IPv4 body and
+    /// `MP_REACH`/`MP_UNREACH` families. Chunks are sized from encoded bytes
+    /// (see [`ChunkSizer`]); `size` is `None` for families whose entry size is
+    /// not arithmetic. Both an encoded-size overflow and an encoder error
+    /// (such as a trial batch whose MP attribute exceeds 65,535 bytes) shrink
+    /// a multi-entry chunk. A single entry that still fails is the wire/RIB
+    /// invariant breach: tear the session down so it cannot remain Established
+    /// with logical Adj-RIB-Out ahead of the wire.
     fn send_mp_chunked<E, F>(
         &mut self,
         entries: &[E],
@@ -3687,34 +3570,33 @@ impl PeerSession {
             if sizer.measured_only(candidate.as_ref().ok()) {
                 continue;
             }
-            let needs_smaller = candidate
-                .as_ref()
-                .map_or(true, |message| message.encoded_len() > max_len);
-            if needs_smaller {
-                if end - idx > 1 {
-                    sizer.rejected(end - idx, candidate.as_ref().ok());
-                    continue;
+            let message = match candidate {
+                Ok(message) if message.encoded_len() <= max_len => message,
+                other => {
+                    if end - idx > 1 {
+                        sizer.rejected_build(end - idx, other.as_ref());
+                        continue;
+                    }
+                    match other {
+                        Ok(message) => warn!(
+                            peer = %self.peer_label,
+                            size = message.encoded_len(),
+                            max = max_len,
+                            "single {family} {kind} exceeds maximum message length — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
+                        ),
+                        Err(error) => warn!(
+                            peer = %self.peer_label,
+                            %error,
+                            max = max_len,
+                            "single {family} {kind} cannot be encoded — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
+                        ),
+                    }
+                    self.trigger_outbound_out_of_resources_teardown(
+                        crate::handle::SessionFailureCause::PostCommitInvariant,
+                    );
+                    return Err(());
                 }
-                match candidate {
-                    Ok(message) => warn!(
-                        peer = %self.peer_label,
-                        size = message.encoded_len(),
-                        max = max_len,
-                        "single {family} {kind} exceeds maximum message length — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                    ),
-                    Err(error) => warn!(
-                        peer = %self.peer_label,
-                        %error,
-                        max = max_len,
-                        "single {family} {kind} cannot be encoded — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                    ),
-                }
-                self.trigger_outbound_out_of_resources_teardown(
-                    crate::handle::SessionFailureCause::PostCommitInvariant,
-                );
-                return Err(());
-            }
-            let message = candidate.expect("successful MP build checked above");
+            };
             sizer.accepted(&message, end - idx);
             if let Err(error) = self.enqueue_bulk(&Message::Update(message)) {
                 warn!(peer = %self.peer_label, %error, "failed to send {family} {kind} UPDATE");
@@ -3729,9 +3611,6 @@ impl PeerSession {
 
     /// Send a batch of EVPN announcements as one or more `MP_REACH_NLRI`
     /// UPDATEs, splitting so each encoded message fits `max_len` bytes.
-    /// Chunks are sized from measured bytes per route (see [`ChunkSizer`]).
-    /// Returns an error on send failure so the caller can abort the whole
-    /// route batch the same way the unicast path does.
     fn send_evpn_reach_chunked(
         &mut self,
         profile: &SessionExportProfile,
@@ -3740,65 +3619,19 @@ impl PeerSession {
         routes: &[EvpnRoute],
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_reach(
-                    Afi::L2Vpn,
-                    Safi::Evpn,
-                    next_hop,
-                    None,
-                    base_attrs,
-                    ReachNlri::Evpn(&routes[idx..end]),
-                    Ipv4UnicastMode::Body,
-                )
-                .expect("EVPN MP_REACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    // Single-route oversize: a single EVPN route plus its
-                    // attribute set exceeds the negotiated maximum BGP
-                    // message length. Previously the loop logged + skipped
-                    // and continued, returning `true` — a silent desync
-                    // because RIB has already committed the route to
-                    // Adj-RIB-Out and now believes the peer holds it.
-                    // The caller cannot report this synchronous failure back
-                    // across the RIB/session boundary. Use the established
-                    // Cease/8 hard teardown so the stream cannot remain
-                    // Established with Adj-RIB-Out ahead of the wire.
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single EVPN route exceeds maximum message length — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send EVPN announce UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "EVPN", "route", None, |chunk| {
+            profile.build_mp_reach(
+                Afi::L2Vpn,
+                Safi::Evpn,
+                next_hop,
+                None,
+                base_attrs,
+                ReachNlri::Evpn(chunk),
+                Ipv4UnicastMode::Body,
+            )
+        })
     }
+
     /// Send a batch of EVPN withdrawals as one or more `MP_UNREACH_NLRI`
     /// UPDATEs, splitting so each encoded message fits `max_len` bytes.
     fn send_evpn_unreach_chunked(
@@ -3810,47 +3643,11 @@ impl PeerSession {
         routes: &[EvpnRoute],
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_unreach(afi, safi, UnreachNlri::Evpn(&routes[idx..end]), ipv4_mode)
-                .expect("EVPN MP_UNREACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single EVPN withdrawal exceeds maximum message length — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send EVPN withdrawal UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "EVPN", "withdrawal", None, |chunk| {
+            profile.build_mp_unreach(afi, safi, UnreachNlri::Evpn(chunk), ipv4_mode)
+        })
     }
+
     /// Send a batch of BGP-LS announcements as one or more `MP_REACH_NLRI`
     /// UPDATEs, splitting so each encoded message fits `max_len` bytes.
     fn send_bgpls_reach_chunked(
@@ -3862,55 +3659,19 @@ impl PeerSession {
         profile: &SessionExportProfile,
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_reach(
-                    Afi::BgpLs,
-                    safi,
-                    next_hop,
-                    None,
-                    base_attrs,
-                    ReachNlri::BgpLs(&routes[idx..end]),
-                    Ipv4UnicastMode::Body,
-                )
-                .expect("BGP-LS MP_REACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single BGP-LS route exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send BGP-LS announce UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "BGP-LS", "route", None, |chunk| {
+            profile.build_mp_reach(
+                Afi::BgpLs,
+                safi,
+                next_hop,
+                None,
+                base_attrs,
+                ReachNlri::BgpLs(chunk),
+                Ipv4UnicastMode::Body,
+            )
+        })
     }
+
     /// Send a batch of BGP-LS withdrawals as one or more `MP_UNREACH_NLRI`
     /// UPDATEs, splitting so each encoded message fits `max_len` bytes.
     fn send_bgpls_unreach_chunked(
@@ -3922,47 +3683,11 @@ impl PeerSession {
         profile: &SessionExportProfile,
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_unreach(afi, safi, UnreachNlri::BgpLs(&routes[idx..end]), ipv4_mode)
-                .expect("BGP-LS MP_UNREACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single BGP-LS withdrawal exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send BGP-LS withdrawal UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "BGP-LS", "withdrawal", None, |chunk| {
+            profile.build_mp_unreach(afi, safi, UnreachNlri::BgpLs(chunk), ipv4_mode)
+        })
     }
+
     /// Send a batch of VPNv4/VPNv6 announcements as one or more
     /// `MP_REACH_NLRI` UPDATEs, splitting so each encoded message fits
     /// `max_len` bytes.
@@ -3987,55 +3712,19 @@ impl PeerSession {
         profile: &SessionExportProfile,
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_reach(
-                    afi,
-                    Safi::MplsVpn,
-                    next_hop,
-                    link_local_next_hop,
-                    base_attrs,
-                    ReachNlri::Vpn(&routes[idx..end]),
-                    Ipv4UnicastMode::Body,
-                )
-                .expect("VPN MP_REACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single VPN route exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send VPN announce UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "VPN", "route", None, |chunk| {
+            profile.build_mp_reach(
+                afi,
+                Safi::MplsVpn,
+                next_hop,
+                link_local_next_hop,
+                base_attrs,
+                ReachNlri::Vpn(chunk),
+                Ipv4UnicastMode::Body,
+            )
+        })
     }
+
     /// Send a batch of VPNv4/VPNv6 withdrawals as one or more
     /// `MP_UNREACH_NLRI` UPDATEs, splitting so each encoded message fits
     /// `max_len` bytes.
@@ -4048,47 +3737,11 @@ impl PeerSession {
         profile: &SessionExportProfile,
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_unreach(afi, safi, UnreachNlri::Vpn(&routes[idx..end]), ipv4_mode)
-                .expect("VPN MP_UNREACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single VPN withdrawal exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send VPN withdrawal UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "VPN", "withdrawal", None, |chunk| {
+            profile.build_mp_unreach(afi, safi, UnreachNlri::Vpn(chunk), ipv4_mode)
+        })
     }
+
     /// Send a batch of labeled-unicast announcements as one or more
     /// `MP_REACH_NLRI` UPDATEs, splitting so each encoded message fits
     /// `max_len` bytes. Mirrors the VPN sender minus the RD-prefixed
@@ -4107,55 +3760,19 @@ impl PeerSession {
         profile: &SessionExportProfile,
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_reach(
-                    afi,
-                    Safi::LabeledUnicast,
-                    next_hop,
-                    link_local_next_hop,
-                    base_attrs,
-                    ReachNlri::Labeled(&routes[idx..end]),
-                    Ipv4UnicastMode::Body,
-                )
-                .expect("labeled-unicast MP_REACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single labeled route exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send labeled announce UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "labeled", "route", None, |chunk| {
+            profile.build_mp_reach(
+                afi,
+                Safi::LabeledUnicast,
+                next_hop,
+                link_local_next_hop,
+                base_attrs,
+                ReachNlri::Labeled(chunk),
+                Ipv4UnicastMode::Body,
+            )
+        })
     }
+
     /// Send a batch of labeled-unicast withdrawals as one or more
     /// `MP_UNREACH_NLRI` UPDATEs, splitting so each encoded message fits
     /// `max_len` bytes. RFC 8277 §2.4: the withdraw encoder emits the
@@ -4169,52 +3786,11 @@ impl PeerSession {
         profile: &SessionExportProfile,
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_unreach(
-                    afi,
-                    safi,
-                    UnreachNlri::Labeled(&routes[idx..end]),
-                    ipv4_mode,
-                )
-                .expect("labeled-unicast MP_UNREACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single labeled withdrawal exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send labeled withdrawal UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "labeled", "withdrawal", None, |chunk| {
+            profile.build_mp_unreach(afi, safi, UnreachNlri::Labeled(chunk), ipv4_mode)
+        })
     }
+
     /// Send a batch of RT-Constrain announcements as one or more
     /// `MP_REACH_NLRI` UPDATEs, splitting so each encoded message fits
     /// `max_len` bytes. Mirrors the VPN sender minus label handling.
@@ -4226,55 +3802,19 @@ impl PeerSession {
         routes: &[rustbgpd_wire::RtcNlri],
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_reach(
-                    Afi::Ipv4,
-                    Safi::RtConstrain,
-                    next_hop,
-                    None,
-                    base_attrs,
-                    ReachNlri::Rtc(&routes[idx..end]),
-                    Ipv4UnicastMode::Body,
-                )
-                .expect("RTC MP_REACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single RTC route exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send RTC announce UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "RTC", "route", None, |chunk| {
+            profile.build_mp_reach(
+                Afi::Ipv4,
+                Safi::RtConstrain,
+                next_hop,
+                None,
+                base_attrs,
+                ReachNlri::Rtc(chunk),
+                Ipv4UnicastMode::Body,
+            )
+        })
     }
+
     /// Send a batch of RT-Constrain withdrawals as one or more
     /// `MP_UNREACH_NLRI` UPDATEs, splitting so each encoded message fits
     /// `max_len` bytes.
@@ -4287,46 +3827,9 @@ impl PeerSession {
         routes: &[rustbgpd_wire::RtcNlri],
         max_len: usize,
     ) -> Result<usize, ()> {
-        let mut sizer = ChunkSizer::new(max_len);
-        let mut idx: usize = 0;
-        while idx < routes.len() {
-            if !self.writer_frame_room(max_len)? {
-                return Ok(idx);
-            }
-            let end = idx + sizer.next(&routes[idx..], None);
-            let msg = profile
-                .build_mp_unreach(afi, safi, UnreachNlri::Rtc(&routes[idx..end]), ipv4_mode)
-                .expect("RTC MP_UNREACH construction was previously infallible");
-            if sizer.measured_only(Some(&msg)) {
-                continue;
-            }
-            if msg.encoded_len() > max_len {
-                if end - idx <= 1 {
-                    warn!(
-                        peer = %self.peer_label,
-                        size = msg.encoded_len(),
-                        max = max_len,
-                        "single RTC withdrawal exceeds maximum message length — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
-                    return Err(());
-                }
-                sizer.rejected(end - idx, Some(&msg));
-                continue;
-            }
-            sizer.accepted(&msg, end - idx);
-            let wire_msg = Message::Update(msg);
-            if let Err(e) = self.enqueue_bulk(&wire_msg) {
-                warn!(peer = %self.peer_label, error = %e, "failed to send RTC withdrawal UPDATE");
-                return Err(());
-            }
-            self.config.neighbor_counters.record_update_sent();
-            self.metrics.record_message_sent(&self.peer_label, "update");
-            idx = end;
-        }
-        Ok(idx)
+        self.send_mp_chunked(routes, max_len, "RTC", "withdrawal", None, |chunk| {
+            profile.build_mp_unreach(afi, safi, UnreachNlri::Rtc(chunk), ipv4_mode)
+        })
     }
     // Test-facing compatibility helpers delegate to the same immutable
     // profile preparation used by live emission. They republish first because
@@ -4926,14 +4429,14 @@ mod packing_tests {
                 max_len,
                 "announce",
                 Some(&ipv4_entry_len(add_path)),
-                |chunk| profile.build_ipv4_body(chunk, &[], &attrs).unwrap(),
+                |chunk| profile.build_ipv4_body(chunk, &[], &attrs),
             ),
             Wire::V4Withdraw => session.send_v4_chunked(
                 &v4_entries(rows, lengths, add_path),
                 max_len,
                 "withdraw",
                 Some(&ipv4_entry_len(add_path)),
-                |chunk| profile.build_ipv4_body(&[], chunk, &[]).unwrap(),
+                |chunk| profile.build_ipv4_body(&[], chunk, &[]),
             ),
             Wire::V6Announce => session.send_mp_chunked(
                 &v6_entries(rows, lengths, add_path),
@@ -5463,6 +4966,214 @@ mod packing_tests {
             assert_eq!(sent, Err(()));
             assert!(session.writer_bulk_tx.is_none(), "torn down");
             assert_eq!(builds, expected, "{rows} rows");
+        }
+    }
+
+    #[tokio::test]
+    async fn bgpls_batch_exceeding_65535_bytes_splits_without_panicking() {
+        let attrs = base_attrs();
+        let mp_attrs = &attrs[..2];
+        let routes: Vec<rustbgpd_wire::bgpls::BgpLsNlri> = (0..40_u32)
+            .map(|i| {
+                let mut payload = vec![0xAB; 1_996];
+                payload[..4].copy_from_slice(&i.to_be_bytes());
+                rustbgpd_wire::bgpls::BgpLsNlri::try_new(
+                    rustbgpd_wire::bgpls::BgpLsNlriType::Node,
+                    None,
+                    bytes::Bytes::from(payload),
+                )
+                .expect("2000-byte BGP-LS NLRI fits")
+            })
+            .collect();
+
+        for extended in [false, true] {
+            // Announce
+            let (mut session, mut server, profile) =
+                connected((Afi::BgpLs, Safi::BgpLs), false, extended).await;
+            let max_len = profile.max_message_len();
+            let sent = session.send_bgpls_reach_chunked(
+                Safi::BgpLs,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                mp_attrs,
+                &routes,
+                &profile,
+                max_len,
+            );
+            assert_eq!(sent, Ok(routes.len()), "announce extended={extended}");
+            let frames = sent_frames(&session, &mut server).await;
+            assert!(
+                frames.len() >= 2,
+                "batch >65,535 bytes must split across multiple frames: {frames:?}"
+            );
+            assert!(
+                frames.iter().all(|&len| len <= max_len),
+                "announce extended={extended}: {frames:?}"
+            );
+
+            // Withdraw
+            let (mut session, mut server, profile) =
+                connected((Afi::BgpLs, Safi::BgpLs), false, extended).await;
+            let max_len = profile.max_message_len();
+            let sent = session.send_bgpls_unreach_chunked(
+                Afi::BgpLs,
+                Safi::BgpLs,
+                Ipv4UnicastMode::Body,
+                &routes,
+                &profile,
+                max_len,
+            );
+            assert_eq!(sent, Ok(routes.len()), "withdraw extended={extended}");
+            let frames = sent_frames(&session, &mut server).await;
+            assert!(
+                frames.len() >= 2,
+                "batch >65,535 bytes must split across multiple frames: {frames:?}"
+            );
+            assert!(
+                frames.iter().all(|&len| len <= max_len),
+                "withdraw extended={extended}: {frames:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn evpn_batch_exceeding_65535_bytes_splits_without_panicking() {
+        let attrs = base_attrs();
+        let mp_attrs = &attrs[..2];
+        // One small MAC-only route followed by 1,900 MAC+IPv6 routes (~97 KB total):
+        // the initial sizing probe measures 35 bytes and estimates >65,535 bytes on
+        // the next trial when extended messages are enabled.
+        let large = IpAddr::V6("2001:db8::1".parse().unwrap());
+        let mut routes = Vec::with_capacity(1_901);
+        routes.push(evpn_route(0, None));
+        for i in 1..=1_900_u32 {
+            routes.push(evpn_route(i, Some(large)));
+        }
+
+        for extended in [false, true] {
+            let (mut session, mut server, profile) =
+                connected((Afi::L2Vpn, Safi::Evpn), false, extended).await;
+            let max_len = profile.max_message_len();
+            let sent = session.send_evpn_reach_chunked(
+                &profile,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                mp_attrs,
+                &routes,
+                max_len,
+            );
+            assert_eq!(sent, Ok(routes.len()), "announce extended={extended}");
+            let frames = sent_frames(&session, &mut server).await;
+            assert!(
+                frames.len() >= 2,
+                "batch >65,535 bytes must split across multiple frames: {frames:?}"
+            );
+            assert!(
+                frames.iter().all(|&len| len <= max_len),
+                "announce extended={extended}: {frames:?}"
+            );
+
+            let (mut session, mut server, profile) =
+                connected((Afi::L2Vpn, Safi::Evpn), false, extended).await;
+            let max_len = profile.max_message_len();
+            let sent = session.send_evpn_unreach_chunked(
+                &profile,
+                Afi::L2Vpn,
+                Safi::Evpn,
+                Ipv4UnicastMode::Body,
+                &routes,
+                max_len,
+            );
+            assert_eq!(sent, Ok(routes.len()), "withdraw extended={extended}");
+            let frames = sent_frames(&session, &mut server).await;
+            assert!(
+                frames.len() >= 2,
+                "batch >65,535 bytes must split across multiple frames: {frames:?}"
+            );
+            assert!(
+                frames.iter().all(|&len| len <= max_len),
+                "withdraw extended={extended}: {frames:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vpn_batch_exceeding_65535_bytes_splits_without_panicking() {
+        let attrs = base_attrs();
+        let mp_attrs = &attrs[..2];
+        let label = rustbgpd_wire::MplsLabelEntry::try_new(100, 0, true).unwrap();
+        let rd = RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]);
+        // One /0 VPNv6 route (12 bytes) followed by 2,500 /128 VPNv6 routes (28 bytes each,
+        // ~70 KB total): trial build exceeds 65,535 bytes on extended-message sessions.
+        let mut routes = Vec::with_capacity(2_501);
+        routes.push(rustbgpd_wire::VpnNlriEntry {
+            path_id: 0,
+            nlri: rustbgpd_wire::VpnNlri {
+                labels: vec![label],
+                route_distinguisher: rd,
+                prefix: rustbgpd_wire::VpnPrefix::V6 {
+                    addr: Ipv6Addr::UNSPECIFIED,
+                    len: 0,
+                },
+            },
+        });
+        for i in 1..=2_500_u32 {
+            routes.push(rustbgpd_wire::VpnNlriEntry {
+                path_id: 0,
+                nlri: rustbgpd_wire::VpnNlri {
+                    labels: vec![label],
+                    route_distinguisher: rd,
+                    prefix: rustbgpd_wire::VpnPrefix::V6 {
+                        addr: Ipv6Addr::from((0x2001_0db8_u128 << 96) | u128::from(i)),
+                        len: 128,
+                    },
+                },
+            });
+        }
+
+        for extended in [false, true] {
+            let (mut session, mut server, profile) =
+                connected((Afi::Ipv6, Safi::MplsVpn), false, extended).await;
+            let max_len = profile.max_message_len();
+            let sent = session.send_vpn_reach_chunked(
+                Afi::Ipv6,
+                IpAddr::V6("2001:db8::1".parse().unwrap()),
+                None,
+                mp_attrs,
+                &routes,
+                &profile,
+                max_len,
+            );
+            assert_eq!(sent, Ok(routes.len()), "announce extended={extended}");
+            let frames = sent_frames(&session, &mut server).await;
+            assert!(
+                frames.len() >= 2,
+                "batch >65,535 bytes must split across multiple frames: {frames:?}"
+            );
+            assert!(
+                frames.iter().all(|&len| len <= max_len),
+                "announce extended={extended}: {frames:?}"
+            );
+
+            let (mut session, mut server, profile) =
+                connected((Afi::Ipv6, Safi::MplsVpn), false, extended).await;
+            let max_len = profile.max_message_len();
+            let sent = session.send_vpn_unreach_chunked(
+                Afi::Ipv6,
+                Safi::MplsVpn,
+                Ipv4UnicastMode::Body,
+                &routes,
+                &profile,
+                max_len,
+            );
+            assert_eq!(sent, Ok(routes.len()), "withdraw extended={extended}");
+            let frames = sent_frames(&session, &mut server).await;
+            assert!(
+                frames.len() >= 2,
+                "batch >65,535 bytes must split across multiple frames: {frames:?}"
+            );
+            assert!(
+                frames.iter().all(|&len| len <= max_len),
+                "withdraw extended={extended}: {frames:?}"
+            );
         }
     }
 }
