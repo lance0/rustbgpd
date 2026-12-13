@@ -105,11 +105,10 @@ pub struct UpdateValidationOptions {
     /// capability 77 negotiation. IPv4 also requires Extended Next Hop and
     /// `allow_ipv4_link_local_mp_reach_next_hop` to be set.
     pub link_local_next_hop: bool,
-    /// Permit a 32-octet unicast next hop whose global half is unspecified
-    /// (`::`) and whose second half is link-local, as BIRD sends by default on
-    /// link-local sessions (RFC 2545 §3 32-octet form). Set this only on a
-    /// scoped link-local session, which supplies the interface for the
-    /// link-local address. IPv4 also requires
+    /// Permit `::` followed by a link-local address in the 32-octet unicast
+    /// form (RFC 2545 §3) or the 48-octet `VPNv6` form (RFC 4659 §3.2.1.1).
+    /// Set this only on a scoped link-local session, which supplies the
+    /// interface for the link-local address. IPv4 unicast also requires
     /// `allow_ipv4_link_local_mp_reach_next_hop`. A bare `::`, or `::` with a
     /// non-link-local second half, stays invalid.
     pub allow_scoped_unspecified_link_local_next_hop: bool,
@@ -208,8 +207,9 @@ pub fn validate_update_attributes_with_context(
                     && (mp.afi != crate::capability::Afi::Ipv4 || allow_link_local_primary);
                 let unspecified_with_link_local = options
                     .allow_scoped_unspecified_link_local_next_hop
-                    && mp.safi == Safi::Unicast
-                    && (mp.afi == crate::capability::Afi::Ipv6 || allow_link_local_primary);
+                    && (allow_link_local_primary
+                        || (mp.afi == crate::capability::Afi::Ipv6
+                            && matches!(mp.safi, Safi::Unicast | Safi::MplsVpn)));
                 check_mp_reach_next_hop(
                     mp.next_hop,
                     mp.link_local_next_hop,
@@ -343,8 +343,8 @@ fn check_next_hop(addr: std::net::Ipv4Addr) -> Result<(), UpdateError> {
 ///
 /// `addr` is the global next-hop (always present in any non-FlowSpec
 /// `MP_REACH`). `link_local` is the optional second-16-byte
-/// component carried only when the on-wire NH-Len is 32 (RFC 4760
-/// §3 / RFC 2545 §3 — the IPv6-with-link-local form). When present,
+/// component of the 32-octet IPv6 or 48-octet RD-prefixed VPN
+/// next hop (RFC 2545 §3, RFC 4659 §3.2.1.1). When present,
 /// it MUST be in `fe80::/10`; otherwise the peer is sending a
 /// malformed `MP_REACH` and we reject with subcode 8 rather than
 /// accepting a non-link-local second segment into the receive path
@@ -894,9 +894,20 @@ mod tests {
         assert!(check(&ipv6, scoped(false)).is_ok());
         let ipv4 = attrs(Afi::Ipv4, Safi::Unicast, "::", Some("fe80::2"));
         assert!(check(&ipv4, scoped(true)).is_ok());
-        // Rejected without the opt-in, for IPv4 without Extended Next Hop
-        // context, for other SAFIs, and without a link-local second half.
+        // RFC 4659 §3.2.1.1: VPNv6 has two RD-prefixed addresses.
+        let vpn6 = attrs(Afi::Ipv6, Safi::MplsVpn, "::", Some("fe80::2"));
+        assert!(check(&vpn6, scoped(false)).is_ok());
         let rejected = [
+            (vpn6, UpdateValidationOptions::default()),
+            (attrs(Afi::Ipv6, Safi::MplsVpn, "::", None), scoped(false)),
+            (
+                attrs(Afi::Ipv6, Safi::MplsVpn, "::", Some("2001:db8::2")),
+                scoped(false),
+            ),
+            (
+                attrs(Afi::Ipv4, Safi::MplsVpn, "::", Some("fe80::2")),
+                scoped(true),
+            ),
             (ipv6.clone(), UpdateValidationOptions::default()),
             (ipv4, scoped(false)),
             (

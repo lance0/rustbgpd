@@ -69,6 +69,51 @@ async fn begin(manager: &mut BmpManager, replay: &Arc<BmpReplay>) {
         .await;
 }
 
+async fn reset(manager: &mut BmpManager, replay: &Arc<BmpReplay>) -> bool {
+    let (ack, mut answer) = mpsc::channel(1);
+    manager
+        .handle_event(&BmpEvent::OutboundReplayReset {
+            peer_info: outbound_info(),
+            replay: Arc::clone(replay),
+            reply: ack,
+        })
+        .await;
+    answer.try_recv().unwrap()
+}
+
+#[tokio::test]
+async fn explicit_replay_cannot_reset_a_replaced_or_ended_session() {
+    for replacement in [false, true] {
+        let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+        manager.handle_event(&peer_up()).await;
+        receivers[0].try_recv().unwrap();
+        let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+        begin(&mut manager, &replay).await;
+        assert!(enrolled.await.unwrap());
+        complete(&mut manager, &replay).await;
+        assert!(
+            receivers[0].try_recv().is_err(),
+            "enrollment alone cannot certify a view"
+        );
+        let event = if replacement {
+            peer_up()
+        } else {
+            BmpEvent::PeerDown {
+                peer_info: sample_peer_info(),
+                reason: crate::PeerDownReason::RemoteNoNotification,
+            }
+        };
+        manager.handle_event(&event).await;
+        assert_eq!(
+            receivers[0].try_recv().unwrap()[5],
+            if replacement { 3 } else { 2 }
+        );
+        assert!(!reset(&mut manager, &replay).await);
+        complete(&mut manager, &replay).await;
+        assert!(receivers[0].try_recv().is_err());
+    }
+}
+
 async fn complete(manager: &mut BmpManager, replay: &Arc<BmpReplay>) {
     manager
         .handle_event(&BmpEvent::OutboundReplayComplete {
@@ -98,6 +143,7 @@ async fn explicit_replay_resets_only_outbound_collectors_and_preserves_v3_v4_fra
     let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
     begin(&mut manager, &replay).await;
     assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
     for index in [0, 2] {
         let reset = receivers[index].try_recv().unwrap();
         assert_eq!(reset[0], if index == 0 { 3 } else { 4 });
@@ -175,6 +221,7 @@ async fn explicit_replay_cancel_or_replaced_peer_up_suppresses_completion() {
         let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
         begin(&mut manager, &replay).await;
         assert!(enrolled.await.unwrap());
+        assert!(reset(&mut manager, &replay).await);
         receivers[0].try_recv().unwrap();
         receivers[0].try_recv().unwrap();
         if replace_peer {
@@ -202,6 +249,7 @@ async fn explicit_replay_reconnect_suppresses_only_replaced_collector_generation
     let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
     begin(&mut manager, &replay).await;
     assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
     for receiver in &mut receivers {
         receiver.try_recv().unwrap();
         receiver.try_recv().unwrap();
@@ -230,6 +278,32 @@ async fn explicit_replay_reconnect_suppresses_only_replaced_collector_generation
 }
 
 #[tokio::test]
+async fn explicit_replay_does_not_reset_a_collector_that_reconnected_after_enrollment() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    manager.handle_event(&peer_up()).await;
+    receivers[0].try_recv().unwrap();
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    let (replacement_tx, mut replacement_rx) = mpsc::channel(16);
+    let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
+    manager.handle_collector_connected(0, collector_addr(0), replacement_tx, bootstrap_tx);
+    let bootstrap = bootstrap_rx.await.unwrap();
+    manager.handle_bootstrap_complete(0, bootstrap.generation);
+
+    assert!(!reset(&mut manager, &replay).await);
+    complete(&mut manager, &replay).await;
+    assert!(
+        replacement_rx.try_recv().is_err(),
+        "the new connection was never enrolled"
+    );
+    assert!(
+        !replay.cancel_and_check_view_reset(),
+        "no view was cleared, so none is reported"
+    );
+}
+
+#[tokio::test]
 async fn explicit_replay_expiry_after_enrollment_suppresses_terminal() {
     let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
     manager.handle_event(&peer_up()).await;
@@ -237,6 +311,7 @@ async fn explicit_replay_expiry_after_enrollment_suppresses_terminal() {
     let (replay, enrolled) = BmpReplay::new(Duration::from_millis(100));
     begin(&mut manager, &replay).await;
     assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
     receivers[0].try_recv().unwrap();
     receivers[0].try_recv().unwrap();
     // BmpReplay deliberately uses a wall-clock deadline, independently of Tokio time.
@@ -264,7 +339,8 @@ async fn explicit_replay_reset_failure_rejects_without_survivors_and_keeps_healt
         };
         let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
         begin(&mut manager, &replay).await;
-        assert_eq!(enrolled.await.unwrap(), healthy);
+        assert!(enrolled.await.unwrap());
+        assert_eq!(reset(&mut manager, &replay).await, healthy);
         assert!(failed.try_recv().is_ok());
         assert!(failed.try_recv().is_err());
         complete(&mut manager, &replay).await;
@@ -323,6 +399,7 @@ async fn same_address_neighbors_keep_their_own_peer_up_and_replay() {
     let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
     begin(&mut manager, &replay).await;
     assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
     let _reset = receivers[0].try_recv().unwrap();
     assert_eq!(receivers[0].try_recv().unwrap(), first_cached);
 

@@ -24,6 +24,10 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   `LargeCommunities`, `LargeCommunitiesPartial`, or `ClusterList` attribute
   (matching `Ipv6ExtendedCommunities` and RFC 7606 / RFC 8092). No Rust type
   or function signature changed.
+- `UpdateValidationOptions::allow_scoped_unspecified_link_local_next_hop` now
+  also accepts the 48-octet VPNv6 pair with an unspecified first address and
+  a link-local second address (RFC 4659 §3.2.1.1). The default remains strict.
+  Enable this only on scoped link-local sessions.
 - **Breaking (wire behavior):** `FlowSpec` numeric and bitmask operators now
   treat the first operator's AND bit as unset on decode and never emit it on
   encode, as RFC 8955 §4.2.1.1 and §4.2.1.2 require. `NumericMatch::and_bit`
