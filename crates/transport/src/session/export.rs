@@ -135,6 +135,8 @@ thread_local! {
     pub(super) static EXACT_BATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static REUSED_EXACT_LENGTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
+    pub(super) static WIRE_HOP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// IPv6 next-hop fallback warnings emitted on this thread, so a test can
     /// pin the warning count without depending on tracing callsite interest,
     /// which is process-wide.
@@ -2070,8 +2072,7 @@ impl DroppedIpv6NextHops {
             update_group,
             %first_prefix,
             routes,
-            "export policy set IPv6 next-hop for classic IPv4 NLRI; \
-             requires Extended Next Hop (RFC 8950) — using default next-hop instead"
+            "{}", rustbgpd_rib::update::IPV6_NEXT_HOP_FALLBACK
         );
     }
 }
@@ -2518,6 +2519,25 @@ impl ExactExportSnapshot for SessionExportProfile {
 
     fn generation(&self) -> u64 {
         SessionExportProfile::generation(self)
+    }
+
+    fn unicast_wire_next_hop(
+        &self,
+        route: &Route,
+        action: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> Option<IpAddr> {
+        #[cfg(test)]
+        WIRE_HOP_READS.set(WIRE_HOP_READS.get() + 1);
+        match self.prepare_unicast_candidate(route, action).ok()? {
+            PreparedUnicastCandidate::Mp { next_hop, .. } => Some(next_hop),
+            PreparedUnicastCandidate::Ipv4Body { attrs, .. } => attrs.iter().find_map(|attr| {
+                if let PathAttribute::NextHop(ip) = attr {
+                    Some(IpAddr::V4(*ip))
+                } else {
+                    None
+                }
+            }),
+        }
     }
 
     fn unicast_next_hop_actions_equal(

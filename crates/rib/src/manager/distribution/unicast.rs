@@ -19,6 +19,34 @@ use crate::PeerId;
 use crate::injection_lease::{InjectedKey, LeaseGeneration};
 use crate::update::InjectOutcome;
 
+fn explained_next_hop(
+    route: &crate::Route,
+    action: Option<&rustbgpd_policy::NextHopAction>,
+    snapshot: Option<&dyn crate::update::ExactExportSnapshot>,
+    gates: &mut Vec<crate::update::ExportGateStep>,
+) -> IpAddr {
+    if matches!(route.prefix, Prefix::V4(_))
+        && route.next_hop.is_ipv6()
+        && let Some(hop) = snapshot.and_then(|profile| profile.unicast_wire_next_hop(route, action))
+    {
+        if hop.is_ipv4()
+            && matches!(
+                action,
+                Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V6(_)))
+            )
+        {
+            gates.push(crate::update::ExportGateStep {
+                gate: "next_hop",
+                code: "ipv6_next_hop_fallback",
+                verdict: crate::update::ExportGateVerdict::Pass,
+                detail: crate::update::IPV6_NEXT_HOP_FALLBACK.to_string(),
+            });
+        }
+        return hop;
+    }
+    route.next_hop
+}
+
 /// Gate code and message for an export-policy deny.
 ///
 /// ADR-0112: a rejection by the reserved internal deny is a *missing* operator
@@ -1869,13 +1897,12 @@ impl RibManager {
             }
         }
 
-        let mut next_hop = best.next_hop;
-        if let Some(rustbgpd_policy::NextHopAction::Specific(addr)) =
-            explain.modifications.set_next_hop.clone()
-        {
-            next_hop = addr;
-        }
-        explain.next_hop = Some(next_hop);
+        explain.next_hop = Some(explained_next_hop(
+            &post_policy_candidate,
+            post_policy_action.as_ref(),
+            snapshot,
+            &mut explain.gates,
+        ));
         explain
     }
 
@@ -3276,11 +3303,16 @@ impl RibManager {
                     target.explain_snapshot(),
                 )
             });
-        if let Some(trace) = target.trace() {
-            trace.staged_next_hop = Some(match nh_action {
-                Some(rustbgpd_policy::NextHopAction::Specific(addr)) => addr,
-                _ => modified.next_hop,
-            });
+        if let super::ExportTarget::Explain {
+            trace, snapshot, ..
+        } = target
+        {
+            trace.staged_next_hop = Some(explained_next_hop(
+                &modified,
+                nh_action.as_ref(),
+                *snapshot,
+                &mut trace.gates,
+            ));
             trace.staged_path_id = modified.path_id;
             trace.suppressed_identical = !changed;
             if changed {

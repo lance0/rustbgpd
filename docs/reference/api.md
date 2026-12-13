@@ -2204,6 +2204,14 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 ### List advertised routes (Adj-RIB-Out)
 
+When export policy sets an IPv6 next hop on IPv4 unicast but the session
+did not negotiate Extended Next Hop (RFC 8950), both the list and
+`ExplainAdvertisedRoute` show the default IPv4 next hop sent instead: the
+local address for ordinary eBGP or the stored `NEXT_HOP` for iBGP and
+route-server clients. A route injected with next hop `0.0.0.0` uses the
+local address on every session. The `ipv6_next_hop_fallback` step explains
+why the next hop differs from the policy action.
+
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{"neighbor_address": "10.0.0.2"}' \
@@ -4018,7 +4026,7 @@ a route for the prefix.
 | `family_suppressed:<reason>` | Withheld | The session negotiated the family but withholds it from export, for example `family_suppressed:missing_ipv6_next_hop` for eBGP IPv6 unicast without an IPv6 next hop. A reload that supplies `local_ipv6_nexthop` restores it. |
 | `family_not_negotiated` | Withheld | The session did not negotiate the route's family. This takes precedence over any pending reason. |
 | `not_selected` | Withheld | Another path is this peer's selected route, or the route ranks beyond the peer's Add-Path `send_max`. |
-| `export_policy` | Withheld | Export policy, or the RFC 8212 default deny, rejects the route; for a per-client-best peer, the policy denies every candidate. |
+| `export_policy` | Withheld | Export policy or the RFC 8212 default deny rejects the route. For per-client best, `explain_code=per_client_none_exportable` can mean other paths were suppressed but the injected route reached policy and was denied (`export_policy`), or the injected route itself was stopped before policy (`export_rule`). |
 | `outbound_prefix_limit` | Withheld | The peer's outbound prefix limit is reached. |
 | `exact_export_rejected:<reason>` | Withheld | The session's encoder refuses the route's exact wire form, for example `exact_export_rejected:missing_ipv6_next_hop`. A bare `exact_export_rejected` means a fresh probe no longer reproduces the refusal. |
 | `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, `NO_EXPORT`, route-server control communities, LLGR, an ORF filter, OTC or conditional advertisement. For per-client best, `per_client_none_exportable` means some paths were suppressed before ranking and none of the ranked paths passed. |

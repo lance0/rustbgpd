@@ -879,6 +879,10 @@ pub struct ExactExportResult {
     pub generation: u64,
 }
 
+/// Shared by the live transport warning and the export explanation.
+pub const IPV6_NEXT_HOP_FALLBACK: &str = "export policy set IPv6 next-hop for classic IPv4 NLRI; \
+     requires Extended Next Hop (RFC 8950) — using default next-hop instead";
+
 /// Immutable exact-export view captured once for a whole outbound envelope.
 ///
 /// `as_any` is intentionally part of the contract: the transport must verify
@@ -890,6 +894,16 @@ pub trait ExactExportSnapshot: Any + Send + Sync {
 
     /// Monotonic generation of the immutable session export profile.
     fn generation(&self) -> u64;
+
+    /// Resolve the primary next hop of a staged route for operator reads.
+    /// `None` means no wire form is available; retain the staged value.
+    fn unicast_wire_next_hop(
+        &self,
+        _route: &Route,
+        _action: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> Option<IpAddr> {
+        None
+    }
 
     /// Compare unicast next-hop actions under this immutable profile after
     /// route fields compare equal. Failed preparation cannot prove equality.
