@@ -422,17 +422,22 @@ fn check_source_departure_with_grace(grace_first: bool) {
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
 
     let mut withdrawals = 0usize;
+    let mut total_eors = 0usize;
     let mut drain_checking_order = |out: &mut mpsc::Receiver<OutboundRouteUpdate>,
                                     expect_eor: bool| {
-        let mut eors = 0;
+        let before = total_eors;
         while let Ok(u) = out.try_recv().map(delivered) {
             for _ in u.unicast_withdrawals() {
-                assert_eq!(eors, 0, "withdrawal after EoR");
+                assert_eq!(total_eors, 0, "withdrawal after EoR");
                 withdrawals += 1;
             }
-            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+            total_eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
         }
-        assert_eq!(eors, usize::from(expect_eor), "grace_first={grace_first}");
+        assert_eq!(
+            total_eors - before,
+            usize::from(expect_eor),
+            "grace_first={grace_first}"
+        );
     };
     if grace_first {
         m.expire_eor_grace(deadline);
@@ -472,17 +477,22 @@ fn check_owed_keys_with_grace(grace_first: bool) {
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::OwedKeys));
 
     let mut route_seen = false;
-    let drain =
+    let mut total_eors = 0usize;
+    let mut drain =
         |out: &mut mpsc::Receiver<OutboundRouteUpdate>, expect_eor: bool, route_seen: &mut bool| {
-            let mut eors = 0;
+            let before = total_eors;
             while let Ok(u) = out.try_recv().map(delivered) {
                 if u.announce.iter().any(|r| r.prefix == v4_prefix(7)) {
-                    assert_eq!(eors, 0, "route after EoR");
+                    assert_eq!(total_eors, 0, "route after EoR");
                     *route_seen = true;
                 }
-                eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+                total_eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
             }
-            assert_eq!(eors, usize::from(expect_eor), "grace_first={grace_first}");
+            assert_eq!(
+                total_eors - before,
+                usize::from(expect_eor),
+                "grace_first={grace_first}"
+            );
         };
     if grace_first {
         m.expire_eor_grace(deadline);
@@ -550,16 +560,17 @@ fn check_writer_with_source_departure(writer_first: bool) {
     assert!(m.eor_holds(TARGET, V4).contains(EorHold::SourceDeparture));
 
     let mut withdrawals = 0usize;
+    let mut total_eors = 0usize;
     let mut drain_with_order = |out: &mut mpsc::Receiver<OutboundRouteUpdate>| {
-        let mut eors = 0;
+        let before = total_eors;
         while let Ok(u) = out.try_recv().map(delivered) {
             for _ in u.unicast_withdrawals() {
-                assert_eq!(eors, 0, "withdrawal after EoR");
+                assert_eq!(total_eors, 0, "withdrawal after EoR");
                 withdrawals += 1;
             }
-            eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
+            total_eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
         }
-        eors
+        total_eors - before
     };
     if writer_first {
         drop(permits);
@@ -746,6 +757,7 @@ fn check_initial_replay_replacement_session() {
             m.advance_pending_initial_registration();
             while let Ok(u) = new_out.try_recv().map(delivered) {
                 for r in u.announce.iter() {
+                    assert_eq!(eors, 0, "route after EoR");
                     announced.insert(r.prefix);
                 }
                 eors += u.end_of_rib.iter().filter(|&&f| f == V4).count();
@@ -784,17 +796,22 @@ fn check_evpn_feed_with_grace_test_only(grace_first: bool) {
     assert!(m.eor_holds(peer, EVPN).contains(EorHold::EvpnFeed));
 
     let mut evpn_seen = false;
-    let drain =
+    let mut total_eors = 0usize;
+    let mut drain =
         |out: &mut mpsc::Receiver<OutboundRouteUpdate>, expect_eor: bool, evpn_seen: &mut bool| {
-            let mut eors = 0;
+            let before = total_eors;
             while let Ok(u) = out.try_recv().map(delivered) {
                 if !u.evpn_announce.is_empty() {
-                    assert_eq!(eors, 0, "EVPN route after EoR");
+                    assert_eq!(total_eors, 0, "EVPN route after EoR");
                     *evpn_seen = true;
                 }
-                eors += u.end_of_rib.iter().filter(|&&f| f == EVPN).count();
+                total_eors += u.end_of_rib.iter().filter(|&&f| f == EVPN).count();
             }
-            assert_eq!(eors, usize::from(expect_eor), "grace_first={grace_first}");
+            assert_eq!(
+                total_eors - before,
+                usize::from(expect_eor),
+                "grace_first={grace_first}"
+            );
         };
     if grace_first {
         m.expire_eor_grace(deadline);
