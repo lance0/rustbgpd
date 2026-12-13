@@ -760,6 +760,11 @@ impl PeerSession {
     /// Disarm on successful repair or teardown. A pending Up that never
     /// made it to the channel is a drop; merely delaying one is not.
     pub(super) fn clear_bmp_stream_repair(&mut self) {
+        // A losing collision candidate shares the primary's peer label.
+        // Only the session that raised the gauge may clear it.
+        if !self.bmp_stream_diverged {
+            return;
+        }
         if self.bmp_peer_up_pending() {
             let reason = if self
                 .bmp_tx

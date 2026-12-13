@@ -1373,9 +1373,7 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
-        if self.bmp_stream_diverged {
-            self.clear_bmp_stream_repair();
-        }
+        self.clear_bmp_stream_repair();
         self.abandon_bmp_peer_down();
         self.close_bmp_epoch();
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -3054,13 +3052,10 @@ impl PeerSession {
     /// (`RouteMonitoring`, `StatsReport`): never blocks and never
     /// backpressures the session (ADR-0041/0097 posture). A full
     /// channel drops the event and bumps `bmp_source_drops_total` —
-    /// but a dropped `RouteMonitoring` additionally latches
-    /// `bmp_stream_diverged`, because the mirrored traffic did flow and
-    /// the collectors' live-only rib-in/rib-out views would otherwise
-    /// be silently wrong forever. The pending divergence is repaired
-    /// (forced PeerDown/PeerUp reset) ahead of the next emission, or
-    /// from the run loop's `bmp_repair_timer` arm if the session goes
-    /// quiet first. Lifecycle events use the epoch helpers below.
+    /// a lost mirror on a published stream also requires a Down/Up
+    /// reset. Before the first Up there is no stream to reset: collectors
+    /// cannot detect those gaps. Retry before the next emission or on
+    /// `bmp_repair_timer` if the session goes quiet.
     fn emit_bmp_event(&mut self, event: BmpEvent) {
         let Some(tx) = self.bmp_tx.clone() else {
             return;
@@ -3278,13 +3273,14 @@ impl PeerSession {
     fn mark_bmp_stream_diverged(&mut self) {
         self.cancel_outbound_replay();
         if !self.bmp_stream_diverged {
-            warn!(
-                peer = %self.peer_label,
-                "BMP event channel busy; deferring peer state until it drains"
-            );
+            self.bmp_stream_diverged = true;
+            self.metrics.set_bmp_stream_diverged(&self.peer_label, true);
+            if self.bmp_peer_up_pending() {
+                warn!(peer = %self.peer_label, "BMP Peer Up pending; route mirrors will be skipped until it is queued");
+            } else {
+                warn!(peer = %self.peer_label, "BMP route mirror dropped; the incomplete live view will be reset");
+            }
         }
-        self.bmp_stream_diverged = true;
-        self.metrics.set_bmp_stream_diverged(&self.peer_label, true);
         self.bmp_repair_timer = Some(Box::pin(tokio::time::sleep(BMP_STREAM_REPAIR_RETRY)));
     }
 
@@ -3308,6 +3304,7 @@ impl PeerSession {
                 return false;
             }
             self.bmp_epoch = None;
+            info!(peer = %self.peer_label, "BMP Peer Down queued to reset the incomplete live view");
         }
         let Ok(permit) = tx.try_reserve() else {
             return false;

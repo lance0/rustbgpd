@@ -1882,9 +1882,16 @@ If the shared BMP queue fills as a BGP session comes up, routing starts
 without waiting for Peer Up. The daemon retries Peer Up on the next mirror
 or after one second, behind any previous Peer Down. Until then it skips and
 counts that session's route mirrors and statistics, and refuses `replay-out`.
-Retry after `bmp_stream_diverged` clears. Missed routes are not replayed
-automatically. If the session ends first, collectors see neither Peer Up nor
-Peer Down for it. Loc-RIB monitoring remains independent.
+Peer Up can stay pending as long as other sessions keep the queue full.
+Collectors see no reset for these missed updates. If the session ends first,
+they see neither Peer Up nor Peer Down. Loc-RIB monitoring remains independent.
+
+Once `bmp_stream_diverged` clears, check `bmp_source_drops_total` for losses.
+To rebuild Adj-RIB-In, discard the incomplete view at the collector and run
+`rbgp neighbor 10.0.0.2 refresh-in` for a peer that negotiated Route Refresh.
+This asks the peer to reannounce its routes. The collector sees the incoming
+UPDATEs; command success does not mean the replay finished. Watch for further
+drops during the refresh. `replay-out` rebuilds only the outbound view.
 
 During coordinated shutdown, the BMP manager first queues final Peer Down
 messages. Connected clients drain that queue, send BMP Termination, and flush.

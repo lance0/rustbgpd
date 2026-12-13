@@ -241,6 +241,49 @@ async fn pending_peer_up_holds_mirrors_and_refuses_replay_until_admitted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn collision_loser_does_not_clear_the_primary_pending_peer_up() {
+    let (mut primary, _rib, _bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, _remote) = connected_stream_pair().await;
+    primary.test_install_stream(client);
+    let tx = primary.bmp_tx.clone().unwrap();
+    let _full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+    establish_test_session(&mut primary, 65002).await;
+    let metrics = primary.metrics.clone();
+    let label = primary.peer_label.clone();
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
+
+    let (mut candidate, _rib2, _bmp2) = make_test_session_with_rib_and_bmp(65001, 65002);
+    candidate.metrics = metrics.clone();
+    candidate.bmp_tx = Some(tx.clone());
+    let _other = super::pre_established::to_open_confirm(
+        &mut candidate,
+        super::pre_established::plain_open(),
+    )
+    .await;
+    assert_eq!(candidate.peer_label, label);
+    assert!(
+        candidate
+            .handle_command(PeerCommand::CollisionDump)
+            .await
+            .is_break()
+    );
+    drop(candidate);
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
+    primary.retry_bmp_stream_repair();
+    assert!(primary.bmp_peer_up_pending());
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
+
+    // Conversely, dumping the session that raised the gauge must clear it.
+    assert!(
+        primary
+            .handle_command(PeerCommand::CollisionDump)
+            .await
+            .is_break()
+    );
+    assert_eq!(metrics.bmp_stream_diverged(&label), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pending_peer_up_can_end_behind_an_older_down() {
     let (mut session, _rib, mut bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
     let (client, _remote) = connected_stream_pair().await;
@@ -259,7 +302,14 @@ async fn pending_peer_up_can_end_behind_an_older_down() {
     )
     .await
     .expect("a successor may not wait for the prior Peer Down");
+    assert!(session.bmp_peer_up_pending());
     session.drive_fsm(Event::TcpConnectionFails).await;
+    let drops = counter_value(
+        &session.metrics,
+        "bmp_source_drops_total",
+        &session.peer_label,
+    );
+    assert!((drops - 1.0).abs() < f64::EPSILON);
     drop(full);
     session.settle_bmp_peer_down().await;
     session.retry_bmp_stream_repair();
