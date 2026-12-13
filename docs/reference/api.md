@@ -5268,6 +5268,15 @@ or unacknowledged effects, the coordinator pins `mutation_state=Failed` and
 leaves the prior committed model authoritative; it does not undo earlier
 primitive commits. SIGHUP still fences that partial sequence for recovery.
 
+`ApplyEvpnRuntime` is runtime-only: a successful call is not written to the
+configuration file, and the next reload returns the EVPN runtime model to the
+file. To make a change last, put it in the configuration file and reload;
+restart-required identity changes still need a restart. v1 config transactions
+do not manage the EVPN tables. If a change fails partway, the finished steps
+stay applied, and a reload of the file that describes the pre-change model
+converges the running model back to it. A reload that only changes neighbors
+or policy leaves the repair pending and logs a warning.
+
 ### ApplyEvpnRuntime failure status
 
 A failed `ApplyEvpnRuntime` status states what the failure left behind:

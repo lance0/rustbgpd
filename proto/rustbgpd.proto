@@ -5893,7 +5893,9 @@ service EvpnService {
   // link metadata for added/deleted VNIs. L3VNI/device/table identity
   // changes are restart-required, and ES/IP-VRF row mixed edits fail
   // closed without advancing generation. Use validate_only to inspect
-  // the plan without mutating.
+  // the plan without mutating. The call is runtime-only: it does not
+  // write the configuration file, so the next reload returns the EVPN
+  // model to the file. Put a lasting change in the configuration file.
   rpc ApplyEvpnRuntime(ApplyEvpnRuntimeRequest) returns (ApplyEvpnRuntimeResponse);
 }
 
