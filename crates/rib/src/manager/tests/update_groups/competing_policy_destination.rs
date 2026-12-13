@@ -450,14 +450,7 @@ fn refused_cold_batch_replies_without_displacing_founder_or_prepared_destination
     }
 }
 
-fn replay_republished_writer_after_retirement(manager: &mut RibManager) {
-    for _ in 0..32 {
-        if !manager.optional_destination_retirement_active() {
-            break;
-        }
-        manager.advance_optional_destination_retirement();
-    }
-    assert!(!manager.optional_destination_retirement_active());
+fn replay_republished_writer(manager: &mut RibManager) {
     assert!(manager.try_recv_primary().is_none());
     let writer = manager.take_first_group_deferred_intent().unwrap();
     assert!(matches!(
@@ -496,6 +489,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     install_destination(&mut manager, peers[2], &target);
     manager.first_group_build_min_routes = 1;
     let _founder = join_overlap_founder(&mut manager, 1);
+    let founder_gid = manager.first_group_build.as_ref().unwrap().gid;
     let (reply, mut original) = oneshot::channel();
     primary
         .try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -554,7 +548,8 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     assert_eq!(manager.first_group_deferred_intents.len(), 8);
     assert_eq!(original.try_recv(), Err(Empty));
     manager.advance_first_group_build();
-    assert!(manager.optional_destination_retirement_active());
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(manager.first_group_replay_due());
     assert_eq!(manager.first_group_deferred_intents.len(), 9);
     assert_eq!(original.try_recv(), Err(Empty));
     assert!(
@@ -572,8 +567,9 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
             reply,
         })
         .unwrap();
-    replay_republished_writer_after_retirement(&mut manager);
+    replay_republished_writer(&mut manager);
     original.try_recv().unwrap().unwrap();
+    assert!(manager.group_ribs.contains_key(&founder_gid));
     for (policy, response) in &mut younger {
         while receivers[3].try_recv().map(delivered).is_ok() {}
         assert_eq!(response.try_recv(), Err(Empty));
