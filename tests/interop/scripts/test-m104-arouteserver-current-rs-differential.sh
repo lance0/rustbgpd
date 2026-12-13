@@ -977,8 +977,9 @@ case "$SELF_TEST_MODE" in
     --preflight-arouteserver-image) preflight_arouteserver_image_identity ;;
     --preflight-arouteserver-1-27-image) preflight_arouteserver_127_image_identity ;;
     --leg-1-27) main_1_27 "${@:2}" ;;
+    --red-proof-drop-client-community) main_1_27 "$@" ;;
     *)
-        if [ "${M104_LEG:-1.23.2}" = "1.27" ]; then
+        if [ "${M104_LEG:-1.23.2}" = "1.27" ] || [ "${M104_RED_PROOF_DROP_CLIENT_COMMUNITY:-0}" = "1" ]; then
             main_1_27 "$@"
         else
             main "$@"
