@@ -1425,6 +1425,9 @@ pub struct NegotiatedSessionState {
     /// Maximum BGP message size this session may send to the peer. This is
     /// directional: the peer's Extended Messages capability controls it.
     pub outbound_max_message_bytes: u16,
+    /// Both sides advertised RFC 8538 notification support, independent of
+    /// the families the neighbor itself can preserve.
+    pub notification_graceful_restart: bool,
     /// Usable peer Graceful Restart coverage, when any exists.
     pub graceful_restart: Option<NegotiatedGracefulRestartState>,
 }

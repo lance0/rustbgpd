@@ -8876,17 +8876,9 @@ paths = ["x"]
 
     #[test]
     fn listener_test_bind_maps_bind_errors_to_advice() {
-        // Free port: bindable. The port has to be genuinely released —
-        // `listener_bind_check` is itself the binder, so holding it would
-        // test the opposite branch. That leaves the one window this file
-        // cannot close (LAN-941): the two statements between the release
-        // and the check, with no await or sleep between them.
-        let free = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // Let the check itself allocate a free port, without a separate probe.
         let unset = toml::Value::Table(toml::Table::new());
-        let ok = listener_bind_check(&unset, free);
+        let ok = listener_bind_check(&unset, 0);
         assert_eq!(ok.status, CheckStatus::Ok);
         assert!(ok.detail.contains("bindable"), "{}", ok.detail);
 
@@ -8914,23 +8906,19 @@ paths = ["x"]
     /// red, and one bad address in the list is enough.
     #[test]
     fn listener_test_bind_uses_each_configured_listen_address() {
-        let free = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
         let config = |addresses: &str| -> toml::Value {
             toml::from_str(&format!("[global]\nlisten_addresses = [{addresses}]")).unwrap()
         };
-        let foreign = listener_bind_check(&config("'192.0.2.1'"), free);
+        let foreign = listener_bind_check(&config("'192.0.2.1'"), 0);
         assert_eq!(foreign.status, CheckStatus::Fail, "{}", foreign.detail);
         assert!(
             foreign.detail.contains("192.0.2.1:") && foreign.detail.contains("not assigned"),
             "{}",
             foreign.detail
         );
-        let mixed = listener_bind_check(&config("'127.0.0.1', '192.0.2.1'"), free);
+        let mixed = listener_bind_check(&config("'127.0.0.1', '192.0.2.1'"), 0);
         assert_eq!(mixed.status, CheckStatus::Fail, "{}", mixed.detail);
-        let local = listener_bind_check(&config("'127.0.0.1'"), free);
+        let local = listener_bind_check(&config("'127.0.0.1'"), 0);
         assert_eq!(local.status, CheckStatus::Ok, "{}", local.detail);
         assert!(local.detail.contains("127.0.0.1:"), "{}", local.detail);
     }

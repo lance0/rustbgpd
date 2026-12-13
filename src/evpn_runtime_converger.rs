@@ -262,6 +262,26 @@ pub(crate) enum EvpnRuntimeReloadTerminal {
     PublicationAmbiguous(GrpcEvpnRuntimeApplyError),
 }
 
+/// One warning for a pending repair a reload cannot fix: the failed step
+/// was not restored or acknowledged, so only a restart returns the daemon
+/// to a known EVPN model. Shared by both reload routes.
+pub(crate) const EVPN_REPAIR_NEEDS_RESTART: &str = "EVPN runtime holds a change that was not restored or acknowledged; the live EVPN state may \
+     not match the committed model. Restart rustbgpd to return to a known model.";
+
+/// What a reload can do about a running model that moved past the last
+/// full commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvpnRuntimeRepairNeed {
+    /// The running model and the committed config agree.
+    None,
+    /// The failed change was fully compensated: the running model is known
+    /// and a reload of the file can converge it back.
+    Repair,
+    /// The failed step was not restored or acknowledged: only a restart
+    /// returns the daemon to a known model.
+    Restart,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EvpnRuntimeReloadState {
     generation: rustbgpd_evpn::EvpnRuntimeGeneration,
@@ -289,6 +309,12 @@ pub(crate) struct EvpnRuntimeReloadApply {
     apply_lock: Arc<tokio::sync::Mutex<()>>,
     converger: Arc<dyn DaemonEvpnRuntimeConverger>,
     committed_config: Arc<Mutex<Config>>,
+    /// Coordinator generation at which the running model and
+    /// [`Self::committed_config`] last matched. A partly applied change (a
+    /// decomposed step, API call, or reload that failed mid-way) leaves it
+    /// behind the live generation, so a later reload knows the model needs
+    /// repair even when its table text matches the file again.
+    last_complete_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Standalone/test fallback without the accepted-config watch. API
     /// candidates never become source authority.
     source_limits: Arc<Mutex<crate::config::CandidateSourceLimits>>,
@@ -341,6 +367,18 @@ impl EvpnRuntimeReloadApply {
         converger: Arc<dyn DaemonEvpnRuntimeConverger>,
         committed_config: Config,
     ) -> Self {
+        // The coordinator holds the model this committed config was built
+        // from, including any derived `auto-lacp` ESIs startup resolved
+        // before construction, so its generation is the one both sides
+        // started at.
+        let last_complete_generation = Arc::new(std::sync::atomic::AtomicU64::new(
+            coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model()
+                .generation()
+                .as_u64(),
+        ));
         Self {
             coordinator,
             apply_lock,
@@ -349,6 +387,7 @@ impl EvpnRuntimeReloadApply {
             accepted_source: None,
             candidate_loads: Arc::new(tokio::sync::Semaphore::new(MAX_EVPN_CANDIDATE_LOADS)),
             committed_config: Arc::new(Mutex::new(committed_config)),
+            last_complete_generation,
             forwarding_state: None,
             es_link_bindings_tx: None,
             core_isolation_tx: None,
@@ -440,6 +479,56 @@ impl EvpnRuntimeReloadApply {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         copy_evpn_runtime_fields(target, &committed);
+    }
+
+    /// Whether the running model has moved past the last full commit.
+    /// Only a later successful apply (or a repair) clears it.
+    #[cfg(test)]
+    pub(crate) fn needs_repair(&self) -> bool {
+        !matches!(self.repair_need(), EvpnRuntimeRepairNeed::None)
+    }
+
+    /// Classify a running model that moved past the last full commit, so
+    /// both reload routes agree on whether a reload can repair it.
+    pub(crate) fn repair_need(&self) -> EvpnRuntimeRepairNeed {
+        let (generation, mutation_state) = {
+            let coordinator = self
+                .coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let model = coordinator.model();
+            (model.generation().as_u64(), model.mutation_state())
+        };
+        if mutation_state == rustbgpd_evpn::EvpnRuntimeMutationState::Failed {
+            // The failed step was not restored or acknowledged: nobody knows
+            // what is live. This holds even when the failure came before any
+            // step committed and the generations still match, so check the
+            // state first; converging the model would clear `Failed` without
+            // fixing the running state.
+            EvpnRuntimeRepairNeed::Restart
+        } else if generation
+            == self
+                .last_complete_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            EvpnRuntimeRepairNeed::None
+        } else {
+            EvpnRuntimeRepairNeed::Repair
+        }
+    }
+
+    /// Record that the running model and the committed config now agree.
+    /// Called only where the committed config is stored.
+    fn record_complete_generation(&self) {
+        let generation = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model()
+            .generation()
+            .as_u64();
+        self.last_complete_generation
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn committed_config_locked(&self) -> Config {
@@ -630,6 +719,7 @@ impl EvpnRuntimeReloadApply {
                 .await?;
             if !validate_only && apply_commits(&response) {
                 this.set_committed_config(&config);
+                this.record_complete_generation();
             }
             Ok(response)
         });
@@ -696,6 +786,7 @@ impl EvpnRuntimeReloadApply {
             if result.is_ok() {
                 this.gc_drains_against_committed();
                 this.publish_es_link_bindings(&config);
+                this.record_complete_generation();
             }
             AutoLacpRoundOutcome {
                 configured,
@@ -710,10 +801,15 @@ impl EvpnRuntimeReloadApply {
         })
     }
 
+    /// Converge `config` when it changes the EVPN tables or when a partial
+    /// change still needs repair. `svd_pinned` keeps today's behavior for a
+    /// reload whose SVD binding change requires a restart: the EVPN model is
+    /// pinned to the committed config and is not repaired here.
     pub(crate) async fn apply_config_if_changed<F, M>(
         &self,
         config: &Config,
         changed: F,
+        svd_pinned: bool,
         begin_mutation: M,
     ) -> EvpnRuntimeReloadAttempt
     where
@@ -727,14 +823,56 @@ impl EvpnRuntimeReloadApply {
         let join = tokio::spawn(async move {
             let _apply_guard = this.apply_lock.lock().await;
             let baseline = this.committed_config_locked();
-            if !changed(&config, &baseline) {
-                // The EVPN model holds, but the on-disk config may still
-                // have moved its policy directories or credential files.
-                this.set_source_limits(&config);
-                return EvpnRuntimeReloadAttempt {
-                    baseline,
-                    terminal: EvpnRuntimeReloadTerminal::Unchanged,
-                };
+            let changed_now = changed(&config, &baseline);
+            let repair = this.repair_need();
+            if repair == EvpnRuntimeRepairNeed::Restart {
+                // The live EVPN state may not match the model. Warn even
+                // when this reload changes the EVPN tables: applying the
+                // file clears the visible failed state, but effects of the
+                // failed step may still be there. Says restart, never a
+                // reload that would not repair it.
+                tracing::warn!("{EVPN_REPAIR_NEEDS_RESTART}");
+            }
+            if !changed_now {
+                match repair {
+                    EvpnRuntimeRepairNeed::None => {
+                        // The EVPN model holds, but the on-disk config may
+                        // still have moved its policy directories or
+                        // credential files.
+                        this.set_source_limits(&config);
+                        return EvpnRuntimeReloadAttempt {
+                            baseline,
+                            terminal: EvpnRuntimeReloadTerminal::Unchanged,
+                        };
+                    }
+                    EvpnRuntimeRepairNeed::Restart => {
+                        this.set_source_limits(&config);
+                        return EvpnRuntimeReloadAttempt {
+                            baseline,
+                            terminal: EvpnRuntimeReloadTerminal::Unchanged,
+                        };
+                    }
+                    EvpnRuntimeRepairNeed::Repair if svd_pinned => {
+                        // The SVD binding edit needs a restart; keep today's
+                        // behavior and leave the repair pending.
+                        this.set_source_limits(&config);
+                        return EvpnRuntimeReloadAttempt {
+                            baseline,
+                            terminal: EvpnRuntimeReloadTerminal::Unchanged,
+                        };
+                    }
+                    EvpnRuntimeRepairNeed::Repair => {
+                        // The file matches the committed config, but the
+                        // running model still holds the committed part of
+                        // an earlier failed change. Converge the file anyway
+                        // so the model goes back to what it describes.
+                        tracing::info!(
+                            "reload: EVPN runtime tables are unchanged, but the running model \
+                             still holds part of an earlier failed change; converging it back \
+                             to the file"
+                        );
+                    }
+                }
             }
 
             let before = match this.reload_state() {
@@ -756,6 +894,7 @@ impl EvpnRuntimeReloadApply {
             if matches!(terminal, EvpnRuntimeReloadTerminal::Applied(_)) {
                 this.set_committed_config(&config);
                 this.set_source_limits(&config);
+                this.record_complete_generation();
             }
 
             EvpnRuntimeReloadAttempt { baseline, terminal }
@@ -836,9 +975,12 @@ impl EvpnRuntimeReloadApply {
         // ADR-0085 fail-closed: the link coordinator first probes a new
         // binding only after the commit publishes it, so a newly added
         // bound segment starts link-drained and originates nothing until
-        // that probe finds its link up.
-        let seeded = if validate_only || self.es_link_bindings_tx.is_none() {
-            None
+        // that probe finds its link up. The set is also handed to the
+        // decomposed-step executor, which re-seeds it before every step: a
+        // step that touches segments GCs marks for segments its intermediate
+        // model does not contain, including one a later step adds.
+        let link_drain_added: BTreeSet<_> = if validate_only || self.es_link_bindings_tx.is_none() {
+            BTreeSet::new()
         } else {
             let committed: BTreeSet<_> = self
                 .coordinator
@@ -849,13 +991,17 @@ impl EvpnRuntimeReloadApply {
                 .iter()
                 .map(|segment| segment.esi)
                 .collect();
-            let added: BTreeSet<_> = config
+            config
                 .resolve_es_link_bindings(&self.auto_lacp_esis)
                 .map_err(|err| GrpcEvpnRuntimeApplyError::InvalidArgument(err.to_string()))?
                 .into_keys()
                 .filter(|esi| !committed.contains(esi))
-                .collect();
-            self.converger.seed_link_drain(&added)
+                .collect()
+        };
+        let seeded = if link_drain_added.is_empty() {
+            None
+        } else {
+            self.converger.seed_link_drain(&link_drain_added)
         };
         let bindings_changed = {
             let committed = self
@@ -880,6 +1026,7 @@ impl EvpnRuntimeReloadApply {
             validate_only,
             &self.coordinator,
             self.converger.as_ref(),
+            &link_drain_added,
             &self.metrics,
             begin_mutation,
             self.forwarding_state.as_deref(),
@@ -934,6 +1081,29 @@ impl EvpnRuntimeReloadApply {
             && !self.converger.segment_closed_for_shutdown()
         {
             self.converger.restore_link_drain(prior);
+        }
+        // A failed apply can leave a committed segment deleted while the
+        // published binding map still holds it. Retract bindings for ESIs
+        // the coordinator no longer holds, so re-adding the segment gets a
+        // new incarnation and the link coordinator can undrain it.
+        if result.is_err()
+            && !validate_only
+            && let Some(tx) = self.es_link_bindings_tx.as_ref()
+        {
+            let live: BTreeSet<_> = self
+                .coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model()
+                .ethernet_segments()
+                .iter()
+                .map(|segment| segment.esi)
+                .collect();
+            tx.send_if_modified(|current| {
+                let before = current.len();
+                Arc::make_mut(current).retain(|esi, _| live.contains(esi));
+                current.len() != before
+            });
         }
         result
     }
@@ -3129,11 +3299,16 @@ fn evpn_runtime_candidate_from_config(
     clippy::too_many_lines,
     reason = "the plan/validate-only/converge/decompose/commit sequence reads clearest as one flow"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the apply threads the coordinator, converger, link-drain seed and forwarding state without a new context struct"
+)]
 async fn apply_evpn_runtime_candidate_locked<M>(
     candidate: rustbgpd_evpn::EvpnRuntimeCandidate,
     validate_only: bool,
     coordinator: &Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>,
     converger: &dyn DaemonEvpnRuntimeConverger,
+    link_drain_added: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
     metrics: &BgpMetrics,
     begin_mutation: M,
     forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
@@ -3343,6 +3518,7 @@ where
                         &plan,
                         coordinator,
                         converger,
+                        link_drain_added,
                         metrics,
                         forwarding_state,
                     )
@@ -3390,6 +3566,7 @@ where
                         &plan,
                         coordinator,
                         converger,
+                        link_drain_added,
                         metrics,
                         forwarding_state,
                     )
@@ -3476,6 +3653,7 @@ async fn apply_decomposed_evpn_runtime_steps(
     overall_plan: &rustbgpd_evpn::EvpnRuntimePlan,
     coordinator: &Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>,
     converger: &dyn DaemonEvpnRuntimeConverger,
+    link_drain_added: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
     metrics: &BgpMetrics,
     forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
 ) -> Result<proto::ApplyEvpnRuntimeResponse, GrpcEvpnRuntimeApplyError> {
@@ -3515,6 +3693,15 @@ async fn apply_decomposed_evpn_runtime_steps(
         };
         if step_plan.is_noop() {
             continue;
+        }
+        // ADR-0085: an earlier step's drain GC drops marks for segments its
+        // intermediate model does not contain, including one a later step
+        // adds. Re-seed the apply's added set before every step; the seed is
+        // an idempotent no-op for a mark that is still present, and the
+        // apply-level restore still returns to the state before the first
+        // mark when a failure leaves the committed model in place.
+        if !link_drain_added.is_empty() {
+            let _ = converger.seed_link_drain(link_drain_added);
         }
         let mut forwarding_attempt = forwarding_state.map(|state| {
             state.begin_evpn_attempt(

@@ -24,6 +24,16 @@ use crate::fib::FibRouteKey;
 
 const TEST_GRPC_OPERATOR_PRINCIPAL: &str = "rustbgpd://operator/test-only";
 
+/// Keep a loopback port out of the ephemeral pool across listener restarts.
+/// On Linux, a listener with `SO_REUSEADDR` can bind this exact address while
+/// the reservation stays bound. Between listeners, connects are refused.
+pub(crate) fn reserve_loopback_port() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    socket
+}
+
 /// A hidden writable hop that neither the lexical nor canonical ancestors
 /// include: `safe/alias -> shared/hop -> safe/original`.
 pub(crate) struct RuntimeStateRedirect {

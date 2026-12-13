@@ -828,11 +828,9 @@ const SHUTDOWN_LOST_ROW: &str = "session lost for peer 127.0.0.1: established ->
 /// text or reports the connect failure.
 #[tokio::test]
 async fn lost_row_keeps_notification_cause_after_failed_reconnects() {
-    let reservation = tokio::net::TcpSocket::new_v4().unwrap();
-    reservation.set_reuseaddr(true).unwrap();
-    reservation.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let remote = reservation.local_addr().unwrap();
-    let listener = reservation.listen(16).unwrap();
+    let refuser = crate::test_support::reserve_loopback_port();
+    let remote = refuser.local_addr().unwrap();
+    let listener = TcpListener::bind(remote).await.unwrap();
     let mut mgr = test_peer_manager();
     let _rib_rx = spawn_real_primary(&mut mgr, remote);
     mgr.peers[&key(remote.ip())].handle().start().await.unwrap();
@@ -841,11 +839,7 @@ async fn lost_row_keeps_notification_cause_after_failed_reconnects() {
     establish_real_session(&mgr, &mut stream).await;
     send_shutdown_and_wait_for_close(&mut stream).await;
     drop(stream);
-    drop(listener);
-    // Hold the port without listening so every reconnect is refused.
-    let refuser = tokio::net::TcpSocket::new_v4().unwrap();
-    refuser.set_reuseaddr(true).unwrap();
-    refuser.bind(remote).unwrap();
+    drop(listener); // Only the non-listening refuser remains.
 
     let state = session_state_where(&mgr, |state| {
         !state.last_error.is_empty() && !state.last_error.contains("NOTIFICATION")

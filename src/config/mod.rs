@@ -8152,43 +8152,55 @@ pub fn peer_group_change_hot_applicable(old: &PeerGroupConfig, new: &PeerGroupCo
 
 /// Compare two policy configurations.
 pub fn diff_policy(old: &PolicyConfig, new: &PolicyConfig) -> PolicyDiff {
-    let definitions_added: Vec<String> = new
+    let mut definitions_added: Vec<String> = new
         .definitions
         .keys()
         .filter(|k| !old.definitions.contains_key(*k))
         .cloned()
         .collect();
-    let definitions_removed: Vec<String> = old
+    let mut definitions_removed: Vec<String> = old
         .definitions
         .keys()
         .filter(|k| !new.definitions.contains_key(*k))
         .cloned()
         .collect();
-    let definitions_changed: Vec<String> = new
+    let mut definitions_changed: Vec<String> = new
         .definitions
         .iter()
         .filter(|(k, v)| old.definitions.get(*k).is_some_and(|old_v| old_v != *v))
         .map(|(k, _)| k.clone())
         .collect();
 
-    let neighbor_sets_added: Vec<String> = new
+    let mut neighbor_sets_added: Vec<String> = new
         .neighbor_sets
         .keys()
         .filter(|k| !old.neighbor_sets.contains_key(*k))
         .cloned()
         .collect();
-    let neighbor_sets_removed: Vec<String> = old
+    let mut neighbor_sets_removed: Vec<String> = old
         .neighbor_sets
         .keys()
         .filter(|k| !new.neighbor_sets.contains_key(*k))
         .cloned()
         .collect();
-    let neighbor_sets_changed: Vec<String> = new
+    let mut neighbor_sets_changed: Vec<String> = new
         .neighbor_sets
         .iter()
         .filter(|(k, v)| old.neighbor_sets.get(*k).is_some_and(|old_v| old_v != *v))
         .map(|(k, _)| k.clone())
         .collect();
+
+    // HashMap iteration order differs per process; keep diff output stable.
+    for names in [
+        &mut definitions_added,
+        &mut definitions_removed,
+        &mut definitions_changed,
+        &mut neighbor_sets_added,
+        &mut neighbor_sets_removed,
+        &mut neighbor_sets_changed,
+    ] {
+        names.sort();
+    }
 
     let mut conditional_advertisements_changed: Vec<String> = old
         .conditional_advertisements
